@@ -221,7 +221,8 @@ CREATE TABLE IF NOT EXISTS messages (
     episode_id INTEGER,
     created_at TEXT NOT NULL,
     read_at TEXT,
-    delivered_telegram INTEGER NOT NULL DEFAULT 0
+    delivered_telegram INTEGER NOT NULL DEFAULT 0,
+    want_voice INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages(sender_id, recipient_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient_type, recipient_id, read_at);
@@ -337,6 +338,9 @@ class Store:
                 self.conn.execute("ALTER TABLE beings ADD COLUMN background_model TEXT NOT NULL DEFAULT ''")
             if "fallback_model" not in cols:
                 self.conn.execute("ALTER TABLE beings ADD COLUMN fallback_model TEXT NOT NULL DEFAULT ''")
+            mcols = {row["name"] for row in self.conn.execute("PRAGMA table_info(messages)").fetchall()}
+            if "want_voice" not in mcols:
+                self.conn.execute("ALTER TABLE messages ADD COLUMN want_voice INTEGER NOT NULL DEFAULT 0")
 
     def close(self) -> None:
         with self._lock:

@@ -162,7 +162,7 @@ class TTSEngine:
             "configured": bool(keys),
             "keys_count": len(keys),
             "voice_default": self.config.tts_voice,
-            "telegram_voice": bool(self.config.tts_telegram_voice),
+            "voice_mode": self.config.tts_voice_mode,
             "slots": slots,
             "total_remaining_chars": sum(s["remaining_chars"] for s in slots),
         }

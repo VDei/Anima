@@ -259,14 +259,18 @@ class World:
 
             if cmd == "/voice":
                 sub = arg.strip().lower()
-                if sub in ("on", "true", "1"):
-                    self.config.tts_telegram_voice = True
+                if sub in ("auto", "smart"):
+                    self.config.tts_voice_mode = "auto"
                     self.config.save()
-                    return {"ok": True, "command": "/voice", "reply": "Telegram voice replies enabled (Chirp 3 HD)."}
+                    return {"ok": True, "command": "/voice", "reply": "Voice mode set to `auto` (voice only when she chooses `voice=true` or replies to your voice note)."}
+                if sub in ("always", "on", "all"):
+                    self.config.tts_voice_mode = "always"
+                    self.config.save()
+                    return {"ok": True, "command": "/voice", "reply": "Voice mode set to `always` (every message gets a voice note too)."}
                 if sub in ("off", "false", "0"):
-                    self.config.tts_telegram_voice = False
+                    self.config.tts_voice_mode = "off"
                     self.config.save()
-                    return {"ok": True, "command": "/voice", "reply": "Telegram voice replies disabled (text only)."}
+                    return {"ok": True, "command": "/voice", "reply": "Voice mode set to `off` (text only in Telegram; Web UI Listen still works)."}
                 if sub and sub != "status":
                     chosen = normalize_voice_name(arg, default="")
                     if not chosen:
@@ -285,9 +289,9 @@ class World:
                     "command": "/voice",
                     "reply": (
                         f"Voice (Chirp 3 HD): {'ready' if st['configured'] else 'no API key'} | "
-                        f"Telegram voice: {'ON' if st['telegram_voice'] else 'OFF'} | default voice: `{st['voice_default']}`\n"
+                        f"mode: `{st['voice_mode']}` | default voice: `{st['voice_default']}`\n"
                         + ("\n".join(slot_lines) if slot_lines else "  (no keys configured)")
-                        + "\nUsage: `/voice on|off|status|<VoiceName>`"
+                        + "\nUsage: `/voice auto|always|off|status|<VoiceName>`"
                     ),
                 }
 

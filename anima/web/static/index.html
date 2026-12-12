@@ -156,10 +156,12 @@
         <span data-i18n="enable_server_mode">Server Mode (allow shell commands & test-gated self-code edits)</span>
       </label>
 
-      <label class="checkbox">
-        <input type="checkbox" id="set-tts-tg">
-        <span data-i18n="enable_tts_tg">Send Chirp 3 HD voice notes in Telegram (free-tier capped)</span>
-      </label>
+      <label for="set-tts-mode" data-i18n="tts_mode_label">Telegram Voice Mode (Chirp 3 HD, free-tier capped)</label>
+      <select id="set-tts-mode">
+        <option value="auto" data-i18n="tts_mode_auto">Auto — only when she chooses voice or replies to your voice note</option>
+        <option value="always" data-i18n="tts_mode_always">Always — send voice note with every message</option>
+        <option value="off" data-i18n="tts_mode_off">Off — text only in Telegram (Web UI Listen stays available)</option>
+      </select>
       <div id="tts-status-line" class="muted"></div>
 
       <label for="set-tavily" data-i18n="tavily_key">Tavily API Key (optional; DuckDuckGo works keyless)</label>

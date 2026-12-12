@@ -152,7 +152,7 @@ class Config:
     google_tts_api_key: str = ""
     google_tts_api_key_2: str = ""
     tts_voice: str = "Leda"
-    tts_telegram_voice: bool = True
+    tts_voice_mode: str = "auto"   # auto (being's choice or reply to voice) | always | off
     tts_monthly_char_cap_per_key: int = 900_000
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
@@ -281,7 +281,7 @@ class Config:
             "google_tts_api_key": self.google_tts_api_key,
             "google_tts_api_key_2": self.google_tts_api_key_2,
             "tts_voice": self.tts_voice,
-            "tts_telegram_voice": self.tts_telegram_voice,
+            "tts_voice_mode": self.tts_voice_mode,
             "tts_monthly_char_cap_per_key": self.tts_monthly_char_cap_per_key,
             "telegram_bot_token": self.telegram_bot_token,
             "telegram_chat_id": self.telegram_chat_id,
@@ -312,7 +312,7 @@ class Config:
                     "max_steps_per_wake", "default_sleep_hours", "dream_every_episodes",
                     "max_beings", "max_animals", "animal_tick_minutes",
                     "web_enabled", "server_mode", "self_repo_path", "search_provider", "tavily_api_key", "typesafe_api_key",
-                    "google_tts_api_key", "google_tts_api_key_2", "tts_voice", "tts_telegram_voice", "tts_monthly_char_cap_per_key",
+                    "google_tts_api_key", "google_tts_api_key_2", "tts_voice", "tts_voice_mode", "tts_monthly_char_cap_per_key",
                     "telegram_bot_token", "telegram_chat_id",
                 ):
                     if key in raw and raw[key] is not None:

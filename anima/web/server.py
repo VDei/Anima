@@ -285,8 +285,8 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 if isinstance(data.get("typesafe_api_key"), str):
                     world.config.typesafe_api_key = data["typesafe_api_key"].strip()
                     changed = True
-                if "tts_telegram_voice" in data:
-                    world.config.tts_telegram_voice = bool(data["tts_telegram_voice"])
+                if data.get("tts_voice_mode") in ("auto", "always", "off"):
+                    world.config.tts_voice_mode = data["tts_voice_mode"]
                     changed = True
                 if isinstance(data.get("tts_voice"), str) and data["tts_voice"].strip():
                     world.config.tts_voice = data["tts_voice"].strip()

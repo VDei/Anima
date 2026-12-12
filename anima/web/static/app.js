@@ -45,7 +45,10 @@
       settings_title: "Home Settings & Connections",
       enable_web: "Allow web search & reading public pages",
       enable_server_mode: "Server Mode (allow shell commands & test-gated self-code edits)",
-      enable_tts_tg: "Send Chirp 3 HD voice notes in Telegram (free-tier capped)",
+      tts_mode_label: "Telegram Voice Mode (Chirp 3 HD, free-tier capped)",
+      tts_mode_auto: "Auto — only when she chooses voice or replies to your voice note",
+      tts_mode_always: "Always — send voice note with every message",
+      tts_mode_off: "Off — text only in Telegram (Web UI Listen stays available)",
       listen: "▶ Listen",
       playing: "■ Stop",
       tavily_key: "Tavily API Key (optional; DuckDuckGo works keyless)",
@@ -131,7 +134,10 @@
       settings_title: "Налаштування дому та підключення",
       enable_web: "Дозволити пошук і читання публічних веб-сторінок",
       enable_server_mode: "Режим сервера (shell-команди та безпечна самомодифікація коду з перевіркою тестами)",
-      enable_tts_tg: "Надсилати голосові повідомлення Chirp 3 HD у Telegram (в межах безкоштовного ліміту)",
+      tts_mode_label: "Режим голосу в Telegram (Chirp 3 HD, у межах безкоштовного ліміту)",
+      tts_mode_auto: "Авто — лише коли вона сама захоче надіслати голосове або у відповідь на твоє голосове",
+      tts_mode_always: "Завжди — дублювати кожне повідомлення голосом",
+      tts_mode_off: "Вимкнено — тільки текст у Telegram (у Web UI кнопка Слухати лишається)",
       listen: "▶ Слухати",
       playing: "■ Стоп",
       tavily_key: "Ключ Tavily API (необов'язково; DuckDuckGo працює без ключа)",
@@ -832,7 +838,7 @@
   $("btn-settings").addEventListener("click", () => {
     $("set-web-enabled").checked = Boolean(homeState?.web_enabled);
     $("set-server-mode").checked = Boolean(homeState?.server_mode);
-    $("set-tts-tg").checked = Boolean(homeState?.tts?.telegram_voice);
+    $("set-tts-mode").value = homeState?.tts?.voice_mode || "auto";
     const tts = homeState?.tts;
     $("tts-status-line").textContent = tts?.configured
       ? `Chirp 3 HD: ${tts.keys_count} key(s) · ${Number(tts.total_remaining_chars).toLocaleString()} free chars left this month (voice: ${tts.voice_default})`
@@ -851,7 +857,7 @@
     const payload = {
       web_enabled: $("set-web-enabled").checked,
       server_mode: $("set-server-mode").checked,
-      tts_telegram_voice: $("set-tts-tg").checked,
+      tts_voice_mode: $("set-tts-mode").value,
       api_keys: apiKeys,
     };
     const unslothUrl = $("set-unsloth-url").value.trim();

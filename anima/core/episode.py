@@ -91,6 +91,7 @@ def run_episode(
         (being_id,),
     )
 
+    creator_sent_voice = False
     if running:
         episode_id = int(running["id"])
         system_prompt = running["system_prompt"]
@@ -109,6 +110,7 @@ def run_episode(
             "ORDER BY m.id ASC LIMIT 20",
             (being_id,),
         )
+        creator_sent_voice = any(m.get("channel") == "telegram_voice" for m in unread)
         pending_rels = store.query(
             "SELECT r.*, b.name AS from_name FROM relationships r "
             "JOIN beings b ON b.id = r.from_being_id "
@@ -187,6 +189,7 @@ def run_episode(
         rooms_dir=config.rooms_dir,
         config=config,
         animals=animals,
+        creator_sent_voice=creator_sent_voice,
         on_event=on_event,
     )
 

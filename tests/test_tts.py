@@ -83,3 +83,48 @@ def test_dual_key_rotation_and_monthly_free_cap(tmp_path: Path) -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_auto_voice_mode_only_speaks_when_chosen_or_replying_to_voice(tmp_path: Path) -> None:
+    from anima.core.world import World
+    from anima.providers.base import Reply, ToolCall
+
+    cfg = Config(home=tmp_path, tts_voice_mode="auto")
+    w = World(cfg)
+    try:
+        primary = w.ensure_initialized()
+
+        # 1. Normal text message -> being replies without voice=true -> want_voice == 0
+        s1 = [Reply(tool_calls=[
+            ToolCall(id="m1", name="message_creator", arguments={"text": "Звичайний текстовий лист."}),
+            ToolCall(id="s1", name="sleep", arguments={"summary": "replied text"}),
+        ])]
+        w.router.complete = lambda *a, **kw: s1.pop(0)  # type: ignore[method-assign]
+        w.handle_creator_input("Привіт!", being_id=primary["id"], channel="telegram", wake_async=False)
+
+        # 2. Being explicitly chooses voice=true -> want_voice == 1
+        s2 = [Reply(tool_calls=[
+            ToolCall(id="m2", name="message_creator", arguments={"text": "Хочу сказати це голосом!", "voice": True}),
+            ToolCall(id="s2", name="sleep", arguments={"summary": "sent voice"}),
+        ])]
+        w.router.complete = lambda *a, **kw: s2.pop(0)  # type: ignore[method-assign]
+        w.wake_being(primary["id"], "schedule")
+
+        # 3. Creator sends a telegram_voice message -> being replies without explicit voice arg -> auto want_voice == 1
+        s3 = [Reply(tool_calls=[
+            ToolCall(id="m3", name="message_creator", arguments={"text": "Відповідаю на твоє голосове!"}),
+            ToolCall(id="s3", name="sleep", arguments={"summary": "replied to voice"}),
+        ])]
+        w.router.complete = lambda *a, **kw: s3.pop(0)  # type: ignore[method-assign]
+        w.handle_creator_input("[Voice message]: Як твій день?", being_id=primary["id"], channel="telegram_voice", wake_async=False)
+
+        rows = w.store.query(
+            "SELECT content, want_voice FROM messages WHERE sender_type = 'being' ORDER BY id ASC"
+        )
+        assert [(r["content"], r["want_voice"]) for r in rows] == [
+            ("Звичайний текстовий лист.", 0),
+            ("Хочу сказати це голосом!", 1),
+            ("Відповідаю на твоє голосове!", 1),
+        ]
+    finally:
+        w.close()

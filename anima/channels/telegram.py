@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import shutil
 import ssl
+import subprocess
+import tempfile
 import threading
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 from ..core.world import World
@@ -88,26 +93,139 @@ class TelegramBridge:
         for i in range(0, len(text), 4000):
             self._call("sendMessage", {"chat_id": chat_id, "text": text[i:i + 4000]}, timeout=15.0)
 
+    def _download_file(self, file_id: str) -> bytes | None:
+        token = self.world.config.get_telegram_token()
+        if not token:
+            return None
+        info = self._call("getFile", {"file_id": file_id}, timeout=15.0)
+        fpath = (info.get("result") or {}).get("file_path")
+        if not fpath:
+            return None
+        url = f"{self.api_base}/file/bot{token}/{fpath}"
+        handlers: list[Any] = []
+        if "127.0.0.1" in url or "localhost" in url:
+            handlers.append(urllib.request.ProxyHandler({}))
+        if url.startswith("https://"):
+            handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+        opener = urllib.request.build_opener(*handlers)
+        with opener.open(url, timeout=30.0) as resp:
+            return resp.read(10_000_000)
+
+    def _transcribe_voice(self, ogg_bytes: bytes) -> str:
+        """Transcribe an incoming Telegram OGG voice message using local whisper, Gemini, or OpenAI if available."""
+        # 1. Local mlx_whisper or whisper CLI (free, private on Apple Silicon)
+        for cli in ("mlx_whisper", "whisper"):
+            exe = shutil.which(cli)
+            if exe:
+                try:
+                    with tempfile.TemporaryDirectory() as td:
+                        in_path = Path(td) / "voice.ogg"
+                        in_path.write_bytes(ogg_bytes)
+                        proc = subprocess.run(
+                            [exe, str(in_path), "--output_dir", td, "--output_format", "txt"],
+                            capture_output=True, text=True, timeout=60,
+                        )
+                        txt_path = Path(td) / "voice.txt"
+                        if proc.returncode == 0 and txt_path.exists():
+                            heard = txt_path.read_text(encoding="utf-8", errors="replace").strip()
+                            if heard:
+                                return heard
+                except Exception as exc:
+                    log.debug("Local %s transcription failed: %s", cli, exc)
+
+        # 2. Gemini API native audio transcription (if GEMINI_API_KEY configured)
+        gkey = self.world.config.get_api_key("gemini")
+        if gkey:
+            try:
+                payload = json.dumps({
+                    "contents": [{
+                        "parts": [
+                            {"text": "Transcribe this voice message verbatim in its original language. Return only the transcription text."},
+                            {"inlineData": {"mimeType": "audio/ogg", "data": base64.b64encode(ogg_bytes).decode("ascii")}},
+                        ]
+                    }]
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+                    data=payload,
+                    headers={"x-goog-api-key": gkey, "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=30.0, context=ssl.create_default_context()) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
+                heard = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+                if heard:
+                    return heard
+            except Exception as exc:
+                log.debug("Gemini audio transcription failed: %s", exc)
+
+        # 3. OpenAI Whisper API (if OPENAI_API_KEY configured)
+        okey = self.world.config.get_api_key("openai")
+        if okey:
+            try:
+                boundary = f"----AnimaSTT{id(ogg_bytes):x}"
+                body = b"".join([
+                    f"--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n".encode(),
+                    f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.ogg\"\r\nContent-Type: audio/ogg\r\n\r\n".encode(),
+                    ogg_bytes,
+                    f"\r\n--{boundary}--\r\n".encode(),
+                ])
+                req = urllib.request.Request(
+                    "https://api.openai.com/v1/audio/transcriptions",
+                    data=body,
+                    headers={"Authorization": f"Bearer {okey}", "Content-Type": f"multipart/form-data; boundary={boundary}"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=30.0, context=ssl.create_default_context()) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                heard = str(data.get("text") or "").strip()
+                if heard:
+                    return heard
+            except Exception as exc:
+                log.debug("OpenAI Whisper transcription failed: %s", exc)
+
+        return ""
+
     def deliver_pending(self) -> int:
         chat_id = str(self.world.config.telegram_chat_id or "").strip()
         if not self.enabled or not chat_id:
             return 0
         rows = self.world.store.query(
-            "SELECT m.id, m.sender_id, m.content, b.name AS sender_name, b.identity AS sender_identity "
+            "SELECT m.id, m.sender_id, m.content, m.want_voice, b.name AS sender_name, b.identity AS sender_identity "
             "FROM messages m LEFT JOIN beings b ON b.id = m.sender_id "
             "WHERE m.sender_type = 'being' AND m.recipient_type = 'creator' AND m.delivered_telegram = 0 "
             "ORDER BY m.id ASC LIMIT 10"
         )
+        mode = str(self.world.config.tts_voice_mode or "auto").lower()
+        has_tts = bool(self.world.config.get_google_tts_keys())
         sent = 0
         for row in rows:
             prefix = f"[{row['sender_name'] or row['sender_id']}]\n" if row["sender_id"] != "primary" else ""
+            want_voice = bool(row.get("want_voice"))
+            being_voice = None
+            if row.get("sender_identity"):
+                try:
+                    being_voice = json.loads(row["sender_identity"]).get("tts_voice")
+                except Exception:
+                    pass
             try:
-                self.send_text(chat_id, prefix + row["content"])
-                if self.world.config.tts_telegram_voice and self.world.config.get_google_tts_keys():
+                if mode == "auto" and want_voice and has_tts:
+                    # Send voice note cleanly without duplicating the full text (fall back to text on TTS error)
                     try:
-                        being_voice = None
-                        if row.get("sender_identity"):
-                            being_voice = json.loads(row["sender_identity"]).get("tts_voice")
+                        synthesized = self.world.tts.synthesize(
+                            row["content"],
+                            voice_name=being_voice,
+                            audio_encoding="OGG_OPUS",
+                            cache_id=f"msg_{row['id']}",
+                        )
+                        self.send_voice(chat_id, synthesized["audio"], filename=f"anima_{row['id']}.ogg")
+                    except Exception as vexc:
+                        log.warning("Voice fallback to text for #%s: %s", row["id"], vexc)
+                        self.send_text(chat_id, prefix + row["content"])
+                elif mode == "always" and has_tts:
+                    self.send_text(chat_id, prefix + row["content"])
+                    try:
                         synthesized = self.world.tts.synthesize(
                             row["content"],
                             voice_name=being_voice,
@@ -117,6 +235,9 @@ class TelegramBridge:
                         self.send_voice(chat_id, synthesized["audio"], filename=f"anima_{row['id']}.ogg")
                     except Exception as vexc:
                         log.warning("Telegram voice synthesis skipped for #%s: %s", row["id"], vexc)
+                else:
+                    self.send_text(chat_id, prefix + row["content"])
+
                 with self.world.store.tx() as c:
                     c.execute("UPDATE messages SET delivered_telegram = 1 WHERE id = ?", (row["id"],))
                 sent += 1
@@ -141,8 +262,9 @@ class TelegramBridge:
                 self.world.store.kv_set("telegram_offset", offset)
             msg = upd.get("message") or {}
             text = str(msg.get("text") or "").strip()
+            voice_obj = msg.get("voice")
             chat_id = str((msg.get("chat") or {}).get("id") or "")
-            if not text or not chat_id:
+            if not chat_id or (not text and not voice_obj):
                 continue
             # Auto-pair first chat if chat_id is not set yet
             if not allowed_chat:
@@ -153,6 +275,16 @@ class TelegramBridge:
             elif chat_id != allowed_chat:
                 continue
 
+            channel = "telegram"
+            if voice_obj and not text:
+                channel = "telegram_voice"
+                raw_audio = self._download_file(str(voice_obj.get("file_id") or ""))
+                heard = self._transcribe_voice(raw_audio) if raw_audio else ""
+                if heard:
+                    text = f"[Voice message]: {heard}"
+                else:
+                    text = "[Creator sent a voice message, but no speech-to-text backend (mlx_whisper / Gemini / OpenAI key) is configured yet to transcribe it.]"
+
             being_id = "primary"
             if text.startswith("@"):
                 parts = text[1:].split(None, 1)
@@ -162,7 +294,7 @@ class TelegramBridge:
                         being_id = found["id"]
                         text = parts[1].strip()
 
-            res = self.world.handle_creator_input(text, being_id=being_id, channel="telegram", wake_async=True)
+            res = self.world.handle_creator_input(text, being_id=being_id, channel=channel, wake_async=True)
             if res.get("reply"):
                 self.send_text(chat_id, res["reply"])
             handled += 1
