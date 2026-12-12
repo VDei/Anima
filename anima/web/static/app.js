@@ -45,6 +45,9 @@
       settings_title: "Home Settings & Connections",
       enable_web: "Allow web search & reading public pages",
       enable_server_mode: "Server Mode (allow shell commands & test-gated self-code edits)",
+      enable_tts_tg: "Send Chirp 3 HD voice notes in Telegram (free-tier capped)",
+      listen: "▶ Listen",
+      playing: "■ Stop",
       tavily_key: "Tavily API Key (optional; DuckDuckGo works keyless)",
       api_keys_heading: "Provider API Keys (optional, stored locally)",
       telegram_heading: "Telegram Bot (optional)",
@@ -128,6 +131,9 @@
       settings_title: "Налаштування дому та підключення",
       enable_web: "Дозволити пошук і читання публічних веб-сторінок",
       enable_server_mode: "Режим сервера (shell-команди та безпечна самомодифікація коду з перевіркою тестами)",
+      enable_tts_tg: "Надсилати голосові повідомлення Chirp 3 HD у Telegram (в межах безкоштовного ліміту)",
+      listen: "▶ Слухати",
+      playing: "■ Стоп",
       tavily_key: "Ключ Tavily API (необов'язково; DuckDuckGo працює без ключа)",
       api_keys_heading: "API-ключі провайдерів (необов'язково, зберігаються локально)",
       telegram_heading: "Telegram-бот (необов'язково)",
@@ -271,6 +277,8 @@
     $("btn-pause").textContent = homeState?.paused ? t("resume") : t("pause");
   }
 
+  let activeAudio = null;
+
   function renderLetters() {
     const feed = $("chat-feed");
     feed.replaceChildren();
@@ -279,15 +287,50 @@
       feed.appendChild(el("p", { class: "muted", text: t("no_messages") }));
       return;
     }
+    const ttsReady = Boolean(homeState?.tts?.configured);
     for (const m of msgs) {
       const role = m.sender_type === "creator" ? "creator" : (m.sender_type === "system" ? "system" : "being");
       const who = role === "creator" ? t("creator") : (role === "system" ? t("system") : overview.being.name);
       const when = m.created_at ? m.created_at.slice(0, 16).replace("T", " ") : "";
+      const meta = el("div", { class: "msg-meta" }, el("strong", { text: who }), el("span", { text: when }));
+      if (role === "being" && m.id && ttsReady) {
+        const playBtn = el("button", {
+          type: "button",
+          class: "btn small ghost",
+          text: t("listen"),
+          onclick: async () => {
+            if (activeAudio) {
+              activeAudio.pause();
+              activeAudio = null;
+              playBtn.textContent = t("listen");
+              return;
+            }
+            playBtn.disabled = true;
+            try {
+              const audio = new Audio(`/api/tts/${m.id}`);
+              activeAudio = audio;
+              playBtn.textContent = t("playing");
+              audio.addEventListener("ended", () => {
+                activeAudio = null;
+                playBtn.textContent = t("listen");
+              });
+              await audio.play();
+            } catch (err) {
+              activeAudio = null;
+              playBtn.textContent = t("listen");
+              showToast(err.message || "Audio playback failed");
+            } finally {
+              playBtn.disabled = false;
+            }
+          },
+        });
+        meta.appendChild(playBtn);
+      }
       feed.appendChild(
         el(
           "div",
           { class: "msg " + role },
-          el("div", { class: "msg-meta" }, el("strong", { text: who }), el("span", { text: when })),
+          meta,
           el("div", { text: m.content }),
         ),
       );
@@ -789,6 +832,11 @@
   $("btn-settings").addEventListener("click", () => {
     $("set-web-enabled").checked = Boolean(homeState?.web_enabled);
     $("set-server-mode").checked = Boolean(homeState?.server_mode);
+    $("set-tts-tg").checked = Boolean(homeState?.tts?.telegram_voice);
+    const tts = homeState?.tts;
+    $("tts-status-line").textContent = tts?.configured
+      ? `Chirp 3 HD: ${tts.keys_count} key(s) · ${Number(tts.total_remaining_chars).toLocaleString()} free chars left this month (voice: ${tts.voice_default})`
+      : "Chirp 3 HD: no GOOGLE_TTS_API_KEY configured yet";
     $("set-tg-chat").value = homeState?.telegram_chat_id || "";
     $("settings-dialog").showModal();
   });
@@ -803,6 +851,7 @@
     const payload = {
       web_enabled: $("set-web-enabled").checked,
       server_mode: $("set-server-mode").checked,
+      tts_telegram_voice: $("set-tts-tg").checked,
       api_keys: apiKeys,
     };
     const unslothUrl = $("set-unsloth-url").value.trim();

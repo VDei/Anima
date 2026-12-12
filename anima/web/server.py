@@ -17,7 +17,7 @@ from ..core.being import BeingRoom
 from ..core.world import World
 
 STATIC_DIR = Path(__file__).with_name("static")
-CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'"
 
 
 def _make_handler(world: World, telegram: TelegramBridge | None):
@@ -95,8 +95,9 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     "web_enabled": world.config.web_enabled,
                     "server_mode": world.config.server_mode,
                     "jev_configured": bool(world.config.get_typesafe_key()),
+                    "tts": world.tts.status(),
                     "chatgpt": world.router.chatgpt.status(),
-                    "telegram_configured": bool(world.config.telegram_bot_token),
+                    "telegram_configured": bool(world.config.get_telegram_token()),
                     "telegram_chat_id": world.config.telegram_chat_id,
                     "beings": beings,
                     "animals": world.animals.list_animals(),
@@ -109,6 +110,36 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
 
             if path == "/api/chatgpt/status":
                 self._send_json(world.router.chatgpt.status())
+                return
+
+            if path.startswith("/api/tts/"):
+                mid_str = path[len("/api/tts/"):].strip("/")
+                if not mid_str.isdigit():
+                    self._send_json({"error": "Invalid message ID"}, 400)
+                    return
+                row = world.store.query_one(
+                    "SELECT m.id, m.content, b.identity AS sender_identity "
+                    "FROM messages m LEFT JOIN beings b ON b.id = m.sender_id WHERE m.id = ?",
+                    (int(mid_str),),
+                )
+                if not row:
+                    self._send_json({"error": "Message not found"}, 404)
+                    return
+                try:
+                    being_voice = None
+                    if row.get("sender_identity"):
+                        being_voice = json.loads(row["sender_identity"]).get("tts_voice")
+                    res = world.tts.synthesize(
+                        row["content"],
+                        voice_name=being_voice,
+                        audio_encoding="MP3",
+                        cache_id=f"msg_{row['id']}",
+                    )
+                    audio = res["audio"]
+                    self._send_headers(200, "audio/mpeg", len(audio))
+                    self.wfile.write(audio)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 400)
                 return
 
             if path.startswith("/api/beings/"):
@@ -253,6 +284,12 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     changed = True
                 if isinstance(data.get("typesafe_api_key"), str):
                     world.config.typesafe_api_key = data["typesafe_api_key"].strip()
+                    changed = True
+                if "tts_telegram_voice" in data:
+                    world.config.tts_telegram_voice = bool(data["tts_telegram_voice"])
+                    changed = True
+                if isinstance(data.get("tts_voice"), str) and data["tts_voice"].strip():
+                    world.config.tts_voice = data["tts_voice"].strip()
                     changed = True
                 if isinstance(data.get("telegram_bot_token"), str):
                     world.config.telegram_bot_token = data["telegram_bot_token"].strip()

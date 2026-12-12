@@ -18,6 +18,7 @@ from ..memory.recall import MemoryEngine
 from ..providers.base import parse_model_spec
 from ..providers.router import ModelRouter
 from ..store import Store, utc_now
+from ..tts import CHIRP3_VOICES, TTSEngine, normalize_voice_name
 from .being import BeingRoom, create_being_record
 from .episode import run_episode
 
@@ -34,6 +35,7 @@ class World:
         self.memory = MemoryEngine(self.store)
         self.router = ModelRouter(config)
         self.animals = AnimalHouse(self.store, config)
+        self.tts = TTSEngine(self.store, config)
         self._wake_locks: dict[str, threading.Lock] = {}
         self._lock_guard = threading.Lock()
         self._subscribers: list[queue.Queue[dict[str, Any]]] = []
@@ -254,6 +256,40 @@ class World:
                     for b in beings
                 ]
                 return {"ok": True, "command": "/status", "reply": "\n".join(lines)}
+
+            if cmd == "/voice":
+                sub = arg.strip().lower()
+                if sub in ("on", "true", "1"):
+                    self.config.tts_telegram_voice = True
+                    self.config.save()
+                    return {"ok": True, "command": "/voice", "reply": "Telegram voice replies enabled (Chirp 3 HD)."}
+                if sub in ("off", "false", "0"):
+                    self.config.tts_telegram_voice = False
+                    self.config.save()
+                    return {"ok": True, "command": "/voice", "reply": "Telegram voice replies disabled (text only)."}
+                if sub and sub != "status":
+                    chosen = normalize_voice_name(arg, default="")
+                    if not chosen:
+                        return {
+                            "ok": False,
+                            "command": "/voice",
+                            "reply": f"Unknown Chirp 3 HD voice '{arg}'. Available: {', '.join(CHIRP3_VOICES[:12])}…",
+                        }
+                    self.config.tts_voice = chosen
+                    self.config.save()
+                    return {"ok": True, "command": "/voice", "reply": f"Default spoken voice set to `{chosen}` (Chirp 3 HD)."}
+                st = self.tts.status()
+                slot_lines = [f"  - {s['slot']}: {s['used_chars']:,}/{s['cap_chars']:,} chars used" for s in st["slots"]]
+                return {
+                    "ok": True,
+                    "command": "/voice",
+                    "reply": (
+                        f"Voice (Chirp 3 HD): {'ready' if st['configured'] else 'no API key'} | "
+                        f"Telegram voice: {'ON' if st['telegram_voice'] else 'OFF'} | default voice: `{st['voice_default']}`\n"
+                        + ("\n".join(slot_lines) if slot_lines else "  (no keys configured)")
+                        + "\nUsage: `/voice on|off|status|<VoiceName>`"
+                    ),
+                }
 
         # Normal letter to being
         now = utc_now()

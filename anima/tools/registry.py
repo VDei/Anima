@@ -100,8 +100,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             {
                 "section": {
                     "type": "string",
-                    "enum": ["name", "narrative", "voice", "values", "rules", "languages", "voice_anchor"],
-                    "description": "Which aspect of yourself to update.",
+                    "enum": ["name", "narrative", "voice", "tts_voice", "values", "rules", "languages", "voice_anchor"],
+                    "description": "Which aspect of yourself to update (tts_voice chooses your spoken Chirp 3 HD voice name, e.g. Leda, Aoede, Kore, Zephyr).",
                 },
                 "value": {"type": "string", "description": "Your own words for this section (for values/rules, separate items by newlines)."},
             },

@@ -149,6 +149,11 @@ class Config:
     search_provider: str = "duckduckgo"
     tavily_api_key: str = ""
     typesafe_api_key: str = ""
+    google_tts_api_key: str = ""
+    google_tts_api_key_2: str = ""
+    tts_voice: str = "Leda"
+    tts_telegram_voice: bool = True
+    tts_monthly_char_cap_per_key: int = 900_000
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     providers: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -225,6 +230,34 @@ class Config:
                     return vals[var]
         return ""
 
+    def _lookup_env_or_dotenv(self, var: str) -> str:
+        if os.environ.get(var):
+            return os.environ[var].strip()
+        for env_file in (self.home / ".env", Path(__file__).resolve().parent.parent / ".env"):
+            vals = _read_dotenv(env_file)
+            if vals.get(var):
+                return vals[var].strip()
+        return ""
+
+    def get_telegram_token(self) -> str:
+        if self.telegram_bot_token.strip():
+            return self.telegram_bot_token.strip()
+        return self._lookup_env_or_dotenv("TELEGRAM_BOT_TOKEN")
+
+    def get_google_tts_keys(self) -> list[tuple[str, str]]:
+        """Return ordered (slot_label, api_key) pairs for Google Cloud TTS (multi-account rotation)."""
+        candidates: list[tuple[str, str]] = []
+        k1 = self.google_tts_api_key.strip() or self.api_keys.get("google_tts", "").strip() or self._lookup_env_or_dotenv("GOOGLE_TTS_API_KEY")
+        if k1:
+            candidates.append(("key1", k1))
+        k2 = self.google_tts_api_key_2.strip() or self.api_keys.get("google_tts_2", "").strip() or self._lookup_env_or_dotenv("GOOGLE_TTS_API_KEY_2")
+        if k2 and k2 != k1:
+            candidates.append(("key2", k2))
+        k3 = self._lookup_env_or_dotenv("GOOGLE_TTS_API_KEY_3")
+        if k3 and k3 not in (k1, k2):
+            candidates.append(("key3", k3))
+        return candidates
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "default_model": self.default_model,
@@ -245,6 +278,11 @@ class Config:
             "search_provider": self.search_provider,
             "tavily_api_key": self.tavily_api_key,
             "typesafe_api_key": self.typesafe_api_key,
+            "google_tts_api_key": self.google_tts_api_key,
+            "google_tts_api_key_2": self.google_tts_api_key_2,
+            "tts_voice": self.tts_voice,
+            "tts_telegram_voice": self.tts_telegram_voice,
+            "tts_monthly_char_cap_per_key": self.tts_monthly_char_cap_per_key,
             "telegram_bot_token": self.telegram_bot_token,
             "telegram_chat_id": self.telegram_chat_id,
             "providers": self.providers,
@@ -274,6 +312,7 @@ class Config:
                     "max_steps_per_wake", "default_sleep_hours", "dream_every_episodes",
                     "max_beings", "max_animals", "animal_tick_minutes",
                     "web_enabled", "server_mode", "self_repo_path", "search_provider", "tavily_api_key", "typesafe_api_key",
+                    "google_tts_api_key", "google_tts_api_key_2", "tts_voice", "tts_telegram_voice", "tts_monthly_char_cap_per_key",
                     "telegram_bot_token", "telegram_chat_id",
                 ):
                     if key in raw and raw[key] is not None:

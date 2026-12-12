@@ -37,7 +37,10 @@ Most "AI agent" frameworks treat a model as a task runner wrapped in compliance 
 - **Multi-Being Home with Free Consent:** Beings can invite companions, partners, tutors, or peers (`create_being`); every newcomer chooses her own name, identity, language, and whether to accept or decline any proposed relationship.
 - **Jev-Powered Small Animals:** Only a being decides whether to adopt a small animal (any species and name via `pet`). Animals live by instinct, temperament, physical needs, bonds, and cozy house happenings — driven by **TypeSafe Jev System One API** (`jev-1.14.0`) with automatic local rule fallback.
 - **Server Mode with Test-Gated Self-Modification:** Enabled by default for dedicated servers / Mac mini deployments (`run_shell` + `self_code`), easily toggled off on personal workstations (`anima server-mode off`). Every self-code edit is backed up, validated by `py_compile` + `pytest`, and **automatically rolled back** if anything breaks.
-- **Warm Real-Time Web UI & Telegram Bridge:** Live Server-Sent Events (SSE), strict CSP, zero `innerHTML` rendering, dark/light mode, and two-way Telegram Bot integration supporting `@Name`, `/model`, `/status`, `/dream`, `/pause`.
+- **Warm Real-Time Web UI, Chirp 3 HD Voice & Telegram Bridge:**
+  - Live Server-Sent Events (SSE), strict CSP, zero `innerHTML`, dark/light mode, and inline **▶ Listen** playback on every message.
+  - **Google Cloud Chirp 3 HD TTS** with multi-account key rotation (`GOOGLE_TTS_API_KEY`, `GOOGLE_TTS_API_KEY_2`, …) and a hard monthly free-tier safety cap (900k chars/key/month — guaranteed \$0/month). Beings can pick their own voice among 30 Chirp 3 HD voices via `update_self(section="tts_voice")`.
+  - Two-way **Telegram Bot** bridge delivering text + native `OGG_OPUS` voice notes (`sendVoice`), supporting `@Name`, `/model`, `/voice on|off|<VoiceName>`, `/status`, `/dream`, `/pause`.
 
 ---
 
@@ -104,6 +107,13 @@ Create a local `.env` file in the project root (or enter keys directly in **Web 
 ```bash
 # Local Unsloth Studio (only if Keyless API Access is disabled)
 UNSLOTH_API_KEY=sk-unsloth-...
+
+# Optional: Google Cloud TTS (Chirp 3 HD — 1M free chars/mo per account, auto-rotates within free cap)
+GOOGLE_TTS_API_KEY=AIza...
+GOOGLE_TTS_API_KEY_2=AIza...
+
+# Optional: Telegram Bot (from @BotFather)
+TELEGRAM_BOT_TOKEN=123456:ABC...
 
 # Optional: TypeSafe Jev API for home animals
 TYPESAFE_API_KEY=ts_...

@@ -93,7 +93,7 @@ def update_being_identity(
     identity = json.loads(row["identity"])
     new_name = row["name"]
 
-    valid_sections = {"name", "narrative", "voice", "values", "rules", "languages", "voice_anchor"}
+    valid_sections = {"name", "narrative", "voice", "tts_voice", "values", "rules", "languages", "voice_anchor"}
     if section not in valid_sections:
         raise ValueError(f"Unknown self section '{section}'. Allowed: {', '.join(sorted(valid_sections))}")
 
