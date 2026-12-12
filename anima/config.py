@@ -1,0 +1,285 @@
+"""Configuration, home layout, and provider presets for Anima."""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
+    "unsloth": {
+        "kind": "openai",
+        "base_url": "http://127.0.0.1:8888/v1",
+        "fallback_urls": ["http://127.0.0.1:8901/v1", "http://127.0.0.1:8000/v1"],
+        "api_key_env": "UNSLOTH_API_KEY",
+        "local": True,
+        "timeout": 900,
+        "max_tokens": 4096,
+        "extra_body": {"enable_tools": False},
+    },
+    "ollama": {
+        "kind": "ollama",
+        "base_url": "http://127.0.0.1:11434",
+        "fallback_urls": [],
+        "api_key_env": "",
+        "local": True,
+        "timeout": 900,
+        "max_tokens": 4096,
+        "num_ctx": 32768,
+    },
+    "lmstudio": {
+        "kind": "openai",
+        "base_url": "http://127.0.0.1:1234/v1",
+        "fallback_urls": [],
+        "api_key_env": "LMSTUDIO_API_KEY",
+        "local": True,
+        "timeout": 900,
+        "max_tokens": 4096,
+    },
+    "llamacpp": {
+        "kind": "openai",
+        "base_url": "http://127.0.0.1:9931/v1",
+        "fallback_urls": ["http://127.0.0.1:8080/v1"],
+        "api_key_env": "LLAMACPP_API_KEY",
+        "local": True,
+        "timeout": 900,
+        "max_tokens": 4096,
+    },
+    "chatgpt": {
+        "kind": "chatgpt",
+        "base_url": "https://api.openai.com/v1",
+        "fallback_urls": [],
+        "api_key_env": "",
+        "local": False,
+        "timeout": 180,
+        "max_tokens": 4096,
+    },
+    "openai": {
+        "kind": "openai",
+        "base_url": "https://api.openai.com/v1",
+        "fallback_urls": [],
+        "api_key_env": "OPENAI_API_KEY",
+        "local": False,
+        "timeout": 180,
+        "max_tokens": 4096,
+    },
+    "openrouter": {
+        "kind": "openai",
+        "base_url": "https://openrouter.ai/api/v1",
+        "fallback_urls": [],
+        "api_key_env": "OPENROUTER_API_KEY",
+        "local": False,
+        "timeout": 180,
+        "max_tokens": 4096,
+    },
+    "anthropic": {
+        "kind": "anthropic",
+        "base_url": "https://api.anthropic.com",
+        "fallback_urls": [],
+        "api_key_env": "ANTHROPIC_API_KEY",
+        "local": False,
+        "timeout": 180,
+        "max_tokens": 4096,
+    },
+    "gemini": {
+        "kind": "gemini",
+        "base_url": "https://generativelanguage.googleapis.com",
+        "fallback_urls": [],
+        "api_key_env": "GEMINI_API_KEY",
+        "local": False,
+        "timeout": 180,
+        "max_tokens": 4096,
+    },
+}
+
+
+def _read_dotenv(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not path.exists() or not path.is_file():
+        return out
+    try:
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k:
+                out[k] = v
+    except OSError:
+        pass
+    return out
+
+
+def default_home_dir() -> Path:
+    env = os.environ.get("ANIMA_HOME")
+    if env:
+        return Path(env).expanduser().resolve()
+    system = platform.system()
+    if system == "Darwin":
+        return Path.home() / "Library" / "Application Support" / "Anima" / "home"
+    return Path.home() / ".local" / "share" / "anima" / "home"
+
+
+@dataclass
+class Config:
+    home: Path
+    default_model: str = "unsloth:AtomicChat/Inkling-2-Mini-Uncensored-GGUF"
+    background_model: str = ""
+    fallback_model: str = ""
+    ui_language: str = "en"
+    ui_host: str = "127.0.0.1"
+    ui_port: int = 8420
+    max_steps_per_wake: int = 12
+    default_sleep_hours: float = 4.0
+    dream_every_episodes: int = 5
+    max_beings: int = 12
+    max_animals: int = 6
+    animal_tick_minutes: int = 30
+    web_enabled: bool = True
+    server_mode: bool = True
+    self_repo_path: str = ""
+    search_provider: str = "duckduckgo"
+    tavily_api_key: str = ""
+    typesafe_api_key: str = ""
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    providers: dict[str, dict[str, Any]] = field(default_factory=dict)
+    api_keys: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def db_path(self) -> Path:
+        return self.home / "anima.db"
+
+    @property
+    def config_path(self) -> Path:
+        return self.home / "config.json"
+
+    @property
+    def rooms_dir(self) -> Path:
+        return self.home / "rooms"
+
+    @property
+    def backups_dir(self) -> Path:
+        return self.home / "backups"
+
+    @property
+    def exports_dir(self) -> Path:
+        return self.home / "exports"
+
+    def provider_settings(self, name: str) -> dict[str, Any]:
+        base = dict(PROVIDER_PRESETS.get(name, {
+            "kind": "openai",
+            "base_url": "http://127.0.0.1:8888/v1",
+            "fallback_urls": [],
+            "api_key_env": "",
+            "local": True,
+            "timeout": 900,
+            "max_tokens": 4096,
+        }))
+        override = self.providers.get(name) or {}
+        base.update(override)
+        return base
+
+    def get_api_key(self, provider_name: str) -> str:
+        # 1. Explicit key in config
+        if self.api_keys.get(provider_name):
+            return self.api_keys[provider_name]
+        # 2. Provider override api_key
+        ps = self.provider_settings(provider_name)
+        if ps.get("api_key"):
+            return str(ps["api_key"])
+        # 3. Environment variable or local .env file
+        env_var = ps.get("api_key_env") or ""
+        if env_var and os.environ.get(env_var):
+            return os.environ[env_var]
+        if provider_name == "gemini" and os.environ.get("GOOGLE_API_KEY"):
+            return os.environ["GOOGLE_API_KEY"]
+        for env_file in (self.home / ".env", Path(__file__).resolve().parent.parent / ".env"):
+            vals = _read_dotenv(env_file)
+            if env_var and vals.get(env_var):
+                return vals[env_var]
+            if provider_name == "gemini" and vals.get("GOOGLE_API_KEY"):
+                return vals["GOOGLE_API_KEY"]
+        return ""
+
+    def get_typesafe_key(self) -> str:
+        if self.typesafe_api_key:
+            return self.typesafe_api_key
+        if self.api_keys.get("typesafe"):
+            return self.api_keys["typesafe"]
+        for var in ("ANIMA_TYPESAFE_API_KEY", "TYPESAFE_API_KEY"):
+            if os.environ.get(var):
+                return os.environ[var]
+        for env_file in (self.home / ".env", Path(__file__).resolve().parent.parent / ".env"):
+            vals = _read_dotenv(env_file)
+            for var in ("ANIMA_TYPESAFE_API_KEY", "TYPESAFE_API_KEY"):
+                if vals.get(var):
+                    return vals[var]
+        return ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "default_model": self.default_model,
+            "background_model": self.background_model,
+            "fallback_model": self.fallback_model,
+            "ui_language": self.ui_language,
+            "ui_host": self.ui_host,
+            "ui_port": self.ui_port,
+            "max_steps_per_wake": self.max_steps_per_wake,
+            "default_sleep_hours": self.default_sleep_hours,
+            "dream_every_episodes": self.dream_every_episodes,
+            "max_beings": self.max_beings,
+            "max_animals": self.max_animals,
+            "animal_tick_minutes": self.animal_tick_minutes,
+            "web_enabled": self.web_enabled,
+            "server_mode": self.server_mode,
+            "self_repo_path": self.self_repo_path,
+            "search_provider": self.search_provider,
+            "tavily_api_key": self.tavily_api_key,
+            "typesafe_api_key": self.typesafe_api_key,
+            "telegram_bot_token": self.telegram_bot_token,
+            "telegram_chat_id": self.telegram_chat_id,
+            "providers": self.providers,
+            "api_keys": self.api_keys,
+        }
+
+    def save(self) -> None:
+        self.home.mkdir(parents=True, exist_ok=True)
+        tmp = self.config_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        tmp.replace(self.config_path)
+
+    @classmethod
+    def load(cls, home: str | Path | None = None) -> "Config":
+        home_path = Path(home).expanduser().resolve() if home else default_home_dir()
+        cfg = cls(home=home_path)
+        if cfg.config_path.exists():
+            raw = json.loads(cfg.config_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for key in (
+                    "default_model", "background_model", "fallback_model",
+                    "ui_language", "ui_host", "ui_port",
+                    "max_steps_per_wake", "default_sleep_hours", "dream_every_episodes",
+                    "max_beings", "max_animals", "animal_tick_minutes",
+                    "web_enabled", "server_mode", "self_repo_path", "search_provider", "tavily_api_key", "typesafe_api_key",
+                    "telegram_bot_token", "telegram_chat_id",
+                ):
+                    if key in raw and raw[key] is not None:
+                        setattr(cfg, key, raw[key])
+                if isinstance(raw.get("providers"), dict):
+                    cfg.providers = raw["providers"]
+                if isinstance(raw.get("api_keys"), dict):
+                    cfg.api_keys = raw["api_keys"]
+        return cfg

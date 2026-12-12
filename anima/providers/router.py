@@ -1,0 +1,292 @@
+"""Universal ModelRouter: routes calls to any local or cloud backend and discovers local models."""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from ..config import Config
+from .anthropic import complete_anthropic
+from .base import ModelSpec, ProviderError, Reply, parse_model_spec
+from .chatgpt import ChatGPTAuth, complete_chatgpt
+from .gemini import complete_gemini
+from .ollama import complete_ollama, list_ollama_models
+from .openai_compat import complete_openai_compat, list_openai_compat_models
+
+
+class ModelRouter:
+    """Routes completion calls by 'provider:model' and discovers running local servers."""
+
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self.chatgpt = ChatGPTAuth(config.home)
+        self._resolved_urls: dict[str, str] = {}
+        self._cooldowns: dict[str, float] = {}   # model_spec -> monotonic timestamp until retry
+
+    def clear_cooldown(self, model_spec: str | None = None) -> None:
+        if model_spec is None:
+            self._cooldowns.clear()
+        else:
+            self._cooldowns.pop(model_spec, None)
+
+    def _in_cooldown(self, model_spec: str) -> bool:
+        until = self._cooldowns.get(model_spec, 0.0)
+        return time.monotonic() < until
+
+    def _mark_cooldown(self, model_spec: str, exc: ProviderError) -> None:
+        # 429 / quota -> 30 min cooldown; offline / connection failure -> 3 min cooldown
+        seconds = 1800.0 if exc.status == 429 else 180.0
+        self._cooldowns[model_spec] = time.monotonic() + seconds
+
+    def complete_with_failover(
+        self,
+        candidates: list[str],
+        *,
+        system: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        temperature: float = 0.75,
+        max_tokens: int | None = None,
+    ) -> tuple[Reply, str]:
+        """Try ordered model candidates with automatic failover on offline/quota errors.
+
+        Returns (reply, model_spec_actually_used).
+        """
+        ordered = [m.strip() for m in dict.fromkeys(candidates) if m and m.strip()]
+        if not ordered:
+            raise ProviderError("No model configured")
+        if len(ordered) == 1:
+            return self.complete(
+                ordered[0], system=system, messages=messages, tools=tools,
+                temperature=temperature, max_tokens=max_tokens,
+            ), ordered[0]
+
+        # Prefer models not currently in cooldown; if all are in cooldown, try in original order anyway
+        active = [m for m in ordered if not self._in_cooldown(m)]
+        plan = active if active else ordered
+        last_err: ProviderError | None = None
+        for idx, spec in enumerate(plan):
+            is_last = idx == len(plan) - 1
+            try:
+                reply = self.complete(
+                    spec,
+                    system=system,
+                    messages=messages,
+                    tools=tools,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    retries=0 if not is_last else 1,
+                )
+                self._cooldowns.pop(spec, None)
+                return reply, spec
+            except ProviderError as exc:
+                last_err = exc
+                self._mark_cooldown(spec, exc)
+                if is_last:
+                    raise
+        assert last_err is not None
+        raise last_err
+
+    def _resolve_base_url(self, provider: str, settings: dict[str, Any]) -> str:
+        if provider in self._resolved_urls:
+            return self._resolved_urls[provider]
+        primary = str(settings.get("base_url") or "")
+        fallbacks = list(settings.get("fallback_urls") or [])
+        if not settings.get("local") or not fallbacks:
+            return primary
+        api_key = self.config.get_api_key(provider)
+        for url in [primary, *fallbacks]:
+            try:
+                if settings.get("kind") == "ollama":
+                    list_ollama_models(url, timeout=1.5)
+                else:
+                    list_openai_compat_models(url, api_key=api_key, timeout=1.5, local=True)
+                self._resolved_urls[provider] = url
+                return url
+            except ProviderError:
+                continue
+        return primary
+
+    def complete(
+        self,
+        model_spec: str,
+        *,
+        system: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        temperature: float = 0.75,
+        max_tokens: int | None = None,
+        retries: int = 2,
+    ) -> Reply:
+        spec = parse_model_spec(model_spec)
+        settings = self.config.provider_settings(spec.provider)
+        kind = str(settings.get("kind") or "openai")
+        base_url = self._resolve_base_url(spec.provider, settings)
+        api_key = self.config.get_api_key(spec.provider)
+        timeout = float(settings.get("timeout") or 300.0)
+        tokens = int(max_tokens or settings.get("max_tokens") or 4096)
+        tool_list = tools or []
+
+        last_err: ProviderError | None = None
+        for attempt in range(retries + 1):
+            try:
+                if kind == "chatgpt":
+                    return complete_chatgpt(
+                        self.chatgpt,
+                        model=spec.model,
+                        system=system,
+                        messages=messages,
+                        tools=tool_list,
+                        timeout=timeout,
+                    )
+                if kind == "ollama":
+                    return complete_ollama(
+                        base_url=base_url,
+                        model=spec.model,
+                        system=system,
+                        messages=messages,
+                        tools=tool_list,
+                        max_tokens=tokens,
+                        num_ctx=int(settings.get("num_ctx") or 32768),
+                        temperature=temperature,
+                        timeout=timeout,
+                    )
+                if kind == "anthropic":
+                    return complete_anthropic(
+                        base_url=base_url,
+                        model=spec.model,
+                        system=system,
+                        messages=messages,
+                        tools=tool_list,
+                        api_key=api_key,
+                        max_tokens=tokens,
+                        temperature=temperature,
+                        timeout=timeout,
+                    )
+                if kind == "gemini":
+                    return complete_gemini(
+                        base_url=base_url,
+                        model=spec.model,
+                        system=system,
+                        messages=messages,
+                        tools=tool_list,
+                        api_key=api_key,
+                        max_tokens=tokens,
+                        temperature=temperature,
+                        timeout=timeout,
+                    )
+                return complete_openai_compat(
+                    base_url=base_url,
+                    model=spec.model,
+                    system=system,
+                    messages=messages,
+                    tools=tool_list,
+                    api_key=api_key,
+                    max_tokens=tokens,
+                    temperature=temperature,
+                    timeout=timeout,
+                    local=bool(settings.get("local")),
+                    extra_body=settings.get("extra_body"),
+                )
+            except ProviderError as exc:
+                last_err = exc
+                if not exc.retryable or attempt >= retries:
+                    raise
+                time.sleep(min(2.0 * (attempt + 1), 6.0))
+        assert last_err is not None
+        raise last_err
+
+    def discover_local_models(self) -> list[dict[str, Any]]:
+        """Probe local servers (Unsloth, Ollama, LM Studio, llama.cpp) and list available models."""
+        models, _ = self._probe_local()
+        return models
+
+    def _probe_local(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        found: list[dict[str, Any]] = []
+        auth_needed: list[dict[str, Any]] = []
+        for name in ("unsloth", "ollama", "lmstudio", "llamacpp"):
+            settings = self.config.provider_settings(name)
+            api_key = self.config.get_api_key(name)
+            urls = [str(settings.get("base_url") or ""), *list(settings.get("fallback_urls") or [])]
+            for url in urls:
+                if not url:
+                    continue
+                try:
+                    probe_timeout = 6.0 if name == "unsloth" else 2.0
+                    if settings.get("kind") == "ollama":
+                        rows = list_ollama_models(url, timeout=probe_timeout)
+                    else:
+                        rows = list_openai_compat_models(url, api_key=api_key, timeout=probe_timeout, local=True)
+                    self._resolved_urls[name] = url
+                    for row in rows:
+                        found.append({
+                            "spec": f"{name}:{row['id']}",
+                            "provider": name,
+                            "model": row["id"],
+                            "base_url": url,
+                            "loaded": row.get("loaded"),
+                            "context_length": row.get("context_length"),
+                            "local": True,
+                        })
+                    break
+                except ProviderError as exc:
+                    if exc.status in (401, 403):
+                        auth_needed.append({
+                            "provider": name,
+                            "base_url": url,
+                            "status": exc.status,
+                            "hint": (
+                                f"{name} is running at {url} but requires an API key "
+                                f"(set {settings.get('api_key_env') or 'API key'} in Settings, or enable Keyless API Access)."
+                            ),
+                        })
+                        break
+                    continue
+        return found, auth_needed
+
+    def catalog(self) -> dict[str, Any]:
+        """Return discovered local models plus cloud presets with key availability."""
+        local_models, auth_needed = self._probe_local()
+        cgpt_status = self.chatgpt.status()
+        cgpt_models: list[str] = ["chatgpt:gpt-5", "chatgpt:gpt-5-mini", "chatgpt:o4-mini"]
+        if cgpt_status["connected"]:
+            try:
+                live = self.chatgpt.list_models(timeout=5.0)
+                if live:
+                    cgpt_models = [f"chatgpt:{m['id']}" for m in live[:10]]
+            except ProviderError:
+                pass
+        cloud_presets = [
+            {
+                "provider": "chatgpt",
+                "configured": cgpt_status["connected"],
+                "examples": cgpt_models,
+            },
+            {
+                "provider": "anthropic",
+                "configured": bool(self.config.get_api_key("anthropic")),
+                "examples": ["anthropic:claude-sonnet-4-5", "anthropic:claude-opus-4-5"],
+            },
+            {
+                "provider": "gemini",
+                "configured": bool(self.config.get_api_key("gemini")),
+                "examples": ["gemini:gemini-2.5-flash", "gemini:gemini-2.5-pro"],
+            },
+            {
+                "provider": "openai",
+                "configured": bool(self.config.get_api_key("openai")),
+                "examples": ["openai:gpt-4.1", "openai:o4-mini"],
+            },
+            {
+                "provider": "openrouter",
+                "configured": bool(self.config.get_api_key("openrouter")),
+                "examples": ["openrouter:anthropic/claude-sonnet-4.5", "openrouter:qwen/qwen3-32b"],
+            },
+        ]
+        return {
+            "default_model": self.config.default_model,
+            "local": local_models,
+            "auth_required": auth_needed,
+            "chatgpt": cgpt_status,
+            "cloud": cloud_presets,
+        }

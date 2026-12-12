@@ -1,0 +1,169 @@
+"""OpenAI Chat Completions compatible adapter.
+
+Works with Unsloth Studio, LM Studio, llama.cpp server, vLLM, OpenRouter, and OpenAI.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from typing import Any
+
+from .base import ProviderError, Reply, ToolCall, Usage, http_json, safe_json_loads, split_think_tags
+
+
+def _convert_messages(system: str, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if system:
+        out.append({"role": "system", "content": system})
+    for msg in messages:
+        role = msg.get("role", "user")
+        if role == "assistant":
+            entry: dict[str, Any] = {"role": "assistant", "content": msg.get("text") or ""}
+            if msg.get("thinking"):
+                entry["reasoning_content"] = msg["thinking"]
+            tcalls = msg.get("tool_calls") or []
+            if tcalls:
+                entry["tool_calls"] = [
+                    {
+                        "id": tc["id"],
+                        "type": "function",
+                        "function": {
+                            "name": tc["name"],
+                            "arguments": json.dumps(tc.get("arguments") or {}, ensure_ascii=False),
+                        },
+                    }
+                    for tc in tcalls
+                ]
+                if not entry["content"]:
+                    entry["content"] = None
+            out.append(entry)
+        elif role == "tool":
+            out.append({
+                "role": "tool",
+                "tool_call_id": msg.get("tool_call_id", ""),
+                "content": str(msg.get("content", "")),
+            })
+        else:
+            out.append({"role": "user", "content": str(msg.get("text") or msg.get("content") or "")})
+    return out
+
+
+def _convert_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": t["name"],
+                "description": t.get("description", ""),
+                "parameters": t.get("parameters") or {"type": "object", "properties": {}},
+            },
+        }
+        for t in tools
+    ]
+
+
+def complete_openai_compat(
+    *,
+    base_url: str,
+    model: str,
+    system: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    api_key: str = "",
+    max_tokens: int = 4096,
+    temperature: float = 0.75,
+    timeout: float = 300.0,
+    local: bool = False,
+    extra_body: dict[str, Any] | None = None,
+) -> Reply:
+    url = base_url.rstrip("/") + "/chat/completions"
+    headers: dict[str, str] = {}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": _convert_messages(system, messages),
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+    }
+    if tools:
+        payload["tools"] = _convert_tools(tools)
+        payload["tool_choice"] = "auto"
+    if extra_body:
+        payload.update(extra_body)
+
+    data = http_json(url, headers=headers, payload=payload, timeout=timeout, bypass_proxy=local)
+    choices = data.get("choices") or []
+    if not choices:
+        raise ProviderError(f"Empty choices returned by {url}")
+
+    choice = choices[0]
+    msg = choice.get("message") or {}
+    raw_content = msg.get("content") or ""
+    if isinstance(raw_content, list):
+        raw_content = "".join(
+            part.get("text", "") for part in raw_content if isinstance(part, dict)
+        )
+    visible, tag_thinking = split_think_tags(str(raw_content))
+    api_thinking = str(msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+    thinking = "\n\n".join(p for p in (api_thinking, tag_thinking) if p).strip()
+
+    tool_calls: list[ToolCall] = []
+    for tc in msg.get("tool_calls") or []:
+        fn = tc.get("function") or {}
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        tc_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:10]}")
+        args = safe_json_loads(fn.get("arguments"))
+        tool_calls.append(ToolCall(id=tc_id, name=name, arguments=args))
+
+    usage_raw = data.get("usage") or {}
+    usage = Usage(
+        input_tokens=int(usage_raw.get("prompt_tokens") or 0),
+        output_tokens=int(usage_raw.get("completion_tokens") or 0),
+    )
+    return Reply(
+        text=visible.strip(),
+        thinking=thinking,
+        tool_calls=tool_calls,
+        stop_reason=str(choice.get("finish_reason") or "stop"),
+        usage=usage,
+        raw_assistant=msg,
+    )
+
+
+def list_openai_compat_models(
+    base_url: str,
+    *,
+    api_key: str = "",
+    timeout: float = 2.5,
+    local: bool = True,
+) -> list[dict[str, Any]]:
+    url = base_url.rstrip("/") + "/models"
+    headers: dict[str, str] = {}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    data = http_json(url, method="GET", headers=headers, timeout=timeout, bypass_proxy=local)
+    rows = data.get("data") or []
+    models: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        mid = str(row.get("id") or "").strip()
+        if not mid or row.get("task"):
+            continue
+        loaded = row.get("loaded")
+        if loaded is None and isinstance(row.get("status"), dict):
+            loaded = row["status"].get("value") == "loaded"
+        ctx = row.get("context_length") or row.get("max_model_len")
+        if ctx is None and isinstance(row.get("meta"), dict):
+            ctx = row["meta"].get("n_ctx")
+        models.append({
+            "id": mid,
+            "loaded": bool(loaded) if isinstance(loaded, bool) else None,
+            "context_length": int(ctx) if isinstance(ctx, int) and ctx > 0 else None,
+        })
+    return models

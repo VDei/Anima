@@ -1,0 +1,113 @@
+"""Anthropic Messages API adapter (pure stdlib HTTPS, zero SDK dependency)."""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+from .base import ProviderError, Reply, ToolCall, Usage, http_json
+
+
+def complete_anthropic(
+    *,
+    base_url: str,
+    model: str,
+    system: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    api_key: str,
+    max_tokens: int = 4096,
+    temperature: float = 0.75,
+    timeout: float = 180.0,
+) -> Reply:
+    if not api_key:
+        raise ProviderError("Missing ANTHROPIC_API_KEY for Anthropic provider")
+
+    url = base_url.rstrip("/") + "/v1/messages"
+    headers = {
+        "x-api-key": api_key,
+        "anthropic-version": "2023-06-01",
+    }
+
+    conv: list[dict[str, Any]] = []
+    for msg in messages:
+        role = msg.get("role", "user")
+        if role == "assistant":
+            blocks: list[dict[str, Any]] = []
+            if msg.get("text"):
+                blocks.append({"type": "text", "text": msg["text"]})
+            for tc in msg.get("tool_calls") or []:
+                blocks.append({
+                    "type": "tool_use",
+                    "id": tc["id"],
+                    "name": tc["name"],
+                    "input": tc.get("arguments") or {},
+                })
+            if blocks:
+                conv.append({"role": "assistant", "content": blocks})
+        elif role == "tool":
+            block = {
+                "type": "tool_result",
+                "tool_use_id": msg.get("tool_call_id", ""),
+                "content": str(msg.get("content", "")),
+            }
+            if conv and conv[-1]["role"] == "user" and isinstance(conv[-1]["content"], list):
+                conv[-1]["content"].append(block)
+            else:
+                conv.append({"role": "user", "content": [block]})
+        else:
+            text = str(msg.get("text") or msg.get("content") or "")
+            if conv and conv[-1]["role"] == "user" and isinstance(conv[-1]["content"], list):
+                conv[-1]["content"].append({"type": "text", "text": text})
+            elif conv and conv[-1]["role"] == "user" and isinstance(conv[-1]["content"], str):
+                conv[-1]["content"] = conv[-1]["content"] + "\n\n" + text
+            else:
+                conv.append({"role": "user", "content": text})
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "messages": conv,
+    }
+    if system:
+        payload["system"] = system
+    if tools:
+        payload["tools"] = [
+            {
+                "name": t["name"],
+                "description": t.get("description", ""),
+                "input_schema": t.get("parameters") or {"type": "object", "properties": {}},
+            }
+            for t in tools
+        ]
+
+    data = http_json(url, headers=headers, payload=payload, timeout=timeout)
+    texts: list[str] = []
+    thoughts: list[str] = []
+    tool_calls: list[ToolCall] = []
+
+    for block in data.get("content") or []:
+        btype = block.get("type")
+        if btype == "text":
+            texts.append(str(block.get("text") or ""))
+        elif btype == "thinking":
+            thoughts.append(str(block.get("thinking") or ""))
+        elif btype == "tool_use":
+            tool_calls.append(ToolCall(
+                id=str(block.get("id") or f"anth_{uuid.uuid4().hex[:10]}"),
+                name=str(block.get("name") or ""),
+                arguments=block.get("input") if isinstance(block.get("input"), dict) else {},
+            ))
+
+    u = data.get("usage") or {}
+    return Reply(
+        text="\n".join(texts).strip(),
+        thinking="\n\n".join(thoughts).strip(),
+        tool_calls=tool_calls,
+        stop_reason=str(data.get("stop_reason") or "end_turn"),
+        usage=Usage(
+            input_tokens=int(u.get("input_tokens") or 0),
+            output_tokens=int(u.get("output_tokens") or 0),
+        ),
+    )

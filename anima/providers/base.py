@@ -1,0 +1,169 @@
+"""Shared data structures and helpers for model providers."""
+
+from __future__ import annotations
+
+import json
+import re
+import ssl
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any
+
+
+class ProviderError(RuntimeError):
+    """Raised when a model provider call fails."""
+
+    def __init__(self, message: str, *, retryable: bool = False, status: int | None = None) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+        self.status = status
+
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass
+class Usage:
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+
+@dataclass
+class Reply:
+    text: str = ""
+    thinking: str = ""
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    stop_reason: str = "stop"
+    usage: Usage = field(default_factory=Usage)
+    raw_assistant: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    provider: str
+    model: str
+
+    @property
+    def full(self) -> str:
+        return f"{self.provider}:{self.model}"
+
+
+def parse_model_spec(spec: str) -> ModelSpec:
+    """Parse 'provider:model' into ModelSpec. Defaults to 'unsloth' if no prefix."""
+    cleaned = spec.strip()
+    if not cleaned:
+        raise ValueError("Model specification cannot be empty")
+    if ":" in cleaned:
+        prov, model = cleaned.split(":", 1)
+        prov = prov.strip().lower()
+        model = model.strip()
+        if prov and model:
+            return ModelSpec(provider=prov, model=model)
+    # Infer provider for common bare cloud model names
+    lower = cleaned.lower()
+    if lower.startswith("claude-"):
+        return ModelSpec(provider="anthropic", model=cleaned)
+    if lower.startswith("gemini-"):
+        return ModelSpec(provider="gemini", model=cleaned)
+    if lower.startswith(("gpt-", "o1-", "o3-", "o4-")):
+        return ModelSpec(provider="openai", model=cleaned)
+    return ModelSpec(provider="unsloth", model=cleaned)
+
+
+_THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
+
+
+def split_think_tags(text: str) -> tuple[str, str]:
+    """Extract <think>...</think> blocks into (visible_text, thinking_text)."""
+    if not text or "<think>" not in text.lower():
+        return text, ""
+    thoughts: list[str] = []
+
+    def _collect(match: re.Match[str]) -> str:
+        chunk = match.group(1).strip()
+        if chunk:
+            thoughts.append(chunk)
+        return ""
+
+    visible = _THINK_RE.sub(_collect, text).strip()
+    # Handle unclosed <think> tag (e.g. truncated generation)
+    lower = visible.lower()
+    idx = lower.find("<think>")
+    if idx != -1:
+        thoughts.append(visible[idx + 7:].strip())
+        visible = visible[:idx].strip()
+    return visible, "\n\n".join(thoughts)
+
+
+def safe_json_loads(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {"value": parsed}
+    except json.JSONDecodeError:
+        return {"_raw_invalid_json": raw}
+
+
+def http_json(
+    url: str,
+    *,
+    method: str = "POST",
+    headers: dict[str, str] | None = None,
+    payload: dict[str, Any] | None = None,
+    timeout: float = 180.0,
+    bypass_proxy: bool = False,
+) -> dict[str, Any]:
+    """Perform a JSON HTTP/HTTPS request using pure stdlib."""
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    req_headers = {"Accept": "application/json"}
+    if body is not None:
+        req_headers["Content-Type"] = "application/json"
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
+
+    handlers: list[Any] = []
+    if bypass_proxy:
+        handlers.append(urllib.request.ProxyHandler({}))
+    if url.startswith("https://"):
+        ctx = ssl.create_default_context()
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
+    opener = urllib.request.build_opener(*handlers)
+
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read(4096).decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+        retryable = exc.code in {408, 409, 425, 429, 500, 502, 503, 504, 529}
+        raise ProviderError(
+            f"HTTP {exc.code} from {url}: {err_body or exc.reason}",
+            retryable=retryable,
+            status=exc.code,
+        ) from None
+    except urllib.error.URLError as exc:
+        raise ProviderError(f"Connection failed ({url}): {exc.reason}", retryable=True) from None
+    except TimeoutError:
+        raise ProviderError(f"Request timed out ({url})", retryable=True) from None
+    except OSError as exc:
+        raise ProviderError(f"Network error ({url}): {exc}", retryable=True) from None
+
+    try:
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError as exc:
+        raise ProviderError(f"Invalid JSON from {url}: {exc}") from None
+    if not isinstance(data, dict):
+        return {"data": data}
+    return data

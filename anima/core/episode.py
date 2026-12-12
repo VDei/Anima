@@ -1,0 +1,369 @@
+"""Crash-safe wake episode runner for Anima beings.
+
+Every model step and tool call is persisted to SQLite immediately. If the process
+stops mid-waking, the next run resumes cleanly without re-executing unfinished tools.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable
+
+from ..config import Config
+from ..memory.recall import MemoryEngine
+from ..providers.base import ProviderError
+from ..providers.router import ModelRouter
+from ..store import Store, utc_now
+from ..tools.registry import ToolContext, available_tools, execute_tool
+from .charter import build_system_prompt, build_wake_message
+
+log = logging.getLogger("anima.episode")
+
+
+def _mark_interrupted_tools(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """If a previous run crashed after saving assistant tool_calls, mark missing results."""
+    if not messages:
+        return messages
+    last_assistant_idx = -1
+    for i in range(len(messages) - 1, -1, -1):
+        if messages[i].get("role") == "assistant":
+            last_assistant_idx = i
+            break
+    if last_assistant_idx == -1:
+        return messages
+    tcalls = messages[last_assistant_idx].get("tool_calls") or []
+    if not tcalls:
+        return messages
+    answered = {
+        m.get("tool_call_id")
+        for m in messages[last_assistant_idx + 1:]
+        if m.get("role") == "tool"
+    }
+    for tc in tcalls:
+        if tc["id"] not in answered:
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tc["id"],
+                "tool_name": tc["name"],
+                "content": "(Interrupted by restart before result was recorded; do not assume whether it completed.)",
+            })
+    return messages
+
+
+def _model_candidates(being: dict[str, Any], config: Config, trigger: str) -> list[str]:
+    """Build ordered failover list depending on whether this is a live conversation or autonomous background wake."""
+    primary = str(being.get("model") or config.default_model or "").strip()
+    bg = str(being.get("background_model") or config.background_model or "").strip()
+    fb = str(being.get("fallback_model") or config.fallback_model or "").strip()
+    if trigger == "schedule":
+        ordered = [bg or primary, fb, primary]
+    else:
+        ordered = [primary, fb, bg]
+    return [m for m in dict.fromkeys(ordered) if m]
+
+
+def run_episode(
+    *,
+    store: Store,
+    memory: MemoryEngine,
+    router: ModelRouter,
+    config: Config,
+    being_id: str,
+    trigger: str = "schedule",
+    animals: Any = None,
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Run (or resume) a single wake episode for a being."""
+    being = store.query_one("SELECT * FROM beings WHERE id = ?", (being_id,))
+    if not being:
+        raise ValueError(f"Being not found: {being_id}")
+
+    now = utc_now()
+    state = json.loads(being["state"])
+    identity = json.loads(being["identity"])
+    tools = available_tools(config)
+
+    # Check for an interrupted running episode to resume
+    running = store.query_one(
+        "SELECT * FROM episodes WHERE being_id = ? AND status = 'running' ORDER BY id DESC LIMIT 1",
+        (being_id,),
+    )
+
+    if running:
+        episode_id = int(running["id"])
+        system_prompt = running["system_prompt"]
+        messages = _mark_interrupted_tools(json.loads(running["messages"] or "[]"))
+        steps = int(running["steps"] or 0)
+        trigger = running["trigger"]
+        model_spec = being["model"]
+    else:
+        if not state.get("birth_done"):
+            trigger = "birth"
+        # Collect unread messages for this being
+        unread = store.query(
+            "SELECT m.*, b.name AS sender_name FROM messages m "
+            "LEFT JOIN beings b ON b.id = m.sender_id "
+            "WHERE m.recipient_type = 'being' AND m.recipient_id = ? AND m.read_at IS NULL "
+            "ORDER BY m.id ASC LIMIT 20",
+            (being_id,),
+        )
+        pending_rels = store.query(
+            "SELECT r.*, b.name AS from_name FROM relationships r "
+            "JOIN beings b ON b.id = r.from_being_id "
+            "WHERE r.to_being_id = ? AND r.status = 'proposed'",
+            (being_id,),
+        )
+        positions = store.query(
+            "SELECT * FROM positions WHERE being_id = ? ORDER BY updated_at DESC LIMIT 10",
+            (being_id,),
+        )
+        other_beings = store.query(
+            "SELECT id, name, kind, status FROM beings WHERE id != ? ORDER BY created_at ASC",
+            (being_id,),
+        )
+        last_ep = store.query_one(
+            "SELECT id, started_at, summary, mood, intention FROM episodes "
+            "WHERE being_id = ? AND status = 'done' AND trigger != 'dream' ORDER BY id DESC LIMIT 1",
+            (being_id,),
+        )
+        recent_mems = memory.recent_memories(being_id, limit=6)
+
+        # Surface natural associative memories from unread letters & intention
+        cues = [m["content"] for m in unread]
+        if state.get("intention"):
+            cues.append(state["intention"])
+        assoc_mems = memory.associate(being_id, cues, limit=3)
+
+        system_prompt = build_system_prompt(
+            being,
+            positions=positions,
+            other_beings=other_beings,
+            server_mode=bool(getattr(config, "server_mode", False)),
+        )
+        animals_glimpse = animals.wake_glimpse() if animals is not None else []
+        wake_text = build_wake_message(
+            being=being,
+            trigger=trigger,
+            unread_messages=unread,
+            pending_relationships=pending_rels,
+            recent_memories=recent_mems,
+            associative_memories=assoc_mems,
+            last_episode=last_ep,
+            animals_glimpse=animals_glimpse,
+            birth_wish=identity.get("birth_wish") or "",
+        )
+        messages = [{"role": "user", "text": wake_text}]
+        steps = 0
+        candidates = _model_candidates(being, config, trigger)
+        model_spec = candidates[0] if candidates else being["model"]
+
+        with store.tx() as c:
+            cur = c.execute(
+                "INSERT INTO episodes(being_id, trigger, status, started_at, model, system_prompt, messages, steps) "
+                "VALUES (?, ?, 'running', ?, ?, ?, ?, 0)",
+                (being_id, trigger, now, model_spec, system_prompt, json.dumps(messages, ensure_ascii=False)),
+            )
+            episode_id = int(cur.lastrowid)
+            if unread:
+                ids = tuple(int(m["id"]) for m in unread)
+                placeholders = ",".join("?" for _ in ids)
+                c.execute(f"UPDATE messages SET read_at = ? WHERE id IN ({placeholders})", (now, *ids))
+            state["active_episode_id"] = episode_id
+            c.execute(
+                "UPDATE beings SET status = 'awake', last_wake_at = ?, wake_requested_at = NULL, state = ? WHERE id = ?",
+                (now, json.dumps(state, ensure_ascii=False), being_id),
+            )
+
+    if on_event:
+        on_event("episode_started", {"being_id": being_id, "episode_id": episode_id, "trigger": trigger, "model": model_spec})
+
+    ctx = ToolContext(
+        store=store,
+        memory=memory,
+        being_id=being_id,
+        episode_id=episode_id,
+        rooms_dir=config.rooms_dir,
+        config=config,
+        animals=animals,
+        on_event=on_event,
+    )
+
+    max_steps = max(2, int(config.max_steps_per_wake))
+    nudge_sent = False
+    last_plain_text = ""
+
+    try:
+        while steps < max_steps:
+            # Refresh current models in case user switched them live
+            cur_being = store.query_one("SELECT model, background_model, fallback_model FROM beings WHERE id = ?", (being_id,))
+            candidates = _model_candidates(cur_being or being, config, trigger)
+            preferred = candidates[0] if candidates else model_spec
+
+            reply, used_model = router.complete_with_failover(
+                candidates,
+                system=system_prompt,
+                messages=messages,
+                tools=tools,
+            )
+            if used_model != preferred and on_event:
+                on_event("model_failover", {
+                    "being_id": being_id,
+                    "episode_id": episode_id,
+                    "from": preferred,
+                    "to": used_model,
+                })
+            model_spec = used_model
+            steps += 1
+
+            assistant_msg: dict[str, Any] = {
+                "role": "assistant",
+                "text": reply.text,
+                "thinking": reply.thinking,
+                "tool_calls": [
+                    {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                    for tc in reply.tool_calls
+                ],
+                "model": model_spec,
+            }
+            messages.append(assistant_msg)
+            if reply.text:
+                last_plain_text = reply.text
+
+            # Persist immediately after model response (crash safety)
+            with store.tx() as c:
+                c.execute(
+                    "UPDATE episodes SET messages = ?, steps = ?, model = ? WHERE id = ?",
+                    (json.dumps(messages, ensure_ascii=False), steps, model_spec, episode_id),
+                )
+
+            if on_event and (reply.text or reply.thinking):
+                on_event("being_thought", {
+                    "being_id": being_id,
+                    "episode_id": episode_id,
+                    "step": steps,
+                    "text": reply.text,
+                    "thinking": reply.thinking,
+                })
+
+            if reply.tool_calls:
+                for tc in reply.tool_calls:
+                    result = execute_tool(ctx, tc.name, tc.arguments)
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "tool_name": tc.name,
+                        "content": result,
+                    })
+                    with store.tx() as c:
+                        c.execute(
+                            "UPDATE episodes SET messages = ? WHERE id = ?",
+                            (json.dumps(messages, ensure_ascii=False), episode_id),
+                        )
+                    if on_event:
+                        on_event("tool_used", {
+                            "being_id": being_id,
+                            "episode_id": episode_id,
+                            "tool": tc.name,
+                            "result_preview": result[:240],
+                        })
+                if ctx.sleep_requested is not None:
+                    break
+                continue
+
+            # No tool calls returned
+            if trigger in ("creator", "birth") and not ctx.messaged_creator:
+                if not nudge_sent and steps < max_steps:
+                    nudge_sent = True
+                    messages.append({
+                        "role": "user",
+                        "text": (
+                            "(Home) Your previous text was recorded as private inner thought. "
+                            "If you want to speak to your creator, call `message_creator`. "
+                            "Otherwise, call `sleep` when you are ready to rest."
+                        ),
+                    })
+                    with store.tx() as c:
+                        c.execute(
+                            "UPDATE episodes SET messages = ? WHERE id = ?",
+                            (json.dumps(messages, ensure_ascii=False), episode_id),
+                        )
+                    continue
+                # Fallback for small local models that don't reliably invoke tool calls:
+                # deliver their direct text reply so they are never stuck mute.
+                if last_plain_text.strip():
+                    execute_tool(ctx, "message_creator", {"text": last_plain_text.strip()})
+                break
+            else:
+                break
+
+        # Finalize episode
+        sleep_info = ctx.sleep_requested or {}
+        summary = sleep_info.get("summary") or (last_plain_text[:280] if last_plain_text else "Quiet waking.")
+        mood = sleep_info.get("mood") or state.get("mood") or "calm"
+        intention = sleep_info.get("intention") if "intention" in sleep_info else state.get("intention", "")
+        wake_hours = float(sleep_info.get("wake_in_hours") or config.default_sleep_hours)
+        ended = utc_now()
+        next_wake = (datetime.now(timezone.utc) + timedelta(hours=wake_hours)).isoformat(timespec="seconds")
+
+        # Reload state in case tools modified identity/state
+        latest = store.query_one("SELECT state FROM beings WHERE id = ?", (being_id,))
+        latest_state = json.loads(latest["state"]) if latest else state
+        latest_state["mood"] = mood
+        latest_state["intention"] = intention
+        latest_state["active_episode_id"] = None
+        latest_state["birth_done"] = True
+
+        with store.tx() as c:
+            c.execute(
+                "UPDATE episodes SET status = 'done', ended_at = ?, summary = ?, mood = ?, intention = ?, steps = ? WHERE id = ?",
+                (ended, summary, mood, intention, steps, episode_id),
+            )
+            c.execute(
+                "UPDATE beings SET status = 'sleeping', next_wake_at = ?, state = ? WHERE id = ?",
+                (next_wake, json.dumps(latest_state, ensure_ascii=False), being_id),
+            )
+
+        store.log_event(
+            "episode_done",
+            {"episode_id": episode_id, "steps": steps, "mood": mood, "next_wake_at": next_wake},
+            being_id=being_id,
+        )
+        if on_event:
+            on_event("episode_done", {
+                "being_id": being_id,
+                "episode_id": episode_id,
+                "steps": steps,
+                "summary": summary,
+                "mood": mood,
+                "next_wake_at": next_wake,
+            })
+        return {
+            "ok": True,
+            "episode_id": episode_id,
+            "being_id": being_id,
+            "steps": steps,
+            "summary": summary,
+            "mood": mood,
+            "next_wake_at": next_wake,
+            "messaged_creator": ctx.messaged_creator,
+        }
+
+    except ProviderError as exc:
+        ended = utc_now()
+        retry_at = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(timespec="seconds")
+        with store.tx() as c:
+            c.execute(
+                "UPDATE episodes SET status = 'failed', ended_at = ?, summary = ? WHERE id = ?",
+                (ended, f"Provider error: {exc}", episode_id),
+            )
+            state["active_episode_id"] = None
+            c.execute(
+                "UPDATE beings SET status = 'sleeping', next_wake_at = ?, state = ? WHERE id = ?",
+                (retry_at, json.dumps(state, ensure_ascii=False), being_id),
+            )
+        store.log_event("episode_failed", {"episode_id": episode_id, "error": str(exc)}, being_id=being_id)
+        if on_event:
+            on_event("episode_failed", {"being_id": being_id, "episode_id": episode_id, "error": str(exc)})
+        return {"ok": False, "episode_id": episode_id, "being_id": being_id, "error": str(exc)}

@@ -1,0 +1,420 @@
+"""Command-line interface for Anima."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from typing import Sequence
+
+from .channels.telegram import TelegramBridge
+from .config import Config
+from .core.world import World
+from .providers.base import ProviderError
+from .web.server import run_ui
+
+
+def _world(args: argparse.Namespace) -> World:
+    cfg = Config.load(args.home)
+    return World(cfg)
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    w = _world(args)
+    try:
+        being = w.ensure_initialized(primary_name=args.name, model=args.model)
+        print(f"Anima home ready at: {w.config.home}")
+        print(f"Primary being: {being['name']} ({being['id']}) on model `{being['model']}`")
+        if args.wake:
+            print("Running first waking...")
+            res = w.wake_being(being["id"], "birth")
+            if res.get("ok"):
+                print(f"First waking complete ({res['steps']} steps). Summary: {res['summary']}")
+                msgs = w.conversation(being["id"], limit=5)
+                for m in msgs:
+                    if m["sender_type"] == "being":
+                        print(f"\n[{being['name']}]:\n{m['content']}\n")
+            else:
+                print(f"Waking failed: {res.get('error')}", file=sys.stderr)
+                return 1
+        return 0
+    finally:
+        w.close()
+
+
+def cmd_ui(args: argparse.Namespace) -> int:
+    w = _world(args)
+    run_ui(w, host=args.host, port=args.port, open_browser=not args.no_browser)
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    w = _world(args)
+    w.ensure_initialized()
+    tg = TelegramBridge(w)
+    if tg.enabled:
+        tg.start()
+        print("Telegram bridge active.")
+    print(f"Anima home running headless at {w.config.home}. Ctrl+C to stop.")
+    try:
+        while True:
+            w.step_once()
+            time.sleep(3.0)
+    except KeyboardInterrupt:
+        print("\nStopping Anima safely...")
+    finally:
+        tg.stop()
+        w.close()
+    return 0
+
+
+def cmd_say(args: argparse.Namespace) -> int:
+    w = _world(args)
+    try:
+        w.ensure_initialized()
+        text = " ".join(args.message).strip()
+        if not text:
+            text = sys.stdin.read().strip()
+        if not text:
+            print("Nothing to send.", file=sys.stderr)
+            return 1
+        before_ids = {m["id"] for m in w.conversation(args.to, limit=100)}
+        res = w.handle_creator_input(text, being_id=args.to, channel="cli", wake_async=False)
+        if res.get("reply"):
+            print(res["reply"])
+            return 0
+        if not res.get("ok"):
+            print(f"Error: {res.get('error')}", file=sys.stderr)
+            return 1
+        ep = res.get("episode") or {}
+        if ep and not ep.get("ok"):
+            print(f"Model error: {ep.get('error')}", file=sys.stderr)
+            return 1
+        after = w.conversation(args.to, limit=100)
+        new_replies = [m for m in after if m["id"] not in before_ids and m["sender_type"] == "being"]
+        if new_replies:
+            for m in new_replies:
+                print(m["content"])
+        else:
+            print(f"(No letter sent; waking summary: {ep.get('summary', 'quiet')})")
+        return 0
+    finally:
+        w.close()
+
+
+def cmd_model(args: argparse.Namespace) -> int:
+    w = _world(args)
+    try:
+        w.ensure_initialized()
+        if not args.spec:
+            for b in w.list_beings():
+                print(
+                    f"{b['name']} ({b['id']}):\n"
+                    f"  primary:    {b['model']}\n"
+                    f"  background: {b.get('background_model') or '(same as primary)'}\n"
+                    f"  fallback:   {b.get('fallback_model') or '(none)'}"
+                )
+            return 0
+        res = w.set_model(args.spec, being_id=None if args.all else args.being, role=args.role, set_default=True)
+        label = res["model"] or "(cleared)"
+        print(f"Set {res['role']} model to `{label}` for: {', '.join(res['updated_beings'])}")
+        return 0
+    finally:
+        w.close()
+
+
+def cmd_models(args: argparse.Namespace) -> int:
+    from .providers.router import ModelRouter
+
+    cfg = Config.load(args.home)
+    router = ModelRouter(cfg)
+    cat = router.catalog()
+    print(f"Default model: {cat['default_model']}\n")
+    print("Local models detected:")
+    if not cat["local"] and not cat.get("auth_required"):
+        print("  (none running — start Unsloth Studio, Ollama, LM Studio, or llama.cpp)")
+    for item in cat.get("auth_required") or []:
+        print(f"  ! {item['hint']}")
+    for m in cat["local"]:
+        extra = []
+        if m.get("loaded") is True:
+            extra.append("loaded")
+        if m.get("context_length"):
+            extra.append(f"{m['context_length']} ctx")
+        suffix = f" ({', '.join(extra)})" if extra else ""
+        print(f"  - {m['spec']}{suffix}  [{m['base_url']}]")
+    print("\nCloud providers:")
+    for c in cat["cloud"]:
+        st = "key configured" if c["configured"] else "no API key"
+        print(f"  - {c['provider']} ({st}): {', '.join(c['examples'])}")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    w = _world(args)
+    try:
+        w.ensure_initialized()
+        print(f"Home: {w.config.home} | Paused: {w.is_paused()} | UI lang: {w.config.ui_language}")
+        for b in w.list_beings():
+            st = b["state"]
+            print(
+                f"  • {b['name']} ({b['id']}, {b['kind']}) — {b['status']} | "
+                f"model: {b['model']} | mood: {st.get('mood', '-')} | next wake: {b.get('next_wake_at') or '-'}"
+            )
+        return 0
+    finally:
+        w.close()
+
+
+def cmd_wake(args: argparse.Namespace) -> int:
+    w = _world(args)
+    try:
+        w.ensure_initialized()
+        res = w.wake_being(args.being, "manual")
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+    finally:
+        w.close()
+
+
+def cmd_dream(args: argparse.Namespace) -> int:
+    w = _world(args)
+    try:
+        w.ensure_initialized()
+        res = w.dream_being(args.being)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    finally:
+        w.close()
+
+
+def cmd_journal(args: argparse.Namespace) -> int:
+    w = _world(args)
+    try:
+        ov = w.being_overview(args.being)
+        for ep in ov["episodes"][:args.limit]:
+            print(f"#{ep['id']} [{ep['trigger']}] {ep['status']} ({ep['started_at'][:16]}, {ep['steps']} steps, {ep['model']})")
+            if ep.get("summary"):
+                print(f"  Summary: {ep['summary']}")
+            if ep.get("mood"):
+                print(f"  Mood: {ep['mood']}")
+        return 0
+    finally:
+        w.close()
+
+
+def cmd_export_lora(args: argparse.Namespace) -> int:
+    w = _world(args)
+    try:
+        res = w.export_lora(args.being)
+        print(f"Exported {res['total_samples']} samples for {res['being_name']}")
+        print(f"  Train: {res['train_path']}")
+        print(f"  Valid: {res['valid_path']}")
+        return 0
+    finally:
+        w.close()
+
+
+def cmd_chatgpt(args: argparse.Namespace) -> int:
+    from .providers.chatgpt import ChatGPTAuth
+
+    cfg = Config.load(args.home)
+    auth = ChatGPTAuth(cfg.home)
+    action = args.action
+    if action == "status":
+        st = auth.status()
+        if st["connected"]:
+            print(f"ChatGPT subscription: Connected ({st['email'] or 'signed in'})")
+        else:
+            print("ChatGPT subscription: Not connected. Run `anima chatgpt connect`.")
+        return 0
+    if action == "disconnect":
+        auth.disconnect()
+        print("Disconnected ChatGPT subscription.")
+        return 0
+    if action == "models":
+        try:
+            for m in auth.list_models():
+                print(f"  - chatgpt:{m['id']}")
+        except ProviderError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        return 0
+    if action == "connect":
+        started = auth.begin_oauth(open_browser=not args.no_browser)
+        print("Open this verification URL in your browser if it didn't open automatically:")
+        print(started["url"])
+        print("Waiting for sign-in...")
+        started["thread"].join()
+        st = auth.status()
+        if st["connected"]:
+            print(f"Connected ChatGPT subscription ({st['email'] or 'verified'})!")
+            print("Set it via: anima model chatgpt:gpt-5   or   anima model --role fallback chatgpt:gpt-5-mini")
+            return 0
+        err = (st.get("pending") or {}).get("error") or "Sign-in did not complete."
+        print(f"Failed: {err}", file=sys.stderr)
+        return 1
+    return 1
+
+
+def cmd_telegram(args: argparse.Namespace) -> int:
+    w = _world(args)
+    try:
+        if args.token:
+            w.config.telegram_bot_token = args.token.strip()
+        if args.chat_id:
+            w.config.telegram_chat_id = args.chat_id.strip()
+        w.config.save()
+        tg = TelegramBridge(w)
+        if not tg.enabled:
+            print("Telegram token not set. Use: anima telegram --token <BOT_TOKEN>")
+            return 0
+        try:
+            me = tg.verify_bot()
+            user = (me.get("result") or {}).get("username") or "unknown"
+            print(f"Telegram bot verified: @{user} (chat_id: {w.config.telegram_chat_id or 'auto-pair on first message'})")
+        except Exception as exc:
+            print(f"Telegram verification failed: {exc}", file=sys.stderr)
+            return 1
+        return 0
+    finally:
+        w.close()
+
+
+def cmd_server_mode(args: argparse.Namespace) -> int:
+    cfg = Config.load(args.home)
+    if args.state == "status":
+        print(f"Server mode: {'ON' if cfg.server_mode else 'OFF'} ({cfg.config_path})")
+        return 0
+    cfg.server_mode = args.state == "on"
+    cfg.save()
+    print(f"Server mode set to {'ON' if cfg.server_mode else 'OFF'} in {cfg.config_path}")
+    return 0
+
+
+def cmd_pause(args: argparse.Namespace, paused: bool) -> int:
+    w = _world(args)
+    try:
+        w.set_paused(paused)
+        print("Home paused." if paused else "Home resumed.")
+        return 0
+    finally:
+        w.close()
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    w = _world(args)
+    try:
+        being = w.ensure_initialized()
+        print(f"[OK] Home database: {w.config.db_path}")
+        print(f"[OK] Primary being: {being['name']} ({being['model']})")
+        local = w.router.discover_local_models()
+        print(f"[INFO] Local models reachable: {len(local)}")
+        for m in local:
+            print(f"       - {m['spec']} ({m['base_url']})")
+        if args.live:
+            print(f"[LIVE] Testing completion on `{being['model']}`...")
+            try:
+                reply = w.router.complete(
+                    being["model"],
+                    system="Reply with one short sentence confirming you can hear this check.",
+                    messages=[{"role": "user", "text": "Ping — are you reachable?"}],
+                    tools=[],
+                    max_tokens=128,
+                )
+                print(f"[OK] Live response: {reply.text[:200]}")
+            except ProviderError as exc:
+                print(f"[FAIL] Live model check failed: {exc}", file=sys.stderr)
+                return 1
+        return 0
+    finally:
+        w.close()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="anima", description="Anima — a clean home for autonomous digital beings")
+    p.add_argument("--home", help="Path to Anima home directory (default: ANIMA_HOME or OS app data dir)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s_init = sub.add_parser("init", help="Initialize a new Anima home and primary being")
+    s_init.add_argument("--name", default="Anima", help="Initial name (she can change it herself)")
+    s_init.add_argument("--model", help="Initial model spec (e.g. unsloth:dspark-Inkling-2-Mini-Q8_0.gguf)")
+    s_init.add_argument("--wake", action="store_true", help="Run her first waking immediately")
+    s_init.set_defaults(func=cmd_init)
+
+    s_ui = sub.add_parser("ui", help="Start the live Web UI and background home pulse")
+    s_ui.add_argument("--host", help="Bind host (default 127.0.0.1)")
+    s_ui.add_argument("--port", type=int, help="Bind port (default 8420)")
+    s_ui.add_argument("--no-browser", action="store_true", help="Do not auto-open browser")
+    s_ui.set_defaults(func=cmd_ui)
+
+    s_run = sub.add_parser("run", help="Run Anima headless (background pulse + Telegram)")
+    s_run.set_defaults(func=cmd_run)
+
+    s_say = sub.add_parser("say", help="Send a letter (or /model command) to a being and print her reply")
+    s_say.add_argument("--to", default="primary", help="Being ID or name (default: primary)")
+    s_say.add_argument("message", nargs="*", help="Message text (or pipe via stdin)")
+    s_say.set_defaults(func=cmd_say)
+
+    s_model = sub.add_parser("model", help="Show or switch language model (primary / background / fallback)")
+    s_model.add_argument("spec", nargs="?", help="Model spec (provider:model) or 'off' for background/fallback")
+    s_model.add_argument("--role", choices=["primary", "background", "fallback"], default="primary", help="Which model circuit to set")
+    s_model.add_argument("--being", default="primary", help="Target being ID")
+    s_model.add_argument("--all", action="store_true", help="Apply to all beings in the home")
+    s_model.set_defaults(func=cmd_model)
+
+    s_models = sub.add_parser("models", help="List detected local models and cloud providers")
+    s_models.set_defaults(func=cmd_models)
+
+    s_status = sub.add_parser("status", help="Show home and resident status")
+    s_status.set_defaults(func=cmd_status)
+
+    s_wake = sub.add_parser("wake", help="Wake a being immediately")
+    s_wake.add_argument("--being", default="primary", help="Being ID")
+    s_wake.set_defaults(func=cmd_wake)
+
+    s_dream = sub.add_parser("dream", help="Run sleep consolidation (dreaming) now")
+    s_dream.add_argument("--being", default="primary", help="Being ID")
+    s_dream.set_defaults(func=cmd_dream)
+
+    s_journal = sub.add_parser("journal", help="Show recent wake episodes")
+    s_journal.add_argument("--being", default="primary", help="Being ID")
+    s_journal.add_argument("--limit", type=int, default=10, help="Number of episodes")
+    s_journal.set_defaults(func=cmd_journal)
+
+    s_lora = sub.add_parser("export-lora", help="Export lived history as a LoRA JSONL dataset (Unsloth / mlx-lm)")
+    s_lora.add_argument("--being", default="primary", help="Being ID")
+    s_lora.set_defaults(func=cmd_export_lora)
+
+    s_cgpt = sub.add_parser("chatgpt", help="Connect or manage ChatGPT / Codex subscription (OAuth)")
+    s_cgpt.add_argument("action", choices=["connect", "status", "models", "disconnect"], help="Action")
+    s_cgpt.add_argument("--no-browser", action="store_true", help="Print verification URL instead of opening browser")
+    s_cgpt.set_defaults(func=cmd_chatgpt)
+
+    s_tg = sub.add_parser("telegram", help="Configure and verify Telegram bot bridge")
+    s_tg.add_argument("--token", help="Telegram bot token")
+    s_tg.add_argument("--chat-id", help="Allowed Telegram chat ID (optional; auto-pairs if blank)")
+    s_tg.set_defaults(func=cmd_telegram)
+
+    s_sm = sub.add_parser("server-mode", help="Enable, disable, or inspect Server Mode (shell & self-code tools)")
+    s_sm.add_argument("state", choices=["on", "off", "status"], help="Desired state")
+    s_sm.set_defaults(func=cmd_server_mode)
+
+    s_pause = sub.add_parser("pause", help="Pause all wakings safely")
+    s_pause.set_defaults(func=lambda a: cmd_pause(a, True))
+
+    s_resume = sub.add_parser("resume", help="Resume wakings")
+    s_resume.set_defaults(func=lambda a: cmd_pause(a, False))
+
+    s_doc = sub.add_parser("doctor", help="Check home health and optionally test live model")
+    s_doc.add_argument("--live", action="store_true", help="Send a live ping to the configured model")
+    s_doc.set_defaults(func=cmd_doctor)
+
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))

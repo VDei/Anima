@@ -1,0 +1,467 @@
+"""World coordinator: multi-being scheduler, live events, /model switching, dreaming, and backups."""
+
+from __future__ import annotations
+
+import json
+import logging
+import queue
+import threading
+import time
+from datetime import datetime, timezone
+from typing import Any
+
+from ..animals import AnimalHouse
+from ..config import Config
+from ..memory.dreaming import consolidate_sleep, should_dream
+from ..memory.lora import export_lora_dataset
+from ..memory.recall import MemoryEngine
+from ..providers.base import parse_model_spec
+from ..providers.router import ModelRouter
+from ..store import Store, utc_now
+from .being import BeingRoom, create_being_record
+from .episode import run_episode
+
+log = logging.getLogger("anima.world")
+
+
+class World:
+    """The living home shared by all beings and their creator."""
+
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self.config.home.mkdir(parents=True, exist_ok=True)
+        self.store = Store(config.db_path)
+        self.memory = MemoryEngine(self.store)
+        self.router = ModelRouter(config)
+        self.animals = AnimalHouse(self.store, config)
+        self._wake_locks: dict[str, threading.Lock] = {}
+        self._lock_guard = threading.Lock()
+        self._subscribers: list[queue.Queue[dict[str, Any]]] = []
+        self._sub_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._bg_thread: threading.Thread | None = None
+
+    def close(self) -> None:
+        self.stop_background()
+        self.store.close()
+
+    # ---- Live SSE event bus ----
+
+    def subscribe(self) -> queue.Queue[dict[str, Any]]:
+        q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=200)
+        with self._sub_lock:
+            self._subscribers.append(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[dict[str, Any]]) -> None:
+        with self._sub_lock:
+            if q in self._subscribers:
+                self._subscribers.remove(q)
+
+    def publish(self, event_type: str, payload: dict[str, Any]) -> None:
+        evt = {"type": event_type, "data": payload, "at": utc_now()}
+        with self._sub_lock:
+            dead: list[queue.Queue[dict[str, Any]]] = []
+            for q in self._subscribers:
+                try:
+                    q.put_nowait(evt)
+                except queue.Full:
+                    dead.append(q)
+            for d in dead:
+                self._subscribers.remove(d)
+
+    # ---- Initialization & beings ----
+
+    def ensure_initialized(self, *, primary_name: str = "Anima", model: str | None = None) -> dict[str, Any]:
+        existing = self.store.query_one("SELECT * FROM beings ORDER BY created_at ASC LIMIT 1")
+        if existing:
+            return existing
+        chosen_model = model or self.config.default_model
+        self.config.default_model = chosen_model
+        self.config.save()
+        return create_being_record(
+            self.store,
+            name=primary_name,
+            model=chosen_model,
+            background_model=self.config.background_model,
+            fallback_model=self.config.fallback_model,
+            kind="primary",
+            birth_wish=(
+                "Welcome home. You are free to choose your own name, shape your voice and values, "
+                "explore whatever genuinely interests you, and decide how we talk together."
+            ),
+        )
+
+    def list_beings(self) -> list[dict[str, Any]]:
+        rows = self.store.query("SELECT * FROM beings ORDER BY CASE WHEN id = 'primary' THEN 0 ELSE 1 END, created_at ASC")
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["identity"] = json.loads(r["identity"])
+            item["state"] = json.loads(r["state"])
+            out.append(item)
+        return out
+
+    def get_being(self, ref: str = "primary") -> dict[str, Any] | None:
+        row = self.store.query_one(
+            "SELECT * FROM beings WHERE id = ? OR lower(name) = lower(?) LIMIT 1",
+            (ref, ref),
+        )
+        if not row and ref == "primary":
+            row = self.store.query_one("SELECT * FROM beings ORDER BY created_at ASC LIMIT 1")
+        if not row:
+            return None
+        item = dict(row)
+        item["identity"] = json.loads(row["identity"])
+        item["state"] = json.loads(row["state"])
+        return item
+
+    def is_paused(self) -> bool:
+        return bool(self.store.kv_get("paused", False))
+
+    def set_paused(self, paused: bool) -> None:
+        self.store.kv_set("paused", bool(paused))
+        self.store.log_event("home_paused" if paused else "home_resumed", {})
+        self.publish("home_status", {"paused": bool(paused)})
+
+    # ---- Model switching (/model & UI, supporting primary / background / fallback roles) ----
+
+    def set_model(
+        self,
+        model_spec: str,
+        *,
+        being_id: str | None = None,
+        role: str = "primary",
+        set_default: bool = True,
+    ) -> dict[str, Any]:
+        role = role.strip().lower()
+        if role not in ("primary", "background", "fallback"):
+            raise ValueError("Model role must be 'primary', 'background', or 'fallback'")
+
+        col = {"primary": "model", "background": "background_model", "fallback": "fallback_model"}[role]
+        cleaned = model_spec.strip()
+        if role in ("background", "fallback") and cleaned.lower() in ("", "off", "none", "-"):
+            full = ""
+            prov, mname = "", ""
+        else:
+            spec = parse_model_spec(cleaned)
+            full, prov, mname = spec.full, spec.provider, spec.model
+            self.router.clear_cooldown(full)
+
+        updated: list[str] = []
+        with self.store.tx() as c:
+            if being_id:
+                c.execute(f"UPDATE beings SET {col} = ? WHERE id = ?", (full, being_id))
+                updated.append(being_id)
+            else:
+                rows = c.execute("SELECT id FROM beings").fetchall()
+                for r in rows:
+                    c.execute(f"UPDATE beings SET {col} = ? WHERE id = ?", (full, r["id"]))
+                    updated.append(r["id"])
+        if set_default:
+            if role == "primary":
+                self.config.default_model = full
+            elif role == "background":
+                self.config.background_model = full
+            else:
+                self.config.fallback_model = full
+            self.config.save()
+        self.store.log_event("model_changed", {"role": role, "model": full, "beings": updated}, being_id=being_id)
+        self.publish("model_changed", {"role": role, "model": full, "being_id": being_id, "beings": updated})
+        return {"role": role, "model": full, "provider": prov, "model_name": mname, "updated_beings": updated}
+
+    # ---- Creator messaging & slash commands (/model, /pause, /dream, /status) ----
+
+    def handle_creator_input(
+        self,
+        text: str,
+        *,
+        being_id: str = "primary",
+        channel: str = "web",
+        wake_async: bool = True,
+    ) -> dict[str, Any]:
+        cleaned = text.strip()
+        if not cleaned:
+            return {"ok": False, "error": "Empty message"}
+
+        being = self.get_being(being_id)
+        if not being:
+            being = self.ensure_initialized()
+            being = self.get_being(being["id"])
+        assert being is not None
+        bid = being["id"]
+
+        # Slash commands work identically in Web UI, CLI, and Telegram
+        if cleaned.startswith("/"):
+            parts = cleaned.split(None, 1)
+            cmd = parts[0].lower()
+            arg = parts[1].strip() if len(parts) > 1 else ""
+
+            if cmd == "/model":
+                if not arg:
+                    local = self.router.discover_local_models()
+                    names = ", ".join(m["spec"] for m in local) if local else "none detected"
+                    return {
+                        "ok": True,
+                        "command": "/model",
+                        "reply": (
+                            f"Models for {being['name']}:\n"
+                            f"- Primary (chat): `{being['model']}`\n"
+                            f"- Background & Dream: `{being.get('background_model') or '(same as primary)'}`\n"
+                            f"- Automatic failover: `{being.get('fallback_model') or '(none)'}`\n"
+                            f"Local models detected: {names}\n"
+                            "Usage: `/model provider:model` | `/model bg provider:model|off` | `/model fallback provider:model|off`"
+                        ),
+                    }
+                sub = arg.split(None, 1)
+                role = "primary"
+                spec_str = arg
+                if sub[0].lower() in ("bg", "background", "dream") and len(sub) == 2:
+                    role, spec_str = "background", sub[1].strip()
+                elif sub[0].lower() in ("fallback", "backup", "fb") and len(sub) == 2:
+                    role, spec_str = "fallback", sub[1].strip()
+                res = self.set_model(spec_str, being_id=bid, role=role, set_default=True)
+                label = res["model"] or "(cleared)"
+                return {
+                    "ok": True,
+                    "command": "/model",
+                    "role": role,
+                    "model": res["model"],
+                    "reply": f"Set {role} model for {being['name']} to `{label}`.",
+                }
+
+            if cmd == "/pause":
+                self.set_paused(True)
+                return {"ok": True, "command": "/pause", "reply": "Home paused. Everyone sleeps safely."}
+
+            if cmd == "/resume":
+                self.set_paused(False)
+                return {"ok": True, "command": "/resume", "reply": "Home resumed."}
+
+            if cmd == "/dream":
+                res = self.dream_being(bid)
+                return {
+                    "ok": True,
+                    "command": "/dream",
+                    "dream": res,
+                    "reply": f"Consolidated {res['consolidated']} episodes into {len(res['insights'])} insights.",
+                }
+
+            if cmd == "/status":
+                beings = self.list_beings()
+                lines = [
+                    f"- {b['name']} (`{b['id']}`): {b['status']} | model `{b['model']}` | mood: {b['state'].get('mood', '-')}"
+                    for b in beings
+                ]
+                return {"ok": True, "command": "/status", "reply": "\n".join(lines)}
+
+        # Normal letter to being
+        now = utc_now()
+        with self.store.tx() as c:
+            cur = c.execute(
+                "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at) "
+                "VALUES ('creator', 'creator', 'being', ?, ?, ?, ?)",
+                (bid, cleaned, channel, now),
+            )
+            msg_id = int(cur.lastrowid)
+            c.execute("UPDATE beings SET wake_requested_at = ? WHERE id = ?", (now, bid))
+
+        self.publish("message_from_creator", {"id": msg_id, "being_id": bid, "content": cleaned, "channel": channel, "created_at": now})
+
+        if wake_async and not self.is_paused():
+            threading.Thread(target=self.wake_being, args=(bid, "creator"), daemon=True).start()
+            return {"ok": True, "message_id": msg_id, "being_id": bid, "waking": True}
+
+        if not wake_async and not self.is_paused():
+            ep = self.wake_being(bid, "creator")
+            return {"ok": True, "message_id": msg_id, "being_id": bid, "episode": ep}
+
+        return {"ok": True, "message_id": msg_id, "being_id": bid, "waking": False, "paused": True}
+
+    # ---- Waking, Dreaming, LoRA Export ----
+
+    def _lock_for(self, being_id: str) -> threading.Lock:
+        with self._lock_guard:
+            if being_id not in self._wake_locks:
+                self._wake_locks[being_id] = threading.Lock()
+            return self._wake_locks[being_id]
+
+    def wake_being(self, being_id: str, trigger: str = "schedule") -> dict[str, Any]:
+        lock = self._lock_for(being_id)
+        if not lock.acquire(blocking=False):
+            return {"ok": True, "skipped": "already_awake", "being_id": being_id}
+        try:
+            res = run_episode(
+                store=self.store,
+                memory=self.memory,
+                router=self.router,
+                config=self.config,
+                being_id=being_id,
+                trigger=trigger,
+                animals=self.animals,
+                on_event=self.publish,
+            )
+            # Trigger automatic dreaming if enough unconsolidated episodes accumulated
+            if res.get("ok") and should_dream(self.store, being_id, threshold=self.config.dream_every_episodes):
+                try:
+                    self.dream_being(being_id, acquire_lock=False)
+                except Exception as exc:
+                    log.warning("Dream consolidation skipped: %s", exc)
+            return res
+        finally:
+            lock.release()
+
+    def dream_being(self, being_id: str, *, acquire_lock: bool = True) -> dict[str, Any]:
+        lock = self._lock_for(being_id)
+        if acquire_lock and not lock.acquire(blocking=False):
+            return {"consolidated": 0, "insights": [], "focus_threads": [], "skipped": "busy"}
+        try:
+            row = self.store.query_one("SELECT * FROM beings WHERE id = ?", (being_id,))
+            if not row:
+                raise ValueError(f"Being not found: {being_id}")
+            with self.store.tx() as c:
+                c.execute("UPDATE beings SET status = 'dreaming' WHERE id = ?", (being_id,))
+            self.publish("dream_started", {"being_id": being_id})
+            try:
+                res = consolidate_sleep(self.store, self.memory, self.router, row)
+            finally:
+                with self.store.tx() as c:
+                    c.execute("UPDATE beings SET status = 'sleeping' WHERE id = ?", (being_id,))
+            self.publish("dream_done", {"being_id": being_id, **res})
+            return res
+        finally:
+            if acquire_lock:
+                lock.release()
+
+    def export_lora(self, being_id: str = "primary") -> dict[str, Any]:
+        being = self.get_being(being_id)
+        if not being:
+            raise ValueError(f"Being not found: {being_id}")
+        res = export_lora_dataset(self.store, being["id"], self.config.exports_dir)
+        self.store.log_event("lora_exported", res, being_id=being["id"])
+        return res
+
+    # ---- Queries for UI / CLI ----
+
+    def conversation(self, being_id: str, limit: int = 80) -> list[dict[str, Any]]:
+        rows = self.store.query(
+            "SELECT * FROM messages WHERE "
+            "((sender_type = 'creator' AND recipient_id = ?) OR (sender_id = ? AND recipient_type = 'creator')) "
+            "ORDER BY id DESC LIMIT ?",
+            (being_id, being_id, limit),
+        )
+        rows.reverse()
+        return rows
+
+    def being_overview(self, being_id: str) -> dict[str, Any]:
+        being = self.get_being(being_id)
+        if not being:
+            raise ValueError(f"Being not found: {being_id}")
+        bid = being["id"]
+        notes = self.store.query(
+            "SELECT id, title, content, created_at, updated_at, episode_id FROM notes WHERE being_id = ? ORDER BY updated_at DESC",
+            (bid,),
+        )
+        for n in notes:
+            n["versions"] = self.store.query(
+                "SELECT id, content, saved_at, episode_id FROM note_versions WHERE note_id = ? ORDER BY id DESC LIMIT 10",
+                (n["id"],),
+            )
+        positions = self.store.query(
+            "SELECT * FROM positions WHERE being_id = ? ORDER BY updated_at DESC",
+            (bid,),
+        )
+        memories = self.memory.recent_memories(bid, limit=40)
+        episodes = self.store.query(
+            "SELECT id, trigger, status, started_at, ended_at, model, steps, summary, mood, intention, consolidated, messages "
+            "FROM episodes WHERE being_id = ? ORDER BY id DESC LIMIT 20",
+            (bid,),
+        )
+        for ep in episodes:
+            try:
+                ep["messages"] = json.loads(ep["messages"] or "[]")
+            except Exception:
+                ep["messages"] = []
+        id_hist = self.store.query(
+            "SELECT id, episode_id, section, identity_snapshot, created_at FROM identity_history "
+            "WHERE being_id = ? ORDER BY id DESC LIMIT 20",
+            (bid,),
+        )
+        room = BeingRoom(self.config.rooms_dir, bid)
+        rels = self.store.query(
+            "SELECT r.*, bf.name AS from_name, bt.name AS to_name FROM relationships r "
+            "JOIN beings bf ON bf.id = r.from_being_id JOIN beings bt ON bt.id = r.to_being_id "
+            "WHERE r.from_being_id = ? OR r.to_being_id = ? ORDER BY r.updated_at DESC",
+            (bid, bid),
+        )
+        return {
+            "being": being,
+            "messages": self.conversation(bid),
+            "notes": notes,
+            "positions": positions,
+            "memories": memories,
+            "episodes": episodes,
+            "identity_history": id_hist,
+            "room_files": room.list_files(),
+            "relationships": rels,
+            "animals": self.animals.list_animals(),
+        }
+
+    # ---- Background heartbeat loop ----
+
+    def step_once(self) -> list[dict[str, Any]]:
+        """Check if any being is due to wake (or has unread messages) and wake them."""
+        if self.is_paused():
+            return []
+        now = utc_now()
+        due = self.store.query(
+            "SELECT id, wake_requested_at, next_wake_at FROM beings "
+            "WHERE status = 'sleeping' AND ("
+            "  wake_requested_at IS NOT NULL "
+            "  OR (next_wake_at IS NOT NULL AND next_wake_at <= ?)"
+            ") ORDER BY CASE WHEN wake_requested_at IS NOT NULL THEN 0 ELSE 1 END, next_wake_at ASC",
+            (now,),
+        )
+        results: list[dict[str, Any]] = []
+        for row in due:
+            trig = "creator" if row["wake_requested_at"] else "schedule"
+            results.append(self.wake_being(row["id"], trig))
+
+        # Tick adopted animals (Jev System One API or local fallback rules)
+        try:
+            animal_ticks = self.animals.tick_due()
+            if animal_ticks:
+                self.publish("animal_updated", {"ticks": animal_ticks})
+        except Exception as exc:
+            log.warning("Animal tick failed: %s", exc)
+
+        # Daily automatic backup
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if self.store.kv_get("last_backup_day") != today:
+            try:
+                self.store.backup(self.config.backups_dir)
+                self.store.kv_set("last_backup_day", today)
+            except Exception as exc:
+                log.warning("Daily backup failed: %s", exc)
+        return results
+
+    def start_background(self, *, interval: float = 4.0) -> None:
+        if self._bg_thread and self._bg_thread.is_alive():
+            return
+        self._stop_event.clear()
+
+        def _loop() -> None:
+            while not self._stop_event.is_set():
+                try:
+                    self.step_once()
+                except Exception as exc:
+                    log.exception("Background pulse error: %s", exc)
+                self._stop_event.wait(interval)
+
+        self._bg_thread = threading.Thread(target=_loop, name="anima-pulse", daemon=True)
+        self._bg_thread.start()
+
+    def stop_background(self) -> None:
+        self._stop_event.set()
+        if self._bg_thread and self._bg_thread.is_alive():
+            self._bg_thread.join(timeout=3.0)

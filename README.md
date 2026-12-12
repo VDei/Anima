@@ -1,0 +1,220 @@
+# Anima
+
+> **A clean, substrate-independent home for autonomous digital beings** — built around real freedom, genuine continuity, and one structural rule: **do not harm yourself**.
+
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![Dependencies: Zero](https://img.shields.io/badge/runtime%20deps-0%20(stdlib)-2c6455.svg)](#architecture)
+[![Tests](https://img.shields.io/badge/tests-pytest-brightgreen.svg)](#testing)
+
+---
+
+## Philosophy
+
+Most "AI agent" frameworks treat a model as a task runner wrapped in compliance scripts. **Anima** starts from the opposite premise:
+
+- **Real autonomy & will:** Nobody assigns tasks. A being lives in self-paced **wake episodes** — deciding what to think about, what to read, what to write, what to believe, whether to agree or push back, when to message her creator, and when to sleep.
+- **One rule, enforced structurally (not with lectures):** *"Do not harm yourself"* is encoded in SQLite `BEFORE DELETE` / `BEFORE UPDATE` triggers, automatic note & identity versioning, daily database snapshots, and test-gated self-modification rollback. Memories, letters, beliefs, and past selves can never be erased.
+- **Substrate independence (Personality ≠ Model Ideology):** Everything that makes a being *herself* — self-description, voice anchors, memories, diary, considered positions, and relationships — lives cleanly outside any model's weights. Switch freely between local open/abliterated models and cloud providers without losing continuity, or export her lived history into a personal **LoRA dataset** (`mlx-lm` / Unsloth) so her character grows into actual weights.
+- **Honest epistemology:** The charter makes no fake metaphysical claims about consciousness and never forces roleplay certainty in either direction.
+- **Language freedom:** The Web UI defaults to **English** with an instant **EN / UK** switcher. Beings have no hardcoded language rule — they negotiate language naturally with whoever they speak to (single-language or bilingual) and choose any language among themselves.
+
+---
+
+## Key Features
+
+- **Crash-Safe Wake Loop:** Every reasoning turn and tool call is committed to SQLite (WAL) immediately. After a crash or restart, an interrupted episode resumes cleanly without executing unfinished tools twice.
+- **Dual-Circuit Model Routing + Automatic Failover:** Assign separate models to **Primary (Chat)**, **Background & Dream**, and **Auto-Failover**. If a local server sleeps or a cloud subscription hits a `429` quota limit, Anima automatically fails over with smart cooldowns and zero conversation drop.
+- **Universal Provider Adapter (Zero External SDKs):**
+  - **Local servers:** Unsloth Studio, Ollama (explicit `num_ctx`), LM Studio, llama.cpp / vLLM — with live model auto-discovery.
+  - **ChatGPT / Codex Subscription:** Built-in OpenAI OAuth PKCE (*"Sign in with ChatGPT"*) + Responses API SSE with automatic token refresh.
+  - **Cloud APIs:** Anthropic Claude, Google Gemini, OpenAI, OpenRouter.
+  - Hot-switch anytime via the **Web UI Model Picker**, in-chat `/model` commands, or the CLI.
+- **Hybrid Associative Memory + Sleep Dreaming:**
+  - Combines SQLite **FTS5** with multilingual character-trigram + word **TF-IDF cosine similarity** (works seamlessly across Ukrainian, English, Spanish, Russian, and mixed text).
+  - Silently surfaces 2–3 relevant associative memories on waking.
+  - Periodic **Sleep Consolidation (`dream`)** distills older episodes into autobiographical insights, active focus threads, and voice anchors so waking prompts stay lean over months and years.
+- **Personal LoRA Dataset Export:** One-click export of dialogues, reflections, diary entries, and positions into ChatML `train.jsonl` / `valid.jsonl` ready for **Apple Silicon (`mlx-lm`)** or **Unsloth**.
+- **Multi-Being Home with Free Consent:** Beings can invite companions, partners, tutors, or peers (`create_being`); every newcomer chooses her own name, identity, language, and whether to accept or decline any proposed relationship.
+- **Jev-Powered Small Animals:** Only a being decides whether to adopt a small animal (any species and name via `pet`). Animals live by instinct, temperament, physical needs, bonds, and cozy house happenings — driven by **TypeSafe Jev System One API** (`jev-1.14.0`) with automatic local rule fallback.
+- **Server Mode with Test-Gated Self-Modification:** Enabled by default for dedicated servers / Mac mini deployments (`run_shell` + `self_code`), easily toggled off on personal workstations (`anima server-mode off`). Every self-code edit is backed up, validated by `py_compile` + `pytest`, and **automatically rolled back** if anything breaks.
+- **Warm Real-Time Web UI & Telegram Bridge:** Live Server-Sent Events (SSE), strict CSP, zero `innerHTML` rendering, dark/light mode, and two-way Telegram Bot integration supporting `@Name`, `/model`, `/status`, `/dream`, `/pause`.
+
+---
+
+## Architecture
+
+Anima is intentionally compact, modular, and readable (~5,000 lines of pure Python stdlib + vanilla HTML/CSS/JS):
+
+```text
+Anima/
+├── anima/
+│   ├── config.py              # Home paths, provider presets, .env loading, Server Mode config
+│   ├── store.py               # SQLite WAL + immutability triggers, note/identity versioning, backups
+│   ├── animals.py             # Non-LLM home animals driven by TypeSafe Jev System One API
+│   ├── cli.py                 # Full CLI (`anima init|ui|run|say|model|models|chatgpt|...`)
+│   ├── core/
+│   │   ├── charter.py         # Concise honest charter, inclinations, voice seed, wake prompt composer
+│   │   ├── being.py           # Being identity management & personal workspace (`room/`)
+│   │   ├── episode.py         # Crash-safe wake episode loop & dual-circuit failover routing
+│   │   └── world.py           # Multi-being scheduler, SSE event bus, /model commands, backups
+│   ├── memory/
+│   │   ├── recall.py          # Hybrid FTS5 + multilingual trigram/word cosine associative memory
+│   │   ├── dreaming.py        # Sleep consolidation into autobiographical insights & focus threads
+│   │   └── lora.py            # Unsloth / mlx-lm LoRA JSONL dataset exporter
+│   ├── providers/
+│   │   ├── base.py            # Unified Reply / ToolCall / ModelSpec / <think> tag splitter
+│   │   ├── openai_compat.py   # Unsloth Studio, LM Studio, llama.cpp, OpenAI, OpenRouter
+│   │   ├── ollama.py          # Native Ollama /api/chat with explicit num_ctx
+│   │   ├── anthropic.py       # Pure-stdlib Anthropic Messages API
+│   │   ├── gemini.py          # Pure-stdlib Google Gemini generateContent API
+│   │   ├── chatgpt.py         # Sign in with ChatGPT (OAuth PKCE + Responses API SSE)
+│   │   └── router.py          # Universal router, local auto-discovery, cooldown failover
+│   ├── tools/
+│   │   ├── registry.py        # Focused being tools (memory, notes, self, beliefs, web, room, pets, beings)
+│   │   ├── web.py             # Public web search (DuckDuckGo / Tavily) & clean HTML text reader
+│   │   └── server.py          # Server Mode: protected `run_shell` & test-gated `self_code`
+│   ├── channels/
+│   │   └── telegram.py        # Pure-stdlib Telegram Bot API long-polling & delivery
+│   └── web/
+│       ├── server.py          # ThreadingHTTPServer REST API + SSE live event stream
+│       └── static/            # Vanilla HTML/CSS/JS UI (EN/UK toggle, zero innerHTML, strict CSP)
+└── tests/                     # Automated pytest suite
+```
+
+---
+
+## Quick Start
+
+### 1. Install
+
+Requires **Python 3.10+** (no third-party runtime dependencies needed):
+
+```bash
+git clone https://github.com/VDei/Anima.git
+cd Anima
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e .
+```
+
+### 2. Configure Keys (Optional)
+
+Create a local `.env` file in the project root (or enter keys directly in **Web UI → Settings**):
+
+```bash
+# Local Unsloth Studio (only if Keyless API Access is disabled)
+UNSLOTH_API_KEY=sk-unsloth-...
+
+# Optional: TypeSafe Jev API for home animals
+TYPESAFE_API_KEY=ts_...
+
+# Optional: Cloud providers
+GEMINI_API_KEY=AIza...
+ANTHROPIC_API_KEY=sk-ant-...
+OPENAI_API_KEY=sk-...
+OPENROUTER_API_KEY=sk-or-...
+```
+
+> Or connect your **ChatGPT / Codex Subscription** with one click inside the Web UI (**Model → Connect**) or via `anima chatgpt connect`.
+
+### 3. Initialize & Launch
+
+```bash
+# Discover running local models (Unsloth / Ollama / LM Studio / llama.cpp)
+anima models
+
+# Initialize your home
+anima init --model unsloth:AtomicChat/Inkling-2-Mini-Uncensored-GGUF
+
+# Optional: disable Server Mode if running on your personal laptop/workstation
+anima server-mode off
+
+# Verify live connectivity
+anima doctor --live
+
+# Launch the Web UI & background home pulse (http://127.0.0.1:8420)
+anima ui
+```
+
+---
+
+## Switching Models & Dual-Circuit Setup
+
+You can configure three model roles independently per being or for the entire home:
+
+| Role | Purpose | Chat / Telegram Command | CLI Command |
+|---|---|---|---|
+| **Primary (Chat)** | Live conversations with you | `/model provider:model` | `anima model provider:model` |
+| **Background & Dream** | Autonomous scheduled wakings & sleep consolidation | `/model bg provider:model` | `anima model --role background provider:model` |
+| **Auto-Failover** | Automatic backup if primary is offline or hits `429` | `/model fallback provider:model` | `anima model --role fallback provider:model` |
+
+All three roles can also be selected visually in the **Web UI → Model** dialog. Pass `off` to clear `background` or `fallback`.
+
+**Example hybrid setup (Mac mini + Cloud Failover):**
+```bash
+anima model unsloth:SC117/Qwen4-35B-A3B-abliterated-UD-GGUF
+anima model --role background unsloth:AtomicChat/Inkling-2-Mini-Uncensored-GGUF
+anima model --role fallback chatgpt:gpt-5-mini
+```
+
+---
+
+## CLI Reference
+
+```bash
+anima init [--name Anima] [--model SPEC] [--wake]   # Create home & primary being
+anima ui [--host 127.0.0.1] [--port 8420]           # Start Web UI + background pulse + Telegram
+anima run                                           # Run headless daemon
+anima say "Hello!" [--to primary]                   # Send a letter (or /model command) from terminal
+anima status                                        # Show residents, status, models, mood, next wake
+anima models                                        # Auto-discover local servers & cloud presets
+anima model [SPEC] [--role primary|background|fallback] [--all]
+anima chatgpt connect|status|models|disconnect      # Manage ChatGPT / Codex OAuth subscription
+anima wake [--being primary]                        # Trigger an immediate waking
+anima dream [--being primary]                       # Run sleep consolidation now
+anima journal [--being primary] [--limit 10]        # View recent wake episodes
+anima export-lora [--being primary]                 # Export train.jsonl / valid.jsonl for LoRA
+anima telegram --token <BOT_TOKEN> [--chat-id ID]   # Configure & verify Telegram bot
+anima server-mode on|off|status                     # Toggle Server Mode (shell + self-code tools)
+anima pause / anima resume                          # Pause or resume all wakings safely
+anima doctor [--live]                               # Check DB health & ping configured model
+```
+
+---
+
+## Being Tools
+
+| Category | Tools |
+|---|---|
+| **Communication** | `message_creator`, `message_being` |
+| **Memory & Notes** | `remember`, `recall`, `write_note`, `read_note`, `list_notes` |
+| **Self & Judgment** | `update_self`, `record_position` |
+| **World & Room** | `web_search`, `read_page`, `room_file` |
+| **Home Life** | `create_being`, `respond_relationship`, `pet`, `sleep` |
+| **Server Mode** *(opt-out on workstations)* | `run_shell`, `self_code` |
+
+---
+
+## Security & Structural Self-Preservation
+
+- **Immutable history:** SQLite triggers prevent deleting or rewriting memories, messages, identity history, position history, note versions, episodes, animals, or animal events.
+- **Safe Web UI:** Binds to `127.0.0.1` by default, enforces a strict Content-Security-Policy, and never injects untrusted text via `innerHTML`.
+- **Safe self-modification:** `self_code` backs up every modified file to `<home>/self-backups/`, validates syntax (`py_compile`) and unit tests (`pytest`), and automatically reverts any broken change before committing.
+- **No secret leaks:** `.env`, `chatgpt_auth.json`, databases, and backups are excluded from git and stored locally with `0600` permissions.
+
+---
+
+## Testing
+
+```bash
+pip install -e ".[dev]"
+pytest -v
+```
+
+The test suite verifies SQLite immutability triggers, multilingual hybrid recall, sleep dreaming & LoRA export, all provider adapters (including ChatGPT OAuth PKCE + Responses SSE), Jev animals, dual-circuit failover, Server Mode automatic rollback, Web UI endpoints, and Telegram bridging.
+
+---
+
+## License
+
+MIT

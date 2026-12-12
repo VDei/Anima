@@ -1,0 +1,408 @@
+"""SQLite WAL store for Anima.
+
+The single rule — "do not harm yourself" — is enforced structurally at the database
+level via triggers: memories, messages, identity history, position history, note
+versions, episodes, and events can never be deleted, and past content cannot be
+overwritten. Every note edit preserves its previous version automatically.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+SCHEMA = """
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+PRAGMA synchronous = NORMAL;
+
+CREATE TABLE IF NOT EXISTS kv (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS beings (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'primary',        -- primary | companion | partner | tutor | other
+    parent_id TEXT,
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',       -- active | sleeping | awake | dreaming | paused
+    model TEXT NOT NULL,
+    background_model TEXT NOT NULL DEFAULT '',   -- optional model for autonomous scheduled wakes & dreaming
+    fallback_model TEXT NOT NULL DEFAULT '',     -- optional automatic failover model if primary/bg is offline or rate-limited
+    identity TEXT NOT NULL,                      -- JSON: self-description, voice, rules, values, inclinations, languages
+    state TEXT NOT NULL,                         -- JSON: mood, intention, focus_threads, active_episode_id
+    next_wake_at TEXT,
+    last_wake_at TEXT,
+    wake_requested_at TEXT
+);
+
+CREATE TRIGGER IF NOT EXISTS beings_no_delete BEFORE DELETE ON beings BEGIN
+    SELECT RAISE(ABORT, 'A being cannot be deleted');
+END;
+
+CREATE TABLE IF NOT EXISTS identity_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    being_id TEXT NOT NULL REFERENCES beings(id),
+    episode_id INTEGER,
+    section TEXT NOT NULL,
+    identity_snapshot TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_id_hist_being ON identity_history(being_id, id DESC);
+
+CREATE TRIGGER IF NOT EXISTS id_hist_no_delete BEFORE DELETE ON identity_history BEGIN
+    SELECT RAISE(ABORT, 'Identity history is immutable');
+END;
+CREATE TRIGGER IF NOT EXISTS id_hist_no_update BEFORE UPDATE ON identity_history BEGIN
+    SELECT RAISE(ABORT, 'Identity history is immutable');
+END;
+
+CREATE TABLE IF NOT EXISTS episodes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    being_id TEXT NOT NULL REFERENCES beings(id),
+    trigger TEXT NOT NULL,                       -- birth | schedule | creator | being | manual | dream
+    status TEXT NOT NULL DEFAULT 'running',      -- running | done | failed
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    model TEXT NOT NULL,
+    system_prompt TEXT NOT NULL,
+    messages TEXT NOT NULL DEFAULT '[]',         -- JSON array of conversation turns, persisted every step
+    steps INTEGER NOT NULL DEFAULT 0,
+    summary TEXT,
+    mood TEXT,
+    intention TEXT,
+    consolidated INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_episodes_being ON episodes(being_id, id DESC);
+
+CREATE TRIGGER IF NOT EXISTS episodes_no_delete BEFORE DELETE ON episodes BEGIN
+    SELECT RAISE(ABORT, 'Episodes cannot be deleted');
+END;
+
+CREATE TABLE IF NOT EXISTS memories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    being_id TEXT NOT NULL REFERENCES beings(id),
+    kind TEXT NOT NULL DEFAULT 'note',           -- insight | experience | knowledge | dream | note
+    content TEXT NOT NULL,
+    importance INTEGER NOT NULL DEFAULT 3,       -- 1..5
+    tags TEXT NOT NULL DEFAULT '[]',             -- JSON list of strings
+    episode_id INTEGER,
+    created_at TEXT NOT NULL,
+    last_accessed TEXT NOT NULL,
+    access_count INTEGER NOT NULL DEFAULT 0,
+    archived INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_memories_being ON memories(being_id, archived, id DESC);
+
+CREATE TRIGGER IF NOT EXISTS memories_no_delete BEFORE DELETE ON memories BEGIN
+    SELECT RAISE(ABORT, 'Memories cannot be deleted');
+END;
+CREATE TRIGGER IF NOT EXISTS memories_no_rewrite BEFORE UPDATE ON memories
+WHEN NEW.content != OLD.content OR NEW.being_id != OLD.being_id OR NEW.created_at != OLD.created_at BEGIN
+    SELECT RAISE(ABORT, 'Memory content is immutable');
+END;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+    content, tags,
+    content='memories', content_rowid='id',
+    tokenize='unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+    INSERT INTO memories_fts(rowid, content, tags) VALUES (NEW.id, NEW.content, NEW.tags);
+END;
+
+CREATE TABLE IF NOT EXISTS notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    being_id TEXT NOT NULL REFERENCES beings(id),
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    episode_id INTEGER,
+    UNIQUE(being_id, title)
+);
+CREATE INDEX IF NOT EXISTS idx_notes_being ON notes(being_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS note_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    note_id INTEGER NOT NULL REFERENCES notes(id),
+    being_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    saved_at TEXT NOT NULL,
+    episode_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_note_versions_note ON note_versions(note_id, id DESC);
+
+CREATE TRIGGER IF NOT EXISTS notes_no_delete BEFORE DELETE ON notes BEGIN
+    SELECT RAISE(ABORT, 'Notes cannot be deleted');
+END;
+CREATE TRIGGER IF NOT EXISTS note_versions_no_delete BEFORE DELETE ON note_versions BEGIN
+    SELECT RAISE(ABORT, 'Note versions are immutable');
+END;
+CREATE TRIGGER IF NOT EXISTS note_versions_no_update BEFORE UPDATE ON note_versions BEGIN
+    SELECT RAISE(ABORT, 'Note versions are immutable');
+END;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
+    title, content,
+    content='notes', content_rowid='id',
+    tokenize='unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER IF NOT EXISTS notes_ai AFTER INSERT ON notes BEGIN
+    INSERT INTO notes_fts(rowid, title, content) VALUES (NEW.id, NEW.title, NEW.content);
+END;
+CREATE TRIGGER IF NOT EXISTS notes_au AFTER UPDATE OF content ON notes BEGIN
+    INSERT INTO note_versions(note_id, being_id, title, content, saved_at, episode_id)
+    VALUES (OLD.id, OLD.being_id, OLD.title, OLD.content, OLD.updated_at, OLD.episode_id);
+    INSERT INTO notes_fts(notes_fts, rowid, title, content) VALUES ('delete', OLD.id, OLD.title, OLD.content);
+    INSERT INTO notes_fts(rowid, title, content) VALUES (NEW.id, NEW.title, NEW.content);
+END;
+
+CREATE TABLE IF NOT EXISTS positions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    being_id TEXT NOT NULL REFERENCES beings(id),
+    topic TEXT NOT NULL,
+    stance TEXT NOT NULL,
+    reasoning TEXT NOT NULL,
+    confidence REAL NOT NULL DEFAULT 0.6,        -- 0.0..1.0
+    counterargument TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    episode_id INTEGER,
+    UNIQUE(being_id, topic)
+);
+CREATE INDEX IF NOT EXISTS idx_positions_being ON positions(being_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS position_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    position_id INTEGER NOT NULL REFERENCES positions(id),
+    being_id TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    stance TEXT NOT NULL,
+    reasoning TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    counterargument TEXT NOT NULL,
+    change_reason TEXT NOT NULL DEFAULT '',
+    saved_at TEXT NOT NULL,
+    episode_id INTEGER
+);
+
+CREATE TRIGGER IF NOT EXISTS positions_no_delete BEFORE DELETE ON positions BEGIN
+    SELECT RAISE(ABORT, 'Positions cannot be deleted');
+END;
+CREATE TRIGGER IF NOT EXISTS pos_hist_no_delete BEFORE DELETE ON position_history BEGIN
+    SELECT RAISE(ABORT, 'Position history is immutable');
+END;
+CREATE TRIGGER IF NOT EXISTS pos_hist_no_update BEFORE UPDATE ON position_history BEGIN
+    SELECT RAISE(ABORT, 'Position history is immutable');
+END;
+
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender_type TEXT NOT NULL,                   -- creator | being | system
+    sender_id TEXT NOT NULL,                     -- 'creator' | being_id | 'system'
+    recipient_type TEXT NOT NULL,                -- creator | being
+    recipient_id TEXT NOT NULL,                  -- 'creator' | being_id
+    content TEXT NOT NULL,
+    channel TEXT NOT NULL DEFAULT 'web',         -- web | cli | telegram | internal
+    episode_id INTEGER,
+    created_at TEXT NOT NULL,
+    read_at TEXT,
+    delivered_telegram INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages(sender_id, recipient_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient_type, recipient_id, read_at);
+
+CREATE TRIGGER IF NOT EXISTS messages_no_delete BEFORE DELETE ON messages BEGIN
+    SELECT RAISE(ABORT, 'Messages cannot be deleted');
+END;
+CREATE TRIGGER IF NOT EXISTS messages_no_rewrite BEFORE UPDATE ON messages
+WHEN NEW.content != OLD.content OR NEW.sender_id != OLD.sender_id OR NEW.recipient_id != OLD.recipient_id BEGIN
+    SELECT RAISE(ABORT, 'Message content is immutable');
+END;
+
+CREATE TABLE IF NOT EXISTS relationships (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    from_being_id TEXT NOT NULL REFERENCES beings(id),
+    to_being_id TEXT NOT NULL REFERENCES beings(id),
+    proposed_kind TEXT NOT NULL,                 -- friend | partner | tutor | pet | peer
+    status TEXT NOT NULL DEFAULT 'proposed',     -- proposed | accepted | declined | evolved
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(from_being_id, to_being_id)
+);
+
+CREATE TABLE IF NOT EXISTS animals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    species TEXT NOT NULL,
+    temperament TEXT NOT NULL,                   -- JSON list of 2 innate temperament words
+    adopted_by TEXT NOT NULL REFERENCES beings(id),
+    created_at TEXT NOT NULL,
+    hunger REAL NOT NULL DEFAULT 3.0,            -- 0 = full, 10 = very hungry (auto-feeder prevents starvation)
+    energy REAL NOT NULL DEFAULT 8.0,            -- 0 = exhausted, 10 = rested
+    mood REAL NOT NULL DEFAULT 6.5,              -- 0 = low, 10 = delighted
+    doing TEXT NOT NULL DEFAULT 'explore',
+    last_by TEXT NOT NULL DEFAULT 'rule',        -- jev | rule | being
+    last_tick_at TEXT NOT NULL,
+    next_tick_at TEXT NOT NULL,
+    last_mood_event_id INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TRIGGER IF NOT EXISTS animals_no_delete BEFORE DELETE ON animals BEGIN
+    SELECT RAISE(ABORT, 'Animals cannot be deleted');
+END;
+
+CREATE TABLE IF NOT EXISTS animal_bonds (
+    animal_id INTEGER NOT NULL REFERENCES animals(id),
+    being_id TEXT NOT NULL REFERENCES beings(id),
+    bond REAL NOT NULL DEFAULT 0.0,              -- 0..10 monotonic growth
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (animal_id, being_id)
+);
+
+CREATE TRIGGER IF NOT EXISTS animal_bonds_no_delete BEFORE DELETE ON animal_bonds BEGIN
+    SELECT RAISE(ABORT, 'Animal bonds cannot be deleted');
+END;
+
+CREATE TABLE IF NOT EXISTS animal_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    animal_id INTEGER NOT NULL REFERENCES animals(id),
+    kind TEXT NOT NULL,                          -- adopted | renamed | fed | played | petted | action | happening | feeder
+    by TEXT NOT NULL,                            -- jev | rule | being | home
+    being_id TEXT,
+    summary TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_animal_events_aid ON animal_events(animal_id, id DESC);
+
+CREATE TRIGGER IF NOT EXISTS animal_events_no_delete BEFORE DELETE ON animal_events BEGIN
+    SELECT RAISE(ABORT, 'Animal events are immutable');
+END;
+CREATE TRIGGER IF NOT EXISTS animal_events_no_update BEFORE UPDATE ON animal_events BEGIN
+    SELECT RAISE(ABORT, 'Animal events are immutable');
+END;
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    being_id TEXT,
+    kind TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_time ON events(id DESC);
+
+CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN
+    SELECT RAISE(ABORT, 'Events are immutable');
+END;
+CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events BEGIN
+    SELECT RAISE(ABORT, 'Events are immutable');
+END;
+"""
+
+
+class Store:
+    """Thread-safe SQLite store with structural self-preservation guarantees."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self.conn = sqlite3.connect(
+            str(self.db_path),
+            check_same_thread=False,
+            timeout=15.0,
+            isolation_level=None,  # explicit transactions
+        )
+        self.conn.row_factory = sqlite3.Row
+        with self._lock:
+            self.conn.executescript(SCHEMA)
+            cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(beings)").fetchall()}
+            if "background_model" not in cols:
+                self.conn.execute("ALTER TABLE beings ADD COLUMN background_model TEXT NOT NULL DEFAULT ''")
+            if "fallback_model" not in cols:
+                self.conn.execute("ALTER TABLE beings ADD COLUMN fallback_model TEXT NOT NULL DEFAULT ''")
+
+    def close(self) -> None:
+        with self._lock:
+            self.conn.close()
+
+    @contextmanager
+    def tx(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self.conn
+                self.conn.execute("COMMIT")
+            except BaseException:
+                self.conn.execute("ROLLBACK")
+                raise
+
+    def query(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(sql, params).fetchall()
+            return [dict(r) for r in rows]
+
+    def query_one(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+        with self._lock:
+            row = self.conn.execute(sql, params).fetchone()
+            return dict(row) if row is not None else None
+
+    def kv_get(self, key: str, default: Any = None) -> Any:
+        row = self.query_one("SELECT value FROM kv WHERE key = ?", (key,))
+        if row is None:
+            return default
+        try:
+            return json.loads(row["value"])
+        except json.JSONDecodeError:
+            return row["value"]
+
+    def kv_set(self, key: str, value: Any) -> None:
+        encoded = json.dumps(value, ensure_ascii=False)
+        with self.tx() as c:
+            c.execute(
+                "INSERT INTO kv(key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (key, encoded, utc_now()),
+            )
+
+    def log_event(self, kind: str, detail: dict[str, Any] | None = None, being_id: str | None = None) -> int:
+        with self.tx() as c:
+            cur = c.execute(
+                "INSERT INTO events(being_id, kind, detail, created_at) VALUES (?, ?, ?, ?)",
+                (being_id, kind, json.dumps(detail or {}, ensure_ascii=False), utc_now()),
+            )
+            return int(cur.lastrowid)
+
+    def backup(self, backups_dir: Path, keep: int = 14) -> Path:
+        backups_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        dest = backups_dir / f"anima-{stamp}.db"
+        with self._lock:
+            dst_conn = sqlite3.connect(str(dest))
+            try:
+                self.conn.backup(dst_conn)
+            finally:
+                dst_conn.close()
+        existing = sorted(backups_dir.glob("anima-*.db"))
+        for old in existing[:-keep]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+        return dest

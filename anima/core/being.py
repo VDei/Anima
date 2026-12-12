@@ -1,0 +1,191 @@
+"""Being helpers, identity management, and personal workspace ('room')."""
+
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from pathlib import Path
+from typing import Any
+
+from ..store import Store, utc_now
+from .charter import DEFAULT_VOICE_SEED, draw_inclinations
+
+_SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9._\-/ ]+")
+
+
+def make_being_id(prefix: str = "being") -> str:
+    return f"{prefix}-{uuid.uuid4().hex[:8]}"
+
+
+def create_being_record(
+    store: Store,
+    *,
+    name: str,
+    model: str,
+    background_model: str = "",
+    fallback_model: str = "",
+    kind: str = "primary",
+    parent_id: str | None = None,
+    voice_seed: str | None = None,
+    birth_wish: str = "",
+) -> dict[str, Any]:
+    being_id = "primary" if kind == "primary" and not store.query_one("SELECT id FROM beings WHERE id = 'primary'") else make_being_id(kind)
+    now = utc_now()
+    identity: dict[str, Any] = {
+        "name": name,
+        "narrative": "",
+        "voice": voice_seed if voice_seed is not None else (DEFAULT_VOICE_SEED if kind == "primary" else ""),
+        "values": [],
+        "rules": [],
+        "languages": "",
+        "inclinations": draw_inclinations(),
+        "voice_anchors": [],
+        "birth_wish": birth_wish,
+    }
+    state: dict[str, Any] = {
+        "mood": "awakening",
+        "intention": "",
+        "focus_threads": [],
+        "active_episode_id": None,
+        "birth_done": False,
+    }
+    with store.tx() as c:
+        c.execute(
+            "INSERT INTO beings(id, name, kind, parent_id, created_at, status, model, background_model, fallback_model, identity, state, next_wake_at) "
+            "VALUES (?, ?, ?, ?, ?, 'sleeping', ?, ?, ?, ?, ?, ?)",
+            (
+                being_id,
+                name,
+                kind,
+                parent_id,
+                now,
+                model,
+                background_model,
+                fallback_model,
+                json.dumps(identity, ensure_ascii=False),
+                json.dumps(state, ensure_ascii=False),
+                now,
+            ),
+        )
+        c.execute(
+            "INSERT INTO identity_history(being_id, episode_id, section, identity_snapshot, created_at) "
+            "VALUES (?, NULL, 'birth', ?, ?)",
+            (being_id, json.dumps(identity, ensure_ascii=False), now),
+        )
+    store.log_event("being_created", {"being_id": being_id, "name": name, "kind": kind, "model": model}, being_id=being_id)
+    row = store.query_one("SELECT * FROM beings WHERE id = ?", (being_id,))
+    assert row is not None
+    return row
+
+
+def update_being_identity(
+    store: Store,
+    being_id: str,
+    *,
+    section: str,
+    value: Any,
+    episode_id: int | None = None,
+) -> dict[str, Any]:
+    row = store.query_one("SELECT * FROM beings WHERE id = ?", (being_id,))
+    if not row:
+        raise ValueError(f"Unknown being: {being_id}")
+    identity = json.loads(row["identity"])
+    new_name = row["name"]
+
+    valid_sections = {"name", "narrative", "voice", "values", "rules", "languages", "voice_anchor"}
+    if section not in valid_sections:
+        raise ValueError(f"Unknown self section '{section}'. Allowed: {', '.join(sorted(valid_sections))}")
+
+    if section == "name":
+        cleaned = str(value).strip()[:64]
+        if not cleaned:
+            raise ValueError("Name cannot be empty")
+        identity["name"] = cleaned
+        new_name = cleaned
+    elif section in ("values", "rules"):
+        if isinstance(value, list):
+            identity[section] = [str(x).strip() for x in value if str(x).strip()][:12]
+        else:
+            lines = [ln.strip(" -•\t") for ln in str(value).splitlines() if ln.strip()]
+            identity[section] = lines[:12]
+    elif section == "voice_anchor":
+        excerpt = str(value).strip()[:320]
+        if excerpt:
+            anchors = list(identity.get("voice_anchors") or [])
+            anchors.append(excerpt)
+            identity["voice_anchors"] = anchors[-4:]
+    else:
+        identity[section] = str(value).strip()[:2000]
+
+    snap = json.dumps(identity, ensure_ascii=False)
+    now = utc_now()
+    with store.tx() as c:
+        c.execute("UPDATE beings SET name = ?, identity = ? WHERE id = ?", (new_name, snap, being_id))
+        c.execute(
+            "INSERT INTO identity_history(being_id, episode_id, section, identity_snapshot, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (being_id, episode_id, section, snap, now),
+        )
+    store.log_event("identity_updated", {"section": section, "name": new_name}, being_id=being_id)
+    return identity
+
+
+class BeingRoom:
+    """Personal workspace directory on disk for a being (safe path containment, versioned overwrites)."""
+
+    MAX_FILE_BYTES = 512_000
+
+    def __init__(self, rooms_root: Path, being_id: str) -> None:
+        self.root = (rooms_root / being_id).resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.history_dir = self.root / ".versions"
+
+    def _safe_path(self, rel_path: str) -> Path:
+        cleaned = rel_path.strip().lstrip("/")
+        if not cleaned or cleaned.startswith(".versions"):
+            raise ValueError("Invalid room path")
+        target = (self.root / cleaned).resolve()
+        if self.root != target and self.root not in target.parents:
+            raise ValueError("Path escapes your personal room")
+        return target
+
+    def list_files(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for p in sorted(self.root.rglob("*")):
+            if p.is_file() and ".versions" not in p.relative_to(self.root).parts:
+                st = p.stat()
+                out.append({
+                    "path": str(p.relative_to(self.root)),
+                    "size": st.st_size,
+                    "modified": st.st_mtime,
+                })
+        return out
+
+    def read_file(self, rel_path: str) -> str:
+        target = self._safe_path(rel_path)
+        if not target.exists() or not target.is_file():
+            raise FileNotFoundError(f"No file at '{rel_path}'")
+        if target.stat().st_size > self.MAX_FILE_BYTES:
+            raise ValueError(f"File '{rel_path}' exceeds {self.MAX_FILE_BYTES} bytes")
+        return target.read_text(encoding="utf-8", errors="replace")
+
+    def write_file(self, rel_path: str, content: str, *, mode: str = "replace") -> str:
+        target = self._safe_path(rel_path)
+        if len(content.encode("utf-8")) > self.MAX_FILE_BYTES:
+            raise ValueError(f"Content exceeds {self.MAX_FILE_BYTES} bytes")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # Preserve previous version before modifying (honoring "do not harm yourself")
+        if target.exists() and target.is_file():
+            self.history_dir.mkdir(parents=True, exist_ok=True)
+            stamp = utc_now().replace(":", "").replace("-", "")
+            safe_rel = rel_path.replace("/", "__")
+            backup = self.history_dir / f"{stamp}_{safe_rel}"
+            backup.write_bytes(target.read_bytes())
+        if mode == "append" and target.exists():
+            prev = target.read_text(encoding="utf-8", errors="replace")
+            sep = "\n" if prev and not prev.endswith("\n") else ""
+            target.write_text(prev + sep + content, encoding="utf-8")
+        else:
+            target.write_text(content, encoding="utf-8")
+        return str(target.relative_to(self.root))

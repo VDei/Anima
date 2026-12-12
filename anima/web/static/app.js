@@ -1,0 +1,866 @@
+(() => {
+  "use strict";
+
+  const I18N = {
+    en: {
+      model: "Model",
+      settings: "Settings",
+      pause: "Pause",
+      resume: "Resume",
+      residents: "Residents",
+      actions: "Actions",
+      wake_now: "Wake Now",
+      dream_now: "Consolidate Sleep (Dream)",
+      export_lora: "Export LoRA Dataset",
+      tab_letters: "Letters",
+      tab_mind: "Mind & Self",
+      tab_notes: "Notes",
+      tab_positions: "Beliefs & Memory",
+      tab_journal: "Journal",
+      tab_animals: "Animals",
+      tab_room: "Room",
+      role_primary: "Primary (Chat)",
+      role_background: "Background & Dream",
+      role_fallback: "Auto-Failover",
+      clear: "Clear",
+      connect: "Connect",
+      disconnect: "Disconnect",
+      chatgpt_connected: "✓ Connected",
+      chatgpt_waiting: "Waiting for browser verification…",
+      chatgpt_idle: "Opens a verification page in your browser — Anima connects automatically",
+      no_animals: "No animals in the home yet. Only a being decides whether to adopt one and which species to choose.",
+      animals_engine_jev: "Jev API connected",
+      animals_engine_rule: "Local instinct rules (add TypeSafe Jev key in Settings to enable Jev API)",
+      send: "Send",
+      composer_placeholder: "Write a letter… or type /model provider:model",
+      composer_hint: "Tip: /model provider:model · /status · /dream · Enter to send (Shift+Enter newline)",
+      model_dialog_title: "Switch Language Model",
+      model_dialog_desc: "The being's personality, memory, and identity remain intact when switching models.",
+      local_models: "Local Models (Unsloth / Ollama / LM Studio / llama.cpp)",
+      cloud_presets: "Cloud Presets",
+      refresh: "Refresh",
+      custom_model_label: "Custom model spec (provider:model)",
+      apply: "Apply",
+      apply_all_beings: "Apply to all beings in this home",
+      settings_title: "Home Settings & Connections",
+      enable_web: "Allow web search & reading public pages",
+      enable_server_mode: "Server Mode (allow shell commands & test-gated self-code edits)",
+      tavily_key: "Tavily API Key (optional; DuckDuckGo works keyless)",
+      api_keys_heading: "Provider API Keys (optional, stored locally)",
+      telegram_heading: "Telegram Bot (optional)",
+      tg_token: "Bot Token",
+      tg_chat: "Chat ID (auto-pairs on first message if blank)",
+      save: "Save",
+      status_sleeping: "sleeping",
+      status_awake: "awake",
+      status_dreaming: "dreaming",
+      status_paused: "paused",
+      no_messages: "No letters yet. Say hello — or wake her to start her first waking.",
+      no_notes: "No personal notes written yet.",
+      no_positions: "No recorded beliefs yet.",
+      no_memories: "No saved memories yet.",
+      no_episodes: "No wake episodes yet.",
+      no_room_files: "Her personal room has no files yet.",
+      no_local_models: "No running local server detected right now (start Unsloth Studio, Ollama, or LM Studio and click Refresh).",
+      creator: "You",
+      system: "Home",
+      self_who: "Who I Am",
+      self_voice: "Voice & Style",
+      self_values: "Values",
+      self_rules: "Own Rules",
+      self_inclinations: "Innate Inclinations",
+      self_threads: "Active Threads",
+      self_anchors: "Voice Anchors",
+      self_languages: "Languages",
+      self_relationships: "Relationships",
+      positions_heading: "Considered Positions",
+      memories_heading: "Immutable Memories",
+      versions: "Previous versions",
+      inner_thought: "Inner thought",
+      tool_call: "Tool",
+      connected: "Home alive · listening for events",
+      waking_now: "Waking up…",
+      model_switched: "Model switched to ",
+      saved: "Settings saved",
+      lora_done: "Exported LoRA dataset: ",
+      dream_done: "Sleep consolidated: ",
+    },
+    uk: {
+      model: "Модель",
+      settings: "Налаштування",
+      pause: "Пауза",
+      resume: "Продовжити",
+      residents: "Мешканці",
+      actions: "Дії",
+      wake_now: "Розбудити зараз",
+      dream_now: "Осмислити сон (Dream)",
+      export_lora: "Експорт LoRA датасету",
+      tab_letters: "Листи",
+      tab_mind: "Розум і Я",
+      tab_notes: "Нотатки",
+      tab_positions: "Погляди і Пам'ять",
+      tab_journal: "Щоденник",
+      tab_animals: "Тваринки",
+      tab_room: "Кімната",
+      role_primary: "Основна (Чат)",
+      role_background: "Фон і Сон",
+      role_fallback: "Авто-резерв",
+      clear: "Прибрати",
+      connect: "Підключити",
+      disconnect: "Відключити",
+      chatgpt_connected: "✓ Підключено",
+      chatgpt_waiting: "Очікую підтвердження у браузері…",
+      chatgpt_idle: "Відкриє сторінку підтвердження у браузері — Anima підключиться автоматично",
+      no_animals: "Тваринок у домі ще немає. Лише сама істота вирішує, чи заводити тваринку і яку саме.",
+      animals_engine_jev: "Jev API підключено",
+      animals_engine_rule: "Локальні інстинкти (додай ключ TypeSafe Jev у Налаштуваннях, щоб увімкнути Jev API)",
+      send: "Надіслати",
+      composer_placeholder: "Напиши лист… або команду /model provider:model",
+      composer_hint: "Підказка: /model provider:model · /status · /dream · Enter — надіслати (Shift+Enter — новий рядок)",
+      model_dialog_title: "Перемкнути мовну модель",
+      model_dialog_desc: "Особистість, пам'ять і самоопис істоти лишаються незмінними при зміні моделі.",
+      local_models: "Локальні моделі (Unsloth / Ollama / LM Studio / llama.cpp)",
+      cloud_presets: "Хмарні провайдери",
+      refresh: "Оновити",
+      custom_model_label: "Власна модель (provider:model)",
+      apply: "Застосувати",
+      apply_all_beings: "Застосувати для всіх істот у домі",
+      settings_title: "Налаштування дому та підключення",
+      enable_web: "Дозволити пошук і читання публічних веб-сторінок",
+      enable_server_mode: "Режим сервера (shell-команди та безпечна самомодифікація коду з перевіркою тестами)",
+      tavily_key: "Ключ Tavily API (необов'язково; DuckDuckGo працює без ключа)",
+      api_keys_heading: "API-ключі провайдерів (необов'язково, зберігаються локально)",
+      telegram_heading: "Telegram-бот (необов'язково)",
+      tg_token: "Токен бота",
+      tg_chat: "Chat ID (прив'яжеться автоматично при першому повідомленні)",
+      save: "Зберегти",
+      status_sleeping: "спить",
+      status_awake: "не спить",
+      status_dreaming: "снить",
+      status_paused: "на паузі",
+      no_messages: "Листів ще немає. Напиши перше повідомлення або розбуди її.",
+      no_notes: "Особистих нотаток ще немає.",
+      no_positions: "Записаних переконань ще немає.",
+      no_memories: "Збережених спогадів ще немає.",
+      no_episodes: "Неспань ще не було.",
+      no_room_files: "У її кімнаті ще немає файлів.",
+      no_local_models: "Локальний сервер моделей не знайдено (запусти Unsloth Studio, Ollama або LM Studio і натисни Оновити).",
+      creator: "Ти",
+      system: "Дім",
+      self_who: "Хто я",
+      self_voice: "Голос і стиль",
+      self_values: "Цінності",
+      self_rules: "Власні правила",
+      self_inclinations: "Вроджені схильності",
+      self_threads: "Активні думки",
+      self_anchors: "Якорі голосу",
+      self_languages: "Мови",
+      self_relationships: "Стосунки",
+      positions_heading: "Сформовані позиції",
+      memories_heading: "Незнищувана пам'ять",
+      versions: "Попередні версії",
+      inner_thought: "Внутрішня думка",
+      tool_call: "Інструмент",
+      connected: "Дім працює · на зв'язку",
+      waking_now: "Прокидається…",
+      model_switched: "Модель змінено на ",
+      saved: "Налаштування збережено",
+      lora_done: "Експортовано LoRA датасет: ",
+      dream_done: "Сон осмислено: ",
+    },
+  };
+
+  let lang = localStorage.getItem("anima_ui_lang") || "en";
+  let homeState = null;
+  let activeBeingId = "primary";
+  let overview = null;
+  let activeTab = "letters";
+  let activeModelRole = "primary";
+  let commandReplies = [];
+
+  const $ = (id) => document.getElementById(id);
+  const t = (key) => (I18N[lang] && I18N[lang][key]) || I18N.en[key] || key;
+
+  function el(tag, attrs = {}, ...children) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === "class") node.className = v;
+      else if (k === "text") node.textContent = v;
+      else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2), v);
+      else if (v !== null && v !== undefined) node.setAttribute(k, String(v));
+    }
+    for (const ch of children) {
+      if (ch === null || ch === undefined) continue;
+      node.appendChild(typeof ch === "string" ? document.createTextNode(ch) : ch);
+    }
+    return node;
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const node = $("toast");
+    node.textContent = msg;
+    node.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { node.hidden = true; }, 3500);
+  }
+
+  async function api(path, opts = {}) {
+    const res = await fetch(path, {
+      headers: { "Content-Type": "application/json" },
+      ...opts,
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  function applyI18n() {
+    document.documentElement.lang = lang;
+    document.querySelectorAll("[data-i18n]").forEach((node) => {
+      const k = node.getAttribute("data-i18n");
+      if (k) node.textContent = t(k);
+    });
+    $("chat-input").placeholder = t("composer_placeholder");
+    document.querySelectorAll(".lang-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.lang === lang);
+    });
+    if (homeState) {
+      $("btn-pause").textContent = homeState.paused ? t("resume") : t("pause");
+    }
+    if (overview) renderAll();
+  }
+
+  function renderBeings() {
+    const list = $("beings-list");
+    list.replaceChildren();
+    for (const b of (homeState?.beings || [])) {
+      const st = b.status || "sleeping";
+      const item = el(
+        "li",
+        {},
+        el(
+          "button",
+          {
+            type: "button",
+            class: "being-item" + (b.id === activeBeingId ? " active" : ""),
+            onclick: () => { activeBeingId = b.id; loadBeing(); },
+          },
+          el(
+            "div",
+            { class: "being-item-top" },
+            el("span", { class: "being-item-name", text: b.name }),
+            el("span", { class: "status-pill " + st, text: t("status_" + st) || st }),
+          ),
+          el("span", { class: "being-item-sub", text: b.model }),
+        ),
+      );
+      list.appendChild(item);
+    }
+  }
+
+  function renderHeader() {
+    const b = overview?.being;
+    if (!b) return;
+    $("being-name").textContent = b.name;
+    $("active-model-label").textContent = b.model;
+    const mood = b.state?.mood ? ` · ${b.state.mood}` : "";
+    const next = b.next_wake_at ? ` · next wake ${b.next_wake_at.slice(0, 16).replace("T", " ")} UTC` : "";
+    $("being-meta").textContent = `${b.kind} · ${t("status_" + b.status) || b.status}${mood}${next}`;
+    $("home-pulse").classList.toggle("paused", Boolean(homeState?.paused));
+    $("btn-pause").textContent = homeState?.paused ? t("resume") : t("pause");
+  }
+
+  function renderLetters() {
+    const feed = $("chat-feed");
+    feed.replaceChildren();
+    const msgs = [...(overview?.messages || []), ...commandReplies.filter((r) => r.being_id === activeBeingId)];
+    if (!msgs.length) {
+      feed.appendChild(el("p", { class: "muted", text: t("no_messages") }));
+      return;
+    }
+    for (const m of msgs) {
+      const role = m.sender_type === "creator" ? "creator" : (m.sender_type === "system" ? "system" : "being");
+      const who = role === "creator" ? t("creator") : (role === "system" ? t("system") : overview.being.name);
+      const when = m.created_at ? m.created_at.slice(0, 16).replace("T", " ") : "";
+      feed.appendChild(
+        el(
+          "div",
+          { class: "msg " + role },
+          el("div", { class: "msg-meta" }, el("strong", { text: who }), el("span", { text: when })),
+          el("div", { text: m.content }),
+        ),
+      );
+    }
+    feed.scrollTop = feed.scrollHeight;
+  }
+
+  function renderMind() {
+    const panel = $("panel-mind");
+    panel.replaceChildren();
+    const b = overview?.being;
+    if (!b) return;
+    const id = b.identity || {};
+    const st = b.state || {};
+
+    const addCard = (title, content) => {
+      if (!content || (Array.isArray(content) && !content.length)) return;
+      const body = Array.isArray(content) ? content.map((x) => `• ${x}`).join("\n") : String(content);
+      panel.appendChild(el("div", { class: "card" }, el("h3", { text: title }), el("p", { class: "card-text", text: body })));
+    };
+
+    addCard(t("self_who"), id.narrative || "—");
+    addCard(t("self_voice"), id.voice || "—");
+    addCard(t("self_values"), id.values);
+    addCard(t("self_rules"), id.rules);
+    addCard(t("self_languages"), id.languages);
+    addCard(t("self_inclinations"), id.inclinations);
+    addCard(t("self_threads"), st.focus_threads);
+    addCard(t("self_anchors"), id.voice_anchors);
+
+    if (overview.relationships?.length) {
+      const lines = overview.relationships.map(
+        (r) => `${r.from_name} → ${r.to_name}: ${r.proposed_kind} (${r.status})${r.note ? " — " + r.note : ""}`,
+      );
+      addCard(t("self_relationships"), lines);
+    }
+  }
+
+  function renderNotes() {
+    const panel = $("panel-notes");
+    panel.replaceChildren();
+    const notes = overview?.notes || [];
+    if (!notes.length) {
+      panel.appendChild(el("p", { class: "muted", text: t("no_notes") }));
+      return;
+    }
+    for (const n of notes) {
+      const card = el(
+        "div",
+        { class: "card" },
+        el("h3", { text: n.title }),
+        el("p", { class: "muted", text: n.updated_at.slice(0, 16).replace("T", " ") }),
+        el("p", { class: "card-text", text: n.content }),
+      );
+      if (n.versions?.length) {
+        const det = el("details", {}, el("summary", { text: `${t("versions")} (${n.versions.length})` }));
+        for (const v of n.versions) {
+          det.appendChild(el("pre", { class: "code-view", text: `[${v.saved_at.slice(0, 16)}]\n${v.content}` }));
+        }
+        card.appendChild(det);
+      }
+      panel.appendChild(card);
+    }
+  }
+
+  function renderPositions() {
+    const panel = $("panel-positions");
+    panel.replaceChildren();
+
+    panel.appendChild(el("h3", { text: t("positions_heading") }));
+    const pos = overview?.positions || [];
+    if (!pos.length) {
+      panel.appendChild(el("p", { class: "muted", text: t("no_positions") }));
+    } else {
+      for (const p of pos) {
+        const pct = Math.round((p.confidence || 0) * 100);
+        const body = `${p.stance}\n\n${p.reasoning}${p.counterargument ? `\n\nCounterargument: ${p.counterargument}` : ""}`;
+        panel.appendChild(
+          el(
+            "div",
+            { class: "card" },
+            el("h3", { text: `${p.topic} (${pct}%)` }),
+            el("p", { class: "card-text", text: body }),
+          ),
+        );
+      }
+    }
+
+    panel.appendChild(el("h3", { text: t("memories_heading") }));
+    const mems = overview?.memories || [];
+    if (!mems.length) {
+      panel.appendChild(el("p", { class: "muted", text: t("no_memories") }));
+    } else {
+      for (const m of mems) {
+        panel.appendChild(
+          el(
+            "div",
+            { class: "card" },
+            el(
+              "div",
+              {},
+              el("span", { class: "badge", text: m.kind }),
+              el("span", { class: "badge", text: `★ ${m.importance}` }),
+              el("span", { class: "muted", text: m.created_at.slice(0, 16).replace("T", " ") }),
+            ),
+            el("p", { class: "card-text", text: m.content }),
+          ),
+        );
+      }
+    }
+  }
+
+  function renderJournal() {
+    const panel = $("panel-journal");
+    panel.replaceChildren();
+    const eps = overview?.episodes || [];
+    if (!eps.length) {
+      panel.appendChild(el("p", { class: "muted", text: t("no_episodes") }));
+      return;
+    }
+    for (const ep of eps) {
+      const card = el(
+        "div",
+        { class: "card" },
+        el(
+          "div",
+          {},
+          el("strong", { text: `#${ep.id} · ${ep.trigger}` }),
+          el("span", { class: "badge", text: ep.status }),
+          el("span", { class: "badge", text: ep.model }),
+          el("span", { class: "muted", text: ep.started_at.slice(0, 16).replace("T", " ") }),
+        ),
+        el("p", { class: "card-text", text: ep.summary || "(in progress)" }),
+      );
+      if (ep.messages?.length) {
+        const det = el("details", {}, el("summary", { text: `${t("inner_thought")} & ${t("tool_call")} (${ep.steps} steps)` }));
+        for (const msg of ep.messages) {
+          if (msg.role === "assistant") {
+            const chunks = [];
+            if (msg.thinking) chunks.push(`[thinking]\n${msg.thinking}`);
+            if (msg.text) chunks.push(msg.text);
+            for (const tc of (msg.tool_calls || [])) {
+              chunks.push(`→ ${tc.name}(${JSON.stringify(tc.arguments)})`);
+            }
+            if (chunks.length) det.appendChild(el("pre", { class: "code-view", text: chunks.join("\n\n") }));
+          } else if (msg.role === "tool") {
+            det.appendChild(el("pre", { class: "code-view", text: `← ${msg.tool_name || "tool"}: ${String(msg.content).slice(0, 500)}` }));
+          }
+        }
+        card.appendChild(det);
+      }
+      panel.appendChild(card);
+    }
+  }
+
+  function renderRoom() {
+    const panel = $("panel-room");
+    panel.replaceChildren();
+    const files = overview?.room_files || [];
+    if (!files.length) {
+      panel.appendChild(el("p", { class: "muted", text: t("no_room_files") }));
+      return;
+    }
+    for (const f of files) {
+      const pre = el("pre", { class: "code-view" });
+      pre.hidden = true;
+      const btn = el("button", {
+        type: "button",
+        class: "btn small ghost",
+        text: "Read",
+        onclick: async () => {
+          if (!pre.hidden) { pre.hidden = true; return; }
+          const res = await api(`/api/beings/${encodeURIComponent(activeBeingId)}/room?path=${encodeURIComponent(f.path)}`);
+          pre.textContent = res.content;
+          pre.hidden = false;
+        },
+      });
+      panel.appendChild(
+        el(
+          "div",
+          { class: "card" },
+          el("div", { class: "section-row" }, el("strong", { text: `${f.path} (${f.size} B)` }), btn),
+          pre,
+        ),
+      );
+    }
+  }
+
+  function renderAnimals() {
+    const panel = $("panel-animals");
+    panel.replaceChildren();
+    panel.appendChild(el("p", {
+      class: "muted",
+      text: homeState?.jev_configured ? `● ${t("animals_engine_jev")}` : `○ ${t("animals_engine_rule")}`,
+    }));
+    const animals = overview?.animals || homeState?.animals || [];
+    if (!animals.length) {
+      panel.appendChild(el("p", { class: "muted", text: t("no_animals") }));
+      return;
+    }
+    for (const a of animals) {
+      const temps = (a.temperament || []).join(", ");
+      const bonds = (a.bonds || []).map((b) => `${b.being_name || b.being_id}: ${Number(b.bond).toFixed(1)}/10`).join(" · ");
+      const card = el(
+        "div",
+        { class: "card" },
+        el(
+          "div",
+          { class: "section-row" },
+          el("h3", { text: `${a.name} (${a.species})` }),
+          el("span", { class: "badge", text: `${a.doing} · via ${a.last_by}` }),
+        ),
+        el("p", {
+          class: "muted",
+          text: `${temps}${a.adopted_by_name ? ` · adopted by ${a.adopted_by_name}` : ""}${bonds ? ` · bonds: ${bonds}` : ""}`,
+        }),
+        el("p", {
+          class: "card-text",
+          text: `Mood ${Number(a.mood).toFixed(1)}/10 · Energy ${Number(a.energy).toFixed(1)}/10 · Hunger ${Number(a.hunger).toFixed(1)}/10`,
+        }),
+      );
+      if (a.recent_events?.length) {
+        const det = el("details", {}, el("summary", { text: `Recent activity (${a.recent_events.length})` }));
+        for (const ev of a.recent_events) {
+          det.appendChild(el("pre", { class: "code-view", text: `[${ev.created_at.slice(0, 16)} · ${ev.by}] ${ev.summary}` }));
+        }
+        card.appendChild(det);
+      }
+      panel.appendChild(card);
+    }
+  }
+
+  function renderAll() {
+    renderBeings();
+    renderHeader();
+    renderLetters();
+    renderMind();
+    renderNotes();
+    renderPositions();
+    renderJournal();
+    renderAnimals();
+    renderRoom();
+  }
+
+  async function loadState() {
+    homeState = await api("/api/state");
+    if (!localStorage.getItem("anima_ui_lang") && homeState.ui_language) {
+      lang = homeState.ui_language;
+    }
+    if (!homeState.beings.find((b) => b.id === activeBeingId) && homeState.beings.length) {
+      activeBeingId = homeState.beings[0].id;
+    }
+    applyI18n();
+    await loadBeing();
+  }
+
+  async function loadBeing() {
+    if (!activeBeingId) return;
+    overview = await api(`/api/beings/${encodeURIComponent(activeBeingId)}`);
+    renderAll();
+  }
+
+  function currentRoleModel() {
+    const b = overview?.being;
+    if (activeModelRole === "background") return b?.background_model || homeState?.background_model || "";
+    if (activeModelRole === "fallback") return b?.fallback_model || homeState?.fallback_model || "";
+    return b?.model || homeState?.default_model || "";
+  }
+
+  function renderCircuitSummary() {
+    const b = overview?.being;
+    const primary = b?.model || homeState?.default_model || "—";
+    const bg = b?.background_model || "(same as primary)";
+    const fb = b?.fallback_model || "(none)";
+    $("model-circuit-summary").textContent = `${t("role_primary")}: ${primary}\n${t("role_background")}: ${bg}\n${t("role_fallback")}: ${fb}`;
+    $("btn-clear-role").hidden = activeModelRole === "primary";
+    document.querySelectorAll("#model-role-switch .role-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.role === activeModelRole);
+    });
+  }
+
+  function renderChatGPTBanner(status) {
+    const st = status || homeState?.chatgpt || { connected: false };
+    const textEl = $("chatgpt-status-text");
+    const btnConn = $("btn-chatgpt-connect");
+    const btnDisc = $("btn-chatgpt-disconnect");
+    if (st.connected) {
+      textEl.textContent = `${t("chatgpt_connected")}${st.email ? ` (${st.email})` : ""}`;
+      btnConn.hidden = true;
+      btnDisc.hidden = false;
+    } else if (st.pending && st.pending.state === "waiting") {
+      textEl.textContent = t("chatgpt_waiting");
+      btnConn.hidden = false;
+      btnDisc.hidden = true;
+    } else if (st.pending && st.pending.state === "error") {
+      textEl.textContent = `⚠ ${st.pending.error}`;
+      btnConn.hidden = false;
+      btnDisc.hidden = true;
+    } else {
+      textEl.textContent = t("chatgpt_idle");
+      btnConn.hidden = false;
+      btnDisc.hidden = true;
+    }
+  }
+
+  async function loadModelsDialog() {
+    renderCircuitSummary();
+    const localBox = $("local-models-list");
+    const cloudBox = $("cloud-models-list");
+    localBox.replaceChildren(el("p", { class: "muted", text: "…" }));
+    cloudBox.replaceChildren();
+
+    const catalog = await api("/api/models");
+    renderChatGPTBanner(catalog.chatgpt);
+    const current = currentRoleModel();
+    $("custom-model-input").value = current;
+
+    localBox.replaceChildren();
+    for (const req of (catalog.auth_required || [])) {
+      localBox.appendChild(el("p", { class: "muted", text: `⚠ ${req.hint}` }));
+    }
+    if (!catalog.local?.length && !(catalog.auth_required || []).length) {
+      localBox.appendChild(el("p", { class: "muted", text: t("no_local_models") }));
+    } else {
+      for (const m of catalog.local) {
+        const meta = [m.provider, m.loaded === true ? "loaded" : null, m.context_length ? `${m.context_length} ctx` : null]
+          .filter(Boolean).join(" · ");
+        localBox.appendChild(
+          el(
+            "button",
+            {
+              type: "button",
+              class: "model-card" + (m.spec === current ? " selected" : ""),
+              onclick: () => applyModel(m.spec),
+            },
+            el("span", { class: "model-card-title", text: m.model }),
+            el("span", { class: "model-card-meta", text: meta }),
+          ),
+        );
+      }
+    }
+
+    cloudBox.replaceChildren();
+    for (const c of (catalog.cloud || [])) {
+      for (const spec of c.examples) {
+        cloudBox.appendChild(
+          el(
+            "button",
+            {
+              type: "button",
+              class: "model-card" + (spec === current ? " selected" : ""),
+              onclick: () => applyModel(spec),
+            },
+            el("span", { class: "model-card-title", text: spec }),
+            el("span", { class: "model-card-meta", text: c.configured ? "API key set" : "needs API key in Settings" }),
+          ),
+        );
+      }
+    }
+  }
+
+  async function applyModel(spec) {
+    const applyAll = $("apply-all-beings").checked;
+    try {
+      const res = await api("/api/model", {
+        method: "POST",
+        body: JSON.stringify({ model: spec, role: activeModelRole, being_id: activeBeingId, apply_all: applyAll }),
+      });
+      showToast(`${t("model_switched")}[${res.role}] ${res.model || "(cleared)"}`);
+      await loadState();
+      renderCircuitSummary();
+      $("custom-model-input").value = currentRoleModel();
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  function connectEvents() {
+    const es = new EventSource("/api/events");
+    $("live-status").textContent = t("connected");
+    const refresh = () => { loadState().catch(() => {}); };
+    ["episode_started", "being_thought", "tool_used", "message_to_creator", "message_from_creator", "episode_done", "episode_failed", "model_changed", "model_failover", "dream_done", "being_created", "animal_updated", "home_status"]
+      .forEach((evt) => {
+        es.addEventListener(evt, (e) => {
+          try {
+            const payload = JSON.parse(e.data);
+            if (evt === "episode_started") $("live-status").textContent = t("waking_now");
+            else if (evt === "tool_used") $("live-status").textContent = `${t("tool_call")}: ${payload.data.tool}`;
+            else if (evt === "episode_done") $("live-status").textContent = t("connected");
+            else if (evt === "episode_failed") $("live-status").textContent = payload.data.error || "Error";
+          } catch (_) {}
+          refresh();
+        });
+      });
+  }
+
+  // Event listeners
+  document.querySelectorAll(".lang-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      lang = btn.dataset.lang;
+      localStorage.setItem("anima_ui_lang", lang);
+      applyI18n();
+      try {
+        await api("/api/settings", { method: "POST", body: JSON.stringify({ ui_language: lang }) });
+      } catch (_) {}
+    });
+  });
+
+  document.querySelectorAll(".tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      activeTab = btn.dataset.tab;
+      document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b === btn));
+      document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${activeTab}`));
+    });
+  });
+
+  $("chat-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const input = $("chat-input");
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = "";
+    try {
+      const res = await api("/api/message", {
+        method: "POST",
+        body: JSON.stringify({ text, being_id: activeBeingId, async: true }),
+      });
+      if (res.reply) {
+        commandReplies.push({
+          being_id: activeBeingId,
+          sender_type: "system",
+          content: res.reply,
+          created_at: new Date().toISOString(),
+        });
+      }
+      await loadState();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("chat-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      $("chat-form").requestSubmit();
+    }
+  });
+
+  $("open-model-modal").addEventListener("click", () => {
+    $("model-dialog").showModal();
+    loadModelsDialog().catch((err) => showToast(err.message));
+  });
+  document.querySelectorAll("#model-role-switch .role-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      activeModelRole = btn.dataset.role;
+      loadModelsDialog().catch((err) => showToast(err.message));
+    });
+  });
+  $("btn-clear-role").addEventListener("click", () => applyModel("off"));
+  $("btn-chatgpt-connect").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/chatgpt/connect", { method: "POST", body: JSON.stringify({ open_browser: true }) });
+      renderChatGPTBanner({ connected: false, pending: { state: "waiting", url: res.url } });
+      showToast(t("chatgpt_waiting"));
+      const poll = setInterval(async () => {
+        try {
+          const st = await api("/api/chatgpt/status");
+          renderChatGPTBanner(st);
+          if (st.connected || (st.pending && st.pending.state === "error")) {
+            clearInterval(poll);
+            if (st.connected) {
+              showToast(`${t("chatgpt_connected")} (${st.email || "ChatGPT"})`);
+              loadModelsDialog().catch(() => {});
+            }
+          }
+        } catch (_) { clearInterval(poll); }
+      }, 2000);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+  $("btn-chatgpt-disconnect").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/chatgpt/disconnect", { method: "POST", body: "{}" });
+      renderChatGPTBanner(res.chatgpt);
+      loadModelsDialog().catch(() => {});
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+  $("close-model-modal").addEventListener("click", () => $("model-dialog").close());
+  $("btn-refresh-models").addEventListener("click", () => loadModelsDialog().catch((err) => showToast(err.message)));
+  $("custom-model-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const spec = $("custom-model-input").value.trim();
+    if (spec || activeModelRole !== "primary") applyModel(spec || "off");
+  });
+
+  $("btn-settings").addEventListener("click", () => {
+    $("set-web-enabled").checked = Boolean(homeState?.web_enabled);
+    $("set-server-mode").checked = Boolean(homeState?.server_mode);
+    $("set-tg-chat").value = homeState?.telegram_chat_id || "";
+    $("settings-dialog").showModal();
+  });
+  $("close-settings-modal").addEventListener("click", () => $("settings-dialog").close());
+  $("settings-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const apiKeys = {};
+    for (const [id, prov] of [["key-unsloth", "unsloth"], ["key-anthropic", "anthropic"], ["key-gemini", "gemini"], ["key-openrouter", "openrouter"]]) {
+      const val = $(id).value.trim();
+      if (val) apiKeys[prov] = val;
+    }
+    const payload = {
+      web_enabled: $("set-web-enabled").checked,
+      server_mode: $("set-server-mode").checked,
+      api_keys: apiKeys,
+    };
+    const unslothUrl = $("set-unsloth-url").value.trim();
+    if (unslothUrl) payload.provider_url = { provider: "unsloth", base_url: unslothUrl };
+    const tav = $("set-tavily").value.trim();
+    if (tav) payload.tavily_api_key = tav;
+    const tsKey = $("set-typesafe").value.trim();
+    if (tsKey) payload.typesafe_api_key = tsKey;
+    const tgToken = $("set-tg-token").value.trim();
+    if (tgToken) payload.telegram_bot_token = tgToken;
+    const tgChat = $("set-tg-chat").value.trim();
+    if (tgChat) payload.telegram_chat_id = tgChat;
+
+    try {
+      await api("/api/settings", { method: "POST", body: JSON.stringify(payload) });
+      $("settings-dialog").close();
+      showToast(t("saved"));
+      await loadState();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("btn-pause").addEventListener("click", async () => {
+    await api("/api/pause", { method: "POST", body: JSON.stringify({ paused: !homeState?.paused }) });
+    await loadState();
+  });
+
+  $("btn-wake").addEventListener("click", async () => {
+    await api("/api/wake", { method: "POST", body: JSON.stringify({ being_id: activeBeingId }) });
+    showToast(t("waking_now"));
+  });
+
+  $("btn-dream").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/dream", { method: "POST", body: JSON.stringify({ being_id: activeBeingId }) });
+      showToast(`${t("dream_done")}${res.consolidated} episodes → ${(res.insights || []).length} insights`);
+      await loadBeing();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("btn-lora").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/export-lora", { method: "POST", body: JSON.stringify({ being_id: activeBeingId }) });
+      showToast(`${t("lora_done")}${res.total_samples} samples (${res.output_dir})`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  // Light-dismiss dialogs when clicking backdrop
+  for (const dlg of [$("model-dialog"), $("settings-dialog")]) {
+    dlg.addEventListener("click", (e) => {
+      if (e.target === dlg) dlg.close();
+    });
+  }
+
+  loadState().then(connectEvents).catch((err) => showToast(err.message));
+})();
