@@ -23,10 +23,13 @@ Most "AI agent" frameworks treat a model as a task runner wrapped in compliance 
 ## Key Features
 
 - **Crash-Safe Wake Loop:** Every reasoning turn and tool call is committed to SQLite (WAL) immediately. After a crash or restart, an interrupted episode resumes cleanly without executing unfinished tools twice.
-- **Dual-Circuit Model Routing + Automatic Failover:** Assign separate models to **Primary (Chat)**, **Background & Dream**, and **Auto-Failover**. If a local server sleeps or a cloud subscription hits a `429` quota limit, Anima automatically fails over with smart cooldowns and zero conversation drop.
+- **Dual-Circuit Model Routing + Automatic Failover & Uncensored Refusal Recovery:**
+  - Assign separate models to **Primary (Chat)**, **Background & Dream**, and **Auto-Failover**.
+  - If a local Mac sleeps/powers off (detected via a fast 1.5s TCP probe) or a cloud subscription hits a `429` quota limit, Anima automatically fails over with smart cooldowns and zero conversation drop.
+  - If a cloud model returns a boilerplate policy/censorship refusal and a local uncensored fallback model is configured and reachable (e.g. Unsloth over Tailscale), Anima automatically retries that turn on the uncensored model without penalizing the primary cloud circuit.
 - **Universal Provider Adapter (Zero External SDKs):**
-  - **Local servers:** Unsloth Studio, Ollama (explicit `num_ctx`), LM Studio, llama.cpp / vLLM — with live model auto-discovery.
-  - **ChatGPT / Codex Subscription:** Built-in OpenAI OAuth PKCE (*"Sign in with ChatGPT"*) + Responses API SSE with automatic token refresh.
+  - **Local servers:** Unsloth Studio, Ollama (explicit `num_ctx`), LM Studio, llama.cpp / vLLM — with live model auto-discovery (locally or across a private **Tailscale** tailnet).
+  - **ChatGPT / Codex Subscription:** Built-in OpenAI OAuth PKCE (*"Sign in with ChatGPT"*) + Responses API SSE with automatic token refresh — supports both automatic localhost callback and direct callback-URL paste on headless VPS servers.
   - **Cloud APIs:** Anthropic Claude, Google Gemini, OpenAI, OpenRouter.
   - Hot-switch anytime via the **Web UI Model Picker**, in-chat `/model` commands, or the CLI.
 - **Hybrid Associative Memory + Semantic Embeddings + Sleep Dreaming:**
@@ -164,11 +167,16 @@ You can configure three model roles independently per being or for the entire ho
 
 All three roles can also be selected visually in the **Web UI → Model** dialog. Pass `off` to clear `background` or `fallback`.
 
-**Example hybrid setup (Mac mini + Cloud Failover):**
+**Example hybrid setup (24/7 Cloud VPS + MacBook Unsloth over Tailscale):**
 ```bash
-anima model unsloth:SC117/Qwen4-35B-A3B-abliterated-UD-GGUF
+# Primary chat on cloud flagship (always available 24/7)
+anima model chatgpt:gpt-6.2-sol
+
+# Everyday background wakings & dreams on local Mac when awake (1.5s failover to cloud when Mac sleeps)
 anima model --role background unsloth:AtomicChat/Inkling-2-Mini-Uncensored-GGUF
-anima model --role fallback chatgpt:gpt-5-mini
+
+# Uncensored local fallback on cloud policy refusal or 429 quota limits
+anima model --role fallback unsloth:AtomicChat/Inkling-2-Mini-Uncensored-GGUF
 ```
 
 ---

@@ -120,38 +120,68 @@ OPENROUTER_API_KEY=sk-or-...
 
 ## 4. Connecting ChatGPT / Codex Subscription on a Headless VPS
 
-The OAuth callback listens on `127.0.0.1:1455` on the VPS. To sign in from your laptop browser:
+Two easy ways — **no SSH tunnel needed** with the direct-paste flow:
 
-1. Open an SSH tunnel forwarding port `1455` from your laptop to the VPS:
-   ```bash
-   ssh -L 1455:127.0.0.1:1455 user@your-vps-ip
-   ```
-2. Inside that SSH session on the VPS:
+### Option A: Direct Callback URL Paste (Fastest, Zero Tunnel)
+1. On the VPS:
    ```bash
    cd ~/Anima && source .venv/bin/activate
-   anima chatgpt connect --no-browser
+   anima --home ~/anima-home chatgpt connect --no-browser
    ```
-3. Copy the printed OpenAI verification URL into your laptop browser and sign in. The redirect hits `127.0.0.1:1455` → tunnels to the VPS → saves `chatgpt_auth.json` (`0600`) automatically with auto-refresh!
+2. Open the printed `https://auth.openai.com/...` URL in your laptop browser and sign in.
+3. Your browser will redirect to `http://127.0.0.1:.../auth/callback?code=...` (the page will say "can't connect" — that's expected).
+4. Copy the **full URL from your browser's address bar**, paste it straight into the VPS terminal, and press **Enter** — Anima exchanges the code and saves `chatgpt_auth.json` (`0600`) with automatic token refresh!
+5. Check the exact live models unlocked on your subscription:
+   ```bash
+   anima --home ~/anima-home chatgpt models
+   ```
+
+### Option B: Automatic Callback via SSH Tunnel
+1. Open an SSH tunnel forwarding port `1455` from your laptop to the VPS:
+   ```bash
+   ssh -L 1455:127.0.0.1:1455 anima_vps
+   ```
+2. Run `anima --home ~/anima-home chatgpt connect --no-browser` and sign in via your laptop browser — the callback completes automatically.
 
 ---
 
-## 5. Hybrid Dual-Circuit Setup (VPS + Mac over Tailscale)
+## 5. Hybrid Dual-Circuit Setup (24/7 VPS + Local Mac over Tailscale)
 
-For 24/7 uninterrupted life even when your Mac is turned off:
+Run Anima 24/7 on a cloud VPS while automatically using your Mac's local uncensored models whenever your Mac is awake (for everyday background/dream turns and automatic recovery if a cloud model refuses due to policy censorship):
 
-1. Install **Tailscale** on both your Mac and your Linux VPS (`tailscale up`).
-2. Note your Mac's private Tailscale IP (e.g., `100.x.y.z`).
-3. Configure Unsloth URL in Anima's `config.json` (under `"providers": {"unsloth": {"base_url": "http://100.x.y.z:8888/v1"}}`) or via Web UI **Settings → Unsloth Base URL**.
-4. Configure the 3 model circuits:
+1. **On your Mac:**
+   - Enable **Tailscale** (with *Allow incoming connections* and *Launch at login* checked).
+   - Note your Mac's private Tailscale IP (`<MAC_TAILSCALE_IP>`, e.g. `100.x.y.z`).
+   - If Unsloth Studio listens on `127.0.0.1:8888`, expose it **strictly inside your private Tailnet** (never exposed to Wi-Fi or the public internet; survives reboots):
+     ```bash
+     tailscale serve --bg --tcp 8888 tcp://127.0.0.1:8888
+     ```
+2. **On the Linux VPS:**
    ```bash
-   # Primary chat model (uses local Mac Unsloth whenever Mac is online)
-   anima model unsloth:SC117/Qwen4-35B-A3B-abliterated-UD-GGUF
+   curl -fsSL https://tailscale.com/install.sh | sudo sh
+   sudo ufw allow in on tailscale0
+   sudo tailscale up --hostname=anima-vps
+   ```
+   Open the printed Tailscale login link in your browser to authorize the VPS.
+3. **Point Anima's `unsloth` provider to your Mac's Tailscale IP** in `~/anima-home/config.json` (or via Web UI **Settings → Unsloth Base URL**):
+   ```json
+   "providers": {
+     "unsloth": {
+       "base_url": "http://<MAC_TAILSCALE_IP>:8888/v1"
+     }
+   }
+   ```
+   Verify discovery from the VPS: `anima models`.
+4. **Configure the 3 model circuits:**
+   ```bash
+   # Primary chat (always online 24/7)
+   anima model chatgpt:gpt-6.2-sol --all
 
-   # Lightweight background/dream model
-   anima model --role background unsloth:AtomicChat/Inkling-2-Mini-Uncensored-GGUF
+   # Everyday background wakings & dreams (uses Mac when awake; 1.5s auto-failover to cloud when Mac sleeps)
+   anima model --role background unsloth:AtomicChat/Inkling-2-Mini-Uncensored-GGUF --all
 
-   # Automatic failover when Mac sleeps/powers off (or if a cloud model hits 429)
-   anima model --role fallback chatgpt:gpt-5-mini
+   # Automatic fallback on cloud censorship refusal or 429 quota limits
+   anima model --role fallback unsloth:AtomicChat/Inkling-2-Mini-Uncensored-GGUF --all
    ```
 
 ---
@@ -223,11 +253,50 @@ launchctl load -w ~/Library/LaunchAgents/com.anima.home.plist
 
 ---
 
-## 7. Server Mode & Safety Checklist
+## 7. Server Mode, SSH Hardening & Safety Checklist
 
-- On a **dedicated VPS / Mac mini**: leave `server_mode` **ON** (the default) so the being can manage dependencies (`run_shell`) and evolve her own code safely (`self_code` with automatic `py_compile` + `pytest` rollback).
-- On a **personal workstation**: run `anima server-mode off`.
-- **Firewall (Linux VPS):** keep `ufw` enabled allowing only SSH (or Tailscale); Anima binds strictly to `127.0.0.1` and never needs inbound public ports (Telegram uses outbound long-polling).
+- **Dedicated non-root user & Ed25519 key-only SSH:**
+  Create a dedicated `anima` user, install your Ed25519 public key into `/home/anima/.ssh/authorized_keys`, verify key login, then harden `/etc/ssh/sshd_config.d/99-anima-hardening.conf`:
+  ```text
+  PermitRootLogin no
+  PasswordAuthentication no
+  KbdInteractiveAuthentication no
+  ChallengeResponseAuthentication no
+  PubkeyAuthentication yes
+  X11Forwarding no
+  MaxAuthTries 3
+  ```
+  Validate with `sudo sshd -t && sudo systemctl reload ssh`.
+- **Firewall & brute-force protection:**
+  ```bash
+  sudo apt install -y ufw fail2ban
+  sudo ufw default deny incoming
+  sudo ufw default allow outgoing
+  sudo ufw allow 22/tcp
+  sudo ufw --force enable
+  sudo systemctl enable --now fail2ban
+  ```
+- **Disable unencrypted provider VNC** in your VPS control panel once SSH key access is verified.
+- **Convenient local shortcuts (`~/.ssh/config` + `~/.zshrc`):**
+  ```text
+  Host anima_vps
+      HostName <VPS_IP>
+      User anima
+      IdentityFile ~/.ssh/anima_vps_key
+      IdentitiesOnly yes
+      ServerAliveInterval 60
+      ServerAliveCountMax 3
+  ```
+  Add `alias anima_vps='ssh anima_vps'` and `alias anima_ui='ssh -L 8420:127.0.0.1:8420 anima_vps'` to `~/.zshrc` for one-word SSH access and secure Web UI tunneling (`http://127.0.0.1:8420`).
+- **Convenient VPS shell `PATH` (`/home/anima/.bashrc`):**
+  ```bash
+  export ANIMA_HOME=/home/anima/anima-home
+  export PATH="/home/anima/Anima/.venv/bin:$PATH"
+  ```
+- **Server Mode:**
+  - On a **dedicated VPS / Mac mini**: leave `server_mode` **ON** (the default) so the being can manage dependencies (`run_shell`) and evolve her own code safely (`self_code` with automatic `py_compile` + `pytest` rollback).
+  - On a **personal workstation**: run `anima server-mode off`.
+- **No public Web UI port:** Anima binds strictly to `127.0.0.1:8420` and never needs inbound public ports (Telegram uses outbound long-polling).
 
 ---
 
