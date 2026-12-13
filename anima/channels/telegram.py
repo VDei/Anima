@@ -112,8 +112,43 @@ class TelegramBridge:
             return resp.read(10_000_000)
 
     def _transcribe_voice(self, ogg_bytes: bytes) -> str:
-        """Transcribe an incoming Telegram OGG voice message using local whisper, Gemini, or OpenAI if available."""
-        # 1. Local mlx_whisper or whisper CLI (free, private on Apple Silicon)
+        """Transcribe an incoming Telegram OGG voice message using local mlx_whisper, whisper, Gemini, or OpenAI."""
+        # 1. In-process mlx_whisper (fast native Apple Silicon GPU, free & private)
+        try:
+            import os
+            os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+            import mlx_whisper  # type: ignore[import-not-found]
+
+            # Ensure ffmpeg is reachable (use bundled imageio-ffmpeg binary if system ffmpeg is absent)
+            if not shutil.which("ffmpeg"):
+                try:
+                    import imageio_ffmpeg  # type: ignore[import-not-found]
+                    ff_exe = Path(imageio_ffmpeg.get_ffmpeg_exe())
+                    shim_dir = self.world.config.home / ".bin"
+                    shim_dir.mkdir(parents=True, exist_ok=True)
+                    shim = shim_dir / "ffmpeg"
+                    if not shim.exists():
+                        shim.symlink_to(ff_exe)
+                    os.environ["PATH"] = f"{shim_dir}:{os.environ.get('PATH', '')}"
+                except Exception:
+                    pass
+
+            with tempfile.TemporaryDirectory() as td:
+                in_path = Path(td) / "voice.ogg"
+                in_path.write_bytes(ogg_bytes)
+                result = mlx_whisper.transcribe(
+                    str(in_path),
+                    path_or_hf_repo="mlx-community/whisper-large-v3-turbo",
+                )
+                heard = str((result or {}).get("text") or "").strip()
+                if heard:
+                    return heard
+        except ImportError:
+            pass
+        except Exception as exc:
+            log.warning("mlx_whisper transcription failed: %s", exc)
+
+        # 2. Local CLI fallback (mlx_whisper / whisper)
         for cli in ("mlx_whisper", "whisper"):
             exe = shutil.which(cli)
             if exe:
