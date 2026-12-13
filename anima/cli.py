@@ -307,15 +307,38 @@ def cmd_chatgpt(args: argparse.Namespace) -> int:
             return 1
         return 0
     if action == "connect":
+        import threading
+
         started = auth.begin_oauth(open_browser=not args.no_browser)
         print("Open this verification URL in your browser if it didn't open automatically:")
         print(started["url"])
-        print("Waiting for sign-in...")
-        started["thread"].join()
+        print(
+            "\nWaiting for sign-in...\n"
+            "(On a remote VPS without port-forwarding: after signing in, copy the final "
+            "`http://127.0.0.1:...` URL from your browser address bar, paste it here, and press Enter.)"
+        )
+        submit = started.get("submit_callback_url")
+        if callable(submit) and sys.stdin and sys.stdin.isatty():
+            def _read_paste() -> None:
+                while started["thread"].is_alive():
+                    try:
+                        line = sys.stdin.readline()
+                    except Exception:
+                        break
+                    if not line:
+                        break
+                    if submit(line):
+                        break
+            threading.Thread(target=_read_paste, daemon=True).start()
+        try:
+            started["thread"].join()
+        except KeyboardInterrupt:
+            print("\nCancelled.", file=sys.stderr)
+            return 130
         st = auth.status()
         if st["connected"]:
             print(f"Connected ChatGPT subscription ({st['email'] or 'verified'})!")
-            print("Set it via: anima model chatgpt:gpt-5   or   anima model --role fallback chatgpt:gpt-5-mini")
+            print("Set it via: anima model chatgpt:gpt-5.4   or   anima model --role fallback chatgpt:gpt-5-mini")
             return 0
         err = (st.get("pending") or {}).get("error") or "Sign-in did not complete."
         print(f"Failed: {err}", file=sys.stderr)

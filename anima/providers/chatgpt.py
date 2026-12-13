@@ -217,12 +217,30 @@ class ChatGPTAuth:
                 self.end_headers()
                 self.wfile.write(html)
 
+        class _ReusableHTTPServer(HTTPServer):
+            allow_reuse_address = True
+
         try:
-            srv = HTTPServer((CALLBACK_HOST, CALLBACK_PORT), CallbackHandler)
+            srv = _ReusableHTTPServer((CALLBACK_HOST, CALLBACK_PORT), CallbackHandler)
         except OSError:
-            srv = HTTPServer((CALLBACK_HOST, 0), CallbackHandler)
+            srv = _ReusableHTTPServer((CALLBACK_HOST, 0), CallbackHandler)
         port = srv.server_address[1]
         redirect_uri = f"http://{CALLBACK_HOST}:{port}{CALLBACK_PATH}"
+
+        def submit_callback_url(raw_url: str) -> bool:
+            """Accept a pasted redirect URL (for headless VPS without SSH port forwarding)."""
+            cleaned = str(raw_url or "").strip()
+            if not cleaned:
+                return False
+            parsed = urllib.parse.urlparse(cleaned)
+            qs = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items() if v}
+            if not qs.get("code") and not qs.get("error"):
+                return False
+            if qs.get("state") and qs.get("state") != state:
+                return False
+            result_box["params"] = qs
+            got_callback.set()
+            return True
 
         params: dict[str, str] = {
             "client_id": client_id,
@@ -306,7 +324,12 @@ class ChatGPTAuth:
         thread.start()
         if open_browser:
             webbrowser.open(auth_url)
-        return {"url": auth_url, "redirect_uri": redirect_uri, "thread": thread}
+        return {
+            "url": auth_url,
+            "redirect_uri": redirect_uri,
+            "thread": thread,
+            "submit_callback_url": submit_callback_url,
+        }
 
     def get_access_token(self, *, force_refresh: bool = False) -> str:
         with self._lock:
