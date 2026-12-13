@@ -45,7 +45,20 @@ def _convert_messages(system: str, messages: list[dict[str, Any]]) -> list[dict[
                 "content": str(msg.get("content", "")),
             })
         else:
-            out.append({"role": "user", "content": str(msg.get("text") or msg.get("content") or "")})
+            text_val = str(msg.get("text") or msg.get("content") or "")
+            images = msg.get("images") or []
+            if images:
+                parts: list[dict[str, Any]] = []
+                if text_val:
+                    parts.append({"type": "text", "text": text_val})
+                for img in images:
+                    b64 = img.get("data_b64") or ""
+                    mime = img.get("mime_type") or "image/jpeg"
+                    if b64:
+                        parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+                out.append({"role": "user", "content": parts})
+            else:
+                out.append({"role": "user", "content": text_val})
     return out
 
 

@@ -1,0 +1,121 @@
+"""24/7 background service installer for macOS (LaunchAgent) and Linux (systemd)."""
+
+from __future__ import annotations
+
+import platform
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from .config import Config
+
+MAC_LABEL = "com.anima.home"
+LINUX_UNIT = "anima.service"
+
+
+def _anima_executable() -> Path:
+    venv_bin = Path(sys.executable).parent / "anima"
+    if venv_bin.exists():
+        return venv_bin
+    return Path(sys.executable)
+
+
+def _repo_dir() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False) -> dict[str, Any]:
+    sys_name = platform.system()
+    exe = _anima_executable()
+    repo = _repo_dir()
+    args = [str(exe)]
+    if exe.name != "anima":
+        args.extend(["-m", "anima"])
+    args.extend(["--home", str(config.home)])
+    if mode == "ui":
+        args.extend(["ui", "--no-browser"])
+    else:
+        args.append("run")
+
+    if sys_name == "Darwin":
+        plist_dir = Path.home() / "Library" / "LaunchAgents"
+        plist_path = plist_dir / f"{MAC_LABEL}.plist"
+        arg_xml = "\n    ".join(f"<string>{a}</string>" for a in args)
+        log_out = config.home / "service.log"
+        content = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0">\n<dict>\n'
+            f'  <key>Label</key><string>{MAC_LABEL}</string>\n'
+            f'  <key>ProgramArguments</key>\n  <array>\n    {arg_xml}\n  </array>\n'
+            f'  <key>WorkingDirectory</key><string>{repo}</string>\n'
+            f'  <key>EnvironmentVariables</key>\n  <dict>\n'
+            f'    <key>ANIMA_HOME</key><string>{config.home}</string>\n'
+            f'    <key>HF_HUB_DISABLE_XET</key><string>1</string>\n'
+            f'  </dict>\n'
+            f'  <key>StandardOutPath</key><string>{log_out}</string>\n'
+            f'  <key>StandardErrorPath</key><string>{log_out}</string>\n'
+            '  <key>RunAtLoad</key><true/>\n'
+            '  <key>KeepAlive</key><true/>\n'
+            '</dict>\n</plist>\n'
+        )
+        if not dry_run:
+            plist_dir.mkdir(parents=True, exist_ok=True)
+            plist_path.write_text(content, encoding="utf-8")
+            subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True)
+            subprocess.run(["launchctl", "load", "-w", str(plist_path)], capture_output=True)
+        return {"ok": True, "platform": "macOS", "path": str(plist_path), "content": content, "loaded": not dry_run}
+
+    # Linux user systemd service (~/.config/systemd/user/anima.service)
+    unit_dir = Path.home() / ".config" / "systemd" / "user"
+    unit_path = unit_dir / LINUX_UNIT
+    exec_line = " ".join(args)
+    content = (
+        "[Unit]\n"
+        "Description=Anima Autonomous Home\n"
+        "After=network-online.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"WorkingDirectory={repo}\n"
+        f"Environment=ANIMA_HOME={config.home}\n"
+        "Environment=HF_HUB_DISABLE_XET=1\n"
+        f"ExecStart={exec_line}\n"
+        "Restart=always\n"
+        "RestartSec=5\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+    if not dry_run:
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        unit_path.write_text(content, encoding="utf-8")
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+        subprocess.run(["systemctl", "--user", "enable", "--now", LINUX_UNIT], capture_output=True)
+    return {"ok": True, "platform": "Linux", "path": str(unit_path), "content": content, "loaded": not dry_run}
+
+
+def uninstall_service() -> dict[str, Any]:
+    if platform.system() == "Darwin":
+        plist_path = Path.home() / "Library" / "LaunchAgents" / f"{MAC_LABEL}.plist"
+        if plist_path.exists():
+            subprocess.run(["launchctl", "unload", "-w", str(plist_path)], capture_output=True)
+            plist_path.unlink(missing_ok=True)
+            return {"ok": True, "removed": str(plist_path)}
+        return {"ok": True, "removed": None}
+    unit_path = Path.home() / ".config" / "systemd" / "user" / LINUX_UNIT
+    if unit_path.exists():
+        subprocess.run(["systemctl", "--user", "disable", "--now", LINUX_UNIT], capture_output=True)
+        unit_path.unlink(missing_ok=True)
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+        return {"ok": True, "removed": str(unit_path)}
+    return {"ok": True, "removed": None}
+
+
+def service_status() -> dict[str, Any]:
+    if platform.system() == "Darwin":
+        plist_path = Path.home() / "Library" / "LaunchAgents" / f"{MAC_LABEL}.plist"
+        res = subprocess.run(["launchctl", "list", MAC_LABEL], capture_output=True, text=True)
+        return {"platform": "macOS", "installed": plist_path.exists(), "running": res.returncode == 0, "path": str(plist_path)}
+    unit_path = Path.home() / ".config" / "systemd" / "user" / LINUX_UNIT
+    res = subprocess.run(["systemctl", "--user", "is-active", LINUX_UNIT], capture_output=True, text=True)
+    return {"platform": "Linux", "installed": unit_path.exists(), "running": res.stdout.strip() == "active", "path": str(unit_path)}

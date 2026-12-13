@@ -29,6 +29,14 @@
     </div>
   </header>
 
+  <div id="cu-banner" class="cu-banner" hidden>
+    <div id="cu-banner-text" class="cu-banner-text"></div>
+    <div class="row">
+      <button type="button" class="btn small primary" id="btn-cu-allow" data-i18n="cu_allow">Allow 30m</button>
+      <button type="button" class="btn small ghost" id="btn-cu-revoke" data-i18n="cu_revoke">Revoke</button>
+    </div>
+  </div>
+
   <div class="layout">
     <aside class="sidebar">
       <div class="sidebar-section">
@@ -41,6 +49,7 @@
         <button type="button" class="btn full" id="btn-wake" data-i18n="wake_now">Wake Now</button>
         <button type="button" class="btn full ghost" id="btn-dream" data-i18n="dream_now">Consolidate Sleep (Dream)</button>
         <button type="button" class="btn full ghost" id="btn-lora" data-i18n="export_lora">Export LoRA Dataset</button>
+        <button type="button" class="btn full ghost" id="btn-train-lora" data-i18n="train_lora">Train LoRA Adapter</button>
       </div>
 
       <div class="sidebar-footer">
@@ -68,9 +77,14 @@
       <section id="panel-letters" class="panel active">
         <div id="chat-feed" class="chat-feed"></div>
         <form id="chat-form" class="composer">
+          <div id="attach-preview" class="attach-preview" hidden></div>
           <textarea id="chat-input" rows="2" placeholder="Write a letter… or type /model provider:model"></textarea>
           <div class="composer-bar">
-            <span class="hint" data-i18n="composer_hint">Tip: /model provider:model · /status · /dream · Enter to send (Shift+Enter newline)</span>
+            <div class="row">
+              <input type="file" id="chat-image-input" accept="image/*" hidden>
+              <button type="button" class="btn small ghost" id="btn-attach-image" data-i18n="attach_image">📎 Image</button>
+              <span class="hint" data-i18n="composer_hint">Tip: /model provider:model · /status · /dream · Enter to send (Shift+Enter newline)</span>
+            </div>
             <button type="submit" class="btn primary" id="btn-send" data-i18n="send">Send</button>
           </div>
         </form>
@@ -154,6 +168,29 @@
       <label class="checkbox">
         <input type="checkbox" id="set-server-mode">
         <span data-i18n="enable_server_mode">Server Mode (allow shell commands & test-gated self-code edits)</span>
+      </label>
+
+      <label for="set-cu-mode" data-i18n="cu_mode_label">Computer Use (GUI screen & input control)</label>
+      <select id="set-cu-mode">
+        <option value="ask" data-i18n="cu_mode_ask">Ask permission — she requests access; you approve for N minutes</option>
+        <option value="always" data-i18n="cu_mode_always">Always allowed — for a dedicated Mac mini or desktop VM</option>
+        <option value="off" data-i18n="cu_mode_off">Off — GUI control disabled</option>
+      </select>
+
+      <div class="two-col">
+        <div>
+          <label for="set-embedding-model" data-i18n="embedding_model_label">Semantic Embedding Model (optional)</label>
+          <input id="set-embedding-model" type="text" placeholder="ollama:nomic-embed-text or gemini:text-embedding-004">
+        </div>
+        <div>
+          <label for="set-lora-base" data-i18n="lora_base_label">LoRA Base Model (optional, mlx-lm)</label>
+          <input id="set-lora-base" type="text" placeholder="mlx-community/Qwen2.5-7B-Instruct-4bit">
+        </div>
+      </div>
+
+      <label class="checkbox">
+        <input type="checkbox" id="set-lora-auto">
+        <span data-i18n="lora_auto_label">Auto-train personal LoRA adapter monthly</span>
       </label>
 
       <label for="set-tts-mode" data-i18n="tts_mode_label">Telegram Voice Mode (Chirp 3 HD, free-tier capped)</label>

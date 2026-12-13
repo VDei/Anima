@@ -38,7 +38,11 @@ def complete_ollama(
         elif role == "tool":
             conv.append({"role": "tool", "content": str(msg.get("content", ""))})
         else:
-            conv.append({"role": "user", "content": str(msg.get("text") or msg.get("content") or "")})
+            entry_u: dict[str, Any] = {"role": "user", "content": str(msg.get("text") or msg.get("content") or "")}
+            images = [img.get("data_b64") for img in (msg.get("images") or []) if img.get("data_b64")]
+            if images:
+                entry_u["images"] = images
+            conv.append(entry_u)
 
     payload: dict[str, Any] = {
         "model": model,

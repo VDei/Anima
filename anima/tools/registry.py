@@ -9,6 +9,8 @@ from typing import Any, Callable
 from ..core.being import BeingRoom, create_being_record, update_being_identity
 from ..memory.recall import MemoryEngine
 from ..store import Store, utc_now
+from .computer import ComputerController
+from .feeds import FeedManager
 from .server import run_shell_command, self_code_action
 from .web import read_webpage, web_search
 
@@ -22,10 +24,13 @@ class ToolContext:
     rooms_dir: Any
     config: Any
     animals: Any = None
+    feeds: FeedManager | None = None
+    computer: ComputerController | None = None
     creator_sent_voice: bool = False
     on_event: Callable[[str, dict[str, Any]], None] | None = None
     sleep_requested: dict[str, Any] | None = None
     messaged_creator: bool = False
+    pending_images: list[dict[str, str]] | None = None
 
 
 def _schema(props: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
@@ -144,6 +149,44 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         ),
     },
     {
+        "name": "feeds",
+        "description": "Manage your own RSS/Atom subscriptions (blogs, science feeds, news) and read fresh headlines.",
+        "parameters": _schema(
+            {
+                "action": {"type": "string", "enum": ["list", "subscribe", "unsubscribe", "read"], "description": "Action to perform."},
+                "url": {"type": "string", "description": "Feed URL (for subscribe, unsubscribe, or reading a single feed)."},
+                "title": {"type": "string", "description": "Optional custom title when subscribing."},
+            },
+            required=["action"],
+        ),
+    },
+    {
+        "name": "computer_use",
+        "description": (
+            "Observe or control the desktop GUI (screenshot, open_app, click, double_click, right_click, move, scroll, type_text, hotkey, active_window, status, request_access). "
+            "When creator approval is required, use request_access with a clear reason and wait for approval."
+        ),
+        "parameters": _schema(
+            {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "request_access", "screenshot", "active_window", "open_app", "click", "double_click", "right_click", "move", "scroll", "type_text", "hotkey"],
+                    "description": "GUI action to perform.",
+                },
+                "reason": {"type": "string", "description": "For request_access: why you'd like temporary desktop access."},
+                "minutes": {"type": "integer", "description": "For request_access: requested duration in minutes (default 30)."},
+                "app": {"type": "string", "description": "For open_app: app name (e.g. Safari, Notes) or URL."},
+                "x": {"type": "number", "description": "X screen coordinate for mouse actions."},
+                "y": {"type": "number", "description": "Y screen coordinate for mouse actions."},
+                "dx": {"type": "integer", "description": "Horizontal scroll delta."},
+                "dy": {"type": "integer", "description": "Vertical scroll delta (negative = scroll down)."},
+                "text": {"type": "string", "description": "For type_text: text to type (supports Unicode/Ukrainian)."},
+                "keys": {"type": "array", "items": {"type": "string"}, "description": "For hotkey: e.g. ['command', 'c'] or ['return']."},
+            },
+            required=["action"],
+        ),
+    },
+    {
         "name": "room_file",
         "description": "List, read, or write files inside your own personal workspace room on disk (previous versions are kept on edit; no files are deleted).",
         "parameters": _schema(
@@ -249,11 +292,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 def available_tools(config: Any) -> list[dict[str, Any]]:
     web_on = bool(getattr(config, "web_enabled", True))
     server_on = bool(getattr(config, "server_mode", False))
+    cu_mode = str(getattr(config, "computer_use_mode", "ask") or "ask").lower()
     out: list[dict[str, Any]] = []
     for t in TOOL_SCHEMAS:
-        if t["name"] in ("web_search", "read_page") and not web_on:
+        if t["name"] in ("web_search", "read_page", "feeds") and not web_on:
             continue
         if t["name"] in ("run_shell", "self_code") and not server_on:
+            continue
+        if t["name"] == "computer_use" and cu_mode == "off":
             continue
         out.append(t)
     return out
@@ -418,6 +464,41 @@ def execute_tool(ctx: ToolContext, name: str, args: dict[str, Any]) -> str:
                 return f"Page error: {res.get('error')}"
             head = f"# {res['title']}\nURL: {res['url']}\n\n" if res.get("title") else f"URL: {res['url']}\n\n"
             return head + res["text"]
+
+        if name == "feeds":
+            if not ctx.config.web_enabled:
+                return "Web access is currently disabled in config."
+            fm = ctx.feeds or FeedManager(ctx.store)
+            act = str(args.get("action") or "").strip().lower()
+            if act == "list":
+                rows = fm.list_feeds(ctx.being_id)
+                if not rows:
+                    return "No RSS/Atom feeds subscribed yet."
+                return "\n".join(f"- [{r['id']}] {r['title']}: {r['url']}" for r in rows)
+            if act == "subscribe":
+                res = fm.subscribe(ctx.being_id, str(args.get("url") or ""), title=str(args.get("title") or ""))
+                if not res.get("ok"):
+                    return f"Subscribe failed: {res.get('error')}"
+                return f"Subscribed to '{res['title']}' ({res['url']})."
+            if act == "unsubscribe":
+                return fm.unsubscribe(ctx.being_id, str(args.get("url") or args.get("title") or ""))
+            if act == "read":
+                return fm.read_feeds(ctx.being_id, url=str(args.get("url") or ""))
+            return f"Unknown feeds action '{act}'."
+
+        if name == "computer_use":
+            cu = ctx.computer or ComputerController(ctx.store, ctx.config)
+            res = cu.execute(ctx.being_id, str(args.get("action") or ""), args)
+            if res.get("pending_approval") or res.get("needs_approval"):
+                if ctx.on_event:
+                    ctx.on_event("computer_use_requested", cu.status())
+            if res.get("image"):
+                if ctx.pending_images is None:
+                    ctx.pending_images = []
+                ctx.pending_images.append(res["image"])
+                res_copy = {k: v for k, v in res.items() if k != "image"}
+                return json.dumps(res_copy, ensure_ascii=False)
+            return json.dumps(res, ensure_ascii=False)
 
         if name == "room_file":
             room = BeingRoom(ctx.rooms_dir, ctx.being_id)

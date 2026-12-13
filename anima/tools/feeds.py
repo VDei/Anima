@@ -1,0 +1,160 @@
+"""RSS & Atom feed subscriptions ('Windows to the World') — pure Python stdlib."""
+
+from __future__ import annotations
+
+import html
+import re
+import ssl
+import urllib.request
+import xml.etree.ElementTree as ET
+from typing import Any
+
+from ..store import Store, utc_now
+from .web import USER_AGENT, _is_public_url
+
+MAX_FEED_BYTES = 1_000_000
+
+
+def _strip_tags(text: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html.unescape(text or ""))).strip()
+
+
+def _local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1].lower() if "}" in tag else tag.lower()
+
+
+def parse_feed_xml(raw_xml: str, *, limit: int = 8) -> dict[str, Any]:
+    root = ET.fromstring(raw_xml)
+    kind = _local(root.tag)
+    title = ""
+    items: list[dict[str, str]] = []
+
+    if kind == "rss" or any(_local(ch.tag) == "channel" for ch in root):
+        chan = next((ch for ch in root if _local(ch.tag) == "channel"), root)
+        for ch in chan:
+            tag = _local(ch.tag)
+            if tag == "title" and not title:
+                title = _strip_tags(ch.text or "")
+            elif tag == "item" and len(items) < limit:
+                it: dict[str, str] = {"title": "", "link": "", "published": "", "summary": ""}
+                for sub in ch:
+                    st = _local(sub.tag)
+                    if st == "title":
+                        it["title"] = _strip_tags(sub.text or "")
+                    elif st == "link":
+                        it["link"] = (sub.text or "").strip()
+                    elif st in ("pubdate", "date", "published"):
+                        it["published"] = (sub.text or "").strip()[:32]
+                    elif st in ("description", "summary", "encoded"):
+                        if not it["summary"]:
+                            it["summary"] = _strip_tags(sub.text or "")[:280]
+                if it["title"] or it["link"]:
+                    items.append(it)
+    else:
+        # Atom feed
+        for ch in root:
+            tag = _local(ch.tag)
+            if tag == "title" and not title:
+                title = _strip_tags(ch.text or "")
+            elif tag == "entry" and len(items) < limit:
+                it = {"title": "", "link": "", "published": "", "summary": ""}
+                for sub in ch:
+                    st = _local(sub.tag)
+                    if st == "title":
+                        it["title"] = _strip_tags(sub.text or "")
+                    elif st == "link" and not it["link"]:
+                        href = sub.attrib.get("href") or (sub.text or "")
+                        if href.strip():
+                            it["link"] = href.strip()
+                    elif st in ("published", "updated"):
+                        if not it["published"]:
+                            it["published"] = (sub.text or "").strip()[:32]
+                    elif st in ("summary", "content"):
+                        if not it["summary"]:
+                            it["summary"] = _strip_tags(sub.text or "")[:280]
+                if it["title"] or it["link"]:
+                    items.append(it)
+
+    return {"title": title or "Untitled Feed", "items": items}
+
+
+def fetch_feed(url: str, *, limit: int = 8, timeout: float = 15.0) -> dict[str, Any]:
+    ok, err = _is_public_url(url)
+    if not ok:
+        return {"ok": False, "url": url, "error": err, "items": []}
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": USER_AGENT, "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ssl.create_default_context()) as resp:
+            raw = resp.read(MAX_FEED_BYTES).decode(resp.headers.get_content_charset() or "utf-8", errors="replace")
+        parsed = parse_feed_xml(raw, limit=limit)
+        return {"ok": True, "url": url, **parsed}
+    except Exception as exc:
+        return {"ok": False, "url": url, "error": f"Feed error: {exc}", "items": []}
+
+
+class FeedManager:
+    """Manages RSS/Atom subscriptions chosen freely by each being."""
+
+    MAX_FEEDS_PER_BEING = 20
+
+    def __init__(self, store: Store) -> None:
+        self.store = store
+
+    def list_feeds(self, being_id: str) -> list[dict[str, Any]]:
+        return self.store.query(
+            "SELECT id, title, url, last_checked_at, created_at FROM feeds WHERE being_id = ? ORDER BY id ASC",
+            (being_id,),
+        )
+
+    def subscribe(self, being_id: str, url: str, *, title: str = "") -> dict[str, Any]:
+        existing = self.list_feeds(being_id)
+        if len(existing) >= self.MAX_FEEDS_PER_BEING:
+            return {"ok": False, "error": f"Feed limit reached ({self.MAX_FEEDS_PER_BEING})."}
+        fetched = fetch_feed(url.strip(), limit=3)
+        if not fetched["ok"]:
+            return fetched
+        final_title = title.strip()[:120] or fetched["title"][:120]
+        now = utc_now()
+        with self.store.tx() as c:
+            c.execute(
+                "INSERT INTO feeds(being_id, title, url, last_checked_at, created_at) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(being_id, url) DO UPDATE SET title = excluded.title, last_checked_at = excluded.last_checked_at",
+                (being_id, final_title, url.strip(), now, now),
+            )
+        return {"ok": True, "title": final_title, "url": url.strip(), "sample_items": fetched["items"]}
+
+    def unsubscribe(self, being_id: str, ref: str) -> str:
+        cleaned = ref.strip()
+        with self.store.tx() as c:
+            cur = c.execute(
+                "DELETE FROM feeds WHERE being_id = ? AND (url = ? OR lower(title) = lower(?) OR CAST(id AS TEXT) = ?)",
+                (being_id, cleaned, cleaned, cleaned),
+            )
+        return f"Unsubscribed from '{cleaned}'." if cur.rowcount else f"No subscription found matching '{cleaned}'."
+
+    def read_feeds(self, being_id: str, *, url: str = "", limit_per_feed: int = 5) -> str:
+        if url.strip():
+            targets = [{"title": url.strip(), "url": url.strip()}]
+        else:
+            targets = self.list_feeds(being_id)
+        if not targets:
+            return "You are not subscribed to any RSS/Atom feeds yet. Use feeds(action='subscribe', url=...) to add one."
+
+        now = utc_now()
+        sections: list[str] = []
+        for f in targets[:8]:
+            res = fetch_feed(f["url"], limit=limit_per_feed)
+            if not res["ok"]:
+                sections.append(f"## {f['title']} — error: {res.get('error')}")
+                continue
+            with self.store.tx() as c:
+                c.execute("UPDATE feeds SET last_checked_at = ? WHERE being_id = ? AND url = ?", (now, being_id, f["url"]))
+            lines = [f"## {res['title']} ({f['url']})"]
+            for it in res["items"]:
+                pub = f" [{it['published']}]" if it.get("published") else ""
+                lines.append(f"- **{it['title']}**{pub}\n  {it['link']}\n  {it['summary']}")
+            sections.append("\n".join(lines))
+        return "\n\n".join(sections)

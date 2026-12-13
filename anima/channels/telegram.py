@@ -296,6 +296,27 @@ class TelegramBridge:
             except Exception as exc:
                 log.warning("Telegram delivery failed for message #%s: %s", row["id"], exc)
                 break
+        # Also alert the creator in Telegram if a being requested Computer Use access
+        cu_pending = (self.world.computer.status() or {}).get("pending")
+        if isinstance(cu_pending, dict) and cu_pending.get("requested_at"):
+            req_ts = str(cu_pending["requested_at"])
+            last_sent = str(self.world.store.kv_get("telegram_last_cu_req", "") or "")
+            if req_ts != last_sent:
+                who = cu_pending.get("being_id") or "primary"
+                b = self.world.get_being(str(who))
+                bname = b["name"] if b else str(who)
+                mins = int(cu_pending.get("minutes") or 30)
+                reason = cu_pending.get("reason") or ""
+                try:
+                    self.send_text(
+                        chat_id,
+                        f"🖥️ {bname} is asking for Computer Use access ({mins} min):\n"
+                        f"\"{reason}\"\n\n"
+                        f"Reply /allow_computer {mins} to approve, or /revoke_computer to deny.",
+                    )
+                    self.world.store.kv_set("telegram_last_cu_req", req_ts)
+                except Exception as exc:
+                    log.debug("Failed to send Computer Use alert to Telegram: %s", exc)
         return sent
 
     def poll_once(self) -> int:
@@ -313,10 +334,13 @@ class TelegramBridge:
                 offset = uid + 1
                 self.world.store.kv_set("telegram_offset", offset)
             msg = upd.get("message") or {}
-            text = str(msg.get("text") or "").strip()
+            text = str(msg.get("text") or msg.get("caption") or "").strip()
             voice_obj = msg.get("voice")
+            photos = msg.get("photo")
+            doc_obj = msg.get("document")
+            is_img_doc = isinstance(doc_obj, dict) and str(doc_obj.get("mime_type") or "").startswith("image/")
             chat_id = str((msg.get("chat") or {}).get("id") or "")
-            if not chat_id or (not text and not voice_obj):
+            if not chat_id or (not text and not voice_obj and not photos and not is_img_doc):
                 continue
             # Auto-pair first chat if chat_id is not set yet
             if not allowed_chat:
@@ -328,6 +352,7 @@ class TelegramBridge:
                 continue
 
             channel = "telegram"
+            attachments: list[dict[str, Any]] = []
             if voice_obj and not text:
                 channel = "telegram_voice"
                 raw_audio = self._download_file(str(voice_obj.get("file_id") or ""))
@@ -335,7 +360,33 @@ class TelegramBridge:
                 if heard:
                     text = f"[Voice message]: {heard}"
                 else:
-                    text = "[Creator sent a voice message, but no speech-to-text backend (mlx_whisper / Gemini / OpenAI key) is configured yet to transcribe it.]"
+                    text = "[Creator sent a voice message, but no speech-to-text backend (mlx_whisper / faster-whisper / Gemini / OpenAI key) is configured yet to transcribe it.]"
+
+            if photos and isinstance(photos, list):
+                best = photos[-1]
+                fid = str((best or {}).get("file_id") or "")
+                raw_img = self._download_file(fid) if fid else None
+                if raw_img:
+                    media_dir = self.world.config.home / "media"
+                    media_dir.mkdir(parents=True, exist_ok=True)
+                    out_path = media_dir / f"tg_{uid}.jpg"
+                    out_path.write_bytes(raw_img)
+                    attachments.append({"kind": "image", "mime_type": "image/jpeg", "path": str(out_path), "filename": out_path.name})
+                    if not text:
+                        text = "[Image attached]"
+            elif is_img_doc and isinstance(doc_obj, dict):
+                fid = str(doc_obj.get("file_id") or "")
+                mime = str(doc_obj.get("mime_type") or "image/png")
+                ext = ".png" if "png" in mime else (".webp" if "webp" in mime else ".jpg")
+                raw_img = self._download_file(fid) if fid else None
+                if raw_img:
+                    media_dir = self.world.config.home / "media"
+                    media_dir.mkdir(parents=True, exist_ok=True)
+                    out_path = media_dir / f"tg_{uid}{ext}"
+                    out_path.write_bytes(raw_img)
+                    attachments.append({"kind": "image", "mime_type": mime, "path": str(out_path), "filename": out_path.name})
+                    if not text:
+                        text = "[Image attached]"
 
             being_id = "primary"
             if text.startswith("@"):
@@ -346,7 +397,13 @@ class TelegramBridge:
                         being_id = found["id"]
                         text = parts[1].strip()
 
-            res = self.world.handle_creator_input(text, being_id=being_id, channel=channel, wake_async=True)
+            res = self.world.handle_creator_input(
+                text,
+                being_id=being_id,
+                channel=channel,
+                wake_async=True,
+                attachments=attachments or None,
+            )
             if res.get("reply"):
                 self.send_text(chat_id, res["reply"])
             handled += 1

@@ -13,11 +13,14 @@ from typing import Any
 from ..animals import AnimalHouse
 from ..config import Config
 from ..memory.dreaming import consolidate_sleep, should_dream
-from ..memory.lora import export_lora_dataset
+from ..memory.embeddings import EmbeddingClient
+from ..memory.lora import export_lora_dataset, run_lora_training
 from ..memory.recall import MemoryEngine
 from ..providers.base import parse_model_spec
 from ..providers.router import ModelRouter
 from ..store import Store, utc_now
+from ..tools.computer import ComputerController
+from ..tools.feeds import FeedManager
 from ..tts import CHIRP3_VOICES, TTSEngine, normalize_voice_name
 from .being import BeingRoom, create_being_record
 from .episode import run_episode
@@ -32,9 +35,12 @@ class World:
         self.config = config
         self.config.home.mkdir(parents=True, exist_ok=True)
         self.store = Store(config.db_path)
-        self.memory = MemoryEngine(self.store)
+        self.embeddings = EmbeddingClient(self.store, config)
+        self.memory = MemoryEngine(self.store, embeddings=self.embeddings)
         self.router = ModelRouter(config)
         self.animals = AnimalHouse(self.store, config)
+        self.feeds = FeedManager(self.store)
+        self.computer = ComputerController(self.store, config)
         self.tts = TTSEngine(self.store, config)
         self._wake_locks: dict[str, threading.Lock] = {}
         self._lock_guard = threading.Lock()
@@ -180,11 +186,15 @@ class World:
         *,
         being_id: str = "primary",
         channel: str = "web",
+        attachments: list[dict[str, Any]] | None = None,
         wake_async: bool = True,
     ) -> dict[str, Any]:
         cleaned = text.strip()
-        if not cleaned:
+        atts = attachments or []
+        if not cleaned and not atts:
             return {"ok": False, "error": "Empty message"}
+        if not cleaned and atts:
+            cleaned = "[Sent an image]"
 
         being = self.get_being(being_id)
         if not being:
@@ -295,13 +305,28 @@ class World:
                     ),
                 }
 
+            if cmd in ("/allow_computer", "/approve_computer"):
+                mins = int(arg) if arg.isdigit() else 30
+                grant = self.computer.grant_access(mins, granted_by=channel)
+                self.publish("computer_use_updated", self.computer.status())
+                return {
+                    "ok": True,
+                    "command": cmd,
+                    "reply": f"Computer Use granted for {grant['minutes']} minutes (until {grant['until'][:16]} UTC).",
+                }
+
+            if cmd in ("/revoke_computer", "/deny_computer"):
+                self.computer.revoke_access()
+                self.publish("computer_use_updated", self.computer.status())
+                return {"ok": True, "command": cmd, "reply": "Computer Use access revoked."}
+
         # Normal letter to being
         now = utc_now()
         with self.store.tx() as c:
             cur = c.execute(
-                "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at) "
-                "VALUES ('creator', 'creator', 'being', ?, ?, ?, ?)",
-                (bid, cleaned, channel, now),
+                "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at, attachments) "
+                "VALUES ('creator', 'creator', 'being', ?, ?, ?, ?, ?)",
+                (bid, cleaned, channel, now, json.dumps(atts, ensure_ascii=False)),
             )
             msg_id = int(cur.lastrowid)
             c.execute("UPDATE beings SET wake_requested_at = ? WHERE id = ?", (now, bid))
@@ -339,6 +364,8 @@ class World:
                 being_id=being_id,
                 trigger=trigger,
                 animals=self.animals,
+                feeds=self.feeds,
+                computer=self.computer,
                 on_event=self.publish,
             )
             # Trigger automatic dreaming if enough unconsolidated episodes accumulated
@@ -381,6 +408,19 @@ class World:
         self.store.log_event("lora_exported", res, being_id=being["id"])
         return res
 
+    def train_lora(self, being_id: str = "primary", *, base_model: str = "", iters: int = 120) -> dict[str, Any]:
+        being = self.get_being(being_id)
+        if not being:
+            raise ValueError(f"Being not found: {being_id}")
+        return run_lora_training(
+            self.store,
+            being_id=being["id"],
+            exports_dir=self.config.exports_dir,
+            adapters_dir=self.config.home / "adapters",
+            base_model=base_model or self.config.lora_base_model,
+            iters=iters,
+        )
+
     # ---- Queries for UI / CLI ----
 
     def conversation(self, being_id: str, limit: int = 80) -> list[dict[str, Any]]:
@@ -391,6 +431,22 @@ class World:
             (being_id, being_id, limit),
         )
         rows.reverse()
+        for r in rows:
+            raw_att = r.get("attachments")
+            parsed: list[dict[str, Any]] = []
+            if isinstance(raw_att, str) and raw_att.strip():
+                try:
+                    val = json.loads(raw_att)
+                    if isinstance(val, list):
+                        parsed = val
+                except Exception:
+                    parsed = []
+            elif isinstance(raw_att, list):
+                parsed = raw_att
+            for item in parsed:
+                if isinstance(item, dict) and item.get("path") and not item.get("filename"):
+                    item["filename"] = Path(str(item["path"])).name
+            r["attachments"] = parsed
         return rows
 
     def being_overview(self, being_id: str) -> dict[str, Any]:
@@ -445,6 +501,8 @@ class World:
             "room_files": room.list_files(),
             "relationships": rels,
             "animals": self.animals.list_animals(),
+            "feeds": self.feeds.list_feeds(bid),
+            "computer_use": self.computer.status(),
         }
 
     # ---- Background heartbeat loop ----
@@ -483,6 +541,15 @@ class World:
                 self.store.kv_set("last_backup_day", today)
             except Exception as exc:
                 log.warning("Daily backup failed: %s", exc)
+
+        # Optional monthly automated LoRA growth cycle (runs quietly once per month when configured)
+        month = datetime.now(timezone.utc).strftime("%Y-%m")
+        if self.config.lora_auto_monthly and self.config.lora_base_model and self.store.kv_get("last_auto_lora_month") != month:
+            self.store.kv_set("last_auto_lora_month", month)
+            try:
+                self.train_lora("primary")
+            except Exception as exc:
+                log.warning("Monthly auto LoRA training skipped: %s", exc)
         return results
 
     def start_background(self, *, interval: float = 4.0) -> None:

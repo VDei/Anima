@@ -12,6 +12,23 @@
       wake_now: "Wake Now",
       dream_now: "Consolidate Sleep (Dream)",
       export_lora: "Export LoRA Dataset",
+      train_lora: "Train LoRA Adapter",
+      attach_image: "📎 Image",
+      cu_allow: "Allow 30m",
+      cu_revoke: "Revoke",
+      cu_deny: "Deny",
+      cu_mode_label: "Computer Use (GUI screen & input control)",
+      cu_mode_ask: "Ask permission — she requests access; you approve for N minutes",
+      cu_mode_always: "Always allowed — for a dedicated Mac mini or desktop VM",
+      cu_mode_off: "Off — GUI control disabled",
+      embedding_model_label: "Semantic Embedding Model (optional)",
+      lora_base_label: "LoRA Base Model (optional, mlx-lm)",
+      lora_auto_label: "Auto-train personal LoRA adapter monthly",
+      self_feeds: "Subscribed RSS Feeds",
+      lora_train_started: "Training LoRA adapter…",
+      lora_train_done: "LoRA adapter trained: ",
+      cu_granted_toast: "Computer Use granted",
+      cu_revoked_toast: "Computer Use revoked",
       tab_letters: "Letters",
       tab_mind: "Mind & Self",
       tab_notes: "Notes",
@@ -101,6 +118,23 @@
       wake_now: "Розбудити зараз",
       dream_now: "Осмислити сон (Dream)",
       export_lora: "Експорт LoRA датасету",
+      train_lora: "Навчити LoRA адаптер",
+      attach_image: "📎 Фото",
+      cu_allow: "Дозволити 30 хв",
+      cu_revoke: "Забрати доступ",
+      cu_deny: "Відхилити",
+      cu_mode_label: "Computer Use (керування екраном і GUI)",
+      cu_mode_ask: "Питати дозвіл — вона просить доступ, ти даєш на N хвилин",
+      cu_mode_always: "Завжди дозволено — для окремого Mac mini або VM",
+      cu_mode_off: "Вимкнено — без доступу до GUI",
+      embedding_model_label: "Модель семантичних ембедингів (необов'язково)",
+      lora_base_label: "Базова модель для LoRA (необов'язково, mlx-lm)",
+      lora_auto_label: "Автоматично донавчати персональну LoRA раз на місяць",
+      self_feeds: "Підписки RSS",
+      lora_train_started: "Навчання LoRA адаптера…",
+      lora_train_done: "LoRA адаптер навчено: ",
+      cu_granted_toast: "Доступ до Computer Use надано",
+      cu_revoked_toast: "Доступ до Computer Use скасовано",
       tab_letters: "Листи",
       tab_mind: "Розум і Я",
       tab_notes: "Нотатки",
@@ -189,6 +223,7 @@
   let activeTab = "letters";
   let activeModelRole = "primary";
   let commandReplies = [];
+  let pendingImages = [];
 
   const $ = (id) => document.getElementById(id);
   const t = (key) => (I18N[lang] && I18N[lang][key]) || I18N.en[key] || key;
@@ -271,6 +306,68 @@
     }
   }
 
+  function renderComputerUseBanner() {
+    const banner = $("cu-banner");
+    const textEl = $("cu-banner-text");
+    const allowBtn = $("btn-cu-allow");
+    const revokeBtn = $("btn-cu-revoke");
+    const cu = homeState?.computer_use || overview?.computer_use;
+    if (!cu || cu.mode === "off") {
+      banner.hidden = true;
+      return;
+    }
+    if (cu.pending) {
+      const mins = cu.pending.minutes || 30;
+      banner.classList.add("pending");
+      banner.hidden = false;
+      textEl.textContent = `🖥️ Computer Use requested (${mins}m): "${cu.pending.reason}"`;
+      allowBtn.hidden = false;
+      allowBtn.dataset.minutes = String(mins);
+      allowBtn.textContent = lang === "uk" ? `Дозволити ${mins} хв` : `Allow ${mins}m`;
+      revokeBtn.textContent = t("cu_deny");
+      return;
+    }
+    if (cu.active && cu.mode === "ask") {
+      banner.classList.remove("pending");
+      banner.hidden = false;
+      const until = cu.granted_until ? cu.granted_until.slice(0, 16).replace("T", " ") + " UTC" : "";
+      textEl.textContent = lang === "uk"
+        ? `🖥️ Computer Use активний (до ${until})`
+        : `🖥️ Computer Use active (until ${until})`;
+      allowBtn.hidden = true;
+      revokeBtn.textContent = t("cu_revoke");
+      return;
+    }
+    banner.hidden = true;
+  }
+
+  function renderAttachPreview() {
+    const box = $("attach-preview");
+    box.replaceChildren();
+    if (!pendingImages.length) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    pendingImages.forEach((img, idx) => {
+      box.appendChild(
+        el(
+          "span",
+          { class: "attach-chip" },
+          el("span", { text: `🖼️ ${img.name}` }),
+          el("button", {
+            type: "button",
+            text: "×",
+            onclick: () => {
+              pendingImages.splice(idx, 1);
+              renderAttachPreview();
+            },
+          }),
+        ),
+      );
+    });
+  }
+
   function renderHeader() {
     const b = overview?.being;
     if (!b) return;
@@ -281,6 +378,7 @@
     $("being-meta").textContent = `${b.kind} · ${t("status_" + b.status) || b.status}${mood}${next}`;
     $("home-pulse").classList.toggle("paused", Boolean(homeState?.paused));
     $("btn-pause").textContent = homeState?.paused ? t("resume") : t("pause");
+    renderComputerUseBanner();
   }
 
   let activeAudio = null;
@@ -332,14 +430,21 @@
         });
         meta.appendChild(playBtn);
       }
-      feed.appendChild(
-        el(
-          "div",
-          { class: "msg " + role },
-          meta,
-          el("div", { text: m.content }),
-        ),
-      );
+      const children = [meta, el("div", { text: m.content })];
+      const atts = Array.isArray(m.attachments) ? m.attachments : [];
+      const imgAtts = atts.filter((a) => a && a.kind === "image" && a.filename);
+      if (imgAtts.length) {
+        const imgBox = el("div", { class: "msg-images" });
+        for (const a of imgAtts) {
+          imgBox.appendChild(el("img", {
+            class: "msg-img",
+            src: `/api/media/${encodeURIComponent(a.filename)}`,
+            alt: a.filename,
+          }));
+        }
+        children.push(imgBox);
+      }
+      feed.appendChild(el("div", { class: "msg " + role }, ...children));
     }
     feed.scrollTop = feed.scrollHeight;
   }
@@ -372,6 +477,10 @@
         (r) => `${r.from_name} → ${r.to_name}: ${r.proposed_kind} (${r.status})${r.note ? " — " + r.note : ""}`,
       );
       addCard(t("self_relationships"), lines);
+    }
+    if (overview.feeds?.length) {
+      const flines = overview.feeds.map((f) => `${f.title || f.url} (${f.url})`);
+      addCard(t("self_feeds"), flines);
     }
   }
 
@@ -718,7 +827,7 @@
     const es = new EventSource("/api/events");
     $("live-status").textContent = t("connected");
     const refresh = () => { loadState().catch(() => {}); };
-    ["episode_started", "being_thought", "tool_used", "message_to_creator", "message_from_creator", "episode_done", "episode_failed", "model_changed", "model_failover", "dream_done", "being_created", "animal_updated", "home_status"]
+    ["episode_started", "being_thought", "tool_used", "message_to_creator", "message_from_creator", "episode_done", "episode_failed", "model_changed", "model_failover", "dream_done", "being_created", "animal_updated", "home_status", "computer_use_requested", "computer_use_updated"]
       .forEach((evt) => {
         es.addEventListener(evt, (e) => {
           try {
@@ -753,16 +862,35 @@
     });
   });
 
+  $("btn-attach-image").addEventListener("click", () => $("chat-image-input").click());
+  $("chat-image-input").addEventListener("change", (e) => {
+    const files = Array.from(e.target.files || []);
+    for (const file of files.slice(0, 4)) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = String(reader.result || "");
+        const b64 = result.includes(",") ? result.split(",", 2)[1] : result;
+        pendingImages.push({ name: file.name, mime_type: file.type || "image/jpeg", data_b64: b64 });
+        renderAttachPreview();
+      };
+      reader.readAsDataURL(file);
+    }
+    e.target.value = "";
+  });
+
   $("chat-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const input = $("chat-input");
     const text = input.value.trim();
-    if (!text) return;
+    if (!text && !pendingImages.length) return;
     input.value = "";
+    const imgs = pendingImages.map((im) => ({ mime_type: im.mime_type, data_b64: im.data_b64 }));
+    pendingImages = [];
+    renderAttachPreview();
     try {
       const res = await api("/api/message", {
         method: "POST",
-        body: JSON.stringify({ text, being_id: activeBeingId, async: true }),
+        body: JSON.stringify({ text: text || "[Image attached]", being_id: activeBeingId, async: true, images: imgs }),
       });
       if (res.reply) {
         commandReplies.push({
@@ -838,6 +966,10 @@
   $("btn-settings").addEventListener("click", () => {
     $("set-web-enabled").checked = Boolean(homeState?.web_enabled);
     $("set-server-mode").checked = Boolean(homeState?.server_mode);
+    $("set-cu-mode").value = homeState?.computer_use_mode || "ask";
+    $("set-embedding-model").value = homeState?.embedding_model || "";
+    $("set-lora-base").value = homeState?.lora_base_model || "";
+    $("set-lora-auto").checked = Boolean(homeState?.lora_auto_monthly);
     $("set-tts-mode").value = homeState?.tts?.voice_mode || "auto";
     const tts = homeState?.tts;
     $("tts-status-line").textContent = tts?.configured
@@ -857,6 +989,10 @@
     const payload = {
       web_enabled: $("set-web-enabled").checked,
       server_mode: $("set-server-mode").checked,
+      computer_use_mode: $("set-cu-mode").value,
+      embedding_model: $("set-embedding-model").value.trim(),
+      lora_base_model: $("set-lora-base").value.trim(),
+      lora_auto_monthly: $("set-lora-auto").checked,
       tts_voice_mode: $("set-tts-mode").value,
       api_keys: apiKeys,
     };
@@ -905,6 +1041,37 @@
     try {
       const res = await api("/api/export-lora", { method: "POST", body: JSON.stringify({ being_id: activeBeingId }) });
       showToast(`${t("lora_done")}${res.total_samples} samples (${res.output_dir})`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("btn-train-lora").addEventListener("click", async () => {
+    showToast(t("lora_train_started"));
+    try {
+      const res = await api("/api/train-lora", { method: "POST", body: JSON.stringify({ being_id: activeBeingId }) });
+      showToast(`${t("lora_train_done")}${res.adapter_path}`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("btn-cu-allow").addEventListener("click", async () => {
+    const mins = Number($("btn-cu-allow").dataset.minutes || 30);
+    try {
+      await api("/api/computer/allow", { method: "POST", body: JSON.stringify({ minutes: mins }) });
+      showToast(`${t("cu_granted_toast")} (${mins}m)`);
+      await loadState();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("btn-cu-revoke").addEventListener("click", async () => {
+    try {
+      await api("/api/computer/revoke", { method: "POST", body: "{}" });
+      showToast(t("cu_revoked_toast"));
+      await loadState();
     } catch (err) {
       showToast(err.message);
     }

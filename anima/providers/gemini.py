@@ -69,10 +69,18 @@ def complete_gemini(
                 contents.append({"role": "user", "parts": [part]})
         else:
             text = str(msg.get("text") or msg.get("content") or "")
+            parts_u: list[dict[str, Any]] = []
+            for img in msg.get("images") or []:
+                b64 = img.get("data_b64") or ""
+                mime = img.get("mime_type") or "image/jpeg"
+                if b64:
+                    parts_u.append({"inlineData": {"mimeType": mime, "data": b64}})
+            if text or not parts_u:
+                parts_u.append({"text": text})
             if contents and contents[-1]["role"] == "user":
-                contents[-1]["parts"].append({"text": text})
+                contents[-1]["parts"].extend(parts_u)
             else:
-                contents.append({"role": "user", "parts": [{"text": text}]})
+                contents.append({"role": "user", "parts": parts_u})
 
     payload: dict[str, Any] = {
         "contents": contents,

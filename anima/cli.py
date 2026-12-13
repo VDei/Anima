@@ -216,6 +216,71 @@ def cmd_export_lora(args: argparse.Namespace) -> int:
         w.close()
 
 
+def cmd_train_lora(args: argparse.Namespace) -> int:
+    w = _world(args)
+    try:
+        res = w.train_lora(args.being, base_model=args.base_model or "", iters=args.iters)
+        if not res.get("ok"):
+            print(f"LoRA training did not run: {res.get('error')}", file=sys.stderr)
+            return 1
+        print(f"LoRA adapter trained ({res.get('samples')} samples, {res.get('iters')} iters)")
+        print(f"  Adapter path: {res.get('adapter_path')}")
+        return 0
+    finally:
+        w.close()
+
+
+def cmd_service(args: argparse.Namespace) -> int:
+    from .deploy import install_service, service_status, uninstall_service
+
+    cfg = Config.load(args.home)
+    if args.action == "install":
+        res = install_service(cfg, mode=args.mode, dry_run=args.dry_run)
+        print(f"[{res['platform']}] Service file: {res['path']}")
+        if args.dry_run:
+            print(res["content"])
+        else:
+            print("Installed and started 24/7 background service.")
+        return 0
+    if args.action == "uninstall":
+        res = uninstall_service()
+        print(f"Removed: {res['removed']}" if res.get("removed") else "Service was not installed.")
+        return 0
+    st = service_status()
+    print(f"[{st['platform']}] Installed: {st['installed']} | Running: {st['running']} | Path: {st['path']}")
+    return 0
+
+
+def cmd_computer(args: argparse.Namespace) -> int:
+    w = _world(args)
+    try:
+        w.ensure_initialized()
+        if args.action == "status":
+            st = w.computer.status()
+            print(json.dumps(st, indent=2, ensure_ascii=False))
+            return 0
+        if args.action == "allow":
+            mins = int(args.value) if args.value and args.value.isdigit() else 30
+            grant = w.computer.grant_access(mins, granted_by="cli")
+            print(f"Computer Use granted for {grant['minutes']} minutes (until {grant['until']} UTC).")
+            return 0
+        if args.action == "revoke":
+            w.computer.revoke_access()
+            print("Computer Use access revoked.")
+            return 0
+        if args.action == "mode":
+            if args.value not in ("ask", "always", "off"):
+                print("Mode must be one of: ask, always, off", file=sys.stderr)
+                return 1
+            w.config.computer_use_mode = args.value
+            w.config.save()
+            print(f"Computer Use mode set to `{args.value}` in {w.config.config_path}")
+            return 0
+        return 1
+    finally:
+        w.close()
+
+
 def cmd_chatgpt(args: argparse.Namespace) -> int:
     from .providers.chatgpt import ChatGPTAuth
 
@@ -386,6 +451,23 @@ def build_parser() -> argparse.ArgumentParser:
     s_lora = sub.add_parser("export-lora", help="Export lived history as a LoRA JSONL dataset (Unsloth / mlx-lm)")
     s_lora.add_argument("--being", default="primary", help="Being ID")
     s_lora.set_defaults(func=cmd_export_lora)
+
+    s_tlora = sub.add_parser("train-lora", help="Export & train a personal LoRA adapter via mlx-lm")
+    s_tlora.add_argument("--being", default="primary", help="Being ID")
+    s_tlora.add_argument("--base-model", help="Base MLX/HF model path (defaults to config.lora_base_model)")
+    s_tlora.add_argument("--iters", type=int, default=120, help="Training iterations (default: 120)")
+    s_tlora.set_defaults(func=cmd_train_lora)
+
+    s_svc = sub.add_parser("service", help="Install, inspect, or remove 24/7 background service (LaunchAgent / systemd)")
+    s_svc.add_argument("action", choices=["install", "uninstall", "status"], help="Service action")
+    s_svc.add_argument("--mode", choices=["ui", "run"], default="ui", help="Run Web UI + Telegram ('ui') or headless ('run')")
+    s_svc.add_argument("--dry-run", action="store_true", help="Print generated plist/unit file without installing")
+    s_svc.set_defaults(func=cmd_service)
+
+    s_cu = sub.add_parser("computer", help="Manage Computer Use (GUI screen & input control) permissions")
+    s_cu.add_argument("action", choices=["status", "allow", "revoke", "mode"], help="Action")
+    s_cu.add_argument("value", nargs="?", help="Minutes for 'allow' (default 30) or mode ('ask'|'always'|'off')")
+    s_cu.set_defaults(func=cmd_computer)
 
     s_cgpt = sub.add_parser("chatgpt", help="Connect or manage ChatGPT / Codex subscription (OAuth)")
     s_cgpt.add_argument("action", choices=["connect", "status", "models", "disconnect"], help="Action")

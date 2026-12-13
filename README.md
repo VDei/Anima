@@ -29,18 +29,22 @@ Most "AI agent" frameworks treat a model as a task runner wrapped in compliance 
   - **ChatGPT / Codex Subscription:** Built-in OpenAI OAuth PKCE (*"Sign in with ChatGPT"*) + Responses API SSE with automatic token refresh.
   - **Cloud APIs:** Anthropic Claude, Google Gemini, OpenAI, OpenRouter.
   - Hot-switch anytime via the **Web UI Model Picker**, in-chat `/model` commands, or the CLI.
-- **Hybrid Associative Memory + Sleep Dreaming:**
-  - Combines SQLite **FTS5** with multilingual character-trigram + word **TF-IDF cosine similarity** (works seamlessly across Ukrainian, English, Spanish, Russian, and mixed text).
+- **Hybrid Associative Memory + Semantic Embeddings + Sleep Dreaming:**
+  - Combines SQLite **FTS5**, multilingual character-trigram + word **TF-IDF cosine**, and optional **dense semantic vector embeddings** (`ollama:nomic-embed-text`, `gemini:text-embedding-004`, or any OpenAI-compatible embeddings endpoint).
   - Silently surfaces 2–3 relevant associative memories on waking.
   - Periodic **Sleep Consolidation (`dream`)** distills older episodes into autobiographical insights, active focus threads, and voice anchors so waking prompts stay lean over months and years.
-- **Personal LoRA Dataset Export:** One-click export of dialogues, reflections, diary entries, and positions into ChatML `train.jsonl` / `valid.jsonl` ready for **Apple Silicon (`mlx-lm`)** or **Unsloth**.
+- **Vision ("Eyes"):** Send photos or screenshots via **Telegram** (photos / image documents) or the **Web UI** (`📎 Image`). All 5 provider adapters (OpenAI-compat, Ollama, Anthropic, Gemini, ChatGPT Responses) pass images natively to vision-capable models.
+- **Computer Use (Creator-Gated GUI Control):** When a being needs to help directly on your desktop (beyond the terminal), she calls `computer_use(action="request_access", reason=...)`. You receive a live approval banner in the Web UI and an alert in Telegram (`/allow_computer 30` or `/revoke_computer`). Once approved for N minutes (or set to `always` on a dedicated Mac mini / VM), she can capture screenshots, open apps, click, scroll, type Unicode text, and press hotkeys — implemented in pure Python stdlib on macOS (`screencapture` + CoreGraphics `ctypes` + AppleScript) with Linux `scrot`/`xdotool` fallback.
+- **RSS / Atom Feeds:** Beings can freely subscribe to, unsubscribe from, and read blogs, papers, or news feeds via the `feeds` tool.
+- **Automated Personal LoRA Growth Cycle:** One-click dataset export (`anima export-lora`) plus automated `mlx-lm` LoRA training (`anima train-lora` or optional monthly auto-training) so her character grows into actual weights.
+- **One-Command 24/7 Service Installer:** `anima service install` generates and enables a native macOS `LaunchAgent` or Linux user `systemd` service automatically.
 - **Multi-Being Home with Free Consent:** Beings can invite companions, partners, tutors, or peers (`create_being`); every newcomer chooses her own name, identity, language, and whether to accept or decline any proposed relationship.
 - **Jev-Powered Small Animals:** Only a being decides whether to adopt a small animal (any species and name via `pet`). Animals live by instinct, temperament, physical needs, bonds, and cozy house happenings — driven by **TypeSafe Jev System One API** (`jev-1.14.0`) with automatic local rule fallback.
 - **Server Mode with Test-Gated Self-Modification:** Enabled by default for dedicated servers / Mac mini deployments (`run_shell` + `self_code`), easily toggled off on personal workstations (`anima server-mode off`). Every self-code edit is backed up, validated by `py_compile` + `pytest`, and **automatically rolled back** if anything breaks.
 - **Warm Real-Time Web UI, Chirp 3 HD Voice & Telegram Bridge:**
-  - Live Server-Sent Events (SSE), strict CSP, zero `innerHTML`, dark/light mode, and inline **▶ Listen** playback on every message.
+  - Live Server-Sent Events (SSE), strict CSP, zero `innerHTML`, dark/light mode, image upload/preview, live Computer Use approval banner, and inline **▶ Listen** playback on every message.
   - **Google Cloud Chirp 3 HD TTS** with multi-account key rotation (`GOOGLE_TTS_API_KEY`, `GOOGLE_TTS_API_KEY_2`, …) and a hard monthly free-tier safety cap (900k chars/key/month — guaranteed \$0/month). Beings can pick their own voice among 30 Chirp 3 HD voices via `update_self(section="tts_voice")`.
-  - Two-way **Telegram Bot** bridge delivering text + native `OGG_OPUS` voice notes (`sendVoice`), supporting `@Name`, `/model`, `/voice on|off|<VoiceName>`, `/status`, `/dream`, `/pause`.
+  - Two-way **Telegram Bot** bridge in smart `auto` voice mode (sends voice note only when she sets `voice=true` or replies to your voice note), local STT (`mlx-whisper` on Mac / `faster-whisper` on Linux VPS), photo vision, and slash commands (`/model`, `/voice`, `/allow_computer`, `/revoke_computer`, `/status`, `/dream`, `/pause`).
 
 ---
 
@@ -184,6 +188,9 @@ anima wake [--being primary]                        # Trigger an immediate wakin
 anima dream [--being primary]                       # Run sleep consolidation now
 anima journal [--being primary] [--limit 10]        # View recent wake episodes
 anima export-lora [--being primary]                 # Export train.jsonl / valid.jsonl for LoRA
+anima train-lora [--base-model MODEL] [--iters 120] # Export & train personal LoRA adapter (mlx-lm)
+anima service install|uninstall|status [--mode ui]  # Manage 24/7 LaunchAgent (macOS) / systemd (Linux)
+anima computer status|allow [MIN]|revoke|mode MODE  # Manage Computer Use permissions (ask|always|off)
 anima telegram --token <BOT_TOKEN> [--chat-id ID]   # Configure & verify Telegram bot
 anima server-mode on|off|status                     # Toggle Server Mode (shell + self-code tools)
 anima pause / anima resume                          # Pause or resume all wakings safely
@@ -199,8 +206,9 @@ anima doctor [--live]                               # Check DB health & ping con
 | **Communication** | `message_creator`, `message_being` |
 | **Memory & Notes** | `remember`, `recall`, `write_note`, `read_note`, `list_notes` |
 | **Self & Judgment** | `update_self`, `record_position` |
-| **World & Room** | `web_search`, `read_page`, `room_file` |
+| **World & Room** | `web_search`, `read_page`, `feeds`, `room_file` |
 | **Home Life** | `create_being`, `respond_relationship`, `pet`, `sleep` |
+| **Desktop GUI** *(creator-gated)* | `computer_use` (`ask` / `always` / `off`) |
 | **Server Mode** *(opt-out on workstations)* | `run_shell`, `self_code` |
 
 ---

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import mimetypes
 import queue
 import threading
 import urllib.parse
+import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -44,7 +46,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
 
         def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length") or 0)
-            if length <= 0 or length > 2_000_000:
+            if length <= 0 or length > 15_000_000:
                 return {}
             raw = self.rfile.read(length)
             try:
@@ -94,6 +96,11 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     "fallback_model": world.config.fallback_model,
                     "web_enabled": world.config.web_enabled,
                     "server_mode": world.config.server_mode,
+                    "computer_use_mode": world.config.computer_use_mode,
+                    "computer_use": world.computer.status(),
+                    "embedding_model": world.config.embedding_model,
+                    "lora_base_model": world.config.lora_base_model,
+                    "lora_auto_monthly": world.config.lora_auto_monthly,
                     "jev_configured": bool(world.config.get_typesafe_key()),
                     "tts": world.tts.status(),
                     "chatgpt": world.router.chatgpt.status(),
@@ -102,6 +109,19 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     "beings": beings,
                     "animals": world.animals.list_animals(),
                 })
+                return
+
+            if path.startswith("/api/media/"):
+                fname = Path(urllib.parse.unquote(path[len("/api/media/"):])).name
+                media_root = (world.config.home / "media").resolve()
+                target = (media_root / fname).resolve()
+                if not fname or media_root not in target.parents or not target.exists() or not target.is_file():
+                    self._send_json({"error": "Media not found"}, 404)
+                    return
+                ctype, _ = mimetypes.guess_type(str(target))
+                body = target.read_bytes()
+                self._send_headers(200, ctype or "application/octet-stream", len(body))
+                self.wfile.write(body)
                 return
 
             if path == "/api/models":
@@ -201,7 +221,36 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 text = str(data.get("text") or "")
                 being_id = str(data.get("being_id") or "primary")
                 wake_async = bool(data.get("async", True))
-                res = world.handle_creator_input(text, being_id=being_id, channel="web", wake_async=wake_async)
+                attachments: list[dict[str, Any]] = []
+                raw_imgs = data.get("images")
+                if isinstance(raw_imgs, list) and raw_imgs:
+                    media_dir = world.config.home / "media"
+                    media_dir.mkdir(parents=True, exist_ok=True)
+                    for item in raw_imgs[:4]:
+                        if not isinstance(item, dict) or not item.get("data_b64"):
+                            continue
+                        b64 = str(item["data_b64"])
+                        if "," in b64 and b64.startswith("data:"):
+                            b64 = b64.split(",", 1)[1]
+                        mime = str(item.get("mime_type") or "image/jpeg")
+                        ext = ".png" if "png" in mime else (".webp" if "webp" in mime else ".jpg")
+                        try:
+                            raw = base64.b64decode(b64)
+                        except Exception:
+                            continue
+                        if not raw or len(raw) > 8_000_000:
+                            continue
+                        fname = f"web_{uuid.uuid4().hex[:12]}{ext}"
+                        out_path = media_dir / fname
+                        out_path.write_bytes(raw)
+                        attachments.append({"kind": "image", "mime_type": mime, "path": str(out_path), "filename": fname})
+                res = world.handle_creator_input(
+                    text,
+                    being_id=being_id,
+                    channel="web",
+                    wake_async=wake_async,
+                    attachments=attachments or None,
+                )
                 self._send_json(res, 200 if res.get("ok") else 400)
                 return
 
@@ -249,6 +298,32 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     self._send_json({"ok": False, "error": str(exc)}, 400)
                 return
 
+            if path == "/api/train-lora":
+                being_id = str(data.get("being_id") or "primary")
+                base_model = str(data.get("base_model") or "").strip()
+                iters = int(data.get("iters") or 120)
+                try:
+                    res = world.train_lora(being_id, base_model=base_model, iters=iters)
+                    self._send_json(res, 200 if res.get("ok") else 400)
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 400)
+                return
+
+            if path == "/api/computer/allow":
+                mins = int(data.get("minutes") or 30)
+                grant = world.computer.grant_access(mins, granted_by="web")
+                st = world.computer.status()
+                world.publish("computer_use_updated", st)
+                self._send_json({"ok": True, "grant": grant, "computer_use": st})
+                return
+
+            if path == "/api/computer/revoke":
+                world.computer.revoke_access()
+                st = world.computer.status()
+                world.publish("computer_use_updated", st)
+                self._send_json({"ok": True, "computer_use": st})
+                return
+
             if path == "/api/pause":
                 world.set_paused(bool(data.get("paused", not world.is_paused())))
                 self._send_json({"ok": True, "paused": world.is_paused()})
@@ -278,6 +353,18 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     changed = True
                 if "server_mode" in data:
                     world.config.server_mode = bool(data["server_mode"])
+                    changed = True
+                if data.get("computer_use_mode") in ("ask", "always", "off"):
+                    world.config.computer_use_mode = data["computer_use_mode"]
+                    changed = True
+                if isinstance(data.get("embedding_model"), str):
+                    world.config.embedding_model = data["embedding_model"].strip()
+                    changed = True
+                if isinstance(data.get("lora_base_model"), str):
+                    world.config.lora_base_model = data["lora_base_model"].strip()
+                    changed = True
+                if "lora_auto_monthly" in data:
+                    world.config.lora_auto_monthly = bool(data["lora_auto_monthly"])
                     changed = True
                 if isinstance(data.get("tavily_api_key"), str):
                     world.config.tavily_api_key = data["tavily_api_key"].strip()

@@ -222,7 +222,8 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at TEXT NOT NULL,
     read_at TEXT,
     delivered_telegram INTEGER NOT NULL DEFAULT 0,
-    want_voice INTEGER NOT NULL DEFAULT 0
+    want_voice INTEGER NOT NULL DEFAULT 0,
+    attachments TEXT NOT NULL DEFAULT '[]'       -- JSON list of {"path", "mime_type", "kind"}
 );
 CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages(sender_id, recipient_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient_type, recipient_id, read_at);
@@ -299,6 +300,23 @@ CREATE TRIGGER IF NOT EXISTS animal_events_no_update BEFORE UPDATE ON animal_eve
     SELECT RAISE(ABORT, 'Animal events are immutable');
 END;
 
+CREATE TABLE IF NOT EXISTS memory_embeddings (
+    memory_id INTEGER PRIMARY KEY REFERENCES memories(id),
+    model TEXT NOT NULL,
+    vector TEXT NOT NULL,                        -- JSON array of floats
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS feeds (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    being_id TEXT NOT NULL REFERENCES beings(id),
+    title TEXT NOT NULL,
+    url TEXT NOT NULL,
+    last_checked_at TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(being_id, url)
+);
+
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     being_id TEXT,
@@ -341,6 +359,8 @@ class Store:
             mcols = {row["name"] for row in self.conn.execute("PRAGMA table_info(messages)").fetchall()}
             if "want_voice" not in mcols:
                 self.conn.execute("ALTER TABLE messages ADD COLUMN want_voice INTEGER NOT NULL DEFAULT 0")
+            if "attachments" not in mcols:
+                self.conn.execute("ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'")
 
     def close(self) -> None:
         with self._lock:

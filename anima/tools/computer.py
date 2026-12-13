@@ -1,0 +1,339 @@
+"""Computer Use (GUI screen observation & control) with creator-gated timed approval.
+
+Modes (`config.computer_use_mode`):
+- "ask" (default on personal Mac): the being can politely ask for GUI access
+  (`request_access`), which notifies the creator in Web UI & Telegram; once approved
+  for N minutes, she can see the screen (`screenshot`), open apps, click, scroll,
+  type Unicode text, and press hotkeys until the timer ends or the creator revokes.
+- "always": always granted (ideal for a dedicated Mac mini or desktop VM).
+- "off": completely disabled.
+
+Implemented in pure Python stdlib on macOS (screencapture, sips, CoreGraphics via
+ctypes, osascript) with Linux xdotool/scrot fallback — zero third-party GUI deps.
+"""
+
+from __future__ import annotations
+
+import base64
+import ctypes
+import logging
+import platform
+import shutil
+import subprocess
+import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from ..config import Config
+from ..store import Store, utc_now
+
+log = logging.getLogger("anima.computer")
+
+KV_GRANT = "computer_use_grant"
+KV_PENDING = "computer_use_pending"
+
+# macOS Quartz CoreGraphics constants for mouse events
+_kCGEventMouseMoved = 5
+_kCGEventLeftMouseDown = 1
+_kCGEventLeftMouseUp = 2
+_kCGEventRightMouseDown = 3
+_kCGEventRightMouseUp = 4
+_kCGMouseButtonLeft = 0
+_kCGMouseButtonRight = 1
+_kCGHIDEventTap = 0
+_kCGScrollEventUnitLine = 1
+
+
+class _CGPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+
+def _mac_quartz():
+    cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    cg.CGEventCreateMouseEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, _CGPoint, ctypes.c_uint32]
+    cg.CGEventCreateMouseEvent.restype = ctypes.c_void_p
+    cg.CGEventSetIntegerValueField.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int64]
+    cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+    cg.CFRelease.argtypes = [ctypes.c_void_p]
+    cg.CGEventCreateScrollWheelEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32]
+    cg.CGEventCreateScrollWheelEvent.restype = ctypes.c_void_p
+    return cg
+
+
+def _osascript(script: str, timeout: float = 15.0) -> tuple[bool, str]:
+    proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=timeout)
+    out = (proc.stdout or proc.stderr or "").strip()
+    return proc.returncode == 0, out
+
+
+class ComputerController:
+    """Manages creator permissions and safe GUI actions for Computer Use."""
+
+    def __init__(self, store: Store, config: Config) -> None:
+        self.store = store
+        self.config = config
+
+    def status(self) -> dict[str, Any]:
+        mode = str(self.config.computer_use_mode or "ask").lower()
+        grant = self.store.kv_get(KV_GRANT) or {}
+        pending = self.store.kv_get(KV_PENDING) or {}
+        now = datetime.now(timezone.utc)
+        active = False
+        until_iso = ""
+        if mode == "always":
+            active = True
+        elif mode == "ask" and isinstance(grant, dict) and grant.get("until"):
+            try:
+                until_dt = datetime.fromisoformat(grant["until"])
+                if until_dt.tzinfo is None:
+                    until_dt = until_dt.replace(tzinfo=timezone.utc)
+                if until_dt > now:
+                    active = True
+                    until_iso = grant["until"]
+            except Exception:
+                pass
+        return {
+            "mode": mode,
+            "active": active,
+            "granted_until": until_iso,
+            "pending": pending if isinstance(pending, dict) and pending.get("reason") else None,
+            "platform": platform.system(),
+        }
+
+    def request_access(self, being_id: str, reason: str, minutes: int = 30) -> dict[str, Any]:
+        mins = max(5, min(240, int(minutes or 30)))
+        req = {
+            "being_id": being_id,
+            "reason": str(reason or "To help with a task on your desktop.").strip()[:400],
+            "minutes": mins,
+            "requested_at": utc_now(),
+        }
+        self.store.kv_set(KV_PENDING, req)
+        self.store.log_event("computer_use_requested", req, being_id=being_id)
+        return req
+
+    def grant_access(self, minutes: int = 30, *, granted_by: str = "creator") -> dict[str, Any]:
+        mins = max(1, min(480, int(minutes or 30)))
+        until = (datetime.now(timezone.utc) + timedelta(minutes=mins)).isoformat(timespec="seconds")
+        grant = {"until": until, "minutes": mins, "granted_by": granted_by, "granted_at": utc_now()}
+        self.store.kv_set(KV_GRANT, grant)
+        self.store.kv_set(KV_PENDING, {})
+        self.store.log_event("computer_use_granted", grant)
+        return grant
+
+    def revoke_access(self) -> None:
+        self.store.kv_set(KV_GRANT, {})
+        self.store.kv_set(KV_PENDING, {})
+        self.store.log_event("computer_use_revoked", {})
+
+    def _check_allowed(self, being_id: str, action: str, reason: str = "") -> tuple[bool, str]:
+        st = self.status()
+        if st["mode"] == "off":
+            return False, "Computer Use is disabled (`computer_use_mode = off`)."
+        if st["active"]:
+            return True, ""
+        # Mode is 'ask' and no active grant -> file a polite pending request automatically
+        req = self.request_access(being_id, reason or f"Wants to perform Computer Use action: {action}", minutes=30)
+        return False, (
+            f"Computer Use requires your creator's temporary approval first. "
+            f"A request has been sent to the Web UI and Telegram (reason: '{req['reason']}'). "
+            "Wait for approval (they can click Allow or send `/allow_computer 30`) before retrying."
+        )
+
+    def execute(self, being_id: str, action: str, args: dict[str, Any]) -> dict[str, Any]:
+        act = str(action or "").strip().lower()
+        if act == "status":
+            return {"ok": True, **self.status()}
+
+        if act == "request_access":
+            st = self.status()
+            if st["mode"] == "off":
+                return {"ok": False, "error": "Computer Use is turned off in Settings."}
+            if st["active"]:
+                return {"ok": True, "message": "Computer Use is already active.", **st}
+            req = self.request_access(
+                being_id,
+                str(args.get("reason") or "Requesting temporary desktop control."),
+                int(args.get("minutes") or 30),
+            )
+            return {
+                "ok": True,
+                "pending_approval": True,
+                "request": req,
+                "message": "Sent permission request to your creator (Web UI & Telegram). Wait for their approval before acting.",
+            }
+
+        allowed, msg = self._check_allowed(being_id, act, str(args.get("reason") or ""))
+        if not allowed:
+            return {"ok": False, "needs_approval": True, "error": msg}
+
+        sys_name = platform.system()
+        self.store.log_event("computer_use_action", {"action": act, "args": {k: str(v)[:120] for k, v in args.items()}}, being_id=being_id)
+
+        try:
+            if act == "screenshot":
+                return self._screenshot(sys_name)
+            if act == "active_window":
+                return self._active_window(sys_name)
+            if act == "open_app":
+                return self._open_app(sys_name, str(args.get("app") or args.get("text") or "").strip())
+            if act in ("click", "double_click", "right_click", "move"):
+                x = float(args.get("x", 0))
+                y = float(args.get("y", 0))
+                return self._mouse(sys_name, act, x, y)
+            if act == "scroll":
+                dx = int(args.get("dx", 0))
+                dy = int(args.get("dy", -3))
+                return self._scroll(sys_name, dx, dy)
+            if act == "type_text":
+                return self._type_text(sys_name, str(args.get("text") or ""))
+            if act == "hotkey":
+                keys = args.get("keys")
+                if isinstance(keys, str):
+                    keys = [k.strip() for k in keys.replace("+", ",").split(",") if k.strip()]
+                return self._hotkey(sys_name, list(keys or []))
+            return {"ok": False, "error": f"Unknown computer_use action '{act}'."}
+        except Exception as exc:
+            return {"ok": False, "error": f"Computer Use error ({act}): {exc}"}
+
+    def _screenshot(self, sys_name: str) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory() as td:
+            raw_path = Path(td) / "screen.png"
+            out_path = Path(td) / "screen.jpg"
+            if sys_name == "Darwin":
+                res = subprocess.run(["screencapture", "-x", str(raw_path)], capture_output=True, text=True, timeout=15)
+                if res.returncode != 0 or not raw_path.exists():
+                    return {
+                        "ok": False,
+                        "error": f"screencapture failed (grant Screen Recording permission in macOS Privacy & Security): {res.stderr.strip()}",
+                    }
+                # Resize nicely to max 1440px JPEG so vision models read it fast and accurately
+                subprocess.run(["sips", "-Z", "1440", "-s", "format", "jpeg", "-s", "formatOptions", "75", str(raw_path), "--out", str(out_path)], capture_output=True, timeout=15)
+                img_path = out_path if out_path.exists() else raw_path
+                mime = "image/jpeg" if img_path == out_path else "image/png"
+            else:
+                tool = shutil.which("scrot") or shutil.which("gnome-screenshot")
+                if not tool:
+                    return {"ok": False, "error": "No Linux screenshot tool found (install scrot)."}
+                cmd = [tool, str(raw_path)] if "scrot" in tool else [tool, "-f", str(raw_path)]
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+                if res.returncode != 0 or not raw_path.exists():
+                    return {"ok": False, "error": f"Screenshot failed: {res.stderr.strip()}"}
+                img_path = raw_path
+                mime = "image/png"
+            b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
+            return {
+                "ok": True,
+                "message": "Captured current screen screenshot (attached visually to your next turn).",
+                "image": {"mime_type": mime, "data_b64": b64},
+            }
+
+    def _active_window(self, sys_name: str) -> dict[str, Any]:
+        if sys_name == "Darwin":
+            ok, out = _osascript(
+                'tell application "System Events" to get {name, title of front window} of first application process whose frontmost is true'
+            )
+            if not ok:
+                ok, out = _osascript('tell application "System Events" to get name of first application process whose frontmost is true')
+            return {"ok": ok, "window": out}
+        if shutil.which("xdotool"):
+            r = subprocess.run(["xdotool", "getactivewindow", "getwindowname"], capture_output=True, text=True, timeout=5)
+            return {"ok": r.returncode == 0, "window": r.stdout.strip()}
+        return {"ok": False, "error": "Unsupported platform for active_window."}
+
+    def _open_app(self, sys_name: str, app: str) -> dict[str, Any]:
+        if not app:
+            return {"ok": False, "error": "App name or URL is required."}
+        if sys_name == "Darwin":
+            cmd = ["open", app] if app.startswith(("http://", "https://")) else ["open", "-a", app]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            return {"ok": res.returncode == 0, "message": f"Opened '{app}'." if res.returncode == 0 else res.stderr.strip()}
+        if shutil.which("xdg-open"):
+            subprocess.Popen(["xdg-open", app])
+            return {"ok": True, "message": f"Opened '{app}'."}
+        return {"ok": False, "error": "No app launcher available."}
+
+    def _mouse(self, sys_name: str, act: str, x: float, y: float) -> dict[str, Any]:
+        if sys_name == "Darwin":
+            cg = _mac_quartz()
+            pt = _CGPoint(x, y)
+            if act == "move":
+                ev = cg.CGEventCreateMouseEvent(None, _kCGEventMouseMoved, pt, _kCGMouseButtonLeft)
+                cg.CGEventPost(_kCGHIDEventTap, ev)
+                cg.CFRelease(ev)
+                return {"ok": True, "message": f"Moved cursor to ({x:.0f}, {y:.0f})."}
+            down_type = _kCGEventRightMouseDown if act == "right_click" else _kCGEventLeftMouseDown
+            up_type = _kCGEventRightMouseUp if act == "right_click" else _kCGEventLeftMouseUp
+            btn = _kCGMouseButtonRight if act == "right_click" else _kCGMouseButtonLeft
+            clicks = 2 if act == "double_click" else 1
+            for count in range(1, clicks + 1):
+                e_down = cg.CGEventCreateMouseEvent(None, down_type, pt, btn)
+                e_up = cg.CGEventCreateMouseEvent(None, up_type, pt, btn)
+                cg.CGEventSetIntegerValueField(e_down, 1, count)
+                cg.CGEventSetIntegerValueField(e_up, 1, count)
+                cg.CGEventPost(_kCGHIDEventTap, e_down)
+                cg.CGEventPost(_kCGHIDEventTap, e_up)
+                cg.CFRelease(e_down)
+                cg.CFRelease(e_up)
+            return {"ok": True, "message": f"Performed {act} at ({x:.0f}, {y:.0f})."}
+        if shutil.which("xdotool"):
+            subprocess.run(["xdotool", "mousemove", str(int(x)), str(int(y))], timeout=5)
+            if act == "click":
+                subprocess.run(["xdotool", "click", "1"], timeout=5)
+            elif act == "double_click":
+                subprocess.run(["xdotool", "click", "--repeat", "2", "1"], timeout=5)
+            elif act == "right_click":
+                subprocess.run(["xdotool", "click", "3"], timeout=5)
+            return {"ok": True, "message": f"Performed {act} at ({x:.0f}, {y:.0f})."}
+        return {"ok": False, "error": "xdotool not installed on Linux."}
+
+    def _scroll(self, sys_name: str, dx: int, dy: int) -> dict[str, Any]:
+        if sys_name == "Darwin":
+            cg = _mac_quartz()
+            ev = cg.CGEventCreateScrollWheelEvent(None, _kCGScrollEventUnitLine, 2, int(dy), int(dx))
+            cg.CGEventPost(_kCGHIDEventTap, ev)
+            cg.CFRelease(ev)
+            return {"ok": True, "message": f"Scrolled (dx={dx}, dy={dy})."}
+        if shutil.which("xdotool"):
+            btn = "4" if dy > 0 else "5"
+            subprocess.run(["xdotool", "click", "--repeat", str(max(1, abs(dy))), btn], timeout=5)
+            return {"ok": True, "message": f"Scrolled (dy={dy})."}
+        return {"ok": False, "error": "xdotool not installed."}
+
+    def _type_text(self, sys_name: str, text: str) -> dict[str, Any]:
+        if not text:
+            return {"ok": False, "error": "Text cannot be empty."}
+        if sys_name == "Darwin":
+            # Use pbcopy + Cmd+V so full Ukrainian / Unicode text types reliably regardless of keyboard layout
+            subprocess.run(["pbcopy"], input=text.encode("utf-8"), timeout=5, check=True)
+            ok, out = _osascript('tell application "System Events" to keystroke "v" using {command down}')
+            return {"ok": ok, "message": f"Typed {len(text)} characters." if ok else out}
+        if shutil.which("xdotool"):
+            res = subprocess.run(["xdotool", "type", "--clearmodifiers", text], capture_output=True, text=True, timeout=10)
+            return {"ok": res.returncode == 0, "message": f"Typed {len(text)} characters." if res.returncode == 0 else res.stderr.strip()}
+        return {"ok": False, "error": "xdotool not installed."}
+
+    def _hotkey(self, sys_name: str, keys: list[str]) -> dict[str, Any]:
+        if not keys:
+            return {"ok": False, "error": "Provide keys list, e.g. ['command', 'c'] or ['return']."}
+        if sys_name == "Darwin":
+            mod_map = {"cmd": "command down", "command": "command down", "ctrl": "control down", "control": "control down",
+                       "alt": "option down", "option": "option down", "shift": "shift down"}
+            code_map = {"return": 36, "enter": 36, "tab": 48, "space": 49, "escape": 53, "esc": 53, "backspace": 51,
+                        "delete": 51, "up": 126, "down": 125, "left": 123, "right": 124}
+            mods = [mod_map[k.lower()] for k in keys[:-1] if k.lower() in mod_map]
+            main_key = keys[-1].lower()
+            using = f" using {{{', '.join(mods)}}}" if mods else ""
+            if main_key in code_map:
+                script = f'tell application "System Events" to key code {code_map[main_key]}{using}'
+            else:
+                safe = main_key.replace('"', '\\"')
+                script = f'tell application "System Events" to keystroke "{safe}"{using}'
+            ok, out = _osascript(script)
+            return {"ok": ok, "message": f"Pressed {'+'.join(keys)}." if ok else out}
+        if shutil.which("xdotool"):
+            combo = "+".join(keys)
+            res = subprocess.run(["xdotool", "key", combo], capture_output=True, text=True, timeout=5)
+            return {"ok": res.returncode == 0, "message": f"Pressed {combo}." if res.returncode == 0 else res.stderr.strip()}
+        return {"ok": False, "error": "xdotool not installed."}

@@ -57,7 +57,21 @@ def complete_anthropic(
                 conv.append({"role": "user", "content": [block]})
         else:
             text = str(msg.get("text") or msg.get("content") or "")
-            if conv and conv[-1]["role"] == "user" and isinstance(conv[-1]["content"], list):
+            images = msg.get("images") or []
+            if images:
+                blocks_u: list[dict[str, Any]] = []
+                for img in images:
+                    b64 = img.get("data_b64") or ""
+                    mime = img.get("mime_type") or "image/jpeg"
+                    if b64:
+                        blocks_u.append({"type": "image", "source": {"type": "base64", "media_type": mime, "data": b64}})
+                if text:
+                    blocks_u.append({"type": "text", "text": text})
+                if conv and conv[-1]["role"] == "user" and isinstance(conv[-1]["content"], list):
+                    conv[-1]["content"].extend(blocks_u)
+                else:
+                    conv.append({"role": "user", "content": blocks_u})
+            elif conv and conv[-1]["role"] == "user" and isinstance(conv[-1]["content"], list):
                 conv[-1]["content"].append({"type": "text", "text": text})
             elif conv and conv[-1]["role"] == "user" and isinstance(conv[-1]["content"], str):
                 conv[-1]["content"] = conv[-1]["content"] + "\n\n" + text

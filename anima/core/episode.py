@@ -6,9 +6,11 @@ stops mid-waking, the next run resumes cleanly without re-executing unfinished t
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable
 
 from ..config import Config
@@ -73,6 +75,8 @@ def run_episode(
     being_id: str,
     trigger: str = "schedule",
     animals: Any = None,
+    feeds: Any = None,
+    computer: Any = None,
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run (or resume) a single wake episode for a being."""
@@ -156,7 +160,24 @@ def run_episode(
             animals_glimpse=animals_glimpse,
             birth_wish=identity.get("birth_wish") or "",
         )
-        messages = [{"role": "user", "text": wake_text}]
+        wake_images: list[dict[str, str]] = []
+        for m in unread:
+            try:
+                atts = json.loads(m.get("attachments") or "[]")
+            except Exception:
+                atts = []
+            for att in atts:
+                if isinstance(att, dict) and str(att.get("mime_type", "")).startswith("image/") and att.get("path"):
+                    p = Path(att["path"])
+                    if p.exists() and p.is_file() and p.stat().st_size <= 8_000_000:
+                        wake_images.append({
+                            "mime_type": att["mime_type"],
+                            "data_b64": base64.b64encode(p.read_bytes()).decode("ascii"),
+                        })
+        first_msg: dict[str, Any] = {"role": "user", "text": wake_text}
+        if wake_images:
+            first_msg["images"] = wake_images[:4]
+        messages = [first_msg]
         steps = 0
         candidates = _model_candidates(being, config, trigger)
         model_spec = candidates[0] if candidates else being["model"]
@@ -189,6 +210,8 @@ def run_episode(
         rooms_dir=config.rooms_dir,
         config=config,
         animals=animals,
+        feeds=feeds,
+        computer=computer,
         creator_sent_voice=creator_sent_voice,
         on_event=on_event,
     )
@@ -271,6 +294,18 @@ def run_episode(
                             "tool": tc.name,
                             "result_preview": result[:240],
                         })
+                if ctx.pending_images:
+                    messages.append({
+                        "role": "user",
+                        "text": "(Visual observation attached from your screenshot.)",
+                        "images": list(ctx.pending_images),
+                    })
+                    ctx.pending_images.clear()
+                    with store.tx() as c:
+                        c.execute(
+                            "UPDATE episodes SET messages = ? WHERE id = ?",
+                            (json.dumps(messages, ensure_ascii=False), episode_id),
+                        )
                 if ctx.sleep_requested is not None:
                     break
                 continue

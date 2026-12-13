@@ -51,11 +51,39 @@ Install the one matching your host:
   ```
 - **Zero local STT dependencies:** skip both and set `GEMINI_API_KEY` or `OPENAI_API_KEY` in `.env`.
 
-### Optional Dev / Self-Test Dependency (Recommended for `server_mode`)
-`server_mode` validates self-code edits with `py_compile` and `pytest` before committing, rolling back automatically on failure:
+### Optional Dev / Self-Test / LoRA / GUI Dependencies
+- **`pytest`** (recommended for `server_mode` automatic test-gated rollback):
+  ```bash
+  pip install pytest
+  ```
+- **Automated LoRA training on Apple Silicon (`anima train-lora`):**
+  ```bash
+  pip install mlx-lm
+  ```
+- **Computer Use (GUI screen & input control):**
+  - **macOS:** zero third-party packages required (uses native `screencapture`, `sips`, CoreGraphics, and AppleScript). Grant your Terminal / Python binary **Screen Recording** and **Accessibility** permissions once in *System Settings → Privacy & Security*.
+  - **Linux Desktop / X11 VM:** install `scrot` and `xdotool`:
+    ```bash
+    sudo apt install -y scrot xdotool
+    ```
+  - On a headless Linux VPS without a desktop, disable GUI mode cleanly:
+    ```bash
+    anima computer mode off
+    ```
+- **Semantic Vector Embeddings (optional):** set `embedding_model` in Settings or `config.json` to `ollama:nomic-embed-text` (local, free) or `gemini:text-embedding-004` (cloud) to blend dense semantic recall with FTS5 + trigram matching.
+
+---
+
+## 6a. One-Command 24/7 Service Installer (Quickest)
+
+Instead of manually writing a unit/plist file, you can install and start the user service directly:
 ```bash
-pip install pytest
+anima service install --mode ui     # macOS LaunchAgent or Linux user systemd (Web UI + Telegram)
+anima service install --mode run    # Headless daemon (Telegram + background pulse only)
+anima service status                # Inspect running state
+anima service uninstall             # Clean removal
 ```
+*(Use `--dry-run` to preview the generated file first.)*
 
 ---
 

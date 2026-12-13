@@ -145,7 +145,11 @@ class Config:
     animal_tick_minutes: int = 30
     web_enabled: bool = True
     server_mode: bool = True
+    computer_use_mode: str = "ask"   # ask (creator approves timed session) | always | off
     self_repo_path: str = ""
+    embedding_model: str = ""        # e.g. ollama:bge-m3 | ollama:nomic-embed-text | gemini:text-embedding-004 | openai:text-embedding-3-small
+    lora_base_model: str = ""        # e.g. mlx-community/Qwen2.5-14B-Instruct-4bit
+    lora_auto_monthly: bool = False
     search_provider: str = "duckduckgo"
     tavily_api_key: str = ""
     typesafe_api_key: str = ""
@@ -274,7 +278,11 @@ class Config:
             "animal_tick_minutes": self.animal_tick_minutes,
             "web_enabled": self.web_enabled,
             "server_mode": self.server_mode,
+            "computer_use_mode": self.computer_use_mode,
             "self_repo_path": self.self_repo_path,
+            "embedding_model": self.embedding_model,
+            "lora_base_model": self.lora_base_model,
+            "lora_auto_monthly": self.lora_auto_monthly,
             "search_provider": self.search_provider,
             "tavily_api_key": self.tavily_api_key,
             "typesafe_api_key": self.typesafe_api_key,
@@ -311,7 +319,9 @@ class Config:
                     "ui_language", "ui_host", "ui_port",
                     "max_steps_per_wake", "default_sleep_hours", "dream_every_episodes",
                     "max_beings", "max_animals", "animal_tick_minutes",
-                    "web_enabled", "server_mode", "self_repo_path", "search_provider", "tavily_api_key", "typesafe_api_key",
+                    "web_enabled", "server_mode", "computer_use_mode", "self_repo_path",
+                    "embedding_model", "lora_base_model", "lora_auto_monthly", "search_provider",
+                    "tavily_api_key", "typesafe_api_key",
                     "google_tts_api_key", "google_tts_api_key_2", "tts_voice", "tts_voice_mode", "tts_monthly_char_cap_per_key",
                     "telegram_bot_token", "telegram_chat_id",
                 ):

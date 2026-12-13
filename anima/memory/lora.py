@@ -134,3 +134,67 @@ def export_lora_dataset(store: Store, being_id: str, exports_dir: Path) -> dict[
         "train_samples": len(train_samples),
         "valid_samples": len(valid_samples),
     }
+
+
+def run_lora_training(
+    store: Store,
+    *,
+    being_id: str,
+    exports_dir: Path,
+    adapters_dir: Path,
+    base_model: str,
+    iters: int = 120,
+    min_samples: int = 8,
+) -> dict[str, Any]:
+    """Export dataset and train a personal mlx-lm LoRA adapter on Apple Silicon."""
+    import subprocess
+    import sys
+
+    if not base_model.strip():
+        return {"ok": False, "error": "No LoRA base_model configured (set lora_base_model in Settings or pass --base-model)."}
+
+    exported = export_lora_dataset(store, being_id, exports_dir)
+    if exported["total_samples"] < min_samples:
+        return {
+            "ok": False,
+            "error": f"Not enough lived samples yet ({exported['total_samples']}/{min_samples}). Keep living and chatting first.",
+            "export": exported,
+        }
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    adapter_out = adapters_dir / being_id / stamp
+    adapter_out.mkdir(parents=True, exist_ok=True)
+
+    cmd = [
+        sys.executable, "-m", "mlx_lm", "lora",
+        "--model", base_model.strip(),
+        "--train",
+        "--data", exported["output_dir"],
+        "--iters", str(max(10, int(iters))),
+        "--adapter-path", str(adapter_out),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+    except FileNotFoundError:
+        return {"ok": False, "error": "mlx-lm is not installed. Run: pip install mlx-lm", "export": exported}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "LoRA training timed out after 1 hour.", "export": exported}
+
+    if proc.returncode != 0:
+        err_tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[-1500:]
+        if "No module named mlx_lm" in err_tail:
+            err_tail = "mlx-lm is not installed. Install on Apple Silicon with: pip install mlx-lm"
+        return {"ok": False, "error": err_tail, "export": exported}
+
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    record = {
+        "ok": True,
+        "being_id": being_id,
+        "base_model": base_model.strip(),
+        "adapter_path": str(adapter_out),
+        "samples": exported["total_samples"],
+        "trained_at": now,
+    }
+    store.kv_set(f"lora_last_run:{being_id}", record)
+    store.log_event("lora_trained", record, being_id=being_id)
+    return record

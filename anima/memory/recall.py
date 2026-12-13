@@ -14,6 +14,7 @@ from collections import Counter
 from typing import Any
 
 from ..store import Store, utc_now
+from .embeddings import EmbeddingClient, dense_cosine
 
 _WORD_RE = re.compile(r"[^\W_]{2,}", re.UNICODE)
 
@@ -55,8 +56,9 @@ def _fts_query(query: str) -> str:
 
 
 class MemoryEngine:
-    def __init__(self, store: Store) -> None:
+    def __init__(self, store: Store, embeddings: EmbeddingClient | None = None) -> None:
         self.store = store
+        self.embeddings = embeddings
 
     def add_memory(
         self,
@@ -80,7 +82,10 @@ class MemoryEngine:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (being_id, kind, text, imp, json.dumps(clean_tags, ensure_ascii=False), episode_id, now, now),
             )
-            return int(cur.lastrowid)
+            mid = int(cur.lastrowid)
+        if self.embeddings and self.embeddings.enabled:
+            self.embeddings.index_memory(mid, text)
+        return mid
 
     def recent_memories(self, being_id: str, limit: int = 8) -> list[dict[str, Any]]:
         rows = self.store.query(
@@ -138,13 +143,20 @@ class MemoryEngine:
                 (being_id, *missing),
             ))
 
+        q_dense = self.embeddings.embed(q) if (self.embeddings and self.embeddings.enabled) else None
+        dense_map = self.embeddings.load_vectors([int(r["id"]) for r in pool]) if q_dense else {}
+
         results: list[dict[str, Any]] = []
         for row in pool:
             mid = int(row["id"])
             sim = _cosine(q_vec, _tokenize_hybrid(f"{row['content']} {row['tags']}"))
             fts_score = fts_hits.get(mid, 0.0)
+            sem_score = max(0.0, dense_cosine(q_dense, dense_map[mid])) if (q_dense and mid in dense_map) else 0.0
             imp_boost = 0.04 * int(row["importance"])
-            score = sim * 0.72 + fts_score * 0.28 + (imp_boost if (sim > 0.05 or fts_score > 0) else 0.0)
+            if sem_score > 0.0:
+                score = sem_score * 0.50 + sim * 0.30 + fts_score * 0.20 + imp_boost
+            else:
+                score = sim * 0.72 + fts_score * 0.28 + (imp_boost if (sim > 0.05 or fts_score > 0) else 0.0)
             if score > 0.06:
                 results.append({
                     "source": "memory",

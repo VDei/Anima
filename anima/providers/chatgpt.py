@@ -401,11 +401,16 @@ def _to_responses_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "output": str(msg.get("content") or ""),
             })
         else:
-            items.append({
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": str(msg.get("text") or msg.get("content") or "")}],
-            })
+            content_u: list[dict[str, Any]] = []
+            text_val = str(msg.get("text") or msg.get("content") or "")
+            if text_val:
+                content_u.append({"type": "input_text", "text": text_val})
+            for img in msg.get("images") or []:
+                b64 = img.get("data_b64") or ""
+                mime = img.get("mime_type") or "image/jpeg"
+                if b64:
+                    content_u.append({"type": "input_image", "image_url": f"data:{mime};base64,{b64}"})
+            items.append({"type": "message", "role": "user", "content": content_u or [{"type": "input_text", "text": ""}]})
     return items
 
 

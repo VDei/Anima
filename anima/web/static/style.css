@@ -394,12 +394,65 @@ button, input, textarea, select { font: inherit; color: inherit; }
 .stack { display: flex; flex-direction: column; gap: 10px; }
 .row { display: flex; gap: 8px; }
 .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-input[type=text], input[type=password] {
+input[type=text], input[type=password], select {
   width: 100%;
   padding: 8px 10px;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--bg);
+}
+
+.cu-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 18px;
+  background: var(--accent-soft);
+  border-bottom: 1px solid var(--accent);
+  font-size: 13.5px;
+}
+.cu-banner.pending {
+  background: rgba(180, 83, 9, 0.14);
+  border-bottom-color: var(--warn);
+}
+.cu-banner-text {
+  font-weight: 500;
+}
+.msg-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.msg-img {
+  max-width: 340px;
+  max-height: 280px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  object-fit: cover;
+}
+.attach-preview {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+.attach-chip button {
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  color: var(--muted);
+  font-weight: 700;
 }
 .checkbox { display: flex; align-items: center; gap: 8px; font-size: 13.5px; cursor: pointer; }
 .modal-actions { display: flex; justify-content: flex-end; margin-top: 8px; }
