@@ -148,7 +148,24 @@ class TelegramBridge:
         except Exception as exc:
             log.warning("mlx_whisper transcription failed: %s", exc)
 
-        # 2. Local CLI fallback (mlx_whisper / whisper)
+        # 2. In-process faster-whisper (fast local CPU STT for Linux VPS, free & private)
+        try:
+            from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+
+            with tempfile.TemporaryDirectory() as td:
+                in_path = Path(td) / "voice.ogg"
+                in_path.write_bytes(ogg_bytes)
+                model = WhisperModel("small", device="cpu", compute_type="int8")
+                segments, _ = model.transcribe(str(in_path))
+                heard = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+                if heard:
+                    return heard
+        except ImportError:
+            pass
+        except Exception as exc:
+            log.warning("faster-whisper transcription failed: %s", exc)
+
+        # 3. Local CLI fallback (mlx_whisper / whisper)
         for cli in ("mlx_whisper", "whisper"):
             exe = shutil.which(cli)
             if exe:

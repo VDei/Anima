@@ -1,0 +1,216 @@
+# Deploying Anima (Linux VPS & Mac mini Runbook)
+
+This guide documents every OS dependency, optional Python package, environment variable, service unit, and verification step so either you or an autonomous agent can set up Anima cleanly on a **Linux VPS** or a **Mac mini**.
+
+---
+
+## 1. System Dependencies
+
+### Linux VPS (Ubuntu / Debian)
+```bash
+sudo apt update && sudo apt install -y python3 python3-venv python3-pip git ffmpeg curl
+```
+- **Python 3.10+** is required (`python3 --version`).
+- **`ffmpeg`** is required for local voice-message decoding (Telegram `.ogg` → Whisper).
+- **RAM / CPU:** ~60 MB RAM for Anima core; **2 vCPU / 2 GB RAM** recommended if running local CPU speech-to-text (`faster-whisper`).
+
+### Mac mini / macOS (Apple Silicon)
+- **Python 3.10+** (Homebrew `python3` recommended)
+- Optional: **Unsloth Studio** or **Ollama** for local open-weight models (32–64 GB RAM recommended for 27B–35B models + LoRA training).
+
+---
+
+## 2. Clone & Install
+
+```bash
+git clone https://github.com/VDei/Anima.git
+cd Anima
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip
+pip install -e .
+```
+
+### Optional Voice Speech-to-Text (STT) Packages
+Anima's Telegram bridge automatically tries STT backends in this priority order:
+1. `mlx_whisper` *(Apple Silicon GPU — fastest & free on Mac)*
+2. `faster-whisper` *(CPU int8 — free & private on Linux VPS)*
+3. `whisper` CLI
+4. `GEMINI_API_KEY` *(Gemini 2.5 Flash native audio — zero VPS CPU load)*
+5. `OPENAI_API_KEY` *(OpenAI `whisper-1` — zero VPS CPU load)*
+
+Install the one matching your host:
+
+- **On Linux VPS (free local CPU STT):**
+  ```bash
+  pip install faster-whisper
+  ```
+- **On macOS Apple Silicon (free local Metal GPU STT):**
+  ```bash
+  pip install mlx-whisper imageio-ffmpeg
+  ```
+- **Zero local STT dependencies:** skip both and set `GEMINI_API_KEY` or `OPENAI_API_KEY` in `.env`.
+
+### Optional Dev / Self-Test Dependency (Recommended for `server_mode`)
+`server_mode` validates self-code edits with `py_compile` and `pytest` before committing, rolling back automatically on failure:
+```bash
+pip install pytest
+```
+
+---
+
+## 3. Environment Variables (`.env`)
+
+Create `/path/to/Anima/.env` (`chmod 600 .env`; ignored by git):
+
+```bash
+# --- Telegram Bot (from @BotFather) ---
+TELEGRAM_BOT_TOKEN=123456789:AAH...
+
+# --- Google Cloud TTS (Chirp 3 HD, 1M free chars/mo per account) ---
+# Anima enforces a 900,000 chars/month cap per key and rotates automatically ($0/mo).
+GOOGLE_TTS_API_KEY=AIza...
+GOOGLE_TTS_API_KEY_2=AIza...
+
+# --- TypeSafe Jev API (Small home animals) ---
+TYPESAFE_API_KEY=ts_...
+
+# --- Local Unsloth Studio (Mac / Tailscale) ---
+UNSLOTH_API_KEY=sk-unsloth-...
+
+# --- Optional Cloud LLM / STT Keys ---
+GEMINI_API_KEY=AIza...
+ANTHROPIC_API_KEY=sk-ant-...
+OPENAI_API_KEY=sk-...
+OPENROUTER_API_KEY=sk-or-...
+
+# --- Optional: Custom Home Data Directory ---
+# ANIMA_HOME=/var/lib/anima
+```
+
+---
+
+## 4. Connecting ChatGPT / Codex Subscription on a Headless VPS
+
+The OAuth callback listens on `127.0.0.1:1455` on the VPS. To sign in from your laptop browser:
+
+1. Open an SSH tunnel forwarding port `1455` from your laptop to the VPS:
+   ```bash
+   ssh -L 1455:127.0.0.1:1455 user@your-vps-ip
+   ```
+2. Inside that SSH session on the VPS:
+   ```bash
+   cd ~/Anima && source .venv/bin/activate
+   anima chatgpt connect --no-browser
+   ```
+3. Copy the printed OpenAI verification URL into your laptop browser and sign in. The redirect hits `127.0.0.1:1455` → tunnels to the VPS → saves `chatgpt_auth.json` (`0600`) automatically with auto-refresh!
+
+---
+
+## 5. Hybrid Dual-Circuit Setup (VPS + Mac over Tailscale)
+
+For 24/7 uninterrupted life even when your Mac is turned off:
+
+1. Install **Tailscale** on both your Mac and your Linux VPS (`tailscale up`).
+2. Note your Mac's private Tailscale IP (e.g., `100.x.y.z`).
+3. Configure Unsloth URL in Anima's `config.json` (under `"providers": {"unsloth": {"base_url": "http://100.x.y.z:8888/v1"}}`) or via Web UI **Settings → Unsloth Base URL**.
+4. Configure the 3 model circuits:
+   ```bash
+   # Primary chat model (uses local Mac Unsloth whenever Mac is online)
+   anima model unsloth:SC117/Qwen4-35B-A3B-abliterated-UD-GGUF
+
+   # Lightweight background/dream model
+   anima model --role background unsloth:AtomicChat/Inkling-2-Mini-Uncensored-GGUF
+
+   # Automatic failover when Mac sleeps/powers off (or if a cloud model hits 429)
+   anima model --role fallback chatgpt:gpt-5-mini
+   ```
+
+---
+
+## 6. Running 24/7 as a System Service
+
+### Linux (`systemd`)
+Create a dedicated non-root user (`sudo useradd -m -s /bin/bash anima`) so `server_mode` stays cleanly isolated from root, then create `/etc/systemd/system/anima.service`:
+
+```ini
+[Unit]
+Description=Anima Autonomous Home
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=anima
+WorkingDirectory=/home/anima/Anima
+Environment=ANIMA_HOME=/home/anima/anima-home
+Environment=HF_HUB_DISABLE_XET=1
+ExecStart=/home/anima/Anima/.venv/bin/anima run
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Enable and start:
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now anima
+sudo journalctl -u anima -f
+```
+
+> To open the Web UI safely from your laptop without exposing port `8420` to the public internet, use SSH forwarding (`ssh -L 8420:127.0.0.1:8420 anima@vps`) and run `anima ui --no-browser` instead of `anima run` in `ExecStart`, or reach `127.0.0.1:8420` through Tailscale.
+
+### macOS (`LaunchAgent` for Mac mini)
+Save `~/Library/LaunchAgents/com.anima.home.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.anima.home</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/YOUR_USER/Anima/.venv/bin/anima</string>
+    <string>ui</string>
+    <string>--no-browser</string>
+  </array>
+  <key>WorkingDirectory</key><string>/Users/YOUR_USER/Anima</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HF_HUB_DISABLE_XET</key><string>1</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict>
+</plist>
+```
+
+Load it:
+```bash
+launchctl load -w ~/Library/LaunchAgents/com.anima.home.plist
+```
+
+---
+
+## 7. Server Mode & Safety Checklist
+
+- On a **dedicated VPS / Mac mini**: leave `server_mode` **ON** (the default) so the being can manage dependencies (`run_shell`) and evolve her own code safely (`self_code` with automatic `py_compile` + `pytest` rollback).
+- On a **personal workstation**: run `anima server-mode off`.
+- **Firewall (Linux VPS):** keep `ufw` enabled allowing only SSH (or Tailscale); Anima binds strictly to `127.0.0.1` and never needs inbound public ports (Telegram uses outbound long-polling).
+
+---
+
+## 8. Post-Deploy Verification Checklist
+
+```bash
+source .venv/bin/activate
+pytest -v                         # Verify all unit & integration tests pass
+anima server-mode status          # Confirm ON (server) or OFF (personal Mac)
+anima models                      # Confirm local/cloud/ChatGPT providers visible
+anima doctor --live               # Live ping to configured model
+anima telegram                    # Confirm @bot username verified
+```
+Then send `"Hello!"` (and a voice note) to your bot in Telegram — first message auto-pairs your `chat_id`.

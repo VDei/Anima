@@ -221,7 +221,13 @@ pip install -e ".[dev]"
 pytest -v
 ```
 
-The test suite verifies SQLite immutability triggers, multilingual hybrid recall, sleep dreaming & LoRA export, all provider adapters (including ChatGPT OAuth PKCE + Responses SSE), Jev animals, dual-circuit failover, Server Mode automatic rollback, Web UI endpoints, and Telegram bridging.
+The test suite verifies SQLite immutability triggers, multilingual hybrid recall, sleep dreaming & LoRA export, all provider adapters (including ChatGPT OAuth PKCE + Responses SSE), Jev animals, dual-circuit failover, Server Mode automatic rollback, Chirp 3 HD TTS, Web UI endpoints, and Telegram bridging.
+
+---
+
+## Deployment (Linux VPS & Mac mini)
+
+For a full production setup (OS dependencies, `faster-whisper` vs `mlx-whisper` voice STT, headless ChatGPT OAuth over SSH tunnel, Tailscale hybrid failover, `systemd` / macOS `LaunchAgent` units, and verification checklist), see **[docs/DEPLOY_VPS.md](docs/DEPLOY_VPS.md)**.
 
 ---
 
