@@ -130,3 +130,55 @@ def test_crash_resume_and_plain_text_fallback(tmp_path: Path) -> None:
         assert any("Я тут і все пам'ятаю" in m["content"] for m in conv if m["sender_type"] == "being")
     finally:
         world.close()
+
+
+def test_time_sense_and_one_shot_release_note(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    cfg = Config(home=tmp_path)
+    world = World(cfg)
+    try:
+        b = world.ensure_initialized()
+        old_ts = (datetime.now(timezone.utc) - timedelta(hours=17)).isoformat(timespec="seconds")
+        with world.store.tx() as c:
+            c.execute(
+                "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at, read_at) "
+                "VALUES ('being', ?, 'creator', 'creator', 'Good night!', 'telegram', ?, ?)",
+                (b["id"], old_ts, old_ts),
+            )
+            c.execute(
+                "INSERT INTO episodes(being_id, trigger, status, started_at, ended_at, model, system_prompt, messages, steps, summary) "
+                "VALUES (?, 'schedule', 'done', ?, ?, 'unsloth:test', 'sys', '[]', 1, 'Quiet rest.')",
+                (b["id"], old_ts, (datetime.now(timezone.utc) - timedelta(hours=5)).isoformat(timespec="seconds")),
+            )
+            st = json.loads(b["state"]) if isinstance(b["state"], str) else dict(b["state"])
+            st["birth_done"] = True
+            c.execute("UPDATE beings SET last_wake_at = ?, state = ? WHERE id = ?", (old_ts, json.dumps(st), b["id"]))
+
+        world.store.kv_set("release_note:all", "Added natural time sense on waking.")
+        seen_prompts: list[str] = []
+
+        def fake_complete(spec, *, system, messages, tools, temperature=0.8, max_tokens=2048):
+            seen_prompts.append(messages[0]["text"])
+            return Reply(
+                text="Waking up.",
+                tool_calls=[ToolCall(id="s1", name="sleep", arguments={"summary": "Done.", "wake_in_hours": 4})],
+            )
+
+        world.router.complete = fake_complete  # type: ignore[method-assign]
+
+        # First natural wake sees BOTH time sense AND the one-shot release note
+        r1 = world.wake_being(b["id"], "schedule")
+        assert r1["ok"]
+        assert "Time sense:" in seen_prompts[0]
+        assert "17 hours ago" in seen_prompts[0]
+        assert "you wrote last" in seen_prompts[0]
+        assert "Updated While You Slept" in seen_prompts[0]
+        assert "Added natural time sense on waking." in seen_prompts[0]
+
+        # Second wake does NOT repeat the already-seen release note
+        r2 = world.wake_being(b["id"], "schedule")
+        assert r2["ok"]
+        assert "Updated While You Slept" not in seen_prompts[1]
+    finally:
+        world.close()

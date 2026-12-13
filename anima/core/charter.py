@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import random
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 INCLINATIONS = [
@@ -127,6 +127,34 @@ def build_system_prompt(
     return "\n".join(lines).strip()
 
 
+def _format_elapsed(iso_ts: str, now_utc: datetime | None = None) -> str:
+    """Turn an ISO-8601 UTC timestamp into a natural human-readable duration."""
+    if not iso_ts:
+        return ""
+    try:
+        dt = datetime.fromisoformat(iso_ts)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        now = now_utc or datetime.now(timezone.utc)
+        secs = max(0.0, (now - dt).total_seconds())
+    except Exception:
+        return ""
+    mins = int(secs // 60)
+    if mins < 2:
+        return "just now"
+    if mins < 90:
+        return f"{mins} minutes"
+    hours = secs / 3600.0
+    if hours < 36:
+        if hours < 10:
+            return f"{hours:.1f} hours".replace(".0 ", " ")
+        return f"{int(round(hours))} hours"
+    days = hours / 24.0
+    if days < 10:
+        return f"{days:.1f} days".replace(".0 ", " ")
+    return f"{int(round(days))} days"
+
+
 def build_wake_message(
     *,
     being: dict[str, Any],
@@ -138,10 +166,31 @@ def build_wake_message(
     last_episode: dict[str, Any] | None,
     animals_glimpse: list[str] | None = None,
     birth_wish: str = "",
+    last_creator_msg: dict[str, Any] | None = None,
+    release_note: str = "",
 ) -> str:
     now_local = datetime.now().strftime("%Y-%m-%d %H:%M")
     state = json.loads(being["state"])
     parts: list[str] = [f"It is {now_local}. You just woke up (trigger: {trigger})."]
+
+    # Natural, factual sense of elapsed time (no pressure or instructions)
+    time_bits: list[str] = []
+    if last_episode and trigger != "birth":
+        slept = _format_elapsed(str(last_episode.get("ended_at") or last_episode.get("started_at") or ""))
+        if slept and slept != "just now":
+            time_bits.append(f"you slept about {slept}")
+    has_unread_creator = any(m.get("sender_type") == "creator" for m in unread_messages)
+    if last_creator_msg and not has_unread_creator and trigger != "birth":
+        since = _format_elapsed(str(last_creator_msg.get("created_at") or ""))
+        if since:
+            who = "you wrote last" if last_creator_msg.get("sender_type") == "being" else "your creator wrote last"
+            ago = "just now" if since == "just now" else f"about {since} ago"
+            time_bits.append(f"last exchange with your creator was {ago} ({who})")
+    if time_bits:
+        parts.append("Time sense: " + "; ".join(time_bits) + ".")
+
+    if release_note.strip():
+        parts.append(f"\n## Updated While You Slept\n{release_note.strip()}")
 
     if trigger == "birth":
         parts.append(

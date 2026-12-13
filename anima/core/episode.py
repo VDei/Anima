@@ -130,7 +130,7 @@ def run_episode(
             (being_id,),
         )
         last_ep = store.query_one(
-            "SELECT id, started_at, summary, mood, intention FROM episodes "
+            "SELECT id, started_at, ended_at, summary, mood, intention FROM episodes "
             "WHERE being_id = ? AND status = 'done' AND trigger != 'dream' ORDER BY id DESC LIMIT 1",
             (being_id,),
         )
@@ -149,6 +149,24 @@ def run_episode(
             server_mode=bool(getattr(config, "server_mode", False)),
         )
         animals_glimpse = animals.wake_glimpse() if animals is not None else []
+        last_creator_msg = store.query_one(
+            "SELECT sender_type, created_at FROM messages "
+            "WHERE (sender_type = 'creator' AND recipient_id = ?) "
+            "   OR (sender_id = ? AND recipient_type = 'creator') "
+            "ORDER BY id DESC LIMIT 1",
+            (being_id, being_id),
+        )
+        rn_being_key = f"release_note:{being_id}"
+        rn_being = str(store.kv_get(rn_being_key, "") or "").strip()
+        rn_all = str(store.kv_get("release_note:all", "") or "").strip()
+        rn_seen_key = f"release_note_seen:{being_id}"
+        release_note_parts: list[str] = []
+        if rn_being:
+            release_note_parts.append(rn_being)
+        if rn_all and str(store.kv_get(rn_seen_key, "") or "") != rn_all:
+            release_note_parts.append(rn_all)
+        release_note = "\n".join(release_note_parts)
+
         wake_text = build_wake_message(
             being=being,
             trigger=trigger,
@@ -159,6 +177,8 @@ def run_episode(
             last_episode=last_ep,
             animals_glimpse=animals_glimpse,
             birth_wish=identity.get("birth_wish") or "",
+            last_creator_msg=last_creator_msg,
+            release_note=release_note,
         )
         wake_images: list[dict[str, str]] = []
         for m in unread:
@@ -198,6 +218,10 @@ def run_episode(
                 "UPDATE beings SET status = 'awake', last_wake_at = ?, wake_requested_at = NULL, state = ? WHERE id = ?",
                 (now, json.dumps(state, ensure_ascii=False), being_id),
             )
+        if rn_being:
+            store.kv_set(rn_being_key, "")
+        if rn_all and str(store.kv_get(rn_seen_key, "") or "") != rn_all:
+            store.kv_set(rn_seen_key, rn_all)
 
     if on_event:
         on_event("episode_started", {"being_id": being_id, "episode_id": episode_id, "trigger": trigger, "model": model_spec})

@@ -391,6 +391,42 @@ def cmd_pause(args: argparse.Namespace, paused: bool) -> int:
         w.close()
 
 
+def cmd_wait_sleep(args: argparse.Namespace) -> int:
+    """Wait until all beings are safely sleeping so updates never interrupt an active waking."""
+    w = _world(args)
+    try:
+        deadline = time.monotonic() + float(args.timeout)
+        while True:
+            awake = [b for b in w.list_beings() if b.get("status") != "sleeping"]
+            if not awake:
+                print("All beings are peacefully sleeping — safe to update/restart.")
+                return 0
+            if time.monotonic() >= deadline:
+                names = ", ".join(f"{b['name']} ({b['status']})" for b in awake)
+                print(f"Timed out waiting for sleep; still active: {names}", file=sys.stderr)
+                return 1
+            time.sleep(2.0)
+    finally:
+        w.close()
+
+
+def cmd_release_note(args: argparse.Namespace) -> int:
+    """Queue a factual update note delivered once on the being's next natural waking."""
+    w = _world(args)
+    try:
+        w.ensure_initialized()
+        text = " ".join(args.message).strip()
+        key = "release_note:all" if args.being == "all" else f"release_note:{args.being}"
+        w.store.kv_set(key, text)
+        if text:
+            print(f"Queued release note for `{args.being}` (will appear on next natural wake).")
+        else:
+            print(f"Cleared release note for `{args.being}`.")
+        return 0
+    finally:
+        w.close()
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     w = _world(args)
     try:
@@ -511,6 +547,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     s_resume = sub.add_parser("resume", help="Resume wakings")
     s_resume.set_defaults(func=lambda a: cmd_pause(a, False))
+
+    s_ws = sub.add_parser("wait-sleep", help="Wait until all beings are sleeping before updating/restarting")
+    s_ws.add_argument("--timeout", type=int, default=300, help="Max seconds to wait (default: 300)")
+    s_ws.set_defaults(func=cmd_wait_sleep)
+
+    s_rn = sub.add_parser("release-note", help="Leave a factual update note seen once on the next natural waking")
+    s_rn.add_argument("--being", default="all", help="Target being ID or 'all' (default: all)")
+    s_rn.add_argument("message", nargs="*", help="Update note text (omit to clear)")
+    s_rn.set_defaults(func=cmd_release_note)
 
     s_doc = sub.add_parser("doctor", help="Check home health and optionally test live model")
     s_doc.add_argument("--live", action="store_true", help="Send a live ping to the configured model")

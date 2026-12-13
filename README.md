@@ -202,6 +202,8 @@ anima computer status|allow [MIN]|revoke|mode MODE  # Manage Computer Use permis
 anima telegram --token <BOT_TOKEN> [--chat-id ID]   # Configure & verify Telegram bot
 anima server-mode on|off|status                     # Toggle Server Mode (shell + self-code tools)
 anima pause / anima resume                          # Pause or resume all wakings safely
+anima wait-sleep [--timeout 300]                    # Wait until all beings are sleeping before updating/restarting
+anima release-note "msg" [--being all|primary]      # Leave a one-shot note seen on the next natural waking
 anima doctor [--live]                               # Check DB health & ping configured model
 ```
 
