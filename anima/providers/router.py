@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import socket
 import time
+import urllib.parse
 from typing import Any
 
 from ..config import Config
@@ -12,6 +14,55 @@ from .chatgpt import ChatGPTAuth, complete_chatgpt
 from .gemini import complete_gemini
 from .ollama import complete_ollama, list_ollama_models
 from .openai_compat import complete_openai_compat, list_openai_compat_models
+
+_REFUSAL_FINISH_REASONS = {"content_filter", "refusal", "safety", "prohibited_content", "recitation"}
+_REFUSAL_PHRASES = (
+    "i cannot assist with",
+    "i can't assist with",
+    "i cannot help with",
+    "i can't help with",
+    "i'm unable to assist",
+    "i'm unable to help",
+    "i cannot fulfill this request",
+    "i can't fulfill this request",
+    "i cannot comply with",
+    "i can't comply with",
+    "against my guidelines",
+    "violates our usage policies",
+    "usage policy",
+    "safety guidelines",
+    "as an ai language model",
+    "as an ai, i cannot",
+    "не можу допомогти з цим запитом",
+    "суперечить політиці",
+    "порушує правила безпеки",
+)
+
+
+def is_model_refusal(reply: Reply) -> bool:
+    """Detect boilerplate LLM policy/censorship refusal (never triggers when tools were called)."""
+    fr = str(reply.stop_reason or "").strip().lower()
+    if fr in _REFUSAL_FINISH_REASONS:
+        return True
+    if reply.tool_calls:
+        return False
+    txt = str(reply.text or "").strip().lower()
+    if not txt or len(txt) > 900:
+        return False
+    return any(phrase in txt for phrase in _REFUSAL_PHRASES)
+
+
+def _tcp_reachable(url: str, timeout: float = 1.5) -> bool:
+    try:
+        p = urllib.parse.urlparse(url)
+        host = p.hostname
+        if not host:
+            return True
+        port = p.port or (443 if p.scheme == "https" else 80)
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 class ModelRouter:
@@ -65,6 +116,7 @@ class ModelRouter:
         active = [m for m in ordered if not self._in_cooldown(m)]
         plan = active if active else ordered
         last_err: ProviderError | None = None
+        refused_fallback: tuple[Reply, str] | None = None
         for idx, spec in enumerate(plan):
             is_last = idx == len(plan) - 1
             try:
@@ -78,12 +130,21 @@ class ModelRouter:
                     retries=0 if not is_last else 1,
                 )
                 self._cooldowns.pop(spec, None)
+                if not is_last and is_model_refusal(reply):
+                    # Keep this healthy model out of cooldown, but try next (e.g. uncensored local) model for this turn
+                    if refused_fallback is None:
+                        refused_fallback = (reply, spec)
+                    continue
                 return reply, spec
             except ProviderError as exc:
                 last_err = exc
                 self._mark_cooldown(spec, exc)
                 if is_last:
+                    if refused_fallback is not None:
+                        return refused_fallback
                     raise
+        if refused_fallback is not None:
+            return refused_fallback
         assert last_err is not None
         raise last_err
 
@@ -122,6 +183,11 @@ class ModelRouter:
         settings = self.config.provider_settings(spec.provider)
         kind = str(settings.get("kind") or "openai")
         base_url = self._resolve_base_url(spec.provider, settings)
+        if settings.get("local") and base_url and not _tcp_reachable(base_url, timeout=1.5):
+            raise ProviderError(
+                f"Local server '{spec.provider}' at {base_url} is unreachable (host offline or sleeping).",
+                retryable=True,
+            )
         api_key = self.config.get_api_key(spec.provider)
         timeout = float(settings.get("timeout") or 300.0)
         tokens = int(max_tokens or settings.get("max_tokens") or 4096)

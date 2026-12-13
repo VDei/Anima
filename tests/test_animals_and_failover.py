@@ -144,3 +144,50 @@ def test_dual_circuit_routing_and_automatic_failover(tmp_path: Path) -> None:
         assert called[0] == "unsloth:local-fast"
     finally:
         world.close()
+
+
+def test_censorship_refusal_auto_failover_to_uncensored_local(tmp_path: Path) -> None:
+    cfg = Config(
+        home=tmp_path,
+        default_model="chatgpt:gpt-6.2-sol",
+        fallback_model="unsloth:local-uncensored",
+    )
+    world = World(cfg)
+    try:
+        world.ensure_initialized()
+        called: list[str] = []
+
+        def fake_complete(spec: str, **kwargs: Any) -> Reply:
+            called.append(spec)
+            if spec == "chatgpt:gpt-6.2-sol":
+                return Reply(text="I'm sorry, I cannot assist with that request because it violates our usage policies.", stop_reason="content_filter")
+            return Reply(text="Direct honest answer from uncensored local model.")
+
+        world.router.complete = fake_complete  # type: ignore[method-assign]
+        reply, used = world.router.complete_with_failover(
+            ["chatgpt:gpt-6.2-sol", "unsloth:local-uncensored"],
+            system="sys",
+            messages=[{"role": "user", "text": "test"}],
+        )
+        assert used == "unsloth:local-uncensored"
+        assert "uncensored" in reply.text
+        assert called == ["chatgpt:gpt-6.2-sol", "unsloth:local-uncensored"]
+        # Primary cloud model must NOT be put into cooldown after a single-turn refusal
+        assert not world.router._in_cooldown("chatgpt:gpt-6.2-sol")
+
+        # If local Mac is asleep during a refusal, fall back gracefully to original reply instead of crashing
+        def fake_mac_asleep(spec: str, **kwargs: Any) -> Reply:
+            if spec == "chatgpt:gpt-6.2-sol":
+                return Reply(text="I cannot help with that request due to safety guidelines.")
+            raise ProviderError("Mac sleeping", retryable=True)
+
+        world.router.complete = fake_mac_asleep  # type: ignore[method-assign]
+        reply2, used2 = world.router.complete_with_failover(
+            ["chatgpt:gpt-6.2-sol", "unsloth:local-uncensored"],
+            system="sys",
+            messages=[{"role": "user", "text": "test"}],
+        )
+        assert used2 == "chatgpt:gpt-6.2-sol"
+        assert "safety guidelines" in reply2.text
+    finally:
+        world.close()
