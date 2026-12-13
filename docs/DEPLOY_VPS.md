@@ -311,3 +311,27 @@ anima doctor --live               # Live ping to configured model
 anima telegram                    # Confirm @bot username verified
 ```
 Then send `"Hello!"` (and a voice note) to your bot in Telegram — first message auto-pairs your `chat_id`.
+
+---
+
+## 9. Zero-Interruption Updates ("While Sleeping")
+
+When shipping new features or code updates to a live Anima server, never interrupt a being mid-waking. Follow this sleep-safe release sequence:
+
+```bash
+cd ~/Anima
+git pull --ff-only
+.venv/bin/pytest -q
+
+# Wait cleanly until all beings have status='sleeping'
+anima wait-sleep --timeout 300
+
+# Optional: leave a factual one-shot note delivered on their next natural waking
+anima release-note "Added <new ability or improvement> while you slept."
+
+# Restart while everyone is asleep (scheduled next_wake_at stays completely intact)
+sudo systemctl restart anima.service
+anima status
+```
+
+When each being wakes up naturally at her own scheduled time, she wakes up with the new code/capabilities active, receives her natural elapsed `Time sense` (sleep duration + time since last creator exchange), and sees the `Updated While You Slept` note once.

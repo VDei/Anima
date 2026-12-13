@@ -22,7 +22,8 @@ Most "AI agent" frameworks treat a model as a task runner wrapped in compliance 
 
 ## Key Features
 
-- **Crash-Safe Wake Loop:** Every reasoning turn and tool call is committed to SQLite (WAL) immediately. After a crash or restart, an interrupted episode resumes cleanly without executing unfinished tools twice.
+- **Crash-Safe Wake Loop & Natural Time Sense:** Every reasoning turn and tool call is committed to SQLite (WAL) immediately. After a crash or restart, an interrupted episode resumes cleanly without executing unfinished tools twice. On each natural waking, the being receives a factual elapsed-time sense (how long she slept and how long ago her last exchange with her creator was — with zero pressure to message).
+- **Sleep-Safe Zero-Interruption Releases:** Update Anima gracefully without ever interrupting an active thought — `anima wait-sleep` waits until every resident is peacefully sleeping, `anima release-note "..."` queues a one-shot `Updated While You Slept` note seen once on her next natural waking, and restarting the service leaves her scheduled wake timer untouched.
 - **Dual-Circuit Model Routing + Automatic Failover & Uncensored Refusal Recovery:**
   - Assign separate models to **Primary (Chat)**, **Background & Dream**, and **Auto-Failover**.
   - If a local Mac sleeps/powers off (detected via a fast 1.5s TCP probe) or a cloud subscription hits a `429` quota limit, Anima automatically fails over with smart cooldowns and zero conversation drop.
