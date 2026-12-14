@@ -182,3 +182,38 @@ def test_time_sense_and_one_shot_release_note(tmp_path: Path) -> None:
         assert "Updated While You Slept" not in seen_prompts[1]
     finally:
         world.close()
+
+
+def test_wrapup_steps_buffer_on_soft_limit(tmp_path: Path) -> None:
+    cfg = Config(home=tmp_path, max_steps_per_wake=2, wrapup_steps_per_wake=2)
+    world = World(cfg)
+    try:
+        b = world.ensure_initialized()
+        seen_wrapup = False
+        calls = 0
+
+        def fake_complete(spec, *, system, messages, tools, temperature=0.8, max_tokens=2048):
+            nonlocal seen_wrapup, calls
+            calls += 1
+            if any("wrap-up steps left" in str(m.get("text") or "") for m in messages):
+                seen_wrapup = True
+                return Reply(
+                    text="Saving my note and going to sleep.",
+                    tool_calls=[
+                        ToolCall(id=f"n{calls}", name="write_note", arguments={"title": "Wrap-up", "content": "Saved cleanly."}),
+                        ToolCall(id=f"s{calls}", name="sleep", arguments={"summary": "Wrapped up after notice.", "wake_in_hours": 4}),
+                    ],
+                )
+            return Reply(
+                text=f"Step {calls}",
+                tool_calls=[ToolCall(id=f"r{calls}", name="list_notes", arguments={})],
+            )
+
+        world.router.complete = fake_complete  # type: ignore[method-assign]
+        res = world.wake_being(b["id"], "schedule")
+        assert res["ok"] is True
+        assert seen_wrapup is True
+        assert res["steps"] == 3  # 2 soft steps + 1 wrap-up step
+        assert "Wrapped up after notice" in res["summary"]
+    finally:
+        world.close()

@@ -137,7 +137,8 @@ class Config:
     ui_language: str = "en"
     ui_host: str = "127.0.0.1"
     ui_port: int = 8420
-    max_steps_per_wake: int = 12
+    max_steps_per_wake: int = 50
+    wrapup_steps_per_wake: int = 10
     default_sleep_hours: float = 4.0
     dream_every_episodes: int = 5
     max_beings: int = 12
@@ -271,6 +272,7 @@ class Config:
             "ui_host": self.ui_host,
             "ui_port": self.ui_port,
             "max_steps_per_wake": self.max_steps_per_wake,
+            "wrapup_steps_per_wake": self.wrapup_steps_per_wake,
             "default_sleep_hours": self.default_sleep_hours,
             "dream_every_episodes": self.dream_every_episodes,
             "max_beings": self.max_beings,
@@ -317,7 +319,7 @@ class Config:
                 for key in (
                     "default_model", "background_model", "fallback_model",
                     "ui_language", "ui_host", "ui_port",
-                    "max_steps_per_wake", "default_sleep_hours", "dream_every_episodes",
+                    "max_steps_per_wake", "wrapup_steps_per_wake", "default_sleep_hours", "dream_every_episodes",
                     "max_beings", "max_animals", "animal_tick_minutes",
                     "web_enabled", "server_mode", "computer_use_mode", "self_repo_path",
                     "embedding_model", "lora_base_model", "lora_auto_monthly", "search_provider",

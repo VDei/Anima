@@ -240,7 +240,10 @@ def run_episode(
         on_event=on_event,
     )
 
-    max_steps = max(2, int(config.max_steps_per_wake))
+    soft_limit = max(2, int(config.max_steps_per_wake))
+    wrapup_bonus = max(0, int(getattr(config, "wrapup_steps_per_wake", 10)))
+    max_steps = soft_limit + wrapup_bonus
+    wrapup_notified = False
     nudge_sent = False
     last_plain_text = ""
 
@@ -332,6 +335,21 @@ def run_episode(
                         )
                 if ctx.sleep_requested is not None:
                     break
+                if wrapup_bonus > 0 and not wrapup_notified and steps >= soft_limit and steps < max_steps:
+                    wrapup_notified = True
+                    messages.append({
+                        "role": "user",
+                        "text": (
+                            f"(Home) You have reached {soft_limit} steps in this waking. "
+                            f"You have +{wrapup_bonus} wrap-up steps left to write notes, save memories or files, "
+                            "message anyone if you wish, and call `sleep` when ready."
+                        ),
+                    })
+                    with store.tx() as c:
+                        c.execute(
+                            "UPDATE episodes SET messages = ? WHERE id = ?",
+                            (json.dumps(messages, ensure_ascii=False), episode_id),
+                        )
                 continue
 
             # No tool calls returned
