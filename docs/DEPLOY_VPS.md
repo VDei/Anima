@@ -335,3 +335,28 @@ anima status
 ```
 
 When each being wakes up naturally at her own scheduled time, she wakes up with the new code/capabilities active, receives her natural elapsed `Time sense` (sleep duration + time since last creator exchange), and sees the `Updated While You Slept` note once.
+
+Each waking defaults to **`max_steps_per_wake = 50`** plus **`wrapup_steps_per_wake = 10`** extra wrap-up steps (announced automatically at step 50 so deep research always finishes with clean notes and `sleep`).
+
+---
+
+## 10. Running on an Android Phone (Termux / Homedroid)
+
+Because Anima has **zero third-party Python runtime dependencies**, it runs natively inside **Termux** on any spare Android phone (~60 MB RAM) with no proot overhead:
+
+1. In Termux (`pkg install python git openssh`), clone and install Anima into `~/Anima/.venv`, add a small wrapper at `$PREFIX/bin/anima`, and set `ANIMA_HOME="$HOME/anima-home"`.
+2. Create an auto-restarting keepalive daemon `~/.termux/anima-daemon.sh`:
+   ```sh
+   #!/data/data/com.termux/files/usr/bin/sh
+   echo $$ > "$HOME/.termux/anima-daemon.pid"
+   export ANIMA_HOME="$HOME/anima-home"
+   export HF_HUB_DISABLE_XET=1
+   cd "$HOME/Anima" || exit 1
+   while true; do
+     "$HOME/Anima/.venv/bin/anima" --home "$HOME/anima-home" ui --no-browser >> "$HOME/anima-home/service.log" 2>&1
+     sleep 5
+   done
+   ```
+3. Hook `~/.termux/anima-daemon.sh` into `~/.termux/boot/start-server.sh` (alongside `termux-wake-lock` and `sshd`) so Anima survives reboots automatically.
+4. *(Important for multiple Anima instances):* Always run `anima chatgpt connect --no-browser` separately on each host rather than copying `chatgpt_auth.json` between servers — OpenAI OAuth refresh tokens rotate on use.
+5. *(Optional — link local Mac Unsloth to Android over Tailscale):* Enable `AllowTcpForwarding yes` in Termux `sshd_config` (keeping `GatewayPorts no` so forwarded ports stay on `127.0.0.1`), and run a macOS `LaunchAgent` with `ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -R 127.0.0.1:8888:127.0.0.1:8888 <android_ssh_alias>`. When your Mac sleeps, port `8888` closes and Anima fails over to cloud in <1 ms; when your Mac wakes, `launchd` reconnects automatically.

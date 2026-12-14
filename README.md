@@ -22,7 +22,7 @@ Most "AI agent" frameworks treat a model as a task runner wrapped in compliance 
 
 ## Key Features
 
-- **Crash-Safe Wake Loop & Natural Time Sense:** Every reasoning turn and tool call is committed to SQLite (WAL) immediately. After a crash or restart, an interrupted episode resumes cleanly without executing unfinished tools twice. On each natural waking, the being receives a factual elapsed-time sense (how long she slept and how long ago her last exchange with her creator was — with zero pressure to message).
+- **Crash-Safe Wake Loop, Deep Research Budget & Natural Time Sense:** Every reasoning turn and tool call is committed to SQLite (WAL) immediately. After a crash or restart, an interrupted episode resumes cleanly without executing unfinished tools twice. Each waking gives up to **50 full steps** plus an automatic **+10 wrap-up step buffer** with a gentle notice so long web/code investigations never get cut off mid-thought. On each natural waking, the being also receives a factual elapsed-time sense (how long she slept and how long ago her last exchange with her creator was — with zero pressure to message).
 - **Sleep-Safe Zero-Interruption Releases:** Update Anima gracefully without ever interrupting an active thought — `anima wait-sleep` waits until every resident is peacefully sleeping, `anima release-note "..."` queues a one-shot `Updated While You Slept` note seen once on her next natural waking, and restarting the service leaves her scheduled wake timer untouched.
 - **Dual-Circuit Model Routing + Automatic Failover & Uncensored Refusal Recovery:**
   - Assign separate models to **Primary (Chat)**, **Background & Dream**, and **Auto-Failover**.
@@ -240,13 +240,13 @@ pip install -e ".[dev]"
 pytest -v
 ```
 
-The test suite verifies SQLite immutability triggers, multilingual hybrid recall, sleep dreaming & LoRA export, all provider adapters (including ChatGPT OAuth PKCE + Responses SSE), Jev animals, dual-circuit failover, Server Mode automatic rollback, Chirp 3 HD TTS, Web UI endpoints, and Telegram bridging.
+The test suite (**27 tests**) verifies SQLite immutability triggers, multilingual hybrid recall & semantic embeddings, sleep dreaming & LoRA export/validation, all 5 multimodal provider adapters (including ChatGPT OAuth PKCE + Responses SSE), Jev animals, dual-circuit failover & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS, Web UI endpoints, and Telegram bridging.
 
 ---
 
-## Deployment (Linux VPS & Mac mini)
+## Deployment (Linux VPS, Mac mini & Android Termux)
 
-For a full production setup (OS dependencies, `faster-whisper` vs `mlx-whisper` voice STT, headless ChatGPT OAuth over SSH tunnel, Tailscale hybrid failover, `systemd` / macOS `LaunchAgent` units, and verification checklist), see **[docs/DEPLOY_VPS.md](docs/DEPLOY_VPS.md)**.
+For a full production setup (OS dependencies, SSH hardening, `faster-whisper` vs `mlx-whisper` voice STT, headless ChatGPT OAuth direct paste, Tailscale hybrid failover, `systemd` / macOS `LaunchAgent` / Android Termux keepalive daemon, zero-interruption sleep-safe updates, and verification checklist), see **[docs/DEPLOY_VPS.md](docs/DEPLOY_VPS.md)**.
 
 ---
 
