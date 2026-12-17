@@ -51,6 +51,7 @@ class World:
 
     def close(self) -> None:
         self.stop_background()
+        self.computer.close()
         self.store.close()
 
     # ---- Live SSE event bus ----
@@ -467,6 +468,10 @@ class World:
             "SELECT * FROM positions WHERE being_id = ? ORDER BY updated_at DESC",
             (bid,),
         )
+        mental_models = self.store.query(
+            "SELECT * FROM mental_models WHERE being_id = ? ORDER BY updated_at DESC LIMIT 20",
+            (bid,),
+        )
         memories = self.memory.recent_memories(bid, limit=40)
         episodes = self.store.query(
             "SELECT id, trigger, status, started_at, ended_at, model, steps, summary, mood, intention, consolidated, messages "
@@ -495,6 +500,7 @@ class World:
             "messages": self.conversation(bid),
             "notes": notes,
             "positions": positions,
+            "mental_models": mental_models,
             "memories": memories,
             "episodes": episodes,
             "identity_history": id_hist,

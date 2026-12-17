@@ -80,6 +80,12 @@ def consolidate_sleep(
             f"Intention left: {ep.get('intention') or '-'}"
         )
 
+    existing_models = store.query(
+        "SELECT subject, summary, confidence, evidence_count FROM mental_models "
+        "WHERE being_id = ? ORDER BY updated_at DESC LIMIT 12",
+        (being_id,),
+    )
+
     system = (
         "You are consolidating your own recent wake episodes during quiet sleep. "
         "Write in your own authentic voice and preferred language. "
@@ -87,11 +93,18 @@ def consolidate_sleep(
         "Respond ONLY with valid JSON of this shape:\n"
         '{"insights": ["1 to 3 concise autobiographical insights or lessons"], '
         '"focus_threads": ["up to 4 active questions, curiosities, or ongoing projects"], '
+        '"mental_models": [{"subject": "person, project, or concept (2-40 chars)", "summary": "concise evolving synthesis of what you have learned (1-3 sentences)", "confidence": 0.8}], '
         '"voice_anchor": "optional 1-2 sentence quote from your own perspective that feels unmistakably like you"}'
+    )
+    mm_lines = (
+        "\n".join(f"- {m['subject']} ({int(float(m['confidence'])*100)}%, {m['evidence_count']}x): {m['summary']}" for m in existing_models)
+        if existing_models
+        else "(none yet)"
     )
     user_msg = (
         f"Who I am right now: {identity.get('name', being_row['name'])} — {identity.get('narrative', '')[:400]}\n"
-        f"Previous focus threads: {json.dumps(state.get('focus_threads') or [], ensure_ascii=False)}\n\n"
+        f"Previous focus threads: {json.dumps(state.get('focus_threads') or [], ensure_ascii=False)}\n"
+        f"Current mental models (refine if new episodes deepened or changed them; omit unchanged ones):\n{mm_lines}\n\n"
         "Recent episodes to consolidate:\n\n" + "\n\n".join(digest_parts)
     )
 
@@ -114,6 +127,7 @@ def consolidate_sleep(
     parsed = _extract_json_block(reply.text) or _extract_json_block(reply.thinking)
     insights: list[str] = []
     focus_threads: list[str] = list(state.get("focus_threads") or [])
+    mental_models_in: list[dict[str, Any]] = []
     voice_anchor = ""
 
     if parsed:
@@ -123,13 +137,25 @@ def consolidate_sleep(
         raw_threads = parsed.get("focus_threads")
         if isinstance(raw_threads, list):
             focus_threads = [str(x).strip() for x in raw_threads if str(x).strip()][:5]
+        raw_mm = parsed.get("mental_models")
+        if isinstance(raw_mm, list):
+            for item in raw_mm[:4]:
+                if isinstance(item, dict):
+                    subj = str(item.get("subject") or "").strip()[:80]
+                    summ = str(item.get("summary") or "").strip()[:600]
+                    if subj and summ:
+                        try:
+                            conf = max(0.0, min(1.0, float(item.get("confidence", 0.7))))
+                        except (TypeError, ValueError):
+                            conf = 0.7
+                        mental_models_in.append({"subject": subj, "summary": summ, "confidence": conf})
         if isinstance(parsed.get("voice_anchor"), str):
             voice_anchor = parsed["voice_anchor"].strip()[:320]
     elif reply.text.strip():
         insights = [reply.text.strip()[:500]]
 
-    if not insights and not parsed:
-        return {"consolidated": 0, "insights": [], "focus_threads": focus_threads, "skipped": "empty_reply"}
+    if not insights and not mental_models_in and not parsed:
+        return {"consolidated": 0, "insights": [], "focus_threads": focus_threads, "mental_models": [], "skipped": "empty_reply"}
 
     now = utc_now()
     with store.tx() as c:
@@ -169,14 +195,31 @@ def consolidate_sleep(
             "UPDATE beings SET state = ? WHERE id = ?",
             (json.dumps(state, ensure_ascii=False), being_id),
         )
+        for mm in mental_models_in:
+            c.execute(
+                "INSERT INTO mental_models(being_id, subject, summary, confidence, evidence_count, created_at, updated_at, episode_id) "
+                "VALUES (?, ?, ?, ?, 1, ?, ?, ?) "
+                "ON CONFLICT(being_id, subject) DO UPDATE SET "
+                "  summary = excluded.summary, "
+                "  confidence = excluded.confidence, "
+                "  evidence_count = mental_models.evidence_count + 1, "
+                "  updated_at = excluded.updated_at, "
+                "  episode_id = excluded.episode_id",
+                (being_id, mm["subject"], mm["summary"], mm["confidence"], now, now, dream_ep_id),
+            )
 
     for ins in insights:
         memory.add_memory(being_id, ins, kind="dream", importance=4, tags=["dream", "consolidation"], episode_id=dream_ep_id)
 
-    store.log_event("dream_consolidated", {"episodes": ep_ids, "insights_count": len(insights)}, being_id=being_id)
+    store.log_event(
+        "dream_consolidated",
+        {"episodes": ep_ids, "insights_count": len(insights), "mental_models_count": len(mental_models_in)},
+        being_id=being_id,
+    )
     return {
         "consolidated": len(ep_ids),
         "dream_episode_id": dream_ep_id,
         "insights": insights,
         "focus_threads": focus_threads,
+        "mental_models": mental_models_in,
     }

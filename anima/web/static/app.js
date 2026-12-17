@@ -97,6 +97,7 @@
       self_languages: "Languages",
       self_relationships: "Relationships",
       positions_heading: "Considered Positions",
+      mental_models_heading: "Living Mental Models",
       memories_heading: "Immutable Memories",
       versions: "Previous versions",
       inner_thought: "Inner thought",
@@ -203,6 +204,7 @@
       self_languages: "Мови",
       self_relationships: "Стосунки",
       positions_heading: "Сформовані позиції",
+      mental_models_heading: "Живі ментальні моделі",
       memories_heading: "Незнищувана пам'ять",
       versions: "Попередні версії",
       inner_thought: "Внутрішня думка",
@@ -529,6 +531,29 @@
             { class: "card" },
             el("h3", { text: `${p.topic} (${pct}%)` }),
             el("p", { class: "card-text", text: body }),
+          ),
+        );
+      }
+    }
+
+    const mmodels = overview?.mental_models || [];
+    if (mmodels.length) {
+      panel.appendChild(el("h3", { text: t("mental_models_heading") }));
+      for (const mm of mmodels) {
+        const pct = Math.round((mm.confidence || 0.7) * 100);
+        panel.appendChild(
+          el(
+            "div",
+            { class: "card" },
+            el(
+              "div",
+              {},
+              el("strong", { text: mm.subject }),
+              el("span", { class: "badge", text: `${pct}%` }),
+              el("span", { class: "badge", text: `${mm.evidence_count || 1}x` }),
+              el("span", { class: "muted", text: (mm.updated_at || "").slice(0, 16).replace("T", " ") }),
+            ),
+            el("p", { class: "card-text", text: mm.summary }),
           ),
         );
       }

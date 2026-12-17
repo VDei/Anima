@@ -125,6 +125,10 @@ def run_episode(
             "SELECT * FROM positions WHERE being_id = ? ORDER BY updated_at DESC LIMIT 10",
             (being_id,),
         )
+        mental_models = store.query(
+            "SELECT * FROM mental_models WHERE being_id = ? ORDER BY updated_at DESC LIMIT 10",
+            (being_id,),
+        )
         other_beings = store.query(
             "SELECT id, name, kind, status FROM beings WHERE id != ? ORDER BY created_at ASC",
             (being_id,),
@@ -146,6 +150,7 @@ def run_episode(
             being,
             positions=positions,
             other_beings=other_beings,
+            mental_models=mental_models,
             server_mode=bool(getattr(config, "server_mode", False)),
         )
         animals_glimpse = animals.wake_glimpse() if animals is not None else []

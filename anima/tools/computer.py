@@ -27,6 +27,7 @@ from typing import Any
 
 from ..config import Config
 from ..store import Store, utc_now
+from .deskdive import DeskDiveMCPClient, RemoteComputerClient, find_deskdive_binary
 
 log = logging.getLogger("anima.computer")
 
@@ -73,6 +74,20 @@ class ComputerController:
     def __init__(self, store: Store, config: Config) -> None:
         self.store = store
         self.config = config
+        self._deskdive: DeskDiveMCPClient | None = None
+
+    def active_local_backend(self) -> str:
+        pref = str(getattr(self.config, "computer_use_backend", "auto") or "auto").lower()
+        if pref == "native":
+            return "native"
+        if self._deskdive is not None or find_deskdive_binary():
+            return "deskdive"
+        return "native"
+
+    def close(self) -> None:
+        if self._deskdive is not None:
+            self._deskdive.close()
+            self._deskdive = None
 
     def status(self) -> dict[str, Any]:
         mode = str(self.config.computer_use_mode or "ask").lower()
@@ -93,12 +108,17 @@ class ComputerController:
                     until_iso = grant["until"]
             except Exception:
                 pass
+        remote_url = str(getattr(self.config, "computer_use_remote_url", "") or "").strip()
+        backend = "remote" if remote_url else self.active_local_backend()
         return {
             "mode": mode,
             "active": active,
             "granted_until": until_iso,
             "pending": pending if isinstance(pending, dict) and pending.get("reason") else None,
             "platform": platform.system(),
+            "backend": backend,
+            "deskdive_installed": bool(find_deskdive_binary()),
+            "remote_url": remote_url,
         }
 
     def request_access(self, being_id: str, reason: str, minutes: int = 30) -> dict[str, Any]:
@@ -168,9 +188,30 @@ class ComputerController:
         if not allowed:
             return {"ok": False, "needs_approval": True, "error": msg}
 
-        sys_name = platform.system()
         self.store.log_event("computer_use_action", {"action": act, "args": {k: str(v)[:120] for k, v in args.items()}}, being_id=being_id)
 
+        remote_url = str(getattr(self.config, "computer_use_remote_url", "") or "").strip()
+        if remote_url:
+            client = RemoteComputerClient(remote_url, self.config.get_computer_use_token())
+            return client.execute_action(act, args)
+        return self.execute_local_action(act, args)
+
+    def execute_local_action(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
+        act = str(action or "").strip().lower()
+        # Prefer DeskDive MCP when configured/installed (with seamless fallback to native OS control)
+        if self.active_local_backend() == "deskdive":
+            try:
+                if self._deskdive is None:
+                    self._deskdive = DeskDiveMCPClient()
+                res = self._deskdive.execute_action(act, args)
+                if not res.get("fallback_native"):
+                    return res
+            except Exception as exc:
+                log.warning("DeskDive backend error on '%s' (%s); falling back to native OS control.", act, exc)
+                if str(getattr(self.config, "computer_use_backend", "auto")).lower() == "deskdive":
+                    return {"ok": False, "backend": "deskdive", "error": f"DeskDive error ({act}): {exc}"}
+
+        sys_name = platform.system()
         try:
             if act == "screenshot":
                 return self._screenshot(sys_name)

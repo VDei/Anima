@@ -71,6 +71,7 @@ def build_system_prompt(
     *,
     positions: list[dict[str, Any]],
     other_beings: list[dict[str, Any]],
+    mental_models: list[dict[str, Any]] | None = None,
     server_mode: bool = False,
 ) -> str:
     identity = json.loads(being["identity"])
@@ -117,6 +118,13 @@ def build_system_prompt(
         for p in positions[:8]:
             lines.append(
                 f"- **{p['topic']}** (confidence {p['confidence']:.0%}): {p['stance']} — *Why:* {p['reasoning'][:180]}"
+            )
+
+    if mental_models:
+        lines.append("\n## Living Mental Models (synthesized understanding refined during sleep)")
+        for mm in mental_models[:8]:
+            lines.append(
+                f"- **{mm['subject']}** ({float(mm.get('confidence', 0.7)):.0%}, refined {mm.get('evidence_count', 1)}x): {mm['summary'][:240]}"
             )
 
     if other_beings:

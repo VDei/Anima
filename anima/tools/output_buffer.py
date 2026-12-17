@@ -1,0 +1,143 @@
+"""SQLite FTS5 tool-output offload buffer (inspired by context-mode).
+
+Keeps large outputs from `read_page`, `run_shell`, `web_search`, and `feeds` out of the
+LLM context window while keeping 100% of the raw text searchable via SQLite FTS5.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from ..store import Store, utc_now
+
+OFFLOAD_THRESHOLD = 4000
+PREVIEW_HEAD = 1400
+PREVIEW_TAIL = 300
+OFFLOAD_TOOLS = {"read_page", "run_shell", "web_search", "feeds"}
+
+
+def _safe_fts_query(raw: str) -> str:
+    tokens = re.findall(r"[\w]{2,}", raw, flags=re.UNICODE)
+    if not tokens:
+        return ""
+    return " OR ".join(f'"{t}"' for t in tokens[:8])
+
+
+class OutputBuffer:
+    """Stores bulky tool outputs in SQLite FTS5 and serves targeted search/slices."""
+
+    def __init__(self, store: Store) -> None:
+        self.store = store
+
+    def maybe_offload(
+        self,
+        *,
+        being_id: str,
+        episode_id: int | None,
+        tool_name: str,
+        label: str,
+        content: str,
+        threshold: int = OFFLOAD_THRESHOLD,
+    ) -> str:
+        if tool_name not in OFFLOAD_TOOLS or len(content) <= threshold:
+            return content
+
+        now = utc_now()
+        clean_label = str(label or tool_name).strip()[:200]
+        with self.store.tx() as c:
+            cur = c.execute(
+                "INSERT INTO tool_outputs(being_id, episode_id, tool_name, label, content, char_count, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (being_id, episode_id, tool_name, clean_label, content, len(content), now),
+            )
+            out_id = int(cur.lastrowid)
+
+        lines = content.count("\n") + 1
+        head = content[:PREVIEW_HEAD].rstrip()
+        tail = content[-PREVIEW_TAIL:].lstrip() if len(content) > PREVIEW_HEAD + PREVIEW_TAIL else ""
+        parts = [
+            head,
+            f"\n... [{len(content):,} chars / {lines} lines offloaded to SQLite FTS5 as output #{out_id} ({clean_label})] ...",
+        ]
+        if tail:
+            parts.append(f"... tail ...\n{tail}")
+        parts.append(
+            f"\nUse `inspect_output(action='search', output_id={out_id}, query='...')` or "
+            f"`inspect_output(action='read', output_id={out_id}, offset=0, limit=3000)` to inspect details without bloating context."
+        )
+        return "\n".join(parts)
+
+    def list_recent(self, being_id: str, *, limit: int = 10) -> list[dict[str, Any]]:
+        return self.store.query(
+            "SELECT id, episode_id, tool_name, label, char_count, created_at "
+            "FROM tool_outputs WHERE being_id = ? ORDER BY id DESC LIMIT ?",
+            (being_id, max(1, min(30, int(limit or 10)))),
+        )
+
+    def read_slice(self, being_id: str, output_id: int, *, offset: int = 0, limit: int = 3000) -> str:
+        row = self.store.query_one(
+            "SELECT id, tool_name, label, content, char_count FROM tool_outputs WHERE id = ? AND being_id = ?",
+            (int(output_id), being_id),
+        )
+        if not row:
+            return f"Output #{output_id} not found."
+        start = max(0, int(offset or 0))
+        size = max(200, min(6000, int(limit or 3000)))
+        text = str(row["content"])
+        chunk = text[start:start + size]
+        end = start + len(chunk)
+        header = f"[Output #{row['id']} · {row['tool_name']} · {row['label']} · chars {start}..{end} of {row['char_count']}]\n"
+        if not chunk:
+            return header + "(end of output)"
+        return header + chunk
+
+    def search(self, being_id: str, query: str, *, output_id: int | None = None, limit: int = 5) -> str:
+        q = str(query or "").strip()
+        if not q:
+            return "Provide a non-empty 'query' to search offloaded outputs."
+
+        # If a specific output_id is given, also perform exact line/window grep so technical strings/numbers always hit
+        if output_id is not None:
+            row = self.store.query_one(
+                "SELECT id, tool_name, label, content FROM tool_outputs WHERE id = ? AND being_id = ?",
+                (int(output_id), being_id),
+            )
+            if not row:
+                return f"Output #{output_id} not found."
+            content = str(row["content"])
+            terms = [t.lower() for t in re.findall(r"\S+", q) if len(t) >= 2] or [q.lower()]
+            lines = content.splitlines()
+            hits: list[str] = []
+            for idx, line in enumerate(lines):
+                low = line.lower()
+                if any(t in low for t in terms):
+                    lo = max(0, idx - 1)
+                    hi = min(len(lines), idx + 2)
+                    snippet = "\n".join(f"L{j + 1}: {lines[j]}" for j in range(lo, hi))
+                    hits.append(snippet)
+                    if len(hits) >= max(1, min(12, int(limit or 5))):
+                        break
+            if not hits:
+                return f"No matches for '{q}' in output #{output_id}."
+            return f"Matches in output #{output_id} ({row['label']}):\n\n" + "\n---\n".join(hits)
+
+        # Across all offloaded outputs via SQLite FTS5
+        fts_q = _safe_fts_query(q)
+        if not fts_q:
+            return f"No searchable terms in query '{q}'."
+        rows = self.store.query(
+            "SELECT o.id, o.tool_name, o.label, o.char_count, "
+            "       snippet(tool_outputs_fts, 1, '>>', '<<', '...', 24) AS snip "
+            "FROM tool_outputs_fts f "
+            "JOIN tool_outputs o ON o.id = f.rowid "
+            "WHERE tool_outputs_fts MATCH ? AND o.being_id = ? "
+            "ORDER BY bm25(tool_outputs_fts) LIMIT ?",
+            (fts_q, being_id, max(1, min(10, int(limit or 5)))),
+        )
+        if not rows:
+            return f"No offloaded tool outputs matched '{q}'."
+        out_lines = [f"Matches for '{q}' across offloaded outputs:"]
+        for r in rows:
+            out_lines.append(f"- #{r['id']} [{r['tool_name']} · {r['label']} ({r['char_count']} chars)]: {r['snip']}")
+        return "\n".join(out_lines)

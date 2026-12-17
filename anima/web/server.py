@@ -97,6 +97,8 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     "web_enabled": world.config.web_enabled,
                     "server_mode": world.config.server_mode,
                     "computer_use_mode": world.config.computer_use_mode,
+                    "computer_use_backend": world.config.computer_use_backend,
+                    "computer_use_remote_url": world.config.computer_use_remote_url,
                     "computer_use": world.computer.status(),
                     "embedding_model": world.config.embedding_model,
                     "lora_base_model": world.config.lora_base_model,
@@ -356,6 +358,15 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     changed = True
                 if data.get("computer_use_mode") in ("ask", "always", "off"):
                     world.config.computer_use_mode = data["computer_use_mode"]
+                    changed = True
+                if data.get("computer_use_backend") in ("auto", "deskdive", "native"):
+                    world.config.computer_use_backend = data["computer_use_backend"]
+                    changed = True
+                if isinstance(data.get("computer_use_remote_url"), str):
+                    world.config.computer_use_remote_url = data["computer_use_remote_url"].strip()
+                    changed = True
+                if isinstance(data.get("computer_use_token"), str) and data["computer_use_token"].strip():
+                    world.config.computer_use_token = data["computer_use_token"].strip()
                     changed = True
                 if isinstance(data.get("embedding_model"), str):
                     world.config.embedding_model = data["embedding_model"].strip()

@@ -146,7 +146,10 @@ class Config:
     animal_tick_minutes: int = 30
     web_enabled: bool = True
     server_mode: bool = True
-    computer_use_mode: str = "ask"   # ask (creator approves timed session) | always | off
+    computer_use_mode: str = "ask"       # ask (creator approves timed session) | always | off
+    computer_use_backend: str = "auto"   # auto (DeskDive if installed, else native OS) | deskdive | native
+    computer_use_remote_url: str = ""    # optional Tailscale bridge URL e.g. http://100.x.y.z:8425
+    computer_use_token: str = ""         # shared bearer token for remote Computer Use bridge
     self_repo_path: str = ""
     embedding_model: str = ""        # e.g. ollama:bge-m3 | ollama:nomic-embed-text | gemini:text-embedding-004 | openai:text-embedding-3-small
     lora_base_model: str = ""        # e.g. mlx-community/Qwen2.5-14B-Instruct-4bit
@@ -263,6 +266,9 @@ class Config:
             candidates.append(("key3", k3))
         return candidates
 
+    def get_computer_use_token(self) -> str:
+        return self.computer_use_token or os.environ.get("COMPUTER_USE_TOKEN") or _read_dotenv().get("COMPUTER_USE_TOKEN", "")
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "default_model": self.default_model,
@@ -281,6 +287,9 @@ class Config:
             "web_enabled": self.web_enabled,
             "server_mode": self.server_mode,
             "computer_use_mode": self.computer_use_mode,
+            "computer_use_backend": self.computer_use_backend,
+            "computer_use_remote_url": self.computer_use_remote_url,
+            "computer_use_token": self.computer_use_token,
             "self_repo_path": self.self_repo_path,
             "embedding_model": self.embedding_model,
             "lora_base_model": self.lora_base_model,
@@ -321,7 +330,8 @@ class Config:
                     "ui_language", "ui_host", "ui_port",
                     "max_steps_per_wake", "wrapup_steps_per_wake", "default_sleep_hours", "dream_every_episodes",
                     "max_beings", "max_animals", "animal_tick_minutes",
-                    "web_enabled", "server_mode", "computer_use_mode", "self_repo_path",
+                    "web_enabled", "server_mode", "computer_use_mode", "computer_use_backend",
+                    "computer_use_remote_url", "computer_use_token", "self_repo_path",
                     "embedding_model", "lora_base_model", "lora_auto_monthly", "search_provider",
                     "tavily_api_key", "typesafe_api_key",
                     "google_tts_api_key", "google_tts_api_key_2", "tts_voice", "tts_voice_mode", "tts_monthly_char_cap_per_key",

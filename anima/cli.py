@@ -276,7 +276,53 @@ def cmd_computer(args: argparse.Namespace) -> int:
             w.config.save()
             print(f"Computer Use mode set to `{args.value}` in {w.config.config_path}")
             return 0
+        if args.action == "backend":
+            if args.value not in ("auto", "deskdive", "native"):
+                print("Backend must be one of: auto, deskdive, native", file=sys.stderr)
+                return 1
+            w.config.computer_use_backend = args.value
+            w.config.save()
+            print(f"Computer Use backend set to `{args.value}` in {w.config.config_path}")
+            return 0
+        if args.action == "remote":
+            val = "" if (not args.value or args.value.lower() == "off") else args.value.strip()
+            w.config.computer_use_remote_url = val
+            w.config.save()
+            print(f"Remote Computer Use bridge set to `{val or '(disabled)'}` in {w.config.config_path}")
+            return 0
         return 1
+    finally:
+        w.close()
+
+
+def cmd_computer_bridge(args: argparse.Namespace) -> int:
+    """Run an authenticated local Computer Use bridge (DeskDive or native OS) for a remote VPS/Android Anima."""
+    import secrets
+    from .tools.deskdive import create_bridge_server, find_deskdive_binary
+
+    w = _world(args)
+    try:
+        token = (args.token or w.config.get_computer_use_token()).strip()
+        if not token:
+            token = secrets.token_urlsafe(32)
+            w.config.computer_use_token = token
+            w.config.save()
+            print("Generated new COMPUTER_USE_TOKEN and saved to config.json (0600).")
+        srv = create_bridge_server(w.computer, token=token, host=args.host, port=args.port)
+        addr, actual_port = srv.server_address
+        backend = w.computer.active_local_backend()
+        print(f"Anima Computer Use Bridge listening on http://{addr}:{actual_port}")
+        print(f"Active desktop backend: {backend} (deskdive installed: {bool(find_deskdive_binary())})")
+        print(f"Expose strictly inside Tailscale with: tailscale serve --bg --tcp {actual_port} tcp://{addr}:{actual_port}")
+        print("Press Ctrl+C to stop.")
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            print("\nStopping Computer Use Bridge...")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        return 0
     finally:
         w.close()
 
@@ -523,10 +569,16 @@ def build_parser() -> argparse.ArgumentParser:
     s_svc.add_argument("--dry-run", action="store_true", help="Print generated plist/unit file without installing")
     s_svc.set_defaults(func=cmd_service)
 
-    s_cu = sub.add_parser("computer", help="Manage Computer Use (GUI screen & input control) permissions")
-    s_cu.add_argument("action", choices=["status", "allow", "revoke", "mode"], help="Action")
-    s_cu.add_argument("value", nargs="?", help="Minutes for 'allow' (default 30) or mode ('ask'|'always'|'off')")
+    s_cu = sub.add_parser("computer", help="Manage Computer Use (GUI screen & input control) permissions and backend")
+    s_cu.add_argument("action", choices=["status", "allow", "revoke", "mode", "backend", "remote"], help="Action")
+    s_cu.add_argument("value", nargs="?", help="Minutes for 'allow', mode, backend ('auto'|'deskdive'|'native'), or remote URL/'off'")
     s_cu.set_defaults(func=cmd_computer)
+
+    s_cb = sub.add_parser("computer-bridge", help="Run authenticated local desktop bridge (DeskDive/native) for a remote VPS/Android Anima")
+    s_cb.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
+    s_cb.add_argument("--port", type=int, default=8425, help="Bind port (default 8425)")
+    s_cb.add_argument("--token", help="Bearer token (defaults to COMPUTER_USE_TOKEN or auto-generated)")
+    s_cb.set_defaults(func=cmd_computer_bridge)
 
     s_cgpt = sub.add_parser("chatgpt", help="Connect or manage ChatGPT / Codex subscription (OAuth)")
     s_cgpt.add_argument("action", choices=["connect", "status", "models", "disconnect"], help="Action")

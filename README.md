@@ -33,12 +33,13 @@ Most "AI agent" frameworks treat a model as a task runner wrapped in compliance 
   - **ChatGPT / Codex Subscription:** Built-in OpenAI OAuth PKCE (*"Sign in with ChatGPT"*) + Responses API SSE with automatic token refresh — supports both automatic localhost callback and direct callback-URL paste on headless VPS servers.
   - **Cloud APIs:** Anthropic Claude, Google Gemini, OpenAI, OpenRouter.
   - Hot-switch anytime via the **Web UI Model Picker**, in-chat `/model` commands, or the CLI.
-- **Hybrid Associative Memory + Semantic Embeddings + Sleep Dreaming:**
+- **Hybrid Associative Memory + Semantic Embeddings + Hindsight Living Mental Models:**
   - Combines SQLite **FTS5**, multilingual character-trigram + word **TF-IDF cosine**, and optional **dense semantic vector embeddings** (`ollama:nomic-embed-text`, `gemini:text-embedding-004`, or any OpenAI-compatible embeddings endpoint).
   - Silently surfaces 2–3 relevant associative memories on waking.
-  - Periodic **Sleep Consolidation (`dream`)** distills older episodes into autobiographical insights, active focus threads, and voice anchors so waking prompts stay lean over months and years.
+  - Periodic **Sleep Consolidation (`dream`)** distills older episodes into autobiographical insights, active focus threads, voice anchors, and **Living Mental Models** (structured evolving understanding of people, projects, and domains with immutable `mental_model_history`).
+- **Context-Lean Tool Output Offload (`context-mode` pattern):** Bulky outputs (>4 KB) from `read_page`, `run_shell`, `web_search`, and `feeds` are automatically offloaded into SQLite FTS5 (`tool_outputs`), returning a compact preview + `#id` so long 50-step investigations never bloat the context window. Beings search or slice stored outputs anytime via `inspect_output`.
 - **Vision ("Eyes"):** Send photos or screenshots via **Telegram** (photos / image documents) or the **Web UI** (`📎 Image`). All 5 provider adapters (OpenAI-compat, Ollama, Anthropic, Gemini, ChatGPT Responses) pass images natively to vision-capable models.
-- **Computer Use (Creator-Gated GUI Control):** When a being needs to help directly on your desktop (beyond the terminal), she calls `computer_use(action="request_access", reason=...)`. You receive a live approval banner in the Web UI and an alert in Telegram (`/allow_computer 30` or `/revoke_computer`). Once approved for N minutes (or set to `always` on a dedicated Mac mini / VM), she can capture screenshots, open apps, click, scroll, type Unicode text, and press hotkeys — implemented in pure Python stdlib on macOS (`screencapture` + CoreGraphics `ctypes` + AppleScript) with Linux `scrot`/`xdotool` fallback.
+- **Computer Use (Creator-Gated GUI Control + DeskDive MCP + Remote Mac Bridge):** When a being needs to help directly on your desktop (beyond the terminal), she calls `computer_use(action="request_access", reason=...)`. You receive a live approval banner in the Web UI and an alert in Telegram (`/allow_computer 30` or `/revoke_computer`). Once approved for N minutes (or set to `always` on a dedicated Mac mini / VM), she can capture screenshots, open apps, click, scroll, type Unicode text, and press hotkeys — using **[DeskDive](https://github.com/lymvista/DeskDive) (`deskdive mcp`, `<6 ms` ScreenCaptureKit + HUD + instant mouse-move pause)** automatically when installed, with pure-stdlib macOS/Linux fallback. Headless VPS/Android instances can even control your Mac over Tailscale via the token-authenticated `anima computer-bridge`.
 - **RSS / Atom Feeds:** Beings can freely subscribe to, unsubscribe from, and read blogs, papers, or news feeds via the `feeds` tool.
 - **Automated Personal LoRA Growth Cycle:** One-click dataset export (`anima export-lora`) plus automated `mlx-lm` LoRA training (`anima train-lora` or optional monthly auto-training) so her character grows into actual weights.
 - **One-Command 24/7 Service Installer:** `anima service install` generates and enables a native macOS `LaunchAgent` or Linux user `systemd` service automatically.
@@ -54,24 +55,26 @@ Most "AI agent" frameworks treat a model as a task runner wrapped in compliance 
 
 ## Architecture
 
-Anima is intentionally compact, modular, and readable (~5,000 lines of pure Python stdlib + vanilla HTML/CSS/JS):
+Anima is intentionally compact, modular, and readable (~6,000 lines of pure Python stdlib + vanilla HTML/CSS/JS):
 
 ```text
 Anima/
 ├── anima/
-│   ├── config.py              # Home paths, provider presets, .env loading, Server Mode config
-│   ├── store.py               # SQLite WAL + immutability triggers, note/identity versioning, backups
+│   ├── config.py              # Home paths, provider presets, .env loading, Server Mode & Computer Use config
+│   ├── store.py               # SQLite WAL + immutability triggers, FTS5 tool_outputs, Living Mental Models, backups
 │   ├── animals.py             # Non-LLM home animals driven by TypeSafe Jev System One API
-│   ├── cli.py                 # Full CLI (`anima init|ui|run|say|model|models|chatgpt|...`)
+│   ├── service.py             # One-command 24/7 service generator (macOS LaunchAgent / Linux user systemd)
+│   ├── cli.py                 # Full CLI (`anima init|ui|run|say|model|computer|computer-bridge|...`)
 │   ├── core/
 │   │   ├── charter.py         # Concise honest charter, inclinations, voice seed, wake prompt composer
 │   │   ├── being.py           # Being identity management & personal workspace (`room/`)
-│   │   ├── episode.py         # Crash-safe wake episode loop & dual-circuit failover routing
+│   │   ├── episode.py         # Crash-safe wake episode loop, 50+10 budget, dual-circuit failover routing
 │   │   └── world.py           # Multi-being scheduler, SSE event bus, /model commands, backups
 │   ├── memory/
-│   │   ├── recall.py          # Hybrid FTS5 + multilingual trigram/word cosine associative memory
-│   │   ├── dreaming.py        # Sleep consolidation into autobiographical insights & focus threads
-│   │   └── lora.py            # Unsloth / mlx-lm LoRA JSONL dataset exporter
+│   │   ├── recall.py          # Hybrid FTS5 + multilingual trigram/word cosine + semantic vector recall
+│   │   ├── embeddings.py      # Optional dense embeddings (Ollama / Gemini / OpenAI-compat)
+│   │   ├── dreaming.py        # Sleep consolidation into autobiographical insights & Hindsight Living Mental Models
+│   │   └── lora.py            # Unsloth / mlx-lm LoRA JSONL exporter & automated mlx-lm trainer
 │   ├── providers/
 │   │   ├── base.py            # Unified Reply / ToolCall / ModelSpec / <think> tag splitter
 │   │   ├── openai_compat.py   # Unsloth Studio, LM Studio, llama.cpp, OpenAI, OpenRouter
@@ -79,17 +82,24 @@ Anima/
 │   │   ├── anthropic.py       # Pure-stdlib Anthropic Messages API
 │   │   ├── gemini.py          # Pure-stdlib Google Gemini generateContent API
 │   │   ├── chatgpt.py         # Sign in with ChatGPT (OAuth PKCE + Responses API SSE)
-│   │   └── router.py          # Universal router, local auto-discovery, cooldown failover
+│   │   └── router.py          # Universal router, 1.5s TCP probe, cooldown failover, uncensored refusal recovery
 │   ├── tools/
-│   │   ├── registry.py        # Focused being tools (memory, notes, self, beliefs, web, room, pets, beings)
+│   │   ├── registry.py        # Focused being tools + auto-offload >4KB outputs into SQLite FTS5 (`inspect_output`)
+│   │   ├── output_buffer.py   # `context-mode` SQLite FTS5 tool-output offload & search/slice buffer
+│   │   ├── computer.py        # Creator-gated GUI Computer Use (DeskDive auto-upgrade + native macOS/Linux fallback)
+│   │   ├── deskdive.py        # DeskDive MCP stdio client + authenticated Remote Mac Bridge over Tailscale
+│   │   ├── feeds.py           # Pure-stdlib RSS/Atom subscription manager & reader
 │   │   ├── web.py             # Public web search (DuckDuckGo / Tavily) & clean HTML text reader
 │   │   └── server.py          # Server Mode: protected `run_shell` & test-gated `self_code`
+│   ├── voice/
+│   │   ├── tts.py             # Google Cloud Chirp 3 HD TTS with multi-key rotation & free-tier cap
+│   │   └── stt.py             # Auto-cascade STT (`mlx-whisper` / `faster-whisper` / Gemini / OpenAI)
 │   ├── channels/
-│   │   └── telegram.py        # Pure-stdlib Telegram Bot API long-polling & delivery
+│   │   └── telegram.py        # Pure-stdlib Telegram Bot API long-polling, vision, smart voice & approvals
 │   └── web/
 │       ├── server.py          # ThreadingHTTPServer REST API + SSE live event stream
 │       └── static/            # Vanilla HTML/CSS/JS UI (EN/UK toggle, zero innerHTML, strict CSP)
-└── tests/                     # Automated pytest suite
+└── tests/                     # Automated pytest suite (31 tests)
 ```
 
 ---
@@ -125,6 +135,9 @@ TELEGRAM_BOT_TOKEN=123456:ABC...
 
 # Optional: TypeSafe Jev API for home animals
 TYPESAFE_API_KEY=ts_...
+
+# Optional: Shared Bearer token for Remote Mac Computer Use Bridge (`anima computer-bridge`)
+COMPUTER_USE_TOKEN=your-random-hex-token
 
 # Optional: Cloud providers
 GEMINI_API_KEY=AIza...
@@ -199,7 +212,8 @@ anima journal [--being primary] [--limit 10]        # View recent wake episodes
 anima export-lora [--being primary]                 # Export train.jsonl / valid.jsonl for LoRA
 anima train-lora [--base-model MODEL] [--iters 120] # Export & train personal LoRA adapter (mlx-lm)
 anima service install|uninstall|status [--mode ui]  # Manage 24/7 LaunchAgent (macOS) / systemd (Linux)
-anima computer status|allow [MIN]|revoke|mode MODE  # Manage Computer Use permissions (ask|always|off)
+anima computer status|allow [MIN]|revoke|mode|backend|remote  # Manage Computer Use permissions, DeskDive backend & remote bridge
+anima computer-bridge [--host 127.0.0.1] [--port 8425]        # Run authenticated Mac desktop bridge over Tailscale
 anima telegram --token <BOT_TOKEN> [--chat-id ID]   # Configure & verify Telegram bot
 anima server-mode on|off|status                     # Toggle Server Mode (shell + self-code tools)
 anima pause / anima resume                          # Pause or resume all wakings safely
@@ -217,7 +231,7 @@ anima doctor [--live]                               # Check DB health & ping con
 | **Communication** | `message_creator`, `message_being` |
 | **Memory & Notes** | `remember`, `recall`, `write_note`, `read_note`, `list_notes` |
 | **Self & Judgment** | `update_self`, `record_position` |
-| **World & Room** | `web_search`, `read_page`, `feeds`, `room_file` |
+| **World & Room** | `web_search`, `read_page`, `feeds`, `inspect_output`, `room_file` |
 | **Home Life** | `create_being`, `respond_relationship`, `pet`, `sleep` |
 | **Desktop GUI** *(creator-gated)* | `computer_use` (`ask` / `always` / `off`) |
 | **Server Mode** *(opt-out on workstations)* | `run_shell`, `self_code` |
@@ -226,8 +240,8 @@ anima doctor [--live]                               # Check DB health & ping con
 
 ## Security & Structural Self-Preservation
 
-- **Immutable history:** SQLite triggers prevent deleting or rewriting memories, messages, identity history, position history, note versions, episodes, animals, or animal events.
-- **Safe Web UI:** Binds to `127.0.0.1` by default, enforces a strict Content-Security-Policy, and never injects untrusted text via `innerHTML`.
+- **Immutable history:** SQLite triggers prevent deleting or rewriting memories, messages, identity history, position history, mental model history (`mental_model_history`), note versions, episodes, animals, or animal events.
+- **Safe Web UI & Remote Bridge:** Web UI binds to `127.0.0.1` by default, enforces a strict Content-Security-Policy, and never injects untrusted text via `innerHTML`. Remote Computer Use (`anima computer-bridge`) binds to `127.0.0.1:8425`, requires a constant-time Bearer token, stays strictly inside your private Tailnet, and still enforces creator `ask` approval before any GUI action runs.
 - **Safe self-modification:** `self_code` backs up every modified file to `<home>/self-backups/`, validates syntax (`py_compile`) and unit tests (`pytest`), and automatically reverts any broken change before committing.
 - **No secret leaks:** `.env`, `chatgpt_auth.json`, databases, and backups are excluded from git and stored locally with `0600` permissions.
 
@@ -240,7 +254,7 @@ pip install -e ".[dev]"
 pytest -v
 ```
 
-The test suite (**27 tests**) verifies SQLite immutability triggers, multilingual hybrid recall & semantic embeddings, sleep dreaming & LoRA export/validation, all 5 multimodal provider adapters (including ChatGPT OAuth PKCE + Responses SSE), Jev animals, dual-circuit failover & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS, Web UI endpoints, and Telegram bridging.
+The test suite (**31 tests**) verifies SQLite immutability triggers (including `mental_model_history`), multilingual hybrid recall & semantic embeddings, sleep dreaming with Living Mental Models & LoRA export/validation, SQLite FTS5 tool-output offload (`inspect_output`), all 5 multimodal provider adapters (including ChatGPT OAuth PKCE + Responses SSE), Jev animals, dual-circuit failover & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use + DeskDive MCP stdio protocol + authenticated Remote Mac Bridge, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS, Web UI endpoints, and Telegram bridging.
 
 ---
 

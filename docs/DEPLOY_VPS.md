@@ -60,13 +60,14 @@ Install the one matching your host:
   ```bash
   pip install mlx-lm
   ```
-- **Computer Use (GUI screen & input control):**
-  - **macOS:** zero third-party packages required (uses native `screencapture`, `sips`, CoreGraphics, and AppleScript). Grant your Terminal / Python binary **Screen Recording** and **Accessibility** permissions once in *System Settings → Privacy & Security*.
+- **Computer Use (GUI screen & input control + DeskDive MCP + Remote Mac Bridge):**
+  - **macOS (local or Remote Mac Bridge):** works with zero third-party packages out of the box (native `screencapture`, `sips`, CoreGraphics, AppleScript), **or automatically upgrades to [DeskDive](https://github.com/lymvista/DeskDive)** (`<6 ms` `ScreenCaptureKit` capture, click-through HUD, instant mouse-move pause, and destructive-click confirmation) if the `deskdive` binary is installed (`backend = auto`). Grant your Terminal / `deskdive` binary **Screen Recording** and **Accessibility** permissions once in *System Settings → Privacy & Security*.
+  - **Remote Mac Control from a headless VPS / Android phone:** run `anima computer-bridge` on your Mac (`127.0.0.1:8425`), expose it strictly inside Tailscale (`tailscale serve --bg --tcp 8425 tcp://127.0.0.1:8425`), and set `COMPUTER_USE_TOKEN` + `anima computer remote http://<MAC_TAILSCALE_IP>:8425` + `anima computer mode ask` on the VPS/phone.
   - **Linux Desktop / X11 VM:** install `scrot` and `xdotool`:
     ```bash
     sudo apt install -y scrot xdotool
     ```
-  - On a headless Linux VPS without a desktop, disable GUI mode cleanly:
+  - On a headless Linux VPS without a desktop (and without a remote Mac bridge), disable GUI mode cleanly:
     ```bash
     anima computer mode off
     ```
@@ -111,6 +112,10 @@ GEMINI_API_KEY=AIza...
 ANTHROPIC_API_KEY=sk-ant-...
 OPENAI_API_KEY=sk-...
 OPENROUTER_API_KEY=sk-or-...
+
+# --- Optional: Remote Mac Computer Use Bridge Token ---
+# Shared Bearer token between `anima computer-bridge` (Mac) and VPS/Android Anima
+COMPUTER_USE_TOKEN=your-random-hex-token
 
 # --- Optional: Custom Home Data Directory ---
 # ANIMA_HOME=/var/lib/anima
@@ -183,6 +188,44 @@ Run Anima 24/7 on a cloud VPS while automatically using your Mac's local uncenso
    # Automatic fallback on cloud censorship refusal or 429 quota limits
    anima model --role fallback unsloth:AtomicChat/Inkling-2-Mini-Uncensored-GGUF --all
    ```
+
+---
+
+## 5a. Remote Mac GUI Control (`DeskDive MCP` + `anima computer-bridge`)
+
+Let a 24/7 VPS or Android Anima politely request temporary GUI access to your Mac — while keeping full human-in-the-loop safety (`mode = ask`, Telegram/Web UI approval, instant DeskDive mouse-move pause, and Tailscale-only encryption):
+
+1. **Install [DeskDive](https://github.com/lymvista/DeskDive) on your Mac (optional but recommended):**
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh | sh
+   deskdive --version
+   ```
+   Grant **Screen Recording** and **Accessibility** permissions in *System Settings → Privacy & Security* to your Terminal / `deskdive` binary (or the Python binary running `anima computer-bridge`). If `deskdive` is absent, Anima seamlessly falls back to pure-stdlib macOS `screencapture` + CoreGraphics + AppleScript.
+
+2. **Generate a strong shared Bearer token & run the bridge on your Mac:**
+   ```bash
+   # Generate a 32-byte random token and save as COMPUTER_USE_TOKEN in .env on both Mac and VPS/Android
+   python3 -c "import secrets; print(secrets.token_hex(32))"
+
+   # Start the local authenticated bridge (binds strictly to 127.0.0.1:8425)
+   anima computer-bridge --host 127.0.0.1 --port 8425
+   ```
+   *(For 24/7 background availability on your Mac, run `anima computer-bridge` inside a macOS `LaunchAgent` plist.)*
+
+3. **Expose port `8425` strictly inside your private Tailnet:**
+   ```bash
+   tailscale serve --bg --tcp 8425 tcp://127.0.0.1:8425
+   ```
+   *(For an Android Termux device behind NAT where outbound Tailscale isn't direct, add `-R 127.0.0.1:8425:127.0.0.1:8425` to your existing reverse SSH tunnel and point Termux to `http://127.0.0.1:8425`.)*
+
+4. **Connect the VPS / Android Anima to your Mac bridge:**
+   ```bash
+   # Ensure COMPUTER_USE_TOKEN is in .env on the VPS/Android host, then:
+   anima computer remote http://<MAC_TAILSCALE_IP>:8425
+   anima computer mode ask
+   anima computer status
+   ```
+   Whenever the being wants to look at your screen or help in an app, she calls `computer_use(action="request_access", reason=...)`. You approve for N minutes via `/allow_computer 30` in Telegram (or the Web UI banner) and can revoke immediately with `/revoke_computer` or by physically moving your mouse (DeskDive auto-pause). When your Mac is asleep, Anima detects the unreachable port in `1.5s` and reports cleanly that your Mac bridge is offline.
 
 ---
 

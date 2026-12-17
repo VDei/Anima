@@ -11,6 +11,7 @@ from ..memory.recall import MemoryEngine
 from ..store import Store, utc_now
 from .computer import ComputerController
 from .feeds import FeedManager
+from .output_buffer import OFFLOAD_TOOLS, OutputBuffer
 from .server import run_shell_command, self_code_action
 from .web import read_webpage, web_search
 
@@ -286,6 +287,20 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             required=["action"],
         ),
     },
+    {
+        "name": "inspect_output",
+        "description": "Search or read slices of large tool outputs (web pages, shell commands, feeds) that were automatically offloaded to SQLite FTS5 to keep your context lean.",
+        "parameters": _schema(
+            {
+                "action": {"type": "string", "enum": ["search", "read", "list"], "description": "Action to perform."},
+                "output_id": {"type": "integer", "description": "Numeric output ID (e.g. 12) for 'read' or targeted 'search'."},
+                "query": {"type": "string", "description": "Search terms (for 'search')."},
+                "offset": {"type": "integer", "description": "Character offset (for 'read', default 0)."},
+                "limit": {"type": "integer", "description": "Max chars for 'read' (default 3000) or max hits for 'search'/'list'."},
+            },
+            required=["action"],
+        ),
+    },
 ]
 
 
@@ -306,6 +321,26 @@ def available_tools(config: Any) -> list[dict[str, Any]]:
 
 
 def execute_tool(ctx: ToolContext, name: str, args: dict[str, Any]) -> str:
+    result = _execute_tool_inner(ctx, name, args)
+    if name in OFFLOAD_TOOLS and isinstance(result, str):
+        label = str(
+            args.get("url")
+            or args.get("command")
+            or args.get("query")
+            or args.get("action")
+            or name
+        )[:160]
+        return OutputBuffer(ctx.store).maybe_offload(
+            being_id=ctx.being_id,
+            episode_id=ctx.episode_id,
+            tool_name=name,
+            label=label,
+            content=result,
+        )
+    return result
+
+
+def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> str:
     if "_raw_invalid_json" in args:
         return f"Error: invalid JSON arguments provided to '{name}'. Please retry with valid JSON."
 
@@ -656,6 +691,36 @@ def execute_tool(ctx: ToolContext, name: str, args: dict[str, Any]) -> str:
                     being_id=ctx.being_id,
                 )
             return json.dumps(res, ensure_ascii=False, indent=2)
+
+        if name == "inspect_output":
+            buf = OutputBuffer(ctx.store)
+            act = str(args.get("action") or "list").strip().lower()
+            if act == "list":
+                rows = buf.list_recent(ctx.being_id, limit=int(args.get("limit") or 10))
+                if not rows:
+                    return "No offloaded tool outputs yet."
+                return "\n".join(
+                    f"- #{r['id']} [{r['tool_name']}] {r['char_count']:,} chars — {r['label']} ({r['created_at'][:16]})"
+                    for r in rows
+                )
+            if act == "read":
+                if not args.get("output_id"):
+                    return "Provide 'output_id' to read."
+                return buf.read_slice(
+                    ctx.being_id,
+                    int(args["output_id"]),
+                    offset=int(args.get("offset") or 0),
+                    limit=int(args.get("limit") or 3000),
+                )
+            if act == "search":
+                oid = int(args["output_id"]) if args.get("output_id") is not None else None
+                return buf.search(
+                    ctx.being_id,
+                    str(args.get("query") or ""),
+                    output_id=oid,
+                    limit=int(args.get("limit") or 5),
+                )
+            return f"Unknown inspect_output action '{act}'."
 
         if name == "sleep":
             summary = str(args.get("summary") or "Finished waking.").strip()[:1000]

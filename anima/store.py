@@ -317,6 +317,67 @@ CREATE TABLE IF NOT EXISTS feeds (
     UNIQUE(being_id, url)
 );
 
+CREATE TABLE IF NOT EXISTS tool_outputs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    being_id TEXT NOT NULL REFERENCES beings(id),
+    episode_id INTEGER,
+    tool_name TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL,
+    char_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tool_outputs_being ON tool_outputs(being_id, id DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS tool_outputs_fts USING fts5(
+    label, content,
+    content='tool_outputs', content_rowid='id',
+    tokenize='unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER IF NOT EXISTS tool_outputs_ai AFTER INSERT ON tool_outputs BEGIN
+    INSERT INTO tool_outputs_fts(rowid, label, content) VALUES (NEW.id, NEW.label, NEW.content);
+END;
+
+CREATE TABLE IF NOT EXISTS mental_models (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    being_id TEXT NOT NULL REFERENCES beings(id),
+    subject TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    confidence REAL NOT NULL DEFAULT 0.7,
+    evidence_count INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    episode_id INTEGER,
+    UNIQUE(being_id, subject)
+);
+CREATE INDEX IF NOT EXISTS idx_mental_models_being ON mental_models(being_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS mental_model_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    model_id INTEGER NOT NULL REFERENCES mental_models(id),
+    being_id TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    saved_at TEXT NOT NULL,
+    episode_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_mm_hist_model ON mental_model_history(model_id, id DESC);
+
+CREATE TRIGGER IF NOT EXISTS mental_models_no_delete BEFORE DELETE ON mental_models BEGIN
+    SELECT RAISE(ABORT, 'Mental models cannot be deleted');
+END;
+CREATE TRIGGER IF NOT EXISTS mm_hist_no_delete BEFORE DELETE ON mental_model_history BEGIN
+    SELECT RAISE(ABORT, 'Mental model history is immutable');
+END;
+CREATE TRIGGER IF NOT EXISTS mm_hist_no_update BEFORE UPDATE ON mental_model_history BEGIN
+    SELECT RAISE(ABORT, 'Mental model history is immutable');
+END;
+CREATE TRIGGER IF NOT EXISTS mental_models_au AFTER UPDATE OF summary ON mental_models BEGIN
+    INSERT INTO mental_model_history(model_id, being_id, subject, summary, confidence, saved_at, episode_id)
+    VALUES (OLD.id, OLD.being_id, OLD.subject, OLD.summary, OLD.confidence, OLD.updated_at, OLD.episode_id);
+END;
+
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     being_id TEXT,
