@@ -123,6 +123,11 @@ def test_remote_computer_use_bridge_auth_and_routing(tmp_path: Path) -> None:
         bad = RemoteComputerClient(f"http://127.0.0.1:{port}", "wrong-token").execute_action("screenshot", {})
         assert bad["ok"] is False and "401" in bad["error"]
 
+        # Token fallback via .env works cleanly without TypeError
+        (tmp_path / ".env").write_text(f"COMPUTER_USE_TOKEN={secret}\n", encoding="utf-8")
+        cfg_env = Config(home=tmp_path, computer_use_token="")
+        assert cfg_env.get_computer_use_token() == secret
+
         # Valid token via ComputerController requires creator approval first in 'ask' mode
         cfg = Config(
             home=tmp_path,

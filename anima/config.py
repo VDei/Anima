@@ -267,7 +267,9 @@ class Config:
         return candidates
 
     def get_computer_use_token(self) -> str:
-        return self.computer_use_token or os.environ.get("COMPUTER_USE_TOKEN") or _read_dotenv().get("COMPUTER_USE_TOKEN", "")
+        if self.computer_use_token.strip():
+            return self.computer_use_token.strip()
+        return self._lookup_env_or_dotenv("COMPUTER_USE_TOKEN")
 
     def to_dict(self) -> dict[str, Any]:
         return {
