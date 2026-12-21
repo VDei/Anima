@@ -88,9 +88,10 @@ def test_openai_compat_unsloth_and_discovery(tmp_path: Path) -> None:
         )
         router = ModelRouter(cfg)
         found = router.discover_local_models()
-        assert len(found) == 1
-        assert found[0]["spec"] == "unsloth:dspark-Inkling-2-Mini-Q8_0.gguf"
+        specs = [m["spec"] for m in found]
+        assert specs == ["unsloth:auto", "unsloth:dspark-Inkling-2-Mini-Q8_0.gguf"]
         assert found[0]["loaded"] is True
+        assert found[1]["loaded"] is True
 
         reply = router.complete(
             "unsloth:dspark-Inkling-2-Mini-Q8_0.gguf",

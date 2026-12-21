@@ -191,3 +191,87 @@ def test_censorship_refusal_auto_failover_to_uncensored_local(tmp_path: Path) ->
         assert "safety guidelines" in reply2.text
     finally:
         world.close()
+
+
+def test_local_auto_model_resolution_and_empty_failover(tmp_path: Path, monkeypatch: Any) -> None:
+    """Verify `unsloth:auto` follows whichever model is currently `loaded: true` and fails over when none is loaded."""
+    import anima.providers.router as router_mod
+
+    cfg = Config(home=tmp_path, default_model="chatgpt:gpt-6.2-sol")
+    world = World(cfg)
+    try:
+        # Simulate live Unsloth /v1/models state changing over time
+        unsloth_state: dict[str, list[dict[str, Any]]] = {
+            "models": [
+                {"id": "old/model-a", "loaded": False, "context_length": 32768},
+                {"id": "new/model-b", "loaded": True, "context_length": 100000},
+            ]
+        }
+        seen_models: list[str] = []
+
+        monkeypatch.setattr(router_mod, "_tcp_reachable", lambda url, timeout=1.5: True)
+        monkeypatch.setattr(
+            router_mod,
+            "list_openai_compat_models",
+            lambda base_url, **kwargs: list(unsloth_state["models"]),
+        )
+
+        def fake_openai_compat(*, model: str, **kwargs: Any) -> Reply:
+            seen_models.append(model)
+            return Reply(text=f"answered by {model}")
+
+        def fake_chatgpt(auth: Any, *, model: str, **kwargs: Any) -> Reply:
+            seen_models.append(f"chatgpt:{model}")
+            return Reply(text=f"cloud answered by {model}")
+
+        monkeypatch.setattr(router_mod, "complete_openai_compat", fake_openai_compat)
+        monkeypatch.setattr(router_mod, "complete_chatgpt", fake_chatgpt)
+
+        # 1. Picks the currently loaded model (new/model-b)
+        reply1, used1 = world.router.complete_with_failover(
+            ["unsloth:auto", "chatgpt:gpt-6.2-sol"],
+            system="sys",
+            messages=[{"role": "user", "text": "hi"}],
+        )
+        assert used1 == "unsloth:new/model-b"
+        assert "new/model-b" in reply1.text
+
+        # 2. User swaps loaded model in Unsloth -> very next turn picks up model-c automatically
+        unsloth_state["models"] = [
+            {"id": "new/model-b", "loaded": False, "context_length": 100000},
+            {"id": "fresh/model-c", "loaded": True, "context_length": 131072},
+        ]
+        reply2, used2 = world.router.complete_with_failover(
+            ["unsloth:auto", "chatgpt:gpt-6.2-sol"],
+            system="sys",
+            messages=[{"role": "user", "text": "hi again"}],
+        )
+        assert used2 == "unsloth:fresh/model-c"
+        assert "fresh/model-c" in reply2.text
+
+        # 3. User unloads everything in Unsloth -> does NOT force-load any model; cleanly fails over to cloud
+        unsloth_state["models"] = [
+            {"id": "new/model-b", "loaded": False, "context_length": 100000},
+            {"id": "fresh/model-c", "loaded": False, "context_length": 131072},
+        ]
+        reply3, used3 = world.router.complete_with_failover(
+            ["unsloth:auto", "chatgpt:gpt-6.2-sol"],
+            system="sys",
+            messages=[{"role": "user", "text": "mac idle"}],
+        )
+        assert used3 == "chatgpt:gpt-6.2-sol"
+        assert "cloud answered" in reply3.text
+        assert seen_models == ["new/model-b", "fresh/model-c", "chatgpt:gpt-6.2-sol"]
+
+        # 4. Servers without explicit `loaded` flag (e.g. llama.cpp) resolve to first available model
+        world.router.clear_cooldown()
+        unsloth_state["models"] = [{"id": "gguf-single", "loaded": None, "context_length": 65536}]
+        reply4, used4 = world.router.complete_with_failover(
+            ["llamacpp:auto"],
+            system="sys",
+            messages=[{"role": "user", "text": "hi"}],
+        )
+        assert used4 == "llamacpp:gguf-single"
+        assert "gguf-single" in reply4.text
+    finally:
+        world.close()

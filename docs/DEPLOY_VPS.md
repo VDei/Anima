@@ -182,11 +182,12 @@ Run Anima 24/7 on a cloud VPS while automatically using your Mac's local uncenso
    # Primary chat (always online 24/7)
    anima model chatgpt:gpt-6.2-sol --all
 
-   # Everyday background wakings & dreams (uses Mac when awake; 1.5s auto-failover to cloud when Mac sleeps)
-   anima model --role background unsloth:AtomicChat/Inkling-2-Mini-Uncensored-GGUF --all
+   # Everyday background wakings & dreams (tracks whichever model is currently `loaded: true` in Unsloth;
+   # 1.5s auto-failover to cloud when Mac sleeps or when no model is loaded — never forces an unwanted VRAM load)
+   anima model --role background unsloth:auto --all
 
    # Automatic fallback on cloud censorship refusal or 429 quota limits
-   anima model --role fallback unsloth:AtomicChat/Inkling-2-Mini-Uncensored-GGUF --all
+   anima model --role fallback unsloth:auto --all
    ```
 
 ---

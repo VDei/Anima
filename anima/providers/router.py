@@ -73,6 +73,7 @@ class ModelRouter:
         self.chatgpt = ChatGPTAuth(config.home)
         self._resolved_urls: dict[str, str] = {}
         self._cooldowns: dict[str, float] = {}   # model_spec -> monotonic timestamp until retry
+        self._last_resolved_spec: str = ""
 
     def clear_cooldown(self, model_spec: str | None = None) -> None:
         if model_spec is None:
@@ -85,8 +86,13 @@ class ModelRouter:
         return time.monotonic() < until
 
     def _mark_cooldown(self, model_spec: str, exc: ProviderError) -> None:
-        # 429 / quota -> 30 min cooldown; offline / connection failure -> 3 min cooldown
-        seconds = 1800.0 if exc.status == 429 else 180.0
+        # 429 / quota -> 30 min cooldown; no loaded local model -> 60s; offline -> 3 min cooldown
+        if exc.status == 429:
+            seconds = 1800.0
+        elif "no loaded model" in str(exc).lower():
+            seconds = 60.0
+        else:
+            seconds = 180.0
         self._cooldowns[model_spec] = time.monotonic() + seconds
 
     def complete_with_failover(
@@ -107,10 +113,11 @@ class ModelRouter:
         if not ordered:
             raise ProviderError("No model configured")
         if len(ordered) == 1:
-            return self.complete(
+            reply = self.complete(
                 ordered[0], system=system, messages=messages, tools=tools,
                 temperature=temperature, max_tokens=max_tokens,
-            ), ordered[0]
+            )
+            return reply, (self._last_resolved_spec or ordered[0])
 
         # Prefer models not currently in cooldown; if all are in cooldown, try in original order anyway
         active = [m for m in ordered if not self._in_cooldown(m)]
@@ -129,13 +136,14 @@ class ModelRouter:
                     max_tokens=max_tokens,
                     retries=0 if not is_last else 1,
                 )
+                used_spec = self._last_resolved_spec or spec
                 self._cooldowns.pop(spec, None)
                 if not is_last and is_model_refusal(reply):
                     # Keep this healthy model out of cooldown, but try next (e.g. uncensored local) model for this turn
                     if refused_fallback is None:
-                        refused_fallback = (reply, spec)
+                        refused_fallback = (reply, used_spec)
                     continue
-                return reply, spec
+                return reply, used_spec
             except ProviderError as exc:
                 last_err = exc
                 self._mark_cooldown(spec, exc)
@@ -168,6 +176,48 @@ class ModelRouter:
                 continue
         return primary
 
+    def _resolve_auto_model(
+        self,
+        provider: str,
+        kind: str,
+        base_url: str,
+        api_key: str,
+        *,
+        local: bool,
+    ) -> str:
+        """Resolve `<local_provider>:auto` to the currently loaded model on that server.
+
+        Never forces an unloaded model into VRAM: if the server reports explicit `loaded`
+        flags (Unsloth Studio / LM Studio) and all models are unloaded, raises a retryable
+        ProviderError so failover cleanly switches to cloud.
+        """
+        if not base_url:
+            raise ProviderError(
+                f"Provider '{provider}' does not support `:auto` model resolution.",
+                retryable=False,
+            )
+        timeout = 4.0 if provider == "unsloth" else 2.5
+        if kind == "ollama":
+            rows = list_ollama_models(base_url, timeout=timeout)
+        else:
+            rows = list_openai_compat_models(base_url, api_key=api_key, timeout=timeout, local=local)
+        if not rows:
+            raise ProviderError(
+                f"Local server '{provider}' at {base_url} reported no loaded model.",
+                retryable=True,
+            )
+        # Prefer any model explicitly marked loaded=True (Unsloth Studio / LM Studio)
+        for row in rows:
+            if row.get("loaded") is True:
+                return str(row["id"])
+        # If the server tracks loaded status explicitly and EVERY model is unloaded, do not force-load one
+        if any(row.get("loaded") is False for row in rows):
+            raise ProviderError(
+                f"Local server '{provider}' at {base_url} currently has no loaded model.",
+                retryable=True,
+            )
+        return str(rows[0]["id"])
+
     def complete(
         self,
         model_spec: str,
@@ -189,6 +239,12 @@ class ModelRouter:
                 retryable=True,
             )
         api_key = self.config.get_api_key(spec.provider)
+        model_id = spec.model
+        if model_id.strip().lower() == "auto":
+            model_id = self._resolve_auto_model(
+                spec.provider, kind, base_url, api_key, local=bool(settings.get("local"))
+            )
+        self._last_resolved_spec = f"{spec.provider}:{model_id}"
         timeout = float(settings.get("timeout") or 300.0)
         tokens = int(max_tokens or settings.get("max_tokens") or 4096)
         tool_list = tools or []
@@ -199,7 +255,7 @@ class ModelRouter:
                 if kind == "chatgpt":
                     return complete_chatgpt(
                         self.chatgpt,
-                        model=spec.model,
+                        model=model_id,
                         system=system,
                         messages=messages,
                         tools=tool_list,
@@ -208,7 +264,7 @@ class ModelRouter:
                 if kind == "ollama":
                     return complete_ollama(
                         base_url=base_url,
-                        model=spec.model,
+                        model=model_id,
                         system=system,
                         messages=messages,
                         tools=tool_list,
@@ -220,7 +276,7 @@ class ModelRouter:
                 if kind == "anthropic":
                     return complete_anthropic(
                         base_url=base_url,
-                        model=spec.model,
+                        model=model_id,
                         system=system,
                         messages=messages,
                         tools=tool_list,
@@ -232,7 +288,7 @@ class ModelRouter:
                 if kind == "gemini":
                     return complete_gemini(
                         base_url=base_url,
-                        model=spec.model,
+                        model=model_id,
                         system=system,
                         messages=messages,
                         tools=tool_list,
@@ -243,7 +299,7 @@ class ModelRouter:
                     )
                 return complete_openai_compat(
                     base_url=base_url,
-                    model=spec.model,
+                    model=model_id,
                     system=system,
                     messages=messages,
                     tools=tool_list,
@@ -284,6 +340,17 @@ class ModelRouter:
                     else:
                         rows = list_openai_compat_models(url, api_key=api_key, timeout=probe_timeout, local=True)
                     self._resolved_urls[name] = url
+                    if rows:
+                        loaded_row = next((r for r in rows if r.get("loaded") is True), None)
+                        found.append({
+                            "spec": f"{name}:auto",
+                            "provider": name,
+                            "model": f"auto ({loaded_row['id']})" if loaded_row else "auto (active loaded)",
+                            "base_url": url,
+                            "loaded": True if loaded_row else None,
+                            "context_length": loaded_row.get("context_length") if loaded_row else None,
+                            "local": True,
+                        })
                     for row in rows:
                         found.append({
                             "spec": f"{name}:{row['id']}",
