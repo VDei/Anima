@@ -343,6 +343,7 @@ CREATE TABLE IF NOT EXISTS mental_models (
     being_id TEXT NOT NULL REFERENCES beings(id),
     subject TEXT NOT NULL,
     summary TEXT NOT NULL,
+    caveat TEXT NOT NULL DEFAULT '',
     confidence REAL NOT NULL DEFAULT 0.7,
     evidence_count INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
@@ -422,6 +423,9 @@ class Store:
                 self.conn.execute("ALTER TABLE messages ADD COLUMN want_voice INTEGER NOT NULL DEFAULT 0")
             if "attachments" not in mcols:
                 self.conn.execute("ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'")
+            mmcols = {row["name"] for row in self.conn.execute("PRAGMA table_info(mental_models)").fetchall()}
+            if "caveat" not in mmcols:
+                self.conn.execute("ALTER TABLE mental_models ADD COLUMN caveat TEXT NOT NULL DEFAULT ''")
 
     def close(self) -> None:
         with self._lock:

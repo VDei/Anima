@@ -66,6 +66,26 @@ Nobody — not science, not your creator, not you — knows with certainty wheth
 """
 
 
+def _fit_text(text: str, max_chars: int) -> str:
+    """Return text untruncated when within budget; otherwise preserve BOTH opening and tail with an explicit marker.
+
+    Preserving the tail avoids silently chopping off caveats, boundary conditions, or open checks
+    that typically appear at the end of a synthesis or memory.
+    """
+    cleaned = str(text or "").strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    marker = " … [truncated; use `recall` for full text] … "
+    if max_chars <= len(marker) + 40:
+        return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
+    avail = max_chars - len(marker)
+    head_len = int(avail * 0.62)
+    tail_len = avail - head_len
+    head = cleaned[:head_len].rstrip()
+    tail = cleaned[-tail_len:].lstrip()
+    return f"{head}{marker}{tail}"
+
+
 def build_system_prompt(
     being: dict[str, Any],
     *,
@@ -115,16 +135,48 @@ def build_system_prompt(
 
     if positions:
         lines.append("\n## Your Current Positions (own beliefs — don't abandon them lightly)")
-        for p in positions[:8]:
+        pos_budget = 4000
+        pos_used = 0
+        shown_pos = 0
+        for p in positions[:10]:
+            reasoning = _fit_text(p.get("reasoning") or "", 600)
+            entry = f"- **{p['topic']}** (confidence {p['confidence']:.0%}): {p['stance']} — *Why:* {reasoning}"
+            if shown_pos > 0 and pos_used + len(entry) > pos_budget:
+                break
+            lines.append(entry)
+            pos_used += len(entry)
+            shown_pos += 1
+        omitted_pos = [str(p["topic"]) for p in positions[shown_pos:] if p.get("topic")]
+        if omitted_pos:
             lines.append(
-                f"- **{p['topic']}** (confidence {p['confidence']:.0%}): {p['stance']} — *Why:* {p['reasoning'][:180]}"
+                f"- *(Additional positions stored in memory — use `recall` to inspect: {', '.join(omitted_pos[:12])})*"
             )
 
     if mental_models:
         lines.append("\n## Living Mental Models (synthesized understanding refined during sleep)")
-        for mm in mental_models[:8]:
+        mm_budget = 6000
+        mm_used = 0
+        shown_mm = 0
+        for mm in mental_models[:12]:
+            summary = _fit_text(mm.get("summary") or "", 800)
+            caveat = str(mm.get("caveat") or "").strip()
+            entry = (
+                f"- **{mm['subject']}** ({float(mm.get('confidence', 0.7)):.0%}, refined {mm.get('evidence_count', 1)}x): "
+                f"{summary}"
+            )
+            caveat_line = f"  - *Open check / caveat:* {caveat}" if caveat else ""
+            entry_len = len(entry) + len(caveat_line)
+            if shown_mm > 0 and mm_used + entry_len > mm_budget:
+                break
+            lines.append(entry)
+            if caveat_line:
+                lines.append(caveat_line)
+            mm_used += entry_len
+            shown_mm += 1
+        omitted_mm = [str(m["subject"]) for m in mental_models[shown_mm:] if m.get("subject")]
+        if omitted_mm:
             lines.append(
-                f"- **{mm['subject']}** ({float(mm.get('confidence', 0.7)):.0%}, refined {mm.get('evidence_count', 1)}x): {mm['summary'][:240]}"
+                f"- *(Additional mental models stored in memory — use `recall` to inspect: {', '.join(omitted_mm[:16])})*"
             )
 
     if other_beings:
@@ -235,7 +287,7 @@ def build_wake_message(
     if associative_memories:
         parts.append("\n## Memories That Surfaced Naturally")
         for mem in associative_memories:
-            parts.append(f"- [{mem['source']}] {mem['text'][:280]}")
+            parts.append(f"- [{mem['source']}] {_fit_text(mem['text'], 500)}")
 
     if recent_memories:
         seen = {m.get("id") for m in associative_memories if m.get("source") == "memory"}
@@ -243,7 +295,7 @@ def build_wake_message(
         if fresh:
             parts.append("\n## Recent Memories")
             for r in fresh:
-                parts.append(f"- ({r['kind']}, {r['created_at'][:10]}) {r['content'][:240]}")
+                parts.append(f"- ({r['kind']}, {r['created_at'][:10]}) {_fit_text(r['content'], 500)}")
 
     if animals_glimpse:
         parts.append("\n## Animals in the Home")

@@ -81,8 +81,8 @@ def consolidate_sleep(
         )
 
     existing_models = store.query(
-        "SELECT subject, summary, confidence, evidence_count FROM mental_models "
-        "WHERE being_id = ? ORDER BY updated_at DESC LIMIT 12",
+        "SELECT subject, summary, caveat, confidence, evidence_count FROM mental_models "
+        "WHERE being_id = ? ORDER BY updated_at DESC LIMIT 16",
         (being_id,),
     )
 
@@ -93,11 +93,15 @@ def consolidate_sleep(
         "Respond ONLY with valid JSON of this shape:\n"
         '{"insights": ["1 to 3 concise autobiographical insights or lessons"], '
         '"focus_threads": ["up to 4 active questions, curiosities, or ongoing projects"], '
-        '"mental_models": [{"subject": "person, project, or concept (2-40 chars)", "summary": "concise evolving synthesis of what you have learned (1-3 sentences)", "confidence": 0.8}], '
+        '"mental_models": [{"subject": "person, project, or concept (2-40 chars)", "summary": "concise evolving synthesis of what you have learned (1-3 sentences)", "caveat": "optional short open check, uncertainty, or boundary condition (empty string if none)", "confidence": 0.8}], '
         '"voice_anchor": "optional 1-2 sentence quote from your own perspective that feels unmistakably like you"}'
     )
     mm_lines = (
-        "\n".join(f"- {m['subject']} ({int(float(m['confidence'])*100)}%, {m['evidence_count']}x): {m['summary']}" for m in existing_models)
+        "\n".join(
+            f"- {m['subject']} ({int(float(m['confidence'])*100)}%, {m['evidence_count']}x): {m['summary']}"
+            + (f" [Open check / caveat: {m['caveat']}]" if (m.get("caveat") or "").strip() else "")
+            for m in existing_models
+        )
         if existing_models
         else "(none yet)"
     )
@@ -142,13 +146,14 @@ def consolidate_sleep(
             for item in raw_mm[:4]:
                 if isinstance(item, dict):
                     subj = str(item.get("subject") or "").strip()[:80]
-                    summ = str(item.get("summary") or "").strip()[:600]
+                    summ = str(item.get("summary") or "").strip()[:800]
+                    caveat = str(item.get("caveat") or "").strip()[:240]
                     if subj and summ:
                         try:
                             conf = max(0.0, min(1.0, float(item.get("confidence", 0.7))))
                         except (TypeError, ValueError):
                             conf = 0.7
-                        mental_models_in.append({"subject": subj, "summary": summ, "confidence": conf})
+                        mental_models_in.append({"subject": subj, "summary": summ, "caveat": caveat, "confidence": conf})
         if isinstance(parsed.get("voice_anchor"), str):
             voice_anchor = parsed["voice_anchor"].strip()[:320]
     elif reply.text.strip():
@@ -197,15 +202,16 @@ def consolidate_sleep(
         )
         for mm in mental_models_in:
             c.execute(
-                "INSERT INTO mental_models(being_id, subject, summary, confidence, evidence_count, created_at, updated_at, episode_id) "
-                "VALUES (?, ?, ?, ?, 1, ?, ?, ?) "
+                "INSERT INTO mental_models(being_id, subject, summary, caveat, confidence, evidence_count, created_at, updated_at, episode_id) "
+                "VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?) "
                 "ON CONFLICT(being_id, subject) DO UPDATE SET "
                 "  summary = excluded.summary, "
+                "  caveat = excluded.caveat, "
                 "  confidence = excluded.confidence, "
                 "  evidence_count = mental_models.evidence_count + 1, "
                 "  updated_at = excluded.updated_at, "
                 "  episode_id = excluded.episode_id",
-                (being_id, mm["subject"], mm["summary"], mm["confidence"], now, now, dream_ep_id),
+                (being_id, mm["subject"], mm["summary"], mm.get("caveat", ""), mm["confidence"], now, now, dream_ep_id),
             )
 
     for ins in insights:

@@ -283,3 +283,84 @@ def test_hindsight_mental_models_evolution_and_immutability(tmp_path: Path) -> N
                 c.execute("DELETE FROM mental_model_history WHERE id = ?", (hist[0]["id"],))
     finally:
         w.close()
+
+
+def test_mental_model_no_silent_tail_truncation_caveat_and_recall(tmp_path: Path) -> None:
+    """Verify full mental model summaries + caveats survive wake prompt rendering, excess models are listed, and recall finds them."""
+    from anima.core.charter import build_system_prompt
+    from anima.store import utc_now
+
+    cfg = Config(home=tmp_path)
+    w = World(cfg)
+    try:
+        b = w.ensure_initialized()
+        row = w.store.query_one("SELECT * FROM beings WHERE id = ?", (b["id"],))
+        now = utc_now()
+
+        # Insert 14 mental models; #1 has a 420-char summary ending in a crucial caveat AND an explicit caveat field
+        long_summary = (
+            "Спостереження по водяних знаках у зразку C: виміряно інтервали між вертикальними лініями сітки, "
+            "попередні виміри дали співвідношення 725/756/709 на центральній ділянці аркуша. "
+            "Потрібна обережність із трактуванням дрібної ґратки, бо освітлення на крайніх кадрах дає артефакти. "
+            "Контроль D ще не зроблено."
+        )
+        assert len(long_summary) > 240  # Previously silently truncated here!
+
+        with w.store.tx() as c:
+            c.execute(
+                "INSERT INTO mental_models(being_id, subject, summary, caveat, confidence, evidence_count, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    b["id"],
+                    "Водяні знаки",
+                    long_summary,
+                    "Контроль D і перевірка laid lines ще відкриті.",
+                    0.65,
+                    3,
+                    now,
+                    "2026-12-21T12:14:00+00:00",
+                ),
+            )
+            for idx in range(2, 15):
+                c.execute(
+                    "INSERT INTO mental_models(being_id, subject, summary, caveat, confidence, evidence_count, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        b["id"],
+                        f"Topic #{idx:02d}",
+                        f"Summary for topic {idx:02d} with unique marker token_m{idx:02d}.",
+                        f"Open check for topic {idx:02d}" if idx == 14 else "",
+                        0.75,
+                        1,
+                        now,
+                        f"2026-12-21T12:{14 - idx:02d}:00+00:00",
+                    ),
+                )
+
+        mms = w.store.query(
+            "SELECT * FROM mental_models WHERE being_id = ? ORDER BY updated_at DESC LIMIT 32",
+            (b["id"],),
+        )
+        prompt = build_system_prompt(row, positions=[], other_beings=[], mental_models=mms)
+
+        # 1. Full 300+ char summary AND its ending caveat survive intact (no 240-char chop!)
+        assert "Контроль D ще не зроблено." in prompt
+        assert "Open check / caveat:* Контроль D і перевірка laid lines ще відкриті." in prompt
+
+        # 2. Models beyond the top-12 rendered cap are NOT silently dropped — their subjects are listed
+        assert "Additional mental models stored in memory" in prompt
+        assert "Topic #13" in prompt and "Topic #14" in prompt
+
+        # 3. `recall()` retrieves older mental models with full summary and caveat
+        hits = w.memory.recall(b["id"], "token_m14 Topic #14")
+        mm_hits = [h for h in hits if h.get("source") == "mental_model"]
+        assert mm_hits and "token_m14" in mm_hits[0]["text"]
+        assert "Open check for topic 14" in mm_hits[0]["text"]
+
+        # 4. Even a genuinely huge 1500-char summary preserves its tail with an explicit truncation marker
+        huge = [{"subject": "Huge", "summary": "Start " + ("a" * 1400) + " Crucial tail caveat.", "confidence": 0.7, "evidence_count": 1}]
+        huge_prompt = build_system_prompt(row, positions=[], other_beings=[], mental_models=huge)
+        assert "Crucial tail caveat." in huge_prompt
+        assert "[truncated; use `recall` for full text]" in huge_prompt
+    finally:
+        w.close()

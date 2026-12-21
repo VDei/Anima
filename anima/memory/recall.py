@@ -201,6 +201,29 @@ class MemoryEngine:
                     "score": round(sim * 0.9, 4),
                 })
 
+        # Also check Living Mental Models (full untruncated summary + caveat)
+        for mrow in self.store.query(
+            "SELECT id, subject, summary, caveat, confidence, evidence_count, updated_at FROM mental_models WHERE being_id = ?",
+            (being_id,),
+        ):
+            caveat_txt = (mrow.get("caveat") or "").strip()
+            sim = _cosine(q_vec, _tokenize_hybrid(f"{mrow['subject']} {mrow['summary']} {caveat_txt}"))
+            if sim > 0.08:
+                full_txt = (
+                    f"Mental model '{mrow['subject']}' (confidence {float(mrow['confidence']):.0%}, "
+                    f"refined {mrow['evidence_count']}x): {mrow['summary']}"
+                )
+                if caveat_txt:
+                    full_txt += f" | Open check / caveat: {caveat_txt}"
+                results.append({
+                    "source": "mental_model",
+                    "id": int(mrow["id"]),
+                    "subject": mrow["subject"],
+                    "text": full_txt,
+                    "created_at": mrow["updated_at"],
+                    "score": round(sim * 0.92, 4),
+                })
+
         results.sort(key=lambda item: item["score"], reverse=True)
         top = results[:limit]
 

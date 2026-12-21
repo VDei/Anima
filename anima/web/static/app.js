@@ -554,6 +554,7 @@
               el("span", { class: "muted", text: (mm.updated_at || "").slice(0, 16).replace("T", " ") }),
             ),
             el("p", { class: "card-text", text: mm.summary }),
+            mm.caveat ? el("p", { class: "muted", text: `Open check: ${mm.caveat}` }) : null,
           ),
         );
       }

@@ -254,7 +254,7 @@ pip install -e ".[dev]"
 pytest -v
 ```
 
-The test suite (**34 tests**) verifies SQLite immutability triggers (including `mental_model_history`), multilingual hybrid recall & semantic embeddings, sleep dreaming with Living Mental Models & LoRA export/validation, SQLite FTS5 tool-output offload (`inspect_output`), all 5 multimodal provider adapters (including ChatGPT OAuth PKCE + Responses SSE), Jev animals, dual-circuit failover, dynamic `<provider>:auto` local model resolution & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use + DeskDive MCP stdio protocol + authenticated Remote Mac Bridge, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS, Web UI endpoints, and Telegram bridging (including reply context and emoji reactions).
+The test suite (**35 tests**) verifies SQLite immutability triggers (including `mental_model_history`), multilingual hybrid recall (including Living Mental Models) & semantic embeddings, sleep dreaming with Living Mental Models + protected `caveat` fields & LoRA export/validation, SQLite FTS5 tool-output offload (`inspect_output`), all 5 multimodal provider adapters (including ChatGPT OAuth PKCE + Responses SSE), Jev animals, dual-circuit failover, dynamic `<provider>:auto` local model resolution & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use + DeskDive MCP stdio protocol + authenticated Remote Mac Bridge, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS, Web UI endpoints, and Telegram bridging (including reply context and emoji reactions).
 
 ---
 

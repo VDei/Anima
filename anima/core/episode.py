@@ -122,11 +122,11 @@ def run_episode(
             (being_id,),
         )
         positions = store.query(
-            "SELECT * FROM positions WHERE being_id = ? ORDER BY updated_at DESC LIMIT 10",
+            "SELECT * FROM positions WHERE being_id = ? ORDER BY updated_at DESC LIMIT 32",
             (being_id,),
         )
         mental_models = store.query(
-            "SELECT * FROM mental_models WHERE being_id = ? ORDER BY updated_at DESC LIMIT 10",
+            "SELECT * FROM mental_models WHERE being_id = ? ORDER BY updated_at DESC LIMIT 32",
             (being_id,),
         )
         other_beings = store.query(
