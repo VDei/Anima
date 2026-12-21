@@ -49,7 +49,7 @@ Most "AI agent" frameworks treat a model as a task runner wrapped in compliance 
 - **Warm Real-Time Web UI, Chirp 3 HD Voice & Telegram Bridge:**
   - Live Server-Sent Events (SSE), strict CSP, zero `innerHTML`, dark/light mode, image upload/preview, live Computer Use approval banner, and inline **▶ Listen** playback on every message.
   - **Google Cloud Chirp 3 HD TTS** with multi-account key rotation (`GOOGLE_TTS_API_KEY`, `GOOGLE_TTS_API_KEY_2`, …) and a hard monthly free-tier safety cap (900k chars/key/month — guaranteed \$0/month). Beings can pick their own voice among 30 Chirp 3 HD voices via `update_self(section="tts_voice")`.
-  - Two-way **Telegram Bot** bridge in smart `auto` voice mode (sends voice note only when she sets `voice=true` or replies to your voice note), local STT (`mlx-whisper` on Mac / `faster-whisper` on Linux VPS), photo vision, and slash commands (`/model`, `/voice`, `/allow_computer`, `/revoke_computer`, `/status`, `/dream`, `/pause`).
+  - Two-way **Telegram Bot** bridge in smart `auto` voice mode (sends voice note only when she sets `voice=true` or replies to your voice note), local STT (`mlx-whisper` on Mac / `faster-whisper` on Linux VPS), photo vision, reply-quote context, emoji reaction updates, and slash commands (`/model`, `/voice`, `/allow_computer`, `/revoke_computer`, `/status`, `/dream`, `/pause`).
 
 ---
 
@@ -254,7 +254,7 @@ pip install -e ".[dev]"
 pytest -v
 ```
 
-The test suite (**32 tests**) verifies SQLite immutability triggers (including `mental_model_history`), multilingual hybrid recall & semantic embeddings, sleep dreaming with Living Mental Models & LoRA export/validation, SQLite FTS5 tool-output offload (`inspect_output`), all 5 multimodal provider adapters (including ChatGPT OAuth PKCE + Responses SSE), Jev animals, dual-circuit failover, dynamic `<provider>:auto` local model resolution & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use + DeskDive MCP stdio protocol + authenticated Remote Mac Bridge, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS, Web UI endpoints, and Telegram bridging.
+The test suite (**34 tests**) verifies SQLite immutability triggers (including `mental_model_history`), multilingual hybrid recall & semantic embeddings, sleep dreaming with Living Mental Models & LoRA export/validation, SQLite FTS5 tool-output offload (`inspect_output`), all 5 multimodal provider adapters (including ChatGPT OAuth PKCE + Responses SSE), Jev animals, dual-circuit failover, dynamic `<provider>:auto` local model resolution & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use + DeskDive MCP stdio protocol + authenticated Remote Mac Bridge, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS, Web UI endpoints, and Telegram bridging (including reply context and emoji reactions).
 
 ---
 
