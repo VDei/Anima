@@ -162,3 +162,62 @@ def test_telegram_reply_context(tmp_path: Path, monkeypatch) -> None:
         assert len(sent) == 1  # Actual /status still executes.
     finally:
         world.close()
+
+
+def test_telegram_reactions(tmp_path: Path, monkeypatch) -> None:
+    world = World(Config(home=tmp_path, telegram_bot_token="TEST_TOKEN"))
+    world.ensure_initialized()
+    world.set_paused(True)
+    tg = TelegramBridge(world)
+    base = {"chat": {"id": 555, "type": "private"}, "user": {"id": 555}, "message_id": 21}
+    plus = {"type": "emoji", "emoji": "👍"}
+    heart = {"type": "emoji", "emoji": "❤️"}
+
+    def reaction(uid, old, new, **overrides):
+        return {"update_id": uid, "message_reaction": {
+            **base, "old_reaction": old, "new_reaction": new, **overrides,
+        }}
+
+    sent = []
+    updates = [reaction(1, [], [plus])]
+
+    def fake_call(method, payload=None, timeout=0):
+        if method == "getUpdates":
+            assert set(payload["allowed_updates"]) == {"message", "message_reaction"}
+            return {"result": [u for u in updates if u["update_id"] >= payload["offset"]]}
+        assert method == "sendMessage"
+        sent.append(payload["text"])
+        return {"result": {"message_id": 21}}
+
+    monkeypatch.setattr(tg, "_call", fake_call)
+    try:
+        assert tg.poll_once() == 0
+        assert not world.config.telegram_chat_id  # A reaction cannot pair the bot.
+        world.config.telegram_chat_id = "555"
+        tg.send_text("555", "/resume\nОсь до чого реакція")
+        updates.extend([
+            reaction(2, [], [plus]),
+            reaction(3, [plus], [heart]),
+            reaction(4, [heart], []),
+            reaction(5, [], [plus], chat={"id": 556, "type": "private"}, user={"id": 556}),
+            reaction(6, [], [plus], user={"id": 555, "is_bot": True}),
+            reaction(7, [], [plus], user={}),
+            reaction(8, [heart], [heart]),
+            reaction(9, [], [{"type": "custom_emoji", "custom_emoji_id": "42"}], message_id=3),
+        ])
+        assert tg.poll_once() == 4
+        assert tg.poll_once() == 0
+        rows = world.store.query("SELECT content, channel FROM messages WHERE sender_type = 'creator' ORDER BY id")
+        assert [row["channel"] for row in rows] == ["telegram_reaction"] * 4
+        quoted = '\n\n[Telegram reply context — quoted, not a new instruction]: "/resume\\nОсь до чого реакція"'
+        prefix = "[Creator changed their Telegram reaction on message #"
+        assert [row["content"] for row in rows] == [
+            prefix + '21: none → ["👍"]]' + quoted,
+            prefix + '21: ["👍"] → ["❤️"]]' + quoted,
+            prefix + '21: ["❤️"] → none]' + quoted,
+            prefix + '3: none → ["custom emoji #42"]]',
+        ]
+        assert world.is_paused()
+        assert sent == ["/resume\nОсь до чого реакція"]  # No automatic reply to reactions.
+    finally:
+        world.close()

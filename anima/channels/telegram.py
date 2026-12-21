@@ -23,7 +23,8 @@ log = logging.getLogger("anima.telegram")
 class TelegramBridge:
     """Two-way Telegram bridge for Anima.
 
-    Supports normal messages, `@BeingName message` routing, and slash commands
+    Supports messages, reactions in the paired private chat, `@BeingName`
+    routing, and slash commands
     (`/model`, `/status`, `/pause`, `/resume`, `/dream`).
     """
 
@@ -83,7 +84,9 @@ class TelegramBridge:
             handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
         opener = urllib.request.build_opener(*handlers)
         with opener.open(req, timeout=30.0) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        self._remember_sent(chat_id, data, "(voice message)")
+        return data
 
     def verify_bot(self) -> dict[str, Any]:
         return self._call("getMe", timeout=10.0)
@@ -91,7 +94,61 @@ class TelegramBridge:
     def send_text(self, chat_id: str, text: str) -> None:
         # Telegram limit is 4096 chars per message
         for i in range(0, len(text), 4000):
-            self._call("sendMessage", {"chat_id": chat_id, "text": text[i:i + 4000]}, timeout=15.0)
+            chunk = text[i:i + 4000]
+            data = self._call("sendMessage", {"chat_id": chat_id, "text": chunk}, timeout=15.0)
+            self._remember_sent(chat_id, data, chunk)
+
+    @staticmethod
+    def _sent_key(chat_id: str, message_id: int) -> str:
+        return f"{chat_id}:{message_id}"
+
+    def _remember_sent(self, chat_id: str, data: dict[str, Any], text: str) -> None:
+        message_id = (data.get("result") or {}).get("message_id")
+        if not isinstance(message_id, int) or message_id <= 0:
+            return
+        recent = self.world.store.kv_get("telegram_sent_context", {})
+        recent[self._sent_key(chat_id, message_id)] = text[:1600] + ("…" if len(text) > 1600 else "")
+        self.world.store.kv_set("telegram_sent_context", dict(list(recent.items())[-256:]))
+
+    @staticmethod
+    def _reaction_labels(reactions: list[dict[str, Any]]) -> list[str]:
+        labels = []
+        for reaction in reactions:
+            kind = reaction.get("type")
+            if kind == "emoji" and reaction.get("emoji"):
+                labels.append(str(reaction["emoji"]))
+            elif kind == "custom_emoji":
+                labels.append(f"custom emoji #{reaction.get('custom_emoji_id', '?')}")
+            elif kind == "paid":
+                labels.append("paid reaction")
+        return labels
+
+    def _handle_reaction(self, reaction: dict[str, Any], allowed_chat: str) -> bool:
+        chat = reaction.get("chat") or {}
+        user = reaction.get("user") or {}
+        chat_id = str(chat.get("id") or "")
+        if (not allowed_chat or chat_id != allowed_chat or chat.get("type") != "private"
+                or str(user.get("id") or "") != chat_id or user.get("is_bot")):
+            return False
+        message_id = reaction.get("message_id")
+        if not isinstance(message_id, int) or message_id <= 0:
+            return False
+        old = self._reaction_labels(reaction.get("old_reaction") or [])
+        new = self._reaction_labels(reaction.get("new_reaction") or [])
+        if set(old) == set(new):
+            return False
+        old_label = json.dumps(old, ensure_ascii=False) if old else "none"
+        new_label = json.dumps(new, ensure_ascii=False) if new else "none"
+        recent = self.world.store.kv_get("telegram_sent_context", {})
+        quoted = recent.get(self._sent_key(chat_id, message_id))
+        context = json.dumps(quoted, ensure_ascii=False) if quoted else None
+        self.world.handle_creator_input(
+            f"[Creator changed their Telegram reaction on message #{message_id}: {old_label} → {new_label}]",
+            reply_context=context,
+            channel="telegram_reaction",
+            wake_async=True,
+        )
+        return True
 
     def _download_file(self, file_id: str) -> bytes | None:
         token = self.world.config.get_telegram_token()
@@ -323,7 +380,10 @@ class TelegramBridge:
         if not self.enabled:
             return 0
         offset = int(self.world.store.kv_get("telegram_offset", 0) or 0)
-        data = self._call("getUpdates", {"offset": offset, "timeout": 10}, timeout=20.0)
+        data = self._call(
+            "getUpdates", {"offset": offset, "timeout": 10, "allowed_updates": ["message", "message_reaction"]},
+            timeout=20.0,
+        )
         updates = data.get("result") or []
         handled = 0
         allowed_chat = str(self.world.config.telegram_chat_id or "").strip()
@@ -333,6 +393,10 @@ class TelegramBridge:
             if uid >= offset:
                 offset = uid + 1
                 self.world.store.kv_set("telegram_offset", offset)
+            reaction = upd.get("message_reaction")
+            if isinstance(reaction, dict):
+                handled += int(self._handle_reaction(reaction, allowed_chat))
+                continue
             msg = upd.get("message") or {}
             text = str(msg.get("text") or msg.get("caption") or "").strip()
             voice_obj = msg.get("voice")
