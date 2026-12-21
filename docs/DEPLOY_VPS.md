@@ -16,7 +16,7 @@ sudo apt update && sudo apt install -y python3 python3-venv python3-pip git ffmp
 
 ### Mac mini / macOS (Apple Silicon)
 - **Python 3.10+** (Homebrew `python3` recommended)
-- Optional: **Unsloth Studio** or **Ollama** for local open-weight models (32–64 GB RAM recommended for 27B–35B models + LoRA training).
+- Optional: **[Splash](https://github.com/incoai/splash)** (Apple Silicon), **Unsloth Studio**, or **Ollama** for local open-weight models (32–64 GB RAM recommended for 27B–35B models + LoRA training).
 
 ---
 
@@ -105,6 +105,8 @@ GOOGLE_TTS_API_KEY_2=AIza...
 TYPESAFE_API_KEY=ts_...
 
 # --- Local Unsloth Studio (Mac / Tailscale) ---
+# Local Splash (optional; only if --api-key is enabled)
+SPLASH_API_KEY=...
 UNSLOTH_API_KEY=sk-unsloth-...
 
 # --- Optional Cloud LLM / STT Keys ---
@@ -157,8 +159,9 @@ Run Anima 24/7 on a cloud VPS while automatically using your Mac's local uncenso
 1. **On your Mac:**
    - Enable **Tailscale** (with *Allow incoming connections* and *Launch at login* checked).
    - Note your Mac's private Tailscale IP (`<MAC_TAILSCALE_IP>`, e.g. `100.x.y.z`).
-   - If Unsloth Studio listens on `127.0.0.1:8888`, expose it **strictly inside your private Tailnet** (never exposed to Wi-Fi or the public internet; survives reboots):
+   - If **Splash** listens on `127.0.0.1:8000` (start it with `--allowed-host <MAC_TAILSCALE_IP>` so Splash accepts requests addressed to your Tailscale IP) and/or **Unsloth Studio** listens on `127.0.0.1:8888`, expose them **strictly inside your private Tailnet** (never exposed to Wi-Fi or the public internet; survives reboots):
      ```bash
+     tailscale serve --bg --tcp 8000 tcp://127.0.0.1:8000
      tailscale serve --bg --tcp 8888 tcp://127.0.0.1:8888
      ```
 2. **On the Linux VPS:**
@@ -168,9 +171,12 @@ Run Anima 24/7 on a cloud VPS while automatically using your Mac's local uncenso
    sudo tailscale up --hostname=anima-vps
    ```
    Open the printed Tailscale login link in your browser to authorize the VPS.
-3. **Point Anima's `unsloth` provider to your Mac's Tailscale IP** in `~/anima-home/config.json` (or via Web UI **Settings → Unsloth Base URL**):
+3. **Point Anima's `splash` and/or `unsloth` providers to your Mac's Tailscale IP** in `~/anima-home/config.json` (or via Web UI **Settings → Splash Base URL / Unsloth Base URL**):
    ```json
    "providers": {
+     "splash": {
+       "base_url": "http://<MAC_TAILSCALE_IP>:8000/v1"
+     },
      "unsloth": {
        "base_url": "http://<MAC_TAILSCALE_IP>:8888/v1"
      }
@@ -179,15 +185,15 @@ Run Anima 24/7 on a cloud VPS while automatically using your Mac's local uncenso
    Verify discovery from the VPS: `anima models`.
 4. **Configure the 3 model circuits:**
    ```bash
-   # Primary chat (always online 24/7)
-   anima model chatgpt:gpt-6.2-sol --all
+   # Example A — Local-first on Splash (130K context) with cloud backup when Mac sleeps:
+   anima model splash:auto --all
+   anima model --role background splash:auto --all
+   anima model --role fallback chatgpt:gpt-6.2-sol --all
 
-   # Everyday background wakings & dreams (tracks whichever model is currently `loaded: true` in Unsloth;
-   # 1.5s auto-failover to cloud when Mac sleeps or when no model is loaded — never forces an unwanted VRAM load)
-   anima model --role background unsloth:auto --all
-
-   # Automatic fallback on cloud censorship refusal or 429 quota limits
-   anima model --role fallback unsloth:auto --all
+   # Example B — Cloud primary with Unsloth / Splash background & refusal fallback:
+   # anima model chatgpt:gpt-6.2-sol --all
+   # anima model --role background unsloth:auto --all
+   # anima model --role fallback unsloth:auto --all
    ```
 
 ---
@@ -403,4 +409,4 @@ Because Anima has **zero third-party Python runtime dependencies**, it runs nati
    ```
 3. Hook `~/.termux/anima-daemon.sh` into `~/.termux/boot/start-server.sh` (alongside `termux-wake-lock` and `sshd`) so Anima survives reboots automatically.
 4. *(Important for multiple Anima instances):* Always run `anima chatgpt connect --no-browser` separately on each host rather than copying `chatgpt_auth.json` between servers — OpenAI OAuth refresh tokens rotate on use.
-5. *(Optional — link local Mac Unsloth to Android over Tailscale):* Enable `AllowTcpForwarding yes` in Termux `sshd_config` (keeping `GatewayPorts no` so forwarded ports stay on `127.0.0.1`), and run a macOS `LaunchAgent` with `ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -R 127.0.0.1:8888:127.0.0.1:8888 <android_ssh_alias>`. When your Mac sleeps, port `8888` closes and Anima fails over to cloud in <1 ms; when your Mac wakes, `launchd` reconnects automatically.
+5. *(Optional — link local Mac Splash & Unsloth to Android over Tailscale):* Enable `AllowTcpForwarding yes` in Termux `sshd_config` (keeping `GatewayPorts no` so forwarded ports stay on `127.0.0.1`), and run a macOS `LaunchAgent` with `ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -R 127.0.0.1:8000:127.0.0.1:8000 -R 127.0.0.1:8888:127.0.0.1:8888 <android_ssh_alias>`. When your Mac sleeps, ports `8000`/`8888` close and Anima fails over to cloud in <1 ms; when your Mac wakes, `launchd` reconnects automatically.

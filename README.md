@@ -27,9 +27,9 @@ Most "AI agent" frameworks treat a model as a task runner wrapped in compliance 
 - **Dual-Circuit Model Routing + Automatic Failover & Uncensored Refusal Recovery:**
   - Assign separate models to **Primary (Chat)**, **Background & Dream**, and **Auto-Failover**.
   - If a local Mac sleeps/powers off (detected via a fast 1.5s TCP probe) or a cloud subscription hits a `429` quota limit, Anima automatically fails over with smart cooldowns and zero conversation drop.
-  - If a cloud model returns a boilerplate policy/censorship refusal and a local uncensored fallback model is configured and reachable (e.g. Unsloth over Tailscale), Anima automatically retries that turn on the uncensored model without penalizing the primary cloud circuit.
+  - If a cloud model returns a boilerplate policy/censorship refusal and a local uncensored fallback model is configured and reachable (e.g. Splash or Unsloth over Tailscale), Anima automatically retries that turn on the uncensored model without penalizing the primary cloud circuit.
 - **Universal Provider Adapter (Zero External SDKs):**
-  - **Local servers:** Unsloth Studio, Ollama (explicit `num_ctx`), LM Studio, llama.cpp / vLLM — with live model auto-discovery (locally or across a private **Tailscale** tailnet) and dynamic `<provider>:auto` tracking (e.g. `unsloth:auto` always follows whichever model is currently `loaded: true`, and cleanly fails over to cloud if nothing is loaded without hijacking VRAM).
+  - **Local servers:** Splash (Apple Silicon DFlash2 + NVFP4 KV), Unsloth Studio, Ollama (explicit `num_ctx`), LM Studio, llama.cpp / vLLM — with live model auto-discovery (locally or across a private **Tailscale** tailnet) and dynamic `<provider>:auto` tracking (e.g. `splash:auto` follows the active resident Splash model; `unsloth:auto` always follows whichever model is currently `loaded: true`, and cleanly fails over to cloud if nothing is loaded without hijacking VRAM).
   - **ChatGPT / Codex Subscription:** Built-in OpenAI OAuth PKCE (*"Sign in with ChatGPT"*) + Responses API SSE with automatic token refresh — supports both automatic localhost callback and direct callback-URL paste on headless VPS servers.
   - **Cloud APIs:** Anthropic Claude, Google Gemini, OpenAI, OpenRouter.
   - Hot-switch anytime via the **Web UI Model Picker**, in-chat `/model` commands, or the CLI.
@@ -123,6 +123,9 @@ pip install -e .
 Create a local `.env` file in the project root (or enter keys directly in **Web UI → Settings**):
 
 ```bash
+# Local Splash (optional; only if --api-key is enabled)
+SPLASH_API_KEY=...
+
 # Local Unsloth Studio (only if Keyless API Access is disabled)
 UNSLOTH_API_KEY=sk-unsloth-...
 
@@ -151,11 +154,11 @@ OPENROUTER_API_KEY=sk-or-...
 ### 3. Initialize & Launch
 
 ```bash
-# Discover running local models (Unsloth / Ollama / LM Studio / llama.cpp)
+# Discover running local models (Splash / Unsloth / Ollama / LM Studio / llama.cpp)
 anima models
 
 # Initialize your home
-anima init --model unsloth:AtomicChat/Inkling-2-Mini-Uncensored-GGUF
+anima init --model splash:auto
 
 # Optional: disable Server Mode if running on your personal laptop/workstation
 anima server-mode off
@@ -181,16 +184,14 @@ You can configure three model roles independently per being or for the entire ho
 
 All three roles can also be selected visually in the **Web UI → Model** dialog. Pass `off` to clear `background` or `fallback`.
 
-**Example hybrid setup (24/7 Cloud VPS + MacBook Unsloth over Tailscale):**
+**Example hybrid setup (24/7 Cloud VPS + MacBook Splash / Unsloth over Tailscale):**
 ```bash
-# Primary chat on cloud flagship (always available 24/7)
-anima model chatgpt:gpt-6.2-sol
+# Primary & background on local Splash (1.5s failover to cloud when Mac sleeps)
+anima model splash:auto
+anima model --role background splash:auto
 
-# Everyday background wakings & dreams on whichever model is currently loaded in Unsloth (1.5s failover to cloud when Mac sleeps or no model is loaded)
-anima model --role background unsloth:auto
-
-# Uncensored local fallback on cloud policy refusal or 429 quota limits
-anima model --role fallback unsloth:auto
+# Automatic cloud failover when Mac sleeps (or reverse: cloud primary + unsloth:auto / splash:auto fallback)
+anima model --role fallback chatgpt:gpt-6.2-sol
 ```
 
 ---
@@ -254,7 +255,7 @@ pip install -e ".[dev]"
 pytest -v
 ```
 
-The test suite (**35 tests**) verifies SQLite immutability triggers (including `mental_model_history`), multilingual hybrid recall (including Living Mental Models) & semantic embeddings, sleep dreaming with Living Mental Models + protected `caveat` fields & LoRA export/validation, SQLite FTS5 tool-output offload (`inspect_output`), all 5 multimodal provider adapters (including ChatGPT OAuth PKCE + Responses SSE), Jev animals, dual-circuit failover, dynamic `<provider>:auto` local model resolution & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use + DeskDive MCP stdio protocol + authenticated Remote Mac Bridge, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS, Web UI endpoints, and Telegram bridging (including reply context and emoji reactions).
+The test suite (**36 tests**) verifies SQLite immutability triggers (including `mental_model_history`), multilingual hybrid recall (including Living Mental Models) & semantic embeddings, sleep dreaming with Living Mental Models + protected `caveat` fields & LoRA export/validation, SQLite FTS5 tool-output offload (`inspect_output`), all 5 multimodal provider adapters (including Splash & Unsloth auto-discovery and ChatGPT OAuth PKCE + Responses SSE), Jev animals, dual-circuit failover, dynamic `<provider>:auto` local model resolution & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use + DeskDive MCP stdio protocol + authenticated Remote Mac Bridge, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS, Web UI endpoints, and Telegram bridging (including reply context and emoji reactions).
 
 ---
 
