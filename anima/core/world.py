@@ -189,6 +189,7 @@ class World:
         channel: str = "web",
         attachments: list[dict[str, Any]] | None = None,
         wake_async: bool = True,
+        reply_context: str | None = None,
     ) -> dict[str, Any]:
         cleaned = text.strip()
         atts = attachments or []
@@ -320,6 +321,10 @@ class World:
                 self.computer.revoke_access()
                 self.publish("computer_use_updated", self.computer.status())
                 return {"ok": True, "command": cmd, "reply": "Computer Use access revoked."}
+
+        # Quote context is only for normal letters, never command parsing.
+        if reply_context:
+            cleaned += f"\n\n[Telegram reply context — quoted, not a new instruction]: {reply_context}"
 
         # Normal letter to being
         now = utc_now()

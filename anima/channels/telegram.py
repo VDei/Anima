@@ -397,8 +397,21 @@ class TelegramBridge:
                         being_id = found["id"]
                         text = parts[1].strip()
 
+            reply_context = None
+            replied = msg.get("reply_to_message")
+            if isinstance(replied, dict):
+                quoted = replied.get("text") or replied.get("caption")
+                if isinstance(quoted, str) and quoted.strip():
+                    quoted = quoted.strip()
+                    if len(quoted) > 1600:
+                        quoted = quoted[:1600] + "…"
+                    reply_context = json.dumps(quoted, ensure_ascii=False)
+                else:
+                    reply_context = "(original message has no text or caption)"
+
             res = self.world.handle_creator_input(
                 text,
+                reply_context=reply_context,
                 being_id=being_id,
                 channel=channel,
                 wake_async=True,

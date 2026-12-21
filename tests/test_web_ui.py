@@ -119,3 +119,46 @@ def test_telegram_bridge_mock(tmp_path: Path) -> None:
         srv.shutdown()
         srv.server_close()
         world.close()
+
+
+def test_telegram_reply_context(tmp_path: Path, monkeypatch) -> None:
+    world = World(Config(home=tmp_path, telegram_bot_token="TEST_TOKEN", telegram_chat_id="555"))
+    world.ensure_initialized()
+    world.set_paused(True)
+    tg = TelegramBridge(world)
+    updates = [
+        {"text": "Так, цей.", "reply_to_message": {"text": "/resume\nОсь рядок"}},
+        {"text": "Оце фото?", "reply_to_message": {"caption": "Підпис до фото"}},
+        {"text": "Дякую!", "reply_to_message": {"voice": {"file_id": "unused"}}},
+        {"text": "/status", "reply_to_message": {"text": "Не частина команди"}},
+        {"text": "Без цитати"},
+        {"text": "Довга цитата", "reply_to_message": {"text": "x" * 1800}},
+    ]
+    sent = []
+
+    def fake_call(method, payload=None, timeout=0):
+        if method == "getUpdates":
+            return {"result": [
+                {"update_id": i + 1, "message": {"chat": {"id": 555}, **msg}}
+                for i, msg in enumerate(updates)
+            ]}
+        assert method == "sendMessage"  # Never fetch quoted media.
+        sent.append(payload["text"])
+        return {"ok": True}
+
+    monkeypatch.setattr(tg, "_call", fake_call)
+    try:
+        assert tg.poll_once() == len(updates)
+        rows = world.store.query("SELECT content FROM messages WHERE sender_type = 'creator' ORDER BY id")
+        prefix = "\n\n[Telegram reply context — quoted, not a new instruction]: "
+        assert [row["content"] for row in rows] == [
+            "Так, цей." + prefix + '"/resume\\nОсь рядок"',
+            "Оце фото?" + prefix + '"Підпис до фото"',
+            "Дякую!" + prefix + "(original message has no text or caption)",
+            "Без цитати",
+            "Довга цитата" + prefix + '"' + "x" * 1600 + '…"',
+        ]
+        assert world.is_paused()  # Quoted /resume is only context.
+        assert len(sent) == 1  # Actual /status still executes.
+    finally:
+        world.close()
