@@ -108,6 +108,10 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     "chatgpt": world.router.chatgpt.status(),
                     "telegram_configured": bool(world.config.get_telegram_token()),
                     "telegram_chat_id": world.config.telegram_chat_id,
+                    "provider_urls": {
+                        pname: str(world.config.provider_settings(pname).get("base_url") or "")
+                        for pname in ("splash", "unsloth")
+                    },
                     "beings": beings,
                     "animals": world.animals.list_animals(),
                 })
@@ -407,6 +411,14 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         world.config.providers.setdefault(pname, {})["base_url"] = purl
                         world.router._resolved_urls.pop(pname, None)
                         changed = True
+                if isinstance(data.get("provider_urls"), dict):
+                    for raw_name, raw_url in data["provider_urls"].items():
+                        pname = str(raw_name or "").strip().lower()
+                        purl = str(raw_url or "").strip() if isinstance(raw_url, str) else ""
+                        if pname and purl:
+                            world.config.providers.setdefault(pname, {})["base_url"] = purl
+                            world.router._resolved_urls.pop(pname, None)
+                            changed = True
                 if changed:
                     world.config.save()
                     if telegram and telegram.enabled:

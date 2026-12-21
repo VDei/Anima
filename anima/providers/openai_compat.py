@@ -1,6 +1,6 @@
 """OpenAI Chat Completions compatible adapter.
 
-Works with Unsloth Studio, LM Studio, llama.cpp server, vLLM, OpenRouter, and OpenAI.
+Works with Splash, Unsloth Studio, LM Studio, llama.cpp server, vLLM, OpenRouter, and OpenAI.
 """
 
 from __future__ import annotations

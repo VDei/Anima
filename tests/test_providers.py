@@ -80,6 +80,7 @@ def test_openai_compat_unsloth_and_discovery(tmp_path: Path) -> None:
         cfg = Config(
             home=tmp_path,
             providers={
+                "splash": {"base_url": "http://127.0.0.1:1"},
                 "unsloth": {"base_url": f"http://127.0.0.1:{port}/v1", "fallback_urls": []},
                 "ollama": {"base_url": "http://127.0.0.1:1"},
                 "lmstudio": {"base_url": "http://127.0.0.1:1"},
@@ -104,6 +105,87 @@ def test_openai_compat_unsloth_and_discovery(tmp_path: Path) -> None:
         assert reply.text == "Thinking privately."
         assert reply.tool_calls[0].name == "message_creator"
         assert reply.tool_calls[0].arguments["text"] == "Привіт з локальної моделі!"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_openai_compat_splash_discovery_and_auto(tmp_path: Path) -> None:
+    captured: list[dict[str, Any]] = []
+
+    class MockSplash(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/v1/models":
+                body = json.dumps({
+                    "object": "list",
+                    "data": [{
+                        "id": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+                        "owned_by": "splash",
+                        "context_length": 133120,
+                    }],
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            captured.append(json.loads(self.rfile.read(length).decode()))
+            body = json.dumps({
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "reasoning_content": "Internal reflection",
+                        "content": "Hello from Splash!",
+                    },
+                }],
+                "usage": {"prompt_tokens": 25, "completion_tokens": 10},
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = HTTPServer(("127.0.0.1", 0), MockSplash)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cfg = Config(
+            home=tmp_path,
+            providers={
+                "splash": {"base_url": f"http://127.0.0.1:{port}/v1"},
+                "unsloth": {"base_url": "http://127.0.0.1:1", "fallback_urls": []},
+                "ollama": {"base_url": "http://127.0.0.1:1"},
+                "lmstudio": {"base_url": "http://127.0.0.1:1"},
+                "llamacpp": {"base_url": "http://127.0.0.1:1", "fallback_urls": []},
+            },
+        )
+        router = ModelRouter(cfg)
+        found = router.discover_local_models()
+        specs = [m["spec"] for m in found]
+        assert specs == ["splash:auto", "splash:AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"]
+        assert found[0]["loaded"] is True
+        assert found[0]["context_length"] == 133120
+
+        reply, used = router.complete_with_failover(
+            ["splash:auto"],
+            system="You are free.",
+            messages=[{"role": "user", "text": "Hi"}],
+        )
+        assert used == "splash:AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"
+        assert "enable_tools" not in captured[0]
+        assert captured[0]["model"] == "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"
+        assert reply.thinking == "Internal reflection"
+        assert reply.text == "Hello from Splash!"
     finally:
         srv.shutdown()
         srv.server_close()

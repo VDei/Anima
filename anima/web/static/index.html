@@ -141,7 +141,7 @@
       <form id="custom-model-form" class="stack">
         <label for="custom-model-input" data-i18n="custom_model_label">Custom model spec (provider:model)</label>
         <div class="row">
-          <input id="custom-model-input" type="text" placeholder="unsloth:AtomicChat/Inkling-2-Mini-Uncensored-GGUF">
+          <input id="custom-model-input" type="text" placeholder="splash:auto or unsloth:auto">
           <button type="submit" class="btn primary" data-i18n="apply">Apply</button>
           <button type="button" class="btn ghost" id="btn-clear-role" data-i18n="clear" hidden>Clear</button>
         </div>
@@ -206,6 +206,14 @@
 
       <h3 data-i18n="api_keys_heading">Provider API Keys (optional, stored locally)</h3>
       <div class="two-col">
+        <div>
+          <label for="set-splash-url">Splash Base URL</label>
+          <input id="set-splash-url" type="text" placeholder="http://127.0.0.1:8000/v1 or http://100.x.y.z:8000/v1">
+        </div>
+        <div>
+          <label for="key-splash">Splash Key (if enabled)</label>
+          <input id="key-splash" type="password" autocomplete="off" placeholder="optional">
+        </div>
         <div>
           <label for="set-unsloth-url">Unsloth Base URL</label>
           <input id="set-unsloth-url" type="text" placeholder="http://127.0.0.1:8888/v1 or http://100.x.y.z:8888/v1">

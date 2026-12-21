@@ -11,10 +11,19 @@ from typing import Any
 
 
 PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
+    "splash": {
+        "kind": "openai",
+        "base_url": "http://127.0.0.1:8000/v1",
+        "fallback_urls": [],
+        "api_key_env": "SPLASH_API_KEY",
+        "local": True,
+        "timeout": 900,
+        "max_tokens": 4096,
+    },
     "unsloth": {
         "kind": "openai",
         "base_url": "http://127.0.0.1:8888/v1",
-        "fallback_urls": ["http://127.0.0.1:8901/v1", "http://127.0.0.1:8000/v1"],
+        "fallback_urls": ["http://127.0.0.1:8901/v1"],
         "api_key_env": "UNSLOTH_API_KEY",
         "local": True,
         "timeout": 900,

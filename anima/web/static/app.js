@@ -1002,13 +1002,15 @@
       ? `Chirp 3 HD: ${tts.keys_count} key(s) · ${Number(tts.total_remaining_chars).toLocaleString()} free chars left this month (voice: ${tts.voice_default})`
       : "Chirp 3 HD: no GOOGLE_TTS_API_KEY configured yet";
     $("set-tg-chat").value = homeState?.telegram_chat_id || "";
+    if ($("set-splash-url")) $("set-splash-url").value = homeState?.provider_urls?.splash || "";
+    if ($("set-unsloth-url")) $("set-unsloth-url").value = homeState?.provider_urls?.unsloth || "";
     $("settings-dialog").showModal();
   });
   $("close-settings-modal").addEventListener("click", () => $("settings-dialog").close());
   $("settings-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const apiKeys = {};
-    for (const [id, prov] of [["key-unsloth", "unsloth"], ["key-anthropic", "anthropic"], ["key-gemini", "gemini"], ["key-openrouter", "openrouter"]]) {
+    for (const [id, prov] of [["key-splash", "splash"], ["key-unsloth", "unsloth"], ["key-anthropic", "anthropic"], ["key-gemini", "gemini"], ["key-openrouter", "openrouter"]]) {
       const val = $(id).value.trim();
       if (val) apiKeys[prov] = val;
     }
@@ -1022,8 +1024,12 @@
       tts_voice_mode: $("set-tts-mode").value,
       api_keys: apiKeys,
     };
+    const providerUrls = {};
+    const splashUrl = $("set-splash-url") ? $("set-splash-url").value.trim() : "";
+    if (splashUrl) providerUrls.splash = splashUrl;
     const unslothUrl = $("set-unsloth-url").value.trim();
-    if (unslothUrl) payload.provider_url = { provider: "unsloth", base_url: unslothUrl };
+    if (unslothUrl) providerUrls.unsloth = unslothUrl;
+    if (Object.keys(providerUrls).length) payload.provider_urls = providerUrls;
     const tav = $("set-tavily").value.trim();
     if (tav) payload.tavily_api_key = tav;
     const tsKey = $("set-typesafe").value.trim();

@@ -319,14 +319,14 @@ class ModelRouter:
         raise last_err
 
     def discover_local_models(self) -> list[dict[str, Any]]:
-        """Probe local servers (Unsloth, Ollama, LM Studio, llama.cpp) and list available models."""
+        """Probe local servers (Splash, Unsloth, Ollama, LM Studio, llama.cpp) and list available models."""
         models, _ = self._probe_local()
         return models
 
     def _probe_local(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         found: list[dict[str, Any]] = []
         auth_needed: list[dict[str, Any]] = []
-        for name in ("unsloth", "ollama", "lmstudio", "llamacpp"):
+        for name in ("splash", "unsloth", "ollama", "lmstudio", "llamacpp"):
             settings = self.config.provider_settings(name)
             api_key = self.config.get_api_key(name)
             urls = [str(settings.get("base_url") or ""), *list(settings.get("fallback_urls") or [])]
@@ -342,13 +342,14 @@ class ModelRouter:
                     self._resolved_urls[name] = url
                     if rows:
                         loaded_row = next((r for r in rows if r.get("loaded") is True), None)
+                        active_row = loaded_row or (rows[0] if not any(r.get("loaded") is False for r in rows) else None)
                         found.append({
                             "spec": f"{name}:auto",
                             "provider": name,
-                            "model": f"auto ({loaded_row['id']})" if loaded_row else "auto (active loaded)",
+                            "model": f"auto ({active_row['id']})" if active_row else "auto (active loaded)",
                             "base_url": url,
-                            "loaded": True if loaded_row else None,
-                            "context_length": loaded_row.get("context_length") if loaded_row else None,
+                            "loaded": True if active_row else None,
+                            "context_length": active_row.get("context_length") if active_row else None,
                             "local": True,
                         })
                     for row in rows:
