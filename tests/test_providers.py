@@ -8,6 +8,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from anima.config import Config
 from anima.providers.base import parse_model_spec, split_think_tags
 from anima.providers.router import ModelRouter
@@ -191,36 +193,136 @@ def test_openai_compat_splash_discovery_and_auto(tmp_path: Path) -> None:
         srv.server_close()
 
 
-def test_chatgpt_oauth_and_responses_sse(tmp_path: Path) -> None:
+def _make_test_rsa_keypair() -> tuple[dict[str, Any], int, int]:
+    """Build a deterministic 1024-bit RSA keypair in pure Python stdlib for RS256 JWKS tests."""
     import base64
+
+    def _is_probable_prime(n: int) -> bool:
+        if n < 2:
+            return False
+        small = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
+        if n in small:
+            return True
+        if any(n % p == 0 for p in small):
+            return False
+        d, s = n - 1, 0
+        while d % 2 == 0:
+            d //= 2
+            s += 1
+        for a in (2, 3, 5, 7, 11, 13, 17):
+            x = pow(a, d, n)
+            if x in (1, n - 1):
+                continue
+            for _ in range(s - 1):
+                x = pow(x, 2, n)
+                if x == n - 1:
+                    break
+            else:
+                return False
+        return True
+
+    def _next_prime(start: int) -> int:
+        cand = start | 1
+        while not _is_probable_prime(cand):
+            cand += 2
+        return cand
+
+    e = 65537
+    p = _next_prime((3 << 510) + 0x123456789ABCDEF1)
+    q = _next_prime((3 << 510) + 0xFEDCBA9876543213)
+    n = p * q
+    assert n.bit_length() >= 1024
+    phi = (p - 1) * (q - 1)
+    d = pow(e, -1, phi)
+
+    def _int_b64(val: int) -> str:
+        raw = val.to_bytes((val.bit_length() + 7) // 8, "big")
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+    jwk = {"kty": "RSA", "kid": "test-rsa-1", "use": "sig", "alg": "RS256", "n": _int_b64(n), "e": _int_b64(e)}
+    return jwk, n, d
+
+
+def _sign_rs256_jwt(payload: dict[str, Any], *, n: int, d: int, kid: str = "test-rsa-1", alg: str = "RS256") -> str:
+    import base64
+    import hashlib
+    from anima.providers.chatgpt import _SHA256_DER_PREFIX
+
+    def _b64(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+    header_b64 = _b64(json.dumps({"alg": alg, "typ": "JWT", "kid": kid}).encode("utf-8"))
+    payload_b64 = _b64(json.dumps(payload).encode("utf-8"))
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    k = (n.bit_length() + 7) // 8
+    t = _SHA256_DER_PREFIX + hashlib.sha256(signing_input).digest()
+    em = b"\x00\x01" + (b"\xff" * (k - len(t) - 3)) + b"\x00" + t
+    sig = pow(int.from_bytes(em, "big"), d, n).to_bytes(k, "big")
+    return f"{header_b64}.{payload_b64}.{_b64(sig)}"
+
+
+def test_chatgpt_oauth_and_responses_sse(tmp_path: Path) -> None:
+    import time
     import urllib.parse
     import urllib.request
     from anima.providers.chatgpt import ChatGPTAuth, complete_chatgpt
 
-    fake_jwt = "eyJhbGciOiJub25lIn0." + base64.urlsafe_b64encode(
-        json.dumps({"sub": "user-123", "email": "creator@example.com"}).encode()
-    ).decode().rstrip("=") + ".sig"
+    jwk, n, d = _make_test_rsa_keypair()
+    issuer = "https://auth.openai.com"
+    captured_nonce = {"value": ""}
+    revoked_forms: list[dict[str, str]] = []
 
     class MockOpenAI(BaseHTTPRequestHandler):
         def log_message(self, *args: Any) -> None:
             return
 
+        def do_GET(self) -> None:
+            if self.path == "/jwks.json":
+                body = json.dumps({"keys": [jwk]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(length).decode("utf-8")
             if self.path == "/token":
+                form = {k: v[0] for k, v in urllib.parse.parse_qs(raw).items() if v}
+                id_tok = _sign_rs256_jwt(
+                    {
+                        "iss": issuer,
+                        "sub": "user-123",
+                        "aud": form["client_id"],
+                        "email": "creator@example.com",
+                        "nonce": captured_nonce["value"],
+                        "iat": int(time.time()),
+                        "exp": int(time.time()) + 3600,
+                    },
+                    n=n,
+                    d=d,
+                )
                 body = json.dumps({
                     "access_token": "acc_token_123",
                     "refresh_token": "ref_token_456",
                     "token_type": "Bearer",
                     "expires_in": 3600,
-                    "scope": "openid profile email offline_access chatgpt.tokens.use.direct",
-                    "id_token": fake_jwt,
+                    "scope": "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+                    "id_token": id_tok,
                 }).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(body)
+                return
+            if self.path == "/revoke":
+                revoked_forms.append({k: v[0] for k, v in urllib.parse.parse_qs(raw).items() if v})
+                # RFC 7009 allows empty 200/204 response body
+                self.send_response(204)
+                self.end_headers()
                 return
             if self.path == "/v1/responses":
                 assert self.headers.get("Authorization") == "Bearer acc_token_123"
@@ -236,7 +338,9 @@ def test_chatgpt_oauth_and_responses_sse(tmp_path: Path) -> None:
                         "usage": {"input_tokens": 40, "output_tokens": 15},
                     },
                 }
-                sse = f"event: response.completed\ndata: {json.dumps(completed_evt)}\n\n".encode("utf-8")
+                # Test multi-line pretty-printed JSON SSE data framing + comment line
+                data_block = "\n".join(f"data: {ln}" for ln in json.dumps(completed_evt, indent=2).splitlines())
+                sse = (f": keepalive\nevent: response.completed\n{data_block}\n\n").encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -252,14 +356,20 @@ def test_chatgpt_oauth_and_responses_sse(tmp_path: Path) -> None:
     try:
         auth = ChatGPTAuth(
             tmp_path,
+            issuer=issuer,
             authorize_url=f"http://127.0.0.1:{port}/authorize",
             token_url=f"http://127.0.0.1:{port}/token",
             revoke_url=f"http://127.0.0.1:{port}/revoke",
+            jwks_url=f"http://127.0.0.1:{port}/jwks.json",
             api_url=f"http://127.0.0.1:{port}/v1",
         )
         started = auth.begin_oauth(open_browser=False, timeout=10.0)
         qs = urllib.parse.parse_qs(urllib.parse.urlparse(started["url"]).query)
-        cb_url = f"{started['redirect_uri']}?code=test_code&client_id=issued_client_1&state={qs['state'][0]}"
+        captured_nonce["value"] = qs["nonce"][0]
+        cb_url = (
+            f"{started['redirect_uri']}?code=test_code&client_id=oaiapp_issued_1"
+            f"&iss={urllib.parse.quote(issuer, safe='')}&state={qs['state'][0]}"
+        )
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(cb_url, timeout=5.0) as resp:
             assert resp.status == 200
@@ -279,6 +389,201 @@ def test_chatgpt_oauth_and_responses_sse(tmp_path: Path) -> None:
         assert reply.thinking == "Quiet reflection"
         assert reply.text == "Hello from ChatGPT plan!"
         assert reply.tool_calls[0].name == "sleep"
+
+        # Revoke sends token_type_hint=refresh_token, handles empty 204 cleanly, keeps issued client_id
+        auth.disconnect()
+        assert revoked_forms == [{"token": "ref_token_456", "token_type_hint": "refresh_token", "client_id": "oaiapp_issued_1"}]
+        assert auth.status()["connected"] is False
+        saved = json.loads((tmp_path / "chatgpt_auth.json").read_text())
+        assert saved["client_id"] == "oaiapp_issued_1"
+        assert "access_token" not in saved and "refresh_token" not in saved
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_chatgpt_siwc_security_refresh_and_sse_edge_cases(tmp_path: Path) -> None:
+    import io
+    import time
+    import urllib.parse
+    from anima.providers.base import ProviderError
+    from anima.providers.chatgpt import ChatGPTAuth, FIRST_CLIENT, _read_sse_response, _verify_id_token
+
+    jwk, n, d = _make_test_rsa_keypair()
+    issuer = "https://auth.openai.com"
+    now = time.time()
+
+    # 1. Cryptographic ID token validation: valid passes, tampered/wrong claims fail
+    good_claims = {
+        "iss": issuer,
+        "sub": "u1",
+        "aud": "oaiapp_real",
+        "nonce": "nonce-ok",
+        "iat": int(now),
+        "exp": int(now) + 600,
+    }
+    good_tok = _sign_rs256_jwt(good_claims, n=n, d=d)
+    verified = _verify_id_token(
+        good_tok, jwks=[jwk], expected_issuer=issuer, expected_audience="oaiapp_real", expected_nonce="nonce-ok", now=now
+    )
+    assert verified["sub"] == "u1"
+
+    # Tampered signature
+    parts = good_tok.split(".")
+    bad_sig = parts[0] + "." + parts[1] + "." + ("A" if parts[2][0] != "A" else "B") + parts[2][1:]
+    with pytest.raises(ProviderError, match="signature verification failed"):
+        _verify_id_token(bad_sig, jwks=[jwk], expected_issuer=issuer, expected_audience="oaiapp_real", expected_nonce="nonce-ok", now=now)
+
+    # alg=none rejected
+    none_tok = _sign_rs256_jwt(good_claims, n=n, d=d, alg="none")
+    with pytest.raises(ProviderError, match="Unsupported ID token alg"):
+        _verify_id_token(none_tok, jwks=[jwk], expected_issuer=issuer, expected_audience="oaiapp_real", expected_nonce="nonce-ok", now=now)
+
+    # Wrong iss, aud, exp, nonce rejected
+    for field, bad_val, err_pat in (
+        ("iss", "https://evil.example", "issuer mismatch"),
+        ("aud", "oaiapp_other", "audience"),
+        ("exp", int(now) - 120, "expired"),
+        ("nonce", "wrong-nonce", "nonce mismatch"),
+    ):
+        c = dict(good_claims)
+        c[field] = bad_val
+        tok = _sign_rs256_jwt(c, n=n, d=d)
+        with pytest.raises(ProviderError, match=err_pat):
+            _verify_id_token(tok, jwks=[jwk], expected_issuer=issuer, expected_audience="oaiapp_real", expected_nonce="nonce-ok", now=now)
+
+    # 2. Missing issued client_id (must NOT fall back to dynamic_agent_client) & missing required scope
+    token_mode = {"scope": "openid profile email offline_access"}  # missing chatgpt.tokens.use.direct
+    captured_nonce = {"value": ""}
+
+    class MockSIWC(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/jwks.json":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"keys": [jwk]}).encode())
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length).decode("utf-8")
+            form = {k: v[0] for k, v in urllib.parse.parse_qs(raw).items() if v}
+            if self.path == "/token" and form.get("grant_type") == "authorization_code":
+                id_tok = _sign_rs256_jwt(
+                    {
+                        "iss": issuer,
+                        "sub": "u1",
+                        "aud": form["client_id"],
+                        "nonce": captured_nonce["value"],
+                        "iat": int(time.time()),
+                        "exp": int(time.time()) + 600,
+                    },
+                    n=n,
+                    d=d,
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({
+                    "access_token": "acc_1",
+                    "refresh_token": "ref_1",
+                    "expires_in": 3600,
+                    "scope": token_mode["scope"],
+                    "id_token": id_tok,
+                }).encode())
+                return
+            if self.path == "/token" and form.get("grant_type") == "refresh_token":
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": "invalid_grant"}).encode())
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = HTTPServer(("127.0.0.1", 0), MockSIWC)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        auth = ChatGPTAuth(
+            tmp_path,
+            issuer=issuer,
+            authorize_url=f"http://127.0.0.1:{port}/authorize",
+            token_url=f"http://127.0.0.1:{port}/token",
+            revoke_url=f"http://127.0.0.1:{port}/revoke",
+            jwks_url=f"http://127.0.0.1:{port}/jwks.json",
+            api_url=f"http://127.0.0.1:{port}/v1",
+        )
+        # Missing state in pasted callback URL rejected
+        started = auth.begin_oauth(open_browser=False, timeout=5.0)
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(started["url"]).query)
+        assert started["submit_callback_url"](f"{started['redirect_uri']}?code=c1&client_id=oaiapp_x") is False
+        # Missing issued client_id rejected (never falls back to dynamic_agent_client)
+        assert started["submit_callback_url"](f"{started['redirect_uri']}?code=c1&state={qs['state'][0]}") is True
+        started["thread"].join(timeout=5.0)
+        st = auth.status()
+        assert st["connected"] is False
+        assert "issued client_id" in st["pending"]["error"]
+        saved = json.loads((tmp_path / "chatgpt_auth.json").read_text())
+        assert saved.get("client_id") != FIRST_CLIENT
+
+        # Missing required scope chatgpt.tokens.use.direct rejected
+        started2 = auth.begin_oauth(open_browser=False, timeout=5.0)
+        qs2 = urllib.parse.parse_qs(urllib.parse.urlparse(started2["url"]).query)
+        captured_nonce["value"] = qs2["nonce"][0]
+        assert started2["submit_callback_url"](
+            f"{started2['redirect_uri']}?code=c2&client_id=oaiapp_real&state={qs2['state'][0]}"
+        ) is True
+        started2["thread"].join(timeout=5.0)
+        st2 = auth.status()
+        assert st2["connected"] is False
+        assert "chatgpt.tokens.use.direct" in st2["pending"]["error"]
+
+        # Refresh invalid_grant clears stale tokens cleanly while preserving host_id + issued client_id
+        auth._save({
+            "host_id": "urn:uuid:test-host",
+            "client_id": "oaiapp_real",
+            "access_token": "expired_acc",
+            "refresh_token": "dead_ref",
+            "expires_at": time.time() - 60,
+        })
+        with pytest.raises(ProviderError, match="invalid_grant"):
+            auth.get_access_token(force_refresh=True)
+        assert auth.status()["connected"] is False
+        saved_after = json.loads((tmp_path / "chatgpt_auth.json").read_text())
+        assert saved_after["host_id"] == "urn:uuid:test-host"
+        assert saved_after["client_id"] == "oaiapp_real"
+        assert "access_token" not in saved_after
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 3. SSE edge cases: response.incomplete(content_filter) + refusal content part + no stale event leak
+    sse_incomplete = io.BytesIO(
+        (
+            "event: response.output_text.delta\n"
+            'data: {"delta": "Partial"}\n\n'
+            "event: response.incomplete\n"
+            'data: {"response": {"status": "incomplete", "incomplete_details": {"reason": "content_filter"}, "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "Policy block."}]}]}}\n\n'
+        ).encode("utf-8")
+    )
+    rep_inc = _read_sse_response(sse_incomplete)
+    assert rep_inc.stop_reason == "content_filter"
+    assert rep_inc.text == "Partial"
+
+    sse_refusal = io.BytesIO(
+        (
+            "event: response.completed\n"
+            'data: {"response": {"status": "completed", "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "I cannot comply."}]}]}}\n\n'
+        ).encode("utf-8")
+    )
+    rep_ref = _read_sse_response(sse_refusal)
+    assert rep_ref.stop_reason == "refusal"
+    assert rep_ref.text == "I cannot comply."
