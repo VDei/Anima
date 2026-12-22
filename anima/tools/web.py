@@ -214,6 +214,14 @@ _NOISY_HOST_MARKERS = (
 _TRACKING_PARAMS = {"msockid", "fbclid", "gclid", "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content"}
 
 
+def _is_valid_http_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(url)
+        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+    except Exception:
+        return False
+
+
 def _clean_result_url(url: str) -> str:
     try:
         parsed = urllib.parse.urlparse(url)
@@ -264,7 +272,7 @@ def _search_searxng(query: str, base_url: str, limit: int = 7) -> list[dict[str,
         link = _clean_result_url(str(item.get("url") or "").strip())
         title = str(item.get("title") or "").strip()
         snippet = str(item.get("content") or item.get("snippet") or "").strip()
-        if not title or not link.startswith(("http://", "https://")) or link in seen:
+        if not title or not _is_valid_http_url(link) or link in seen:
             continue
         seen.add(link)
         try:
@@ -303,7 +311,7 @@ def _search_tavily(query: str, api_key: str, limit: int = 5, *, search_depth: st
             continue
         link = str(item.get("url") or "").strip()
         title = str(item.get("title") or "").strip()
-        if not title or not link.startswith(("http://", "https://")):
+        if not title or not _is_valid_http_url(link):
             continue
         out.append({
             "title": title,
@@ -344,7 +352,7 @@ def _search_duckduckgo(query: str, limit: int = 5) -> list[dict[str, str]]:
         snippet = ""
         if idx < len(snippets):
             snippet = re.sub(r"<[^>]+>", "", html.unescape(snippets[idx])).strip()
-        if title and link.startswith(("http://", "https://")):
+        if title and _is_valid_http_url(link):
             results.append({"title": title, "url": link, "snippet": snippet[:350]})
     return results
 
@@ -385,7 +393,7 @@ def _search_bing(query: str, limit: int = 5) -> list[dict[str, str]]:
         title = re.sub(r"<[^>]+>", "", html.unescape(m.group(2))).strip()
         sn = re.search(r"<p[^>]*>(.*?)</p>", block, re.DOTALL)
         snippet = re.sub(r"<[^>]+>", "", html.unescape(sn.group(1))).strip() if sn else ""
-        if title and link.startswith(("http://", "https://")):
+        if title and _is_valid_http_url(link):
             results.append({"title": title, "url": link, "snippet": snippet[:350]})
         if len(results) >= limit:
             break

@@ -301,6 +301,7 @@ def test_web_search_searxng_tavily_and_fallback(tmp_path: Path, monkeypatch):
                         {"title": "Low Score SEO", "url": "https://example.org/low?msockid=abc", "content": "Low score", "score": 0.2},
                         {"title": "Wiki Mirror", "url": "https://www.wikidoc.org/index.php/Test", "content": "Mirror", "score": 1.8},
                         {"title": "Primary Museum", "url": "https://paper.gatech.edu/watermarks?msockid=xyz", "content": "Real primary source", "score": 1.5},
+                        {"title": "Malformed Redirect", "url": "http:///go/v1/Acsd0bY", "content": "Hostless relative redirect", "score": 3.0},
                         {"title": "Primary Dup", "url": "https://paper.gatech.edu/watermarks", "content": "Duplicate URL ignored", "score": 0.5},
                     ]
                 }).encode("utf-8")
