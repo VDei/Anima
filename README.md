@@ -219,6 +219,7 @@ anima train-lora [--base-model MODEL] [--iters 120] # Export & train personal Lo
 anima service install|uninstall|status [--mode ui]  # Manage 24/7 LaunchAgent (macOS) / systemd (Linux)
 anima computer status|allow [MIN]|revoke|mode|backend|remote  # Manage Computer Use permissions, DeskDive backend & remote bridge
 anima computer-bridge [--host 127.0.0.1] [--port 8425]        # Run authenticated Mac desktop bridge over Tailscale
+anima browser-bridge [--host 127.0.0.1] [--port 8426]         # Run authenticated headless Chromium (Playwright) bridge
 anima telegram --token <BOT_TOKEN> [--chat-id ID]   # Configure & verify Telegram bot
 anima server-mode on|off|status                     # Toggle Server Mode (shell + self-code tools)
 anima pause / anima resume                          # Pause or resume all wakings safely
@@ -236,7 +237,7 @@ anima doctor [--live]                               # Check DB health & ping con
 | **Communication** | `message_creator`, `message_being` |
 | **Memory & Notes** | `remember`, `recall`, `write_note`, `read_note`, `list_notes` |
 | **Self & Judgment** | `update_self`, `record_position` |
-| **World & Room** | `web_search`, `read_page`, `feeds`, `inspect_output`, `room_file` |
+| **World & Room** | `web_search`, `read_page`, `browser` *(optional Playwright)*, `feeds`, `inspect_output`, `room_file` |
 | **Home Life** | `create_being`, `respond_relationship`, `pet`, `sleep` |
 | **Desktop GUI** *(creator-gated)* | `computer_use` (`ask` / `always` / `off`) |
 | **Server Mode** *(opt-out on workstations)* | `run_shell`, `self_code` |
@@ -259,7 +260,7 @@ pip install -e ".[dev]"
 pytest -v
 ```
 
-The test suite (**38 tests**) verifies SQLite immutability triggers (including `mental_model_history`), multilingual hybrid recall (including Living Mental Models) & semantic embeddings, sleep dreaming with Living Mental Models + protected `caveat` fields & LoRA export/validation, SQLite FTS5 tool-output offload (`inspect_output`), multi-backend web search (`Tavily → SearXNG → Bing → DuckDuckGo`) & `Tavily Extract`, all 5 multimodal provider adapters (including Splash & Unsloth auto-discovery and OpenAI SIWC OAuth PKCE with pure-stdlib RS256 JWKS ID-token verification, `chatgpt.tokens.use.direct` scope check, RFC 7009 revoke, refresh `invalid_grant` handling, and Responses SSE), Jev animals, dual-circuit failover, dynamic `<provider>:auto` local model resolution & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use + DeskDive MCP stdio protocol + authenticated Remote Mac Bridge, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS, Web UI endpoints, and Telegram bridging (including reply context and emoji reactions).
+The test suite (**39 tests**) verifies SQLite immutability triggers (including `mental_model_history`), multilingual hybrid recall (including Living Mental Models) & semantic embeddings, sleep dreaming with Living Mental Models + protected `caveat` fields & LoRA export/validation, SQLite FTS5 tool-output offload (`inspect_output`), multi-backend web search (`Tavily → SearXNG → Bing → DuckDuckGo`) & `Tavily Extract`, optional headless Playwright `browser` tool & authenticated `browser-bridge` with SSRF route guards, all 5 multimodal provider adapters (including Splash & Unsloth auto-discovery and OpenAI SIWC OAuth PKCE with pure-stdlib RS256 JWKS ID-token verification, `chatgpt.tokens.use.direct` scope check, RFC 7009 revoke, refresh `invalid_grant` handling, and Responses SSE), Jev animals, dual-circuit failover, dynamic `<provider>:auto` local model resolution & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use + DeskDive MCP stdio protocol + authenticated Remote Mac Bridge, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS, Web UI endpoints, and Telegram bridging (including reply context and emoji reactions).
 
 ---
 

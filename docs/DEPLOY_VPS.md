@@ -119,6 +119,10 @@ OPENROUTER_API_KEY=sk-or-...
 SEARXNG_URL=http://127.0.0.1:8880
 TAVILY_API_KEY=tvly-...
 
+# --- Optional: Headless Playwright Browser Bridge ---
+BROWSER_BRIDGE_URL=http://127.0.0.1:8426
+BROWSER_BRIDGE_TOKEN=your-random-hex-token
+
 # --- Optional: Remote Mac Computer Use Bridge Token ---
 # Shared Bearer token between `anima computer-bridge` (Mac) and VPS/Android Anima
 COMPUTER_USE_TOKEN=your-random-hex-token

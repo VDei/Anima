@@ -165,6 +165,8 @@ class Config:
     lora_auto_monthly: bool = False
     search_provider: str = "auto"    # auto (tavily -> searxng -> bing -> duckduckgo) | tavily | searxng | bing | duckduckgo
     searxng_url: str = ""            # optional private/Tailscale SearXNG base URL e.g. http://127.0.0.1:8880
+    browser_bridge_url: str = ""     # optional remote Playwright bridge URL e.g. http://127.0.0.1:8426
+    browser_bridge_token: str = ""   # shared bearer token for remote browser bridge
     tavily_api_key: str = ""
     typesafe_api_key: str = ""
     google_tts_api_key: str = ""
@@ -293,6 +295,16 @@ class Config:
             return self.searxng_url.strip().rstrip("/")
         return self._lookup_env_or_dotenv("SEARXNG_URL").rstrip("/")
 
+    def get_browser_bridge_url(self) -> str:
+        if self.browser_bridge_url.strip():
+            return self.browser_bridge_url.strip().rstrip("/")
+        return self._lookup_env_or_dotenv("BROWSER_BRIDGE_URL").rstrip("/")
+
+    def get_browser_bridge_token(self) -> str:
+        if self.browser_bridge_token.strip():
+            return self.browser_bridge_token.strip()
+        return self._lookup_env_or_dotenv("BROWSER_BRIDGE_TOKEN")
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "default_model": self.default_model,
@@ -320,6 +332,8 @@ class Config:
             "lora_auto_monthly": self.lora_auto_monthly,
             "search_provider": self.search_provider,
             "searxng_url": self.searxng_url,
+            "browser_bridge_url": self.browser_bridge_url,
+            "browser_bridge_token": self.browser_bridge_token,
             "tavily_api_key": self.tavily_api_key,
             "typesafe_api_key": self.typesafe_api_key,
             "google_tts_api_key": self.google_tts_api_key,
@@ -358,7 +372,7 @@ class Config:
                     "web_enabled", "server_mode", "computer_use_mode", "computer_use_backend",
                     "computer_use_remote_url", "computer_use_token", "self_repo_path",
                     "embedding_model", "lora_base_model", "lora_auto_monthly", "search_provider",
-                    "searxng_url", "tavily_api_key", "typesafe_api_key",
+                    "searxng_url", "browser_bridge_url", "browser_bridge_token", "tavily_api_key", "typesafe_api_key",
                     "google_tts_api_key", "google_tts_api_key_2", "tts_voice", "tts_voice_mode", "tts_monthly_char_cap_per_key",
                     "telegram_bot_token", "telegram_chat_id",
                 ):

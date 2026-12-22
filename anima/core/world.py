@@ -19,6 +19,7 @@ from ..memory.recall import MemoryEngine
 from ..providers.base import parse_model_spec
 from ..providers.router import ModelRouter
 from ..store import Store, utc_now
+from ..tools.browser import BrowserManager
 from ..tools.computer import ComputerController
 from ..tools.feeds import FeedManager
 from ..tts import CHIRP3_VOICES, TTSEngine, normalize_voice_name
@@ -41,6 +42,7 @@ class World:
         self.animals = AnimalHouse(self.store, config)
         self.feeds = FeedManager(self.store)
         self.computer = ComputerController(self.store, config)
+        self.browser = BrowserManager(config)
         self.tts = TTSEngine(self.store, config)
         self._wake_locks: dict[str, threading.Lock] = {}
         self._lock_guard = threading.Lock()
@@ -52,6 +54,7 @@ class World:
     def close(self) -> None:
         self.stop_background()
         self.computer.close()
+        self.browser.close()
         self.store.close()
 
     # ---- Live SSE event bus ----
@@ -372,6 +375,7 @@ class World:
                 animals=self.animals,
                 feeds=self.feeds,
                 computer=self.computer,
+                browser=self.browser,
                 on_event=self.publish,
             )
             # Trigger automatic dreaming if enough unconsolidated episodes accumulated

@@ -14,7 +14,7 @@ from ..store import Store, utc_now
 OFFLOAD_THRESHOLD = 4000
 PREVIEW_HEAD = 1400
 PREVIEW_TAIL = 300
-OFFLOAD_TOOLS = {"read_page", "run_shell", "web_search", "feeds"}
+OFFLOAD_TOOLS = {"read_page", "run_shell", "web_search", "feeds", "browser"}
 
 
 def _safe_fts_query(raw: str) -> str:

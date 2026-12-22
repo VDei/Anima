@@ -77,6 +77,7 @@ def run_episode(
     animals: Any = None,
     feeds: Any = None,
     computer: Any = None,
+    browser: Any = None,
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run (or resume) a single wake episode for a being."""
@@ -241,6 +242,7 @@ def run_episode(
         animals=animals,
         feeds=feeds,
         computer=computer,
+        browser=browser,
         creator_sent_voice=creator_sent_voice,
         on_event=on_event,
     )

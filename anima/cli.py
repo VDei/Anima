@@ -327,6 +327,35 @@ def cmd_computer_bridge(args: argparse.Namespace) -> int:
         w.close()
 
 
+def cmd_browser_bridge(args: argparse.Namespace) -> int:
+    """Run an authenticated headless Chromium (Playwright) HTTP bridge for local/remote Anima hosts."""
+    import secrets
+    from .tools.browser import LocalPlaywrightController, create_browser_bridge_server, playwright_available
+
+    cfg = Config.load(args.home)
+    token = (args.token or cfg.get_browser_bridge_token()).strip()
+    if not token:
+        token = secrets.token_hex(32)
+        cfg.browser_bridge_token = token
+        cfg.save()
+        print("Generated new BROWSER_BRIDGE_TOKEN and saved to config.json (0600).")
+    controller = LocalPlaywrightController(idle_timeout=float(args.idle_timeout))
+    srv = create_browser_bridge_server(controller, token=token, host=args.host, port=args.port)
+    addr, actual_port = srv.server_address
+    print(f"Anima Browser Bridge listening on http://{addr}:{actual_port}")
+    print(f"Playwright installed: {playwright_available()} (idle auto-close: {int(args.idle_timeout)}s)")
+    print("Press Ctrl+C to stop.")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopping Browser Bridge...")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        controller.close()
+    return 0
+
+
 def cmd_chatgpt(args: argparse.Namespace) -> int:
     from .providers.chatgpt import ChatGPTAuth
 
@@ -579,6 +608,13 @@ def build_parser() -> argparse.ArgumentParser:
     s_cb.add_argument("--port", type=int, default=8425, help="Bind port (default 8425)")
     s_cb.add_argument("--token", help="Bearer token (defaults to COMPUTER_USE_TOKEN or auto-generated)")
     s_cb.set_defaults(func=cmd_computer_bridge)
+
+    s_bb = sub.add_parser("browser-bridge", help="Run authenticated headless Playwright browser bridge for local/remote Anima hosts")
+    s_bb.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
+    s_bb.add_argument("--port", type=int, default=8426, help="Bind port (default 8426)")
+    s_bb.add_argument("--token", help="Bearer token (defaults to BROWSER_BRIDGE_TOKEN or auto-generated)")
+    s_bb.add_argument("--idle-timeout", type=float, default=300.0, help="Seconds of inactivity before closing Chromium (default 300)")
+    s_bb.set_defaults(func=cmd_browser_bridge)
 
     s_cgpt = sub.add_parser("chatgpt", help="Connect or manage ChatGPT / Codex subscription (OAuth)")
     s_cgpt.add_argument("action", choices=["connect", "status", "models", "disconnect"], help="Action")

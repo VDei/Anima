@@ -1,0 +1,531 @@
+"""Headless Playwright browser tool + authenticated remote browser bridge for Anima.
+
+Core Anima stays zero-dependency: `playwright` is strictly optional.
+- When `playwright` is installed locally (and no remote bridge is configured),
+  `BrowserManager` runs a dedicated-thread headless Chromium instance with
+  per-session isolated contexts, automatic idle shutdown, and strict SSRF guards.
+- When `BROWSER_BRIDGE_URL` (e.g. a locked-down SSH tunnel to a VPS running
+  `anima browser-bridge`) is configured, calls route transparently over HTTP
+  with constant-time Bearer token auth — letting lightweight hosts like Android
+  Termux use a full Chromium browser too.
+"""
+
+from __future__ import annotations
+
+import base64
+import hmac
+import importlib.util
+import ipaddress
+import json
+import logging
+import queue
+import socket
+import ssl
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+from .web import _is_public_url
+
+log = logging.getLogger("anima.browser")
+
+_DOM_INSPECT_JS = r"""
+() => {
+  const prev = document.querySelectorAll('[data-anima-ref]');
+  prev.forEach(el => el.removeAttribute('data-anima-ref'));
+
+  const selectors = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [role="searchbox"]';
+  const nodes = Array.from(document.querySelectorAll(selectors));
+  const items = [];
+  let ref = 1;
+  for (const el of nodes) {
+    if (ref > 40) break;
+    const style = window.getComputedStyle(el);
+    if (!style || style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0') continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 4 || rect.height < 4) continue;
+    if (rect.bottom < 0 || rect.top > window.innerHeight * 2.5) continue;
+
+    el.setAttribute('data-anima-ref', String(ref));
+    const tag = el.tagName.toLowerCase();
+    const role = el.getAttribute('role') || '';
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    let kind = tag === 'a' ? 'link' : (tag === 'input' ? (type ? `input:${type}` : 'input') : (role || tag));
+    let label = (
+      el.innerText || el.value || el.getAttribute('aria-label') ||
+      el.getAttribute('placeholder') || el.getAttribute('title') || ''
+    ).replace(/\s+/g, ' ').trim().slice(0, 80);
+    const href = tag === 'a' ? (el.href || '').slice(0, 140) : '';
+    items.push({ ref, kind, label, href });
+    ref += 1;
+  }
+  const bodyText = (document.body ? document.body.innerText : '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+  return {
+    url: location.href,
+    title: (document.title || '').trim(),
+    elements: items,
+    text: bodyText.slice(0, 12000),
+  };
+}
+"""
+
+
+def playwright_available() -> bool:
+    """Return True if the optional `playwright` package is importable."""
+    try:
+        return importlib.util.find_spec("playwright") is not None
+    except Exception:
+        return False
+
+
+def _is_private_host_fast(url: str) -> bool:
+    """Quick check used inside Playwright route interception to block SSRF to loopback/private/Tailnet."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except Exception:
+        return True
+    if parsed.scheme in ("data", "blob", "about"):
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return True
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or host.endswith(".local"):
+        return True
+    if host.startswith(("100.", "192.168.", "10.", "169.254.")):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return bool(ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast)
+    except ValueError:
+        return False
+
+
+def _tcp_reachable(url: str, timeout: float = 1.5) -> bool:
+    try:
+        p = urllib.parse.urlparse(url)
+        host = p.hostname
+        if not host:
+            return False
+        port = p.port or (443 if p.scheme == "https" else 80)
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _format_snapshot(snap: dict[str, Any]) -> str:
+    lines: list[str] = []
+    if snap.get("title"):
+        lines.append(f"# {snap['title']}")
+    lines.append(f"URL: {snap.get('url') or ''}")
+    elems = snap.get("elements") or []
+    if elems:
+        lines.append("\nInteractive elements (pass '#N' to click/type):")
+        for el in elems:
+            lbl = el.get("label") or "(unlabeled)"
+            extra = f" -> {el['href']}" if el.get("href") else ""
+            lines.append(f"  #{el['ref']} [{el['kind']}] {lbl}{extra}")
+    txt = str(snap.get("text") or "").strip()
+    if txt:
+        lines.append("\nVisible page text:\n" + txt)
+    return "\n".join(lines).strip()
+
+
+class LocalPlaywrightController:
+    """Dedicated-thread Playwright Chromium controller with isolated per-session contexts and idle auto-close."""
+
+    def __init__(self, *, idle_timeout: float = 300.0, viewport_w: int = 1280, viewport_h: int = 800) -> None:
+        self.idle_timeout = float(idle_timeout)
+        self.viewport = {"width": int(viewport_w), "height": int(viewport_h)}
+        self._q: queue.Queue[tuple[str, str, dict[str, Any], queue.Queue[dict[str, Any]]] | None] = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._start_lock = threading.Lock()
+        self._closed = False
+
+    def _ensure_worker(self) -> None:
+        with self._start_lock:
+            if self._closed:
+                raise RuntimeError("Browser controller has been closed.")
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._thread = threading.Thread(target=self._worker_loop, name="anima-playwright", daemon=True)
+            self._thread.start()
+
+    def execute(self, session_id: str, action: str, args: dict[str, Any]) -> dict[str, Any]:
+        if not playwright_available():
+            return {
+                "ok": False,
+                "error": "Playwright is not installed on this host (install with `pip install playwright && playwright install chromium`, or configure BROWSER_BRIDGE_URL).",
+            }
+        self._ensure_worker()
+        reply_q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
+        self._q.put((session_id or "default", action, dict(args or {}), reply_q))
+        try:
+            return reply_q.get(timeout=70.0)
+        except queue.Empty:
+            return {"ok": False, "error": "Browser action timed out after 70s."}
+
+    def close(self) -> None:
+        self._closed = True
+        if self._thread is not None and self._thread.is_alive():
+            self._q.put(None)
+            self._thread.join(timeout=5.0)
+        self._thread = None
+
+    def _worker_loop(self) -> None:
+        pw_cm = None
+        pw = None
+        browser = None
+        sessions: dict[str, tuple[Any, Any, float]] = {}  # session_id -> (context, page, last_used)
+
+        def _teardown_session(sid: str) -> None:
+            entry = sessions.pop(sid, None)
+            if entry is not None:
+                ctx, _page, _ts = entry
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
+
+        def _teardown_all() -> None:
+            nonlocal pw_cm, pw, browser
+            for sid in list(sessions.keys()):
+                _teardown_session(sid)
+            if browser is not None:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+                browser = None
+            if pw_cm is not None:
+                try:
+                    pw_cm.__exit__(None, None, None)
+                except Exception:
+                    pass
+                pw_cm = None
+                pw = None
+
+        def _ensure_page(sid: str) -> Any:
+            nonlocal pw_cm, pw, browser
+            if browser is None:
+                from playwright.sync_api import sync_playwright
+
+                pw_cm = sync_playwright()
+                pw = pw_cm.__enter__()
+                browser = pw.chromium.launch(
+                    headless=True,
+                    args=["--disable-dev-shm-usage", "--no-sandbox"],
+                )
+            if sid in sessions:
+                ctx, page, _ = sessions[sid]
+                sessions[sid] = (ctx, page, time.monotonic())
+                return page
+            ctx = browser.new_context(
+                viewport=self.viewport,
+                user_agent=(
+                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                ),
+                ignore_https_errors=False,
+            )
+
+            def _route_guard(route: Any) -> None:
+                req_url = str(route.request.url or "")
+                if _is_private_host_fast(req_url):
+                    route.abort("blockedbyclient")
+                else:
+                    route.continue_()
+
+            ctx.route("**/*", _route_guard)
+            page = ctx.new_page()
+            page.set_default_timeout(20_000)
+            sessions[sid] = (ctx, page, time.monotonic())
+            return page
+
+        def _inspect(page: Any) -> dict[str, Any]:
+            snap = page.evaluate(_DOM_INSPECT_JS)
+            return {
+                "ok": True,
+                "url": snap.get("url") or page.url,
+                "title": snap.get("title") or "",
+                "elements": snap.get("elements") or [],
+                "text": snap.get("text") or "",
+                "summary": _format_snapshot(snap),
+            }
+
+        def _resolve_locator(page: Any, target: str) -> Any:
+            raw = str(target or "").strip()
+            if not raw:
+                raise ValueError("Missing target selector or '#N' element reference.")
+            if raw.startswith("#") and raw[1:].isdigit():
+                return page.locator(f'[data-anima-ref="{raw[1:]}"]').first
+            if raw.isdigit():
+                return page.locator(f'[data-anima-ref="{raw}"]').first
+            try:
+                loc = page.locator(raw).first
+                if loc.count() > 0:
+                    return loc
+            except Exception:
+                pass
+            return page.get_by_text(raw, exact=False).first
+
+        try:
+            while True:
+                try:
+                    item = self._q.get(timeout=30.0)
+                except queue.Empty:
+                    now = time.monotonic()
+                    for sid, (_c, _p, ts) in list(sessions.items()):
+                        if now - ts > self.idle_timeout:
+                            _teardown_session(sid)
+                    if not sessions and browser is not None:
+                        _teardown_all()
+                    continue
+
+                if item is None:
+                    break
+                sid, action, args, reply_q = item
+                act = str(action or "").strip().lower()
+                try:
+                    if act == "close":
+                        _teardown_session(sid)
+                        if not sessions:
+                            _teardown_all()
+                        reply_q.put({"ok": True, "summary": "Browser session closed."})
+                        continue
+
+                    if act == "open":
+                        url = str(args.get("url") or "").strip()
+                        ok, reason = _is_public_url(url)
+                        if not ok:
+                            reply_q.put({"ok": False, "error": reason})
+                            continue
+                        page = _ensure_page(sid)
+                        page.goto(url, wait_until="domcontentloaded", timeout=25_000)
+                        try:
+                            page.wait_for_load_state("networkidle", timeout=4_000)
+                        except Exception:
+                            pass
+                        # Re-verify final URL after redirects
+                        ok_final, reason_final = _is_public_url(page.url)
+                        if not ok_final:
+                            _teardown_session(sid)
+                            reply_q.put({"ok": False, "error": f"Redirected to non-public URL: {reason_final}"})
+                            continue
+                        reply_q.put(_inspect(page))
+                        continue
+
+                    if sid not in sessions:
+                        reply_q.put({"ok": False, "error": "No page is open yet. Call browser(action='open', url='https://...') first."})
+                        continue
+                    page = _ensure_page(sid)
+
+                    if act == "snapshot":
+                        reply_q.put(_inspect(page))
+                    elif act == "screenshot":
+                        full_page = bool(args.get("full_page", False))
+                        raw = page.screenshot(type="jpeg", quality=78, full_page=full_page)
+                        b64 = base64.b64encode(raw).decode("ascii")
+                        reply_q.put({
+                            "ok": True,
+                            "url": page.url,
+                            "title": page.title(),
+                            "summary": f"Captured browser screenshot of '{page.title() or page.url}' ({len(raw)} bytes JPEG).",
+                            "image": {"mime_type": "image/jpeg", "data_b64": b64},
+                        })
+                    elif act == "click":
+                        loc = _resolve_locator(page, str(args.get("target") or args.get("selector") or ""))
+                        loc.click(timeout=10_000)
+                        try:
+                            page.wait_for_load_state("domcontentloaded", timeout=4_000)
+                        except Exception:
+                            pass
+                        reply_q.put(_inspect(page))
+                    elif act == "type":
+                        loc = _resolve_locator(page, str(args.get("target") or args.get("selector") or ""))
+                        text = str(args.get("text") or "")
+                        loc.fill(text, timeout=10_000)
+                        if bool(args.get("submit", False)):
+                            loc.press("Enter")
+                            try:
+                                page.wait_for_load_state("domcontentloaded", timeout=5_000)
+                            except Exception:
+                                pass
+                        reply_q.put(_inspect(page))
+                    elif act == "press":
+                        key = str(args.get("key") or "Enter").strip()
+                        page.keyboard.press(key)
+                        time.sleep(0.3)
+                        reply_q.put(_inspect(page))
+                    elif act == "scroll":
+                        direction = str(args.get("direction") or "down").strip().lower()
+                        amt = max(100, min(3000, int(args.get("amount") or 650)))
+                        delta = amt if direction != "up" else -amt
+                        page.mouse.wheel(0, delta)
+                        time.sleep(0.25)
+                        reply_q.put(_inspect(page))
+                    elif act == "back":
+                        page.go_back(wait_until="domcontentloaded", timeout=15_000)
+                        reply_q.put(_inspect(page))
+                    else:
+                        reply_q.put({
+                            "ok": False,
+                            "error": f"Unknown browser action '{act}'. Valid: open, snapshot, screenshot, click, type, press, scroll, back, close.",
+                        })
+                except Exception as exc:
+                    reply_q.put({"ok": False, "error": f"Browser action '{act}' failed: {exc}"})
+        finally:
+            _teardown_all()
+
+
+class RemoteBrowserClient:
+    """HTTP client talking to an authenticated `anima browser-bridge` over loopback/Tailscale/SSH tunnel."""
+
+    def __init__(self, base_url: str, token: str, *, timeout: float = 65.0) -> None:
+        self.base_url = base_url.strip().rstrip("/")
+        self.token = token.strip()
+        self.timeout = float(timeout)
+
+    def _opener(self) -> urllib.request.OpenerDirector:
+        handlers: list[Any] = []
+        parsed = urllib.parse.urlparse(self.base_url)
+        host = (parsed.hostname or "").lower()
+        if host in ("127.0.0.1", "localhost", "::1") or host.startswith(("100.", "192.168.", "10.")):
+            handlers.append(urllib.request.ProxyHandler({}))
+        if self.base_url.startswith("https://"):
+            handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+        return urllib.request.build_opener(*handlers)
+
+    def execute(self, session_id: str, action: str, args: dict[str, Any]) -> dict[str, Any]:
+        if not self.base_url:
+            return {"ok": False, "error": "Remote browser bridge URL is not configured."}
+        if not _tcp_reachable(self.base_url, timeout=1.5):
+            return {
+                "ok": False,
+                "offline": True,
+                "error": f"Remote browser bridge at {self.base_url} is unreachable.",
+            }
+        payload = json.dumps({"session_id": session_id, "action": action, "args": args}, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        req = urllib.request.Request(f"{self.base_url}/action", data=payload, headers=headers, method="POST")
+        try:
+            with self._opener().open(req, timeout=self.timeout) as resp:
+                data = json.loads(resp.read(12_000_000).decode("utf-8", errors="replace"))
+                if isinstance(data, dict):
+                    data.setdefault("remote", True)
+                    return data
+                return {"ok": False, "error": "Invalid response from browser bridge."}
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read(1024).decode("utf-8", errors="replace").strip()
+            except Exception:
+                pass
+            return {"ok": False, "error": f"Browser bridge HTTP {exc.code}: {detail or exc.reason}"}
+        except Exception as exc:
+            return {"ok": False, "error": f"Browser bridge error: {exc}"}
+
+
+class BrowserManager:
+    """Facade selecting either remote `anima browser-bridge` or local Playwright automatically."""
+
+    def __init__(self, config: Any) -> None:
+        self.config = config
+        self._local: LocalPlaywrightController | None = None
+
+    def available(self) -> bool:
+        if self.config.get_browser_bridge_url():
+            return True
+        return playwright_available()
+
+    def execute(self, session_id: str, action: str, args: dict[str, Any]) -> dict[str, Any]:
+        remote_url = self.config.get_browser_bridge_url()
+        if remote_url:
+            return RemoteBrowserClient(remote_url, self.config.get_browser_bridge_token()).execute(session_id, action, args)
+        if self._local is None:
+            self._local = LocalPlaywrightController()
+        return self._local.execute(session_id, action, args)
+
+    def close(self) -> None:
+        if self._local is not None:
+            self._local.close()
+            self._local = None
+
+
+def create_browser_bridge_server(
+    controller: LocalPlaywrightController,
+    *,
+    token: str,
+    host: str = "127.0.0.1",
+    port: int = 8426,
+) -> ThreadingHTTPServer:
+    """Create a token-authenticated local HTTP bridge exposing isolated headless Chromium sessions."""
+    expected_token = token.strip()
+    if not expected_token:
+        raise ValueError("Browser bridge requires a non-empty bearer token.")
+
+    class BridgeHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, data: dict[str, Any], status: int = 200) -> None:
+            raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _authorized(self) -> bool:
+            auth = str(self.headers.get("Authorization") or "")
+            if not auth.startswith("Bearer "):
+                return False
+            supplied = auth[len("Bearer "):].strip()
+            return hmac.compare_digest(supplied, expected_token)
+
+        def do_GET(self) -> None:
+            if not self._authorized():
+                self._send_json({"ok": False, "error": "Unauthorized"}, 401)
+                return
+            if self.path == "/health":
+                self._send_json({
+                    "ok": True,
+                    "playwright_installed": playwright_available(),
+                })
+                return
+            self._send_json({"ok": False, "error": "Not found"}, 404)
+
+        def do_POST(self) -> None:
+            if not self._authorized():
+                self._send_json({"ok": False, "error": "Unauthorized"}, 401)
+                return
+            if self.path != "/action":
+                self._send_json({"ok": False, "error": "Not found"}, 404)
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0 or length > 2_000_000:
+                self._send_json({"ok": False, "error": "Invalid payload size"}, 400)
+                return
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                self._send_json({"ok": False, "error": "Invalid JSON"}, 400)
+                return
+            session_id = str(body.get("session_id") or "default").strip()[:80]
+            action = str(body.get("action") or "").strip()
+            args = body.get("args") if isinstance(body.get("args"), dict) else {}
+            if not action:
+                self._send_json({"ok": False, "error": "Missing action"}, 400)
+                return
+            res = controller.execute(session_id, action, args)
+            self._send_json(res, 200 if res.get("ok") else 400)
+
+    return ThreadingHTTPServer((host, port), BridgeHandler)

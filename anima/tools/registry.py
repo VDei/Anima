@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import socket
 from dataclasses import dataclass
 from typing import Any, Callable
 
 from ..core.being import BeingRoom, create_being_record, update_being_identity
 from ..memory.recall import MemoryEngine
 from ..store import Store, utc_now
+from .browser import BrowserManager, playwright_available
 from .computer import ComputerController
 from .feeds import FeedManager
 from .output_buffer import OFFLOAD_TOOLS, OutputBuffer
@@ -27,6 +29,7 @@ class ToolContext:
     animals: Any = None
     feeds: FeedManager | None = None
     computer: ComputerController | None = None
+    browser: BrowserManager | None = None
     creator_sent_voice: bool = False
     on_event: Callable[[str, dict[str, Any]], None] | None = None
     sleep_requested: dict[str, Any] | None = None
@@ -154,6 +157,34 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "parameters": _schema(
             {"url": {"type": "string", "description": "Full http:// or https:// URL."}},
             required=["url"],
+        ),
+    },
+    {
+        "name": "browser",
+        "description": (
+            "Interactive headless Chromium browser for JavaScript sites, archives, forms, and visual inspection. "
+            "Actions: 'open' (load URL, returns numbered '#N' elements + text), 'snapshot' (re-read current page), "
+            "'screenshot' (attach visual screenshot to your next turn), 'click' (click '#N', selector, or text), "
+            "'type' (fill '#N' or selector, optionally submit=true), 'press' (keyboard key), "
+            "'scroll' (direction='down'|'up', amount), 'back', 'close'."
+        ),
+        "parameters": _schema(
+            {
+                "action": {
+                    "type": "string",
+                    "enum": ["open", "snapshot", "screenshot", "click", "type", "press", "scroll", "back", "close"],
+                    "description": "Browser action to perform.",
+                },
+                "url": {"type": "string", "description": "Public http:// or https:// URL (for 'open')."},
+                "target": {"type": "string", "description": "Element reference like '#3', CSS selector, or visible text (for 'click' / 'type')."},
+                "text": {"type": "string", "description": "Text to type (for 'type')."},
+                "submit": {"type": "boolean", "description": "Press Enter after typing (for 'type', default false)."},
+                "key": {"type": "string", "description": "Key name like 'Enter', 'Escape', 'PageDown' (for 'press')."},
+                "direction": {"type": "string", "enum": ["down", "up"], "description": "Scroll direction (for 'scroll')."},
+                "amount": {"type": "integer", "description": "Pixels to scroll (for 'scroll', default 650)."},
+                "full_page": {"type": "boolean", "description": "Capture full scrollable page (for 'screenshot', default false)."},
+            },
+            required=["action"],
         ),
     },
     {
@@ -315,9 +346,13 @@ def available_tools(config: Any) -> list[dict[str, Any]]:
     web_on = bool(getattr(config, "web_enabled", True))
     server_on = bool(getattr(config, "server_mode", False))
     cu_mode = str(getattr(config, "computer_use_mode", "ask") or "ask").lower()
+    has_bridge = bool(config.get_browser_bridge_url()) if hasattr(config, "get_browser_bridge_url") else False
+    browser_on = web_on and (has_bridge or playwright_available())
     out: list[dict[str, Any]] = []
     for t in TOOL_SCHEMAS:
         if t["name"] in ("web_search", "read_page", "feeds") and not web_on:
+            continue
+        if t["name"] == "browser" and not browser_on:
             continue
         if t["name"] in ("run_shell", "self_code") and not server_on:
             continue
@@ -513,6 +548,24 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 return f"Page error: {res.get('error')}"
             head = f"# {res['title']}\nURL: {res['url']}\n\n" if res.get("title") else f"URL: {res['url']}\n\n"
             return head + res["text"]
+
+        if name == "browser":
+            if not ctx.config.web_enabled:
+                return "Web access is currently disabled in config."
+            bm = ctx.browser or BrowserManager(ctx.config)
+            act = str(args.get("action") or "").strip().lower()
+            session_id = f"{socket.gethostname()}:{ctx.being_id}"
+            res = bm.execute(session_id, act, args)
+            if not res.get("ok"):
+                return f"Browser error: {res.get('error')}"
+            if res.get("image") and isinstance(res["image"], dict):
+                if ctx.pending_images is None:
+                    ctx.pending_images = []
+                ctx.pending_images.append({
+                    "mime_type": str(res["image"].get("mime_type") or "image/jpeg"),
+                    "data_b64": str(res["image"].get("data_b64") or ""),
+                })
+            return str(res.get("summary") or "Done.")
 
         if name == "feeds":
             if not ctx.config.web_enabled:

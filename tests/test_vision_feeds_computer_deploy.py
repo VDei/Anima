@@ -383,3 +383,85 @@ def test_web_search_searxng_tavily_and_fallback(tmp_path: Path, monkeypatch):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_browser_bridge_auth_isolation_ssrf_and_screenshot(tmp_path: Path):
+    import threading
+    from anima.tools.browser import (
+        RemoteBrowserClient,
+        _is_private_host_fast,
+        create_browser_bridge_server,
+    )
+    from anima.tools.registry import ToolContext, available_tools, execute_tool
+
+    # 1. SSRF route guard blocks loopback, Tailnet, LAN, file://, javascript://; allows public HTTPS
+    assert _is_private_host_fast("http://127.0.0.1:8880/search") is True
+    assert _is_private_host_fast("http://100.100.88.62:8880/search") is True
+    assert _is_private_host_fast("http://192.168.0.1/") is True
+    assert _is_private_host_fast("file:///etc/passwd") is True
+    assert _is_private_host_fast("https://example.org/docs") is False
+
+    # 2. Authenticated browser bridge routes actions with per-session isolation and attaches screenshots
+    seen_calls: list[tuple[str, str, dict]] = []
+
+    class FakeController:
+        def execute(self, session_id: str, action: str, args: dict):
+            seen_calls.append((session_id, action, args))
+            if action == "open":
+                return {"ok": True, "summary": f"# Example\nURL: {args.get('url')}\n  #1 [link] Docs"}
+            if action == "screenshot":
+                return {
+                    "ok": True,
+                    "summary": "Captured browser screenshot.",
+                    "image": {"mime_type": "image/jpeg", "data_b64": TINY_PNG_B64},
+                }
+            return {"ok": True, "summary": f"Ran {action}"}
+
+    secret = "browser-bridge-secret-token-123"
+    srv = create_browser_bridge_server(FakeController(), token=secret, host="127.0.0.1", port=0)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        # Wrong token rejected with 401
+        bad = RemoteBrowserClient(f"http://127.0.0.1:{port}", "wrong").execute("s1", "open", {"url": "https://example.org"})
+        assert bad["ok"] is False and "401" in bad["error"]
+
+        # Unreachable bridge fails fast with offline=True
+        off = RemoteBrowserClient("http://127.0.0.1:1", secret).execute("s1", "open", {"url": "https://example.org"})
+        assert off["ok"] is False and off.get("offline") is True
+
+        # Tool visibility & execution through World + ToolContext
+        cfg = Config(
+            home=tmp_path,
+            browser_bridge_url=f"http://127.0.0.1:{port}",
+            browser_bridge_token=secret,
+        )
+        tool_names = [tdef["name"] for tdef in available_tools(cfg)]
+        assert "browser" in tool_names
+
+        w = World(cfg)
+        try:
+            b = w.ensure_initialized()
+            ctx = ToolContext(
+                store=w.store,
+                memory=w.memory,
+                being_id=b["id"],
+                episode_id=1,
+                rooms_dir=cfg.rooms_dir,
+                config=cfg,
+                browser=w.browser,
+            )
+            out1 = execute_tool(ctx, "browser", {"action": "open", "url": "https://example.org"})
+            assert "https://example.org" in out1 and "#1 [link] Docs" in out1
+
+            out2 = execute_tool(ctx, "browser", {"action": "screenshot"})
+            assert "screenshot" in out2.lower()
+            assert ctx.pending_images and ctx.pending_images[0]["data_b64"] == TINY_PNG_B64
+            assert len(seen_calls) == 2
+            assert seen_calls[0][0].endswith(f":{b['id']}")
+        finally:
+            w.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
