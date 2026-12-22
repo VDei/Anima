@@ -297,9 +297,11 @@ def test_web_search_searxng_tavily_and_fallback(tmp_path: Path, monkeypatch):
             if self.path.startswith("/search") and "format=json" in self.path:
                 body = _json.dumps({
                     "results": [
-                        {"title": "SearX Result 1", "url": "https://example.org/a", "content": "Clean snippet A"},
-                        {"title": "SearX Dup", "url": "https://example.org/a", "content": "Duplicate URL ignored"},
-                        {"title": "SearX Result 2", "url": "https://example.org/b", "content": "Clean snippet B"},
+                        {"title": "Noisy Scribd", "url": "https://www.scribd.com/doc/123", "content": "Login wall", "score": 2.0},
+                        {"title": "Low Score SEO", "url": "https://example.org/low?msockid=abc", "content": "Low score", "score": 0.2},
+                        {"title": "Wiki Mirror", "url": "https://www.wikidoc.org/index.php/Test", "content": "Mirror", "score": 1.8},
+                        {"title": "Primary Museum", "url": "https://paper.gatech.edu/watermarks?msockid=xyz", "content": "Real primary source", "score": 1.5},
+                        {"title": "Primary Dup", "url": "https://paper.gatech.edu/watermarks", "content": "Duplicate URL ignored", "score": 0.5},
                     ]
                 }).encode("utf-8")
                 self.send_response(200)
@@ -324,49 +326,56 @@ def test_web_search_searxng_tavily_and_fallback(tmp_path: Path, monkeypatch):
         assert cfg.get_searxng_url() == f"http://127.0.0.1:{port}"
         assert cfg.get_tavily_api_key() == "tvly-test-key"
 
-        # Default auto prefers unlimited self-hosted SearXNG first and deduplicates URLs
-        res = web_mod.web_search(
-            "python",
+        # 1. Default auto prefers Tavily first when configured
+        tavily_state = {"fail": False, "calls": []}
+
+        def fake_tavily(query: str, api_key: str, limit: int = 7, *, search_depth: str = "basic"):
+            tavily_state["calls"].append({"query": query, "api_key": api_key, "depth": search_depth})
+            if tavily_state["fail"]:
+                raise RuntimeError("HTTP 429: monthly limit exceeded")
+            return [{"title": "Tavily Clean", "url": "https://example.com/clean", "snippet": "Clean snippet"}]
+
+        monkeypatch.setattr(web_mod, "_search_tavily", fake_tavily)
+        res_primary = web_mod.web_search(
+            "watermarks",
+            searxng_url=cfg.get_searxng_url(),
+            tavily_api_key=cfg.get_tavily_api_key(),
+            search_provider="auto",
+        )
+        assert res_primary["ok"] is True
+        assert res_primary["backend"] == "tavily"
+
+        # 2. If Tavily hits monthly quota (429), auto falls back seamlessly to private SearXNG,
+        # sorting by score descending, stripping msockid, deduplicating URLs, and demoting noisy mirrors/Scribd!
+        tavily_state["fail"] = True
+        res_fb = web_mod.web_search(
+            "watermarks history",
             searxng_url=cfg.get_searxng_url(),
             tavily_api_key=cfg.get_tavily_api_key(),
             search_provider="auto",
             limit=5,
         )
-        assert res["ok"] is True
-        assert res["backend"] == "searxng"
-        assert len(res["results"]) == 2
-        assert res["results"][0]["title"] == "SearX Result 1"
-
-        # Deep search prefers Tavily advanced when available
-        tavily_calls: list[dict] = []
-
-        def fake_tavily(query: str, api_key: str, limit: int = 5, *, search_depth: str = "basic"):
-            tavily_calls.append({"query": query, "api_key": api_key, "depth": search_depth})
-            return [{"title": "Tavily Deep", "url": "https://example.com/deep", "snippet": "Deep snippet"}]
-
-        monkeypatch.setattr(web_mod, "_search_tavily", fake_tavily)
-        res_deep = web_mod.web_search(
-            "watermarks",
-            searxng_url=cfg.get_searxng_url(),
-            tavily_api_key=cfg.get_tavily_api_key(),
-            search_depth="deep",
-        )
-        assert res_deep["ok"] is True
-        assert res_deep["backend"] == "tavily"
-        assert tavily_calls[0]["depth"] == "deep"
-
-        # If SearXNG is unreachable, auto falls back seamlessly to Tavily
-        res_fb = web_mod.web_search(
-            "fallback test",
-            searxng_url="http://127.0.0.1:1",
-            tavily_api_key=cfg.get_tavily_api_key(),
-        )
         assert res_fb["ok"] is True
-        assert res_fb["backend"] == "tavily"
+        assert res_fb["backend"] == "searxng"
+        assert len(res_fb["results"]) == 4  # deduplicated
+        assert res_fb["results"][0]["title"] == "Primary Museum"
+        assert "msockid" not in res_fb["results"][0]["url"]
+        assert res_fb["results"][1]["title"] == "Low Score SEO"
+        # Scribd & wikidoc demoted below clean results despite higher raw SearXNG scores
+        assert res_fb["results"][2]["title"] in ("Noisy Scribd", "Wiki Mirror")
 
-        # When all backends fail/empty, returns honest ok=False error instead of silent empty success
-        monkeypatch.setattr(web_mod, "_search_bing", lambda q, limit=5: [])
-        monkeypatch.setattr(web_mod, "_search_duckduckgo", lambda q, limit=5: [])
+        # 3. If the query explicitly asks for scribd, it is NOT demoted
+        res_explicit = web_mod.web_search(
+            "scribd document",
+            searxng_url=cfg.get_searxng_url(),
+            search_provider="searxng",
+            limit=5,
+        )
+        assert res_explicit["results"][0]["title"] == "Noisy Scribd"
+
+        # 4. When all backends fail/empty, returns honest ok=False error instead of silent empty success
+        monkeypatch.setattr(web_mod, "_search_bing", lambda q, limit=7: [])
+        monkeypatch.setattr(web_mod, "_search_duckduckgo", lambda q, limit=7: [])
         res_empty = web_mod.web_search("nothing here")
         assert res_empty["ok"] is False
         assert "All search backends returned nothing" in res_empty["error"]

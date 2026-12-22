@@ -135,7 +135,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "web_search",
-        "description": "Search the public web for information, articles, or primary sources (uses private SearXNG meta-search + Tavily / Bing fallback).",
+        "description": "Search the public web for information, articles, or primary sources (uses Tavily AI Search with private SearXNG / Bing automatic backup).",
         "parameters": _schema(
             {
                 "query": {"type": "string", "description": "Search query."},

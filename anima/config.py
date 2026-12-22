@@ -163,7 +163,7 @@ class Config:
     embedding_model: str = ""        # e.g. ollama:bge-m3 | ollama:nomic-embed-text | gemini:text-embedding-004 | openai:text-embedding-3-small
     lora_base_model: str = ""        # e.g. mlx-community/Qwen2.5-14B-Instruct-4bit
     lora_auto_monthly: bool = False
-    search_provider: str = "auto"    # auto (searxng -> tavily -> bing -> duckduckgo) | searxng | tavily | bing | duckduckgo
+    search_provider: str = "auto"    # auto (tavily -> searxng -> bing -> duckduckgo) | tavily | searxng | bing | duckduckgo
     searxng_url: str = ""            # optional private/Tailscale SearXNG base URL e.g. http://127.0.0.1:8880
     tavily_api_key: str = ""
     typesafe_api_key: str = ""

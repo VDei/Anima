@@ -198,7 +198,52 @@ def read_webpage(
     }
 
 
-def _search_searxng(query: str, base_url: str, limit: int = 5) -> list[dict[str, str]]:
+_NOISY_HOST_MARKERS = (
+    "scribd.com",
+    "facebook.com",
+    "pinterest.",
+    "instagram.com",
+    "tiktok.com",
+    "wikidoc.org",
+    "alchetron.com",
+    "studocu.com",
+    "coursehero.com",
+    "chegg.com",
+    "quora.com",
+)
+_TRACKING_PARAMS = {"msockid", "fbclid", "gclid", "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content"}
+
+
+def _clean_result_url(url: str) -> str:
+    try:
+        parsed = urllib.parse.urlparse(url)
+        if not parsed.query:
+            return url
+        pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        filtered = [(k, v) for k, v in pairs if k.lower() not in _TRACKING_PARAMS]
+        if len(filtered) == len(pairs):
+            return url
+        return urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(filtered)))
+    except Exception:
+        return url
+
+
+def _is_noisy_host(url: str, query: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if not host:
+        return False
+    q_low = query.lower()
+    for marker in _NOISY_HOST_MARKERS:
+        if marker in host:
+            # Never demote if the being explicitly asked for that site/domain
+            token = marker.split(".")[0]
+            if token in q_low:
+                return False
+            return True
+    return False
+
+
+def _search_searxng(query: str, base_url: str, limit: int = 7) -> list[dict[str, str]]:
     base = base_url.strip().rstrip("/")
     if not base:
         return []
@@ -211,21 +256,25 @@ def _search_searxng(query: str, base_url: str, limit: int = 5) -> list[dict[str,
     )
     with _http_opener(url).open(req, timeout=15.0) as resp:
         data = json.loads(resp.read(1_000_000).decode("utf-8", errors="replace"))
-    out: list[dict[str, str]] = []
+    ranked: list[tuple[int, float, int, dict[str, str]]] = []
     seen: set[str] = set()
-    for item in data.get("results") or []:
+    for idx, item in enumerate(data.get("results") or []):
         if not isinstance(item, dict):
             continue
-        link = str(item.get("url") or "").strip()
+        link = _clean_result_url(str(item.get("url") or "").strip())
         title = str(item.get("title") or "").strip()
         snippet = str(item.get("content") or item.get("snippet") or "").strip()
         if not title or not link.startswith(("http://", "https://")) or link in seen:
             continue
         seen.add(link)
-        out.append({"title": title, "url": link, "snippet": snippet[:400]})
-        if len(out) >= limit:
-            break
-    return out
+        try:
+            score = float(item.get("score") or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        noisy = 1 if _is_noisy_host(link, query) else 0
+        ranked.append((noisy, -score, idx, {"title": title, "url": link, "snippet": snippet[:400]}))
+    ranked.sort(key=lambda row: (row[0], row[1], row[2]))
+    return [row[3] for row in ranked[:limit]]
 
 
 def _search_tavily(query: str, api_key: str, limit: int = 5, *, search_depth: str = "basic") -> list[dict[str, str]]:
@@ -350,17 +399,17 @@ def web_search(
     tavily_api_key: str = "",
     search_provider: str = "auto",
     search_depth: str = "basic",
-    limit: int = 5,
+    limit: int = 7,
 ) -> dict[str, Any]:
     q = query.strip()
     if not q:
         return {"ok": False, "error": "Search query cannot be empty", "results": []}
 
     available: dict[str, Any] = {}
-    if searxng_url.strip():
-        available["searxng"] = lambda: _search_searxng(q, searxng_url.strip(), limit=limit)
     if tavily_api_key.strip():
         available["tavily"] = lambda: _search_tavily(q, tavily_api_key.strip(), limit=limit, search_depth=search_depth)
+    if searxng_url.strip():
+        available["searxng"] = lambda: _search_searxng(q, searxng_url.strip(), limit=limit)
     available["bing"] = lambda: _search_bing(q, limit=limit)
     available["duckduckgo"] = lambda: _search_duckduckgo(q, limit=limit)
 
@@ -368,10 +417,10 @@ def web_search(
     if str(search_depth).lower() in ("advanced", "deep") and "tavily" in available:
         order = ["tavily", "searxng", "bing", "duckduckgo"]
     elif pref in available:
-        order = [pref, "searxng", "tavily", "bing", "duckduckgo"]
+        order = [pref, "tavily", "searxng", "bing", "duckduckgo"]
     else:
-        # Default cascade: free unlimited self-hosted SearXNG -> Tavily API -> Bing -> DuckDuckGo
-        order = ["searxng", "tavily", "bing", "duckduckgo"]
+        # Default cascade: Tavily AI Search (clean primary sources) -> private self-hosted SearXNG backup -> Bing -> DuckDuckGo
+        order = ["tavily", "searxng", "bing", "duckduckgo"]
 
     attempts = [(name, available[name]) for name in dict.fromkeys(order) if name in available]
     errors: list[str] = []
