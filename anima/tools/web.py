@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import html
 import ipaddress
 import json
@@ -15,8 +16,20 @@ from html.parser import HTMLParser
 from typing import Any
 
 USER_AGENT = "Anima/1.0 (+autonomous-being; local-reader)"
+BROWSER_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36"
 MAX_PAGE_BYTES = 1_500_000
 MAX_TEXT_CHARS = 16_000
+
+
+def _http_opener(url: str) -> urllib.request.OpenerDirector:
+    handlers: list[Any] = []
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host in ("127.0.0.1", "localhost", "::1") or host.startswith(("100.", "192.168.", "10.")):
+        handlers.append(urllib.request.ProxyHandler({}))
+    if url.startswith("https://"):
+        handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    return urllib.request.build_opener(*handlers)
 
 
 def _is_public_url(url: str) -> tuple[bool, str]:
@@ -94,31 +107,84 @@ class _HTMLTextExtractor(HTMLParser):
         return "\n".join(compact).strip()
 
 
-def read_webpage(url: str, *, timeout: float = 20.0, max_chars: int = MAX_TEXT_CHARS) -> dict[str, Any]:
+def _extract_tavily(url: str, api_key: str, *, timeout: float = 25.0) -> dict[str, Any] | None:
+    payload = json.dumps({"urls": [url]}).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.tavily.com/extract",
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": USER_AGENT,
+        },
+        method="POST",
+    )
+    with _http_opener("https://api.tavily.com/extract").open(req, timeout=timeout) as resp:
+        data = json.loads(resp.read(MAX_PAGE_BYTES).decode("utf-8", errors="replace"))
+    rows = data.get("results") or []
+    if not rows or not isinstance(rows[0], dict):
+        return None
+    raw_content = str(rows[0].get("raw_content") or "").strip()
+    if not raw_content:
+        return None
+    return {
+        "url": str(rows[0].get("url") or url),
+        "title": str(rows[0].get("title") or "").strip(),
+        "text": raw_content,
+    }
+
+
+def read_webpage(
+    url: str,
+    *,
+    timeout: float = 20.0,
+    max_chars: int = MAX_TEXT_CHARS,
+    tavily_api_key: str = "",
+) -> dict[str, Any]:
     ok, reason = _is_public_url(url)
     if not ok:
         return {"ok": False, "url": url, "error": reason}
 
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "text/html,text/plain;q=0.9,*/*;q=0.5"})
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": USER_AGENT, "Accept": "text/html,text/plain;q=0.9,*/*;q=0.5"},
+    )
     ctx = ssl.create_default_context()
+    fetch_err = ""
+    title = ""
+    text = ""
+    final_url = url
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
             ctype = (resp.headers.get("Content-Type") or "").lower()
             raw = resp.read(MAX_PAGE_BYTES)
             charset = resp.headers.get_content_charset() or "utf-8"
             final_url = resp.geturl()
+        decoded = raw.decode(charset, errors="replace")
+        if "html" in ctype or "<html" in decoded[:500].lower():
+            parser = _HTMLTextExtractor()
+            parser.feed(decoded)
+            text = parser.get_text()
+            title = re.sub(r"\s+", " ", parser.title).strip()
+        else:
+            text = decoded.strip()
     except Exception as exc:
-        return {"ok": False, "url": url, "error": f"Failed to fetch page: {exc}"}
+        fetch_err = f"Failed to fetch page: {exc}"
 
-    decoded = raw.decode(charset, errors="replace")
-    if "html" in ctype or "<html" in decoded[:500].lower():
-        parser = _HTMLTextExtractor()
-        parser.feed(decoded)
-        text = parser.get_text()
-        title = re.sub(r"\s+", " ", parser.title).strip()
-    else:
-        title = ""
-        text = decoded.strip()
+    # Fallback to Tavily Extract if direct fetch failed or returned an empty JS shell
+    if tavily_api_key and (fetch_err or len(text) < 80):
+        try:
+            extracted = _extract_tavily(url, tavily_api_key, timeout=max(timeout, 25.0))
+            if extracted and len(extracted["text"]) > len(text):
+                final_url = extracted["url"]
+                title = extracted["title"] or title
+                text = extracted["text"]
+                fetch_err = ""
+        except Exception:
+            pass
+
+    if fetch_err:
+        return {"ok": False, "url": url, "error": fetch_err}
 
     truncated = len(text) > max_chars
     if truncated:
@@ -132,27 +198,68 @@ def read_webpage(url: str, *, timeout: float = 20.0, max_chars: int = MAX_TEXT_C
     }
 
 
-def _search_tavily(query: str, api_key: str, limit: int = 5) -> list[dict[str, str]]:
+def _search_searxng(query: str, base_url: str, limit: int = 5) -> list[dict[str, str]]:
+    base = base_url.strip().rstrip("/")
+    if not base:
+        return []
+    encoded = urllib.parse.urlencode({"q": query, "format": "json"})
+    url = f"{base}/search?{encoded}"
+    req = urllib.request.Request(
+        url,
+        headers={"Accept": "application/json", "User-Agent": USER_AGENT},
+        method="GET",
+    )
+    with _http_opener(url).open(req, timeout=15.0) as resp:
+        data = json.loads(resp.read(1_000_000).decode("utf-8", errors="replace"))
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in data.get("results") or []:
+        if not isinstance(item, dict):
+            continue
+        link = str(item.get("url") or "").strip()
+        title = str(item.get("title") or "").strip()
+        snippet = str(item.get("content") or item.get("snippet") or "").strip()
+        if not title or not link.startswith(("http://", "https://")) or link in seen:
+            continue
+        seen.add(link)
+        out.append({"title": title, "url": link, "snippet": snippet[:400]})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _search_tavily(query: str, api_key: str, limit: int = 5, *, search_depth: str = "basic") -> list[dict[str, str]]:
+    depth = "advanced" if str(search_depth).lower() in ("advanced", "deep") else "basic"
     payload = json.dumps({
-        "api_key": api_key,
         "query": query,
         "max_results": limit,
-        "search_depth": "basic",
+        "search_depth": depth,
+        "include_answer": False,
     }).encode("utf-8")
     req = urllib.request.Request(
         "https://api.tavily.com/search",
         data=payload,
-        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": USER_AGENT,
+        },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=20.0, context=ssl.create_default_context()) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    with _http_opener("https://api.tavily.com/search").open(req, timeout=25.0) as resp:
+        data = json.loads(resp.read(1_000_000).decode("utf-8", errors="replace"))
     out: list[dict[str, str]] = []
     for item in data.get("results") or []:
+        if not isinstance(item, dict):
+            continue
+        link = str(item.get("url") or "").strip()
+        title = str(item.get("title") or "").strip()
+        if not title or not link.startswith(("http://", "https://")):
+            continue
         out.append({
-            "title": str(item.get("title") or "").strip(),
-            "url": str(item.get("url") or "").strip(),
-            "snippet": str(item.get("content") or "").strip()[:400],
+            "title": title,
+            "url": link,
+            "snippet": str(item.get("content") or "").strip()[:450],
         })
     return out[:limit]
 
@@ -163,15 +270,18 @@ def _search_duckduckgo(query: str, limit: int = 5) -> list[dict[str, str]]:
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36",
+            "User-Agent": BROWSER_UA,
             "Accept-Language": "en-US,en;q=0.9,uk;q=0.8",
         },
     )
     with urllib.request.urlopen(req, timeout=20.0, context=ssl.create_default_context()) as resp:
         body = resp.read(500_000).decode("utf-8", errors="replace")
 
+    # DDG answers bot challenges with HTTP 202 and an empty/challenge body
+    if "result__a" not in body:
+        return []
+
     results: list[dict[str, str]] = []
-    # Match result links and snippets from DDG HTML endpoint
     blocks = re.findall(r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', body, re.DOTALL)
     snippets = re.findall(r'class="result__snippet"[^>]*>(.*?)</(?:a|div|span)>', body, re.DOTALL)
 
@@ -190,15 +300,94 @@ def _search_duckduckgo(query: str, limit: int = 5) -> list[dict[str, str]]:
     return results
 
 
-def web_search(query: str, *, tavily_api_key: str = "", limit: int = 5) -> dict[str, Any]:
+def _decode_bing_redirect(href: str) -> str:
+    href = html.unescape(href)
+    qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+    u = (qs.get("u") or [""])[0]
+    if u.startswith("a1"):
+        u = u[2:]
+        u += "=" * (-len(u) % 4)
+        try:
+            return base64.urlsafe_b64decode(u).decode("utf-8", errors="replace")
+        except Exception:
+            return href
+    return href
+
+
+def _search_bing(query: str, limit: int = 5) -> list[dict[str, str]]:
+    encoded = urllib.parse.urlencode({"q": query, "setlang": "en-US", "mkt": "en-US", "count": max(limit, 10)})
+    url = f"https://www.bing.com/search?{encoded}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": BROWSER_UA,
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20.0, context=ssl.create_default_context()) as resp:
+        body = resp.read(1_000_000).decode("utf-8", errors="replace")
+
+    results: list[dict[str, str]] = []
+    for block in re.findall(r'<li class="b_algo".*?</li>', body, re.DOTALL):
+        m = re.search(r'<h2[^>]*><a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', block, re.DOTALL)
+        if not m:
+            continue
+        link = _decode_bing_redirect(m.group(1))
+        title = re.sub(r"<[^>]+>", "", html.unescape(m.group(2))).strip()
+        sn = re.search(r"<p[^>]*>(.*?)</p>", block, re.DOTALL)
+        snippet = re.sub(r"<[^>]+>", "", html.unescape(sn.group(1))).strip() if sn else ""
+        if title and link.startswith(("http://", "https://")):
+            results.append({"title": title, "url": link, "snippet": snippet[:350]})
+        if len(results) >= limit:
+            break
+    return results
+
+
+def web_search(
+    query: str,
+    *,
+    searxng_url: str = "",
+    tavily_api_key: str = "",
+    search_provider: str = "auto",
+    search_depth: str = "basic",
+    limit: int = 5,
+) -> dict[str, Any]:
     q = query.strip()
     if not q:
         return {"ok": False, "error": "Search query cannot be empty", "results": []}
-    try:
-        if tavily_api_key:
-            results = _search_tavily(q, tavily_api_key, limit=limit)
-        else:
-            results = _search_duckduckgo(q, limit=limit)
-        return {"ok": True, "query": q, "results": results}
-    except Exception as exc:
-        return {"ok": False, "query": q, "error": f"Web search failed: {exc}", "results": []}
+
+    available: dict[str, Any] = {}
+    if searxng_url.strip():
+        available["searxng"] = lambda: _search_searxng(q, searxng_url.strip(), limit=limit)
+    if tavily_api_key.strip():
+        available["tavily"] = lambda: _search_tavily(q, tavily_api_key.strip(), limit=limit, search_depth=search_depth)
+    available["bing"] = lambda: _search_bing(q, limit=limit)
+    available["duckduckgo"] = lambda: _search_duckduckgo(q, limit=limit)
+
+    pref = str(search_provider or "auto").strip().lower()
+    if str(search_depth).lower() in ("advanced", "deep") and "tavily" in available:
+        order = ["tavily", "searxng", "bing", "duckduckgo"]
+    elif pref in available:
+        order = [pref, "searxng", "tavily", "bing", "duckduckgo"]
+    else:
+        # Default cascade: free unlimited self-hosted SearXNG -> Tavily API -> Bing -> DuckDuckGo
+        order = ["searxng", "tavily", "bing", "duckduckgo"]
+
+    attempts = [(name, available[name]) for name in dict.fromkeys(order) if name in available]
+    errors: list[str] = []
+    for name, fn in attempts:
+        try:
+            results = fn()
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+            continue
+        if results:
+            return {"ok": True, "query": q, "results": results, "backend": name}
+        errors.append(f"{name}: no results")
+
+    return {
+        "ok": False,
+        "query": q,
+        "error": "All search backends returned nothing: " + "; ".join(errors),
+        "results": [],
+    }

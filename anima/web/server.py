@@ -381,6 +381,12 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 if "lora_auto_monthly" in data:
                     world.config.lora_auto_monthly = bool(data["lora_auto_monthly"])
                     changed = True
+                if isinstance(data.get("search_provider"), str) and data["search_provider"].strip():
+                    world.config.search_provider = data["search_provider"].strip().lower()
+                    changed = True
+                if isinstance(data.get("searxng_url"), str):
+                    world.config.searxng_url = data["searxng_url"].strip()
+                    changed = True
                 if isinstance(data.get("tavily_api_key"), str):
                     world.config.tavily_api_key = data["tavily_api_key"].strip()
                     changed = True

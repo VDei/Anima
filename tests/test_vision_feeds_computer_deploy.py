@@ -280,3 +280,96 @@ def test_service_installer_dry_run_and_lora_validation(tmp_path: Path):
     assert lora_res["ok"] is False
     assert "base_model" in lora_res["error"]
     w.close()
+
+
+def test_web_search_searxng_tavily_and_fallback(tmp_path: Path, monkeypatch):
+    import json as _json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import anima.tools.web as web_mod
+
+    # 1. Local mock SearXNG JSON endpoint
+    class MockSearXNG(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def do_GET(self):
+            if self.path.startswith("/search") and "format=json" in self.path:
+                body = _json.dumps({
+                    "results": [
+                        {"title": "SearX Result 1", "url": "https://example.org/a", "content": "Clean snippet A"},
+                        {"title": "SearX Dup", "url": "https://example.org/a", "content": "Duplicate URL ignored"},
+                        {"title": "SearX Result 2", "url": "https://example.org/b", "content": "Clean snippet B"},
+                    ]
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = HTTPServer(("127.0.0.1", 0), MockSearXNG)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        # Config reads SEARXNG_URL and TAVILY_API_KEY from .env
+        (tmp_path / ".env").write_text(
+            f"SEARXNG_URL=http://127.0.0.1:{port}\nTAVILY_API_KEY=tvly-test-key\n",
+            encoding="utf-8",
+        )
+        cfg = Config(home=tmp_path)
+        assert cfg.get_searxng_url() == f"http://127.0.0.1:{port}"
+        assert cfg.get_tavily_api_key() == "tvly-test-key"
+
+        # Default auto prefers unlimited self-hosted SearXNG first and deduplicates URLs
+        res = web_mod.web_search(
+            "python",
+            searxng_url=cfg.get_searxng_url(),
+            tavily_api_key=cfg.get_tavily_api_key(),
+            search_provider="auto",
+            limit=5,
+        )
+        assert res["ok"] is True
+        assert res["backend"] == "searxng"
+        assert len(res["results"]) == 2
+        assert res["results"][0]["title"] == "SearX Result 1"
+
+        # Deep search prefers Tavily advanced when available
+        tavily_calls: list[dict] = []
+
+        def fake_tavily(query: str, api_key: str, limit: int = 5, *, search_depth: str = "basic"):
+            tavily_calls.append({"query": query, "api_key": api_key, "depth": search_depth})
+            return [{"title": "Tavily Deep", "url": "https://example.com/deep", "snippet": "Deep snippet"}]
+
+        monkeypatch.setattr(web_mod, "_search_tavily", fake_tavily)
+        res_deep = web_mod.web_search(
+            "watermarks",
+            searxng_url=cfg.get_searxng_url(),
+            tavily_api_key=cfg.get_tavily_api_key(),
+            search_depth="deep",
+        )
+        assert res_deep["ok"] is True
+        assert res_deep["backend"] == "tavily"
+        assert tavily_calls[0]["depth"] == "deep"
+
+        # If SearXNG is unreachable, auto falls back seamlessly to Tavily
+        res_fb = web_mod.web_search(
+            "fallback test",
+            searxng_url="http://127.0.0.1:1",
+            tavily_api_key=cfg.get_tavily_api_key(),
+        )
+        assert res_fb["ok"] is True
+        assert res_fb["backend"] == "tavily"
+
+        # When all backends fail/empty, returns honest ok=False error instead of silent empty success
+        monkeypatch.setattr(web_mod, "_search_bing", lambda q, limit=5: [])
+        monkeypatch.setattr(web_mod, "_search_duckduckgo", lambda q, limit=5: [])
+        res_empty = web_mod.web_search("nothing here")
+        assert res_empty["ok"] is False
+        assert "All search backends returned nothing" in res_empty["error"]
+    finally:
+        srv.shutdown()
+        srv.server_close()

@@ -163,7 +163,8 @@ class Config:
     embedding_model: str = ""        # e.g. ollama:bge-m3 | ollama:nomic-embed-text | gemini:text-embedding-004 | openai:text-embedding-3-small
     lora_base_model: str = ""        # e.g. mlx-community/Qwen2.5-14B-Instruct-4bit
     lora_auto_monthly: bool = False
-    search_provider: str = "duckduckgo"
+    search_provider: str = "auto"    # auto (searxng -> tavily -> bing -> duckduckgo) | searxng | tavily | bing | duckduckgo
+    searxng_url: str = ""            # optional private/Tailscale SearXNG base URL e.g. http://127.0.0.1:8880
     tavily_api_key: str = ""
     typesafe_api_key: str = ""
     google_tts_api_key: str = ""
@@ -280,6 +281,18 @@ class Config:
             return self.computer_use_token.strip()
         return self._lookup_env_or_dotenv("COMPUTER_USE_TOKEN")
 
+    def get_tavily_api_key(self) -> str:
+        if self.tavily_api_key.strip():
+            return self.tavily_api_key.strip()
+        if self.api_keys.get("tavily"):
+            return str(self.api_keys["tavily"]).strip()
+        return self._lookup_env_or_dotenv("TAVILY_API_KEY")
+
+    def get_searxng_url(self) -> str:
+        if self.searxng_url.strip():
+            return self.searxng_url.strip().rstrip("/")
+        return self._lookup_env_or_dotenv("SEARXNG_URL").rstrip("/")
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "default_model": self.default_model,
@@ -306,6 +319,7 @@ class Config:
             "lora_base_model": self.lora_base_model,
             "lora_auto_monthly": self.lora_auto_monthly,
             "search_provider": self.search_provider,
+            "searxng_url": self.searxng_url,
             "tavily_api_key": self.tavily_api_key,
             "typesafe_api_key": self.typesafe_api_key,
             "google_tts_api_key": self.google_tts_api_key,
@@ -344,7 +358,7 @@ class Config:
                     "web_enabled", "server_mode", "computer_use_mode", "computer_use_backend",
                     "computer_use_remote_url", "computer_use_token", "self_repo_path",
                     "embedding_model", "lora_base_model", "lora_auto_monthly", "search_provider",
-                    "tavily_api_key", "typesafe_api_key",
+                    "searxng_url", "tavily_api_key", "typesafe_api_key",
                     "google_tts_api_key", "google_tts_api_key_2", "tts_voice", "tts_voice_mode", "tts_monthly_char_cap_per_key",
                     "telegram_bot_token", "telegram_chat_id",
                 ):

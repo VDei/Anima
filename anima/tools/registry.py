@@ -135,9 +135,16 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "web_search",
-        "description": "Search the public web for information, articles, or primary sources.",
+        "description": "Search the public web for information, articles, or primary sources (uses private SearXNG meta-search + Tavily / Bing fallback).",
         "parameters": _schema(
-            {"query": {"type": "string", "description": "Search query."}},
+            {
+                "query": {"type": "string", "description": "Search query."},
+                "depth": {
+                    "type": "string",
+                    "enum": ["basic", "deep"],
+                    "description": "Use 'basic' for normal search (default) or 'deep' for Tavily advanced extraction when you need richer snippets.",
+                },
+            },
             required=["query"],
         ),
     },
@@ -483,18 +490,25 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
         if name == "web_search":
             if not ctx.config.web_enabled:
                 return "Web access is currently disabled in config."
-            res = web_search(str(args.get("query") or ""), tavily_api_key=ctx.config.tavily_api_key)
+            res = web_search(
+                str(args.get("query") or ""),
+                searxng_url=ctx.config.get_searxng_url(),
+                tavily_api_key=ctx.config.get_tavily_api_key(),
+                search_provider=ctx.config.search_provider,
+                search_depth=str(args.get("depth") or "basic"),
+            )
             if not res["ok"]:
                 return f"Search error: {res.get('error')}"
             items = res["results"]
             if not items:
                 return "No web search results found."
-            return "\n\n".join(f"**{it['title']}**\n{it['url']}\n{it['snippet']}" for it in items)
+            header = f"[via {res.get('backend', 'web')}]\n\n"
+            return header + "\n\n".join(f"**{it['title']}**\n{it['url']}\n{it['snippet']}" for it in items)
 
         if name == "read_page":
             if not ctx.config.web_enabled:
                 return "Web access is currently disabled in config."
-            res = read_webpage(str(args.get("url") or ""))
+            res = read_webpage(str(args.get("url") or ""), tavily_api_key=ctx.config.get_tavily_api_key())
             if not res["ok"]:
                 return f"Page error: {res.get('error')}"
             head = f"# {res['title']}\nURL: {res['url']}\n\n" if res.get("title") else f"URL: {res['url']}\n\n"
