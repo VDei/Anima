@@ -575,6 +575,7 @@
               {},
               el("span", { class: "badge", text: m.kind }),
               el("span", { class: "badge", text: `★ ${m.importance}` }),
+              m.superseded_by ? el("span", { class: "badge", text: `superseded → #${m.superseded_by}` }) : null,
               el("span", { class: "muted", text: m.created_at.slice(0, 16).replace("T", " ") }),
             ),
             el("p", { class: "card-text", text: m.content }),

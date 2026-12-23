@@ -481,7 +481,7 @@ class World:
             "SELECT * FROM mental_models WHERE being_id = ? ORDER BY updated_at DESC LIMIT 20",
             (bid,),
         )
-        memories = self.memory.recent_memories(bid, limit=40)
+        memories = self.memory.recent_memories(bid, limit=40, include_superseded=True)
         episodes = self.store.query(
             "SELECT id, trigger, status, started_at, ended_at, model, steps, summary, mood, intention, consolidated, messages "
             "FROM episodes WHERE being_id = ? ORDER BY id DESC LIMIT 20",

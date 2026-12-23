@@ -103,7 +103,8 @@ CREATE TABLE IF NOT EXISTS memories (
     created_at TEXT NOT NULL,
     last_accessed TEXT NOT NULL,
     access_count INTEGER NOT NULL DEFAULT 0,
-    archived INTEGER NOT NULL DEFAULT 0
+    archived INTEGER NOT NULL DEFAULT 0,
+    superseded_by INTEGER REFERENCES memories(id)
 );
 CREATE INDEX IF NOT EXISTS idx_memories_being ON memories(being_id, archived, id DESC);
 
@@ -426,6 +427,9 @@ class Store:
             mmcols = {row["name"] for row in self.conn.execute("PRAGMA table_info(mental_models)").fetchall()}
             if "caveat" not in mmcols:
                 self.conn.execute("ALTER TABLE mental_models ADD COLUMN caveat TEXT NOT NULL DEFAULT ''")
+            mem_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(memories)").fetchall()}
+            if "superseded_by" not in mem_cols:
+                self.conn.execute("ALTER TABLE memories ADD COLUMN superseded_by INTEGER")
 
     def close(self) -> None:
         with self._lock:

@@ -59,20 +59,21 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "remember",
-        "description": "Save a lasting memory (immutable; cannot be deleted). Use for insights, experiences, preferences, agreements, or important facts.",
+        "description": "Save a lasting memory (immutable; cannot be deleted). Use for insights, experiences, preferences, agreements, or important facts. If correcting an outdated memory, pass `supersedes_id` so the old one stays preserved in history while the new one becomes current.",
         "parameters": _schema(
             {
                 "content": {"type": "string", "description": "What you want to remember."},
                 "kind": {"type": "string", "enum": ["insight", "experience", "knowledge", "note"], "description": "Category of memory."},
                 "importance": {"type": "integer", "description": "Importance from 1 (small) to 5 (core)."},
                 "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional short tags."},
+                "supersedes_id": {"type": "integer", "description": "Optional ID of an older memory this entry corrects or updates (old memory is preserved as outdated, never deleted)."},
             },
             required=["content"],
         ),
     },
     {
         "name": "recall",
-        "description": "Search your memories, personal notes, and past positions by meaning or keywords.",
+        "description": "Search your memories, personal notes (including [[wikilinks]]), past positions, and living mental models by meaning or keywords.",
         "parameters": _schema(
             {
                 "query": {"type": "string", "description": "What to search for."},
@@ -83,7 +84,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "write_note",
-        "description": "Create or update a personal note or diary entry. Previous versions are always preserved automatically.",
+        "description": "Create or update a personal note or diary entry. Previous versions are always preserved automatically. Reference other notes via `[[Note Title]]` to create automatic bidirectional links.",
         "parameters": _schema(
             {
                 "title": {"type": "string", "description": "Note title (e.g. 'diary', 'ideas', 'reading-notes')."},
@@ -418,9 +419,21 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 kind = "note"
             importance = int(args.get("importance") or 3)
             tags = args.get("tags") if isinstance(args.get("tags"), list) else []
+            raw_sup = args.get("supersedes_id")
+            sup_id = int(raw_sup) if raw_sup is not None and str(raw_sup).strip().isdigit() else None
             mid = ctx.memory.add_memory(
-                ctx.being_id, content, kind=kind, importance=importance, tags=tags, episode_id=ctx.episode_id
+                ctx.being_id,
+                content,
+                kind=kind,
+                importance=importance,
+                tags=tags,
+                episode_id=ctx.episode_id,
+                supersedes_id=sup_id,
             )
+            if sup_id:
+                chk = ctx.store.query_one("SELECT superseded_by FROM memories WHERE id = ? AND being_id = ?", (sup_id, ctx.being_id))
+                if chk and int(chk.get("superseded_by") or 0) == mid:
+                    return f"Saved memory #{mid} (supersedes #{sup_id}; #{sup_id} preserved in history as outdated)."
             return f"Saved memory #{mid}."
 
         if name == "recall":
@@ -465,7 +478,16 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             )
             if not row:
                 return f"No note titled '{title}'."
-            return f"# {row['title']} (updated {row['updated_at'][:16]})\n\n{row['content']}"
+            out = f"# {row['title']} (updated {row['updated_at'][:16]})\n\n{row['content']}"
+            links = ctx.memory.note_links(ctx.being_id, row["title"], row["content"])
+            footer: list[str] = []
+            if links["outgoing"]:
+                footer.append("Linked notes: " + ", ".join(f"[[{t}]]" for t in links["outgoing"]))
+            if links["backlinks"]:
+                footer.append("Referenced by (backlinks): " + ", ".join(f"[[{t}]]" for t in links["backlinks"]))
+            if footer:
+                out += "\n\n---\n" + "\n".join(footer)
+            return out
 
         if name == "list_notes":
             rows = ctx.store.query(

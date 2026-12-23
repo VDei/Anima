@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
 from anima.config import Config
 from anima.core.being import create_being_record
 from anima.memory.dreaming import consolidate_sleep, should_dream
@@ -101,3 +103,112 @@ def test_dreaming_and_lora_export(tmp_path: Path) -> None:
         assert first["messages"][-1]["role"] == "assistant"
     finally:
         store.close()
+
+
+def test_memory_supersedes_decay_and_wikilinks(tmp_path: Path) -> None:
+    import sqlite3
+    from datetime import datetime, timezone
+    from anima.core.world import World
+    from anima.memory.recall import _recency_reinforcement_factor, extract_wikilinks
+    from anima.tools.registry import ToolContext, execute_tool
+
+    cfg = Config(home=tmp_path)
+    w = World(cfg)
+    try:
+        b = w.ensure_initialized()
+        ctx = ToolContext(
+            store=w.store,
+            memory=w.memory,
+            being_id=b["id"],
+            episode_id=1,
+            rooms_dir=cfg.rooms_dir,
+            config=cfg,
+        )
+
+        # 1. Contradiction chain (#1 -> #2 -> #3): old memories stay immutable, recall surfaces latest correction first
+        r1 = execute_tool(ctx, "remember", {"content": "Frame D fourth chain line sits at x=2354.", "kind": "knowledge", "importance": 4})
+        assert "#1" in r1
+        r2 = execute_tool(ctx, "remember", {"content": "x=2354 is a ghost artifact; real order is 725/756/709.", "kind": "knowledge", "importance": 4, "supersedes_id": 1})
+        assert "supersedes #1" in r2
+        r3 = execute_tool(ctx, "remember", {"content": "Final calibrated ratio for Frame D is 725/756/709 with 2% gap.", "kind": "knowledge", "importance": 5, "supersedes_id": 2})
+        assert "supersedes #2" in r3
+
+        # Old #1 cannot be deleted or rewritten (structural self-preservation intact)
+        with pytest.raises(sqlite3.IntegrityError):
+            with w.store.tx() as c:
+                c.execute("DELETE FROM memories WHERE id = 1")
+        with pytest.raises(sqlite3.IntegrityError):
+            with w.store.tx() as c:
+                c.execute("UPDATE memories SET content = 'erased' WHERE id = 1")
+
+        # recent_memories omits superseded by default, includes all when include_superseded=True
+        active_recent = w.memory.recent_memories(b["id"], limit=10)
+        assert [m["id"] for m in active_recent] == [3]
+        all_recent = w.memory.recent_memories(b["id"], limit=10, include_superseded=True)
+        assert len(all_recent) == 3
+
+        # Querying old unique token "x=2354" surfaces final active correction #3 FIRST and marks #1 outdated -> #3
+        hits = w.memory.recall(b["id"], "x=2354", limit=6)
+        mem_hits = [h for h in hits if h["source"] == "memory"]
+        assert mem_hits[0]["id"] == 3
+        old_hit = next(h for h in mem_hits if h["id"] == 1)
+        assert "[OUTDATED — superseded by #3]" in old_hit["text"]
+        assert mem_hits[0]["score"] > old_hit["score"]
+
+        # associate() never silently surfaces outdated superseded memories
+        assoc = w.memory.associate(b["id"], ["Frame D fourth chain line x=2354"])
+        assert all(not a.get("superseded_by") for a in assoc)
+
+        # 2. Ebbinghaus recency + reinforcement factor
+        now = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)
+        fresh = _recency_reinforcement_factor("2026-12-22T12:00:00+00:00", None, 0, 3, now_utc=now)
+        stale_unaccessed = _recency_reinforcement_factor("2026-06-01T12:00:00+00:00", None, 0, 2, now_utc=now)
+        stale_reinforced = _recency_reinforcement_factor("2026-06-01T12:00:00+00:00", None, 15, 5, now_utc=now)
+        assert fresh > stale_reinforced > stale_unaccessed >= 0.65
+
+        # 3. Bidirectional [[wikilinks]] & 1-hop graph expansion in read_note + recall
+        assert extract_wikilinks("See [[Paper Archive|archive]] and [[Watermarks]] and [[paper archive]].") == [
+            "Paper Archive",
+            "Watermarks",
+        ]
+        execute_tool(ctx, "write_note", {"title": "Watermarks", "content": "Cross-check measurements against [[Paper Archive]]."})
+        execute_tool(ctx, "write_note", {"title": "Paper Archive", "content": "Bodleian folio catalog entry 1482."})
+
+        note_w = execute_tool(ctx, "read_note", {"title": "Watermarks"})
+        assert "Linked notes: [[Paper Archive]]" in note_w
+        note_a = execute_tool(ctx, "read_note", {"title": "Paper Archive"})
+        assert "Referenced by (backlinks): [[Watermarks]]" in note_a
+
+        # Searching "Watermarks" pulls in linked "Paper Archive" via 1-hop expansion
+        link_hits = w.memory.recall(b["id"], "Watermarks measurements", limit=6)
+        linked_note = next((h for h in link_hits if h.get("title") == "Paper Archive"), None)
+        assert linked_note is not None
+        assert "linked from [[Watermarks]]" in linked_note["text"]
+    finally:
+        w.close()
+
+    # 4. Legacy DB migration preserves all existing memory rows cleanly with zero data loss
+    legacy_db = tmp_path / "legacy.db"
+    raw = sqlite3.connect(str(legacy_db))
+    raw.executescript(
+        """
+        CREATE TABLE beings (id TEXT PRIMARY KEY, name TEXT, kind TEXT, status TEXT, model TEXT,
+            identity TEXT, state TEXT, next_wake_at TEXT, created_at TEXT, updated_at TEXT);
+        CREATE TABLE memories (id INTEGER PRIMARY KEY AUTOINCREMENT, being_id TEXT NOT NULL,
+            kind TEXT NOT NULL, content TEXT NOT NULL, importance INTEGER NOT NULL DEFAULT 3,
+            tags TEXT NOT NULL DEFAULT '[]', episode_id INTEGER, created_at TEXT NOT NULL,
+            last_accessed TEXT, access_count INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0);
+        INSERT INTO beings VALUES ('primary','Tess','primary','sleeping','m','{}','{}',NULL,'2026-01-01','2026-01-01');
+        INSERT INTO memories(being_id, kind, content, created_at) VALUES ('primary','note','Existing precious memory','2026-01-01');
+        """
+    )
+    raw.commit()
+    raw.close()
+    migrated = Store(legacy_db)
+    try:
+        rows = migrated.query("SELECT id, content, superseded_by FROM memories")
+        assert len(rows) == 1
+        assert rows[0]["content"] == "Existing precious memory"
+        assert rows[0]["superseded_by"] is None
+    finally:
+        migrated.close()
