@@ -21,8 +21,21 @@ MAX_PAGE_BYTES = 1_500_000
 MAX_TEXT_CHARS = 16_000
 
 
-def _http_opener(url: str) -> urllib.request.OpenerDirector:
-    handlers: list[Any] = []
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects when sending API keys so credentials never leak to another host."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Blocked HTTP {code} redirect to protect API credentials",
+            headers,
+            fp,
+        )
+
+
+def _http_opener(url: str, *, block_redirects: bool = False) -> urllib.request.OpenerDirector:
+    handlers: list[Any] = [_NoRedirectHandler()] if block_redirects else []
     parsed = urllib.parse.urlparse(url)
     host = (parsed.hostname or "").lower()
     if host in ("127.0.0.1", "localhost", "::1") or host.startswith(("100.", "192.168.", "10.")):
@@ -303,7 +316,7 @@ def _search_tavily(query: str, api_key: str, limit: int = 5, *, search_depth: st
         },
         method="POST",
     )
-    with _http_opener("https://api.tavily.com/search").open(req, timeout=25.0) as resp:
+    with _http_opener("https://api.tavily.com/search", block_redirects=True).open(req, timeout=25.0) as resp:
         data = json.loads(resp.read(1_000_000).decode("utf-8", errors="replace"))
     out: list[dict[str, str]] = []
     for item in data.get("results") or []:

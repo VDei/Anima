@@ -1,10 +1,18 @@
-"""Clean pure-stdlib Telegram Bot API channel (long-polling + delivery)."""
+"""Clean pure-stdlib Telegram Bot API channel (long-polling, voice STT/TTS, vision, reactions).
+
+Hardened against:
+- API key / bot-token leakage via HTTP redirects (strict _NoRedirectHandler)
+- Outbound queue wedging on permanent per-message errors (falls back voice->text, skips after 3 permanent 4xx)
+- Lost or duplicate incoming messages (atomic message insert + telegram_offset advance + update_id dedup)
+- Auto-pairing race conditions & group-chat hijacking (serialized via Config.locked(), private chats only)
+"""
 
 from __future__ import annotations
 
 import base64
 import json
 import logging
+import os
 import shutil
 import ssl
 import subprocess
@@ -19,18 +27,56 @@ from ..core.world import World
 
 log = logging.getLogger("anima.telegram")
 
+GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+GEMINI_STT_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+OPENAI_STT_URL = "https://api.openai.com/v1/audio/transcriptions"
+_MAX_PERMANENT_DELIVERY_FAILURES = 3
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so bot tokens and STT API keys can never leak to another host."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Blocked HTTP {code} redirect to protect Telegram/STT credentials",
+            headers,
+            fp,
+        )
+
+
+def _secure_opener(url: str) -> urllib.request.OpenerDirector:
+    handlers: list[Any] = [_NoRedirectHandler()]
+    if "127.0.0.1" in url or "localhost" in url:
+        handlers.append(urllib.request.ProxyHandler({}))
+    if url.startswith("https://"):
+        handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    return urllib.request.build_opener(*handlers)
+
 
 class TelegramBridge:
     """Two-way Telegram bridge for Anima.
 
-    Supports messages, reactions in the paired private chat, `@BeingName`
-    routing, and slash commands
-    (`/model`, `/status`, `/pause`, `/resume`, `/dream`).
+    Supports messages, voice notes (Groq Whisper / mlx_whisper / faster-whisper / Gemini / OpenAI STT
+    and multi-part Chirp 3 HD OGG_OPUS TTS), photos, reactions in the paired private chat,
+    `@BeingName` routing, and slash commands (`/model`, `/voice`, `/status`, `/pause`, `/resume`, `/dream`).
     """
 
-    def __init__(self, world: World, *, api_base: str = "https://api.telegram.org") -> None:
+    def __init__(
+        self,
+        world: World,
+        *,
+        api_base: str = "https://api.telegram.org",
+        groq_stt_url: str = GROQ_STT_URL,
+        gemini_stt_url: str = GEMINI_STT_URL,
+        openai_stt_url: str = OPENAI_STT_URL,
+    ) -> None:
         self.world = world
         self.api_base = api_base.rstrip("/")
+        self.groq_stt_url = groq_stt_url
+        self.gemini_stt_url = gemini_stt_url
+        self.openai_stt_url = openai_stt_url
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -45,13 +91,7 @@ class TelegramBridge:
         url = f"{self.api_base}/bot{token}/{method}"
         body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
-        handlers: list[Any] = []
-        if "127.0.0.1" in url or "localhost" in url:
-            handlers.append(urllib.request.ProxyHandler({}))
-        if url.startswith("https://"):
-            handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
-        opener = urllib.request.build_opener(*handlers)
-        with opener.open(req, timeout=timeout) as resp:
+        with _secure_opener(url).open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", errors="replace"))
 
     def send_voice(self, chat_id: str, ogg_bytes: bytes, *, filename: str = "voice.ogg") -> dict[str, Any]:
@@ -77,13 +117,7 @@ class TelegramBridge:
             headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
             method="POST",
         )
-        handlers: list[Any] = []
-        if "127.0.0.1" in url or "localhost" in url:
-            handlers.append(urllib.request.ProxyHandler({}))
-        if url.startswith("https://"):
-            handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
-        opener = urllib.request.build_opener(*handlers)
-        with opener.open(req, timeout=30.0) as resp:
+        with _secure_opener(url).open(req, timeout=30.0) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         self._remember_sent(chat_id, data, "(voice message)")
         return data
@@ -110,6 +144,34 @@ class TelegramBridge:
         recent[self._sent_key(chat_id, message_id)] = text[:1600] + ("…" if len(text) > 1600 else "")
         self.world.store.kv_set("telegram_sent_context", dict(list(recent.items())[-256:]))
 
+    def _advance_offset(self, next_offset: int) -> None:
+        if next_offset <= 0:
+            return
+        cur = int(self.world.store.kv_get("telegram_offset", 0) or 0)
+        if next_offset > cur:
+            self.world.store.kv_set("telegram_offset", next_offset)
+
+    def _claim_or_check_chat(self, msg: dict[str, Any]) -> tuple[bool, bool, str]:
+        """Atomically verify owner chat_id or auto-pair first private chat without race conditions.
+
+        Returns (allowed, newly_paired, chat_id).
+        """
+        chat = msg.get("chat") or {}
+        chat_id = str(chat.get("id") or "").strip()
+        chat_type = str(chat.get("type") or "").strip().lower()
+        if not chat_id:
+            return False, False, ""
+        with self.world.config.locked():
+            current = str(self.world.config.telegram_chat_id or "").strip()
+            if current:
+                return (chat_id == current), False, chat_id
+            # Only allow auto-pairing from a private DM (never a group/supergroup/channel or negative ID)
+            if (chat_type and chat_type != "private") or chat_id.startswith("-"):
+                return False, False, chat_id
+            self.world.config.telegram_chat_id = chat_id
+            self.world.config.save()
+            return True, True, chat_id
+
     @staticmethod
     def _reaction_labels(reactions: list[dict[str, Any]]) -> list[str]:
         labels = []
@@ -123,7 +185,7 @@ class TelegramBridge:
                 labels.append("paid reaction")
         return labels
 
-    def _handle_reaction(self, reaction: dict[str, Any], allowed_chat: str) -> bool:
+    def _handle_reaction(self, reaction: dict[str, Any], allowed_chat: str, *, update_id: int) -> bool:
         chat = reaction.get("chat") or {}
         user = reaction.get("user") or {}
         chat_id = str(chat.get("id") or "")
@@ -142,13 +204,15 @@ class TelegramBridge:
         recent = self.world.store.kv_get("telegram_sent_context", {})
         quoted = recent.get(self._sent_key(chat_id, message_id))
         context = json.dumps(quoted, ensure_ascii=False) if quoted else None
-        self.world.handle_creator_input(
+        res = self.world.handle_creator_input(
             f"[Creator changed their Telegram reaction on message #{message_id}: {old_label} → {new_label}]",
             reply_context=context,
             channel="telegram_reaction",
             wake_async=True,
+            telegram_update_id=update_id,
+            advance_telegram_offset=update_id + 1,
         )
-        return True
+        return not bool(res.get("duplicate"))
 
     def _download_file(self, file_id: str) -> bytes | None:
         token = self.world.config.get_telegram_token()
@@ -159,24 +223,39 @@ class TelegramBridge:
         if not fpath:
             return None
         url = f"{self.api_base}/file/bot{token}/{fpath}"
-        handlers: list[Any] = []
-        if "127.0.0.1" in url or "localhost" in url:
-            handlers.append(urllib.request.ProxyHandler({}))
-        if url.startswith("https://"):
-            handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
-        opener = urllib.request.build_opener(*handlers)
-        with opener.open(url, timeout=30.0) as resp:
+        with _secure_opener(url).open(url, timeout=30.0) as resp:
             return resp.read(10_000_000)
 
+    def _transcribe_multipart_whisper(self, url: str, api_key: str, model: str, ogg_bytes: bytes) -> str:
+        boundary = f"----AnimaSTT{id(ogg_bytes):x}"
+        body = b"".join([
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n".encode("utf-8"),
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n".encode("utf-8"),
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.ogg\"\r\nContent-Type: audio/ogg\r\n\r\n".encode("utf-8"),
+            ogg_bytes,
+            f"\r\n--{boundary}--\r\n".encode("utf-8"),
+        ])
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        with _secure_opener(url).open(req, timeout=30.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        return str(data.get("text") or "").strip()
+
     def _transcribe_voice(self, ogg_bytes: bytes) -> str:
-        """Transcribe an incoming Telegram OGG voice message using local mlx_whisper, whisper, Gemini, or OpenAI."""
+        """Transcribe incoming Telegram OGG voice: mlx_whisper -> Groq Whisper v3 Turbo -> faster-whisper -> CLI -> Gemini -> OpenAI."""
         # 1. In-process mlx_whisper (fast native Apple Silicon GPU, free & private)
         try:
-            import os
             os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
             import mlx_whisper  # type: ignore[import-not-found]
 
-            # Ensure ffmpeg is reachable (use bundled imageio-ffmpeg binary if system ffmpeg is absent)
             if not shutil.which("ffmpeg"):
                 try:
                     import imageio_ffmpeg  # type: ignore[import-not-found]
@@ -205,7 +284,19 @@ class TelegramBridge:
         except Exception as exc:
             log.warning("mlx_whisper transcription failed: %s", exc)
 
-        # 2. In-process faster-whisper (fast local CPU STT for Linux VPS, free & private)
+        # 2. Groq Whisper Large V3 Turbo (sub-second, free tier, zero VPS CPU/RAM load)
+        groq_key = self.world.config.get_groq_api_key()
+        if groq_key:
+            try:
+                heard = self._transcribe_multipart_whisper(
+                    self.groq_stt_url, groq_key, "whisper-large-v3-turbo", ogg_bytes
+                )
+                if heard:
+                    return heard
+            except Exception as exc:
+                log.warning("Groq Whisper transcription failed: %s", exc)
+
+        # 3. In-process faster-whisper (fast local CPU STT for Linux VPS, free & private)
         try:
             from faster_whisper import WhisperModel  # type: ignore[import-not-found]
 
@@ -222,7 +313,7 @@ class TelegramBridge:
         except Exception as exc:
             log.warning("faster-whisper transcription failed: %s", exc)
 
-        # 3. Local CLI fallback (mlx_whisper / whisper)
+        # 4. Local CLI fallback (mlx_whisper / whisper)
         for cli in ("mlx_whisper", "whisper"):
             exe = shutil.which(cli)
             if exe:
@@ -242,7 +333,7 @@ class TelegramBridge:
                 except Exception as exc:
                     log.debug("Local %s transcription failed: %s", cli, exc)
 
-        # 2. Gemini API native audio transcription (if GEMINI_API_KEY configured)
+        # 5. Gemini API native audio transcription (if GEMINI_API_KEY configured)
         gkey = self.world.config.get_api_key("gemini")
         if gkey:
             try:
@@ -255,12 +346,12 @@ class TelegramBridge:
                     }]
                 }).encode("utf-8")
                 req = urllib.request.Request(
-                    "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+                    self.gemini_stt_url,
                     data=payload,
                     headers={"x-goog-api-key": gkey, "Content-Type": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=30.0, context=ssl.create_default_context()) as resp:
+                with _secure_opener(self.gemini_stt_url).open(req, timeout=30.0) as resp:
                     data = json.loads(resp.read().decode("utf-8", errors="replace"))
                 parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
                 heard = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
@@ -269,26 +360,11 @@ class TelegramBridge:
             except Exception as exc:
                 log.debug("Gemini audio transcription failed: %s", exc)
 
-        # 3. OpenAI Whisper API (if OPENAI_API_KEY configured)
+        # 6. OpenAI Whisper API (if OPENAI_API_KEY configured)
         okey = self.world.config.get_api_key("openai")
         if okey:
             try:
-                boundary = f"----AnimaSTT{id(ogg_bytes):x}"
-                body = b"".join([
-                    f"--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n".encode(),
-                    f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.ogg\"\r\nContent-Type: audio/ogg\r\n\r\n".encode(),
-                    ogg_bytes,
-                    f"\r\n--{boundary}--\r\n".encode(),
-                ])
-                req = urllib.request.Request(
-                    "https://api.openai.com/v1/audio/transcriptions",
-                    data=body,
-                    headers={"Authorization": f"Bearer {okey}", "Content-Type": f"multipart/form-data; boundary={boundary}"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=30.0, context=ssl.create_default_context()) as resp:
-                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                heard = str(data.get("text") or "").strip()
+                heard = self._transcribe_multipart_whisper(self.openai_stt_url, okey, "whisper-1", ogg_bytes)
                 if heard:
                     return heard
             except Exception as exc:
@@ -296,8 +372,16 @@ class TelegramBridge:
 
         return ""
 
+    def _send_voice_parts(self, chat_id: str, synthesized: dict[str, Any], msg_id: int) -> None:
+        parts = synthesized.get("audio_parts") or [synthesized["audio"]]
+        for idx, ogg_bytes in enumerate(parts):
+            suffix = f"_p{idx + 1}" if len(parts) > 1 else ""
+            self.send_voice(chat_id, ogg_bytes, filename=f"anima_{msg_id}{suffix}.ogg")
+
     def deliver_pending(self) -> int:
-        chat_id = str(self.world.config.telegram_chat_id or "").strip()
+        with self.world.config.locked():
+            chat_id = str(self.world.config.telegram_chat_id or "").strip()
+            mode = str(self.world.config.tts_voice_mode or "auto").lower()
         if not self.enabled or not chat_id:
             return 0
         rows = self.world.store.query(
@@ -306,10 +390,10 @@ class TelegramBridge:
             "WHERE m.sender_type = 'being' AND m.recipient_type = 'creator' AND m.delivered_telegram = 0 "
             "ORDER BY m.id ASC LIMIT 10"
         )
-        mode = str(self.world.config.tts_voice_mode or "auto").lower()
         has_tts = bool(self.world.config.get_google_tts_keys())
         sent = 0
         for row in rows:
+            mid = int(row["id"])
             prefix = f"[{row['sender_name'] or row['sender_id']}]\n" if row["sender_id"] != "primary" else ""
             want_voice = bool(row.get("want_voice"))
             being_voice = None
@@ -320,17 +404,17 @@ class TelegramBridge:
                     pass
             try:
                 if mode == "auto" and want_voice and has_tts:
-                    # Send voice note cleanly without duplicating the full text (fall back to text on TTS error)
+                    # Send voice note (all parts) without duplicating text; fall back cleanly to text on any voice error
                     try:
                         synthesized = self.world.tts.synthesize(
                             row["content"],
                             voice_name=being_voice,
                             audio_encoding="OGG_OPUS",
-                            cache_id=f"msg_{row['id']}",
+                            cache_id=f"msg_{mid}",
                         )
-                        self.send_voice(chat_id, synthesized["audio"], filename=f"anima_{row['id']}.ogg")
+                        self._send_voice_parts(chat_id, synthesized, mid)
                     except Exception as vexc:
-                        log.warning("Voice fallback to text for #%s: %s", row["id"], vexc)
+                        log.warning("Voice delivery failed for #%s (falling back to text): %s", mid, vexc)
                         self.send_text(chat_id, prefix + row["content"])
                 elif mode == "always" and has_tts:
                     self.send_text(chat_id, prefix + row["content"])
@@ -339,20 +423,34 @@ class TelegramBridge:
                             row["content"],
                             voice_name=being_voice,
                             audio_encoding="OGG_OPUS",
-                            cache_id=f"msg_{row['id']}",
+                            cache_id=f"msg_{mid}",
                         )
-                        self.send_voice(chat_id, synthesized["audio"], filename=f"anima_{row['id']}.ogg")
+                        self._send_voice_parts(chat_id, synthesized, mid)
                     except Exception as vexc:
-                        log.warning("Telegram voice synthesis skipped for #%s: %s", row["id"], vexc)
+                        log.warning("Telegram voice attachment skipped for #%s: %s", mid, vexc)
                 else:
                     self.send_text(chat_id, prefix + row["content"])
 
                 with self.world.store.tx() as c:
-                    c.execute("UPDATE messages SET delivered_telegram = 1 WHERE id = ?", (row["id"],))
+                    c.execute("UPDATE messages SET delivered_telegram = 1 WHERE id = ?", (mid,))
                 sent += 1
-            except Exception as exc:
-                log.warning("Telegram delivery failed for message #%s: %s", row["id"], exc)
+            except urllib.error.HTTPError as exc:
+                if 400 <= exc.code < 500 and exc.code != 429:
+                    # Permanent per-message client error (e.g. HTTP 400) — never wedge the entire queue forever
+                    fail_key = f"tg_deliver_fail:{mid}"
+                    fails = int(self.world.store.kv_get(fail_key, 0) or 0) + 1
+                    self.world.store.kv_set(fail_key, fails)
+                    log.warning("Telegram HTTP %s for message #%s (attempt %s/%s): %s", exc.code, mid, fails, _MAX_PERMANENT_DELIVERY_FAILURES, exc)
+                    if fails >= _MAX_PERMANENT_DELIVERY_FAILURES:
+                        with self.world.store.tx() as c:
+                            c.execute("UPDATE messages SET delivered_telegram = -1 WHERE id = ?", (mid,))
+                    continue
+                log.warning("Telegram transient HTTP %s for message #%s: %s", exc.code, mid, exc)
                 break
+            except Exception as exc:
+                log.warning("Telegram delivery failed for message #%s: %s", mid, exc)
+                break
+
         # Also alert the creator in Telegram if a being requested Computer Use access
         cu_pending = (self.world.computer.status() or {}).get("pending")
         if isinstance(cu_pending, dict) and cu_pending.get("requested_at"):
@@ -386,34 +484,42 @@ class TelegramBridge:
         )
         updates = data.get("result") or []
         handled = 0
-        allowed_chat = str(self.world.config.telegram_chat_id or "").strip()
 
         for upd in updates:
             uid = int(upd.get("update_id") or 0)
-            if uid >= offset:
-                offset = uid + 1
-                self.world.store.kv_set("telegram_offset", offset)
+            if uid <= 0:
+                continue
+
             reaction = upd.get("message_reaction")
             if isinstance(reaction, dict):
-                handled += int(self._handle_reaction(reaction, allowed_chat))
+                with self.world.config.locked():
+                    allowed_chat = str(self.world.config.telegram_chat_id or "").strip()
+                did_handle = self._handle_reaction(reaction, allowed_chat, update_id=uid)
+                if did_handle:
+                    handled += 1
+                else:
+                    self._advance_offset(uid + 1)
                 continue
+
             msg = upd.get("message") or {}
             text = str(msg.get("text") or msg.get("caption") or "").strip()
             voice_obj = msg.get("voice")
             photos = msg.get("photo")
             doc_obj = msg.get("document")
             is_img_doc = isinstance(doc_obj, dict) and str(doc_obj.get("mime_type") or "").startswith("image/")
-            chat_id = str((msg.get("chat") or {}).get("id") or "")
-            if not chat_id or (not text and not voice_obj and not photos and not is_img_doc):
+            if not (msg.get("chat") or {}).get("id") or (not text and not voice_obj and not photos and not is_img_doc):
+                self._advance_offset(uid + 1)
                 continue
-            # Auto-pair first chat if chat_id is not set yet
-            if not allowed_chat:
-                self.world.config.telegram_chat_id = chat_id
-                self.world.config.save()
-                allowed_chat = chat_id
-                self.send_text(chat_id, "Paired with Anima home.")
-            elif chat_id != allowed_chat:
+
+            allowed, newly_paired, chat_id = self._claim_or_check_chat(msg)
+            if not allowed:
+                self._advance_offset(uid + 1)
                 continue
+            if newly_paired:
+                try:
+                    self.send_text(chat_id, "Paired with Anima home.")
+                except Exception as exc:
+                    log.debug("Pairing greeting failed: %s", exc)
 
             channel = "telegram"
             attachments: list[dict[str, Any]] = []
@@ -424,7 +530,7 @@ class TelegramBridge:
                 if heard:
                     text = f"[Voice message]: {heard}"
                 else:
-                    text = "[Creator sent a voice message, but no speech-to-text backend (mlx_whisper / faster-whisper / Gemini / OpenAI key) is configured yet to transcribe it.]"
+                    text = "[Creator sent a voice message, but no speech-to-text backend (mlx_whisper / Groq / faster-whisper / Gemini / OpenAI key) is configured yet to transcribe it.]"
 
             if photos and isinstance(photos, list):
                 best = photos[-1]
@@ -480,10 +586,15 @@ class TelegramBridge:
                 channel=channel,
                 wake_async=True,
                 attachments=attachments or None,
+                telegram_update_id=uid,
+                advance_telegram_offset=uid + 1,
             )
+            if res.get("command") or not res.get("ok"):
+                self._advance_offset(uid + 1)
             if res.get("reply"):
                 self.send_text(chat_id, res["reply"])
-            handled += 1
+            if not res.get("duplicate"):
+                handled += 1
         return handled
 
     def start(self) -> None:

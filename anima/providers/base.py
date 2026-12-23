@@ -112,6 +112,19 @@ def safe_json_loads(raw: Any) -> dict[str, Any]:
         return {"_raw_invalid_json": raw}
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so API keys and Bearer tokens never leak to redirected hosts."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Blocked HTTP {code} redirect to protect provider credentials",
+            headers,
+            fp,
+        )
+
+
 def http_json(
     url: str,
     *,
@@ -130,7 +143,7 @@ def http_json(
         req_headers.update(headers)
     req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
 
-    handlers: list[Any] = []
+    handlers: list[Any] = [_NoRedirectHandler()]
     if bypass_proxy:
         handlers.append(urllib.request.ProxyHandler({}))
     if url.startswith("https://"):

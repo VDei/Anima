@@ -196,8 +196,21 @@ def _extract_granted_scopes(token_data: dict[str, Any], callback_params: dict[st
     return set()
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so OAuth codes and Bearer tokens never leak across hosts."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Blocked HTTP {code} redirect to protect ChatGPT OAuth credentials",
+            headers,
+            fp,
+        )
+
+
 def _http_opener(url: str) -> urllib.request.OpenerDirector:
-    handlers: list[Any] = []
+    handlers: list[Any] = [_NoRedirectHandler()]
     if "127.0.0.1" in url or "localhost" in url:
         handlers.append(urllib.request.ProxyHandler({}))
     if url.startswith("https://"):

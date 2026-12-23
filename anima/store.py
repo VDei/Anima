@@ -224,10 +224,12 @@ CREATE TABLE IF NOT EXISTS messages (
     read_at TEXT,
     delivered_telegram INTEGER NOT NULL DEFAULT 0,
     want_voice INTEGER NOT NULL DEFAULT 0,
-    attachments TEXT NOT NULL DEFAULT '[]'       -- JSON list of {"path", "mime_type", "kind"}
+    attachments TEXT NOT NULL DEFAULT '[]',      -- JSON list of {"path", "mime_type", "kind"}
+    telegram_update_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages(sender_id, recipient_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient_type, recipient_id, read_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_tg_uid ON messages(telegram_update_id) WHERE telegram_update_id IS NOT NULL;
 
 CREATE TRIGGER IF NOT EXISTS messages_no_delete BEFORE DELETE ON messages BEGIN
     SELECT RAISE(ABORT, 'Messages cannot be deleted');
@@ -424,6 +426,12 @@ class Store:
                 self.conn.execute("ALTER TABLE messages ADD COLUMN want_voice INTEGER NOT NULL DEFAULT 0")
             if "attachments" not in mcols:
                 self.conn.execute("ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'")
+            if "telegram_update_id" not in mcols:
+                self.conn.execute("ALTER TABLE messages ADD COLUMN telegram_update_id INTEGER")
+            self.conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_tg_uid "
+                "ON messages(telegram_update_id) WHERE telegram_update_id IS NOT NULL"
+            )
             mmcols = {row["name"] for row in self.conn.execute("PRAGMA table_info(mental_models)").fetchall()}
             if "caveat" not in mmcols:
                 self.conn.execute("ALTER TABLE mental_models ADD COLUMN caveat TEXT NOT NULL DEFAULT ''")

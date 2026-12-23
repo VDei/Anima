@@ -193,16 +193,32 @@
         <span data-i18n="lora_auto_label">Auto-train personal LoRA adapter monthly</span>
       </label>
 
-      <label for="set-tts-mode" data-i18n="tts_mode_label">Telegram Voice Mode (Chirp 3 HD, free-tier capped)</label>
-      <select id="set-tts-mode">
-        <option value="auto" data-i18n="tts_mode_auto">Auto — only when she chooses voice or replies to your voice note</option>
-        <option value="always" data-i18n="tts_mode_always">Always — send voice note with every message</option>
-        <option value="off" data-i18n="tts_mode_off">Off — text only in Telegram (Web UI Listen stays available)</option>
-      </select>
+      <div class="two-col">
+        <div>
+          <label for="set-tts-mode" data-i18n="tts_mode_label">Telegram Voice Mode (Chirp 3 HD, free-tier capped)</label>
+          <select id="set-tts-mode">
+            <option value="auto" data-i18n="tts_mode_auto">Auto — only when she chooses voice or replies to your voice note</option>
+            <option value="always" data-i18n="tts_mode_always">Always — send voice note with every message</option>
+            <option value="off" data-i18n="tts_mode_off">Off — text only in Telegram (Web UI Listen stays available)</option>
+          </select>
+        </div>
+        <div>
+          <label for="set-tts-rate" data-i18n="tts_rate_label">Speaking Rate (0.25–2.0)</label>
+          <input id="set-tts-rate" type="number" min="0.25" max="2.0" step="0.05" value="1.0">
+        </div>
+      </div>
       <div id="tts-status-line" class="muted"></div>
 
-      <label for="set-tavily" data-i18n="tavily_key">Tavily API Key (optional; DuckDuckGo works keyless)</label>
-      <input id="set-tavily" type="password" autocomplete="off" placeholder="tvly-...">
+      <div class="two-col">
+        <div>
+          <label for="set-tavily" data-i18n="tavily_key">Tavily API Key (optional; DuckDuckGo works keyless)</label>
+          <input id="set-tavily" type="password" autocomplete="off" placeholder="tvly-...">
+        </div>
+        <div>
+          <label for="set-groq" data-i18n="groq_key">Groq API Key (optional, Whisper v3 Turbo STT)</label>
+          <input id="set-groq" type="password" autocomplete="off" placeholder="gsk_...">
+        </div>
+      </div>
 
       <h3 data-i18n="api_keys_heading">Provider API Keys (optional, stored locally)</h3>
       <div class="two-col">

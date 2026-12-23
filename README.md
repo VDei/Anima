@@ -93,15 +93,13 @@ Anima/
 │   │   ├── feeds.py           # Pure-stdlib RSS/Atom subscription manager & reader
 │   │   ├── web.py             # Public web search (DuckDuckGo / Tavily) & clean HTML text reader
 │   │   └── server.py          # Server Mode: protected `run_shell` & test-gated `self_code`
-│   ├── voice/
-│   │   ├── tts.py             # Google Cloud Chirp 3 HD TTS with multi-key rotation & free-tier cap
-│   │   └── stt.py             # Auto-cascade STT (`mlx-whisper` / `faster-whisper` / Gemini / OpenAI)
+│   ├── tts.py                 # Google Chirp 3 HD TTS (multi-key, rate, full OGG_OPUS, param-hashed cache)
 │   ├── channels/
-│   │   └── telegram.py        # Pure-stdlib Telegram Bot API long-polling, vision, smart voice & approvals
+│   │   └── telegram.py        # Pure-stdlib Telegram Bot API (Groq/Whisper STT, non-blocking queue, update_id dedup)
 │   └── web/
 │       ├── server.py          # ThreadingHTTPServer REST API + SSE live event stream
 │       └── static/            # Vanilla HTML/CSS/JS UI (EN/UK toggle, zero innerHTML, strict CSP)
-└── tests/                     # Automated pytest suite (31 tests)
+└── tests/                     # Automated pytest suite (46 tests)
 ```
 
 ---
@@ -134,6 +132,9 @@ UNSLOTH_API_KEY=sk-unsloth-...
 # Optional: Google Cloud TTS (Chirp 3 HD — 1M free chars/mo per account, auto-rotates within free cap)
 GOOGLE_TTS_API_KEY=AIza...
 GOOGLE_TTS_API_KEY_2=AIza...
+
+# Optional: Groq API (Whisper Large V3 Turbo STT for Telegram voice notes, zero VPS CPU load)
+GROQ_API_KEY=gsk_...
 
 # Optional: Telegram Bot (from @BotFather)
 TELEGRAM_BOT_TOKEN=123456:ABC...
@@ -262,7 +263,7 @@ pip install -e ".[dev]"
 pytest -v
 ```
 
-The test suite (**40 tests**) verifies SQLite immutability triggers (including `mental_model_history`), multilingual hybrid recall (including `superseded_by` contradiction chains, Ebbinghaus recency/reinforcement, `[[wikilinks]]` 1-hop graph expansion, and Living Mental Models) & semantic embeddings, sleep dreaming with Living Mental Models + protected `caveat` fields & LoRA export/validation, SQLite FTS5 tool-output offload (`inspect_output`), multi-backend web search (`Tavily → SearXNG → Bing → DuckDuckGo`) & `Tavily Extract`, optional headless Playwright `browser` tool & authenticated `browser-bridge` with SSRF route guards, all 5 multimodal provider adapters (including Splash & Unsloth auto-discovery and OpenAI SIWC OAuth PKCE with pure-stdlib RS256 JWKS ID-token verification, `chatgpt.tokens.use.direct` scope check, RFC 7009 revoke, refresh `invalid_grant` handling, and Responses SSE), Jev animals, dual-circuit failover, dynamic `<provider>:auto` local model resolution & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use + DeskDive MCP stdio protocol + authenticated Remote Mac Bridge, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS, Web UI endpoints, and Telegram bridging (including reply context and emoji reactions).
+The test suite (**46 tests**) verifies SQLite immutability triggers (including `mental_model_history`), multilingual hybrid recall (including `superseded_by` contradiction chains, Ebbinghaus recency/reinforcement, `[[wikilinks]]` 1-hop graph expansion, and Living Mental Models) & semantic embeddings, sleep dreaming with Living Mental Models + protected `caveat` fields & LoRA export/validation, SQLite FTS5 tool-output offload (`inspect_output`), multi-backend web search (`Tavily → SearXNG → Bing → DuckDuckGo`) & `Tavily Extract`, optional headless Playwright `browser` tool & authenticated `browser-bridge` with SSRF route guards, all 5 multimodal provider adapters (including Splash & Unsloth auto-discovery, strict no-redirect API-key protection, and OpenAI SIWC OAuth PKCE with pure-stdlib RS256 JWKS ID-token verification, `chatgpt.tokens.use.direct` scope check, RFC 7009 revoke, refresh `invalid_grant` handling, and Responses SSE), Jev animals, dual-circuit failover, dynamic `<provider>:auto` local model resolution & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use + DeskDive MCP stdio protocol + authenticated Remote Mac Bridge, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS (improved multi-language detection, speaking rate, full-length OGG_OPUS remux/multi-part delivery, parameter-hashed cache), atomic concurrent Config locking, Web UI endpoints, and Telegram bridging (Groq Whisper Large V3 Turbo STT, non-blocking outbound queue, transactional `update_id` deduplication, race-safe private-only auto-pairing, reply context, and emoji reactions).
 
 ---
 

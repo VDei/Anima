@@ -34,13 +34,15 @@ pip install -e .
 ### Optional Voice Speech-to-Text (STT) Packages
 Anima's Telegram bridge automatically tries STT backends in this priority order:
 1. `mlx_whisper` *(Apple Silicon GPU — fastest & free on Mac)*
-2. `faster-whisper` *(CPU int8 — free & private on Linux VPS)*
-3. `whisper` CLI
-4. `GEMINI_API_KEY` *(Gemini 2.5 Flash native audio — zero VPS CPU load)*
-5. `OPENAI_API_KEY` *(OpenAI `whisper-1` — zero VPS CPU load)*
+2. `GROQ_API_KEY` *(Groq `whisper-large-v3-turbo` — sub-second, free tier, zero VPS CPU/RAM load)*
+3. `faster-whisper` *(CPU int8 — free & private on Linux VPS)*
+4. `whisper` CLI
+5. `GEMINI_API_KEY` *(Gemini 2.5 Flash native audio — zero VPS CPU load)*
+6. `OPENAI_API_KEY` *(OpenAI `whisper-1` — zero VPS CPU load)*
 
 Install the one matching your host:
 
+- **Fastest zero-CPU option on any VPS or Android phone:** set `GROQ_API_KEY` in `.env` (or **Web UI → Settings**).
 - **On Linux VPS (free local CPU STT):**
   ```bash
   pip install faster-whisper
@@ -49,7 +51,7 @@ Install the one matching your host:
   ```bash
   pip install mlx-whisper imageio-ffmpeg
   ```
-- **Zero local STT dependencies:** skip both and set `GEMINI_API_KEY` or `OPENAI_API_KEY` in `.env`.
+- **Speaking rate & voice commands:** use `/voice rate <0.25..2.0>` (or Web UI **Settings → Speaking Rate**) and `/voice <VoiceName>` (e.g. `Leda`, `Aoede`, `Kore`). Installing `ffmpeg` also enables seamless single-file remuxing for extra-long `OGG_OPUS` voice notes (otherwise Anima delivers every part sequentially without truncation).
 
 ### Optional Dev / Self-Test / LoRA / GUI Dependencies
 - **`pytest`** (recommended for `server_mode` automatic test-gated rollback):
@@ -110,6 +112,7 @@ SPLASH_API_KEY=...
 UNSLOTH_API_KEY=sk-unsloth-...
 
 # --- Optional Cloud LLM / STT Keys ---
+GROQ_API_KEY=gsk_...
 GEMINI_API_KEY=AIza...
 ANTHROPIC_API_KEY=sk-ant-...
 OPENAI_API_KEY=sk-...

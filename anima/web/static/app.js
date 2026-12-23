@@ -66,9 +66,11 @@
       tts_mode_auto: "Auto — only when she chooses voice or replies to your voice note",
       tts_mode_always: "Always — send voice note with every message",
       tts_mode_off: "Off — text only in Telegram (Web UI Listen stays available)",
+      tts_rate_label: "Speaking Rate (0.25–2.0)",
       listen: "▶ Listen",
       playing: "■ Stop",
       tavily_key: "Tavily API Key (optional; DuckDuckGo works keyless)",
+      groq_key: "Groq API Key (optional, Whisper v3 Turbo STT)",
       api_keys_heading: "Provider API Keys (optional, stored locally)",
       telegram_heading: "Telegram Bot (optional)",
       tg_token: "Bot Token",
@@ -173,9 +175,11 @@
       tts_mode_auto: "Авто — лише коли вона сама захоче надіслати голосове або у відповідь на твоє голосове",
       tts_mode_always: "Завжди — дублювати кожне повідомлення голосом",
       tts_mode_off: "Вимкнено — тільки текст у Telegram (у Web UI кнопка Слухати лишається)",
+      tts_rate_label: "Швидкість мовлення (0.25–2.0)",
       listen: "▶ Слухати",
       playing: "■ Стоп",
       tavily_key: "Ключ Tavily API (необов'язково; DuckDuckGo працює без ключа)",
+      groq_key: "Ключ Groq API (необов'язково, Whisper v3 Turbo STT)",
       api_keys_heading: "API-ключі провайдерів (необов'язково, зберігаються локально)",
       telegram_heading: "Telegram-бот (необов'язково)",
       tg_token: "Токен бота",
@@ -998,9 +1002,10 @@
     $("set-lora-base").value = homeState?.lora_base_model || "";
     $("set-lora-auto").checked = Boolean(homeState?.lora_auto_monthly);
     $("set-tts-mode").value = homeState?.tts?.voice_mode || "auto";
+    if ($("set-tts-rate")) $("set-tts-rate").value = String(homeState?.tts?.speaking_rate ?? 1.0);
     const tts = homeState?.tts;
     $("tts-status-line").textContent = tts?.configured
-      ? `Chirp 3 HD: ${tts.keys_count} key(s) · ${Number(tts.total_remaining_chars).toLocaleString()} free chars left this month (voice: ${tts.voice_default})`
+      ? `Chirp 3 HD: ${tts.keys_count} key(s) · ${Number(tts.total_remaining_chars).toLocaleString()} free chars left this month (voice: ${tts.voice_default}, rate: ${Number(tts.speaking_rate ?? 1.0).toFixed(2)}x)`
       : "Chirp 3 HD: no GOOGLE_TTS_API_KEY configured yet";
     $("set-tg-chat").value = homeState?.telegram_chat_id || "";
     if ($("set-splash-url")) $("set-splash-url").value = homeState?.provider_urls?.splash || "";
@@ -1023,6 +1028,7 @@
       lora_base_model: $("set-lora-base").value.trim(),
       lora_auto_monthly: $("set-lora-auto").checked,
       tts_voice_mode: $("set-tts-mode").value,
+      tts_speaking_rate: $("set-tts-rate") ? Number($("set-tts-rate").value || 1.0) : 1.0,
       api_keys: apiKeys,
     };
     const providerUrls = {};
@@ -1033,6 +1039,8 @@
     if (Object.keys(providerUrls).length) payload.provider_urls = providerUrls;
     const tav = $("set-tavily").value.trim();
     if (tav) payload.tavily_api_key = tav;
+    const groq = $("set-groq") ? $("set-groq").value.trim() : "";
+    if (groq) payload.groq_api_key = groq;
     const tsKey = $("set-typesafe").value.trim();
     if (tsKey) payload.typesafe_api_key = tsKey;
     const tgToken = $("set-tg-token").value.trim();

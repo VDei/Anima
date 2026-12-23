@@ -221,3 +221,329 @@ def test_telegram_reactions(tmp_path: Path, monkeypatch) -> None:
         assert sent == ["/resume\nОсь до чого реакція"]  # No automatic reply to reactions.
     finally:
         world.close()
+
+
+def test_telegram_groq_whisper_stt_and_redirect_protection(tmp_path: Path, monkeypatch) -> None:
+    import sys
+    import urllib.error
+    import pytest
+
+    groq_calls: list[dict[str, Any]] = []
+    evil_hits: list[str] = []
+
+    class FakeGroq(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/evil")
+                self.end_headers()
+                return
+            if self.path == "/evil":
+                evil_hits.append(self.headers.get("Authorization", ""))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"text":"stolen"}')
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length)
+            groq_calls.append({
+                "auth": self.headers.get("Authorization", ""),
+                "body": raw,
+            })
+            resp = json.dumps({"text": "Привіт з Groq Whisper Turbo!"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(resp)
+
+        def do_GET(self) -> None:
+            if self.path == "/evil":
+                evil_hits.append("GET")
+                self.send_response(200)
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = HTTPServer(("127.0.0.1", 0), FakeGroq)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    # Force mlx_whisper and faster_whisper to appear unavailable so Groq path is exercised deterministically
+    monkeypatch.setitem(sys.modules, "mlx_whisper", None)
+    monkeypatch.setitem(sys.modules, "faster_whisper", None)
+
+    cfg = Config(home=tmp_path, telegram_bot_token="BOT_SECRET", telegram_chat_id="555", groq_api_key="GROQ_SECRET")
+    world = World(cfg)
+    world.ensure_initialized()
+    world.set_paused(True)
+    try:
+        tg = TelegramBridge(
+            world,
+            api_base=f"http://127.0.0.1:{port}",
+            groq_stt_url=f"http://127.0.0.1:{port}/openai/v1/audio/transcriptions",
+        )
+        monkeypatch.setattr(tg, "_download_file", lambda fid: b"OggS_FAKE_VOICE_BYTES")
+        monkeypatch.setattr(tg, "_call", lambda method, payload=None, timeout=0: {
+            "ok": True,
+            "result": [{"update_id": 77, "message": {"chat": {"id": 555, "type": "private"}, "voice": {"file_id": "v1"}}}],
+        })
+        assert tg.poll_once() == 1
+        assert len(groq_calls) == 1
+        assert groq_calls[0]["auth"] == "Bearer GROQ_SECRET"
+        assert b"whisper-large-v3-turbo" in groq_calls[0]["body"]
+        assert b"OggS_FAKE_VOICE_BYTES" in groq_calls[0]["body"]
+
+        row = world.store.query_one("SELECT content, channel, telegram_update_id FROM messages WHERE sender_type = 'creator'")
+        assert row is not None
+        assert row["content"] == "[Voice message]: Привіт з Groq Whisper Turbo!"
+        assert row["channel"] == "telegram_voice"
+        assert row["telegram_update_id"] == 77
+
+        # Redirect protection on Groq STT & Telegram API: redirect target MUST NOT be hit
+        tg_redir = TelegramBridge(
+            world,
+            api_base=f"http://127.0.0.1:{port}",
+            groq_stt_url=f"http://127.0.0.1:{port}/redirect",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            tg_redir._transcribe_multipart_whisper(f"http://127.0.0.1:{port}/redirect", "GROQ_SECRET", "whisper-large-v3-turbo", b"OggS")
+        assert exc_info.value.code == 302
+        assert evil_hits == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        world.close()
+
+
+def test_telegram_queue_never_blocks_on_voice_or_permanent_4xx(tmp_path: Path, monkeypatch) -> None:
+    import urllib.error
+    from anima.tts import TTSError
+
+    cfg = Config(
+        home=tmp_path,
+        telegram_bot_token="TEST_TOKEN",
+        telegram_chat_id="555",
+        google_tts_api_key="KEY_1",
+        tts_voice_mode="auto",
+    )
+    world = World(cfg)
+    world.ensure_initialized()
+    tg = TelegramBridge(world)
+    try:
+        # Insert 3 outgoing messages: #1 wants voice (TTS will fail -> must fallback to text),
+        # #2 will permanently HTTP 400 (must NOT block #3, and after 3 tries -> delivered_telegram = -1),
+        # #3 is a normal text message that MUST be delivered immediately!
+        with world.store.tx() as c:
+            c.execute(
+                "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at, want_voice) "
+                "VALUES ('being', 'primary', 'creator', 'creator', 'Voice fallback msg', 'telegram', '2026-01-01T00:00:00Z', 1)"
+            )
+            c.execute(
+                "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at, want_voice) "
+                "VALUES ('being', 'primary', 'creator', 'creator', 'BAD_400_MSG', 'telegram', '2026-01-01T00:00:01Z', 0)"
+            )
+            c.execute(
+                "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at, want_voice) "
+                "VALUES ('being', 'primary', 'creator', 'creator', 'Good third msg', 'telegram', '2026-01-01T00:00:02Z', 0)"
+            )
+
+        monkeypatch.setattr(world.tts, "synthesize", lambda *a, **kw: (_ for _ in ()).throw(TTSError("TTS down")))
+        sent_texts: list[str] = []
+
+        def fake_send_text(chat_id: str, text: str) -> None:
+            if text == "BAD_400_MSG":
+                raise urllib.error.HTTPError("http://tg", 400, "Bad Request", {}, None)  # type: ignore[arg-type]
+            if text == "TRANSIENT_500_MSG":
+                raise urllib.error.HTTPError("http://tg", 500, "Server Error", {}, None)  # type: ignore[arg-type]
+            sent_texts.append(text)
+
+        monkeypatch.setattr(tg, "send_text", fake_send_text)
+
+        # Pass 1: #1 falls back to text, #2 fails 400 (1/3) and is skipped, #3 delivers cleanly!
+        assert tg.deliver_pending() == 2
+        assert sent_texts == ["Voice fallback msg", "Good third msg"]
+
+        # Pass 2 & Pass 3: #2 hits 3/3 permanent failures -> marked delivered_telegram = -1
+        assert tg.deliver_pending() == 0
+        assert tg.deliver_pending() == 0
+        rows = world.store.query("SELECT content, delivered_telegram FROM messages ORDER BY id ASC")
+        assert [(r["content"], r["delivered_telegram"]) for r in rows] == [
+            ("Voice fallback msg", 1),
+            ("BAD_400_MSG", -1),
+            ("Good third msg", 1),
+        ]
+
+        # Transient 5xx MUST still break (preserve ordering, do NOT mark -1)
+        with world.store.tx() as c:
+            c.execute(
+                "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at, want_voice) "
+                "VALUES ('being', 'primary', 'creator', 'creator', 'TRANSIENT_500_MSG', 'telegram', '2026-01-01T00:00:03Z', 0)"
+            )
+            c.execute(
+                "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at, want_voice) "
+                "VALUES ('being', 'primary', 'creator', 'creator', 'After transient', 'telegram', '2026-01-01T00:00:04Z', 0)"
+            )
+        assert tg.deliver_pending() == 0
+        after_rows = world.store.query("SELECT content, delivered_telegram FROM messages WHERE id >= 4 ORDER BY id ASC")
+        assert [(r["content"], r["delivered_telegram"]) for r in after_rows] == [
+            ("TRANSIENT_500_MSG", 0),
+            ("After transient", 0),
+        ]
+    finally:
+        world.close()
+
+
+def test_telegram_transactional_dedup_and_no_lost_updates(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+
+    world = World(Config(home=tmp_path, telegram_bot_token="TEST_TOKEN", telegram_chat_id="555"))
+    world.ensure_initialized()
+    world.set_paused(True)
+    tg = TelegramBridge(world)
+    try:
+        # 1. Replaying the exact same update_id produces only ONE row in messages
+        batch = [
+            {"update_id": 500, "message": {"chat": {"id": 555, "type": "private"}, "text": "Hello once"}},
+        ]
+        monkeypatch.setattr(tg, "_call", lambda method, payload=None, timeout=0: {"ok": True, "result": batch})
+        assert tg.poll_once() == 1
+        assert world.store.kv_get("telegram_offset") == 501
+        # Replay exact same update_id 500 -> deduplicated!
+        assert tg.poll_once() == 0
+        rows = world.store.query("SELECT content, telegram_update_id FROM messages WHERE sender_type = 'creator'")
+        assert len(rows) == 1
+        assert rows[0]["telegram_update_id"] == 500
+
+        # 2. Failure mid-update (#502 voice download fails) does NOT lose #502, while #501 already committed!
+        should_fail = {"flag": True}
+
+        def flaky_download(fid: str) -> bytes:
+            if should_fail["flag"]:
+                raise RuntimeError("transient network drop")
+            return b"OggS"
+
+        monkeypatch.setattr(tg, "_download_file", flaky_download)
+        monkeypatch.setattr(tg, "_transcribe_voice", lambda b: "Voice recovered")
+        batch2 = [
+            {"update_id": 501, "message": {"chat": {"id": 555, "type": "private"}, "text": "Text before voice"}},
+            {"update_id": 502, "message": {"chat": {"id": 555, "type": "private"}, "voice": {"file_id": "v2"}}},
+        ]
+        monkeypatch.setattr(
+            tg,
+            "_call",
+            lambda method, payload=None, timeout=0: {
+                "ok": True,
+                "result": [u for u in batch2 if u["update_id"] >= int((payload or {}).get("offset") or 0)],
+            },
+        )
+        with pytest.raises(RuntimeError, match="transient network drop"):
+            tg.poll_once()
+        # Update 501 is safely committed & offset advanced to 502 (NOT 503!)
+        assert world.store.kv_get("telegram_offset") == 502
+        should_fail["flag"] = False
+        assert tg.poll_once() == 1
+        assert world.store.kv_get("telegram_offset") == 503
+        all_rows = world.store.query("SELECT content, telegram_update_id FROM messages WHERE sender_type = 'creator' ORDER BY id ASC")
+        assert [(r["telegram_update_id"], r["content"]) for r in all_rows] == [
+            (500, "Hello once"),
+            (501, "Text before voice"),
+            (502, "[Voice message]: Voice recovered"),
+        ]
+    finally:
+        world.close()
+
+
+def test_atomic_config_concurrency_and_pairing_race_protection(tmp_path: Path) -> None:
+    cfg = Config(home=tmp_path, telegram_bot_token="TEST_TOKEN")
+    world = World(cfg)
+    world.ensure_initialized()
+    tg = TelegramBridge(world)
+    try:
+        # 1. Group/supergroup/channel & negative chat IDs CANNOT auto-pair
+        allowed, paired, _ = tg._claim_or_check_chat({"chat": {"id": -1001234567, "type": "supergroup"}})
+        assert not allowed and not paired
+        assert world.config.telegram_chat_id == ""
+
+        allowed2, paired2, _ = tg._claim_or_check_chat({"chat": {"id": 999, "type": "group"}})
+        assert not allowed2 and not paired2
+        assert world.config.telegram_chat_id == ""
+
+        # 2. Concurrent auto-pairing race across 8 private chats: ONLY ONE wins, owner ID is never overwritten!
+        barrier = threading.Barrier(8)
+        winners: list[str] = []
+        results: list[tuple[bool, bool, str]] = []
+        res_lock = threading.Lock()
+
+        def try_pair(cid: int) -> None:
+            barrier.wait()
+            ok, newly, who = tg._claim_or_check_chat({"chat": {"id": cid, "type": "private"}})
+            with res_lock:
+                results.append((ok, newly, who))
+                if newly:
+                    winners.append(who)
+
+        threads = [threading.Thread(target=try_pair, args=(1000 + i,)) for i in range(8)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+
+        assert len(winners) == 1
+        owner_id = winners[0]
+        assert world.config.telegram_chat_id == owner_id
+        assert sum(1 for ok, _, _ in results if ok) == 1
+
+        # 3. Concurrent atomic Config.save() from 10 threads + Web UI settings rate update -> zero corruption
+        errors: list[Exception] = []
+        save_barrier = threading.Barrier(10)
+
+        def spam_save(idx: int) -> None:
+            try:
+                save_barrier.wait()
+                for j in range(5):
+                    with world.config.locked():
+                        world.config.tts_speaking_rate = round(0.5 + ((idx + j) % 10) * 0.1, 2)
+                        world.config.save()
+            except Exception as exc:
+                errors.append(exc)
+
+        sthreads = [threading.Thread(target=spam_save, args=(i,)) for i in range(10)]
+        for th in sthreads:
+            th.start()
+        for th in sthreads:
+            th.join()
+
+        assert errors == []
+        saved_json = json.loads(world.config.config_path.read_text(encoding="utf-8"))
+        assert saved_json["telegram_chat_id"] == owner_id
+        assert 0.25 <= saved_json["tts_speaking_rate"] <= 2.0
+        # No leftover temporary files
+        assert list(tmp_path.glob("config.*.tmp")) == []
+
+        # 4. Web UI /api/settings persists tts_speaking_rate and groq_api_key cleanly
+        srv = create_server(world, host="127.0.0.1", port=0)
+        port = srv.server_address[1]
+        st = threading.Thread(target=srv.serve_forever, daemon=True)
+        st.start()
+        try:
+            status, _, _ = _req(
+                f"http://127.0.0.1:{port}/api/settings",
+                method="POST",
+                payload={"tts_speaking_rate": 1.35, "groq_api_key": "gsk_test_123"},
+            )
+            assert status == 200
+            status2, _, raw_state = _req(f"http://127.0.0.1:{port}/api/state")
+            assert status2 == 200
+            state = json.loads(raw_state)
+            assert state["tts"]["speaking_rate"] == 1.35
+            assert world.config.get_groq_api_key() == "gsk_test_123"
+        finally:
+            srv.shutdown()
+            srv.server_close()
+    finally:
+        world.close()

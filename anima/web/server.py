@@ -351,82 +351,93 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
 
             if path == "/api/settings":
                 changed = False
-                if data.get("ui_language") in ("en", "uk"):
-                    world.config.ui_language = data["ui_language"]
-                    changed = True
-                if "web_enabled" in data:
-                    world.config.web_enabled = bool(data["web_enabled"])
-                    changed = True
-                if "server_mode" in data:
-                    world.config.server_mode = bool(data["server_mode"])
-                    changed = True
-                if data.get("computer_use_mode") in ("ask", "always", "off"):
-                    world.config.computer_use_mode = data["computer_use_mode"]
-                    changed = True
-                if data.get("computer_use_backend") in ("auto", "deskdive", "native"):
-                    world.config.computer_use_backend = data["computer_use_backend"]
-                    changed = True
-                if isinstance(data.get("computer_use_remote_url"), str):
-                    world.config.computer_use_remote_url = data["computer_use_remote_url"].strip()
-                    changed = True
-                if isinstance(data.get("computer_use_token"), str) and data["computer_use_token"].strip():
-                    world.config.computer_use_token = data["computer_use_token"].strip()
-                    changed = True
-                if isinstance(data.get("embedding_model"), str):
-                    world.config.embedding_model = data["embedding_model"].strip()
-                    changed = True
-                if isinstance(data.get("lora_base_model"), str):
-                    world.config.lora_base_model = data["lora_base_model"].strip()
-                    changed = True
-                if "lora_auto_monthly" in data:
-                    world.config.lora_auto_monthly = bool(data["lora_auto_monthly"])
-                    changed = True
-                if isinstance(data.get("search_provider"), str) and data["search_provider"].strip():
-                    world.config.search_provider = data["search_provider"].strip().lower()
-                    changed = True
-                if isinstance(data.get("searxng_url"), str):
-                    world.config.searxng_url = data["searxng_url"].strip()
-                    changed = True
-                if isinstance(data.get("tavily_api_key"), str):
-                    world.config.tavily_api_key = data["tavily_api_key"].strip()
-                    changed = True
-                if isinstance(data.get("typesafe_api_key"), str):
-                    world.config.typesafe_api_key = data["typesafe_api_key"].strip()
-                    changed = True
-                if data.get("tts_voice_mode") in ("auto", "always", "off"):
-                    world.config.tts_voice_mode = data["tts_voice_mode"]
-                    changed = True
-                if isinstance(data.get("tts_voice"), str) and data["tts_voice"].strip():
-                    world.config.tts_voice = data["tts_voice"].strip()
-                    changed = True
-                if isinstance(data.get("telegram_bot_token"), str):
-                    world.config.telegram_bot_token = data["telegram_bot_token"].strip()
-                    changed = True
-                if isinstance(data.get("telegram_chat_id"), str):
-                    world.config.telegram_chat_id = data["telegram_chat_id"].strip()
-                    changed = True
-                if isinstance(data.get("api_keys"), dict):
-                    for k, v in data["api_keys"].items():
-                        if isinstance(v, str) and v.strip():
-                            world.config.api_keys[str(k).strip().lower()] = v.strip()
-                            changed = True
-                if isinstance(data.get("provider_url"), dict):
-                    pname = str(data["provider_url"].get("provider") or "").strip().lower()
-                    purl = str(data["provider_url"].get("base_url") or "").strip()
-                    if pname and purl:
-                        world.config.providers.setdefault(pname, {})["base_url"] = purl
-                        world.router._resolved_urls.pop(pname, None)
+                with world.config.locked():
+                    if data.get("ui_language") in ("en", "uk"):
+                        world.config.ui_language = data["ui_language"]
                         changed = True
-                if isinstance(data.get("provider_urls"), dict):
-                    for raw_name, raw_url in data["provider_urls"].items():
-                        pname = str(raw_name or "").strip().lower()
-                        purl = str(raw_url or "").strip() if isinstance(raw_url, str) else ""
+                    if "web_enabled" in data:
+                        world.config.web_enabled = bool(data["web_enabled"])
+                        changed = True
+                    if "server_mode" in data:
+                        world.config.server_mode = bool(data["server_mode"])
+                        changed = True
+                    if data.get("computer_use_mode") in ("ask", "always", "off"):
+                        world.config.computer_use_mode = data["computer_use_mode"]
+                        changed = True
+                    if data.get("computer_use_backend") in ("auto", "deskdive", "native"):
+                        world.config.computer_use_backend = data["computer_use_backend"]
+                        changed = True
+                    if isinstance(data.get("computer_use_remote_url"), str):
+                        world.config.computer_use_remote_url = data["computer_use_remote_url"].strip()
+                        changed = True
+                    if isinstance(data.get("computer_use_token"), str) and data["computer_use_token"].strip():
+                        world.config.computer_use_token = data["computer_use_token"].strip()
+                        changed = True
+                    if isinstance(data.get("embedding_model"), str):
+                        world.config.embedding_model = data["embedding_model"].strip()
+                        changed = True
+                    if isinstance(data.get("lora_base_model"), str):
+                        world.config.lora_base_model = data["lora_base_model"].strip()
+                        changed = True
+                    if "lora_auto_monthly" in data:
+                        world.config.lora_auto_monthly = bool(data["lora_auto_monthly"])
+                        changed = True
+                    if isinstance(data.get("search_provider"), str) and data["search_provider"].strip():
+                        world.config.search_provider = data["search_provider"].strip().lower()
+                        changed = True
+                    if isinstance(data.get("searxng_url"), str):
+                        world.config.searxng_url = data["searxng_url"].strip()
+                        changed = True
+                    if isinstance(data.get("tavily_api_key"), str):
+                        world.config.tavily_api_key = data["tavily_api_key"].strip()
+                        changed = True
+                    if isinstance(data.get("groq_api_key"), str):
+                        world.config.groq_api_key = data["groq_api_key"].strip()
+                        changed = True
+                    if isinstance(data.get("typesafe_api_key"), str):
+                        world.config.typesafe_api_key = data["typesafe_api_key"].strip()
+                        changed = True
+                    if data.get("tts_voice_mode") in ("auto", "always", "off"):
+                        world.config.tts_voice_mode = data["tts_voice_mode"]
+                        changed = True
+                    if isinstance(data.get("tts_voice"), str) and data["tts_voice"].strip():
+                        world.config.tts_voice = data["tts_voice"].strip()
+                        changed = True
+                    if "tts_speaking_rate" in data and data["tts_speaking_rate"] is not None:
+                        try:
+                            world.config.tts_speaking_rate = round(max(0.25, min(2.0, float(data["tts_speaking_rate"]))), 2)
+                            changed = True
+                        except (TypeError, ValueError):
+                            pass
+                    if isinstance(data.get("telegram_bot_token"), str):
+                        world.config.telegram_bot_token = data["telegram_bot_token"].strip()
+                        changed = True
+                    if isinstance(data.get("telegram_chat_id"), str):
+                        world.config.telegram_chat_id = data["telegram_chat_id"].strip()
+                        changed = True
+                    if isinstance(data.get("api_keys"), dict):
+                        for k, v in data["api_keys"].items():
+                            if isinstance(v, str) and v.strip():
+                                world.config.api_keys[str(k).strip().lower()] = v.strip()
+                                changed = True
+                    if isinstance(data.get("provider_url"), dict):
+                        pname = str(data["provider_url"].get("provider") or "").strip().lower()
+                        purl = str(data["provider_url"].get("base_url") or "").strip()
                         if pname and purl:
                             world.config.providers.setdefault(pname, {})["base_url"] = purl
                             world.router._resolved_urls.pop(pname, None)
                             changed = True
+                    if isinstance(data.get("provider_urls"), dict):
+                        for raw_name, raw_url in data["provider_urls"].items():
+                            pname = str(raw_name or "").strip().lower()
+                            purl = str(raw_url or "").strip() if isinstance(raw_url, str) else ""
+                            if pname and purl:
+                                world.config.providers.setdefault(pname, {})["base_url"] = purl
+                                world.router._resolved_urls.pop(pname, None)
+                                changed = True
+                    if changed:
+                        world.config.save()
                 if changed:
-                    world.config.save()
                     if telegram and telegram.enabled:
                         telegram.start()
                     world.publish("settings_updated", {"ui_language": world.config.ui_language})

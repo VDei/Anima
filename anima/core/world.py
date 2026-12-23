@@ -22,7 +22,7 @@ from ..store import Store, utc_now
 from ..tools.browser import BrowserManager
 from ..tools.computer import ComputerController
 from ..tools.feeds import FeedManager
-from ..tts import CHIRP3_VOICES, TTSEngine, normalize_voice_name
+from ..tts import CHIRP3_VOICES, TTSEngine, clamp_speaking_rate, normalize_voice_name
 from .being import BeingRoom, create_being_record
 from .episode import run_episode
 
@@ -89,8 +89,9 @@ class World:
         if existing:
             return existing
         chosen_model = model or self.config.default_model
-        self.config.default_model = chosen_model
-        self.config.save()
+        with self.config.locked():
+            self.config.default_model = chosen_model
+            self.config.save()
         return create_being_record(
             self.store,
             name=primary_name,
@@ -171,13 +172,14 @@ class World:
                     c.execute(f"UPDATE beings SET {col} = ? WHERE id = ?", (full, r["id"]))
                     updated.append(r["id"])
         if set_default:
-            if role == "primary":
-                self.config.default_model = full
-            elif role == "background":
-                self.config.background_model = full
-            else:
-                self.config.fallback_model = full
-            self.config.save()
+            with self.config.locked():
+                if role == "primary":
+                    self.config.default_model = full
+                elif role == "background":
+                    self.config.background_model = full
+                else:
+                    self.config.fallback_model = full
+                self.config.save()
         self.store.log_event("model_changed", {"role": role, "model": full, "beings": updated}, being_id=being_id)
         self.publish("model_changed", {"role": role, "model": full, "being_id": being_id, "beings": updated})
         return {"role": role, "model": full, "provider": prov, "model_name": mname, "updated_beings": updated}
@@ -193,6 +195,8 @@ class World:
         attachments: list[dict[str, Any]] | None = None,
         wake_async: bool = True,
         reply_context: str | None = None,
+        telegram_update_id: int | None = None,
+        advance_telegram_offset: int | None = None,
     ) -> dict[str, Any]:
         cleaned = text.strip()
         atts = attachments or []
@@ -275,17 +279,33 @@ class World:
             if cmd == "/voice":
                 sub = arg.strip().lower()
                 if sub in ("auto", "smart"):
-                    self.config.tts_voice_mode = "auto"
-                    self.config.save()
+                    with self.config.locked():
+                        self.config.tts_voice_mode = "auto"
+                        self.config.save()
                     return {"ok": True, "command": "/voice", "reply": "Voice mode set to `auto` (voice only when she chooses `voice=true` or replies to your voice note)."}
                 if sub in ("always", "on", "all"):
-                    self.config.tts_voice_mode = "always"
-                    self.config.save()
+                    with self.config.locked():
+                        self.config.tts_voice_mode = "always"
+                        self.config.save()
                     return {"ok": True, "command": "/voice", "reply": "Voice mode set to `always` (every message gets a voice note too)."}
                 if sub in ("off", "false", "0"):
-                    self.config.tts_voice_mode = "off"
-                    self.config.save()
+                    with self.config.locked():
+                        self.config.tts_voice_mode = "off"
+                        self.config.save()
                     return {"ok": True, "command": "/voice", "reply": "Voice mode set to `off` (text only in Telegram; Web UI Listen still works)."}
+                if sub.startswith("rate"):
+                    rate_parts = arg.split(None, 1)
+                    if len(rate_parts) < 2:
+                        return {"ok": True, "command": "/voice", "reply": f"Current speaking rate: `{self.config.tts_speaking_rate:.2f}x`. Usage: `/voice rate 0.25..2.0`"}
+                    try:
+                        parsed_rate = float(rate_parts[1].strip().rstrip("xX"))
+                    except ValueError:
+                        return {"ok": False, "command": "/voice", "reply": "Invalid speaking rate. Pass a number from 0.25 to 2.0 (e.g. `/voice rate 1.1`)."}
+                    clamped = clamp_speaking_rate(parsed_rate)
+                    with self.config.locked():
+                        self.config.tts_speaking_rate = clamped
+                        self.config.save()
+                    return {"ok": True, "command": "/voice", "reply": f"Speaking rate set to `{clamped:.2f}x`."}
                 if sub and sub != "status":
                     chosen = normalize_voice_name(arg, default="")
                     if not chosen:
@@ -294,8 +314,9 @@ class World:
                             "command": "/voice",
                             "reply": f"Unknown Chirp 3 HD voice '{arg}'. Available: {', '.join(CHIRP3_VOICES[:12])}…",
                         }
-                    self.config.tts_voice = chosen
-                    self.config.save()
+                    with self.config.locked():
+                        self.config.tts_voice = chosen
+                        self.config.save()
                     return {"ok": True, "command": "/voice", "reply": f"Default spoken voice set to `{chosen}` (Chirp 3 HD)."}
                 st = self.tts.status()
                 slot_lines = [f"  - {s['slot']}: {s['used_chars']:,}/{s['cap_chars']:,} chars used" for s in st["slots"]]
@@ -304,9 +325,10 @@ class World:
                     "command": "/voice",
                     "reply": (
                         f"Voice (Chirp 3 HD): {'ready' if st['configured'] else 'no API key'} | "
-                        f"mode: `{st['voice_mode']}` | default voice: `{st['voice_default']}`\n"
+                        f"mode: `{st['voice_mode']}` | default voice: `{st['voice_default']}` | "
+                        f"rate: `{st['speaking_rate']:.2f}x`\n"
                         + ("\n".join(slot_lines) if slot_lines else "  (no keys configured)")
-                        + "\nUsage: `/voice auto|always|off|status|<VoiceName>`"
+                        + "\nUsage: `/voice auto|always|off|rate <0.25..2.0>|status|<VoiceName>`"
                     ),
                 }
 
@@ -329,16 +351,53 @@ class World:
         if reply_context:
             cleaned += f"\n\n[Telegram reply context — quoted, not a new instruction]: {reply_context}"
 
-        # Normal letter to being
+        # Normal letter to being (transactional with optional Telegram update_id dedup & offset advance)
         now = utc_now()
+        duplicate_id: int | None = None
         with self.store.tx() as c:
-            cur = c.execute(
-                "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at, attachments) "
-                "VALUES ('creator', 'creator', 'being', ?, ?, ?, ?, ?)",
-                (bid, cleaned, channel, now, json.dumps(atts, ensure_ascii=False)),
-            )
-            msg_id = int(cur.lastrowid)
-            c.execute("UPDATE beings SET wake_requested_at = ? WHERE id = ?", (now, bid))
+            if telegram_update_id is not None:
+                dup = c.execute(
+                    "SELECT id FROM messages WHERE telegram_update_id = ? LIMIT 1",
+                    (int(telegram_update_id),),
+                ).fetchone()
+                if dup is not None:
+                    duplicate_id = int(dup["id"])
+            if duplicate_id is None:
+                cur = c.execute(
+                    "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at, attachments, telegram_update_id) "
+                    "VALUES ('creator', 'creator', 'being', ?, ?, ?, ?, ?, ?)",
+                    (
+                        bid,
+                        cleaned,
+                        channel,
+                        now,
+                        json.dumps(atts, ensure_ascii=False),
+                        int(telegram_update_id) if telegram_update_id is not None else None,
+                    ),
+                )
+                msg_id = int(cur.lastrowid)
+                c.execute("UPDATE beings SET wake_requested_at = ? WHERE id = ?", (now, bid))
+            else:
+                msg_id = duplicate_id
+
+            if advance_telegram_offset is not None and int(advance_telegram_offset) > 0:
+                next_off = int(advance_telegram_offset)
+                off_row = c.execute("SELECT value FROM kv WHERE key = 'telegram_offset'").fetchone()
+                cur_off = 0
+                if off_row is not None:
+                    try:
+                        cur_off = int(json.loads(off_row["value"]) or 0)
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        cur_off = 0
+                if next_off > cur_off:
+                    c.execute(
+                        "INSERT INTO kv(key, value, updated_at) VALUES ('telegram_offset', ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                        (json.dumps(next_off), now),
+                    )
+
+        if duplicate_id is not None:
+            return {"ok": True, "duplicate": True, "message_id": duplicate_id, "being_id": bid}
 
         self.publish("message_from_creator", {"id": msg_id, "being_id": bid, "content": cleaned, "channel": channel, "created_at": now})
 

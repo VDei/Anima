@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import os
 import platform
+import tempfile
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 
 PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
@@ -173,11 +176,20 @@ class Config:
     google_tts_api_key_2: str = ""
     tts_voice: str = "Leda"
     tts_voice_mode: str = "auto"   # auto (being's choice or reply to voice) | always | off
+    tts_speaking_rate: float = 1.0 # 0.25 .. 2.0 (1.0 = normal speed)
     tts_monthly_char_cap_per_key: int = 900_000
+    groq_api_key: str = ""
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     providers: dict[str, dict[str, Any]] = field(default_factory=dict)
     api_keys: dict[str, str] = field(default_factory=dict)
+    _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
+
+    @contextmanager
+    def locked(self) -> Iterator["Config"]:
+        """Serialize concurrent config mutations across Web UI, Telegram, and background threads."""
+        with self._lock:
+            yield self
 
     @property
     def db_path(self) -> Path:
@@ -305,6 +317,13 @@ class Config:
             return self.browser_bridge_token.strip()
         return self._lookup_env_or_dotenv("BROWSER_BRIDGE_TOKEN")
 
+    def get_groq_api_key(self) -> str:
+        if self.groq_api_key.strip():
+            return self.groq_api_key.strip()
+        if self.api_keys.get("groq"):
+            return str(self.api_keys["groq"]).strip()
+        return self._lookup_env_or_dotenv("GROQ_API_KEY")
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "default_model": self.default_model,
@@ -340,7 +359,9 @@ class Config:
             "google_tts_api_key_2": self.google_tts_api_key_2,
             "tts_voice": self.tts_voice,
             "tts_voice_mode": self.tts_voice_mode,
+            "tts_speaking_rate": max(0.25, min(2.0, float(self.tts_speaking_rate or 1.0))),
             "tts_monthly_char_cap_per_key": self.tts_monthly_char_cap_per_key,
+            "groq_api_key": self.groq_api_key,
             "telegram_bot_token": self.telegram_bot_token,
             "telegram_chat_id": self.telegram_chat_id,
             "providers": self.providers,
@@ -348,14 +369,30 @@ class Config:
         }
 
     def save(self) -> None:
-        self.home.mkdir(parents=True, exist_ok=True)
-        tmp = self.config_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self.to_dict(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        tmp.replace(self.config_path)
+        with self._lock:
+            self.home.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps(self.to_dict(), indent=2, ensure_ascii=False) + "\n"
+            fd, tmp_name = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=str(self.home))
+            tmp_path = Path(tmp_name)
+            try:
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    try:
+                        os.fsync(fh.fileno())
+                    except OSError:
+                        pass
+                os.replace(tmp_path, self.config_path)
+            except BaseException:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
 
     @classmethod
     def load(cls, home: str | Path | None = None) -> "Config":
@@ -373,7 +410,8 @@ class Config:
                     "computer_use_remote_url", "computer_use_token", "self_repo_path",
                     "embedding_model", "lora_base_model", "lora_auto_monthly", "search_provider",
                     "searxng_url", "browser_bridge_url", "browser_bridge_token", "tavily_api_key", "typesafe_api_key",
-                    "google_tts_api_key", "google_tts_api_key_2", "tts_voice", "tts_voice_mode", "tts_monthly_char_cap_per_key",
+                    "google_tts_api_key", "google_tts_api_key_2", "tts_voice", "tts_voice_mode",
+                    "tts_speaking_rate", "tts_monthly_char_cap_per_key", "groq_api_key",
                     "telegram_bot_token", "telegram_chat_id",
                 ):
                     if key in raw and raw[key] is not None:

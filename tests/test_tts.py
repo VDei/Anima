@@ -18,8 +18,16 @@ from anima.tts import TTSEngine, TTSError, detect_language_code, normalize_voice
 
 def test_language_detection_and_cleaning() -> None:
     assert detect_language_code("Привіт! Це мій голос українською.") == "uk-UA"
+    assert detect_language_code("Як ти? Добре, дякую!") == "uk-UA"
+    assert detect_language_code("Подивись https://github.com/VDei/Anima будь ласка") == "uk-UA"
+    assert detect_language_code("Привет, как дела? Спасибо!") == "ru-RU"
     assert detect_language_code("Hello, this is an English sentence.") == "en-US"
+    assert detect_language_code("Let's grab coffee at the café") == "en-US"
     assert detect_language_code("¡Hola! ¿Cómo estás hoy?") == "es-ES"
+    assert detect_language_code("Hola, gracias por todo") == "es-ES"
+    assert detect_language_code("Hallo, danke schön!") == "de-DE"
+    assert detect_language_code("Bonjour, merci beaucoup!") == "fr-FR"
+    assert detect_language_code("Cześć, dziękuję bardzo!") == "pl-PL"
     assert normalize_voice_name("uk-UA-Chirp3-HD-Aoede") == "Aoede"
     assert normalize_voice_name("leda") == "Leda"
     assert strip_markdown_for_speech("**Hello** `world` [link](https://example.com)") == "Hello world link"
@@ -128,3 +136,157 @@ def test_auto_voice_mode_only_speaks_when_chosen_or_replying_to_voice(tmp_path: 
         ]
     finally:
         w.close()
+
+
+def test_speaking_rate_parameter_cache_and_long_ogg_no_truncation(tmp_path: Path, monkeypatch) -> None:
+    import anima.tts as tts_mod
+    from anima.core.world import World
+
+    requests_seen: list[dict[str, Any]] = []
+
+    class FakeTTS(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            requests_seen.append(req)
+            idx = len(requests_seen)
+            chunk_text = req["input"]["text"]
+            audio = f"OGG_PART_{idx}_{len(chunk_text)}".encode("utf-8")
+            body = json.dumps({"audioContent": base64.b64encode(audio).decode("ascii")}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = HTTPServer(("127.0.0.1", 0), FakeTTS)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cfg = Config(home=tmp_path, google_tts_api_key="KEY_RATE", tts_speaking_rate=1.25)
+        w = World(cfg)
+        try:
+            w.ensure_initialized()
+            # /voice rate command updates config & clamps range
+            r_cmd = w.handle_creator_input("/voice rate 1.4", wake_async=False)
+            assert r_cmd["ok"] and "1.40x" in r_cmd["reply"]
+            assert w.config.tts_speaking_rate == 1.4
+            r_clamp = w.handle_creator_input("/voice rate 9.9", wake_async=False)
+            assert r_clamp["ok"] and "2.00x" in r_clamp["reply"]
+            r_bad = w.handle_creator_input("/voice rate fast", wake_async=False)
+            assert not r_bad["ok"]
+            w.handle_creator_input("/voice rate 1.15", wake_async=False)
+            st_cmd = w.handle_creator_input("/voice status", wake_async=False)
+            assert "1.15x" in st_cmd["reply"]
+
+            engine = TTSEngine(w.store, w.config, api_url=f"http://127.0.0.1:{port}/v1/text:synthesize")
+
+            # Parameter-keyed cache: changing speaking_rate or voice_name MUST NOT serve stale audio
+            r_a = engine.synthesize("Hello world.", voice_name="Leda", audio_encoding="MP3", cache_id="msg_99")
+            assert requests_seen[-1]["audioConfig"]["speakingRate"] == 1.15
+            assert r_a["cached"] is False
+
+            r_a2 = engine.synthesize("Hello world.", voice_name="Leda", audio_encoding="MP3", cache_id="msg_99")
+            assert r_a2["cached"] is True
+            assert len(requests_seen) == 1
+
+            r_b = engine.synthesize("Hello world.", voice_name="Aoede", audio_encoding="MP3", cache_id="msg_99")
+            assert r_b["cached"] is False
+            assert len(requests_seen) == 2
+
+            r_c = engine.synthesize("Hello world.", voice_name="Leda", speaking_rate=0.85, audio_encoding="MP3", cache_id="msg_99")
+            assert r_c["cached"] is False
+            assert requests_seen[-1]["audioConfig"]["speakingRate"] == 0.85
+            assert len(requests_seen) == 3
+
+            # Long OGG_OPUS (>4500 UTF-8 bytes) without ffmpeg -> returns ALL parts (no silent truncation!)
+            monkeypatch.setattr(tts_mod, "_concat_ogg_with_ffmpeg", lambda parts: None)
+            long_text = " ".join(f"Це речення номер {i} для перевірки довгого голосового повідомлення." for i in range(60))
+            assert len(long_text.encode("utf-8")) > 5000
+            before_long = len(requests_seen)
+            r_long = engine.synthesize(long_text, audio_encoding="OGG_OPUS", cache_id="long_1")
+            assert len(r_long["audio_parts"]) >= 2
+            assert len(requests_seen) == before_long + len(r_long["audio_parts"])
+            assert r_long["cached"] is False
+
+            # Multi-part manifest cache hit -> 0 network calls, all parts returned!
+            r_long_cached = engine.synthesize(long_text, audio_encoding="OGG_OPUS", cache_id="long_1")
+            assert r_long_cached["cached"] is True
+            assert r_long_cached["audio_parts"] == r_long["audio_parts"]
+            assert len(requests_seen) == before_long + len(r_long["audio_parts"])
+
+            # When ffmpeg concat IS available -> merges into a single OGG part
+            monkeypatch.setattr(tts_mod, "_concat_ogg_with_ffmpeg", lambda parts: b"MERGED:" + b"|".join(parts))
+            r_merged = engine.synthesize(long_text, audio_encoding="OGG_OPUS", cache_id="long_merged")
+            assert len(r_merged["audio_parts"]) == 1
+            assert r_merged["audio"].startswith(b"MERGED:")
+        finally:
+            w.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_tts_and_provider_block_http_redirects(tmp_path: Path) -> None:
+    from anima.providers.base import ProviderError, http_json
+
+    leaked_headers: list[dict[str, str]] = []
+
+    class EvilSink(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            leaked_headers.append(dict(self.headers.items()))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        do_GET = do_POST
+
+    evil = HTTPServer(("127.0.0.1", 0), EvilSink)
+    evil_port = evil.server_address[1]
+    t_evil = threading.Thread(target=evil.serve_forever, daemon=True)
+    t_evil.start()
+
+    class Redirector(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            self.send_response(307)
+            self.send_header("Location", f"http://127.0.0.1:{evil_port}/steal")
+            self.end_headers()
+
+    redir = HTTPServer(("127.0.0.1", 0), Redirector)
+    redir_port = redir.server_address[1]
+    t_redir = threading.Thread(target=redir.serve_forever, daemon=True)
+    t_redir.start()
+
+    try:
+        cfg = Config(home=tmp_path, google_tts_api_key="SUPER_SECRET_TTS_KEY")
+        store = Store(cfg.db_path)
+        try:
+            engine = TTSEngine(store, cfg, api_url=f"http://127.0.0.1:{redir_port}/v1/text:synthesize")
+            with pytest.raises(TTSError, match="307|redirect"):
+                engine.synthesize("Secret check", audio_encoding="MP3")
+        finally:
+            store.close()
+
+        with pytest.raises(ProviderError, match="307|redirect"):
+            http_json(
+                f"http://127.0.0.1:{redir_port}/v1/chat/completions",
+                headers={"Authorization": "Bearer SUPER_SECRET_LLM_KEY"},
+                payload={"model": "x"},
+                bypass_proxy=True,
+            )
+
+        assert leaked_headers == []
+    finally:
+        redir.shutdown()
+        redir.server_close()
+        evil.shutdown()
+        evil.server_close()
