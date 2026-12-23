@@ -244,7 +244,9 @@ class ModelRouter:
             model_id = self._resolve_auto_model(
                 spec.provider, kind, base_url, api_key, local=bool(settings.get("local"))
             )
-        self._last_resolved_spec = f"{spec.provider}:{model_id}"
+        self._last_resolved_spec = (
+            f"{spec.provider}:{model_id}@{spec.effort}" if spec.effort else f"{spec.provider}:{model_id}"
+        )
         timeout = float(settings.get("timeout") or 300.0)
         tokens = int(max_tokens or settings.get("max_tokens") or 4096)
         tool_list = tools or []
@@ -259,6 +261,7 @@ class ModelRouter:
                         system=system,
                         messages=messages,
                         tools=tool_list,
+                        reasoning_effort=spec.effort,
                         timeout=timeout,
                     )
                 if kind == "ollama":
@@ -306,6 +309,7 @@ class ModelRouter:
                     api_key=api_key,
                     max_tokens=tokens,
                     temperature=temperature,
+                    reasoning_effort=spec.effort,
                     timeout=timeout,
                     local=bool(settings.get("local")),
                     extra_body=settings.get("extra_body"),

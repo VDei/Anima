@@ -1048,6 +1048,7 @@ def complete_chatgpt(
     system: str,
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]],
+    reasoning_effort: str = "",
     timeout: float = 180.0,
 ) -> Reply:
     """Call OpenAI Responses API (/v1/responses, SSE stream) using the ChatGPT subscription token."""
@@ -1058,6 +1059,8 @@ def complete_chatgpt(
         "store": False,
         "stream": True,
     }
+    if reasoning_effort:
+        payload["reasoning"] = {"effort": reasoning_effort}
     if tools:
         payload["tools"] = [
             {

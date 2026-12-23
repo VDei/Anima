@@ -43,19 +43,43 @@ class Reply:
     raw_assistant: dict[str, Any] | None = None
 
 
+VALID_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh"})
+
+
 @dataclass(frozen=True)
 class ModelSpec:
     provider: str
     model: str
+    effort: str = ""
 
     @property
     def full(self) -> str:
-        return f"{self.provider}:{self.model}"
+        base = f"{self.provider}:{self.model}"
+        return f"{base}@{self.effort}" if self.effort else base
+
+
+def _split_effort_suffix(raw: str) -> tuple[str, str]:
+    """Extract optional trailing `@effort` (none|minimal|low|medium|high|xhigh|default|auto).
+
+    Leaves unknown `@...` suffixes (e.g. `@4bit`, `@q8_0`) intact as part of the model ID.
+    """
+    if "@" not in raw:
+        return raw, ""
+    head, tail = raw.rsplit("@", 1)
+    eff = tail.strip().lower()
+    if eff in VALID_REASONING_EFFORTS:
+        return head.strip(), eff
+    if eff in ("default", "auto"):
+        return head.strip(), ""
+    return raw, ""
 
 
 def parse_model_spec(spec: str) -> ModelSpec:
-    """Parse 'provider:model' into ModelSpec. Defaults to 'unsloth' if no prefix."""
+    """Parse 'provider:model[@effort]' into ModelSpec. Defaults to 'unsloth' if no prefix."""
     cleaned = spec.strip()
+    if not cleaned:
+        raise ValueError("Model specification cannot be empty")
+    cleaned, effort = _split_effort_suffix(cleaned)
     if not cleaned:
         raise ValueError("Model specification cannot be empty")
     if ":" in cleaned:
@@ -63,16 +87,18 @@ def parse_model_spec(spec: str) -> ModelSpec:
         prov = prov.strip().lower()
         model = model.strip()
         if prov and model:
-            return ModelSpec(provider=prov, model=model)
+            return ModelSpec(provider=prov, model=model, effort=effort)
+        if prov and not model:
+            raise ValueError(f"Missing model name in specification '{spec}'")
     # Infer provider for common bare cloud model names
     lower = cleaned.lower()
     if lower.startswith("claude-"):
-        return ModelSpec(provider="anthropic", model=cleaned)
+        return ModelSpec(provider="anthropic", model=cleaned, effort=effort)
     if lower.startswith("gemini-"):
-        return ModelSpec(provider="gemini", model=cleaned)
+        return ModelSpec(provider="gemini", model=cleaned, effort=effort)
     if lower.startswith(("gpt-", "o1-", "o3-", "o4-")):
-        return ModelSpec(provider="openai", model=cleaned)
-    return ModelSpec(provider="unsloth", model=cleaned)
+        return ModelSpec(provider="openai", model=cleaned, effort=effort)
+    return ModelSpec(provider="unsloth", model=cleaned, effort=effort)
 
 
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)

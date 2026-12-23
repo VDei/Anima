@@ -86,6 +86,7 @@ def complete_openai_compat(
     api_key: str = "",
     max_tokens: int = 4096,
     temperature: float = 0.75,
+    reasoning_effort: str = "",
     timeout: float = 300.0,
     local: bool = False,
     extra_body: dict[str, Any] | None = None,
@@ -101,6 +102,8 @@ def complete_openai_compat(
         "max_tokens": max_tokens,
         "temperature": temperature,
     }
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
     if tools:
         payload["tools"] = _convert_tools(tools)
         payload["tool_choice"] = "auto"

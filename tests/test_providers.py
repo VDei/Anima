@@ -587,3 +587,119 @@ def test_chatgpt_siwc_security_refresh_and_sse_edge_cases(tmp_path: Path) -> Non
     rep_ref = _read_sse_response(sse_refusal)
     assert rep_ref.stop_reason == "refusal"
     assert rep_ref.text == "I cannot comply."
+
+
+def test_model_spec_effort_suffix_and_provider_payloads(tmp_path: Path) -> None:
+    import time
+    from anima.config import Config
+    from anima.core.world import World
+    from anima.providers.chatgpt import ChatGPTAuth
+
+    # 1. Parsing valid @effort suffixes, @default reset, and preserving non-effort @tags (like @4bit)
+    s1 = parse_model_spec("chatgpt:gpt-6.3-astra@high")
+    assert (s1.provider, s1.model, s1.effort, s1.full) == ("chatgpt", "gpt-6.3-astra", "high", "chatgpt:gpt-6.3-astra@high")
+
+    s2 = parse_model_spec("chatgpt:gpt-6.3-astra@XHIGH")
+    assert (s2.provider, s2.model, s2.effort, s2.full) == ("chatgpt", "gpt-6.3-astra", "xhigh", "chatgpt:gpt-6.3-astra@xhigh")
+
+    s_def = parse_model_spec("chatgpt:gpt-6.3-astra@default")
+    assert (s_def.provider, s_def.model, s_def.effort, s_def.full) == ("chatgpt", "gpt-6.3-astra", "", "chatgpt:gpt-6.3-astra")
+
+    s_quant = parse_model_spec("unsloth:qwen3-32b@4bit")
+    assert (s_quant.provider, s_quant.model, s_quant.effort, s_quant.full) == ("unsloth", "qwen3-32b@4bit", "", "unsloth:qwen3-32b@4bit")
+
+    s_auto = parse_model_spec("splash:auto@medium")
+    assert (s_auto.provider, s_auto.model, s_auto.effort, s_auto.full) == ("splash", "auto", "medium", "splash:auto@medium")
+
+    with pytest.raises(ValueError):
+        parse_model_spec("chatgpt:@high")
+
+    # 2. Live mock HTTP check: ChatGPT Responses API receives reasoning.effort; OpenAI-compat receives reasoning_effort
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    class FakeDualServer(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/v1/models":
+                body = json.dumps({"data": [{"id": "local-qwen"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            captured.append((self.path, payload))
+            if self.path == "/v1/responses":
+                sse = (
+                    "event: response.completed\n"
+                    'data: {"response": {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": "Hi from Astra"}]}]}}\n\n'
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(sse)
+                return
+            if self.path == "/v1/chat/completions":
+                body = json.dumps({"choices": [{"message": {"content": "Hi from Splash"}, "finish_reason": "stop"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = HTTPServer(("127.0.0.1", 0), FakeDualServer)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cfg = Config(home=tmp_path)
+        cfg.providers.setdefault("splash", {})["base_url"] = f"http://127.0.0.1:{port}/v1"
+        world = World(cfg)
+        try:
+            world.ensure_initialized()
+            world.router.chatgpt = ChatGPTAuth(tmp_path, api_url=f"http://127.0.0.1:{port}/v1")
+            world.router.chatgpt._save({
+                "host_id": "urn:uuid:test",
+                "client_id": "oaiapp_real",
+                "access_token": "acc_ok",
+                "refresh_token": "ref_ok",
+                "expires_at": time.time() + 3600,
+                "scope": "chatgpt.tokens.use.direct offline_access",
+            })
+
+            # /model command preserves @high cleanly
+            res = world.handle_creator_input("/model chatgpt:gpt-6.3-astra@high", wake_async=False)
+            assert res["ok"] and res["model"] == "chatgpt:gpt-6.3-astra@high"
+
+            # ChatGPT Responses call includes reasoning: {"effort": "high"} and clean model name
+            rep1 = world.router.complete("chatgpt:gpt-6.3-astra@high", system="sys", messages=[{"role": "user", "text": "hi"}])
+            assert rep1.text == "Hi from Astra"
+            assert captured[-1][0] == "/v1/responses"
+            assert captured[-1][1]["model"] == "gpt-6.3-astra"
+            assert captured[-1][1]["reasoning"] == {"effort": "high"}
+
+            # Without @effort, reasoning key is omitted (uses server default)
+            world.router.complete("chatgpt:gpt-6.3-astra", system="sys", messages=[{"role": "user", "text": "hi"}])
+            assert "reasoning" not in captured[-1][1]
+
+            # Local :auto@low resolves model AND forwards reasoning_effort="low"
+            rep2 = world.router.complete("splash:auto@low", system="sys", messages=[{"role": "user", "text": "hi"}])
+            assert rep2.text == "Hi from Splash"
+            assert captured[-1][0] == "/v1/chat/completions"
+            assert captured[-1][1]["model"] == "local-qwen"
+            assert captured[-1][1]["reasoning_effort"] == "low"
+            assert world.router._last_resolved_spec == "splash:local-qwen@low"
+        finally:
+            world.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()

@@ -231,7 +231,7 @@ class World:
                             f"- Background & Dream: `{being.get('background_model') or '(same as primary)'}`\n"
                             f"- Automatic failover: `{being.get('fallback_model') or '(none)'}`\n"
                             f"Local models detected: {names}\n"
-                            "Usage: `/model provider:model` | `/model bg provider:model|off` | `/model fallback provider:model|off`"
+                            "Usage: `/model provider:model[@low|medium|high|xhigh]` | `/model bg provider:model|off` | `/model fallback provider:model|off`"
                         ),
                     }
                 sub = arg.split(None, 1)
