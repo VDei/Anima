@@ -6,6 +6,7 @@ import json
 import re
 from typing import Any
 
+from ..core.charter import delivered_creator_messages
 from ..providers.router import ModelRouter
 from ..store import Store, utc_now
 from .lint import format_lint_report, lint_memory_graph
@@ -67,17 +68,30 @@ def consolidate_sleep(
     ep_ids: list[int] = []
     for ep in episodes:
         ep_ids.append(int(ep["id"]))
-        excerpt = ep.get("summary") or ""
-        if not excerpt:
-            try:
-                msgs = json.loads(ep.get("messages") or "[]")
-                bits = [m.get("text", "") for m in msgs if m.get("role") == "assistant" and m.get("text")]
+        excerpt = str(ep.get("summary") or "").strip()
+        try:
+            ep_msgs = json.loads(ep.get("messages") or "[]")
+            if not isinstance(ep_msgs, list):
+                ep_msgs = []
+        except Exception:
+            ep_msgs = []
+        sent_texts = delivered_creator_messages(store, being_id, int(ep["id"]))
+        if not excerpt or excerpt == "Quiet waking.":
+            bits = [m.get("text", "") for m in ep_msgs if isinstance(m, dict) and m.get("role") == "assistant" and m.get("text")]
+            if bits:
                 excerpt = " / ".join(b[:240] for b in bits[-2:])
-            except Exception:
-                excerpt = ""
+            elif sent_texts:
+                excerpt = " / ".join(t[:600] for t in sent_texts[-2:])
+        extra_replies = [t for t in sent_texts if t not in excerpt]
+        replies_line = ""
+        if extra_replies:
+            joined = " / ".join(extra_replies[-2:])
+            if len(joined) > 600:
+                joined = joined[:597].rstrip() + "…"
+            replies_line = f"\nCreator replies: {joined}"
         digest_parts.append(
             f"Episode #{ep['id']} ({ep['trigger']}, {ep['started_at'][:16]}, mood={ep.get('mood') or '-'}):\n"
-            f"Summary: {excerpt or '(quiet waking)'}\n"
+            f"Summary: {excerpt or '(quiet waking)'}{replies_line}\n"
             f"Intention left: {ep.get('intention') or '-'}"
         )
 

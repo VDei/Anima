@@ -234,6 +234,50 @@ def _format_elapsed(iso_ts: str, now_utc: datetime | None = None) -> str:
     return f"{int(round(days))} days"
 
 
+RECENT_CONVERSATION_LIMIT = 8
+RECENT_CONVERSATION_CHAR_BUDGET = 2400
+RECENT_MESSAGE_MAX_CHARS = 450
+
+
+def delivered_creator_messages(store: Any, being_id: str, episode_id: int) -> list[str]:
+    """Return non-empty creator-bound replies actually persisted for an episode."""
+    rows = store.query(
+        "SELECT content FROM messages "
+        "WHERE sender_type = 'being' AND sender_id = ? "
+        "  AND recipient_type = 'creator' AND episode_id = ? "
+        "ORDER BY id ASC",
+        (being_id, int(episode_id)),
+    )
+    return [str(r.get("content") or "").strip() for r in rows if str(r.get("content") or "").strip()]
+
+
+def _image_attachment_hints(raw_attachments: Any, message_id: Any) -> list[str]:
+    if isinstance(raw_attachments, str):
+        try:
+            atts = json.loads(raw_attachments or "[]")
+        except Exception:
+            return []
+    elif isinstance(raw_attachments, list):
+        atts = raw_attachments
+    else:
+        return []
+    hints: list[str] = []
+    for att in atts:
+        if not isinstance(att, dict):
+            continue
+        mime = str(att.get("mime_type") or "")
+        if att.get("kind") != "image" and not mime.startswith("image/"):
+            continue
+        label = str(att.get("filename") or "image").strip() or "image"
+        if len(label) > 80:
+            label = label[:77].rstrip() + "…"
+        if message_id is not None:
+            hints.append(f"[image attachment in message #{message_id}: {label} — call `view_message_image(message_id={message_id})` to inspect again]")
+        else:
+            hints.append(f"[image attachment: {label}]")
+    return hints
+
+
 def build_wake_message(
     *,
     being: dict[str, Any],
@@ -247,6 +291,7 @@ def build_wake_message(
     birth_wish: str = "",
     last_creator_msg: dict[str, Any] | None = None,
     release_note: str = "",
+    recent_conversation: list[dict[str, Any]] | None = None,
 ) -> str:
     now_local = datetime.now().strftime("%Y-%m-%d %H:%M")
     state = json.loads(being["state"])
@@ -289,11 +334,57 @@ def build_wake_message(
     elif state.get("intention"):
         parts.append(f"Intention you left yourself: {state['intention']}")
 
+    if recent_conversation:
+        # Keep the newest turns strictly inside RECENT_CONVERSATION_CHAR_BUDGET,
+        # including section header, metadata, newlines, and attachment hints.
+        header = "## Recent Conversation"
+        used = len(header) + 1  # reserve leading newline before section header
+        selected: list[str] = []
+        for m in reversed(recent_conversation[-RECENT_CONVERSATION_LIMIT:]):
+            remaining = RECENT_CONVERSATION_CHAR_BUDGET - used - 1  # newline before this line
+            if remaining <= 0:
+                break
+            mid = m.get("id")
+            who = "Creator" if m.get("sender_type") == "creator" else "You"
+            ts = str(m.get("created_at") or "")[:16]
+            ch = str(m.get("channel") or "").strip()
+            meta_parts = [p for p in (ts, f"via {ch}" if ch else "", f"message #{mid}" if mid is not None else "") if p]
+            body = _fit_text(str(m.get("content") or ""), RECENT_MESSAGE_MAX_CHARS)
+            hints = _image_attachment_hints(m.get("attachments"), mid)
+            prefix = f"- **{who}** ({', '.join(meta_parts)}): "
+            hint_block = ("\n  " + " ".join(hints)) if hints else ""
+            line = prefix + body + hint_block
+            if len(line) > remaining:
+                if selected:
+                    break
+                # Single newest turn exceeds budget: keep a compact hint summary if needed, then trim strictly.
+                if len(prefix + body) > remaining:
+                    line = (prefix + body)[: max(0, remaining)]
+                else:
+                    hint_space = remaining - len(prefix + body)
+                    extra_note = f"\n  [+{len(hints)} image attachment(s)]"
+                    if hint_space >= len(extra_note):
+                        line = prefix + body + extra_note
+                    else:
+                        line = (prefix + body)[:remaining]
+                if len(line) > remaining:
+                    line = line[:remaining]
+            if not line:
+                break
+            selected.append(line)
+            used += 1 + len(line)
+        if selected:
+            selected.reverse()
+            parts.append(f"\n{header}")
+            parts.extend(selected)
+
     if unread_messages:
         parts.append("\n## Unread Messages")
         for m in unread_messages:
             sender = "Creator" if m["sender_type"] == "creator" else f"Being ({m.get('sender_name') or m['sender_id']})"
-            parts.append(f"- From **{sender}** ({m['created_at'][:16]}, via {m['channel']}):\n  {m['content']}")
+            hints = _image_attachment_hints(m.get("attachments"), m.get("id"))
+            id_bit = f", message #{m['id']}" if (hints and m.get("id") is not None) else ""
+            parts.append(f"- From **{sender}** ({m['created_at'][:16]}, via {m['channel']}{id_bit}):\n  {m['content']}")
 
     if pending_relationships:
         parts.append("\n## Pending Relationship Proposals (you are free to accept or decline)")
