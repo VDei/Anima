@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from ..core.being import BeingRoom, create_being_record, update_being_identity
+from ..memory.lint import format_lint_report, format_lint_summary_line, lint_memory_graph
 from ..memory.recall import MemoryEngine
 from ..store import Store, utc_now
 from .browser import BrowserManager, playwright_available
@@ -104,8 +105,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "list_notes",
-        "description": "List all titles of your personal notes.",
-        "parameters": _schema({}),
+        "description": "List all titles of your personal notes. Pass audit=true to also inspect memory & notes graph hygiene (broken [[wikilinks]], orphan/stale notes, near-duplicate active memories, and stale caveats).",
+        "parameters": _schema(
+            {
+                "audit": {
+                    "type": "boolean",
+                    "description": "Optional: true to include a read-only memory & notes graph health audit (default false).",
+                },
+            }
+        ),
     },
     {
         "name": "update_self",
@@ -490,13 +498,23 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             return out
 
         if name == "list_notes":
+            audit = bool(args.get("audit", False))
             rows = ctx.store.query(
                 "SELECT title, length(content) AS chars, updated_at FROM notes WHERE being_id = ? ORDER BY updated_at DESC",
                 (ctx.being_id,),
             )
-            if not rows:
-                return "You have no notes yet."
-            return "\n".join(f"- {r['title']} ({r['chars']} chars, updated {r['updated_at'][:16]})" for r in rows)
+            listing = (
+                "\n".join(f"- {r['title']} ({r['chars']} chars, updated {r['updated_at'][:16]})" for r in rows)
+                if rows
+                else "You have no notes yet."
+            )
+            report = lint_memory_graph(ctx.store, ctx.being_id)
+            if audit:
+                return f"{listing}\n\n{format_lint_report(report, compact=False)}"
+            hint = format_lint_summary_line(report)
+            if hint:
+                return f"{listing}\n\n(Memory hygiene: {hint} — call list_notes(audit=true) for details.)"
+            return listing
 
         if name == "update_self":
             section = str(args.get("section") or "").strip()

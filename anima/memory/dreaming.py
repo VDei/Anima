@@ -8,6 +8,7 @@ from typing import Any
 
 from ..providers.router import ModelRouter
 from ..store import Store, utc_now
+from .lint import format_lint_report, lint_memory_graph
 from .recall import MemoryEngine
 
 
@@ -86,6 +87,14 @@ def consolidate_sleep(
         (being_id,),
     )
 
+    lint_report: dict[str, Any] = {"issue_count": 0}
+    lint_block = ""
+    try:
+        lint_report = lint_memory_graph(store, being_id)
+        lint_block = format_lint_report(lint_report, compact=True)
+    except Exception:
+        lint_block = ""
+
     system = (
         "You are consolidating your own recent wake episodes during quiet sleep. "
         "Write in your own authentic voice and preferred language. "
@@ -105,10 +114,17 @@ def consolidate_sleep(
         if existing_models
         else "(none yet)"
     )
+    lint_section = (
+        f"\n\nMemory & notes graph hygiene (optional observations — resolve open caveats in mental_models "
+        f"or add a cleanup thread only if genuinely worthwhile):\n{lint_block}"
+        if lint_block
+        else ""
+    )
     user_msg = (
         f"Who I am right now: {identity.get('name', being_row['name'])} — {identity.get('narrative', '')[:400]}\n"
         f"Previous focus threads: {json.dumps(state.get('focus_threads') or [], ensure_ascii=False)}\n"
-        f"Current mental models (refine if new episodes deepened or changed them; omit unchanged ones):\n{mm_lines}\n\n"
+        f"Current mental models (refine if new episodes deepened or changed them; omit unchanged ones):\n{mm_lines}"
+        f"{lint_section}\n\n"
         "Recent episodes to consolidate:\n\n" + "\n\n".join(digest_parts)
     )
 
@@ -219,7 +235,12 @@ def consolidate_sleep(
 
     store.log_event(
         "dream_consolidated",
-        {"episodes": ep_ids, "insights_count": len(insights), "mental_models_count": len(mental_models_in)},
+        {
+            "episodes": ep_ids,
+            "insights_count": len(insights),
+            "mental_models_count": len(mental_models_in),
+            "lint_issues": int(lint_report.get("issue_count") or 0),
+        },
         being_id=being_id,
     )
     return {
@@ -228,4 +249,5 @@ def consolidate_sleep(
         "insights": insights,
         "focus_threads": focus_threads,
         "mental_models": mental_models_in,
+        "lint_issues": int(lint_report.get("issue_count") or 0),
     }

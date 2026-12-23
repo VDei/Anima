@@ -19,13 +19,16 @@ from .embeddings import EmbeddingClient, dense_cosine
 
 _WORD_RE = re.compile(r"[^\W_]{2,}", re.UNICODE)
 _WIKILINK_RE = re.compile(r"\[\[([^\]|]+?)(?:\|[^\]]+?)?\]\]")
+_FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 
 
 def extract_wikilinks(text: str) -> list[str]:
-    """Extract unique [[Note Title]] targets (supporting [[Note Title|alias]]) in order."""
+    """Extract unique [[Note Title]] targets (supporting [[Note Title|alias]]), ignoring code spans."""
+    cleaned = _INLINE_CODE_RE.sub(" ", _FENCED_CODE_RE.sub(" ", str(text or "")))
     seen: set[str] = set()
     out: list[str] = []
-    for raw in _WIKILINK_RE.findall(str(text or "")):
+    for raw in _WIKILINK_RE.findall(cleaned):
         title = raw.strip()
         low = title.lower()
         if title and low not in seen:

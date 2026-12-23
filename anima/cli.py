@@ -189,6 +189,25 @@ def cmd_dream(args: argparse.Namespace) -> int:
         w.close()
 
 
+def cmd_lint(args: argparse.Namespace) -> int:
+    from .memory.lint import format_lint_report, lint_memory_graph
+
+    w = _world(args)
+    try:
+        b = w.get_being(args.being)
+        if not b:
+            print(f"Being not found: {args.being}", file=sys.stderr)
+            return 1
+        report = lint_memory_graph(w.store, b["id"])
+        if args.json:
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+        else:
+            print(format_lint_report(report, compact=False))
+        return 0
+    finally:
+        w.close()
+
+
 def cmd_journal(args: argparse.Namespace) -> int:
     w = _world(args)
     try:
@@ -594,6 +613,11 @@ def build_parser() -> argparse.ArgumentParser:
     s_dream = sub.add_parser("dream", help="Run sleep consolidation (dreaming) now")
     s_dream.add_argument("--being", default="primary", help="Being ID")
     s_dream.set_defaults(func=cmd_dream)
+
+    s_lint = sub.add_parser("lint", help="Inspect memory & notes graph hygiene (broken links, orphans, duplicates, stale caveats)")
+    s_lint.add_argument("--being", default="primary", help="Being ID or name")
+    s_lint.add_argument("--json", action="store_true", help="Output structured JSON report")
+    s_lint.set_defaults(func=cmd_lint)
 
     s_journal = sub.add_parser("journal", help="Show recent wake episodes")
     s_journal.add_argument("--being", default="primary", help="Being ID")

@@ -74,6 +74,7 @@ Anima/
 │   │   └── world.py           # Multi-being scheduler, SSE event bus, /model commands, backups
 │   ├── memory/
 │   │   ├── recall.py          # Hybrid FTS5 + multilingual trigram/word cosine + semantic vector recall
+│   │   ├── lint.py            # Read-only memory & [[wikilinks]] graph hygiene linter (orphans, typos, duplicates, caveats)
 │   │   ├── embeddings.py      # Optional dense embeddings (Ollama / Gemini / OpenAI-compat)
 │   │   ├── dreaming.py        # Sleep consolidation into autobiographical insights & Hindsight Living Mental Models
 │   │   └── lora.py            # Unsloth / mlx-lm LoRA JSONL exporter & automated mlx-lm trainer
@@ -99,7 +100,7 @@ Anima/
 │   └── web/
 │       ├── server.py          # ThreadingHTTPServer REST API + SSE live event stream
 │       └── static/            # Vanilla HTML/CSS/JS UI (EN/UK toggle, zero innerHTML, strict CSP)
-└── tests/                     # Automated pytest suite (61 tests)
+└── tests/                     # Automated pytest suite (62 tests)
 ```
 
 ---
@@ -216,6 +217,7 @@ anima model [SPEC] [--role primary|background|fallback] [--all]
 anima chatgpt connect|status|models|disconnect      # Manage ChatGPT / Codex OAuth subscription
 anima wake [--being primary]                        # Trigger an immediate waking
 anima dream [--being primary]                       # Run sleep consolidation now
+anima lint [--being primary] [--json]               # Inspect memory & notes graph hygiene
 anima journal [--being primary] [--limit 10]        # View recent wake episodes
 anima export-lora [--being primary]                 # Export train.jsonl / valid.jsonl for LoRA
 anima train-lora [--base-model MODEL] [--iters 120] # Export & train personal LoRA adapter (mlx-lm)
@@ -263,7 +265,7 @@ pip install -e ".[dev]"
 pytest -v
 ```
 
-The test suite (**61 tests**) verifies SQLite immutability triggers (including `mental_model_history`), multilingual hybrid recall (including `superseded_by` contradiction chains, Ebbinghaus recency/reinforcement, `[[wikilinks]]` 1-hop graph expansion, and Living Mental Models) & semantic embeddings, sleep dreaming with Living Mental Models + protected `caveat` fields & LoRA export/validation, SQLite FTS5 tool-output offload (`inspect_output`), multi-backend web search (`Tavily → SearXNG → Bing → DuckDuckGo`) & `Tavily Extract`, optional headless Playwright `browser` tool & authenticated `browser-bridge` with SSRF route guards, all 5 multimodal provider adapters (including Splash & Unsloth auto-discovery, strict no-redirect API-key protection, and OpenAI SIWC OAuth PKCE with pure-stdlib RS256 JWKS ID-token verification, `chatgpt.tokens.use.direct` scope check, RFC 7009 revoke, refresh `invalid_grant` handling, and Responses SSE), Jev animals, dual-circuit failover, dynamic `<provider>:auto` local model resolution & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use + DeskDive MCP stdio protocol + authenticated Remote Mac Bridge, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS (improved multi-language detection, speaking rate, full-length OGG_OPUS remux/multi-part delivery, parameter-hashed cache), atomic concurrent Config locking, Web UI endpoints, and Telegram bridging (Groq Whisper Large V3 Turbo STT, non-blocking outbound queue, transactional `update_id` deduplication, race-safe private-only auto-pairing, reply context, and emoji reactions).
+The test suite (**62 tests**) verifies SQLite immutability triggers (including `mental_model_history`), multilingual hybrid recall (including `superseded_by` contradiction chains, Ebbinghaus recency/reinforcement, `[[wikilinks]]` 1-hop graph expansion, and Living Mental Models) & semantic embeddings, sleep dreaming with Living Mental Models + protected `caveat` fields & LoRA export/validation, SQLite FTS5 tool-output offload (`inspect_output`), multi-backend web search (`Tavily → SearXNG → Bing → DuckDuckGo`) & `Tavily Extract`, optional headless Playwright `browser` tool & authenticated `browser-bridge` with SSRF route guards, all 5 multimodal provider adapters (including Splash & Unsloth auto-discovery, strict no-redirect API-key protection, and OpenAI SIWC OAuth PKCE with pure-stdlib RS256 JWKS ID-token verification, `chatgpt.tokens.use.direct` scope check, RFC 7009 revoke, refresh `invalid_grant` handling, and Responses SSE), Jev animals, dual-circuit failover, dynamic `<provider>:auto` local model resolution & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use + DeskDive MCP stdio protocol + authenticated Remote Mac Bridge, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS (improved multi-language detection, speaking rate, full-length OGG_OPUS remux/multi-part delivery, parameter-hashed cache), atomic concurrent Config locking, Web UI endpoints, and Telegram bridging (Groq Whisper Large V3 Turbo STT, non-blocking outbound queue, transactional `update_id` deduplication, race-safe private-only auto-pairing, reply context, and emoji reactions).
 
 ---
 

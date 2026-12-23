@@ -212,3 +212,179 @@ def test_memory_supersedes_decay_and_wikilinks(tmp_path: Path) -> None:
         assert rows[0]["superseded_by"] is None
     finally:
         migrated.close()
+
+
+def test_memory_and_notes_linter_edge_cases_dreaming_and_cli(tmp_path: Path, capsys) -> None:
+    import argparse
+    from datetime import datetime, timedelta, timezone
+    from anima.cli import cmd_lint
+    from anima.core.world import World
+    from anima.memory.lint import format_lint_report, lint_memory_graph
+    from anima.memory.recall import extract_wikilinks
+    from anima.tools.registry import ToolContext, execute_tool
+
+    # Code spans (inline & fenced) must NOT be extracted as wikilinks
+    sample = "Use `[[Inline Example]]` or:\n```\n[[Fenced Example]]\n```\nReal link: [[Real Note|alias]]."
+    assert extract_wikilinks(sample) == ["Real Note"]
+
+    cfg = Config(home=tmp_path)
+    w = World(cfg)
+    try:
+        primary = w.ensure_initialized(primary_name="Mica")
+        other = create_being_record(w.store, name="Other", model="unsloth:test", kind="companion")
+        bid = primary["id"]
+        now = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
+        old_30d = (now - timedelta(days=30)).isoformat()
+        old_10d = (now - timedelta(days=10)).isoformat()
+        old_50d = (now - timedelta(days=50)).isoformat()
+        fresh_1d = (now - timedelta(days=1)).isoformat()
+
+        # 1. Empty being is completely clean (compact format == "")
+        empty_rep = lint_memory_graph(w.store, bid, now_utc=now)
+        assert empty_rep["issue_count"] == 0
+        assert format_lint_report(empty_rep, compact=True) == ""
+        assert "clean" in format_lint_report(empty_rep, compact=False).lower()
+
+        # 2. Single note is NOT flagged as an orphan
+        ctx = ToolContext(store=w.store, memory=w.memory, being_id=bid, episode_id=1, rooms_dir=cfg.rooms_dir, config=cfg)
+        execute_tool(ctx, "write_note", {"title": "Paper Archive", "content": "Bodleian folio catalog entry."})
+        single_rep = lint_memory_graph(w.store, bid, now_utc=now)
+        assert single_rep["orphan_notes"] == []
+        assert single_rep["issue_count"] == 0
+
+        # 3. Multi-note graph: valid alias link, typo broken link with suggestion, code-span immunity, self-link orphan
+        execute_tool(ctx, "write_note", {
+            "title": "Watermarks",
+            "content": "Matches [[paper archive|archive]] and typo [[Paper Archiv]]. Example: `[[Ignored Code]]`.",
+        })
+        execute_tool(ctx, "write_note", {
+            "title": "Diary",
+            "content": "Only self-references [[Diary]] and nothing else.",
+        })
+        # Age Diary to 30 days so it's both orphan and stale
+        with w.store.tx() as c:
+            c.execute("UPDATE notes SET updated_at = ? WHERE being_id = ? AND title = 'Diary'", (old_30d, bid))
+
+        # 4. Near-duplicate active memories (Ukrainian) + short non-duplicate + separate being isolation
+        m1 = w.memory.add_memory(bid, "Міка домовилася зберігати спогади про пошук джерел без скорочення деталей.", kind="insight", importance=4)
+        m2 = w.memory.add_memory(bid, "Міка домовилася зберігати спогади про пошук джерел без скорочення деталей і фактів.", kind="insight", importance=4)
+        # Short strings must NOT trigger duplicate false positives
+        w.memory.add_memory(bid, "Дякую за відповідь!", kind="note", importance=2)
+        w.memory.add_memory(bid, "Дякую за відповідь!", kind="note", importance=2)
+        # Other being's broken links / duplicates must NEVER leak into primary's report
+        with w.store.tx() as c:
+            c.execute(
+                "INSERT INTO notes(being_id, title, content, created_at, updated_at) VALUES (?, 'Secret', '[[MissingOther]]', ?, ?)",
+                (other["id"], old_30d, old_30d),
+            )
+            # Mental models: one stale open caveat (10d >= 7d), one fresh caveat (1d < 7d), one low-conf stale (30d)
+            c.execute(
+                "INSERT INTO mental_models(being_id, subject, summary, caveat, confidence, evidence_count, created_at, updated_at) "
+                "VALUES (?, 'OCR pipeline', 'Works on clean scans.', 'Need to verify on curved pages.', 0.75, 2, ?, ?)",
+                (bid, old_10d, old_10d),
+            )
+            c.execute(
+                "INSERT INTO mental_models(being_id, subject, summary, caveat, confidence, evidence_count, created_at, updated_at) "
+                "VALUES (?, 'Fresh idea', 'Just started.', 'Still checking.', 0.6, 1, ?, ?)",
+                (bid, fresh_1d, fresh_1d),
+            )
+            c.execute(
+                "INSERT INTO mental_models(being_id, subject, summary, caveat, confidence, evidence_count, created_at, updated_at) "
+                "VALUES (?, 'Old guess', 'Uncertain hypothesis.', '', 0.4, 1, ?, ?)",
+                (bid, old_30d, old_30d),
+            )
+            # Aging position (50d >= 45d)
+            c.execute(
+                "INSERT INTO positions(being_id, topic, stance, reasoning, confidence, counterargument, updated_at) "
+                "VALUES (?, 'Voice cadence', 'Keep pauses short.', 'Feels natural.', 0.8, 'Long pauses add weight.', ?)",
+                (bid, old_50d),
+            )
+
+        rep = lint_memory_graph(w.store, bid, now_utc=now)
+        assert rep["stats"]["total_notes"] == 3
+        assert rep["stats"]["connected_notes"] == 2
+        assert len(rep["broken_links"]) == 1
+        assert rep["broken_links"][0]["target"] == "Paper Archiv"
+        assert rep["broken_links"][0]["suggestion"] == "Paper Archive"
+        assert [o["title"] for o in rep["orphan_notes"]] == ["Diary"]
+        assert [s["title"] for s in rep["stale_notes"]] == ["Diary"]
+        assert len(rep["duplicate_memories"]) == 1
+        assert (rep["duplicate_memories"][0]["older_id"], rep["duplicate_memories"][0]["newer_id"]) == (m1, m2)
+        assert {c["subject"] for c in rep["stale_caveats"]} == {"OCR pipeline", "Old guess"}
+        assert "Fresh idea" not in {c["subject"] for c in rep["stale_caveats"]}
+        assert [p["topic"] for p in rep["stale_positions"]] == ["Voice cadence"]
+        # Ensure other being's data did not leak
+        assert all(b["target"] != "MissingOther" for b in rep["broken_links"])
+
+        # 5. Superseding older duplicate clears it immediately from lint report!
+        w.memory.add_memory(
+            bid,
+            "Уточнене правило: фіксувати першоджерела та перевірені цитати з посиланнями.",
+            kind="insight",
+            importance=5,
+            supersedes_id=m1,
+        )
+        rep_after_sup = lint_memory_graph(w.store, bid, now_utc=now)
+        assert rep_after_sup["duplicate_memories"] == []
+        assert rep_after_sup["stats"]["superseded_memories"] == 1
+
+        # 6. list_notes() gives compact 1-line hint; list_notes(audit=True) gives full hygiene report
+        plain_list = execute_tool(ctx, "list_notes", {})
+        assert "Memory hygiene:" in plain_list
+        assert "list_notes(audit=true)" in plain_list
+        audit_list = execute_tool(ctx, "list_notes", {"audit": True})
+        assert "Paper Archiv" in audit_list
+        assert "did you mean [[Paper Archive]]" in audit_list
+        assert "OCR pipeline" in audit_list
+
+        # list_notes(audit=True) still reports memory/caveat issues even when a being has 0 notes
+        ctx_other = ToolContext(store=w.store, memory=w.memory, being_id=other["id"], episode_id=1, rooms_dir=cfg.rooms_dir, config=cfg)
+        with w.store.tx() as c:
+            c.execute("UPDATE notes SET content = 'clean' WHERE being_id = ?", (other["id"],))
+        zero_notes_being = create_being_record(w.store, name="ZeroNotes", model="unsloth:test", kind="companion")
+        w.memory.add_memory(zero_notes_being["id"], "Repeated analytical insight about memory graph health checks.", kind="insight")
+        w.memory.add_memory(zero_notes_being["id"], "Repeated analytical insight about memory graph health checks!", kind="insight")
+        ctx_zero = ToolContext(store=w.store, memory=w.memory, being_id=zero_notes_being["id"], episode_id=1, rooms_dir=cfg.rooms_dir, config=cfg)
+        zero_audit = execute_tool(ctx_zero, "list_notes", {"audit": True})
+        assert "You have no notes yet." in zero_audit
+        assert "Near-duplicate active memories" in zero_audit
+
+        # 7. consolidate_sleep() injects compact lint block into dreaming prompt & records lint_issues
+        with w.store.tx() as c:
+            c.execute(
+                "INSERT INTO episodes(being_id, trigger, status, started_at, ended_at, model, system_prompt, messages, steps, summary, mood) "
+                "VALUES (?, 'creator', 'done', ?, ?, 'unsloth:test', 'sys', '[]', 2, 'Reviewed notes.', 'focused')",
+                (bid, fresh_1d, fresh_1d),
+            )
+        captured_prompts: list[str] = []
+        fake_router = MagicMock()
+
+        def fake_complete(candidates, *, system, messages, **kw):
+            captured_prompts.append(messages[0]["text"])
+            return (
+                Reply(text=json.dumps({
+                    "insights": ["Linking notes keeps memory coherent."],
+                    "focus_threads": ["Fix Paper Archiv link"],
+                    "mental_models": [{"subject": "OCR pipeline", "summary": "Verified on curved pages.", "caveat": "", "confidence": 0.9}],
+                })),
+                "unsloth:test",
+            )
+
+        fake_router.complete_with_failover.side_effect = fake_complete
+        dream_res = consolidate_sleep(w.store, w.memory, fake_router, w.store.query_one("SELECT * FROM beings WHERE id = ?", (bid,)))
+        assert dream_res["consolidated"] == 1
+        assert dream_res["lint_issues"] >= 4
+        assert captured_prompts
+        assert "Memory & notes graph hygiene" in captured_prompts[0]
+        assert "Paper Archiv" in captured_prompts[0]
+        assert "OCR pipeline" in captured_prompts[0]
+
+        # 8. CLI `anima lint` works in both text and --json modes
+        capsys.readouterr()
+        rc = cmd_lint(argparse.Namespace(home=str(tmp_path), being="primary", json=True))
+        assert rc == 0
+        parsed_cli = json.loads(capsys.readouterr().out)
+        assert parsed_cli["being_id"] == bid
+        assert parsed_cli["stats"]["total_notes"] == 3
+    finally:
+        w.close()
