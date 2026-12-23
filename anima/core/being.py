@@ -166,6 +166,15 @@ class BeingRoom:
         target = self._safe_path(rel_path)
         if not target.exists() or not target.is_file():
             raise FileNotFoundError(f"No file at '{rel_path}'")
+        if target.suffix.lower() in (".pdf", ".docx", ".odt"):
+            from ..tools.documents import extract_document_text
+
+            res = extract_document_text(target)
+            if res.get("ok") and res.get("text"):
+                meta = f" ({res['pages']} pages)" if res.get("pages") else ""
+                trunc = "\n\n...[truncated]" if res.get("truncated") else ""
+                return f"[Extracted {res['kind'].upper()} text from '{rel_path}'{meta} via {res['extractor']}]\n\n{res['text']}{trunc}"
+            return f"Could not extract text from '{rel_path}': {res.get('note') or 'no readable text found.'}"
         if target.stat().st_size > self.MAX_FILE_BYTES:
             raise ValueError(f"File '{rel_path}' exceeds {self.MAX_FILE_BYTES} bytes")
         return target.read_text(encoding="utf-8", errors="replace")

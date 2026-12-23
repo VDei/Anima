@@ -42,8 +42,9 @@ class OutputBuffer:
         label: str,
         content: str,
         threshold: int = OFFLOAD_THRESHOLD,
+        force: bool = False,
     ) -> str:
-        if tool_name not in OFFLOAD_TOOLS or len(content) <= threshold:
+        if (not force and tool_name not in OFFLOAD_TOOLS) or len(content) <= threshold:
             return content
 
         now = utc_now()

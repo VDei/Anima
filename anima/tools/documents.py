@@ -1,0 +1,448 @@
+"""Pure-stdlib + optional-accelerator document text extraction (PDF, DOCX, ODT, plain text).
+
+Safely handles incoming files (e.g. Telegram documents or room files) with strict bounds:
+- Filename sanitization (no path traversal, control chars, or null bytes)
+- PDF extraction cascade: `pypdf` -> `fitz` (PyMuPDF) -> `pdftotext` CLI -> pure-stdlib
+  FlateDecode/BT-ET fallback (with zlib-bomb decompression bounds)
+- DOCX / ODT extraction via pure-stdlib `zipfile` + XML (with zip-bomb size/entry guards)
+- Plain text / Markdown / JSON / CSV / code / HTML bounded UTF-8 reads
+"""
+
+from __future__ import annotations
+
+import html
+import re
+import shutil
+import subprocess
+import xml.etree.ElementTree as ET
+import zipfile
+import zlib
+from pathlib import Path
+from typing import Any
+
+MAX_DOC_BYTES = 20 * 1024 * 1024
+MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024
+MAX_UNCOMPRESSED_ZIP_BYTES = 20 * 1024 * 1024
+MAX_ZIP_ENTRIES = 500
+MAX_PDF_STREAM_BYTES = 5 * 1024 * 1024
+DEFAULT_MAX_EXTRACT_CHARS = 120_000
+
+_TEXT_EXTENSIONS = frozenset({
+    ".txt", ".md", ".markdown", ".rst", ".csv", ".tsv", ".json", ".jsonl",
+    ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".env", ".log",
+    ".py", ".js", ".ts", ".tsx", ".jsx", ".rs", ".go", ".java", ".kt",
+    ".c", ".h", ".cpp", ".hpp", ".sh", ".bash", ".zsh", ".sql", ".css",
+    ".html", ".htm", ".xml", ".svg", ".tex", ".bib", ".diff", ".patch",
+})
+
+
+def sanitize_filename(raw_name: str | None, *, default_ext: str = "") -> str:
+    """Return a safe, cross-platform basename (no directory traversal or control chars)."""
+    name = str(raw_name or "").replace("\\", "/").split("/")[-1].strip()
+    name = re.sub(r"[\x00-\x1f\x7f]+", "", name)
+    name = name.replace("..", ".")
+    # Preserve Unicode letters/digits plus safe punctuation
+    name = re.sub(r"[^\w.\- ()]+", "_", name, flags=re.UNICODE).strip(" ._")
+    if not name:
+        ext = default_ext if (default_ext.startswith(".") or not default_ext) else f".{default_ext}"
+        return f"document{ext}"
+    if len(name) > 96:
+        p = Path(name)
+        suffix = p.suffix[:16]
+        stem = p.stem[: max(1, 96 - len(suffix))].rstrip(" ._")
+        name = f"{stem}{suffix}" if stem else f"document{suffix}"
+    if default_ext and not Path(name).suffix:
+        ext = default_ext if default_ext.startswith(".") else f".{default_ext}"
+        name = f"{name}{ext}"
+    return name
+
+
+def _normalize_whitespace(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def _unescape_pdf_literal(raw: bytes) -> str:
+    out = bytearray()
+    i = 0
+    n = len(raw)
+    while i < n:
+        b = raw[i]
+        if b == 92 and i + 1 < n:  # backslash
+            nxt = raw[i + 1]
+            if nxt == ord("n"):
+                out.append(10)
+                i += 2
+            elif nxt == ord("r"):
+                out.append(13)
+                i += 2
+            elif nxt == ord("t"):
+                out.append(9)
+                i += 2
+            elif nxt == ord("b"):
+                out.append(8)
+                i += 2
+            elif nxt == ord("f"):
+                out.append(12)
+                i += 2
+            elif nxt in (ord("("), ord(")"), 92):
+                out.append(nxt)
+                i += 2
+            elif nxt in (10, 13):
+                i += 2
+                if nxt == 13 and i < n and raw[i] == 10:
+                    i += 1
+            elif ord("0") <= nxt <= ord("7"):
+                oct_digits = raw[i + 1 : i + 4]
+                m = re.match(rb"[0-7]{1,3}", oct_digits)
+                if m:
+                    out.append(int(m.group(0), 8) & 0xFF)
+                    i += 1 + len(m.group(0))
+                else:
+                    i += 2
+            else:
+                out.append(nxt)
+                i += 2
+        else:
+            out.append(b)
+            i += 1
+    if out.startswith(b"\xfe\xff"):
+        return out[2:].decode("utf-16-be", errors="replace")
+    try:
+        return out.decode("utf-8")
+    except UnicodeDecodeError:
+        return out.decode("latin-1", errors="replace")
+
+
+def _decode_pdf_hex(hex_bytes: bytes) -> str:
+    cleaned = re.sub(rb"\s+", b"", hex_bytes)
+    if len(cleaned) % 2 == 1:
+        cleaned += b"0"
+    try:
+        raw = bytes.fromhex(cleaned.decode("ascii"))
+    except ValueError:
+        return ""
+    if raw.startswith(b"\xfe\xff"):
+        return raw[2:].decode("utf-16-be", errors="replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1", errors="replace")
+
+
+def _extract_pdf_text_from_content_stream(stream: bytes) -> list[str]:
+    pieces: list[str] = []
+    # Match BT ... ET text blocks
+    for block in re.findall(rb"BT\b(.*?)\bET", stream, flags=re.DOTALL):
+        # Extract literal strings (...) and hex strings <...> followed by Tj / TJ / ' / "
+        i = 0
+        n = len(block)
+        line_parts: list[str] = []
+        while i < n:
+            ch = block[i]
+            if ch == ord("("):
+                depth = 1
+                j = i + 1
+                while j < n and depth > 0:
+                    if block[j] == 92 and j + 1 < n:
+                        j += 2
+                        continue
+                    if block[j] == ord("("):
+                        depth += 1
+                    elif block[j] == ord(")"):
+                        depth -= 1
+                    j += 1
+                if depth == 0:
+                    s = _unescape_pdf_literal(block[i + 1 : j - 1])
+                    if s:
+                        line_parts.append(s)
+                    i = j
+                    continue
+            elif ch == ord("<") and i + 1 < n and block[i + 1] != ord("<"):
+                end = block.find(b">", i + 1)
+                if end != -1:
+                    s = _decode_pdf_hex(block[i + 1 : end])
+                    if s:
+                        line_parts.append(s)
+                    i = end + 1
+                    continue
+            i += 1
+        joined = "".join(line_parts).strip()
+        if joined:
+            pieces.append(joined)
+    return pieces
+
+
+def _extract_pdf_stdlib(raw: bytes, *, max_chars: int) -> tuple[str, int | None]:
+    """Best-effort pure-stdlib PDF text extractor (supports uncompressed & FlateDecode streams)."""
+    page_count = len(re.findall(rb"/Type\s*/Page\b(?!s)", raw)) or None
+    collected: list[str] = []
+    total_len = 0
+
+    for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", raw, flags=re.DOTALL):
+        header_window = raw[max(0, m.start() - 320) : m.start()]
+        stream_data = m.group(1)
+        if b"/FlateDecode" in header_window:
+            try:
+                decomp = zlib.decompressobj()
+                stream_data = decomp.decompress(stream_data, MAX_PDF_STREAM_BYTES)
+            except Exception:
+                continue
+        if b"BT" not in stream_data:
+            continue
+        for piece in _extract_pdf_text_from_content_stream(stream_data):
+            collected.append(piece)
+            total_len += len(piece) + 1
+            if total_len >= max_chars + 1000:
+                break
+        if total_len >= max_chars + 1000:
+            break
+
+    text = _normalize_whitespace("\n".join(collected))
+    # Reject gibberish binary noise (must contain readable letters/digits)
+    if text and sum(1 for ch in text if ch.isalnum()) < max(4, len(text) // 20):
+        return "", page_count
+    return text, page_count
+
+
+def _extract_pdf(path: Path, *, max_chars: int) -> dict[str, Any]:
+    # 1. pypdf (pure Python, accurate Unicode/Cyrillic CMap support)
+    for mod_name in ("pypdf", "PyPDF2"):
+        try:
+            mod = __import__(mod_name)
+            reader = mod.PdfReader(str(path))
+            pages_n = len(reader.pages)
+            chunks: list[str] = []
+            acc = 0
+            for idx, page in enumerate(reader.pages):
+                txt = (page.extract_text() or "").strip()
+                if txt:
+                    part = f"--- Page {idx + 1} ---\n{txt}"
+                    chunks.append(part)
+                    acc += len(part)
+                    if acc >= max_chars + 1000:
+                        break
+            full = _normalize_whitespace("\n\n".join(chunks))
+            if full:
+                truncated = len(full) > max_chars
+                return {
+                    "ok": True,
+                    "kind": "pdf",
+                    "text": full[:max_chars],
+                    "pages": pages_n,
+                    "truncated": truncated,
+                    "extractor": mod_name,
+                    "note": "",
+                }
+            return {
+                "ok": False,
+                "kind": "pdf",
+                "text": "",
+                "pages": pages_n,
+                "truncated": False,
+                "extractor": mod_name,
+                "note": "PDF has no selectable text layer (likely scanned/image-only PDF).",
+            }
+        except ImportError:
+            continue
+        except Exception:
+            break
+
+    # 2. PyMuPDF (fitz)
+    try:
+        import fitz  # type: ignore[import-not-found]
+
+        doc = fitz.open(str(path))
+        try:
+            pages_n = len(doc)
+            chunks = []
+            acc = 0
+            for idx, page in enumerate(doc):
+                txt = (page.get_text("text") or "").strip()
+                if txt:
+                    part = f"--- Page {idx + 1} ---\n{txt}"
+                    chunks.append(part)
+                    acc += len(part)
+                    if acc >= max_chars + 1000:
+                        break
+            full = _normalize_whitespace("\n\n".join(chunks))
+            if full:
+                truncated = len(full) > max_chars
+                return {
+                    "ok": True,
+                    "kind": "pdf",
+                    "text": full[:max_chars],
+                    "pages": pages_n,
+                    "truncated": truncated,
+                    "extractor": "fitz",
+                    "note": "",
+                }
+            return {
+                "ok": False,
+                "kind": "pdf",
+                "text": "",
+                "pages": pages_n,
+                "truncated": False,
+                "extractor": "fitz",
+                "note": "PDF has no selectable text layer (likely scanned/image-only PDF).",
+            }
+        finally:
+            doc.close()
+    except ImportError:
+        pass
+    except Exception:
+        pass
+
+    # 3. pdftotext CLI (poppler-utils)
+    pdftotext = shutil.which("pdftotext")
+    if pdftotext:
+        try:
+            proc = subprocess.run(
+                [pdftotext, "-enc", "UTF-8", str(path), "-"],
+                capture_output=True,
+                timeout=20,
+            )
+            if proc.returncode == 0:
+                full = _normalize_whitespace(proc.stdout.decode("utf-8", errors="replace"))
+                if full:
+                    truncated = len(full) > max_chars
+                    return {
+                        "ok": True,
+                        "kind": "pdf",
+                        "text": full[:max_chars],
+                        "pages": None,
+                        "truncated": truncated,
+                        "extractor": "pdftotext",
+                        "note": "",
+                    }
+        except Exception:
+            pass
+
+    # 4. Pure-stdlib fallback
+    try:
+        raw = path.read_bytes()
+        full, pages_n = _extract_pdf_stdlib(raw, max_chars=max_chars)
+        if full:
+            truncated = len(full) > max_chars
+            return {
+                "ok": True,
+                "kind": "pdf",
+                "text": full[:max_chars],
+                "pages": pages_n,
+                "truncated": truncated,
+                "extractor": "stdlib",
+                "note": "",
+            }
+        return {
+            "ok": False,
+            "kind": "pdf",
+            "text": "",
+            "pages": pages_n,
+            "truncated": False,
+            "extractor": "stdlib",
+            "note": (
+                "Could not extract text with built-in parser (PDF may be scanned/image-only or use custom font CMap; "
+                "installing `pypdf` or `poppler-utils` improves PDF support)."
+            ),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "kind": "pdf",
+            "text": "",
+            "pages": None,
+            "truncated": False,
+            "extractor": "stdlib",
+            "note": f"PDF read failed: {type(exc).__name__}",
+        }
+
+
+def _extract_zip_xml_doc(path: Path, kind: str, member: str, *, max_chars: int) -> dict[str, Any]:
+    try:
+        with zipfile.ZipFile(str(path), "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_ZIP_ENTRIES:
+                return {"ok": False, "kind": kind, "text": "", "pages": None, "truncated": False, "extractor": "stdlib-zip", "note": "Archive exceeds safety entry limit."}
+            total_uncompressed = sum(max(0, i.file_size) for i in infos)
+            if total_uncompressed > MAX_UNCOMPRESSED_ZIP_BYTES:
+                return {"ok": False, "kind": kind, "text": "", "pages": None, "truncated": False, "extractor": "stdlib-zip", "note": "Archive exceeds uncompressed size limit."}
+            if member not in zf.namelist():
+                return {"ok": False, "kind": kind, "text": "", "pages": None, "truncated": False, "extractor": "stdlib-zip", "note": f"Missing {member} in {kind} archive."}
+            xml_bytes = zf.read(member)
+        root = ET.fromstring(xml_bytes)
+        paragraphs: list[str] = []
+        for elem in root.iter():
+            tag = elem.tag.rsplit("}", 1)[-1]
+            if tag in ("p", "h"):
+                line = "".join(t for t in elem.itertext()).strip()
+                if line:
+                    paragraphs.append(line)
+        full = _normalize_whitespace("\n".join(paragraphs))
+        if not full:
+            return {"ok": False, "kind": kind, "text": "", "pages": None, "truncated": False, "extractor": "stdlib-zip", "note": "Document contained no extractable text."}
+        return {
+            "ok": True,
+            "kind": kind,
+            "text": full[:max_chars],
+            "pages": None,
+            "truncated": len(full) > max_chars,
+            "extractor": "stdlib-zip",
+            "note": "",
+        }
+    except Exception as exc:
+        return {"ok": False, "kind": kind, "text": "", "pages": None, "truncated": False, "extractor": "stdlib-zip", "note": f"Failed to parse {kind}: {type(exc).__name__}"}
+
+
+def extract_document_text(
+    path: Path,
+    mime_type: str = "",
+    *,
+    max_chars: int = DEFAULT_MAX_EXTRACT_CHARS,
+) -> dict[str, Any]:
+    """Extract readable text from a PDF, DOCX, ODT, or plain-text/code document."""
+    p = Path(path)
+    if not p.exists() or not p.is_file():
+        return {"ok": False, "kind": "missing", "text": "", "pages": None, "truncated": False, "extractor": "", "note": "File not found."}
+    if p.stat().st_size > MAX_DOC_BYTES:
+        return {"ok": False, "kind": "oversized", "text": "", "pages": None, "truncated": False, "extractor": "", "note": f"File exceeds {MAX_DOC_BYTES // (1024 * 1024)} MB limit."}
+
+    suffix = p.suffix.lower()
+    mime = str(mime_type or "").lower()
+
+    if suffix == ".pdf" or "pdf" in mime:
+        return _extract_pdf(p, max_chars=max_chars)
+    if suffix == ".docx" or "wordprocessingml" in mime:
+        return _extract_zip_xml_doc(p, "docx", "word/document.xml", max_chars=max_chars)
+    if suffix == ".odt" or "opendocument.text" in mime:
+        return _extract_zip_xml_doc(p, "odt", "content.xml", max_chars=max_chars)
+
+    if suffix in _TEXT_EXTENSIONS or mime.startswith("text/") or mime in ("application/json", "application/xml", "application/javascript"):
+        raw = p.read_bytes()[:MAX_TEXT_FILE_BYTES]
+        # Guard against binary files disguised with a text extension
+        if b"\x00" in raw[:4096]:
+            return {"ok": False, "kind": "binary", "text": "", "pages": None, "truncated": False, "extractor": "", "note": "File appears to be binary (contains null bytes)."}
+        decoded = raw.decode("utf-8", errors="replace")
+        if suffix in (".html", ".htm") or "html" in mime:
+            decoded = re.sub(r"<script.*?</script>|<style.*?</style>", " ", decoded, flags=re.DOTALL | re.IGNORECASE)
+            decoded = html.unescape(re.sub(r"<[^>]+>", " ", decoded))
+        full = _normalize_whitespace(decoded)
+        return {
+            "ok": bool(full),
+            "kind": "text",
+            "text": full[:max_chars],
+            "pages": None,
+            "truncated": len(full) > max_chars or p.stat().st_size > MAX_TEXT_FILE_BYTES,
+            "extractor": "utf8",
+            "note": "" if full else "Text file is empty.",
+        }
+
+    return {
+        "ok": False,
+        "kind": "binary",
+        "text": "",
+        "pages": None,
+        "truncated": False,
+        "extractor": "",
+        "note": f"Binary or unsupported document type ({mime or suffix or 'unknown'}); original file saved in room inbox.",
+    }

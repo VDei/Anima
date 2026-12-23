@@ -37,6 +37,68 @@ def _scrub_web_tool_args(tool_name: str, args: Any, *, secret: str = "") -> Any:
     return cleaned
 
 
+def _load_message_images(rows: list[dict[str, Any]], *, max_images: int = 4) -> list[dict[str, str]]:
+    images: list[dict[str, str]] = []
+    for m in rows:
+        try:
+            atts = json.loads(m.get("attachments") or "[]")
+        except Exception:
+            atts = []
+        for att in atts:
+            if len(images) >= max_images:
+                return images
+            if isinstance(att, dict) and str(att.get("mime_type", "")).startswith("image/") and att.get("path"):
+                p = Path(att["path"])
+                if p.exists() and p.is_file() and p.stat().st_size <= 8_000_000:
+                    images.append({
+                        "mime_type": att["mime_type"],
+                        "data_b64": base64.b64encode(p.read_bytes()).decode("ascii"),
+                    })
+    return images
+
+
+def _drain_mid_episode_messages(store: Store, being_id: str) -> tuple[list[dict[str, Any]], list[dict[str, str]], bool]:
+    """Atomically fetch and mark unread messages that arrived while a being is mid-waking.
+
+    Clears `beings.wake_requested_at` ONLY if no unread messages remain after draining,
+    preventing both lost messages and redundant follow-up wakes.
+    """
+    now = utc_now()
+    with store.tx() as c:
+        rows = [
+            dict(r)
+            for r in c.execute(
+                "SELECT m.*, b.name AS sender_name FROM messages m "
+                "LEFT JOIN beings b ON b.id = m.sender_id "
+                "WHERE m.recipient_type = 'being' AND m.recipient_id = ? AND m.read_at IS NULL "
+                "ORDER BY m.id ASC",
+                (being_id,),
+            ).fetchall()
+        ]
+        if not rows:
+            return [], [], False
+        ids = tuple(int(r["id"]) for r in rows)
+        placeholders = ",".join("?" for _ in ids)
+        c.execute(f"UPDATE messages SET read_at = ? WHERE id IN ({placeholders})", (now, *ids))
+        remaining = c.execute(
+            "SELECT 1 FROM messages WHERE recipient_type = 'being' AND recipient_id = ? AND read_at IS NULL LIMIT 1",
+            (being_id,),
+        ).fetchone()
+        if remaining is None:
+            c.execute("UPDATE beings SET wake_requested_at = NULL WHERE id = ?", (being_id,))
+    images = _load_message_images(rows, max_images=4)
+    has_voice = any(r.get("sender_type") == "creator" and r.get("channel") == "telegram_voice" for r in rows)
+    return rows, images, has_voice
+
+
+def _format_mid_episode_inbox(rows: list[dict[str, Any]]) -> str:
+    lines = ["(Home) New message(s) arrived while you are awake:"]
+    for m in rows:
+        sender = "Creator" if m.get("sender_type") == "creator" else f"Being ({m.get('sender_name') or m.get('sender_id')})"
+        lines.append(f"- From **{sender}** ({str(m.get('created_at') or '')[:16]}, via {m.get('channel') or 'web'}):\n  {m.get('content') or ''}")
+    return "\n".join(lines)
+
+
 def _mark_interrupted_tools(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """If a previous run crashed after saving assistant tool_calls, mark missing results."""
     if not messages:
@@ -364,6 +426,32 @@ def run_episode(
                         )
                 if ctx.sleep_requested is not None:
                     break
+                if steps < max_steps:
+                    new_rows, new_imgs, new_voice = _drain_mid_episode_messages(store, being_id)
+                    if new_rows:
+                        inj_msg: dict[str, Any] = {"role": "user", "text": _format_mid_episode_inbox(new_rows)}
+                        if new_imgs:
+                            inj_msg["images"] = new_imgs
+                        messages.append(inj_msg)
+                        if any(r.get("sender_type") == "creator" for r in new_rows):
+                            ctx.messaged_creator = False
+                            nudge_sent = False
+                            if trigger != "creator":
+                                trigger = "creator"
+                        if new_voice:
+                            ctx.creator_sent_voice = True
+                        with store.tx() as c:
+                            c.execute(
+                                "UPDATE episodes SET messages = ? WHERE id = ?",
+                                (json.dumps(messages, ensure_ascii=False), episode_id),
+                            )
+                        if on_event:
+                            on_event("mid_episode_message_received", {
+                                "being_id": being_id,
+                                "episode_id": episode_id,
+                                "count": len(new_rows),
+                                "message_ids": [int(r["id"]) for r in new_rows],
+                            })
                 if wrapup_bonus > 0 and not wrapup_notified and steps >= soft_limit and steps < max_steps:
                     wrapup_notified = True
                     messages.append({
@@ -382,6 +470,34 @@ def run_episode(
                 continue
 
             # No tool calls returned
+            if steps < max_steps:
+                new_rows, new_imgs, new_voice = _drain_mid_episode_messages(store, being_id)
+                if new_rows:
+                    inj_msg = {"role": "user", "text": _format_mid_episode_inbox(new_rows)}
+                    if new_imgs:
+                        inj_msg["images"] = new_imgs
+                    messages.append(inj_msg)
+                    if any(r.get("sender_type") == "creator" for r in new_rows):
+                        ctx.messaged_creator = False
+                        nudge_sent = False
+                        if trigger != "creator":
+                            trigger = "creator"
+                    if new_voice:
+                        ctx.creator_sent_voice = True
+                    with store.tx() as c:
+                        c.execute(
+                            "UPDATE episodes SET messages = ? WHERE id = ?",
+                            (json.dumps(messages, ensure_ascii=False), episode_id),
+                        )
+                    if on_event:
+                        on_event("mid_episode_message_received", {
+                            "being_id": being_id,
+                            "episode_id": episode_id,
+                            "count": len(new_rows),
+                            "message_ids": [int(r["id"]) for r in new_rows],
+                        })
+                    continue
+
             if trigger in ("creator", "birth") and not ctx.messaged_creator:
                 if not nudge_sent and steps < max_steps:
                     nudge_sent = True

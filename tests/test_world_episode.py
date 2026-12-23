@@ -217,3 +217,63 @@ def test_wrapup_steps_buffer_on_soft_limit(tmp_path: Path) -> None:
         assert "Wrapped up after notice" in res["summary"]
     finally:
         world.close()
+
+
+def test_mid_episode_live_creator_message_injection_and_sleep_safety(tmp_path: Path) -> None:
+    cfg = Config(home=tmp_path, max_steps_per_wake=6, wrapup_steps_per_wake=0)
+    world = World(cfg)
+    try:
+        b = world.ensure_initialized()
+        seen_live_msg = False
+        calls = 0
+
+        def fake_complete(spec, *, system, messages, tools, temperature=0.8, max_tokens=2048):
+            nonlocal seen_live_msg, calls
+            calls += 1
+            if calls == 1:
+                # While being is mid-episode executing step 1, creator sends a 2nd voice message!
+                world.handle_creator_input(
+                    "[Voice message]: До речі, ще перевір другий пункт!",
+                    being_id=b["id"],
+                    channel="telegram_voice",
+                    wake_async=False,  # lock is held, returns skipped=already_awake, leaves message in DB
+                )
+                return Reply(
+                    text="Checking notes first.",
+                    tool_calls=[ToolCall(id="t1", name="list_notes", arguments={})],
+                )
+            if any("До речі, ще перевір другий пункт!" in str(m.get("text") or "") for m in messages):
+                seen_live_msg = True
+                # While she finishes and calls sleep, a 3rd message arrives — must NOT be lost!
+                world.handle_creator_input(
+                    "Окреме третє повідомлення після сну",
+                    being_id=b["id"],
+                    channel="telegram",
+                    wake_async=False,
+                )
+                return Reply(
+                    text="Saw your live update!",
+                    tool_calls=[
+                        ToolCall(id="m2", name="message_creator", arguments={"text": "Побачила обидва повідомлення одразу!"}),
+                        ToolCall(id="s2", name="sleep", arguments={"summary": "Handled live update cleanly."}),
+                    ],
+                )
+            return Reply(text="Done", tool_calls=[ToolCall(id="s_end", name="sleep", arguments={"summary": "Done"})])
+
+        world.router.complete = fake_complete  # type: ignore[method-assign]
+        world.handle_creator_input("Перше повідомлення", being_id=b["id"], channel="telegram", wake_async=False)
+
+        assert seen_live_msg is True
+        # Because message #2 was telegram_voice, being's auto reply got want_voice = 1!
+        replies = world.store.query("SELECT content, want_voice FROM messages WHERE sender_type = 'being'")
+        assert len(replies) == 1
+        assert replies[0]["content"] == "Побачила обидва повідомлення одразу!"
+        assert replies[0]["want_voice"] == 1
+
+        # Message #1 and #2 were read; message #3 (arrived while calling sleep) stays unread & wake_requested_at is STILL set!
+        unread = world.store.query("SELECT content FROM messages WHERE sender_type = 'creator' AND read_at IS NULL")
+        assert [r["content"] for r in unread] == ["Окреме третє повідомлення після сну"]
+        being_after = world.get_being(b["id"])
+        assert being_after is not None and being_after["wake_requested_at"] is not None
+    finally:
+        world.close()

@@ -547,3 +547,152 @@ def test_atomic_config_concurrency_and_pairing_race_protection(tmp_path: Path) -
             srv.server_close()
     finally:
         world.close()
+
+
+def _make_minimal_pdf(text: str) -> bytes:
+    """Build a valid minimal single-page PDF with a FlateDecode content stream (pure stdlib)."""
+    import zlib
+
+    escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    stream = zlib.compress(f"BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET".encode("latin-1"))
+    objs = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
+        b"4 0 obj << /Length " + str(len(stream)).encode("ascii") + b" /Filter /FlateDecode >> stream\n" + stream + b"\nendstream endobj\n",
+        b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for o in objs:
+        offsets.append(len(out))
+        out.extend(o)
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+    return bytes(out)
+
+
+def _make_minimal_docx(paragraph: str) -> bytes:
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "word/document.xml",
+            f'<?xml version="1.0" encoding="UTF-8"?>'
+            f'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            f'<w:body><w:p><w:r><w:t>{paragraph}</w:t></w:r></w:p></w:body></w:document>',
+        )
+    return buf.getvalue()
+
+
+def test_telegram_pdf_docx_text_documents_and_room_reading(tmp_path: Path, monkeypatch) -> None:
+    from anima.tools.documents import MAX_DOC_BYTES, sanitize_filename
+    from anima.tools.registry import ToolContext, execute_tool
+
+    assert sanitize_filename("../../etc/passwd") == "passwd"
+    assert sanitize_filename("C:\\Users\\test\\Звіт 2026.pdf") == "Звіт 2026.pdf"
+
+    world = World(Config(home=tmp_path, telegram_bot_token="TEST_TOKEN", telegram_chat_id="555"))
+    world.ensure_initialized()
+    world.set_paused(True)
+    tg = TelegramBridge(world)
+
+    pdf_bytes = _make_minimal_pdf("Anima PDF hello from Telegram 2026!")
+    docx_bytes = _make_minimal_docx("Привіт із DOCX документа!")
+    long_txt_bytes = ("Long line of research notes about watermarks and chains. " * 220).encode("utf-8")
+
+    files = {
+        "fid_pdf": pdf_bytes,
+        "fid_docx": docx_bytes,
+        "fid_long": long_txt_bytes,
+    }
+    updates = [
+        {
+            "update_id": 801,
+            "message": {
+                "chat": {"id": 555, "type": "private"},
+                "document": {
+                    "file_id": "fid_pdf",
+                    "file_name": "../../report.pdf",
+                    "mime_type": "application/pdf",
+                    "file_size": len(pdf_bytes),
+                },
+            },
+        },
+        {
+            "update_id": 802,
+            "message": {
+                "chat": {"id": 555, "type": "private"},
+                "caption": "Подивись цей договір",
+                "document": {
+                    "file_id": "fid_docx",
+                    "file_name": "contract.docx",
+                    "mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    "file_size": len(docx_bytes),
+                },
+            },
+        },
+        {
+            "update_id": 803,
+            "message": {
+                "chat": {"id": 555, "type": "private"},
+                "document": {
+                    "file_id": "fid_long",
+                    "file_name": "big_notes.txt",
+                    "mime_type": "text/plain",
+                    "file_size": len(long_txt_bytes),
+                },
+            },
+        },
+        {
+            "update_id": 804,
+            "message": {
+                "chat": {"id": 555, "type": "private"},
+                "document": {
+                    "file_id": "fid_huge",
+                    "file_name": "huge.pdf",
+                    "mime_type": "application/pdf",
+                    "file_size": MAX_DOC_BYTES + 1024,
+                },
+            },
+        },
+    ]
+
+    monkeypatch.setattr(tg, "_call", lambda method, payload=None, timeout=0: {"ok": True, "result": updates})
+    monkeypatch.setattr(tg, "_download_file", lambda fid, max_bytes=MAX_DOC_BYTES: files[fid])
+    try:
+        assert tg.poll_once() == 4
+        rows = world.store.query("SELECT content, attachments FROM messages WHERE sender_type = 'creator' ORDER BY id ASC")
+        assert len(rows) == 4
+
+        # 1. PDF without caption is NOT dropped, text extracted cleanly, saved to room/inbox/report.pdf (no traversal!)
+        assert "Anima PDF hello from Telegram 2026!" in rows[0]["content"]
+        assert "inbox/report.pdf" in rows[0]["content"]
+        att0 = json.loads(rows[0]["attachments"])[0]
+        assert att0["filename"] == "report.pdf"
+        assert (tmp_path / "rooms" / "primary" / "inbox" / "report.pdf").exists()
+
+        # 2. DOCX with caption preserves caption + extracts Ukrainian text via pure stdlib
+        assert "Подивись цей договір" in rows[1]["content"]
+        assert "Привіт із DOCX документа!" in rows[1]["content"]
+
+        # 3. Long document saves extracted text sidecar & gives preview; room_file(read) auto-offloads >8000 chars
+        assert "inbox/big_notes.extracted.txt" in rows[2]["content"]
+        assert (tmp_path / "rooms" / "primary" / "inbox" / "big_notes.extracted.txt").exists()
+
+        # 4. Oversized document (>20 MB) is honestly reported instead of silently dropped
+        assert "exceeded the 20 MB download limit" in rows[3]["content"]
+
+        # 5. room_file(action="read") directly on inbox/report.pdf extracts readable text cleanly!
+        ctx = ToolContext(store=world.store, memory=world.memory, being_id="primary", episode_id=1, rooms_dir=world.config.rooms_dir, config=world.config)
+        pdf_read = execute_tool(ctx, "room_file", {"action": "read", "path": "inbox/report.pdf"})
+        assert "Anima PDF hello from Telegram 2026!" in pdf_read
+        big_read = execute_tool(ctx, "room_file", {"action": "read", "path": "inbox/big_notes.extracted.txt"})
+        assert "inspect_output" in big_read
+    finally:
+        world.close()

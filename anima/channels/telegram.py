@@ -23,7 +23,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from ..core.being import BeingRoom
 from ..core.world import World
+from ..tools.documents import MAX_DOC_BYTES, extract_document_text, sanitize_filename
 
 log = logging.getLogger("anima.telegram")
 
@@ -550,8 +552,9 @@ class TelegramBridge:
             voice_obj = msg.get("voice")
             photos = msg.get("photo")
             doc_obj = msg.get("document")
-            is_img_doc = isinstance(doc_obj, dict) and str(doc_obj.get("mime_type") or "").startswith("image/")
-            if not (msg.get("chat") or {}).get("id") or (not text and not voice_obj and not photos and not is_img_doc):
+            has_doc = isinstance(doc_obj, dict) and bool(doc_obj.get("file_id"))
+            is_img_doc = has_doc and str(doc_obj.get("mime_type") or "").startswith("image/")
+            if not (msg.get("chat") or {}).get("id") or (not text and not voice_obj and not photos and not has_doc):
                 self._advance_offset(uid + 1)
                 continue
 
@@ -564,6 +567,15 @@ class TelegramBridge:
                     self.send_text(chat_id, "Paired with Anima home.")
                 except Exception as exc:
                     log.debug("Pairing greeting failed: %s", exc)
+
+            # Resolve @BeingName target early so attached documents land in the right being's room/inbox
+            being_id = "primary"
+            if text.startswith("@"):
+                parts = text[1:].split(None, 1)
+                found = self.world.get_being(parts[0])
+                if found:
+                    being_id = found["id"]
+                    text = parts[1].strip() if len(parts) == 2 else ""
 
             channel = "telegram"
             attachments: list[dict[str, Any]] = []
@@ -614,9 +626,93 @@ class TelegramBridge:
                     attachments.append({"kind": "image", "mime_type": mime, "path": str(out_path), "filename": out_path.name})
                     if not text:
                         text = "[Image attached]"
+            elif has_doc and isinstance(doc_obj, dict):
+                fid = str(doc_obj.get("file_id") or "")
+                mime = str(doc_obj.get("mime_type") or "application/octet-stream")
+                low_mime = mime.lower()
+                default_ext = (
+                    ".pdf" if "pdf" in low_mime
+                    else ".docx" if "wordprocessingml" in low_mime
+                    else ".odt" if "opendocument.text" in low_mime
+                    else ".json" if "json" in low_mime
+                    else ".csv" if "csv" in low_mime
+                    else ".md" if "markdown" in low_mime
+                    else ".txt" if low_mime.startswith("text/")
+                    else ""
+                )
+                safe_name = sanitize_filename(doc_obj.get("file_name"), default_ext=default_ext)
+                fsize = doc_obj.get("file_size")
+                raw_doc: bytes | None = None
+                doc_oversized = False
+                if isinstance(fsize, int) and fsize > MAX_DOC_BYTES:
+                    doc_oversized = True
+                else:
+                    try:
+                        raw_doc = self._download_file(fid, max_bytes=MAX_DOC_BYTES)
+                    except ValueError:
+                        doc_oversized = True
+                if doc_oversized:
+                    note = f"[Document '{safe_name}' ({mime}) exceeded the {MAX_DOC_BYTES // (1024 * 1024)} MB download limit and could not be downloaded.]"
+                    text = f"{text}\n\n{note}".strip() if text else note
+                elif raw_doc is None:
+                    note = f"[Document '{safe_name}' ({mime}) could not be downloaded from Telegram.]"
+                    text = f"{text}\n\n{note}".strip() if text else note
+                else:
+                    media_dir = self.world.config.home / "media"
+                    media_dir.mkdir(parents=True, exist_ok=True)
+                    media_path = media_dir / f"tg_{uid}_{safe_name}"
+                    media_path.write_bytes(raw_doc)
 
-            being_id = "primary"
-            if text.startswith("@"):
+                    # Copy into the target being's personal room/inbox so she can inspect it via room_file
+                    room = BeingRoom(self.world.config.rooms_dir, being_id)
+                    inbox_dir = room.root / "inbox"
+                    inbox_dir.mkdir(parents=True, exist_ok=True)
+                    room_name = safe_name if not (inbox_dir / safe_name).exists() else f"tg_{uid}_{safe_name}"
+                    room_file_path = inbox_dir / room_name
+                    room_file_path.write_bytes(raw_doc)
+                    rel_room_path = f"inbox/{room_name}"
+
+                    extracted = extract_document_text(media_path, mime_type=mime)
+                    extracted_text = str(extracted.get("text") or "")
+                    extracted_rel = ""
+                    doc_lines = [
+                        f"[Document attached: '{safe_name}' ({mime}, {len(raw_doc):,} bytes) — saved in your room at `{rel_room_path}`]"
+                    ]
+                    if extracted.get("ok") and extracted_text:
+                        pages_info = f", {extracted['pages']} pages" if extracted.get("pages") else ""
+                        if len(extracted_text) <= 3200:
+                            doc_lines.append(f"Extracted content ({len(extracted_text):,} chars{pages_info}):\n{extracted_text}")
+                        else:
+                            # Save full extracted UTF-8 text alongside so she can read/search the entire document
+                            txt_stem = Path(room_name).stem
+                            txt_name = f"{txt_stem}.extracted.txt"
+                            if (inbox_dir / txt_name).exists():
+                                txt_name = f"tg_{uid}_{txt_stem}.extracted.txt"
+                            (inbox_dir / txt_name).write_bytes(extracted_text.encode("utf-8")[:BeingRoom.MAX_FILE_BYTES])
+                            extracted_rel = f"inbox/{txt_name}"
+                            doc_lines.append(
+                                f"Extracted preview ({len(extracted_text):,} chars total{pages_info}; "
+                                f"full text saved at `{extracted_rel}` — use `room_file(action='read', path='{extracted_rel}')` "
+                                f"or `room_file(action='read', path='{rel_room_path}')` to read more):\n"
+                                f"{extracted_text[:2200]}\n...[preview truncated]"
+                            )
+                    elif extracted.get("note"):
+                        doc_lines.append(f"Note: {extracted['note']}")
+
+                    attachments.append({
+                        "kind": "document",
+                        "mime_type": mime,
+                        "path": str(media_path),
+                        "room_path": rel_room_path,
+                        "extracted_room_path": extracted_rel,
+                        "filename": safe_name,
+                        "size_bytes": len(raw_doc),
+                        "extracted_chars": len(extracted_text),
+                    })
+                    doc_block = "\n".join(doc_lines)
+                    text = f"{text}\n\n{doc_block}".strip() if text else doc_block
+
+            if being_id == "primary" and text.startswith("@"):
                 parts = text[1:].split(None, 1)
                 if len(parts) == 2:
                     found = self.world.get_being(parts[0])

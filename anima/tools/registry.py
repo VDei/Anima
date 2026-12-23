@@ -373,9 +373,16 @@ def available_tools(config: Any) -> list[dict[str, Any]]:
 
 def execute_tool(ctx: ToolContext, name: str, args: dict[str, Any]) -> str:
     result = _execute_tool_inner(ctx, name, args)
-    if name in OFFLOAD_TOOLS and isinstance(result, str):
+    if (
+        isinstance(result, str)
+        and (
+            name in OFFLOAD_TOOLS
+            or (name == "room_file" and str(args.get("action") or "").strip() == "read" and len(result) > 8000)
+        )
+    ):
         label = str(
-            args.get("url")
+            args.get("path")
+            or args.get("url")
             or args.get("command")
             or args.get("query")
             or args.get("action")
@@ -387,6 +394,7 @@ def execute_tool(ctx: ToolContext, name: str, args: dict[str, Any]) -> str:
             tool_name=name,
             label=label,
             content=result,
+            force=(name == "room_file"),
         )
     return result
 
