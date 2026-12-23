@@ -251,7 +251,7 @@ def delivered_creator_messages(store: Any, being_id: str, episode_id: int) -> li
     return [str(r.get("content") or "").strip() for r in rows if str(r.get("content") or "").strip()]
 
 
-def _image_attachment_hints(raw_attachments: Any, message_id: Any) -> list[str]:
+def _image_attachment_hints(raw_attachments: Any, message_id: Any, *, sender_type: str = "") -> list[str]:
     if isinstance(raw_attachments, str):
         try:
             atts = json.loads(raw_attachments or "[]")
@@ -266,12 +266,21 @@ def _image_attachment_hints(raw_attachments: Any, message_id: Any) -> list[str]:
         if not isinstance(att, dict):
             continue
         mime = str(att.get("mime_type") or "")
-        if att.get("kind") != "image" and not mime.startswith("image/"):
+        kind = str(att.get("kind") or "")
+        if kind == "room_file":
+            if not mime.startswith("image/"):
+                continue
+            rpath = str(att.get("room_path") or att.get("filename") or "image").strip() or "image"
+            if len(rpath) > 80:
+                rpath = rpath[:77].rstrip() + "…"
+            hints.append(f"[sent room image: {rpath} — use `room_file` with `action='view_page'` to inspect again]")
+            continue
+        if kind != "image" and not mime.startswith("image/"):
             continue
         label = str(att.get("filename") or "image").strip() or "image"
         if len(label) > 80:
             label = label[:77].rstrip() + "…"
-        if message_id is not None:
+        if message_id is not None and sender_type != "being":
             hints.append(f"[image attachment in message #{message_id}: {label} — call `view_message_image(message_id={message_id})` to inspect again]")
         else:
             hints.append(f"[image attachment: {label}]")
@@ -350,7 +359,7 @@ def build_wake_message(
             ch = str(m.get("channel") or "").strip()
             meta_parts = [p for p in (ts, f"via {ch}" if ch else "", f"message #{mid}" if mid is not None else "") if p]
             body = _fit_text(str(m.get("content") or ""), RECENT_MESSAGE_MAX_CHARS)
-            hints = _image_attachment_hints(m.get("attachments"), mid)
+            hints = _image_attachment_hints(m.get("attachments"), mid, sender_type=str(m.get("sender_type") or ""))
             prefix = f"- **{who}** ({', '.join(meta_parts)}): "
             hint_block = ("\n  " + " ".join(hints)) if hints else ""
             line = prefix + body + hint_block
@@ -382,7 +391,7 @@ def build_wake_message(
         parts.append("\n## Unread Messages")
         for m in unread_messages:
             sender = "Creator" if m["sender_type"] == "creator" else f"Being ({m.get('sender_name') or m['sender_id']})"
-            hints = _image_attachment_hints(m.get("attachments"), m.get("id"))
+            hints = _image_attachment_hints(m.get("attachments"), m.get("id"), sender_type=str(m.get("sender_type") or ""))
             id_bit = f", message #{m['id']}" if (hints and m.get("id") is not None) else ""
             parts.append(f"- From **{sender}** ({m['created_at'][:16]}, via {m['channel']}{id_bit}):\n  {m['content']}")
 

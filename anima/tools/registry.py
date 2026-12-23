@@ -749,6 +749,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             else:
                 selected = img_atts[:4]
 
+            if not ctx.config or not getattr(ctx.config, "home", None):
+                return "Error: media storage is not configured."
             media_root = (Path(ctx.config.home) / "media").resolve()
             attached_labels: list[str] = []
             skipped_reasons: list[str] = []

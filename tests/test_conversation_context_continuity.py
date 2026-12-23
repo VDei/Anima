@@ -616,3 +616,63 @@ def test_birth_waking_with_no_history_omits_recent_conversation(tmp_path: Path) 
         assert "## Recent Conversation" not in text
     finally:
         world.store.close()
+
+
+def test_outgoing_room_file_image_hint_and_mid_episode_id(tmp_path: Path) -> None:
+    from anima.core.episode import _format_mid_episode_inbox
+
+    world = _make_world(tmp_path)
+    try:
+        room_dir = tmp_path / "rooms" / "primary"
+        room_dir.mkdir(parents=True, exist_ok=True)
+        (room_dir / "chart.png").write_bytes(TINY_PNG_BYTES)
+
+        def fake_ep1(model_spec: str, system: str, messages: list[dict[str, Any]], **kw: Any) -> Reply:
+            if len(messages) == 1:
+                return Reply(
+                    text="",
+                    tool_calls=[
+                        ToolCall(
+                            id="rf1",
+                            name="message_creator",
+                            arguments={"text": "Here is the chart.", "file_path": "chart.png"},
+                        )
+                    ],
+                )
+            return Reply(text="")
+
+        world.router.complete = fake_ep1  # type: ignore[method-assign]
+        assert world.handle_creator_input("Send me the chart", channel="telegram", wake_async=False)["ok"]
+
+        captured: list[str] = []
+
+        def fake_ep2(model_spec: str, system: str, messages: list[dict[str, Any]], **kw: Any) -> Reply:
+            captured.append(messages[0]["text"])
+            return Reply(text="")
+
+        world.router.complete = fake_ep2  # type: ignore[method-assign]
+        assert world.handle_creator_input("Got it, thanks!", channel="telegram", wake_async=False)["ok"]
+
+        assert captured
+        prompt = captured[0]
+        assert "## Recent Conversation" in prompt
+        # Outgoing room_file PNG must NOT emit a broken view_message_image() hint
+        assert "view_message_image(" not in prompt
+        assert "[sent room image: chart.png" in prompt
+        assert "room_file" in prompt
+
+        # Mid-episode incoming message with image includes message #ID just like Unread Messages
+        mid_text = _format_mid_episode_inbox([
+            {
+                "id": 77,
+                "sender_type": "creator",
+                "sender_id": "creator",
+                "channel": "telegram",
+                "created_at": "2026-01-01T12:00:00+00:00",
+                "content": "Another photo",
+                "attachments": json.dumps([{"kind": "image", "mime_type": "image/png", "filename": "pic.png"}]),
+            }
+        ])
+        assert "message #77" in mid_text
+    finally:
+        world.store.close()
