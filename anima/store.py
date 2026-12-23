@@ -229,7 +229,6 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages(sender_id, recipient_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient_type, recipient_id, read_at);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_tg_uid ON messages(telegram_update_id) WHERE telegram_update_id IS NOT NULL;
 
 CREATE TRIGGER IF NOT EXISTS messages_no_delete BEFORE DELETE ON messages BEGIN
     SELECT RAISE(ABORT, 'Messages cannot be deleted');
