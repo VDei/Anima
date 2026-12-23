@@ -29,7 +29,9 @@ from ..tools.documents import (
     MAX_DOC_BYTES,
     extract_document_text,
     find_pdf_visual_pages,
+    guess_mime_type,
     render_pdf_pages,
+    resolve_safe_room_attachment,
     sanitize_filename,
     validate_static_image_bytes,
     wrap_untrusted_document,
@@ -108,6 +110,80 @@ class TelegramBridge:
         req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
         with _secure_opener(url).open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    def _send_multipart_media(
+        self,
+        method: str,
+        field_name: str,
+        chat_id: str,
+        raw_bytes: bytes,
+        *,
+        filename: str,
+        mime_type: str,
+        caption: str = "",
+        timeout: float = 60.0,
+    ) -> dict[str, Any]:
+        token = self.world.config.get_telegram_token()
+        if not token:
+            raise RuntimeError("Telegram bot token is not configured")
+        safe_fn = sanitize_filename(filename).replace('"', "_").replace("\r", "").replace("\n", "")
+        safe_mime = str(mime_type or "application/octet-stream").replace("\r", "").replace("\n", "")
+        boundary = f"----AnimaMedia{id(raw_bytes):x}"
+        parts = [
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n".encode("utf-8"),
+        ]
+        if caption:
+            parts.append(
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{caption[:1024]}\r\n".encode("utf-8")
+            )
+        parts.append(
+            (
+                f"--{boundary}\r\n"
+                f"Content-Disposition: form-data; name=\"{field_name}\"; filename=\"{safe_fn}\"\r\n"
+                f"Content-Type: {safe_mime}\r\n\r\n"
+            ).encode("utf-8") + raw_bytes + b"\r\n"
+        )
+        parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+        body = b"".join(parts)
+        url = f"{self.api_base}/bot{token}/{method}"
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        with _secure_opener(url).open(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        self._remember_sent(chat_id, data, caption or f"(file: {safe_fn})")
+        return data
+
+    def send_document(
+        self,
+        chat_id: str,
+        file_bytes: bytes,
+        *,
+        filename: str,
+        mime_type: str = "application/octet-stream",
+        caption: str = "",
+    ) -> dict[str, Any]:
+        """Upload any allowed room file via Telegram `sendDocument` (pure stdlib multipart)."""
+        return self._send_multipart_media(
+            "sendDocument", "document", chat_id, file_bytes, filename=filename, mime_type=mime_type, caption=caption
+        )
+
+    def send_photo(
+        self,
+        chat_id: str,
+        img_bytes: bytes,
+        *,
+        filename: str = "image.jpg",
+        mime_type: str = "image/jpeg",
+        caption: str = "",
+    ) -> dict[str, Any]:
+        """Upload a validated static image via Telegram `sendPhoto` (pure stdlib multipart)."""
+        return self._send_multipart_media(
+            "sendPhoto", "photo", chat_id, img_bytes, filename=filename, mime_type=mime_type, caption=caption
+        )
 
     def send_voice(self, chat_id: str, ogg_bytes: bytes, *, filename: str = "voice.ogg") -> dict[str, Any]:
         """Upload an OGG_OPUS voice note via Telegram `sendVoice` (pure stdlib multipart/form-data)."""
@@ -422,6 +498,56 @@ class TelegramBridge:
             self.world.store.kv_set(part_key, idx + 1)
         return len(parts)
 
+    def _send_outgoing_attachments(
+        self,
+        chat_id: str,
+        being_id: str,
+        raw_attachments: str | None,
+        msg_id: int,
+    ) -> int:
+        """Deliver validated room_file attachments for an outgoing message with partial-resume safety."""
+        if not raw_attachments:
+            return 0
+        try:
+            items = json.loads(raw_attachments)
+        except Exception:
+            return 0
+        if not isinstance(items, list) or not items:
+            return 0
+        att_key = f"tg_att_sent:{msg_id}"
+        already = int(self.world.store.kv_get(att_key, 0) or 0)
+        room = BeingRoom(self.world.config.rooms_dir, being_id)
+        delivered = 0
+        for idx in range(already, len(items)):
+            att = items[idx]
+            if not isinstance(att, dict) or att.get("kind") != "room_file":
+                self.world.store.kv_set(att_key, idx + 1)
+                continue
+            rel = str(att.get("room_path") or "")
+            ok_f, resolved, err_f = resolve_safe_room_attachment(room.root, rel, max_bytes=MAX_DOC_BYTES)
+            if not ok_f or resolved is None:
+                log.warning("Skipping unsafe or missing outgoing attachment for #%s (%s): %s", msg_id, rel, err_f)
+                self.world.store.kv_set(att_key, idx + 1)
+                continue
+            raw_bytes = resolved.read_bytes()
+            fname = sanitize_filename(str(att.get("filename") or resolved.name))
+            mime = str(att.get("mime_type") or guess_mime_type(resolved))
+            img_ok, canon_mime, _, _ = validate_static_image_bytes(raw_bytes, max_bytes=10 * 1024 * 1024)
+            if img_ok:
+                try:
+                    self.send_photo(chat_id, raw_bytes, filename=fname, mime_type=canon_mime)
+                except urllib.error.HTTPError as pexc:
+                    if pexc.code == 400:
+                        log.warning("sendPhoto HTTP 400 for #%s (%s); falling back to sendDocument", msg_id, fname)
+                        self.send_document(chat_id, raw_bytes, filename=fname, mime_type=canon_mime)
+                    else:
+                        raise
+            else:
+                self.send_document(chat_id, raw_bytes, filename=fname, mime_type=mime)
+            self.world.store.kv_set(att_key, idx + 1)
+            delivered += 1
+        return delivered
+
     def deliver_pending(self) -> int:
         with self.world.config.locked():
             chat_id = str(self.world.config.telegram_chat_id or "").strip()
@@ -429,7 +555,7 @@ class TelegramBridge:
         if not self.enabled or not chat_id:
             return 0
         rows = self.world.store.query(
-            "SELECT m.id, m.sender_id, m.content, m.want_voice, b.name AS sender_name, b.identity AS sender_identity "
+            "SELECT m.id, m.sender_id, m.content, m.want_voice, m.attachments, b.name AS sender_name, b.identity AS sender_identity "
             "FROM messages m LEFT JOIN beings b ON b.id = m.sender_id "
             "WHERE m.sender_type = 'being' AND m.recipient_type = 'creator' AND m.delivered_telegram = 0 "
             "ORDER BY m.id ASC LIMIT 10"
@@ -449,6 +575,7 @@ class TelegramBridge:
             try:
                 part_key = f"tg_voice_parts_sent:{mid}"
                 text_key = f"tg_text_sent:{mid}"
+                att_key = f"tg_att_sent:{mid}"
                 if mode == "auto" and want_voice and has_tts:
                     # Resume partial multi-part voice delivery without sending duplicate text after part 1 succeeded.
                     try:
@@ -464,7 +591,9 @@ class TelegramBridge:
                             log.warning("Partial voice delivery interrupted for #%s; will resume remaining parts: %s", mid, vexc)
                             raise
                         log.warning("Voice delivery failed for #%s (falling back to text): %s", mid, vexc)
-                        self.send_text(chat_id, prefix + row["content"])
+                        if not self.world.store.kv_get(text_key, False):
+                            self.send_text(chat_id, prefix + row["content"])
+                            self.world.store.kv_set(text_key, True)
                 elif mode == "always" and has_tts:
                     if not self.world.store.kv_get(text_key, False):
                         self.send_text(chat_id, prefix + row["content"])
@@ -480,11 +609,15 @@ class TelegramBridge:
                     except Exception as vexc:
                         log.warning("Telegram voice attachment skipped for #%s: %s", mid, vexc)
                 else:
-                    self.send_text(chat_id, prefix + row["content"])
+                    if not self.world.store.kv_get(text_key, False):
+                        self.send_text(chat_id, prefix + row["content"])
+                        self.world.store.kv_set(text_key, True)
+
+                self._send_outgoing_attachments(chat_id, str(row["sender_id"]), row.get("attachments"), mid)
 
                 with self.world.store.tx() as c:
                     c.execute("UPDATE messages SET delivered_telegram = 1 WHERE id = ?", (mid,))
-                    c.execute("DELETE FROM kv WHERE key IN (?, ?)", (part_key, text_key))
+                    c.execute("DELETE FROM kv WHERE key IN (?, ?, ?)", (part_key, text_key, att_key))
                 # Best-effort cache cleanup strictly AFTER DB commit so unlink errors never re-send.
                 try:
                     self.world.tts.purge_message(f"msg_{mid}")

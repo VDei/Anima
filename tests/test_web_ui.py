@@ -918,3 +918,118 @@ def test_pdf_visual_page_previews_and_room_view_page(tmp_path: Path, monkeypatch
         assert len(ctx.pending_images) == 2
     finally:
         world.close()
+
+
+def test_telegram_outgoing_room_files_photos_and_security(tmp_path: Path) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from anima.tools.registry import ToolContext, execute_tool
+
+    world = World(Config(home=tmp_path, telegram_bot_token="SECRET_BOT_TOK", telegram_chat_id="777"))
+    world.ensure_initialized()
+    world.set_paused(True)
+    room_root = tmp_path / "rooms" / "primary"
+    room_root.mkdir(parents=True, exist_ok=True)
+
+    # Create valid text report, valid PNG image, protected files, empty file, and symlink escape
+    (room_root / "report.md").write_text("# Weekly Notes\nAll good.\n", encoding="utf-8")
+    valid_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 40
+    (room_root / "chart.png").write_bytes(valid_png)
+    (room_root / "empty.txt").write_bytes(b"")
+    (room_root / ".env").write_text("SECRET=123\n", encoding="utf-8")
+    (room_root / "dump.db").write_bytes(b"SQLite format 3\x00")
+    outside_secret = tmp_path / "outside_secret.txt"
+    outside_secret.write_text("TOP SECRET", encoding="utf-8")
+    symlink_path = room_root / "escape.txt"
+    symlink_path.symlink_to(outside_secret)
+
+    ctx = ToolContext(
+        store=world.store,
+        memory=world.memory,
+        being_id="primary",
+        episode_id=1,
+        rooms_dir=world.config.rooms_dir,
+        config=world.config,
+    )
+
+    try:
+        # 1. Security guards reject traversal, symlinks, protected names/exts, and empty files
+        assert "Error attaching file" in execute_tool(ctx, "message_creator", {"text": "x", "file_path": "../config.json"})
+        sym_err = execute_tool(ctx, "message_creator", {"text": "x", "file_path": "escape.txt"})
+        assert "Error attaching file" in sym_err and "Symlink" in sym_err
+        assert "Error attaching file" in execute_tool(ctx, "message_creator", {"text": "x", "file_path": ".env"})
+        assert "Error attaching file" in execute_tool(ctx, "message_creator", {"text": "x", "file_path": "dump.db"})
+        assert "Error attaching file" in execute_tool(ctx, "message_creator", {"text": "x", "file_path": "empty.txt"})
+        assert world.store.query("SELECT id FROM messages WHERE sender_type = 'being'") == []
+
+        # 2. Valid document + valid photo (with empty text auto-filled)
+        res_doc = execute_tool(ctx, "message_creator", {"text": "Ось звіт", "file_path": "report.md"})
+        assert "with file 'report.md'" in res_doc
+        res_img = execute_tool(ctx, "message_creator", {"text": "", "file_path": "chart.png"})
+        assert "with file 'chart.png'" in res_img
+
+        # 3. Mock Telegram API server testing sendDocument, sendPhoto, transient retry without duplicate text, and no-redirect
+        calls: list[tuple[str, bytes]] = []
+        state = {"fail_doc_once": True, "redirect_mode": False}
+
+        class _MockTG(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                body = self.rfile.read(length)
+                method = self.path.rsplit("/", 1)[-1]
+                calls.append((method, body))
+                if state["redirect_mode"]:
+                    self.send_response(302)
+                    self.send_header("Location", "http://127.0.0.1:9/steal-token")
+                    self.end_headers()
+                    return
+                if method == "sendDocument" and state["fail_doc_once"]:
+                    state["fail_doc_once"] = False
+                    self.send_response(502)
+                    self.end_headers()
+                    self.wfile.write(b'{"ok":false}')
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true,"result":{"message_id":42}}')
+
+            def log_message(self, format, *args):
+                return
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockTG)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            tg = TelegramBridge(world, api_base=f"http://127.0.0.1:{port}")
+            # First pass: report.md text succeeds, sendDocument gets transient 502 -> aborts cleanly
+            assert tg.deliver_pending() == 0
+            # Second pass: text for report.md MUST NOT be resent; sendDocument succeeds, then chart.png sends via sendPhoto
+            assert tg.deliver_pending() == 2
+
+            methods = [m for m, _ in calls]
+            assert methods == ["sendMessage", "sendDocument", "sendDocument", "sendMessage", "sendPhoto"]
+            # Verify multipart payloads contain expected filenames & content
+            doc_body = calls[2][1]
+            assert b'filename="report.md"' in doc_body and b"# Weekly Notes" in doc_body
+            photo_body = calls[4][1]
+            assert b'filename="chart.png"' in photo_body and valid_png in photo_body
+
+            # All messages marked delivered and resume keys cleaned up
+            pending = world.store.query("SELECT id FROM messages WHERE delivered_telegram = 0")
+            assert pending == []
+            assert world.store.query("SELECT key FROM kv WHERE key LIKE 'tg_text_sent:%' OR key LIKE 'tg_att_sent:%'") == []
+
+            # 4. Redirect on sendDocument is strictly blocked so bot token cannot leak
+            state["redirect_mode"] = True
+            redirect_blocked = False
+            try:
+                tg.send_document("777", b"hello", filename="test.txt", mime_type="text/plain")
+            except Exception as exc:
+                redirect_blocked = "redirect" in str(exc).lower() or "302" in str(exc)
+            assert redirect_blocked
+        finally:
+            srv.shutdown()
+            srv.server_close()
+    finally:
+        world.close()

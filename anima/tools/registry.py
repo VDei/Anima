@@ -49,11 +49,17 @@ def _schema(props: dict[str, Any], required: list[str] | None = None) -> dict[st
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "message_creator",
-        "description": "Send a message directly to your creator. Write text by default; set voice=true ONLY when you genuinely want to send a spoken voice note (or when replying to a voice message).",
+        "description": (
+            "Send a message directly to your creator. Write text by default; set voice=true ONLY when you genuinely "
+            "want to send a spoken voice note (or when replying to a voice message). "
+            "Optionally pass `file_path` (a relative path inside your personal room, e.g. 'report.md', 'chart.png', "
+            "'summary.pdf') to send that file to your creator in Telegram (max 20 MB)."
+        ),
         "parameters": _schema(
             {
                 "text": {"type": "string", "description": "Your message to your creator."},
                 "voice": {"type": "boolean", "description": "Optional: true to send as a spoken voice note in Telegram (default false)."},
+                "file_path": {"type": "string", "description": "Optional: relative path to a file in your personal room to attach and send via Telegram."},
             },
             required=["text"],
         ),
@@ -413,6 +419,27 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
     try:
         if name == "message_creator":
             text = str(args.get("text") or "").strip()
+            file_rel = str(args.get("file_path") or "").strip()
+            out_attachments: list[dict[str, Any]] = []
+            if file_rel:
+                from .documents import guess_mime_type, resolve_safe_room_attachment, sanitize_filename
+
+                room = BeingRoom(ctx.rooms_dir, ctx.being_id)
+                ok_f, resolved_f, err_f = resolve_safe_room_attachment(room.root, file_rel)
+                if not ok_f or resolved_f is None:
+                    return f"Error attaching file '{file_rel}': {err_f}"
+                safe_fname = sanitize_filename(resolved_f.name)
+                rel_clean = str(resolved_f.relative_to(room.root))
+                out_attachments.append({
+                    "kind": "room_file",
+                    "room_path": rel_clean,
+                    "path": str(resolved_f),
+                    "filename": safe_fname,
+                    "mime_type": guess_mime_type(resolved_f),
+                    "size_bytes": resolved_f.stat().st_size,
+                })
+                if not text:
+                    text = f"[Sent file: {safe_fname}]"
             if not text:
                 return "Error: message text cannot be empty."
             if "voice" in args and args["voice"] is not None:
@@ -422,18 +449,19 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             now = utc_now()
             with ctx.store.tx() as c:
                 cur = c.execute(
-                    "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, episode_id, created_at, want_voice) "
-                    "VALUES ('being', ?, 'creator', 'creator', ?, 'web', ?, ?, ?)",
-                    (ctx.being_id, text, ctx.episode_id, now, want_voice),
+                    "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, episode_id, created_at, want_voice, attachments) "
+                    "VALUES ('being', ?, 'creator', 'creator', ?, 'web', ?, ?, ?, ?)",
+                    (ctx.being_id, text, ctx.episode_id, now, want_voice, json.dumps(out_attachments, ensure_ascii=False)),
                 )
                 msg_id = int(cur.lastrowid)
             ctx.messaged_creator = True
             if ctx.on_event:
                 ctx.on_event("message_to_creator", {
-                    "id": msg_id, "being_id": ctx.being_id, "content": text, "want_voice": bool(want_voice), "created_at": now
+                    "id": msg_id, "being_id": ctx.being_id, "content": text, "want_voice": bool(want_voice), "attachments": out_attachments, "created_at": now
                 })
             kind_note = " as a voice note" if want_voice else ""
-            return f"Delivered to your creator{kind_note} (message #{msg_id})."
+            file_note = f" with file '{out_attachments[0]['filename']}'" if out_attachments else ""
+            return f"Delivered to your creator{kind_note}{file_note} (message #{msg_id})."
 
         if name == "remember":
             content = str(args.get("content") or "").strip()
