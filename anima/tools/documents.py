@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
@@ -495,3 +496,173 @@ def extract_document_text(
         "extractor": "",
         "note": f"Binary or unsupported document type ({mime or suffix or 'unknown'}); original file saved in room inbox.",
     }
+
+
+def find_pdf_visual_pages(path: Path, *, max_pages: int = 4, scan_limit: int = 60) -> dict[str, Any]:
+    """Identify PDF pages that contain embedded images or appear to be scanned/diagram slides."""
+    p = Path(path)
+    if not p.exists() or not p.is_file() or p.stat().st_size > MAX_DOC_BYTES:
+        return {"total_pages": 0, "visual_pages": [], "selected_pages": []}
+
+    for mod_name in ("pypdf", "PyPDF2"):
+        try:
+            mod = __import__(mod_name)
+            reader = mod.PdfReader(str(p))
+            total = len(reader.pages)
+            visual: list[int] = []
+            for idx, page in enumerate(reader.pages[:scan_limit]):
+                page_no = idx + 1
+                has_img = False
+                try:
+                    has_img = len(page.images) > 0
+                except Exception:
+                    has_img = False
+                txt_len = 0
+                try:
+                    txt_len = len((page.extract_text() or "").strip())
+                except Exception:
+                    txt_len = 0
+                if has_img or txt_len < 80:
+                    visual.append(page_no)
+            selected = visual[: max(1, int(max_pages))]
+            # Always include page 1 as a cover/overview preview if PDF exists and no raster images were flagged
+            if not selected and total >= 1:
+                selected = [1]
+            return {"total_pages": total, "visual_pages": visual, "selected_pages": selected}
+        except ImportError:
+            continue
+        except Exception:
+            break
+
+    # Fallback when pypdf is unavailable: preview page 1
+    return {"total_pages": 0, "visual_pages": [], "selected_pages": [1]}
+
+
+def render_pdf_pages(
+    path: Path,
+    pages: list[int],
+    *,
+    max_dim: int = 1400,
+    max_bytes: int = 2 * 1024 * 1024,
+) -> list[dict[str, Any]]:
+    """Render specific 1-based PDF pages to validated static JPEG/PNG bytes for vision models.
+
+    Cascade:
+    1. `pdftoppm` (poppler-utils): full visual page render (rasters + vector diagrams/charts)
+    2. `fitz` (PyMuPDF): full visual page render
+    3. `pypdf` embedded raster fallback: extracts raw embedded JPEG/PNG/WebP images on those pages
+    """
+    p = Path(path)
+    if not p.exists() or not p.is_file() or p.stat().st_size > MAX_DOC_BYTES:
+        return []
+    req_pages: list[int] = []
+    for raw_p in pages:
+        try:
+            pi = int(raw_p)
+        except (TypeError, ValueError):
+            continue
+        if pi >= 1 and pi not in req_pages:
+            req_pages.append(pi)
+        if len(req_pages) >= 4:
+            break
+    if not req_pages:
+        return []
+
+    # 1. pdftoppm (poppler-utils) — renders full page including vector diagrams & slides
+    pdftoppm = shutil.which("pdftoppm")
+    if pdftoppm:
+        rendered: list[dict[str, Any]] = []
+        with tempfile.TemporaryDirectory(prefix="anima-pdf-") as td:
+            td_path = Path(td)
+            for page_no in req_pages:
+                prefix = td_path / f"p{page_no}"
+                try:
+                    proc = subprocess.run(
+                        [
+                            pdftoppm,
+                            "-jpeg",
+                            "-jpegopt", "quality=82",
+                            "-r", "130",
+                            "-scale-to", str(int(max_dim)),
+                            "-f", str(page_no),
+                            "-l", str(page_no),
+                            str(p),
+                            str(prefix),
+                        ],
+                        capture_output=True,
+                        timeout=20,
+                    )
+                except Exception:
+                    continue
+                if proc.returncode != 0:
+                    continue
+                matches = sorted(td_path.glob(f"p{page_no}-*.jpg"))
+                if not matches:
+                    matches = sorted(td_path.glob(f"p{page_no}*.jpg"))
+                if not matches:
+                    continue
+                raw = matches[0].read_bytes()
+                ok, mime, ext, _ = validate_static_image_bytes(raw, max_bytes=max_bytes)
+                if ok:
+                    rendered.append({"page": page_no, "mime_type": mime, "ext": ext, "bytes": raw, "renderer": "pdftoppm"})
+        if rendered:
+            return rendered
+
+    # 2. PyMuPDF (fitz)
+    try:
+        import fitz  # type: ignore[import-not-found]
+
+        doc = fitz.open(str(p))
+        try:
+            rendered = []
+            for page_no in req_pages:
+                if page_no > len(doc):
+                    continue
+                page = doc[page_no - 1]
+                rect = page.rect
+                longest = max(float(rect.width), float(rect.height), 1.0)
+                scale = min(2.0, float(max_dim) / longest)
+                pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+                raw = pix.tobytes("jpeg", jpg_quality=82)
+                ok, mime, ext, _ = validate_static_image_bytes(raw, max_bytes=max_bytes)
+                if ok:
+                    rendered.append({"page": page_no, "mime_type": mime, "ext": ext, "bytes": raw, "renderer": "fitz"})
+            if rendered:
+                return rendered
+        finally:
+            doc.close()
+    except ImportError:
+        pass
+    except Exception:
+        pass
+
+    # 3. pypdf raw embedded raster image fallback (JPEG/PNG/WebP already stored inside the PDF)
+    for mod_name in ("pypdf", "PyPDF2"):
+        try:
+            mod = __import__(mod_name)
+            reader = mod.PdfReader(str(p))
+            rendered = []
+            for page_no in req_pages:
+                if page_no > len(reader.pages):
+                    continue
+                page = reader.pages[page_no - 1]
+                try:
+                    imgs = list(page.images)
+                except Exception:
+                    imgs = []
+                for im in imgs:
+                    raw = getattr(im, "data", b"") or b""
+                    if not isinstance(raw, (bytes, bytearray)):
+                        continue
+                    ok, mime, ext, _ = validate_static_image_bytes(bytes(raw), max_bytes=max_bytes)
+                    if ok:
+                        rendered.append({"page": page_no, "mime_type": mime, "ext": ext, "bytes": bytes(raw), "renderer": mod_name})
+                        break
+            if rendered:
+                return rendered
+        except ImportError:
+            continue
+        except Exception:
+            break
+
+    return []

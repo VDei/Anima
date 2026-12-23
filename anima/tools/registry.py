@@ -236,13 +236,20 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "room_file",
-        "description": "List, read, or write files inside your own personal workspace room on disk (previous versions are kept on edit; no files are deleted).",
+        "description": (
+            "List, read, write, or visually inspect files inside your own personal workspace room on disk "
+            "(previous versions are kept on edit; no files are deleted). "
+            "Use action='view_page' on a PDF (with `page` or `pages`, 1-based, up to 4) or static image in your room "
+            "to attach its visual rendering to your next turn."
+        ),
         "parameters": _schema(
             {
-                "action": {"type": "string", "enum": ["list", "read", "write"], "description": "Action to perform."},
-                "path": {"type": "string", "description": "Relative file path inside your room (for read/write)."},
+                "action": {"type": "string", "enum": ["list", "read", "write", "view_page"], "description": "Action to perform."},
+                "path": {"type": "string", "description": "Relative file path inside your room (for read/write/view_page)."},
                 "content": {"type": "string", "description": "File content (for write)."},
                 "mode": {"type": "string", "enum": ["replace", "append"], "description": "Write mode (default replace)."},
+                "page": {"type": "integer", "description": "1-based PDF page number to view visually (for view_page, default 1)."},
+                "pages": {"type": "array", "items": {"type": "integer"}, "description": "Optional list of up to 4 PDF page numbers to view visually (for view_page)."},
             },
             required=["action"],
         ),
@@ -670,6 +677,44 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     mode=str(args.get("mode") or "replace"),
                 )
                 return f"Saved '{saved}' in your workspace room."
+            if action == "view_page":
+                import base64
+                from .documents import render_pdf_pages, validate_static_image_bytes
+
+                rel = str(args.get("path") or "").strip()
+                target = room._safe_path(rel)
+                if not target.exists() or not target.is_file():
+                    return f"No file at '{rel}'."
+                suf = target.suffix.lower()
+                if suf == ".pdf":
+                    raw_pages = args.get("pages")
+                    if isinstance(raw_pages, list) and raw_pages:
+                        req_pages = [int(p) for p in raw_pages if str(p).isdigit()][:4]
+                    else:
+                        req_pages = [max(1, int(args.get("page") or 1))]
+                    rendered = render_pdf_pages(target, req_pages)
+                    if not rendered:
+                        return f"Could not render visual preview for page(s) {req_pages} of '{rel}' (install poppler-utils / pdftoppm or PyMuPDF for full PDF page rendering)."
+                    if ctx.pending_images is None:
+                        ctx.pending_images = []
+                    for item in rendered:
+                        ctx.pending_images.append({
+                            "mime_type": item["mime_type"],
+                            "data_b64": base64.b64encode(item["bytes"]).decode("ascii"),
+                        })
+                    shown = ", ".join(str(item["page"]) for item in rendered)
+                    return f"Attached visual preview for PDF page(s) {shown} of '{rel}' (via {rendered[0]['renderer']}). Inspect the attached image(s) carefully."
+                raw = target.read_bytes()
+                ok, mime, _, reason = validate_static_image_bytes(raw)
+                if not ok:
+                    return f"Cannot view '{rel}' visually: {reason}"
+                if ctx.pending_images is None:
+                    ctx.pending_images = []
+                ctx.pending_images.append({
+                    "mime_type": mime,
+                    "data_b64": base64.b64encode(raw).decode("ascii"),
+                })
+                return f"Attached static image '{rel}' ({mime}) for visual inspection."
             return f"Unknown room_file action '{action}'."
 
         if name == "message_being":

@@ -28,6 +28,8 @@ from ..core.world import World
 from ..tools.documents import (
     MAX_DOC_BYTES,
     extract_document_text,
+    find_pdf_visual_pages,
+    render_pdf_pages,
     sanitize_filename,
     validate_static_image_bytes,
     wrap_untrusted_document,
@@ -758,6 +760,39 @@ class TelegramBridge:
                         "size_bytes": len(raw_doc),
                         "extracted_chars": len(extracted_text),
                     })
+
+                    # For PDFs, also attach visual page previews (prioritizing pages with images/diagrams/scans)
+                    if extracted.get("kind") == "pdf" or media_path.suffix.lower() == ".pdf":
+                        vis_info = find_pdf_visual_pages(media_path, max_pages=4)
+                        sel_pages = vis_info.get("selected_pages") or []
+                        rendered_pages = render_pdf_pages(media_path, sel_pages) if sel_pages else []
+                        if rendered_pages:
+                            shown_nums: list[str] = []
+                            for rpage in rendered_pages[:4]:
+                                pno = int(rpage["page"])
+                                img_out = media_dir / f"tg_{uid}_pdf_p{pno}{rpage['ext']}"
+                                write_private_bytes(img_out, rpage["bytes"])
+                                attachments.append({
+                                    "kind": "image",
+                                    "mime_type": rpage["mime_type"],
+                                    "path": str(img_out),
+                                    "filename": img_out.name,
+                                    "pdf_page": pno,
+                                })
+                                shown_nums.append(str(pno))
+                            tot = vis_info.get("total_pages") or extracted.get("pages")
+                            tot_s = f" of {tot}" if tot else ""
+                            all_vis = vis_info.get("visual_pages") or []
+                            extra_vis = [str(p) for p in all_vis if str(p) not in shown_nums]
+                            extra_hint = f" (additional pages with images/diagrams: {', '.join(extra_vis[:12])})" if extra_vis else ""
+                            doc_lines.append(
+                                f"Visual page previews attached as images: page(s) {', '.join(shown_nums)}{tot_s}{extra_hint}. "
+                                f"To inspect any other page visually, call `room_file(action='view_page', path='{rel_room_path}', page=N)`."
+                            )
+                        else:
+                            doc_lines.append(
+                                f"Tip: call `room_file(action='view_page', path='{rel_room_path}', page=N)` if visual page rendering is installed."
+                            )
                     doc_block = "\n".join(doc_lines)
                     text = f"{text}\n\n{doc_block}".strip() if text else doc_block
 

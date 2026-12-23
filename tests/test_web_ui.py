@@ -827,3 +827,94 @@ def test_gif_exploit_and_attachment_prompt_injection_hardening(tmp_path: Path, m
             srv.server_close()
     finally:
         world.close()
+
+
+def test_pdf_visual_page_previews_and_room_view_page(tmp_path: Path, monkeypatch) -> None:
+    import stat
+    import anima.channels.telegram as tg_mod
+    import anima.tools.documents as docs_mod
+    from anima.tools.registry import ToolContext, execute_tool
+
+    fake_jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x00" * 40
+    fake_gif = b"GIF89a\x01\x00\x01\x00" + b"\x00" * 20
+    pdf_bytes = _make_minimal_pdf("Diagram Slide Page 1")
+
+    monkeypatch.setattr(tg_mod, "find_pdf_visual_pages", lambda p, max_pages=4: {"total_pages": 12, "visual_pages": [1, 5], "selected_pages": [1, 5]})
+    monkeypatch.setattr(
+        tg_mod,
+        "render_pdf_pages",
+        lambda p, pages: [
+            {"page": pg, "mime_type": "image/jpeg", "ext": ".jpg", "bytes": fake_jpeg, "renderer": "pdftoppm"}
+            for pg in pages
+        ],
+    )
+    monkeypatch.setattr(
+        docs_mod,
+        "render_pdf_pages",
+        lambda p, pages: [
+            {"page": pg, "mime_type": "image/jpeg", "ext": ".jpg", "bytes": fake_jpeg, "renderer": "pdftoppm"}
+            for pg in pages
+        ],
+    )
+
+    world = World(Config(home=tmp_path, telegram_bot_token="TEST_TOKEN", telegram_chat_id="555"))
+    world.ensure_initialized()
+    world.set_paused(True)
+    tg = TelegramBridge(world)
+    monkeypatch.setattr(
+        tg,
+        "_call",
+        lambda method, payload=None, timeout=0: {
+            "ok": True,
+            "result": [{
+                "update_id": 950,
+                "message": {
+                    "chat": {"id": 555, "type": "private"},
+                    "document": {
+                        "file_id": "fid_slides",
+                        "file_name": "slides.pdf",
+                        "mime_type": "application/pdf",
+                        "file_size": len(pdf_bytes),
+                    },
+                },
+            }],
+        },
+    )
+    monkeypatch.setattr(tg, "_download_file", lambda fid, max_bytes=20_000_000: pdf_bytes)
+    try:
+        assert tg.poll_once() == 1
+        row = world.store.query_one("SELECT content, attachments FROM messages WHERE sender_type = 'creator'")
+        assert row is not None
+        assert "Visual page previews attached as images: page(s) 1, 5 of 12" in row["content"]
+        assert "room_file(action='view_page', path='inbox/slides.pdf', page=N)" in row["content"]
+
+        atts = json.loads(row["attachments"])
+        assert atts[0]["kind"] == "document" and atts[0]["filename"] == "slides.pdf"
+        img_atts = [a for a in atts if a["kind"] == "image"]
+        assert [a["pdf_page"] for a in img_atts] == [1, 5]
+        for a in img_atts:
+            assert stat.S_IMODE(Path(a["path"]).stat().st_mode) == 0o600
+
+        # Interactive room_file(action="view_page") attaches PDF page image into ctx.pending_images
+        ctx = ToolContext(
+            store=world.store,
+            memory=world.memory,
+            being_id="primary",
+            episode_id=1,
+            rooms_dir=world.config.rooms_dir,
+            config=world.config,
+            pending_images=[],
+        )
+        res = execute_tool(ctx, "room_file", {"action": "view_page", "path": "inbox/slides.pdf", "pages": [5, 7]})
+        assert "page(s) 5, 7" in res
+        assert len(ctx.pending_images) == 2
+        assert all(im["mime_type"] == "image/jpeg" for im in ctx.pending_images)
+
+        # room_file(action="view_page") rejects raw GIF stored in room
+        gif_path = tmp_path / "rooms" / "primary" / "inbox" / "anim.gif"
+        gif_path.write_bytes(fake_gif)
+        bad_res = execute_tool(ctx, "room_file", {"action": "view_page", "path": "inbox/anim.gif"})
+        assert "Cannot view" in bad_res
+        assert len(ctx.pending_images) == 2
+    finally:
+        world.close()
