@@ -339,6 +339,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS tool_outputs_fts USING fts5(
 CREATE TRIGGER IF NOT EXISTS tool_outputs_ai AFTER INSERT ON tool_outputs BEGIN
     INSERT INTO tool_outputs_fts(rowid, label, content) VALUES (NEW.id, NEW.label, NEW.content);
 END;
+CREATE TRIGGER IF NOT EXISTS tool_outputs_ad AFTER DELETE ON tool_outputs BEGIN
+    INSERT INTO tool_outputs_fts(tool_outputs_fts, rowid, label, content) VALUES ('delete', OLD.id, OLD.label, OLD.content);
+END;
 
 CREATE TABLE IF NOT EXISTS mental_models (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

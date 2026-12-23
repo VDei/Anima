@@ -43,6 +43,8 @@
       connect: "Connect",
       disconnect: "Disconnect",
       chatgpt_connected: "✓ Connected",
+      chatgpt_plan_disabled: "⚠ Signed in, but ChatGPT plan usage permission is not enabled. Reconnect to grant access.",
+      chatgpt_revoke_unconfirmed: "⚠ Disconnected locally, but remote revocation was not confirmed. Check ChatGPT Settings → Usage (https://chatgpt.com/settings/usage).",
       chatgpt_waiting: "Waiting for browser verification…",
       chatgpt_idle: "Opens a verification page in your browser — Anima connects automatically",
       no_animals: "No animals in the home yet. Only a being decides whether to adopt one and which species to choose.",
@@ -152,6 +154,8 @@
       connect: "Підключити",
       disconnect: "Відключити",
       chatgpt_connected: "✓ Підключено",
+      chatgpt_plan_disabled: "⚠ Авторизовано, але дозвіл на використання плану ChatGPT не надано. Підключіться повторно.",
+      chatgpt_revoke_unconfirmed: "⚠ Відключено локально, але віддалене відкликання не підтверджено. Перевірте ChatGPT Settings → Usage (https://chatgpt.com/settings/usage).",
       chatgpt_waiting: "Очікую підтвердження у браузері…",
       chatgpt_idle: "Відкриє сторінку підтвердження у браузері — Anima підключиться автоматично",
       no_animals: "Тваринок у домі ще немає. Лише сама істота вирішує, чи заводити тваринку і яку саме.",
@@ -758,15 +762,35 @@
     });
   }
 
+  let chatgptRevokeWarning = "";
+
   function renderChatGPTBanner(status) {
     const st = status || homeState?.chatgpt || { connected: false };
     const textEl = $("chatgpt-status-text");
     const btnConn = $("btn-chatgpt-connect");
     const btnDisc = $("btn-chatgpt-disconnect");
+    const warn = st.last_revoke_warning || "";
     if (st.connected) {
-      textEl.textContent = `${t("chatgpt_connected")}${st.email ? ` (${st.email})` : ""}`;
+      chatgptRevokeWarning = "";
+      textEl.textContent = `${t("chatgpt_connected")}${st.email ? ` (${st.email})` : ""}${warn ? ` · ⚠ ${warn}` : ""}`;
       btnConn.hidden = true;
       btnDisc.hidden = false;
+    } else if (chatgptRevokeWarning) {
+      textEl.textContent = chatgptRevokeWarning;
+      btnConn.hidden = false;
+      btnDisc.hidden = true;
+    } else if (st.pending && st.pending.state === "cancelled" && st.pending.revoked === false && st.pending.error) {
+      textEl.textContent = `⚠ ${st.pending.error}`;
+      btnConn.hidden = false;
+      btnDisc.hidden = true;
+    } else if (warn) {
+      textEl.textContent = `⚠ ${warn}`;
+      btnConn.hidden = false;
+      btnDisc.hidden = true;
+    } else if (st.signed_in && !st.plan_usage_enabled) {
+      textEl.textContent = `${t("chatgpt_plan_disabled")}${st.email ? ` (${st.email})` : ""}`;
+      btnConn.hidden = false;
+      btnDisc.hidden = true;
     } else if (st.pending && st.pending.state === "waiting") {
       textEl.textContent = t("chatgpt_waiting");
       btnConn.hidden = false;
@@ -957,6 +981,7 @@
   $("btn-clear-role").addEventListener("click", () => applyModel("off"));
   $("btn-chatgpt-connect").addEventListener("click", async () => {
     try {
+      chatgptRevokeWarning = "";
       const res = await api("/api/chatgpt/connect", { method: "POST", body: JSON.stringify({ open_browser: true }) });
       renderChatGPTBanner({ connected: false, pending: { state: "waiting", url: res.url } });
       showToast(t("chatgpt_waiting"));
@@ -964,11 +989,13 @@
         try {
           const st = await api("/api/chatgpt/status");
           renderChatGPTBanner(st);
-          if (st.connected || (st.pending && st.pending.state === "error")) {
+          if (st.connected || (st.pending && (st.pending.state === "error" || st.pending.state === "cancelled" || st.pending.state === "plan_usage_disabled"))) {
             clearInterval(poll);
             if (st.connected) {
               showToast(`${t("chatgpt_connected")} (${st.email || "ChatGPT"})`);
               loadModelsDialog().catch(() => {});
+            } else if (st.pending && st.pending.state === "cancelled" && st.pending.revoked === false && st.pending.error) {
+              showToast(`⚠ ${st.pending.error}`);
             }
           }
         } catch (_) { clearInterval(poll); }
@@ -980,6 +1007,13 @@
   $("btn-chatgpt-disconnect").addEventListener("click", async () => {
     try {
       const res = await api("/api/chatgpt/disconnect", { method: "POST", body: "{}" });
+      if (res && res.revoked === false) {
+        const detail = res.revoke_error ? ` (${res.revoke_error})` : "";
+        chatgptRevokeWarning = `${t("chatgpt_revoke_unconfirmed")}${detail}`;
+        showToast(chatgptRevokeWarning);
+      } else {
+        chatgptRevokeWarning = "";
+      }
       renderChatGPTBanner(res.chatgpt);
       loadModelsDialog().catch(() => {});
     } catch (err) {

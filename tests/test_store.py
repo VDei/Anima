@@ -106,6 +106,8 @@ def test_legacy_db_schema_migration(tmp_path: Path) -> None:
         assert {"want_voice", "attachments", "telegram_update_id"}.issubset(cols)
         idxs = {r["name"] for r in store.query("PRAGMA index_list(messages)")}
         assert "idx_messages_tg_uid" in idxs
+        triggers = {r["name"] for r in store.query("SELECT name FROM sqlite_master WHERE type = 'trigger'")}
+        assert "tool_outputs_ad" in triggers
         rows = store.query("SELECT content FROM messages")
         assert [r["content"] for r in rows] == ["Old message"]
     finally:

@@ -279,19 +279,19 @@ class World:
             if cmd == "/voice":
                 sub = arg.strip().lower()
                 if sub in ("auto", "smart"):
-                    with self.config.locked():
-                        self.config.tts_voice_mode = "auto"
-                        self.config.save()
+                    res = self.config.mutate(lambda c: setattr(c, "tts_voice_mode", "auto"))
+                    if not res.get("ok"):
+                        return {"ok": False, "command": "/voice", "reply": f"Failed to save voice setting: {res.get('error')}"}
                     return {"ok": True, "command": "/voice", "reply": "Voice mode set to `auto` (voice only when she chooses `voice=true` or replies to your voice note)."}
                 if sub in ("always", "on", "all"):
-                    with self.config.locked():
-                        self.config.tts_voice_mode = "always"
-                        self.config.save()
+                    res = self.config.mutate(lambda c: setattr(c, "tts_voice_mode", "always"))
+                    if not res.get("ok"):
+                        return {"ok": False, "command": "/voice", "reply": f"Failed to save voice setting: {res.get('error')}"}
                     return {"ok": True, "command": "/voice", "reply": "Voice mode set to `always` (every message gets a voice note too)."}
                 if sub in ("off", "false", "0"):
-                    with self.config.locked():
-                        self.config.tts_voice_mode = "off"
-                        self.config.save()
+                    res = self.config.mutate(lambda c: setattr(c, "tts_voice_mode", "off"))
+                    if not res.get("ok"):
+                        return {"ok": False, "command": "/voice", "reply": f"Failed to save voice setting: {res.get('error')}"}
                     return {"ok": True, "command": "/voice", "reply": "Voice mode set to `off` (text only in Telegram; Web UI Listen still works)."}
                 if sub.startswith("rate"):
                     rate_parts = arg.split(None, 1)
@@ -302,9 +302,9 @@ class World:
                     except ValueError:
                         return {"ok": False, "command": "/voice", "reply": "Invalid speaking rate. Pass a number from 0.25 to 2.0 (e.g. `/voice rate 1.1`)."}
                     clamped = clamp_speaking_rate(parsed_rate)
-                    with self.config.locked():
-                        self.config.tts_speaking_rate = clamped
-                        self.config.save()
+                    res = self.config.mutate(lambda c: setattr(c, "tts_speaking_rate", clamped))
+                    if not res.get("ok"):
+                        return {"ok": False, "command": "/voice", "reply": f"Failed to save speaking rate: {res.get('error')}"}
                     return {"ok": True, "command": "/voice", "reply": f"Speaking rate set to `{clamped:.2f}x`."}
                 if sub and sub != "status":
                     chosen = normalize_voice_name(arg, default="")
@@ -314,9 +314,9 @@ class World:
                             "command": "/voice",
                             "reply": f"Unknown Chirp 3 HD voice '{arg}'. Available: {', '.join(CHIRP3_VOICES[:12])}…",
                         }
-                    with self.config.locked():
-                        self.config.tts_voice = chosen
-                        self.config.save()
+                    res = self.config.mutate(lambda c: setattr(c, "tts_voice", chosen))
+                    if not res.get("ok"):
+                        return {"ok": False, "command": "/voice", "reply": f"Failed to save voice setting: {res.get('error')}"}
                     return {"ok": True, "command": "/voice", "reply": f"Default spoken voice set to `{chosen}` (Chirp 3 HD)."}
                 st = self.tts.status()
                 slot_lines = [f"  - {s['slot']}: {s['used_chars']:,}/{s['cap_chars']:,} chars used" for s in st["slots"]]
@@ -607,14 +607,45 @@ class World:
         except Exception as exc:
             log.warning("Animal tick failed: %s", exc)
 
-        # Daily automatic backup
+        # Daily web output TTL prune (runs BEFORE automatic backup; independent of web_enabled)
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if self.store.kv_get("last_web_output_prune_day") != today:
+            try:
+                from ..tools.output_buffer import OutputBuffer
+                ttl = int(getattr(self.config, "tool_output_ttl_days", 14))
+                OutputBuffer(self.store).prune_web_outputs(ttl_days=ttl)
+                self.store.kv_set("last_web_output_prune_day", today)
+            except Exception as exc:
+                log.warning("Daily web output prune failed: %s", exc)
+
+        # Daily automatic backup
         if self.store.kv_get("last_backup_day") != today:
             try:
                 self.store.backup(self.config.backups_dir)
                 self.store.kv_set("last_backup_day", today)
             except Exception as exc:
                 log.warning("Daily backup failed: %s", exc)
+
+        # Daily automatic TTS cache retention sweep (preserves pending messages & active syntheses)
+        tts_today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if self.store.kv_get("last_tts_prune_day") != tts_today:
+            try:
+                pending_rows = self.store.query(
+                    "SELECT id FROM messages WHERE sender_type = 'being' AND recipient_type = 'creator' AND delivered_telegram = 0"
+                )
+                pending_ids = [int(r["id"]) for r in pending_rows]
+                failed_rows = self.store.query(
+                    "SELECT key FROM kv WHERE key LIKE 'telegram_voice_failed:%' OR key LIKE 'tg_deliver_fail:%'"
+                )
+                failed_ids: list[int] = []
+                for r in failed_rows:
+                    tail = str(r["key"]).rsplit(":", 1)[-1]
+                    if tail.isdigit():
+                        failed_ids.append(int(tail))
+                self.tts.prune_cache(pending_msg_ids=pending_ids, failed_msg_ids=failed_ids)
+                self.store.kv_set("last_tts_prune_day", tts_today)
+            except Exception as exc:
+                log.warning("Daily TTS cache prune failed: %s", exc)
 
         # Optional monthly automated LoRA growth cycle (runs quietly once per month when configured)
         month = datetime.now(timezone.utc).strftime("%Y-%m")

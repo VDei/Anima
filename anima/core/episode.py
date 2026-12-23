@@ -19,9 +19,22 @@ from ..providers.base import ProviderError
 from ..providers.router import ModelRouter
 from ..store import Store, utc_now
 from ..tools.registry import ToolContext, available_tools, execute_tool
+from ..tools.web import contains_likely_secret, redact_all_secrets, scrub_url_credentials
 from .charter import build_system_prompt, build_wake_message
 
 log = logging.getLogger("anima.episode")
+
+
+def _scrub_web_tool_args(tool_name: str, args: Any, *, secret: str = "") -> Any:
+    if tool_name not in ("web_search", "read_page") or not isinstance(args, dict):
+        return args
+    cleaned = dict(args)
+    if tool_name == "web_search" and "query" in cleaned:
+        q = str(cleaned["query"] or "")
+        cleaned["query"] = "[REDACTED_SECRET_QUERY]" if contains_likely_secret(q, secret) else redact_all_secrets(q, secret)
+    if tool_name == "read_page" and "url" in cleaned:
+        cleaned["url"] = scrub_url_credentials(str(cleaned["url"] or ""), secret)
+    return cleaned
 
 
 def _mark_interrupted_tools(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -153,6 +166,7 @@ def run_episode(
             other_beings=other_beings,
             mental_models=mental_models,
             server_mode=bool(getattr(config, "server_mode", False)),
+            web_enabled=bool(getattr(config, "web_enabled", False)),
         )
         animals_glimpse = animals.wake_glimpse() if animals is not None else []
         last_creator_msg = store.query_one(
@@ -282,7 +296,15 @@ def run_episode(
                 "text": reply.text,
                 "thinking": reply.thinking,
                 "tool_calls": [
-                    {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                    {
+                        "id": tc.id,
+                        "name": tc.name,
+                        "arguments": _scrub_web_tool_args(
+                            tc.name,
+                            tc.arguments,
+                            secret=config.get_tavily_api_key() if hasattr(config, "get_tavily_api_key") else "",
+                        ),
+                    }
                     for tc in reply.tool_calls
                 ],
                 "model": model_spec,

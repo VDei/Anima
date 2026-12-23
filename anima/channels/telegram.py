@@ -31,6 +31,7 @@ GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 GEMINI_STT_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
 OPENAI_STT_URL = "https://api.openai.com/v1/audio/transcriptions"
 _MAX_PERMANENT_DELIVERY_FAILURES = 3
+MAX_INCOMING_AUDIO_BYTES = 20 * 1024 * 1024  # Telegram Bot API getFile download limit (20 MB)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -79,6 +80,7 @@ class TelegramBridge:
         self.openai_stt_url = openai_stt_url
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._last_stt_reason = "not_configured"
 
     @property
     def enabled(self) -> bool:
@@ -168,8 +170,9 @@ class TelegramBridge:
             # Only allow auto-pairing from a private DM (never a group/supergroup/channel or negative ID)
             if (chat_type and chat_type != "private") or chat_id.startswith("-"):
                 return False, False, chat_id
-            self.world.config.telegram_chat_id = chat_id
-            self.world.config.save()
+            res = self.world.config.mutate(lambda c: setattr(c, "telegram_chat_id", chat_id))
+            if not res.get("ok"):
+                raise RuntimeError(f"Failed to persist auto-paired chat_id: {res.get('error')}")
             return True, True, chat_id
 
     @staticmethod
@@ -214,17 +217,26 @@ class TelegramBridge:
         )
         return not bool(res.get("duplicate"))
 
-    def _download_file(self, file_id: str) -> bytes | None:
+    def _download_file(self, file_id: str, *, max_bytes: int = MAX_INCOMING_AUDIO_BYTES) -> bytes | None:
         token = self.world.config.get_telegram_token()
         if not token:
             return None
         info = self._call("getFile", {"file_id": file_id}, timeout=15.0)
-        fpath = (info.get("result") or {}).get("file_path")
+        result = info.get("result") or {}
+        fpath = result.get("file_path")
         if not fpath:
             return None
+        declared_size = result.get("file_size")
+        if isinstance(declared_size, int) and declared_size > max_bytes:
+            self._last_stt_reason = "oversized_audio"
+            raise ValueError(f"Incoming file exceeds {max_bytes} byte limit")
         url = f"{self.api_base}/file/bot{token}/{fpath}"
         with _secure_opener(url).open(url, timeout=30.0) as resp:
-            return resp.read(10_000_000)
+            raw = resp.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            self._last_stt_reason = "oversized_audio"
+            raise ValueError(f"Incoming file exceeds {max_bytes} byte limit")
+        return raw
 
     def _transcribe_multipart_whisper(self, url: str, api_key: str, model: str, ogg_bytes: bytes) -> str:
         boundary = f"----AnimaSTT{id(ogg_bytes):x}"
@@ -292,9 +304,23 @@ class TelegramBridge:
                     self.groq_stt_url, groq_key, "whisper-large-v3-turbo", ogg_bytes
                 )
                 if heard:
+                    self._last_stt_reason = "ok"
                     return heard
-            except Exception as exc:
-                log.warning("Groq Whisper transcription failed: %s", exc)
+                self._last_stt_reason = "empty_transcript"
+            except urllib.error.HTTPError as exc:
+                if exc.code in (301, 302, 303, 307, 308):
+                    self._last_stt_reason = "redirect_blocked"
+                elif exc.code == 429:
+                    self._last_stt_reason = "rate_limited"
+                else:
+                    self._last_stt_reason = "http_error"
+                log.warning("Groq Whisper HTTP %s (%s)", exc.code, self._last_stt_reason)
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                self._last_stt_reason = "network_error"
+                log.warning("Groq Whisper network error (%s)", type(exc).__name__)
+            except (json.JSONDecodeError, ValueError, TypeError) as exc:
+                self._last_stt_reason = "bad_response"
+                log.warning("Groq Whisper response parse error (%s)", type(exc).__name__)
 
         # 3. In-process faster-whisper (fast local CPU STT for Linux VPS, free & private)
         try:
@@ -372,11 +398,16 @@ class TelegramBridge:
 
         return ""
 
-    def _send_voice_parts(self, chat_id: str, synthesized: dict[str, Any], msg_id: int) -> None:
+    def _send_voice_parts(self, chat_id: str, synthesized: dict[str, Any], msg_id: int) -> int:
+        """Send OGG_OPUS parts sequentially, resuming after any previously confirmed parts."""
         parts = synthesized.get("audio_parts") or [synthesized["audio"]]
-        for idx, ogg_bytes in enumerate(parts):
+        part_key = f"tg_voice_parts_sent:{msg_id}"
+        already = int(self.world.store.kv_get(part_key, 0) or 0)
+        for idx in range(already, len(parts)):
             suffix = f"_p{idx + 1}" if len(parts) > 1 else ""
-            self.send_voice(chat_id, ogg_bytes, filename=f"anima_{msg_id}{suffix}.ogg")
+            self.send_voice(chat_id, parts[idx], filename=f"anima_{msg_id}{suffix}.ogg")
+            self.world.store.kv_set(part_key, idx + 1)
+        return len(parts)
 
     def deliver_pending(self) -> int:
         with self.world.config.locked():
@@ -403,8 +434,10 @@ class TelegramBridge:
                 except Exception:
                     pass
             try:
+                part_key = f"tg_voice_parts_sent:{mid}"
+                text_key = f"tg_text_sent:{mid}"
                 if mode == "auto" and want_voice and has_tts:
-                    # Send voice note (all parts) without duplicating text; fall back cleanly to text on any voice error
+                    # Resume partial multi-part voice delivery without sending duplicate text after part 1 succeeded.
                     try:
                         synthesized = self.world.tts.synthesize(
                             row["content"],
@@ -414,10 +447,15 @@ class TelegramBridge:
                         )
                         self._send_voice_parts(chat_id, synthesized, mid)
                     except Exception as vexc:
+                        if int(self.world.store.kv_get(part_key, 0) or 0) > 0:
+                            log.warning("Partial voice delivery interrupted for #%s; will resume remaining parts: %s", mid, vexc)
+                            raise
                         log.warning("Voice delivery failed for #%s (falling back to text): %s", mid, vexc)
                         self.send_text(chat_id, prefix + row["content"])
                 elif mode == "always" and has_tts:
-                    self.send_text(chat_id, prefix + row["content"])
+                    if not self.world.store.kv_get(text_key, False):
+                        self.send_text(chat_id, prefix + row["content"])
+                        self.world.store.kv_set(text_key, True)
                     try:
                         synthesized = self.world.tts.synthesize(
                             row["content"],
@@ -433,6 +471,12 @@ class TelegramBridge:
 
                 with self.world.store.tx() as c:
                     c.execute("UPDATE messages SET delivered_telegram = 1 WHERE id = ?", (mid,))
+                    c.execute("DELETE FROM kv WHERE key IN (?, ?)", (part_key, text_key))
+                # Best-effort cache cleanup strictly AFTER DB commit so unlink errors never re-send.
+                try:
+                    self.world.tts.purge_message(f"msg_{mid}")
+                except Exception as pexc:
+                    log.warning("TTS cache purge failed for #%s: %s", mid, type(pexc).__name__)
                 sent += 1
             except urllib.error.HTTPError as exc:
                 if 400 <= exc.code < 500 and exc.code != 429:
@@ -525,10 +569,23 @@ class TelegramBridge:
             attachments: list[dict[str, Any]] = []
             if voice_obj and not text:
                 channel = "telegram_voice"
-                raw_audio = self._download_file(str(voice_obj.get("file_id") or ""))
+                self._last_stt_reason = "not_configured"
+                fsize = voice_obj.get("file_size")
+                raw_audio: bytes | None = None
+                if isinstance(fsize, int) and fsize > MAX_INCOMING_AUDIO_BYTES:
+                    self._last_stt_reason = "oversized_audio"
+                else:
+                    try:
+                        raw_audio = self._download_file(str(voice_obj.get("file_id") or ""))
+                    except ValueError:
+                        self._last_stt_reason = "oversized_audio"
                 heard = self._transcribe_voice(raw_audio) if raw_audio else ""
                 if heard:
                     text = f"[Voice message]: {heard}"
+                elif self._last_stt_reason in ("rate_limited", "http_error", "network_error", "redirect_blocked", "bad_response", "download_error"):
+                    text = f"[Creator sent a voice message, but speech-to-text is temporarily unavailable ({self._last_stt_reason}).]"
+                elif self._last_stt_reason in ("oversized_audio", "empty_transcript"):
+                    text = f"[Creator sent a voice message, but the audio could not be transcribed ({self._last_stt_reason}).]"
                 else:
                     text = "[Creator sent a voice message, but no speech-to-text backend (mlx_whisper / Groq / faster-whisper / Gemini / OpenAI key) is configured yet to transcribe it.]"
 

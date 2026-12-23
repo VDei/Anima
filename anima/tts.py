@@ -19,17 +19,21 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import ssl
+import stat
 import subprocess
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from .config import Config
 from .store import Store
@@ -38,6 +42,12 @@ log = logging.getLogger("anima.tts")
 
 TTS_URL = "https://texttospeech.googleapis.com/v1/text:synthesize"
 MAX_CHUNK_BYTES = 4500
+TMP_TTL_SECONDS = 24 * 3600
+ORPHAN_TTL_SECONDS = 24 * 3600
+TERMINAL_TTL_SECONDS = 72 * 3600
+_CACHE_ID_RE = re.compile(r"^msg_[0-9]+$")
+_MSG_CACHE_FILE_RE = re.compile(r"^(msg_[0-9]+)_[0-9a-f]{16}(?:_p[0-9]{2})?\.(?:ogg|mp3|parts\.json)$")
+_TMP_CACHE_FILE_RE = re.compile(r"^\.(?:(msg_[0-9]+)_)?.*\.tmp$")
 
 CHIRP3_VOICES = (
     "Achernar", "Achird", "Algenib", "Algieba", "Alnilam", "Aoede", "Autonoe",
@@ -75,8 +85,10 @@ _DE_WORDS = frozenset({
 })
 _PL_WORDS = frozenset({
     "cześć", "dziękuję", "proszę", "jest", "nie", "tak", "jak", "się", "że", "dla",
-    "ale", "już", "bardzo", "też", "może", "tutaj", "dobrze",
+    "ale", "już", "bardzo", "też", "może", "tutaj", "dobrze", "dzisiaj", "jeden", "przez",
+    "przy", "oraz", "lub", "czyli", "gdzie", "kiedy", "tylko", "jeszcze", "wszystko",
 })
+_POLISH_ASCII_BIGRAMS = ("cz", "sz", "rz", "dz", "dź", "dż", "ch")
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -107,7 +119,7 @@ def clamp_speaking_rate(raw: Any, default: float = 1.0) -> float:
         val = float(raw)
     except (TypeError, ValueError):
         return default
-    if val != val:  # NaN guard
+    if not math.isfinite(val):
         return default
     return round(max(0.25, min(2.0, val)), 2)
 
@@ -166,6 +178,8 @@ def detect_language_code(text: str, default: str = "uk-UA") -> str:
         best_lang, best_score = max(scores.items(), key=lambda kv: kv[1])
         if best_score >= 2:
             return best_lang
+        if scores["pl-PL"] == 1 and any(bg in low for bg in _POLISH_ASCII_BIGRAMS):
+            return "pl-PL"
         return "en-US"
 
     return default
@@ -217,6 +231,39 @@ def split_chunks(text: str, max_bytes: int = MAX_CHUNK_BYTES) -> list[str]:
     if cur:
         chunks.append(cur)
     return chunks
+
+
+def split_chunks_mixed_language(
+    text: str,
+    max_bytes: int = MAX_CHUNK_BYTES,
+    min_run_chars: int = 12,
+) -> list[tuple[str, str]]:
+    """Split text into (chunk, language_code) pairs so mixed-language notes use natural voices."""
+    cleaned = strip_markdown_for_speech(text)
+    if not cleaned:
+        return []
+    sentences = [s for s in re.split(r"(?<=[.!?…])\s+", cleaned) if s]
+    if len(sentences) <= 1:
+        lang = detect_language_code(cleaned)
+        return [(c, lang) for c in split_chunks(cleaned, max_bytes=max_bytes)]
+
+    default_lang = detect_language_code(cleaned)
+    runs: list[tuple[str, str]] = []
+    for sent in sentences:
+        sent_lang = detect_language_code(sent, default=default_lang)
+        if len(sent) < min_run_chars and runs:
+            sent_lang = runs[-1][1]
+        if runs and runs[-1][1] == sent_lang:
+            cand = f"{runs[-1][0]} {sent}".strip()
+            if len(cand.encode("utf-8")) <= max_bytes:
+                runs[-1] = (cand, sent_lang)
+                continue
+        if len(sent.encode("utf-8")) <= max_bytes:
+            runs.append((sent, sent_lang))
+        else:
+            for piece in split_chunks(sent, max_bytes=max_bytes):
+                runs.append((piece, sent_lang))
+    return runs
 
 
 def _concat_ogg_with_ffmpeg(parts: list[bytes]) -> bytes | None:
@@ -284,6 +331,128 @@ class TTSEngine:
         self.config = config
         self.api_url = api_url
         self.cache_dir = config.home / "tts-cache"
+        self._cache_lock = threading.RLock()
+        self._active_cache_ids: dict[str, int] = {}
+
+    def _safe_cache_dir(self) -> Path | None:
+        """Return resolved cache_dir only if it exists, is a real directory, and is not a symlink."""
+        try:
+            if not self.cache_dir.exists() or self.cache_dir.is_symlink():
+                if self.cache_dir.is_symlink():
+                    log.warning("TTS cache cleanup refused: cache_dir is a symlink")
+                return None
+            if not self.cache_dir.is_dir():
+                return None
+            return self.cache_dir.resolve(strict=True)
+        except OSError:
+            return None
+
+    @staticmethod
+    def _safe_unlink(cache_root: Path, entry: Path) -> bool:
+        """Unlink a regular direct child of cache_root without following symlinks."""
+        try:
+            st = os.lstat(str(entry))
+            if not stat.S_ISREG(st.st_mode):
+                return False
+            if entry.parent.resolve(strict=True) != cache_root:
+                return False
+            os.unlink(str(entry))
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            log.warning("TTS cache unlink skipped for %s (%s)", entry.name, type(exc).__name__)
+            return False
+
+    def purge_message(self, cache_id: str) -> int:
+        """Remove cached audio/manifest/tmp files for a delivered message ID (safe, best-effort)."""
+        if not _CACHE_ID_RE.match(str(cache_id or "")):
+            return 0
+        removed = 0
+        with self._cache_lock:
+            if self._active_cache_ids.get(cache_id, 0) > 0:
+                return 0
+            cache_root = self._safe_cache_dir()
+            if cache_root is None:
+                return 0
+            try:
+                entries = list(os.scandir(str(cache_root)))
+            except OSError as exc:
+                log.warning("TTS cache scan failed during purge (%s)", type(exc).__name__)
+                return 0
+            for de in entries:
+                name = de.name
+                m = _MSG_CACHE_FILE_RE.match(name)
+                if m and m.group(1) == cache_id:
+                    if self._safe_unlink(cache_root, cache_root / name):
+                        removed += 1
+                    continue
+                tm = _TMP_CACHE_FILE_RE.match(name)
+                if tm and tm.group(1) == cache_id:
+                    if self._safe_unlink(cache_root, cache_root / name):
+                        removed += 1
+        return removed
+
+    def prune_cache(
+        self,
+        pending_msg_ids: Iterable[int] = (),
+        failed_msg_ids: Iterable[int] = (),
+        *,
+        now_ts: float | None = None,
+        tmp_ttl_seconds: float = TMP_TTL_SECONDS,
+        orphan_ttl_seconds: float = ORPHAN_TTL_SECONDS,
+        terminal_ttl_seconds: float = TERMINAL_TTL_SECONDS,
+    ) -> dict[str, int]:
+        """Prune stale temp, orphan, and aged delivered/failed TTS cache files without touching active ones."""
+        now = time.time() if now_ts is None else float(now_ts)
+        pending_set = {f"msg_{int(i)}" for i in pending_msg_ids}
+        failed_set = {f"msg_{int(i)}" for i in failed_msg_ids}
+        counts = {"tmp_removed": 0, "orphan_removed": 0, "terminal_removed": 0, "kept_pending": 0, "kept_active": 0}
+        with self._cache_lock:
+            cache_root = self._safe_cache_dir()
+            if cache_root is None:
+                return counts
+            try:
+                entries = list(os.scandir(str(cache_root)))
+            except OSError as exc:
+                log.warning("TTS cache scan failed during prune (%s)", type(exc).__name__)
+                return counts
+            for de in entries:
+                name = de.name
+                entry = cache_root / name
+                try:
+                    st = os.lstat(str(entry))
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                age = max(0.0, now - float(st.st_mtime))
+                tm = _TMP_CACHE_FILE_RE.match(name)
+                if tm:
+                    cid = tm.group(1)
+                    if cid and self._active_cache_ids.get(cid, 0) > 0:
+                        counts["kept_active"] += 1
+                        continue
+                    if age >= tmp_ttl_seconds and self._safe_unlink(cache_root, entry):
+                        counts["tmp_removed"] += 1
+                    continue
+                mm = _MSG_CACHE_FILE_RE.match(name)
+                if not mm:
+                    # Generic non-message cached files (e.g. legacy tts_<digest>.*): expire after orphan TTL.
+                    if re.fullmatch(r"tts_[0-9a-f]{16}(?:_p[0-9]{2})?\.(?:ogg|mp3|parts\.json)", name):
+                        if age >= orphan_ttl_seconds and self._safe_unlink(cache_root, entry):
+                            counts["orphan_removed"] += 1
+                    continue
+                cid = mm.group(1)
+                if self._active_cache_ids.get(cid, 0) > 0:
+                    counts["kept_active"] += 1
+                    continue
+                if cid in pending_set and cid not in failed_set:
+                    counts["kept_pending"] += 1
+                    continue
+                if age >= terminal_ttl_seconds and self._safe_unlink(cache_root, entry):
+                    counts["terminal_removed"] += 1
+        return counts
 
     def _month_key(self) -> str:
         return f"tts_usage:{datetime.now(timezone.utc).strftime('%Y-%m')}"
@@ -389,6 +558,7 @@ class TTSEngine:
         language_code: str | None = None,
         speaking_rate: float | None = None,
         cache_id: str | None = None,
+        persist_cache: bool = True,
     ) -> dict[str, Any]:
         """Synthesize text to audio bytes (MP3 or OGG_OPUS), rotating keys within free caps.
 
@@ -402,131 +572,155 @@ class TTSEngine:
         ext = "ogg" if audio_encoding == "OGG_OPUS" else "mp3"
         vname = normalize_voice_name(voice_name, default=self.config.tts_voice)
         lang = language_code or detect_language_code(" ".join(chunks))
+        chunk_plan = (
+            [(chunk, lang) for chunk in chunks]
+            if language_code
+            else split_chunks_mixed_language(text)
+        )
+        if not chunk_plan:
+            raise TTSError("Nothing to speak after cleaning text.")
         rate = clamp_speaking_rate(
             self.config.tts_speaking_rate if speaking_rate is None else speaking_rate
         )
-        cleaned_full = " ".join(chunks)
+        cleaned_full = " ".join(c for c, _ in chunk_plan)
+        lang_sig = lang if language_code else "mixed:" + ",".join(cl for _, cl in chunk_plan)
         stem = self._cache_stem(
             cache_id,
             voice_name=vname,
-            language_code=lang,
+            language_code=lang_sig,
             speaking_rate=rate,
             audio_encoding=audio_encoding,
             cleaned_text=cleaned_full,
         )
 
-        # Check parameter-keyed cache (supports single file or multi-part manifest)
-        cached_single = self.cache_dir / f"{stem}.{ext}"
-        cached_manifest = self.cache_dir / f"{stem}.parts.json"
-        if cached_single.exists() and cached_single.stat().st_size > 0:
-            raw_bytes = cached_single.read_bytes()
-            return {
-                "audio": raw_bytes,
-                "audio_parts": [raw_bytes],
-                "encoding": audio_encoding,
-                "voice": f"{lang}-Chirp3-HD-{vname}",
-                "speaking_rate": rate,
-                "cached": True,
-                "path": str(cached_single),
-            }
-        if cached_manifest.exists():
-            try:
-                part_names = json.loads(cached_manifest.read_text(encoding="utf-8"))
-                if isinstance(part_names, list) and part_names:
-                    loaded_parts = [(self.cache_dir / p).read_bytes() for p in part_names]
-                    if all(loaded_parts):
+        safe_cid = str(cache_id) if (cache_id and _CACHE_ID_RE.match(str(cache_id))) else ""
+        if persist_cache and safe_cid:
+            with self._cache_lock:
+                self._active_cache_ids[safe_cid] = self._active_cache_ids.get(safe_cid, 0) + 1
+        try:
+            cached_single = self.cache_dir / f"{stem}.{ext}"
+            cached_manifest = self.cache_dir / f"{stem}.parts.json"
+            if persist_cache:
+                with self._cache_lock:
+                    if cached_single.exists() and not cached_single.is_symlink() and cached_single.stat().st_size > 0:
+                        raw_bytes = cached_single.read_bytes()
                         return {
-                            "audio": loaded_parts[0],
-                            "audio_parts": loaded_parts,
+                            "audio": raw_bytes,
+                            "audio_parts": [raw_bytes],
                             "encoding": audio_encoding,
                             "voice": f"{lang}-Chirp3-HD-{vname}",
                             "speaking_rate": rate,
                             "cached": True,
-                            "path": str(cached_manifest),
+                            "path": str(cached_single),
                         }
-            except Exception:
-                pass
+                    if cached_manifest.exists() and not cached_manifest.is_symlink():
+                        try:
+                            part_names = json.loads(cached_manifest.read_text(encoding="utf-8"))
+                            if isinstance(part_names, list) and part_names:
+                                loaded_parts = [(self.cache_dir / p).read_bytes() for p in part_names]
+                                if all(loaded_parts):
+                                    return {
+                                        "audio": loaded_parts[0],
+                                        "audio_parts": loaded_parts,
+                                        "encoding": audio_encoding,
+                                        "voice": f"{lang}-Chirp3-HD-{vname}",
+                                        "speaking_rate": rate,
+                                        "cached": True,
+                                        "path": str(cached_manifest),
+                                    }
+                        except Exception:
+                            pass
 
-        keys = self.config.get_google_tts_keys()
-        if not keys:
-            raise TTSError("No Google Cloud TTS key configured (set GOOGLE_TTS_API_KEY in .env or Settings).")
+            keys = self.config.get_google_tts_keys()
+            if not keys:
+                raise TTSError("No Google Cloud TTS key configured (set GOOGLE_TTS_API_KEY in .env or Settings).")
 
-        total_chars = sum(len(c) for c in chunks)
-        cap = int(self.config.tts_monthly_char_cap_per_key)
-        usage = self.monthly_usage()
+            total_chars = sum(len(c) for c, _ in chunk_plan)
+            cap = int(self.config.tts_monthly_char_cap_per_key)
+            usage = self.monthly_usage()
 
-        # Select eligible keys still inside their guaranteed-free monthly cap
-        eligible = [(slot, k) for slot, k in keys if int(usage.get(slot, 0)) + total_chars <= cap]
-        if not eligible:
-            raise TTSError(
-                f"Monthly free-tier TTS safety cap reached ({cap:,} chars/key). "
-                "Voice paused until next month to guarantee $0 cost."
-            )
+            # Select eligible keys still inside their guaranteed-free monthly cap
+            eligible = [(slot, k) for slot, k in keys if int(usage.get(slot, 0)) + total_chars <= cap]
+            if not eligible:
+                raise TTSError(
+                    f"Monthly free-tier TTS safety cap reached ({cap:,} chars/key). "
+                    "Voice paused until next month to guarantee $0 cost."
+                )
 
-        last_err: Exception | None = None
-        for slot, api_key in eligible:
-            try:
-                parts: list[bytes] = []
-                for chunk in chunks:
-                    parts.append(self._synthesize_chunk(
-                        api_key,
-                        text=chunk,
-                        language_code=lang,
-                        voice_name=vname,
-                        audio_encoding=audio_encoding,
-                        speaking_rate=rate,
-                    ))
-
-                audio_parts: list[bytes]
-                if audio_encoding == "OGG_OPUS" and len(parts) > 1:
-                    merged = _concat_ogg_with_ffmpeg(parts)
-                    if merged:
-                        audio = merged
-                        audio_parts = [merged]
-                    else:
-                        audio = parts[0]
-                        audio_parts = parts
-                else:
-                    audio = b"".join(parts)
-                    audio_parts = [audio]
-
-                self._record_usage(slot, total_chars)
-                saved_path = ""
-                if len(audio_parts) == 1:
-                    _atomic_write_bytes(cached_single, audio_parts[0])
-                    saved_path = str(cached_single)
-                else:
-                    part_names = []
-                    for idx, pbytes in enumerate(audio_parts):
-                        pname = f"{stem}_p{idx:02d}.{ext}"
-                        _atomic_write_bytes(self.cache_dir / pname, pbytes)
-                        part_names.append(pname)
-                    _atomic_write_bytes(cached_manifest, json.dumps(part_names).encode("utf-8"))
-                    saved_path = str(cached_manifest)
-
-                return {
-                    "audio": audio,
-                    "audio_parts": audio_parts,
-                    "encoding": audio_encoding,
-                    "voice": f"{lang}-Chirp3-HD-{vname}",
-                    "speaking_rate": rate,
-                    "slot": slot,
-                    "chars": total_chars,
-                    "cached": False,
-                    "path": saved_path,
-                }
-            except urllib.error.HTTPError as exc:
-                err_body = ""
+            last_err: Exception | None = None
+            for slot, api_key in eligible:
                 try:
-                    err_body = exc.read(1024).decode("utf-8", errors="replace").strip()
-                except Exception:
-                    pass
-                last_err = TTSError(f"Google TTS HTTP {exc.code} on {slot}: {err_body or exc.reason}")
-                log.warning("%s — trying next key if available", last_err)
-                continue
-            except Exception as exc:
-                last_err = TTSError(f"Google TTS error on {slot}: {exc}")
-                log.warning("%s — trying next key if available", last_err)
-                continue
+                    parts: list[bytes] = []
+                    for chunk, chunk_lang in chunk_plan:
+                        parts.append(self._synthesize_chunk(
+                            api_key,
+                            text=chunk,
+                            language_code=chunk_lang,
+                            voice_name=vname,
+                            audio_encoding=audio_encoding,
+                            speaking_rate=rate,
+                        ))
 
-        raise last_err or TTSError("Google TTS synthesis failed.")
+                    audio_parts: list[bytes]
+                    if audio_encoding == "OGG_OPUS" and len(parts) > 1:
+                        merged = _concat_ogg_with_ffmpeg(parts)
+                        if merged:
+                            audio = merged
+                            audio_parts = [merged]
+                        else:
+                            audio = parts[0]
+                            audio_parts = parts
+                    else:
+                        audio = b"".join(parts)
+                        audio_parts = [audio]
+
+                    self._record_usage(slot, total_chars)
+                    saved_path = ""
+                    if persist_cache:
+                        with self._cache_lock:
+                            if len(audio_parts) == 1:
+                                _atomic_write_bytes(cached_single, audio_parts[0])
+                                saved_path = str(cached_single)
+                            else:
+                                part_names = []
+                                for idx, pbytes in enumerate(audio_parts):
+                                    pname = f"{stem}_p{idx:02d}.{ext}"
+                                    _atomic_write_bytes(self.cache_dir / pname, pbytes)
+                                    part_names.append(pname)
+                                _atomic_write_bytes(cached_manifest, json.dumps(part_names).encode("utf-8"))
+                                saved_path = str(cached_manifest)
+
+                    return {
+                        "audio": audio,
+                        "audio_parts": audio_parts,
+                        "encoding": audio_encoding,
+                        "voice": f"{lang}-Chirp3-HD-{vname}",
+                        "speaking_rate": rate,
+                        "slot": slot,
+                        "chars": total_chars,
+                        "cached": False,
+                        "path": saved_path,
+                    }
+                except urllib.error.HTTPError as exc:
+                    err_body = ""
+                    try:
+                        err_body = exc.read(1024).decode("utf-8", errors="replace").strip()
+                    except Exception:
+                        pass
+                    last_err = TTSError(f"Google TTS HTTP {exc.code} on {slot}: {err_body or exc.reason}")
+                    log.warning("%s — trying next key if available", last_err)
+                    continue
+                except Exception as exc:
+                    last_err = TTSError(f"Google TTS error on {slot}: {exc}")
+                    log.warning("%s — trying next key if available", last_err)
+                    continue
+
+            raise last_err or TTSError("Google TTS synthesis failed.")
+        finally:
+            if persist_cache and safe_cid:
+                with self._cache_lock:
+                    rem = self._active_cache_ids.get(safe_cid, 0) - 1
+                    if rem <= 0:
+                        self._active_cache_ids.pop(safe_cid, None)
+                    else:
+                        self._active_cache_ids[safe_cid] = rem

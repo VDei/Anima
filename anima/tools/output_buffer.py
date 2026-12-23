@@ -7,14 +7,17 @@ LLM context window while keeping 100% of the raw text searchable via SQLite FTS5
 from __future__ import annotations
 
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ..store import Store, utc_now
+from .web import redact_all_secrets, wrap_untrusted_web
 
 OFFLOAD_THRESHOLD = 4000
 PREVIEW_HEAD = 1400
 PREVIEW_TAIL = 300
 OFFLOAD_TOOLS = {"read_page", "run_shell", "web_search", "feeds", "browser"}
+WEB_UNTRUSTED_TOOLS = frozenset({"read_page", "web_search", "feeds"})
 
 
 def _safe_fts_query(raw: str) -> str:
@@ -75,7 +78,96 @@ class OutputBuffer:
             (being_id, max(1, min(30, int(limit or 10)))),
         )
 
-    def read_slice(self, being_id: str, output_id: int, *, offset: int = 0, limit: int = 3000) -> str:
+    def web_retention_stats(self, *, ttl_days: int = 14, now_dt: datetime | None = None) -> dict[str, Any]:
+        days = int(ttl_days)
+        now = now_dt or datetime.now(timezone.utc)
+        totals = self.store.query_one(
+            "SELECT COUNT(*) AS cnt, COALESCE(SUM(char_count), 0) AS bytes "
+            "FROM tool_outputs WHERE tool_name IN ('web_search', 'read_page')"
+        ) or {"cnt": 0, "bytes": 0}
+        if days <= 0:
+            return {
+                "ttl_days": days,
+                "total_web_rows": int(totals["cnt"]),
+                "total_web_bytes": int(totals["bytes"]),
+                "expired_eligible_rows": 0,
+                "expired_protected_rows": 0,
+                "oldest_protected_created_at": "",
+            }
+        cutoff = (now - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        elig = self.store.query_one(
+            "SELECT COUNT(*) AS cnt FROM tool_outputs o "
+            "LEFT JOIN episodes e ON e.id = o.episode_id "
+            "WHERE o.tool_name IN ('web_search', 'read_page') AND o.created_at < ? "
+            "AND (o.episode_id IS NULL OR (e.status = 'done' AND e.consolidated = 1))",
+            (cutoff,),
+        ) or {"cnt": 0}
+        prot = self.store.query_one(
+            "SELECT COUNT(*) AS cnt, MIN(o.created_at) AS oldest FROM tool_outputs o "
+            "LEFT JOIN episodes e ON e.id = o.episode_id "
+            "WHERE o.tool_name IN ('web_search', 'read_page') AND o.created_at < ? "
+            "AND o.episode_id IS NOT NULL AND (e.id IS NULL OR e.status != 'done' OR e.consolidated != 1)",
+            (cutoff,),
+        ) or {"cnt": 0, "oldest": ""}
+        return {
+            "ttl_days": days,
+            "total_web_rows": int(totals["cnt"]),
+            "total_web_bytes": int(totals["bytes"]),
+            "expired_eligible_rows": int(elig["cnt"]),
+            "expired_protected_rows": int(prot["cnt"]),
+            "oldest_protected_created_at": str(prot["oldest"] or ""),
+        }
+
+    def prune_web_outputs(self, *, ttl_days: int = 14, now_dt: datetime | None = None) -> dict[str, int]:
+        """Delete aged offloaded web_search/read_page rows whose episodes are done & consolidated.
+
+        Protects running, failed, unconsolidated, and orphaned-episode outputs.
+        Relies on `tool_outputs_ad` AFTER DELETE trigger to keep `tool_outputs_fts` synchronized.
+        """
+        days = int(ttl_days)
+        if days <= 0:
+            rem = self.store.query_one(
+                "SELECT COUNT(*) AS cnt, COALESCE(SUM(char_count), 0) AS bytes "
+                "FROM tool_outputs WHERE tool_name IN ('web_search', 'read_page')"
+            ) or {"cnt": 0, "bytes": 0}
+            return {
+                "deleted_rows": 0,
+                "deleted_bytes": 0,
+                "remaining_web_rows": int(rem["cnt"]),
+                "remaining_web_bytes": int(rem["bytes"]),
+            }
+        cutoff = ((now_dt or datetime.now(timezone.utc)) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with self.store.tx() as c:
+            stats = c.execute(
+                "SELECT COUNT(*) AS cnt, COALESCE(SUM(o.char_count), 0) AS bytes "
+                "FROM tool_outputs o LEFT JOIN episodes e ON e.id = o.episode_id "
+                "WHERE o.tool_name IN ('web_search', 'read_page') AND o.created_at < ? "
+                "AND (o.episode_id IS NULL OR (e.status = 'done' AND e.consolidated = 1))",
+                (cutoff,),
+            ).fetchone()
+            deleted_rows = int(stats["cnt"] or 0) if stats else 0
+            deleted_bytes = int(stats["bytes"] or 0) if stats else 0
+            if deleted_rows > 0:
+                c.execute(
+                    "DELETE FROM tool_outputs WHERE id IN ("
+                    "  SELECT o.id FROM tool_outputs o LEFT JOIN episodes e ON e.id = o.episode_id "
+                    "  WHERE o.tool_name IN ('web_search', 'read_page') AND o.created_at < ? "
+                    "  AND (o.episode_id IS NULL OR (e.status = 'done' AND e.consolidated = 1))"
+                    ")",
+                    (cutoff,),
+                )
+        rem = self.store.query_one(
+            "SELECT COUNT(*) AS cnt, COALESCE(SUM(char_count), 0) AS bytes "
+            "FROM tool_outputs WHERE tool_name IN ('web_search', 'read_page')"
+        ) or {"cnt": 0, "bytes": 0}
+        return {
+            "deleted_rows": deleted_rows,
+            "deleted_bytes": deleted_bytes,
+            "remaining_web_rows": int(rem["cnt"]),
+            "remaining_web_bytes": int(rem["bytes"]),
+        }
+
+    def read_slice(self, being_id: str, output_id: int, *, offset: int = 0, limit: int = 3000, secret: str = "") -> str:
         row = self.store.query_one(
             "SELECT id, tool_name, label, content, char_count FROM tool_outputs WHERE id = ? AND being_id = ?",
             (int(output_id), being_id),
@@ -87,17 +179,19 @@ class OutputBuffer:
         text = str(row["content"])
         chunk = text[start:start + size]
         end = start + len(chunk)
-        header = f"[Output #{row['id']} · {row['tool_name']} · {row['label']} · chars {start}..{end} of {row['char_count']}]\n"
+        safe_label = redact_all_secrets(str(row["label"]), secret)
+        header = f"[Output #{row['id']} · {row['tool_name']} · {safe_label} · chars {start}..{end} of {row['char_count']}]\n"
         if not chunk:
             return header + "(end of output)"
+        if row["tool_name"] in WEB_UNTRUSTED_TOOLS:
+            return header + wrap_untrusted_web(str(row["tool_name"]), chunk, source_url=safe_label, secret=secret)
         return header + chunk
 
-    def search(self, being_id: str, query: str, *, output_id: int | None = None, limit: int = 5) -> str:
+    def search(self, being_id: str, query: str, *, output_id: int | None = None, limit: int = 5, secret: str = "") -> str:
         q = str(query or "").strip()
         if not q:
             return "Provide a non-empty 'query' to search offloaded outputs."
 
-        # If a specific output_id is given, also perform exact line/window grep so technical strings/numbers always hit
         if output_id is not None:
             row = self.store.query_one(
                 "SELECT id, tool_name, label, content FROM tool_outputs WHERE id = ? AND being_id = ?",
@@ -120,9 +214,15 @@ class OutputBuffer:
                         break
             if not hits:
                 return f"No matches for '{q}' in output #{output_id}."
-            return f"Matches in output #{output_id} ({row['label']}):\n\n" + "\n---\n".join(hits)
+            safe_label = redact_all_secrets(str(row["label"]), secret)
+            joined = "\n---\n".join(hits)
+            if row["tool_name"] in WEB_UNTRUSTED_TOOLS:
+                return (
+                    f"Matches in output #{output_id} ({safe_label}):\n\n"
+                    + wrap_untrusted_web(str(row["tool_name"]), joined, source_url=safe_label, secret=secret)
+                )
+            return f"Matches in output #{output_id} ({safe_label}):\n\n" + joined
 
-        # Across all offloaded outputs via SQLite FTS5
         fts_q = _safe_fts_query(q)
         if not fts_q:
             return f"No searchable terms in query '{q}'."
@@ -139,5 +239,13 @@ class OutputBuffer:
             return f"No offloaded tool outputs matched '{q}'."
         out_lines = [f"Matches for '{q}' across offloaded outputs:"]
         for r in rows:
-            out_lines.append(f"- #{r['id']} [{r['tool_name']} · {r['label']} ({r['char_count']} chars)]: {r['snip']}")
+            safe_label = redact_all_secrets(str(r["label"]), secret)
+            safe_snip = redact_all_secrets(str(r["snip"]), secret)
+            if r["tool_name"] in WEB_UNTRUSTED_TOOLS:
+                out_lines.append(
+                    f"- #{r['id']} [{r['tool_name']} · {safe_label} ({r['char_count']} chars)]:\n"
+                    + wrap_untrusted_web(f"{r['tool_name']}_fts", safe_snip, source_url=safe_label, secret=secret)
+                )
+            else:
+                out_lines.append(f"- #{r['id']} [{r['tool_name']} · {safe_label} ({r['char_count']} chars)]: {safe_snip}")
         return "\n".join(out_lines)

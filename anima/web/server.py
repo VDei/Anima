@@ -159,7 +159,8 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         row["content"],
                         voice_name=being_voice,
                         audio_encoding="MP3",
-                        cache_id=f"msg_{row['id']}",
+                        cache_id=None,
+                        persist_cache=False,
                     )
                     audio = res["audio"]
                     self._send_headers(200, "audio/mpeg", len(audio))
@@ -344,14 +345,23 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 return
 
             if path == "/api/chatgpt/disconnect":
-                world.router.chatgpt.disconnect()
-                world.publish("settings_updated", {"chatgpt": world.router.chatgpt.status()})
-                self._send_json({"ok": True, "chatgpt": world.router.chatgpt.status()})
+                res = world.router.chatgpt.disconnect()
+                cgpt = world.router.chatgpt.status()
+                world.publish("settings_updated", {"chatgpt": cgpt})
+                self._send_json({
+                    "ok": True,
+                    "revoked": bool(res.get("revoked")),
+                    "revoke_error": str(res.get("revoke_error") or ""),
+                    "chatgpt": cgpt,
+                })
                 return
 
             if path == "/api/settings":
+                import copy
                 changed = False
+                urls_to_clear: list[str] = []
                 with world.config.locked():
+                    _cfg_snapshot = copy.deepcopy(world.config.to_dict())
                     if data.get("ui_language") in ("en", "uk"):
                         world.config.ui_language = data["ui_language"]
                         changed = True
@@ -425,7 +435,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         purl = str(data["provider_url"].get("base_url") or "").strip()
                         if pname and purl:
                             world.config.providers.setdefault(pname, {})["base_url"] = purl
-                            world.router._resolved_urls.pop(pname, None)
+                            urls_to_clear.append(pname)
                             changed = True
                     if isinstance(data.get("provider_urls"), dict):
                         for raw_name, raw_url in data["provider_urls"].items():
@@ -433,10 +443,18 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                             purl = str(raw_url or "").strip() if isinstance(raw_url, str) else ""
                             if pname and purl:
                                 world.config.providers.setdefault(pname, {})["base_url"] = purl
-                                world.router._resolved_urls.pop(pname, None)
+                                urls_to_clear.append(pname)
                                 changed = True
                     if changed:
-                        world.config.save()
+                        try:
+                            world.config.save()
+                        except OSError as exc:
+                            for key, val in _cfg_snapshot.items():
+                                setattr(world.config, key, val)
+                            self._send_json({"ok": False, "error": f"Failed to persist settings: {exc}"}, 500)
+                            return
+                        for pname in urls_to_clear:
+                            world.router._resolved_urls.pop(pname, None)
                 if changed:
                     if telegram and telegram.enabled:
                         telegram.start()

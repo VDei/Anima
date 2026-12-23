@@ -366,12 +366,24 @@ def cmd_chatgpt(args: argparse.Namespace) -> int:
         st = auth.status()
         if st["connected"]:
             print(f"ChatGPT subscription: Connected ({st['email'] or 'signed in'})")
+        elif st.get("signed_in") and not st.get("plan_usage_enabled"):
+            print(f"ChatGPT subscription: Signed in ({st['email'] or 'verified'}), but plan usage permission is NOT enabled.")
         else:
             print("ChatGPT subscription: Not connected. Run `anima chatgpt connect`.")
+        if st.get("last_revoke_warning"):
+            print(f"Warning: {st['last_revoke_warning']}", file=sys.stderr)
         return 0
     if action == "disconnect":
-        auth.disconnect()
-        print("Disconnected ChatGPT subscription.")
+        res = auth.disconnect()
+        if res.get("revoked"):
+            print("Disconnected ChatGPT subscription (remote session revoked).")
+        else:
+            err = res.get("revoke_error") or "unknown error"
+            print(
+                f"Disconnected locally, but remote revocation was not confirmed ({err}). "
+                "You can revoke access in ChatGPT Settings -> Usage.",
+                file=sys.stderr,
+            )
         return 0
     if action == "models":
         try:
@@ -408,14 +420,20 @@ def cmd_chatgpt(args: argparse.Namespace) -> int:
         try:
             started["thread"].join()
         except KeyboardInterrupt:
+            if callable(started.get("cancel")):
+                started["cancel"]()
             print("\nCancelled.", file=sys.stderr)
             return 130
-        st = auth.status()
-        if st["connected"]:
-            print(f"Connected ChatGPT subscription ({st['email'] or 'verified'})!")
+        get_result = started.get("get_result")
+        res = get_result() if callable(get_result) else (auth.status().get("pending") or {})
+        if res.get("state") == "connected":
+            print(f"Connected ChatGPT subscription ({res.get('email') or 'verified'})!")
             print("Set it via: anima model chatgpt:gpt-5.4   or   anima model --role fallback chatgpt:gpt-5-mini")
             return 0
-        err = (st.get("pending") or {}).get("error") or "Sign-in did not complete."
+        if res.get("state") == "plan_usage_disabled":
+            print(f"Signed in, but ChatGPT plan usage was not enabled: {res.get('error')}", file=sys.stderr)
+            return 1
+        err = res.get("error") or "Sign-in did not complete."
         print(f"Failed: {err}", file=sys.stderr)
         return 1
     return 1

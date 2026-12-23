@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import copy
 import platform
 import tempfile
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 
 PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
@@ -171,6 +172,7 @@ class Config:
     browser_bridge_url: str = ""     # optional remote Playwright bridge URL e.g. http://127.0.0.1:8426
     browser_bridge_token: str = ""   # shared bearer token for remote browser bridge
     tavily_api_key: str = ""
+    tool_output_ttl_days: int = 14
     typesafe_api_key: str = ""
     google_tts_api_key: str = ""
     google_tts_api_key_2: str = ""
@@ -354,6 +356,7 @@ class Config:
             "browser_bridge_url": self.browser_bridge_url,
             "browser_bridge_token": self.browser_bridge_token,
             "tavily_api_key": self.tavily_api_key,
+            "tool_output_ttl_days": int(self.tool_output_ttl_days),
             "typesafe_api_key": self.typesafe_api_key,
             "google_tts_api_key": self.google_tts_api_key,
             "google_tts_api_key_2": self.google_tts_api_key_2,
@@ -387,12 +390,33 @@ class Config:
                     except OSError:
                         pass
                 os.replace(tmp_path, self.config_path)
+                try:
+                    dfd = os.open(str(self.home), os.O_RDONLY)
+                    try:
+                        os.fsync(dfd)
+                    finally:
+                        os.close(dfd)
+                except OSError:
+                    pass
             except BaseException:
                 try:
                     tmp_path.unlink(missing_ok=True)
                 except OSError:
                     pass
                 raise
+
+    def mutate(self, fn: Callable[["Config"], Any]) -> dict[str, Any]:
+        """Atomically apply a config mutation in RAM and on disk; roll back RAM if save fails."""
+        with self._lock:
+            snapshot = copy.deepcopy(self.to_dict())
+            try:
+                fn(self)
+                self.save()
+                return {"ok": True, "committed": True}
+            except BaseException as exc:
+                for key, val in snapshot.items():
+                    setattr(self, key, val)
+                return {"ok": False, "committed": False, "error": str(exc)}
 
     @classmethod
     def load(cls, home: str | Path | None = None) -> "Config":
@@ -409,13 +433,17 @@ class Config:
                     "web_enabled", "server_mode", "computer_use_mode", "computer_use_backend",
                     "computer_use_remote_url", "computer_use_token", "self_repo_path",
                     "embedding_model", "lora_base_model", "lora_auto_monthly", "search_provider",
-                    "searxng_url", "browser_bridge_url", "browser_bridge_token", "tavily_api_key", "typesafe_api_key",
+                    "searxng_url", "browser_bridge_url", "browser_bridge_token", "tavily_api_key", "tool_output_ttl_days", "typesafe_api_key",
                     "google_tts_api_key", "google_tts_api_key_2", "tts_voice", "tts_voice_mode",
                     "tts_speaking_rate", "tts_monthly_char_cap_per_key", "groq_api_key",
                     "telegram_bot_token", "telegram_chat_id",
                 ):
                     if key in raw and raw[key] is not None:
-                        setattr(cfg, key, raw[key])
+                        val = raw[key]
+                        if key == "tool_output_ttl_days":
+                            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                                val = 14
+                        setattr(cfg, key, val)
                 if isinstance(raw.get("providers"), dict):
                     cfg.providers = raw["providers"]
                 if isinstance(raw.get("api_keys"), dict):

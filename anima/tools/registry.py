@@ -15,7 +15,7 @@ from .computer import ComputerController
 from .feeds import FeedManager
 from .output_buffer import OFFLOAD_TOOLS, OutputBuffer
 from .server import run_shell_command, self_code_action
-from .web import read_webpage, web_search
+from .web import read_webpage, redact_all_secrets, web_search, wrap_untrusted_web
 
 
 @dataclass
@@ -547,29 +547,32 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
         if name == "web_search":
             if not ctx.config.web_enabled:
                 return "Web access is currently disabled in config."
+            t_key = ctx.config.get_tavily_api_key()
             res = web_search(
                 str(args.get("query") or ""),
                 searxng_url=ctx.config.get_searxng_url(),
-                tavily_api_key=ctx.config.get_tavily_api_key(),
+                tavily_api_key=t_key,
                 search_provider=ctx.config.search_provider,
                 search_depth=str(args.get("depth") or "basic"),
             )
             if not res["ok"]:
-                return f"Search error: {res.get('error')}"
+                return wrap_untrusted_web("web_search", f"Search error: {res.get('error')}", secret=t_key)
             items = res["results"]
             if not items:
                 return "No web search results found."
             header = f"[via {res.get('backend', 'web')}]\n\n"
-            return header + "\n\n".join(f"**{it['title']}**\n{it['url']}\n{it['snippet']}" for it in items)
+            body = header + "\n\n".join(f"**{it['title']}**\n{it['url']}\n{it['snippet']}" for it in items)
+            return wrap_untrusted_web("web_search", body, secret=t_key)
 
         if name == "read_page":
             if not ctx.config.web_enabled:
                 return "Web access is currently disabled in config."
-            res = read_webpage(str(args.get("url") or ""), tavily_api_key=ctx.config.get_tavily_api_key())
+            t_key = ctx.config.get_tavily_api_key()
+            res = read_webpage(str(args.get("url") or ""), tavily_api_key=t_key)
             if not res["ok"]:
-                return f"Page error: {res.get('error')}"
+                return wrap_untrusted_web("read_page", f"Page error: {res.get('error')}", source_url=str(res.get("url") or ""), secret=t_key)
             head = f"# {res['title']}\nURL: {res['url']}\n\n" if res.get("title") else f"URL: {res['url']}\n\n"
-            return head + res["text"]
+            return wrap_untrusted_web("read_page", head + res["text"], source_url=str(res.get("url") or ""), secret=t_key)
 
         if name == "browser":
             if not ctx.config.web_enabled:
@@ -784,14 +787,17 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
         if name == "inspect_output":
             buf = OutputBuffer(ctx.store)
             act = str(args.get("action") or "list").strip().lower()
+            t_key = ctx.config.get_tavily_api_key() if hasattr(ctx.config, "get_tavily_api_key") else ""
             if act == "list":
                 rows = buf.list_recent(ctx.being_id, limit=int(args.get("limit") or 10))
                 if not rows:
                     return "No offloaded tool outputs yet."
-                return "\n".join(
-                    f"- #{r['id']} [{r['tool_name']}] {r['char_count']:,} chars — {r['label']} ({r['created_at'][:16]})"
-                    for r in rows
-                )
+                lines = []
+                for r in rows:
+                    tag = " [UNTRUSTED_WEB]" if r["tool_name"] in ("web_search", "read_page", "feeds") else ""
+                    safe_label = redact_all_secrets(str(r["label"]), t_key)
+                    lines.append(f"- #{r['id']} [{r['tool_name']}]{tag} {r['char_count']:,} chars — {safe_label} ({r['created_at'][:16]})")
+                return "\n".join(lines)
             if act == "read":
                 if not args.get("output_id"):
                     return "Provide 'output_id' to read."
@@ -800,6 +806,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     int(args["output_id"]),
                     offset=int(args.get("offset") or 0),
                     limit=int(args.get("limit") or 3000),
+                    secret=t_key,
                 )
             if act == "search":
                 oid = int(args["output_id"]) if args.get("output_id") is not None else None
@@ -808,6 +815,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     str(args.get("query") or ""),
                     output_id=oid,
                     limit=int(args.get("limit") or 5),
+                    secret=t_key,
                 )
             return f"Unknown inspect_output action '{act}'."
 

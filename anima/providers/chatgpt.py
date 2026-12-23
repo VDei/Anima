@@ -7,12 +7,18 @@ Allows beings to run on the creator's ChatGPT Plus/Pro/Codex subscription via
 from __future__ import annotations
 
 import base64
+try:
+    import fcntl
+except ImportError:  # Windows fallback
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import ssl
+import tempfile
 import threading
 import time
 import urllib.error
@@ -20,9 +26,10 @@ import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .base import ProviderError, Reply, ToolCall, Usage, safe_json_loads
 
@@ -47,6 +54,41 @@ USER_AGENT = "Anima/1.0"
 # RFC 8017 §9.2 EMSA-PKCS1-v1_5 DER DigestInfo prefix for SHA-256
 _SHA256_DER_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
 _JWKS_CACHE_TTL = 3600.0
+_REVOKE_RETRY_DELAYS = (0.25, 0.75)
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)(\b(?:access_token|refresh_token|id_token|client_secret|authorization|code_verifier)\b\s*[:=]\s*['\"]?)([^'\"\s&,;}]+)"
+)
+_BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]+=*")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b")
+
+
+def _redact_text(raw: Any, *, max_len: int = 240) -> str:
+    """Scrub tokens/credentials from OAuth and Responses API error text before logging or display."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    text = _BEARER_RE.sub("Bearer [REDACTED]", text)
+    text = _JWT_RE.sub("[REDACTED_JWT]", text)
+    text = _SECRET_VALUE_RE.sub(lambda m: f"{m.group(1)}[REDACTED]", text)
+    return text[:max_len]
+
+
+def _safe_oauth_error_code(data: dict[str, Any], *, fallback: str = "oauth_error") -> str:
+    raw = str(data.get("error") or "").strip()
+    if raw and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", raw):
+        return raw
+    return fallback
+
+
+def _fsync_dir(directory: Path) -> None:
+    try:
+        dfd = os.open(str(directory), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
 
 
 def _b64url(raw: bytes) -> str:
@@ -253,7 +295,7 @@ def _form_post(url: str, form: dict[str, str], *, timeout: float = 20.0) -> tupl
             data = {"error": raw.decode("utf-8", errors="replace") or str(exc.reason)}
         return exc.code, data if isinstance(data, dict) else {"error": str(data)}
     except Exception as exc:
-        raise ProviderError(f"ChatGPT OAuth network error ({url}): {exc}", retryable=True) from None
+        raise ProviderError(f"ChatGPT OAuth network error ({url}): {_redact_text(exc)}", retryable=True) from None
 
 
 class ChatGPTAuth:
@@ -272,6 +314,7 @@ class ChatGPTAuth:
     ) -> None:
         self.home = Path(home)
         self.auth_path = self.home / "chatgpt_auth.json"
+        self.lock_path = self.home / ".chatgpt_auth.lock"
         self.issuer = issuer.rstrip("/")
         self.authorize_url = authorize_url
         self.token_url = token_url
@@ -281,7 +324,31 @@ class ChatGPTAuth:
         self._lock = threading.RLock()
         self._pending_lock = threading.Lock()
         self._pending_status: dict[str, Any] = {"state": "idle"}
+        self._auth_generation = 0
+        self._active_cancel: threading.Event | None = None
         self._jwks_cache: tuple[float, list[dict[str, Any]]] | None = None
+
+    @contextmanager
+    def _state_lock(self) -> Iterator[None]:
+        """Serialize credential access across both threads and processes (CLI vs Web UI)."""
+        with self._lock:
+            if fcntl is None:
+                yield
+                return
+            self.home.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                try:
+                    os.chmod(str(self.lock_path), 0o600)
+                except OSError:
+                    pass
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
     def _fetch_jwks(self, *, force_refresh: bool = False) -> list[dict[str, Any]]:
         now = time.monotonic()
@@ -344,65 +411,143 @@ class ChatGPTAuth:
 
     def _save(self, data: dict[str, Any]) -> None:
         self.home.mkdir(parents=True, exist_ok=True)
-        tmp = self.auth_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix=".chatgpt_auth.", suffix=".tmp", dir=str(self.home))
+        tmp_path = Path(tmp_name)
         try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        tmp.replace(self.auth_path)
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp_path, self.auth_path)
+            _fsync_dir(self.home)
+        except BaseException:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _strip_tokens(rec: dict[str, Any], *, bump_epoch: bool = False) -> dict[str, Any]:
+        cleaned: dict[str, Any] = {}
+        for key in ("host_id", "client_id", "last_revoke_warning"):
+            val = rec.get(key)
+            if val and not (key == "client_id" and val == FIRST_CLIENT):
+                cleaned[key] = val
+        epoch = int(rec.get("auth_epoch") or 0)
+        cleaned["auth_epoch"] = epoch + 1 if bump_epoch else epoch
+        return cleaned
+
+    def _record_revoke_warning(self, message: str) -> None:
+        safe = _redact_text(message, max_len=300)
+        if not safe:
+            return
+        with self._state_lock():
+            cur = self._load()
+            cur["last_revoke_warning"] = safe
+            self._save(cur)
+
+    def _clear_revoke_warning_if_epoch(self, expected_epoch: int) -> None:
+        with self._state_lock():
+            cur = self._load()
+            if int(cur.get("auth_epoch") or 0) == expected_epoch and cur.get("last_revoke_warning"):
+                cur.pop("last_revoke_warning", None)
+                self._save(cur)
+
+    def _cancel_pending(self) -> None:
+        with self._pending_lock:
+            self._auth_generation += 1
+            if self._active_cancel is not None:
+                self._active_cancel.set()
+                self._active_cancel = None
+            self._pending_status = {"state": "idle"}
+
+    def _revoke_remote(self, token: str, client_id: str, *, token_type_hint: str = "refresh_token") -> tuple[bool, str]:
+        if not token:
+            return True, ""
+        if not client_id or client_id == FIRST_CLIENT:
+            return False, "Missing issued client_id for revocation."
+        revoke_error = ""
+        attempts = 1 + len(_REVOKE_RETRY_DELAYS)
+        for idx in range(attempts):
+            try:
+                status, data = _form_post(
+                    self.revoke_url,
+                    {"token": token, "token_type_hint": token_type_hint, "client_id": client_id},
+                    timeout=8.0,
+                )
+                if status == 200:
+                    return True, ""
+                code = _safe_oauth_error_code(data, fallback="revoke_failed")
+                revoke_error = f"HTTP {status} ({code})"
+                if status < 500:
+                    break
+            except ProviderError as exc:
+                revoke_error = _redact_text(exc)
+            if idx < len(_REVOKE_RETRY_DELAYS):
+                time.sleep(_REVOKE_RETRY_DELAYS[idx])
+        return False, revoke_error
 
     def status(self) -> dict[str, Any]:
-        with self._lock:
+        with self._state_lock():
             rec = self._load()
-        connected = bool(rec.get("access_token") and rec.get("refresh_token"))
+        raw_scope = str(rec.get("scope") or "").strip()
+        scopes = sorted(set(raw_scope.split())) if raw_scope else []
+        has_tokens = bool(rec.get("access_token") and rec.get("refresh_token"))
+        # Preserve backwards compatibility with existing records that predate persisted scope.
+        plan_enabled = (PLAN_SCOPE in scopes) if scopes else bool(rec.get("plan_usage_enabled", has_tokens))
+        signed_in = bool(rec.get("subject") and (has_tokens or rec.get("plan_usage_enabled") is False))
+        connected = bool(has_tokens and plan_enabled)
         with self._pending_lock:
             pending = dict(self._pending_status)
         return {
             "connected": connected,
+            "signed_in": signed_in,
+            "plan_usage_enabled": plan_enabled if (has_tokens or signed_in) else False,
+            "scopes": scopes,
             "email": rec.get("email") or "",
             "usage_url": USAGE_URL,
+            "last_revoke_warning": str(rec.get("last_revoke_warning") or ""),
             "pending": pending,
         }
 
-    def disconnect(self) -> None:
-        with self._lock:
+    def disconnect(self) -> dict[str, Any]:
+        # Cancel any in-flight OAuth attempt in this process before clearing state.
+        self._cancel_pending()
+        with self._state_lock():
             rec = self._load()
             rt = str(rec.get("refresh_token") or "").strip()
             at = str(rec.get("access_token") or "").strip()
             cid = str(rec.get("client_id") or "").strip()
-            if cid and cid != FIRST_CLIENT:
-                if rt:
-                    try:
-                        _form_post(
-                            self.revoke_url,
-                            {"token": rt, "token_type_hint": "refresh_token", "client_id": cid},
-                            timeout=8.0,
-                        )
-                    except Exception:
-                        pass
-                elif at:
-                    try:
-                        _form_post(
-                            self.revoke_url,
-                            {"token": at, "token_type_hint": "access_token", "client_id": cid},
-                            timeout=8.0,
-                        )
-                    except Exception:
-                        pass
-            # Keep host_id and valid issued client_id for future re-sign-in, strip all tokens
-            cleaned: dict[str, Any] = {}
-            if rec.get("host_id"):
-                cleaned["host_id"] = rec["host_id"]
-            if cid and cid != FIRST_CLIENT:
-                cleaned["client_id"] = cid
+            # Keep host_id and valid issued client_id, clear tokens, bump auth_epoch to fence stale attempts.
+            cleaned = self._strip_tokens(rec, bump_epoch=True)
+            disc_epoch = int(cleaned["auth_epoch"])
             self._save(cleaned)
-        with self._pending_lock:
-            self._pending_status = {"state": "idle"}
+
+        token_to_revoke = rt or at
+        hint = "refresh_token" if rt else "access_token"
+        revoked, revoke_error = self._revoke_remote(token_to_revoke, cid, token_type_hint=hint)
+        if revoked:
+            self._clear_revoke_warning_if_epoch(disc_epoch)
+        else:
+            warn = (
+                f"Remote revocation was not confirmed ({revoke_error or 'revoke_failed'}). "
+                "Check ChatGPT Settings -> Usage."
+            )
+            self._record_revoke_warning(warn)
+        return {"ok": True, "revoked": revoked, "revoke_error": revoke_error}
 
     def begin_oauth(self, *, open_browser: bool = True, timeout: float = 300.0) -> dict[str, Any]:
         """Start local callback server, build verification URL, and finish sign-in in background."""
-        with self._lock:
+        with self._state_lock():
             rec = self._load()
             if not rec.get("host_id"):
                 rec["host_id"] = f"urn:uuid:{uuid.uuid4()}"
@@ -410,6 +555,11 @@ class ChatGPTAuth:
             saved_cid = str(rec.get("client_id") or "").strip()
             client_id = saved_cid if (saved_cid and saved_cid != FIRST_CLIENT) else FIRST_CLIENT
             host_id = str(rec["host_id"])
+            attempt_epoch = int(rec.get("auth_epoch") or 0)
+        attempt_id = f"att_{uuid.uuid4().hex}"
+        cancel_event = threading.Event()
+        attempt_result_lock = threading.Lock()
+        attempt_result: dict[str, Any] = {"state": "waiting"}
 
         verifier, challenge = _pkce_pair()
         state = _b64url(secrets.token_bytes(24))
@@ -459,6 +609,9 @@ class ChatGPTAuth:
 
         def submit_callback_url(raw_url: str) -> bool:
             """Accept a pasted redirect URL (for headless VPS without SSH port forwarding)."""
+            with self._pending_lock:
+                if cancel_event.is_set() or attempt_gen != self._auth_generation:
+                    return False
             cleaned = str(raw_url or "").strip()
             if not cleaned:
                 return False
@@ -471,6 +624,10 @@ class ChatGPTAuth:
             result_box["params"] = qs
             got_callback.set()
             return True
+
+        def get_result() -> dict[str, Any]:
+            with attempt_result_lock:
+                return dict(attempt_result)
 
         params: dict[str, str] = {
             "client_id": client_id,
@@ -489,61 +646,145 @@ class ChatGPTAuth:
         auth_url = self.authorize_url + "?" + urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
 
         with self._pending_lock:
+            self._auth_generation += 1
+            if self._active_cancel is not None:
+                self._active_cancel.set()
+            self._active_cancel = cancel_event
+            attempt_gen = self._auth_generation
             self._pending_status = {"state": "waiting", "url": auth_url}
+
+        def _set_attempt_status(payload: dict[str, Any]) -> None:
+            with attempt_result_lock:
+                attempt_result.clear()
+                attempt_result.update(payload)
+            with self._pending_lock:
+                if attempt_gen == self._auth_generation:
+                    self._pending_status = dict(payload)
+
+        def _is_stale(current_rec: dict[str, Any] | None = None) -> bool:
+            if cancel_event.is_set():
+                return True
+            with self._pending_lock:
+                if attempt_gen != self._auth_generation:
+                    return True
+            if current_rec is not None and int(current_rec.get("auth_epoch") or 0) != attempt_epoch:
+                return True
+            return False
+
+        def cancel() -> None:
+            cancel_event.set()
+            with self._pending_lock:
+                is_current = (attempt_gen == self._auth_generation)
+                if is_current:
+                    self._auth_generation += 1
+                    if self._active_cancel is cancel_event:
+                        self._active_cancel = None
+                    self._pending_status = {"state": "cancelled", "error": "Sign-in cancelled."}
+            with attempt_result_lock:
+                attempt_result.clear()
+                attempt_result.update({"state": "cancelled", "error": "Sign-in cancelled."})
+            # Only strip/revoke credentials owned by THIS exact attempt_id (never touch a newer session).
+            rt_to_revoke = ""
+            at_to_revoke = ""
+            cid_to_revoke = ""
+            with self._state_lock():
+                cur = self._load()
+                if cur.get("owner_attempt_id") == attempt_id and (
+                    cur.get("refresh_token") or cur.get("access_token")
+                ):
+                    rt_to_revoke = str(cur.get("refresh_token") or "").strip()
+                    at_to_revoke = str(cur.get("access_token") or "").strip()
+                    cid_to_revoke = str(cur.get("client_id") or "").strip()
+                    self._save(self._strip_tokens(cur, bump_epoch=True))
+            tok = rt_to_revoke or at_to_revoke
+            if tok and cid_to_revoke:
+                hint = "refresh_token" if rt_to_revoke else "access_token"
+                revoked, rev_err = self._revoke_remote(tok, cid_to_revoke, token_type_hint=hint)
+                if not revoked:
+                    msg = (
+                        f"Sign-in cancelled, but remote revocation was not confirmed ({rev_err or 'revoke_failed'}). "
+                        "Check ChatGPT Settings -> Usage."
+                    )
+                    self._record_revoke_warning(msg)
+                    with attempt_result_lock:
+                        attempt_result.update({"revoked": False, "revoke_error": rev_err, "error": msg})
+                    with self._pending_lock:
+                        if self._active_cancel is None and self._pending_status.get("state") == "cancelled":
+                            self._pending_status = {"state": "cancelled", "revoked": False, "error": msg}
+
+        def _handle_stale_grant(issued_rt: str, issued_at: str, final_client: str) -> None:
+            tok = issued_rt or issued_at
+            hint = "refresh_token" if issued_rt else "access_token"
+            revoked, rev_err = self._revoke_remote(tok, final_client, token_type_hint=hint)
+            msg = (
+                "Sign-in cancelled (remote grant revoked)."
+                if revoked
+                else (
+                    f"Sign-in cancelled, but remote revocation was not confirmed ({rev_err or 'revoke_failed'}). "
+                    "Check ChatGPT Settings -> Usage."
+                )
+            )
+            if not revoked:
+                self._record_revoke_warning(msg)
+            _set_attempt_status({"state": "cancelled", "error": msg, "revoked": revoked})
 
         def _finish() -> None:
             srv.timeout = 1.0
             deadline = time.monotonic() + timeout
             try:
-                while not got_callback.is_set() and time.monotonic() < deadline:
+                while not got_callback.is_set() and not cancel_event.is_set() and time.monotonic() < deadline:
                     srv.handle_request()
             finally:
                 srv.server_close()
 
+            if _is_stale():
+                _set_attempt_status({"state": "cancelled", "error": "Sign-in cancelled."})
+                return
+
             if not got_callback.is_set():
-                with self._pending_lock:
-                    self._pending_status = {"state": "error", "error": "Sign-in timed out."}
+                _set_attempt_status({"state": "error", "error": "Sign-in timed out."})
                 return
 
             cb = result_box.get("params") or {}
             if cb.get("error"):
-                with self._pending_lock:
-                    self._pending_status = {"state": "error", "error": str(cb.get("error_description") or cb["error"])}
+                _set_attempt_status({"state": "error", "error": _redact_text(cb.get("error_description") or cb["error"])})
                 return
 
             cb_iss = str(cb.get("iss") or "").strip().rstrip("/")
             if cb_iss and cb_iss != self.issuer:
-                with self._pending_lock:
-                    self._pending_status = {"state": "error", "error": f"Callback issuer mismatch: '{cb_iss}'."}
+                _set_attempt_status({"state": "error", "error": f"Callback issuer mismatch: '{cb_iss}'."})
                 return
 
             code = str(cb.get("code") or "")
             cb_client = str(cb.get("client_id") or "").strip()
             if client_id == FIRST_CLIENT:
                 if not cb_client or cb_client == FIRST_CLIENT:
-                    with self._pending_lock:
-                        self._pending_status = {
-                            "state": "error",
-                            "error": "Authorization callback did not return an issued client_id.",
-                        }
+                    _set_attempt_status({
+                        "state": "error",
+                        "error": "Authorization callback did not return an issued client_id.",
+                    })
                     return
                 final_client = cb_client
             else:
                 if cb_client == FIRST_CLIENT:
-                    with self._pending_lock:
-                        self._pending_status = {
-                            "state": "error",
-                            "error": "Authorization callback returned invalid placeholder client_id.",
-                        }
+                    _set_attempt_status({
+                        "state": "error",
+                        "error": "Authorization callback returned invalid placeholder client_id.",
+                    })
                     return
                 final_client = cb_client or client_id
 
             if not code:
-                with self._pending_lock:
-                    self._pending_status = {"state": "error", "error": "No authorization code returned."}
+                _set_attempt_status({"state": "error", "error": "No authorization code returned."})
                 return
 
             try:
+                # Re-check persisted auth_epoch under file lock BEFORE calling token exchange.
+                with self._state_lock():
+                    if _is_stale(self._load()):
+                        _set_attempt_status({"state": "cancelled", "error": "Sign-in cancelled."})
+                        return
+
                 status, data = _form_post(self.token_url, {
                     "grant_type": "authorization_code",
                     "client_id": final_client,
@@ -553,14 +794,18 @@ class ChatGPTAuth:
                     "resource": RESOURCE,
                 })
                 if status != 200 or not data.get("access_token"):
-                    raise ProviderError(f"Token exchange failed (HTTP {status}): {data.get('error', 'unknown')}")
+                    err = _safe_oauth_error_code(data, fallback="unknown")
+                    raise ProviderError(f"Token exchange failed (HTTP {status}): {err}")
 
-                granted_scopes = _extract_granted_scopes(data, cb)
-                if PLAN_SCOPE not in granted_scopes:
-                    raise ProviderError(
-                        f"ChatGPT sign-in did not grant required scope '{PLAN_SCOPE}'. "
-                        "Ensure your account has an active ChatGPT Plus/Pro/Codex plan with direct token usage."
-                    )
+                issued_rt = str(data.get("refresh_token") or "").strip()
+                issued_at = str(data.get("access_token") or "").strip()
+
+                # If cancelled or superseded while exchanging, revoke ONLY this attempt's grant.
+                with self._state_lock():
+                    stale_after_exchange = _is_stale(self._load())
+                if stale_after_exchange:
+                    _handle_stale_grant(issued_rt, issued_at, final_client)
+                    return
 
                 id_token = str(data.get("id_token") or "")
                 claims = self._verify_id_token_with_jwks(
@@ -568,25 +813,72 @@ class ChatGPTAuth:
                     expected_audience=final_client,
                     expected_nonce=nonce,
                 )
-                expires_in = float(data.get("expires_in") or 3600)
-                with self._lock:
-                    cur = self._load()
-                    cur.update({
-                        "host_id": host_id,
-                        "client_id": final_client,
-                        "access_token": str(data["access_token"]),
-                        "refresh_token": str(data.get("refresh_token") or cur.get("refresh_token") or ""),
-                        "expires_at": time.time() + min(expires_in, 86400.0),
+                granted_scopes = _extract_granted_scopes(data, cb)
+                if PLAN_SCOPE not in granted_scopes:
+                    err_msg = (
+                        f"ChatGPT sign-in did not grant required scope '{PLAN_SCOPE}'. "
+                        "Ensure your account has an active ChatGPT Plus/Pro/Codex plan with direct token usage."
+                    )
+                    stale_commit = False
+                    with self._state_lock():
+                        cur = self._load()
+                        if _is_stale(cur):
+                            stale_commit = True
+                        else:
+                            self._save({
+                                "host_id": host_id,
+                                "client_id": final_client,
+                                "owner_attempt_id": attempt_id,
+                                "subject": str(claims.get("sub") or ""),
+                                "email": str(claims.get("email") or ""),
+                                "scope": " ".join(sorted(granted_scopes)),
+                                "plan_usage_enabled": False,
+                                "auth_epoch": int(cur.get("auth_epoch") or 0) + 1,
+                                "last_revoke_warning": str(cur.get("last_revoke_warning") or ""),
+                            })
+                    if stale_commit:
+                        _handle_stale_grant(issued_rt, issued_at, final_client)
+                        return
+                    _set_attempt_status({
+                        "state": "plan_usage_disabled",
                         "email": str(claims.get("email") or ""),
-                        "subject": str(claims.get("sub") or ""),
-                        "scope": " ".join(sorted(granted_scopes)),
+                        "error": err_msg,
                     })
-                    self._save(cur)
-                with self._pending_lock:
-                    self._pending_status = {"state": "connected", "email": str(claims.get("email") or "")}
+                    return
+
+                expires_in = float(data.get("expires_in") or 3600)
+                stale_commit = False
+                with self._state_lock():
+                    cur = self._load()
+                    if _is_stale(cur):
+                        stale_commit = True
+                    else:
+                        new_rec = {
+                            "host_id": host_id,
+                            "client_id": final_client,
+                            "owner_attempt_id": attempt_id,
+                            "access_token": issued_at,
+                            "refresh_token": issued_rt or str(cur.get("refresh_token") or ""),
+                            "expires_at": time.time() + min(expires_in, 86400.0),
+                            "email": str(claims.get("email") or ""),
+                            "subject": str(claims.get("sub") or ""),
+                            "scope": " ".join(sorted(granted_scopes)),
+                            "plan_usage_enabled": True,
+                            "auth_epoch": int(cur.get("auth_epoch") or 0) + 1,
+                            "last_revoke_warning": str(cur.get("last_revoke_warning") or ""),
+                        }
+                        self._save(new_rec)
+                        if _is_stale():
+                            latest = self._load()
+                            if latest.get("owner_attempt_id") == attempt_id:
+                                self._save(self._strip_tokens(latest, bump_epoch=True))
+                            stale_commit = True
+                if stale_commit:
+                    _handle_stale_grant(issued_rt, issued_at, final_client)
+                    return
+                _set_attempt_status({"state": "connected", "email": str(claims.get("email") or "")})
             except Exception as exc:
-                with self._pending_lock:
-                    self._pending_status = {"state": "error", "error": str(exc)}
+                _set_attempt_status({"state": "error", "error": _redact_text(exc)})
 
         thread = threading.Thread(target=_finish, name="anima-chatgpt-oauth", daemon=True)
         thread.start()
@@ -597,10 +889,12 @@ class ChatGPTAuth:
             "redirect_uri": redirect_uri,
             "thread": thread,
             "submit_callback_url": submit_callback_url,
+            "cancel": cancel,
+            "get_result": get_result,
         }
 
-    def get_access_token(self, *, force_refresh: bool = False) -> str:
-        with self._lock:
+    def get_access_token(self, *, force_refresh: bool = False, failed_token: str | None = None) -> str:
+        with self._state_lock():
             rec = self._load()
             token = str(rec.get("access_token") or "")
             refresh = str(rec.get("refresh_token") or "")
@@ -609,6 +903,9 @@ class ChatGPTAuth:
             if not token:
                 raise ProviderError("ChatGPT subscription is not connected. Click 'Connect ChatGPT' in Settings or run `anima chatgpt connect`.")
             now_ts = time.time()
+            # Avoid duplicate refresh when another thread/process already rotated past failed_token.
+            if failed_token and token != failed_token and now_ts < expires_at - 180.0:
+                return token
             if not force_refresh and now_ts < expires_at - 180.0:
                 return token
             if not refresh or not client_id or client_id == FIRST_CLIENT:
@@ -629,11 +926,9 @@ class ChatGPTAuth:
             if status != 200 or not data.get("access_token"):
                 err_code = str(data.get("error") or "").strip().lower()
                 if status in (400, 401) and err_code in ("invalid_grant", "invalid_client", "unauthorized_client"):
-                    cleaned: dict[str, Any] = {}
-                    if rec.get("host_id"):
-                        cleaned["host_id"] = rec["host_id"]
-                    if err_code != "invalid_client" and client_id != FIRST_CLIENT:
-                        cleaned["client_id"] = client_id
+                    cleaned = self._strip_tokens(rec, bump_epoch=True)
+                    if err_code == "invalid_client":
+                        cleaned.pop("client_id", None)
                     self._save(cleaned)
                 raise ProviderError(
                     f"ChatGPT token refresh failed (HTTP {status}: {err_code or 'error'}). Please reconnect ChatGPT subscription.",
@@ -671,8 +966,9 @@ class ChatGPTAuth:
         url = f"{self.api_url}/models"
         opener = _http_opener(url)
         data: dict[str, Any] | None = None
+        failed_token: str | None = None
         for attempt in (0, 1):
-            token = self.get_access_token(force_refresh=(attempt == 1))
+            token = self.get_access_token(force_refresh=(attempt == 1), failed_token=failed_token)
             req = urllib.request.Request(
                 url,
                 headers={"Authorization": f"Bearer {token}", "Accept": "application/json", "User-Agent": USER_AGENT},
@@ -684,10 +980,11 @@ class ChatGPTAuth:
                 break
             except urllib.error.HTTPError as exc:
                 if exc.code == 401 and attempt == 0:
+                    failed_token = token
                     continue
-                raise ProviderError(f"Failed to list ChatGPT models (HTTP {exc.code}): {exc.reason}", retryable=exc.code in (429, 500, 502, 503, 504), status=exc.code) from None
+                raise ProviderError(f"Failed to list ChatGPT models (HTTP {exc.code}): {_redact_text(exc.reason)}", retryable=exc.code in (429, 500, 502, 503, 504), status=exc.code) from None
             except Exception as exc:
-                raise ProviderError(f"Failed to list ChatGPT models: {exc}", retryable=True) from None
+                raise ProviderError(f"Failed to list ChatGPT models: {_redact_text(exc)}", retryable=True) from None
 
         if not isinstance(data, dict):
             return []
@@ -776,8 +1073,9 @@ def complete_chatgpt(
     url = f"{auth.api_url}/responses"
     opener = _http_opener(url)
 
+    failed_token: str | None = None
     for attempt in (0, 1):
-        token = auth.get_access_token(force_refresh=(attempt == 1))
+        token = auth.get_access_token(force_refresh=(attempt == 1), failed_token=failed_token)
         req = urllib.request.Request(
             url,
             data=body,
@@ -794,6 +1092,7 @@ def complete_chatgpt(
                 return _read_sse_response(resp)
         except urllib.error.HTTPError as exc:
             if exc.code == 401 and attempt == 0:
+                failed_token = token
                 continue
             err_text = ""
             try:
@@ -802,14 +1101,14 @@ def complete_chatgpt(
                 pass
             retryable = exc.code in (408, 429, 500, 502, 503, 504)
             raise ProviderError(
-                f"ChatGPT plan error HTTP {exc.code}: {err_text or exc.reason}",
+                f"ChatGPT plan error HTTP {exc.code}: {_redact_text(err_text or exc.reason)}",
                 retryable=retryable,
                 status=exc.code,
             ) from None
         except ProviderError:
             raise
         except Exception as exc:
-            raise ProviderError(f"ChatGPT plan request failed: {exc}", retryable=True) from None
+            raise ProviderError(f"ChatGPT plan request failed: {_redact_text(exc)}", retryable=True) from None
 
     raise ProviderError("ChatGPT authentication failed after refresh.", status=401)
 
@@ -831,7 +1130,7 @@ def _read_sse_response(resp: Any) -> Reply:
         is_limit = "limit" in low or "rate" in low or "quota" in low
         is_server = "server_error" in low or "overloaded" in low or "unavailable" in low
         raise ProviderError(
-            f"ChatGPT stream error ({code or 'error'}): {msg}",
+            f"ChatGPT stream error ({_redact_text(code, max_len=64) or 'error'}): {_redact_text(msg)}",
             retryable=is_limit or is_server,
             status=429 if is_limit else (503 if is_server else 400),
         )
