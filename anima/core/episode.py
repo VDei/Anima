@@ -20,7 +20,12 @@ from ..providers.router import ModelRouter
 from ..store import Store, utc_now
 from ..tools.registry import ToolContext, available_tools, execute_tool
 from ..tools.web import contains_likely_secret, redact_all_secrets, scrub_url_credentials
-from .charter import build_system_prompt, build_wake_message
+from .charter import (
+    RECENT_CONVERSATION_LIMIT,
+    build_system_prompt,
+    build_wake_message,
+    delivered_creator_messages,
+)
 
 log = logging.getLogger("anima.episode")
 
@@ -249,6 +254,20 @@ def run_episode(
             release_note_parts.append(rn_all)
         release_note = "\n".join(release_note_parts)
 
+        unread_ids = {int(m["id"]) for m in unread}
+        recent_rows = store.query(
+            "SELECT id, sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at, attachments "
+            "FROM messages "
+            "WHERE ((sender_type = 'creator' AND recipient_type = 'being' AND recipient_id = ?) "
+            "   OR  (sender_type = 'being' AND sender_id = ? AND recipient_type = 'creator')) "
+            "AND (sender_type = 'being' OR read_at IS NOT NULL) "
+            "ORDER BY id DESC LIMIT ?",
+            (being_id, being_id, RECENT_CONVERSATION_LIMIT + len(unread_ids)),
+        )
+        recent_conversation = [
+            r for r in reversed(recent_rows) if int(r["id"]) not in unread_ids
+        ][-RECENT_CONVERSATION_LIMIT:]
+
         wake_text = build_wake_message(
             being=being,
             trigger=trigger,
@@ -261,6 +280,7 @@ def run_episode(
             birth_wish=identity.get("birth_wish") or "",
             last_creator_msg=last_creator_msg,
             release_note=release_note,
+            recent_conversation=recent_conversation,
         )
         wake_images: list[dict[str, str]] = []
         for m in unread:
@@ -525,7 +545,12 @@ def run_episode(
 
         # Finalize episode
         sleep_info = ctx.sleep_requested or {}
-        summary = sleep_info.get("summary") or (last_plain_text[:280] if last_plain_text else "Quiet waking.")
+        sent_texts = delivered_creator_messages(store, being_id, episode_id)
+        fallback_text = (
+            last_plain_text.strip()
+            or (" / ".join(sent_texts[-2:]) if sent_texts else "")
+        )
+        summary = sleep_info.get("summary") or (fallback_text[:280] if fallback_text else "Quiet waking.")
         mood = sleep_info.get("mood") or state.get("mood") or "calm"
         intention = sleep_info.get("intention") if "intention" in sleep_info else state.get("intention", "")
         wake_hours = float(sleep_info.get("wake_in_hours") or config.default_sleep_hours)
