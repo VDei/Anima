@@ -8,10 +8,11 @@ This guide documents every OS dependency, optional Python package, environment v
 
 ### Linux VPS (Ubuntu / Debian)
 ```bash
-sudo apt update && sudo apt install -y python3 python3-venv python3-pip git ffmpeg curl
+sudo apt update && sudo apt install -y python3 python3-venv python3-pip git ffmpeg curl poppler-utils
 ```
 - **Python 3.10+** is required (`python3 --version`).
-- **`ffmpeg`** is required for local voice-message decoding (Telegram `.ogg` → Whisper).
+- **`ffmpeg`** is required for local voice-message decoding (Telegram `.ogg` → Whisper) and single-file remuxing of extra-long `OGG_OPUS` voice notes.
+- **`poppler-utils`** (`pdftoppm` / `pdftotext`, or `pkg install poppler` on Android Termux / `brew install poppler` on macOS) enables visual PDF page rendering for Telegram PDF previews and `room_file(action="view_page")`.
 - **RAM / CPU:** ~60 MB RAM for Anima core; **2 vCPU / 2 GB RAM** recommended if running local CPU speech-to-text (`faster-whisper`).
 
 ### Mac mini / macOS (Apple Silicon)
@@ -53,7 +54,11 @@ Install the one matching your host:
   ```
 - **Speaking rate & voice commands:** use `/voice rate <0.25..2.0>` (or Web UI **Settings → Speaking Rate**) and `/voice <VoiceName>` (e.g. `Leda`, `Aoede`, `Kore`). Installing `ffmpeg` also enables seamless single-file remuxing for extra-long `OGG_OPUS` voice notes (otherwise Anima delivers every part sequentially without truncation).
 
-### Optional Dev / Self-Test / LoRA / GUI Dependencies
+### Optional Dev / PDF / Self-Test / LoRA / GUI Dependencies
+- **`pypdf`** (recommended for full PDF text extraction and visual page detection alongside `poppler-utils`):
+  ```bash
+  pip install pypdf
+  ```
 - **`pytest`** (recommended for `server_mode` automatic test-gated rollback):
   ```bash
   pip install pytest
@@ -201,8 +206,8 @@ Run Anima 24/7 on a cloud VPS while automatically using your Mac's local uncenso
    anima model --role background splash:auto --all
    anima model --role fallback chatgpt:gpt-6.2-sol --all
 
-   # Example B — Cloud primary with Unsloth / Splash background & refusal fallback:
-   # anima model chatgpt:gpt-6.2-sol --all
+   # Example B — Cloud primary (with optional @effort suffix) + Unsloth / Splash background & refusal fallback:
+   # anima model chatgpt:gpt-6.2-sol@high --all
    # anima model --role background unsloth:auto --all
    # anima model --role fallback unsloth:auto --all
    ```
