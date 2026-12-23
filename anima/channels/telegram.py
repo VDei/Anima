@@ -25,7 +25,14 @@ from typing import Any
 
 from ..core.being import BeingRoom
 from ..core.world import World
-from ..tools.documents import MAX_DOC_BYTES, extract_document_text, sanitize_filename
+from ..tools.documents import (
+    MAX_DOC_BYTES,
+    extract_document_text,
+    sanitize_filename,
+    validate_static_image_bytes,
+    wrap_untrusted_document,
+    write_private_bytes,
+)
 
 log = logging.getLogger("anima.telegram")
 
@@ -34,6 +41,8 @@ GEMINI_STT_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini
 OPENAI_STT_URL = "https://api.openai.com/v1/audio/transcriptions"
 _MAX_PERMANENT_DELIVERY_FAILURES = 3
 MAX_INCOMING_AUDIO_BYTES = 20 * 1024 * 1024  # Telegram Bot API getFile download limit (20 MB)
+MAX_THUMB_BYTES = 1 * 1024 * 1024
+_STATIC_IMAGE_MIMES = frozenset({"image/jpeg", "image/jpg", "image/png", "image/webp"})
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -551,10 +560,17 @@ class TelegramBridge:
             text = str(msg.get("text") or msg.get("caption") or "").strip()
             voice_obj = msg.get("voice")
             photos = msg.get("photo")
+            anim_obj = msg.get("animation")
+            has_anim = isinstance(anim_obj, dict) and bool(anim_obj.get("file_id"))
             doc_obj = msg.get("document")
             has_doc = isinstance(doc_obj, dict) and bool(doc_obj.get("file_id"))
-            is_img_doc = has_doc and str(doc_obj.get("mime_type") or "").startswith("image/")
-            if not (msg.get("chat") or {}).get("id") or (not text and not voice_obj and not photos and not has_doc):
+            doc_mime = str((doc_obj or {}).get("mime_type") or "").strip().lower() if has_doc else ""
+            is_gif_doc = has_doc and (
+                doc_mime == "image/gif"
+                or str((doc_obj or {}).get("file_name") or "").lower().endswith(".gif")
+            )
+            is_static_img_doc = has_doc and (doc_mime in _STATIC_IMAGE_MIMES) and not is_gif_doc
+            if not (msg.get("chat") or {}).get("id") or (not text and not voice_obj and not photos and not has_doc and not has_anim):
                 self._advance_offset(uid + 1)
                 continue
 
@@ -606,26 +622,57 @@ class TelegramBridge:
                 fid = str((best or {}).get("file_id") or "")
                 raw_img = self._download_file(fid) if fid else None
                 if raw_img:
-                    media_dir = self.world.config.home / "media"
-                    media_dir.mkdir(parents=True, exist_ok=True)
-                    out_path = media_dir / f"tg_{uid}.jpg"
-                    out_path.write_bytes(raw_img)
-                    attachments.append({"kind": "image", "mime_type": "image/jpeg", "path": str(out_path), "filename": out_path.name})
-                    if not text:
-                        text = "[Image attached]"
-            elif is_img_doc and isinstance(doc_obj, dict):
+                    img_ok, canon_mime, canon_ext, img_reason = validate_static_image_bytes(raw_img)
+                    if img_ok:
+                        media_dir = self.world.config.home / "media"
+                        out_path = media_dir / f"tg_{uid}{canon_ext}"
+                        write_private_bytes(out_path, raw_img)
+                        attachments.append({"kind": "image", "mime_type": canon_mime, "path": str(out_path), "filename": out_path.name})
+                        if not text:
+                            text = "[Image attached]"
+                    else:
+                        note = f"[Image rejected by security policy: {img_reason}]"
+                        text = f"{text}\n\n{note}".strip() if text else note
+            elif has_anim or is_gif_doc:
+                # Security hardening: NEVER download or locally decode raw GIF/MP4 animations (prevents parser CVEs & GIF bombs).
+                # Use only Telegram's pre-transcoded static JPEG thumbnail, validated by magic bytes.
+                src_obj = anim_obj if has_anim else doc_obj
+                thumb = (src_obj or {}).get("thumbnail") or (src_obj or {}).get("thumb")
+                thumb_fid = str((thumb or {}).get("file_id") or "") if isinstance(thumb, dict) else ""
+                raw_thumb: bytes | None = None
+                if thumb_fid:
+                    try:
+                        raw_thumb = self._download_file(thumb_fid, max_bytes=MAX_THUMB_BYTES)
+                    except ValueError:
+                        raw_thumb = None
+                if raw_thumb:
+                    img_ok, canon_mime, canon_ext, _ = validate_static_image_bytes(raw_thumb, max_bytes=MAX_THUMB_BYTES)
+                    if img_ok:
+                        media_dir = self.world.config.home / "media"
+                        out_path = media_dir / f"tg_{uid}_gif_preview{canon_ext}"
+                        write_private_bytes(out_path, raw_thumb)
+                        attachments.append({"kind": "image", "mime_type": canon_mime, "path": str(out_path), "filename": out_path.name})
+                        note = "[GIF/Animation attached — showing static Telegram preview frame only; raw animation was not decoded locally for security]"
+                    else:
+                        note = "[GIF/Animation skipped: preview frame failed static image validation]"
+                else:
+                    note = "[GIF/Animation skipped for security (no static preview thumbnail provided; raw GIF/MP4 decoding is disabled)]"
+                text = f"{text}\n\n{note}".strip() if text else note
+            elif is_static_img_doc and isinstance(doc_obj, dict):
                 fid = str(doc_obj.get("file_id") or "")
-                mime = str(doc_obj.get("mime_type") or "image/png")
-                ext = ".png" if "png" in mime else (".webp" if "webp" in mime else ".jpg")
                 raw_img = self._download_file(fid) if fid else None
                 if raw_img:
-                    media_dir = self.world.config.home / "media"
-                    media_dir.mkdir(parents=True, exist_ok=True)
-                    out_path = media_dir / f"tg_{uid}{ext}"
-                    out_path.write_bytes(raw_img)
-                    attachments.append({"kind": "image", "mime_type": mime, "path": str(out_path), "filename": out_path.name})
-                    if not text:
-                        text = "[Image attached]"
+                    img_ok, canon_mime, canon_ext, img_reason = validate_static_image_bytes(raw_img)
+                    if img_ok:
+                        media_dir = self.world.config.home / "media"
+                        out_path = media_dir / f"tg_{uid}{canon_ext}"
+                        write_private_bytes(out_path, raw_img)
+                        attachments.append({"kind": "image", "mime_type": canon_mime, "path": str(out_path), "filename": out_path.name})
+                        if not text:
+                            text = "[Image attached]"
+                    else:
+                        note = f"[Image document rejected by security policy: {img_reason}]"
+                        text = f"{text}\n\n{note}".strip() if text else note
             elif has_doc and isinstance(doc_obj, dict):
                 fid = str(doc_obj.get("file_id") or "")
                 mime = str(doc_obj.get("mime_type") or "application/octet-stream")
@@ -659,9 +706,8 @@ class TelegramBridge:
                     text = f"{text}\n\n{note}".strip() if text else note
                 else:
                     media_dir = self.world.config.home / "media"
-                    media_dir.mkdir(parents=True, exist_ok=True)
                     media_path = media_dir / f"tg_{uid}_{safe_name}"
-                    media_path.write_bytes(raw_doc)
+                    write_private_bytes(media_path, raw_doc)
 
                     # Copy into the target being's personal room/inbox so she can inspect it via room_file
                     room = BeingRoom(self.world.config.rooms_dir, being_id)
@@ -669,7 +715,7 @@ class TelegramBridge:
                     inbox_dir.mkdir(parents=True, exist_ok=True)
                     room_name = safe_name if not (inbox_dir / safe_name).exists() else f"tg_{uid}_{safe_name}"
                     room_file_path = inbox_dir / room_name
-                    room_file_path.write_bytes(raw_doc)
+                    write_private_bytes(room_file_path, raw_doc)
                     rel_room_path = f"inbox/{room_name}"
 
                     extracted = extract_document_text(media_path, mime_type=mime)
@@ -681,20 +727,23 @@ class TelegramBridge:
                     if extracted.get("ok") and extracted_text:
                         pages_info = f", {extracted['pages']} pages" if extracted.get("pages") else ""
                         if len(extracted_text) <= 3200:
-                            doc_lines.append(f"Extracted content ({len(extracted_text):,} chars{pages_info}):\n{extracted_text}")
+                            doc_lines.append(
+                                f"Extracted content ({len(extracted_text):,} chars{pages_info}):\n"
+                                f"{wrap_untrusted_document(safe_name, extracted_text)}"
+                            )
                         else:
                             # Save full extracted UTF-8 text alongside so she can read/search the entire document
                             txt_stem = Path(room_name).stem
                             txt_name = f"{txt_stem}.extracted.txt"
                             if (inbox_dir / txt_name).exists():
                                 txt_name = f"tg_{uid}_{txt_stem}.extracted.txt"
-                            (inbox_dir / txt_name).write_bytes(extracted_text.encode("utf-8")[:BeingRoom.MAX_FILE_BYTES])
+                            write_private_bytes(inbox_dir / txt_name, extracted_text.encode("utf-8")[:BeingRoom.MAX_FILE_BYTES])
                             extracted_rel = f"inbox/{txt_name}"
                             doc_lines.append(
                                 f"Extracted preview ({len(extracted_text):,} chars total{pages_info}; "
                                 f"full text saved at `{extracted_rel}` — use `room_file(action='read', path='{extracted_rel}')` "
                                 f"or `room_file(action='read', path='{rel_room_path}')` to read more):\n"
-                                f"{extracted_text[:2200]}\n...[preview truncated]"
+                                f"{wrap_untrusted_document(safe_name, extracted_text[:2200] + chr(10) + '...[preview truncated]')}"
                             )
                     elif extracted.get("note"):
                         doc_lines.append(f"Note: {extracted['note']}")

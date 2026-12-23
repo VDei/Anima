@@ -231,26 +231,26 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 attachments: list[dict[str, Any]] = []
                 raw_imgs = data.get("images")
                 if isinstance(raw_imgs, list) and raw_imgs:
+                    from ..tools.documents import validate_static_image_bytes, write_private_bytes
+
                     media_dir = world.config.home / "media"
-                    media_dir.mkdir(parents=True, exist_ok=True)
                     for item in raw_imgs[:4]:
                         if not isinstance(item, dict) or not item.get("data_b64"):
                             continue
                         b64 = str(item["data_b64"])
                         if "," in b64 and b64.startswith("data:"):
                             b64 = b64.split(",", 1)[1]
-                        mime = str(item.get("mime_type") or "image/jpeg")
-                        ext = ".png" if "png" in mime else (".webp" if "webp" in mime else ".jpg")
                         try:
                             raw = base64.b64decode(b64)
                         except Exception:
                             continue
-                        if not raw or len(raw) > 8_000_000:
+                        img_ok, canon_mime, canon_ext, _ = validate_static_image_bytes(raw)
+                        if not img_ok:
                             continue
-                        fname = f"web_{uuid.uuid4().hex[:12]}{ext}"
+                        fname = f"web_{uuid.uuid4().hex[:12]}{canon_ext}"
                         out_path = media_dir / fname
-                        out_path.write_bytes(raw)
-                        attachments.append({"kind": "image", "mime_type": mime, "path": str(out_path), "filename": fname})
+                        write_private_bytes(out_path, raw)
+                        attachments.append({"kind": "image", "mime_type": canon_mime, "path": str(out_path), "filename": fname})
                 res = world.handle_creator_input(
                     text,
                     being_id=being_id,
