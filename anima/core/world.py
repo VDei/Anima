@@ -570,7 +570,10 @@ class World:
         if not lock.acquire():
             return {"ok": True, "skipped": "already_awake", "being_id": being_id}
         try:
-            self.monitors.dismiss_disabled_prompts()
+            self.monitors.dismiss_disabled_prompts(locked_being=being_id)
+            if trigger in ("briefing", "life_checkin") and not self.config.life_partner_mode:
+                if not self.get_being(being_id)["wake_requested_at"]:
+                    return {"ok": True, "skipped": "automatic_prompt_disabled", "being_id": being_id}
             res = run_episode(
                 store=self.store,
                 memory=self.memory,
@@ -832,7 +835,7 @@ class World:
                 unread_types = {
                     str(r["sender_type"])
                     for r in self.store.query(
-                        "SELECT DISTINCT sender_type FROM messages WHERE recipient_type = 'being' AND recipient_id = ? AND read_at IS NULL",
+                        "SELECT DISTINCT sender_type FROM messages WHERE recipient_type = 'being' AND recipient_id = ? AND read_at IS NULL AND requests_wake=1",
                         (row["id"],),
                     )
                 }
@@ -969,6 +972,7 @@ class World:
                             "WHERE id = ? AND status IN ('awake', 'dreaming')",
                             (utc_now(), bid),
                         )
+                        self.monitors.dismiss_disabled_prompts(locked_being=bid)
                 finally:
                     lock.release()
             if self.config.federation_enabled:

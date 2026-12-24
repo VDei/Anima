@@ -94,6 +94,7 @@ class TelegramBridge:
         self.gemini_stt_url = gemini_stt_url
         self.openai_stt_url = openai_stt_url
         self._stop = threading.Event()
+        self._approval_cursor = 0
         self._thread: threading.Thread | None = None
         self._last_stt_reason = "not_configured"
 
@@ -665,9 +666,10 @@ class TelegramBridge:
 
         # Also alert the creator in Telegram for any pending Human-in-the-Loop approvals
         try:
-            pending_apps = self.world.approvals.list(status="pending", limit=5, awaiting_telegram=True)
+            pending_apps = self.world.approvals.list(status="pending", limit=5, telegram_after=self._approval_cursor)
             for app in pending_apps:
                 aid = int(app["id"])
+                self._approval_cursor = aid
                 notified_k = f"tg_approval_notified:{aid}"
                 if self.world.store.kv_get(notified_k, False):
                     continue
@@ -675,13 +677,16 @@ class TelegramBridge:
                 bname = b["name"] if b else str(app.get("being_id") or "Anima")
                 preview = self.world.approvals.format_payload_preview(app, max_body=280)
                 preview_block = f"\n\nPreview:\n{preview}\nFull action: /approval {aid}" if preview else ""
-                self.send_text(
-                    chat_id,
-                    f"🛡️ {bname} is asking for approval (#{aid}, {app['action_type']}):\n"
-                    f"{app['summary']}{preview_block}\n\n"
-                    f"Reply /approve {aid} to approve, or /reject {aid} to decline.",
-                )
-                self.world.store.kv_set(notified_k, True)
+                try:
+                    self.send_text(
+                        chat_id,
+                        f"🛡️ {bname} is asking for approval (#{aid}, {app['action_type']}):\n"
+                        f"{app['summary']}{preview_block}\n\n"
+                        f"Reply /approve {aid} to approve, or /reject {aid} to decline.",
+                    )
+                    self.world.store.kv_set(notified_k, True)
+                except Exception as exc:
+                    log.debug("Failed to deliver approval #%s to Telegram: %s", aid, exc)
         except Exception as exc:
             log.debug("Failed to send approval alert to Telegram: %s", exc)
         return sent

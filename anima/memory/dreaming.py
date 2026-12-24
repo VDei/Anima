@@ -269,7 +269,8 @@ def consolidate_sleep(
     for ins in insights:
         memory.add_memory(being_id, ins, kind="dream", importance=4, tags=["dream", "consolidation"], episode_id=dream_ep_id)
 
-    if life_partner_mode and creator_profile_in:
+    # Settings can change while the provider is consolidating a dream.
+    if life_partner_mode and creator_profile_in and router.config.life_partner_mode:
         try:
             merged_prof = dict(existing_habit_profile)
             for k, cap in (("routines", 6), ("preferences", 6), ("life_priorities", 6), ("open_hypotheses", 4)):

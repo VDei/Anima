@@ -992,9 +992,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             stored_text = text if expect_reply else f"[FYI / closing note — no reply expected]\n{text}"
             with ctx.store.tx() as c:
                 c.execute(
-                    "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, episode_id, created_at) "
-                    "VALUES ('being', ?, 'being', ?, ?, 'internal', ?, ?)",
-                    (ctx.being_id, target["id"], stored_text, ctx.episode_id, now),
+                    "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, episode_id, created_at, requests_wake) "
+                    "VALUES ('being', ?, 'being', ?, ?, 'internal', ?, ?, ?)",
+                    (ctx.being_id, target["id"], stored_text, ctx.episode_id, now, int(expect_reply)),
                 )
                 if expect_reply:
                     c.execute("UPDATE beings SET wake_requested_at = ? WHERE id = ?", (now, target["id"]))

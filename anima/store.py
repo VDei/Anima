@@ -223,7 +223,8 @@ CREATE TABLE IF NOT EXISTS messages (
     episode_id INTEGER,
     created_at TEXT NOT NULL,
     read_at TEXT,
-    read_episode_id INTEGER,
+    read_episode_id INTEGER,                    -- pending receipt until the next persisted reply
+    requests_wake INTEGER NOT NULL DEFAULT 1,
     habit_eligible INTEGER NOT NULL DEFAULT 1,
     delivered_telegram INTEGER NOT NULL DEFAULT 0,
     want_voice INTEGER NOT NULL DEFAULT 0,
@@ -519,6 +520,8 @@ class Store:
             if "fallback_model" not in cols:
                 self.conn.execute("ALTER TABLE beings ADD COLUMN fallback_model TEXT NOT NULL DEFAULT ''")
             mcols = {row["name"] for row in self.conn.execute("PRAGMA table_info(messages)").fetchall()}
+            if "requests_wake" not in mcols:
+                self.conn.execute("ALTER TABLE messages ADD COLUMN requests_wake INTEGER NOT NULL DEFAULT 1")
             if "read_episode_id" not in mcols:
                 self.conn.execute("ALTER TABLE messages ADD COLUMN read_episode_id INTEGER")
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_read_episode ON messages(read_episode_id)")

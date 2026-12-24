@@ -785,3 +785,166 @@ def test_disabling_prompts_preserves_independent_wakes(world, source):
     assert expected in prompt
     assert "Automatic check-in" not in prompt
     assert prompt.count("Morning Briefing Context") == int(source == "manual")
+
+
+def test_inbox_backlog_does_not_bypass_provider_backoff(world):
+    for i in range(21):
+        world.handle_creator_input(f"Mail {i}", skip_wake=True)
+    world.router.complete_with_failover.side_effect = ProviderError("unavailable")
+    assert not world.step_once()[0]["ok"]
+    assert world.step_once() == []
+    assert len(world.store.query("SELECT id FROM messages WHERE read_at IS NULL")) == 21
+    assert world.router.complete_with_failover.call_count == 1
+    world.router.complete_with_failover.side_effect = sleep_reply
+    with world.store.tx() as c:
+        c.execute("UPDATE beings SET next_wake_at='2020-01-01T00:00:00+00:00'")
+    assert world.step_once()[0]["ok"]
+    assert world.step_once()[0]["ok"]
+    assert not world.store.query("SELECT id FROM messages WHERE read_at IS NULL")
+
+
+@pytest.mark.parametrize("with_tool", [False, True])
+def test_failure_requeues_mid_episode_letter_only(world, with_tool):
+    world.config.federation_cooldown_seconds = 0
+
+    def model(*args, messages, **kwargs):
+        if len(messages) == 1:
+            world.federation.receive_inbox({"text": "later note", "expect_reply": True}, wake_async=False)
+            calls = [ToolCall(id="t", name="list_notes", arguments={})] if with_tool else []
+            return Reply(text="Working", tool_calls=calls), MODEL
+        assert "later note" in messages[-1]["text"]
+        raise ProviderError("unavailable")
+
+    world.router.complete_with_failover.side_effect = model
+    world.federation.receive_inbox({"text": "prior note", "expect_reply": True}, wake_async=False)
+    assert not world.step_once()[0]["ok"]
+    unread = world.store.query("SELECT content FROM messages WHERE read_at IS NULL")
+    assert len(unread) == 1 and "later note" in unread[0]["content"]
+    assert world.step_once() == []
+    world.router.complete_with_failover.side_effect = sleep_reply
+    with world.store.tx() as c:
+        c.execute("UPDATE beings SET next_wake_at='2020-01-01T00:00:00+00:00'")
+    assert world.step_once()[0]["ok"]
+    prompt = world.router.complete_with_failover.call_args.kwargs["messages"][0]["text"]
+    assert "later note" in prompt and "prior note" not in prompt
+
+
+@pytest.mark.parametrize("with_letter", [False, True])
+def test_disable_after_crash_before_automatic_first_turn(world, with_letter):
+    if with_letter:
+        world.handle_creator_input("Important update", skip_wake=True)
+    queue_automatic_prompts(world)
+    world.router.complete_with_failover.side_effect = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        world.step_once()
+    world.config.life_partner_mode = False
+    world.router.complete_with_failover = Mock(side_effect=sleep_reply)
+    world.start_daemon()
+    if with_letter:
+        assert world.step_once()[0]["ok"]
+        prompt = world.router.complete_with_failover.call_args.kwargs["messages"][0]["text"]
+        assert "Important update" in prompt
+        assert "Morning Briefing Context" not in prompt and "Automatic check-in" not in prompt
+    else:
+        assert world.step_once() == []
+        world.router.complete_with_failover.assert_not_called()
+    assert not world.monitors.unconsumed_signals("primary")
+    assert not world.store.query("SELECT id FROM episodes WHERE status='running'")
+
+
+def test_disabling_automated_prompts_during_prompt_build(world):
+    queue_automatic_prompts(world)
+
+    def toggle(*args, **kwargs):
+        world.config.life_partner_mode = False
+        world.monitors.dismiss_disabled_prompts()
+        return []
+
+    with patch.object(world.memory, "associate", side_effect=toggle):
+        world.step_once()
+    world.router.complete_with_failover.assert_not_called()
+    assert world.step_once() == []
+
+
+def test_fyi_stays_quiet_until_a_natural_wake_when_prompts_are_disabled(world):
+    world.federation.receive_inbox({"text": "Read later", "expect_reply": False}, wake_async=False)
+    queue_automatic_prompts(world)
+    world.config.life_partner_mode = False
+    assert world.step_once() == []
+    with world.store.tx() as c:
+        c.execute("UPDATE beings SET next_wake_at='2020-01-01T00:00:00+00:00'")
+    assert world.step_once()[0]["ok"]
+    prompt = world.router.complete_with_failover.call_args.kwargs["messages"][0]["text"]
+    assert "trigger: schedule" in prompt and "Read later" in prompt
+
+
+@pytest.mark.parametrize("failed", [1, 5])
+def test_telegram_skips_failed_notification_and_retries_only_unsent(world, failed):
+    from anima.channels.telegram import TelegramBridge
+
+    world.config.telegram_bot_token = "test"
+    world.config.telegram_chat_id = "1"
+    for i in range(6):
+        world.approvals.create(being_id="primary", action_type="external_action", summary=f"Request {i}")
+    bridge = TelegramBridge(world)
+
+    def notify(chat, text):
+        if any(f"Request {i}" in text for i in range(failed)):
+            raise TimeoutError()
+
+    bridge.send_text = Mock(side_effect=notify)
+    bridge.deliver_pending()
+    bridge.deliver_pending()
+    assert all(world.store.kv_get(f"tg_approval_notified:{i}") for i in range(failed + 1, 7))
+    assert not world.store.kv_get("tg_approval_notified:1")
+    bridge.send_text = Mock()
+    bridge.deliver_pending()
+    assert bridge.send_text.call_count == failed
+    assert all(world.store.kv_get(f"tg_approval_notified:{i}") for i in range(1, 7))
+
+
+def test_federation_timeout_keeps_reservation_after_possible_acceptance(world):
+    world.config.federation_enabled = True
+    world.config.federation_token = "test"
+    world.config.federation_cooldown_seconds = 0
+    world.config.federation_max_per_hour = 1
+    world.federation.add_peer(name="tess", url="http://127.0.0.1:8421")
+    world.federation._signed_request = Mock(side_effect=TimeoutError("lost response"))
+    msg = dict(from_being_id="primary", peer_name="tess", text="Hello")
+    assert world.federation.send_to_peer(**msg)["delivery_unknown"]
+    assert not world.federation.send_to_peer(**msg)["ok"]
+    assert world.store.kv_get("fed_thread:tess")["turn"] == 1
+    world.federation._signed_request.assert_called_once()
+
+
+def test_verified_cancellations_retire_alerts_but_missing_source_does_not(world, tmp_path):
+    a = "UID:a\nSUMMARY:One\nDTSTART:20261221T085000Z\nDTEND:20261221T093000Z"
+    b = "UID:b\nSUMMARY:Two\nDTSTART:20261221T085500Z\nDTEND:20261221T094500Z"
+    calendar_fixture(world, tmp_path, a, b)
+    mon = world.monitors.add_monitor(kind="calendar", name="Agenda")
+    world.monitors.run_monitor(mon, now_utc=MORNING)
+    assert len(world.monitors.unconsumed_signals("primary")) == 3
+    (tmp_path / "calendar.ics").unlink()
+    world.monitors.run_monitor(mon, now_utc=MORNING)
+    assert len(world.monitors.unconsumed_signals("primary")) == 3
+    calendar_fixture(world, tmp_path, a + "\nSTATUS:CANCELLED", b + "\nSTATUS:CANCELLED")
+    world.monitors.run_monitor(mon, now_utc=MORNING)
+    assert not world.monitors.unconsumed_signals("primary")
+    assert not world.get_being()["wake_requested_at"]
+
+
+def test_turning_off_habit_updates_during_dream_preserves_memory_only(world):
+    world.wake_being("primary")
+
+    def consolidate(*args, **kwargs):
+        world.config.life_partner_mode = False
+        return Reply(text=json.dumps({
+            "insights": ["A thought worth retaining."],
+            "creator_profile": {"routines": ["A routine inferred too late."]},
+        })), MODEL
+
+    world.router.complete_with_failover.side_effect = consolidate
+    assert world.dream_being("primary")["consolidated"] == 1
+    world.config.life_partner_mode = True
+    assert not world.habits.get_snapshot("primary")["profile"].get("routines")
+    assert world.store.query_one("SELECT id FROM memories WHERE kind='dream'")

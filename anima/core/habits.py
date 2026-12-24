@@ -146,7 +146,7 @@ class HabitTracker:
         telemetry: dict[str, Any] | None = None,
         profile: dict[str, Any] | None = None,
     ) -> None:
-        if telemetry is None and profile is None:
+        if not self.config.life_partner_mode or (telemetry is None and profile is None):
             return
         now = utc_now()
         with self.store.tx() as c:

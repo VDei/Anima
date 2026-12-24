@@ -64,15 +64,18 @@ def _load_message_images(rows: list[dict[str, Any]], *, max_images: int = 4) -> 
     return images
 
 
-def _follow_up_wake(c: sqlite3.Connection, being_id: str, now: str, *, backoff: bool = False) -> str | None:
+def _follow_up_wake(
+    c: sqlite3.Connection, being_id: str, now: str, *, backoff_after: int | None = None,
+) -> str | None:
     """Preserve concurrent arrivals, but defer the alert backlog during provider backoff."""
     unread = c.execute(
-        "SELECT 1 FROM messages WHERE recipient_type='being' AND recipient_id=? AND read_at IS NULL LIMIT 1",
-        (being_id,),
+        "SELECT 1 FROM messages WHERE recipient_type='being' AND recipient_id=? AND read_at IS NULL "
+        "AND requests_wake=1 AND id>? LIMIT 1",
+        (being_id, backoff_after or 0),
     ).fetchone()
     if unread:
         return now
-    if backoff:
+    if backoff_after is not None:
         return None
     urgent = c.execute(
         "SELECT 1 FROM life_signals WHERE being_id=? AND severity='urgent' "
@@ -82,7 +85,9 @@ def _follow_up_wake(c: sqlite3.Connection, being_id: str, now: str, *, backoff: 
     return now if urgent else None
 
 
-def _drain_mid_episode_messages(store: Store, being_id: str, episode_id: int | None = None) -> tuple[list[dict[str, Any]], list[dict[str, str]], bool]:
+def _drain_mid_episode_messages(
+    store: Store, being_id: str, episode_id: int | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]], bool]:
     """Atomically fetch and mark unread messages that arrived while a being is mid-waking.
 
     Clears `beings.wake_requested_at` ONLY if no unread messages remain after draining,
@@ -104,7 +109,10 @@ def _drain_mid_episode_messages(store: Store, being_id: str, episode_id: int | N
             return [], [], False
         ids = tuple(int(r["id"]) for r in rows)
         placeholders = ",".join("?" for _ in ids)
-        c.execute(f"UPDATE messages SET read_at = ? WHERE id IN ({placeholders})", (now, *ids))
+        c.execute(
+            f"UPDATE messages SET read_at=?, read_episode_id=? WHERE id IN ({placeholders})",
+            (now, episode_id, *ids),
+        )
         if episode_id is not None and any(not r["habit_eligible"] for r in rows):
             c.execute("UPDATE episodes SET habit_eligible=0 WHERE id=?", (episode_id,))
         if not _follow_up_wake(c, being_id, now):
@@ -208,6 +216,9 @@ def run_episode(
         (being_id,),
     )
 
+    # Only messages arriving after the snapshot can break a provider backoff.
+    # A full initial page must not cause the same 20 rows to retry in a loop.
+    inbox_at_start = store.query_one("SELECT COALESCE(MAX(id), 0) AS last_id FROM messages")["last_id"]
     creator_sent_voice = False
     if running:
         episode_id = int(running["id"])
@@ -234,7 +245,7 @@ def run_episode(
         )
         if trigger == "schedule" and unread:
             # A first-turn retry is scheduled with provider backoff.
-            senders = {m["sender_type"] for m in unread}
+            senders = {m["sender_type"] for m in unread if m["requests_wake"]}
             if "creator" in senders:
                 trigger = "creator"
             elif "peer" in senders:
@@ -379,6 +390,18 @@ def run_episode(
             m["habit_eligible"] for m in unread + recent_conversation
         )
         with store.tx() as c:
+            if included_signal_ids:
+                # A rescan or settings change may have withdrawn a signal
+                # while memories were being gathered. Do not send stale text.
+                if monitors is not None and not config.life_partner_mode:
+                    monitors.dismiss_disabled_prompts()
+                marks = ",".join("?" for _ in included_signal_ids)
+                current = c.execute(
+                    f"SELECT COUNT(*) FROM life_signals WHERE id IN ({marks}) AND consumed_at IS NULL",
+                    included_signal_ids,
+                ).fetchone()[0]
+                if current != len(included_signal_ids):
+                    return {"ok": True, "skipped": "prompt_changed", "being_id": being_id}
             cur = c.execute(
                 "INSERT INTO episodes(being_id, trigger, status, started_at, model, system_prompt, messages, steps, habit_eligible) "
                 "VALUES (?, ?, 'running', ?, ?, ?, ?, 0, ?)",
@@ -493,6 +516,8 @@ def run_episode(
                     (json.dumps(messages, ensure_ascii=False), steps, model_spec, episode_id),
                 )
 
+                # Acknowledge only the inputs the provider has now seen.
+                c.execute("UPDATE messages SET read_episode_id=NULL WHERE read_episode_id=?", (episode_id,))
                 if steps == 1:
                     c.execute(
                         "UPDATE life_signals SET consumed_at = ? WHERE being_id = ? AND episode_id = ? AND consumed_at IS NULL",
@@ -543,32 +568,40 @@ def run_episode(
                         )
                 if ctx.sleep_requested is not None:
                     break
-                if steps < max_steps:
+
+            # Persist the injected prompt together with its inbox reservation.
+            # A crash can now resume that exact turn, and a provider failure
+            # restores only the newly injected mail, never completed actions.
+            if steps < max_steps:
+                with store.tx() as c:
                     new_rows, new_imgs, new_voice = _drain_mid_episode_messages(store, being_id, episode_id)
                     if new_rows:
                         inj_msg: dict[str, Any] = {"role": "user", "text": _format_mid_episode_inbox(new_rows)}
                         if new_imgs:
                             inj_msg["images"] = new_imgs
                         messages.append(inj_msg)
-                        if any(r.get("sender_type") == "creator" for r in new_rows):
-                            ctx.messaged_creator = False
-                            nudge_sent = False
-                            if trigger != "creator":
-                                trigger = "creator"
-                        if new_voice:
-                            ctx.creator_sent_voice = True
-                        with store.tx() as c:
-                            c.execute(
-                                "UPDATE episodes SET messages = ? WHERE id = ?",
-                                (json.dumps(messages, ensure_ascii=False), episode_id),
-                            )
-                        if on_event:
-                            on_event("mid_episode_message_received", {
-                                "being_id": being_id,
-                                "episode_id": episode_id,
-                                "count": len(new_rows),
-                                "message_ids": [int(r["id"]) for r in new_rows],
-                            })
+                        c.execute(
+                            "UPDATE episodes SET messages = ? WHERE id = ?",
+                            (json.dumps(messages, ensure_ascii=False), episode_id),
+                        )
+                if new_rows:
+                    if any(r["sender_type"] == "creator" for r in new_rows):
+                        ctx.messaged_creator = False
+                        nudge_sent = False
+                        trigger = "creator"
+                    if new_voice:
+                        ctx.creator_sent_voice = True
+                    if on_event:
+                        on_event("mid_episode_message_received", {
+                            "being_id": being_id,
+                            "episode_id": episode_id,
+                            "count": len(new_rows),
+                            "message_ids": [int(r["id"]) for r in new_rows],
+                        })
+                    if not reply.tool_calls:
+                        continue
+
+            if reply.tool_calls:
                 if wrapup_bonus > 0 and not wrapup_notified and steps >= soft_limit and steps < max_steps:
                     wrapup_notified = True
                     messages.append({
@@ -585,35 +618,6 @@ def run_episode(
                             (json.dumps(messages, ensure_ascii=False), episode_id),
                         )
                 continue
-
-            # No tool calls returned
-            if steps < max_steps:
-                new_rows, new_imgs, new_voice = _drain_mid_episode_messages(store, being_id, episode_id)
-                if new_rows:
-                    inj_msg = {"role": "user", "text": _format_mid_episode_inbox(new_rows)}
-                    if new_imgs:
-                        inj_msg["images"] = new_imgs
-                    messages.append(inj_msg)
-                    if any(r.get("sender_type") == "creator" for r in new_rows):
-                        ctx.messaged_creator = False
-                        nudge_sent = False
-                        if trigger != "creator":
-                            trigger = "creator"
-                    if new_voice:
-                        ctx.creator_sent_voice = True
-                    with store.tx() as c:
-                        c.execute(
-                            "UPDATE episodes SET messages = ? WHERE id = ?",
-                            (json.dumps(messages, ensure_ascii=False), episode_id),
-                        )
-                    if on_event:
-                        on_event("mid_episode_message_received", {
-                            "being_id": being_id,
-                            "episode_id": episode_id,
-                            "count": len(new_rows),
-                            "message_ids": [int(r["id"]) for r in new_rows],
-                        })
-                    continue
 
             if trigger in ("creator", "birth") and not ctx.messaged_creator:
                 if not nudge_sent and steps < max_steps:
@@ -708,16 +712,18 @@ def run_episode(
             # Preserve arrivals that were not in the prompt without letting
             # restored inbox rows bypass provider backoff. The episode link
             # survives a restart and does not overwrite the sending episode.
-            follow_up = _follow_up_wake(c, being_id, ended, backoff=True)
+            follow_up = _follow_up_wake(c, being_id, ended, backoff_after=inbox_at_start)
+            c.execute(
+                "UPDATE messages SET read_at=NULL, read_episode_id=NULL WHERE read_episode_id=?",
+                (episode_id,),
+            )
             if steps == 0:
-                c.execute(
-                    "UPDATE messages SET read_at=NULL, read_episode_id=NULL WHERE read_episode_id=?",
-                    (episode_id,),
-                )
                 c.execute(
                     "UPDATE life_signals SET episode_id = NULL WHERE being_id = ? AND episode_id = ? AND consumed_at IS NULL",
                     (being_id, episode_id),
                 )
+            # Keep changes made by tools on earlier successful turns.
+            state = json.loads(c.execute("SELECT state FROM beings WHERE id=?", (being_id,)).fetchone()["state"])
             state["active_episode_id"] = None
             c.execute(
                 "UPDATE beings SET status = 'sleeping', next_wake_at = ?, wake_requested_at = ?, state = ? WHERE id = ?",

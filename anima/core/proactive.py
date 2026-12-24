@@ -98,7 +98,7 @@ class ApprovalQueue:
 
     def list(
         self, *, being_id: str | None = None, status: str | None = None,
-        limit: int = 25, awaiting_telegram: bool = False,
+        limit: int = 25, telegram_after: int | None = None,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -108,14 +108,18 @@ class ApprovalQueue:
         if status:
             clauses.append("status = ?")
             params.append(status)
-        if awaiting_telegram:
+        order = "id DESC"
+        if telegram_after is not None:
             clauses.append(
                 "NOT EXISTS (SELECT 1 FROM kv WHERE key='tg_approval_notified:' || pending_approvals.id)"
             )
-        order = "ASC" if awaiting_telegram else "DESC"
+            # Rotate past failed deliveries, wrapping to retry them after
+            # pending approvals that have not yet had a chance to send.
+            order = "(id <= ?), id ASC"
+            params.append(telegram_after)
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         params.append(limit)
-        rows = self.store.query(f"SELECT * FROM pending_approvals {where} ORDER BY id {order} LIMIT ?", tuple(params))
+        rows = self.store.query(f"SELECT * FROM pending_approvals {where} ORDER BY {order} LIMIT ?", tuple(params))
         out: list[dict[str, Any]] = []
         for r in rows:
             item = dict(r)

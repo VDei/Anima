@@ -15,6 +15,7 @@ import hmac
 import json
 import logging
 import re
+import socket
 import ssl
 import threading
 import time
@@ -520,7 +521,9 @@ class FederationHub:
             if not ok_rl:
                 return {"ok": False, "error": err_rl}
             stamps = self.store.kv_get(rate_key, [])
-            stamp = stamps[-1] if stamps else None
+            limits = self.world.config
+            limited = limits.federation_max_per_hour != 0 or limits.federation_cooldown_seconds != 0
+            stamp = stamps[-1] if limited and stamps else None
             previous = self.store.kv_get(thread_key)
             tid, turn = self._advance_thread(peer_key, thread_id=thread_id, topic=clean_topic)
             reserved = self.store.kv_get(thread_key)
@@ -569,8 +572,16 @@ class FederationHub:
                     pass
             return {"ok": False, "error": f"Peer HTTP {exc.code}: {detail or exc.reason}"}
         except Exception as exc:
-            release_reservation()
-            return {"ok": False, "error": f"Peer unreachable: {exc}"}
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            if isinstance(reason, (ConnectionRefusedError, PermissionError, socket.gaierror, ssl.SSLCertVerificationError)):
+                release_reservation()
+                return {"ok": False, "error": f"Peer unreachable: {exc}"}
+            # A timeout, broken response or dropped connection may follow
+            # acceptance. Keep the reservation to prevent duplicate turns.
+            return {
+                "ok": False, "delivery_unknown": True, "thread_id": tid, "turn": turn,
+                "error": "Peer delivery unconfirmed. Verify receipt before resending.",
+            }
 
         now = utc_now()
         closing_tag = " (closing/FYI)" if not expect_reply else ""
@@ -659,9 +670,9 @@ class FederationHub:
         now = utc_now()
         with self.store.tx() as c:
             cur = c.execute(
-                "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at) "
-                "VALUES ('peer', ?, 'being', ?, ?, 'federation', ?)",
-                (f"{safe_name}@{safe_inst}", bid, framed, now),
+                "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at, requests_wake) "
+                "VALUES ('peer', ?, 'being', ?, ?, 'federation', ?, ?)",
+                (f"{safe_name}@{safe_inst}", bid, framed, now, int(should_wake)),
             )
             msg_id = int(cur.lastrowid)
             if should_wake:

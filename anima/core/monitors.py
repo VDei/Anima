@@ -88,15 +88,36 @@ class MonitorEngine:
     def _automatic_prompt(category: str, detail: dict[str, Any]) -> bool:
         return category == "life_checkin" or (category == "briefing" and not detail.get("manual"))
 
-    def dismiss_disabled_prompts(self) -> None:
-        """Retire queued automatic prompts without disrupting live or scheduled episodes."""
+    def dismiss_disabled_prompts(self, *, locked_being: str | None = None) -> None:
+        """Retire automatic work only. Never interrupt a live wake."""
         if self.world.config.life_partner_mode:
             return
         rows = self.store.query(
-            "SELECT id, being_id, category, detail FROM life_signals "
-            "WHERE consumed_at IS NULL AND episode_id IS NULL AND category IN ('briefing','life_checkin')"
+            "SELECT id, being_id, category, detail, episode_id FROM life_signals "
+            "WHERE consumed_at IS NULL AND (episode_id IS NULL OR being_id=?) "
+            "AND category IN ('briefing','life_checkin')", (locked_being,),
         )
         pending = [row for row in rows if self._automatic_prompt(row["category"], json.loads(row["detail"]))]
+        if not pending:
+            return
+        with self.store.tx() as c:
+            # Only the holder of the being's wake lock can abandon a saved
+            # first prompt. No model response or tool action has occurred yet.
+            for eid in {r["episode_id"] for r in pending if r["episode_id"] is not None}:
+                retired = c.execute(
+                    "UPDATE episodes SET status='failed', ended_at=?, summary='Automatic prompt disabled before delivery' "
+                    "WHERE id=? AND being_id=? AND status='running' AND steps=0", (utc_now(), eid, locked_being),
+                )
+                if not retired.rowcount:
+                    continue
+                c.execute("UPDATE messages SET read_at=NULL, read_episode_id=NULL WHERE read_episode_id=?", (eid,))
+                c.execute("UPDATE life_signals SET episode_id=NULL WHERE episode_id=? AND consumed_at IS NULL", (eid,))
+                state = json.loads(c.execute("SELECT state FROM beings WHERE id=?", (locked_being,)).fetchone()["state"])
+                state["active_episode_id"] = None
+                c.execute("UPDATE beings SET status='sleeping', state=? WHERE id=?", (json.dumps(state), locked_being))
+            self._dismiss_pending(pending)
+
+    def _dismiss_pending(self, pending: list[dict[str, Any]]) -> None:
         if not pending:
             return
         now = utc_now()
@@ -104,7 +125,7 @@ class MonitorEngine:
             affected = set()
             for row in pending:
                 changed = c.execute(
-                    "UPDATE life_signals SET consumed_at=? WHERE id=? AND consumed_at IS NULL AND episode_id IS NULL",
+                    "UPDATE life_signals SET consumed_at=?, dedup_key='' WHERE id=? AND consumed_at IS NULL AND episode_id IS NULL",
                     (now, row["id"]),
                 )
                 if changed.rowcount:
@@ -112,7 +133,8 @@ class MonitorEngine:
             for bid in affected:
                 c.execute(
                     "UPDATE beings SET wake_requested_at=NULL WHERE id=? "
-                    "AND NOT EXISTS (SELECT 1 FROM messages WHERE recipient_type='being' AND recipient_id=? AND read_at IS NULL) "
+                    "AND NOT EXISTS (SELECT 1 FROM messages WHERE recipient_type='being' AND recipient_id=? "
+                    "AND read_at IS NULL AND requests_wake=1) "
                     "AND NOT EXISTS (SELECT 1 FROM life_signals WHERE being_id=? AND severity='urgent' AND consumed_at IS NULL) "
                     "AND NOT EXISTS (SELECT 1 FROM episodes WHERE being_id=? AND status='running')",
                     (bid, bid, bid, bid),
@@ -460,6 +482,36 @@ class MonitorEngine:
             emitted.append(sig)
         return emitted, new_state
 
+    def _retire_calendar_alerts(
+        self, being_id: str, now: datetime, end: datetime,
+        events: list[dict[str, Any]], conflicts: list[dict[str, Any]], *, complete: bool,
+    ) -> None:
+        """Withdraw only stale, unreserved alerts inside a verified calendar window."""
+        def slot(event: dict[str, Any]) -> tuple[str, str, str]:
+            return (event.get("uid", ""), event["start"], event["title"])
+
+        live = {slot(e) for e in events}
+        overlaps = {frozenset((slot(c["event_a"]), slot(c["event_b"]))) for c in conflicts}
+        pending = self.store.query(
+            "SELECT id, being_id, category, detail FROM life_signals "
+            "WHERE being_id=? AND consumed_at IS NULL AND episode_id IS NULL "
+            "AND (dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%')", (being_id,),
+        )
+        stale = []
+        for row in pending:
+            detail = json.loads(row["detail"])
+            if row["category"] == "meeting_prep":
+                start = datetime.fromisoformat(detail["start"])
+                if start < now or (complete and start <= end and slot(detail) not in live):
+                    stale.append(row)
+            elif row["category"] == "calendar_conflict":
+                pair = (detail["event_a"], detail["event_b"])
+                expired = min(datetime.fromisoformat(e["end"]) for e in pair) <= now
+                in_window = max(datetime.fromisoformat(e["start"]) for e in pair) <= end
+                if expired or (complete and in_window and frozenset(map(slot, pair)) not in overlaps):
+                    stale.append(row)
+        self._dismiss_pending(stale)
+
     def _check_calendar(
         self,
         being_id: str,
@@ -476,6 +528,10 @@ class MonitorEngine:
         events = self.world.connectors.fetch_calendar_events(hours_ahead=hours_ahead, now_utc=now_dt, warnings=warnings)
         conflicts = detect_calendar_conflicts(events, now_utc=now_dt)
         upcoming = upcoming_meeting_prep(events, now_utc=now_dt, within_minutes=prep_mins)
+        self._retire_calendar_alerts(
+            being_id, now_dt, now_dt + timedelta(hours=max(1, hours_ahead)),
+            events, conflicts, complete=not warnings,
+        )
 
         display_tz = self.world.config.get_timezone()
 
