@@ -930,7 +930,7 @@ class TelegramBridge:
                     being_id = reply_target
                 elif voice_obj or photos or has_doc or has_anim or command not in {
                     "/approve", "/approval", "/reject", "/allow_computer", "/approve_computer",
-                    "/revoke_computer", "/deny_computer",
+                    "/revoke_computer", "/deny_computer", "/pause", "/resume", "/status", "/voice", "/peers",
                 }:
                     self._advance_offset(uid + 1)
                     self._send_notice(chat_id, "Cannot identify a conversation. Use @<being-id> or the requested command.")

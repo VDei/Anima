@@ -364,6 +364,8 @@ def test_deferred_task_notice_does_not_block_letters(home):
 
 
 def test_pre_migration_prompt_does_not_replay_old_profile(home):
+    # Back the synthetic old prompt with a real, recoverable memory.
+    home.memory.add_memory("primary", "A memory")
     home.router.complete_with_failover.side_effect = KeyboardInterrupt()
     with pytest.raises(KeyboardInterrupt):
         home.handle_creator_input("Dear Mica", wake_async=False)

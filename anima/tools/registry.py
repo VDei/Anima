@@ -595,9 +595,10 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 msg_id = int(cur.lastrowid)
             ctx.messaged_creator = True
             if ctx.on_event:
-                ctx.on_event("message_to_creator", {
-                    "id": msg_id, "being_id": ctx.being_id, "content": text, "want_voice": bool(want_voice), "attachments": out_attachments, "created_at": now
-                })
+                publish = ctx.on_event
+                event = {"id": msg_id, "being_id": ctx.being_id, "content": text, "want_voice": bool(want_voice),
+                         "attachments": out_attachments, "created_at": now}
+                ctx.store.after_commit(lambda: publish("message_to_creator", event))
             kind_note = " as a voice note" if want_voice else ""
             file_note = f" with file '{out_attachments[0]['filename']}'" if out_attachments else ""
             return f"Delivered to your creator{kind_note}{file_note} (message #{msg_id})."
@@ -1242,6 +1243,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if act in ("email_inbox", "email_bills"):
                 if not getattr(ctx.config, "connectors_enabled", False):
                     return "Read-only connectors are disabled by your creator."
+                # A triage monitor delegates alerts, not raw mailbox access.
+                if ctx.being_id != "primary":
+                    return "The creator inbox is private to the primary resident."
                 em_chan = getattr(ctx.connectors, "email_channel", None)
                 if em_chan is None:
                     world_email = getattr(ctx.monitors, "world", None)

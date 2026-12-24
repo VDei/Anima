@@ -95,17 +95,44 @@ class MonitorEngine:
     def dismiss_disabled_prompts(self, *, locked_being: str | None = None) -> None:
         """Retire automatic work only. Never interrupt a live wake."""
         rows = self.store.query(
-            "SELECT id, being_id, category, detail, episode_id FROM life_signals "
+            "SELECT id, being_id, category, detail, episode_id, dedup_key, created_at, summary FROM life_signals "
             "WHERE consumed_at IS NULL AND (episode_id IS NULL OR being_id=?) "
-            "AND category IN ('briefing','life_checkin')", (locked_being,),
+            "AND (category IN ('briefing','life_checkin','meeting_prep','calendar_conflict') "
+            "OR dedup_key LIKE 'email:%')", (locked_being,),
         )
-        # A check-in may have waited in the queue across a quiet-hours
-        # boundary. Release its dedup key so tick_due can reassess it later.
-        pending = [
-            row for row in rows
-            if self._prompt_disabled(row["category"], json.loads(row["detail"]))
-            or (row["category"] == "life_checkin" and self.world.habits.is_quiet_hours(row["being_id"]))
-        ]
+        now = datetime.now(timezone.utc)
+        cfg = self.world.config
+        pending = []
+        for row in rows:
+            category = row["category"]
+            detail = json.loads(row["detail"])
+            retire = self._prompt_disabled(category, detail)
+            if category == "life_checkin":
+                bid = row["being_id"]
+                last = self.store.query_one(
+                    "SELECT id, created_at FROM messages WHERE (sender_type='creator' AND recipient_id=?) "
+                    "OR (sender_id=? AND recipient_type='creator') ORDER BY id DESC LIMIT 1", (bid, bid),
+                )
+                # IDs cover messages arriving within the same second. Older
+                # queues have only their creation timestamp.
+                if last:
+                    prior = detail.get("last_message_id")
+                    retire |= last["id"] > prior if prior is not None else last["created_at"] >= row["created_at"]
+                retire |= self.world.habits.is_quiet_hours(bid)
+            elif category == "briefing" and not retire and not cfg.connectors_enabled:
+                if (detail.get("without_calendar") or detail.get("calendar_events") or
+                        "\n\nCalendar" in row["summary"]):
+                    row["replacement"] = detail.get("without_calendar") or f"Morning Briefing Context ({detail.get('day', '')})"
+                    retire = True
+            elif row["dedup_key"].startswith(("cal_prep:", "cal_conflict:")):
+                events = [detail] if category == "meeting_prep" else [detail["event_a"], detail["event_b"]]
+                retire = not cfg.connectors_enabled or any(
+                    end is not None and end <= now for end in (_parse_iso(event.get("end")) for event in events)
+                )
+            elif row["dedup_key"].startswith("email:"):
+                retire = not cfg.email_triage_enabled
+            if retire:
+                pending.append(row)
         self._dismiss_pending(pending, locked_being=locked_being)
 
     def _dismiss_pending(
@@ -135,6 +162,14 @@ class MonitorEngine:
                 )
             affected = set()
             for row in pending:
+                if "replacement" in row:
+                    detail = json.loads(row["detail"])
+                    detail.update(calendar_events=0, calendar_conflicts=0, without_calendar="")
+                    c.execute(
+                        "UPDATE life_signals SET summary=?, detail=? WHERE id=? AND consumed_at IS NULL AND episode_id IS NULL",
+                        (row["replacement"], json.dumps(detail), row["id"]),
+                    )
+                    continue
                 changed = c.execute(
                     "UPDATE life_signals SET consumed_at=?, dedup_key='' WHERE id=? AND consumed_at IS NULL AND episode_id IS NULL",
                     (now, row["id"]),
@@ -214,10 +249,9 @@ class MonitorEngine:
             {"id": sig_id, "category": category, "severity": sev, "title": title[:120], "woke_being": woke},
             being_id=being_id,
         )
-        self.world.publish(
-            "life_signal",
-            {"id": sig_id, "being_id": being_id, "category": category, "severity": sev, "title": title, "woke_being": woke},
-        )
+        event = {"id": sig_id, "being_id": being_id, "category": category, "severity": sev,
+                 "title": title, "woke_being": woke}
+        self.store.after_commit(lambda: self.world.publish("life_signal", event))
         return {"created": True, "deduped": False, "id": sig_id, "severity": sev, "woke_being": woke}
 
     def unconsumed_signals(self, being_id: str, *, limit: int = 15) -> list[dict[str, Any]]:
@@ -583,7 +617,8 @@ class MonitorEngine:
         emitted: list[dict[str, Any]] = []
         for conf in conflicts:
             a, b = conf["event_a"], conf["event_b"]
-            dkey = f"cal_conflict:{a['start'][:16]}:{a['title'][:30]}:{b['title'][:30]}"
+            pair = sorted((ev.get("uid", ""), ev["start"], ev["end"], ev["title"]) for ev in (a, b))
+            dkey = "cal_conflict:" + hashlib.sha256(json.dumps(pair).encode()).hexdigest()
             sig = self.record_signal(
                 being_id=being_id,
                 category="calendar_conflict",

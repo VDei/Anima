@@ -555,6 +555,15 @@ class World:
 
     # ---- Waking, Dreaming, LoRA Export ----
 
+    def reserve_task_slot(self, limit: int) -> _HomeLock | None:
+        # Keep these stable files even after release. Unlinking could allow
+        # two processes to lock different inodes for the same slot.
+        for index in range(limit):
+            slot = _HomeLock(self.config.home / f".worker-slot-{index}.lock")
+            if slot.acquire():
+                return slot
+        return None
+
     def task_lock(self, task_id: int) -> _HomeLock:
         return _HomeLock(self.config.home / f".task-{task_id}.lock")
 
@@ -590,8 +599,8 @@ class World:
             )
             if not row:
                 return None
-            if not row["wake_requested_at"]:
-                return "schedule"
+            # A provider retry becomes due through next_wake_at. Inspect its
+            # original inputs before treating it as an ordinary scheduled wake.
             senders = {
                 r["sender_type"] for r in self.store.query(
                     "SELECT DISTINCT sender_type FROM messages WHERE recipient_type='being' "
@@ -609,7 +618,7 @@ class World:
                 for sender in ("peer", "being"):
                     if sender in senders:
                         return sender
-            if signal:
+            if signal and (signal["severity"] == "urgent" or row["wake_requested_at"]):
                 category = signal["category"]
                 return category if category in ("briefing", "life_checkin") else "urgent_signal"
             # A recovered episode will restore its own trigger.
@@ -633,11 +642,16 @@ class World:
                 self._recover_abandoned_wake(being_id)
             self.monitors.dismiss_disabled_prompts(locked_being=being_id)
             if queued:
-                if signal_id is not None and not self.store.query_one(
-                    "SELECT 1 FROM life_signals WHERE id=? AND being_id=? AND consumed_at IS NULL",
-                    (signal_id, being_id),
-                ):
-                    return {"ok": True, "skipped": "already_handled", "being_id": being_id}
+                if signal_id is not None:
+                    signal = self.store.query_one(
+                        "SELECT s.consumed_at, e.status FROM life_signals s LEFT JOIN episodes e ON e.id=s.episode_id "
+                        "WHERE s.id=? AND s.being_id=?", (signal_id, being_id),
+                    )
+                    if not signal or signal["consumed_at"]:
+                        if signal and signal["status"] == "done":
+                            return {"ok": True, "skipped": "already_handled", "being_id": being_id}
+                        status = (signal or {}).get("status") or "withdrawn"
+                        return {"ok": False, "error": f"Briefing episode {status}", "being_id": being_id}
                 pending = self._pending_trigger(being_id)
                 if pending is None:
                     return {"ok": True, "skipped": "not_due", "being_id": being_id}

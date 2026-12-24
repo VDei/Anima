@@ -924,8 +924,19 @@ def test_federation_timeout_keeps_reservation_after_possible_acceptance(world, g
     world.federation._signed_request.assert_called_once()
 
 
+@pytest.fixture
+def calendar_clock(monkeypatch):
+    # The scanner and the actual wake must see the same synthetic morning.
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return MORNING.astimezone(tz) if tz else MORNING.replace(tzinfo=None)
+
+    monkeypatch.setattr("anima.core.monitors.datetime", Clock)
+
+
 @pytest.mark.parametrize("interrupted", [False, True])
-def test_verified_cancellations_retire_alerts_but_missing_source_does_not(world, tmp_path, interrupted):
+def test_verified_cancellations_retire_alerts_but_missing_source_does_not(world, tmp_path, interrupted, calendar_clock):
     a = "UID:a\nSUMMARY:One\nDTSTART:20261221T085000Z\nDTEND:20261221T093000Z"
     b = "UID:b\nSUMMARY:Two\nDTSTART:20261221T085500Z\nDTEND:20261221T094500Z"
     calendar_fixture(world, tmp_path, a, b)
@@ -966,7 +977,7 @@ def test_turning_off_habit_updates_during_dream_preserves_memory_only(world):
     assert world.store.query_one("SELECT id FROM memories WHERE kind='dream'")
 
 
-def test_calendar_rescan_does_not_interrupt_a_live_thought(world, tmp_path):
+def test_calendar_rescan_does_not_interrupt_a_live_thought(world, tmp_path, calendar_clock):
     meeting = "UID:focus\nSUMMARY:Focus\nDTSTART:20261221T085000Z\nDTEND:20261221T093000Z"
     calendar_fixture(world, tmp_path, meeting)
     mon = world.monitors.add_monitor(kind="calendar", name="Agenda")

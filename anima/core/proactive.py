@@ -282,7 +282,8 @@ class ProactiveLifeEngine:
         # 1. Read-only Calendar (today + conflicts + imminent prep) if creator enabled connectors
         cal_events_count = 0
         cal_conflicts_count = 0
-        if self.world.config.connectors_enabled:
+        with_calendar = self.world.config.connectors_enabled
+        if with_calendar:
             try:
                 cal = self.world.connectors.format_calendar_summary(hours_ahead=24, now_utc=now_utc)
                 cal_events_count = len(cal["events"])
@@ -323,6 +324,9 @@ class ProactiveLifeEngine:
                 + "\n".join(f"- {n['title']} (updated {str(n['updated_at'])[:10]})" for n in recent_notes)
             )
 
+        # Keep a version without connector data so revocation need not
+        # cancel the briefing or parse potentially untrusted calendar text.
+        no_calendar = "\n\n".join([sections[0], *sections[2:]])[:1900] if with_calendar else ""
         bundle = "\n\n".join(sections)
         if len(bundle) > 1900:
             bundle = bundle[:1880].rstrip() + "\n… (truncated)"
@@ -332,7 +336,8 @@ class ProactiveLifeEngine:
             severity="urgent" if wake_now else "normal",
             title=f"Morning Briefing ({today_str})",
             summary=bundle,
-            detail={"day": today_str, "calendar_events": cal_events_count, "calendar_conflicts": cal_conflicts_count, "manual": bool(manual)},
+            detail={"day": today_str, "calendar_events": cal_events_count, "calendar_conflicts": cal_conflicts_count,
+                    "manual": bool(manual), "without_calendar": no_calendar},
             dedup_key="" if manual else f"briefing:{today_str}",
             cooldown_minutes=0 if manual else 720,
             wake_if_urgent=wake_now,
@@ -382,7 +387,7 @@ class ProactiveLifeEngine:
                         pass
                 min_hours = max(4.0, float(self.world.config.life_checkin_min_hours or 18.0))
                 last_msg = self.store.query_one(
-                    "SELECT created_at FROM messages "
+                    "SELECT id, created_at FROM messages "
                     "WHERE (sender_type = 'creator' AND recipient_id = ?) OR (sender_id = ? AND recipient_type = 'creator') "
                     "ORDER BY id DESC LIMIT 1",
                     (bid, bid),
@@ -425,7 +430,7 @@ class ProactiveLifeEngine:
                         "Check your diary/notes and decide naturally whether a warm, brief check-in feels helpful.\n"
                         + "\n".join(context_bits)
                     ),
-                    detail={"hours_idle": round(hours_idle, 1), "threads": threads[:3]},
+                    detail={"hours_idle": round(hours_idle, 1), "threads": threads[:3], "last_message_id": last_msg["id"]},
                     dedup_key="life_checkin",
                     cooldown_minutes=int(min_hours * 60),
                     wake_if_urgent=True,

@@ -153,27 +153,38 @@ class SubagentRunner:
         cfg_steps = int(self.world.config.subagent_max_steps or 25)
         step_limit = max(1, min(int(max_steps or cfg_steps), cfg_steps))
         cancel_ev = threading.Event()
-        with self._guard:
-            if len(self._cancel_events) >= cap_conc:
-                return {
-                    "ok": False,
-                    "error": f"Maximum concurrent background tasks ({cap_conc}) already running. Wait for one to finish or cancel it.",
-                }
-            now = utc_now()
-            with self.store.tx() as c:
-                cur = c.execute(
-                    "INSERT INTO background_tasks(being_id, parent_episode_id, goal, mode, status, max_steps, notify_when_done, started_at) "
-                    "VALUES (?, ?, ?, ?, 'queued', ?, ?, ?)",
-                    (being_id, parent_episode_id, clean_goal, clean_mode, step_limit, 1 if notify_when_done else 0, now),
-                )
-                task_id = int(cur.lastrowid)
-                # Own the task before its queued row becomes visible to recovery.
-                lock = self.world.task_lock(task_id)
-                if not lock.acquire():
-                    raise RuntimeError(f"Background task #{task_id} is already owned.")
-            self._cancel_events[task_id] = cancel_ev
+        slot = self.world.reserve_task_slot(cap_conc)
+        if slot is None:
+            return {
+                "ok": False,
+                "error": f"Maximum concurrent background tasks ({cap_conc}) already running. Wait for one to finish or cancel it.",
+            }
+        lock = None
+        try:
+            with self._guard:
+                now = utc_now()
+                with self.store.tx() as c:
+                    cur = c.execute(
+                        "INSERT INTO background_tasks(being_id, parent_episode_id, goal, mode, status, max_steps, notify_when_done, started_at) "
+                        "VALUES (?, ?, ?, ?, 'queued', ?, ?, ?)",
+                        (being_id, parent_episode_id, clean_goal, clean_mode, step_limit, 1 if notify_when_done else 0, now),
+                    )
+                    task_id = int(cur.lastrowid)
+                    # Own the task before its queued row becomes visible to recovery.
+                    lock = self.world.task_lock(task_id)
+                    if not lock.acquire():
+                        lock = None
+                        raise RuntimeError(f"Background task #{task_id} is already owned.")
+                self._cancel_events[task_id] = cancel_ev
+
+        except BaseException:
+            slot.release()
+            if lock is not None:
+                lock.release()
+            raise
 
         def release_lock() -> None:
+            slot.release()
             lock.release()
             lock.path.unlink(missing_ok=True)
 
@@ -438,12 +449,14 @@ class SubagentRunner:
                         except Exception as wexc:
                             log.warning("Could not write full subagent report #%s: %s", task_id, wexc)
                             report_rel = ""
+                            err_text = "Report file unavailable. Full result retained in the database."
+                            c.execute("UPDATE background_tasks SET error=? WHERE id=?", (err_text, task_id))
                     if report_rel and len(final_text) > 1650:
                         summary = final_text[:1650].rstrip() + f"…\n\n[Full report saved in your room: `{report_rel}`]"
                     elif report_rel:
                         summary = final_text + f"\n\n[Full report also saved in your room: `{report_rel}`]"
                     else:
-                        summary = final_text[:1800] if final_text else (err_text[:400] if err_text else "(completed with no summary)")
+                        summary = final_text or err_text[:400] or "(completed with no summary)"
                     c.execute("UPDATE background_tasks SET result_summary=? WHERE id=?", (summary, task_id))
                     if status == "done":
                         c.execute("INSERT INTO pending_task_notices(task_id, report_path) VALUES (?, ?)",

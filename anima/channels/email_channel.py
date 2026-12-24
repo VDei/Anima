@@ -515,42 +515,55 @@ class EmailChannel:
                     creator_delivered += 1
                 continue
 
-            if cfg.email_triage_enabled:
-                triage = classify_email_triage(parsed["subject"], parsed["from_raw"], parsed["body"])
-                if triage["severity"] in ("urgent", "normal"):
-                    raw_bits = [f"From: {parsed['from_raw']}", f"Subject: {parsed['subject']}"]
-                    if triage.get("amounts"):
-                        raw_bits.append(f"Amounts: {', '.join(triage['amounts'])}")
-                    raw_bits.append(f"Triage: {triage['reason']}")
-                    if parsed["body"]:
-                        raw_bits.append(parsed["body"][:280])
-                    wrapped_summary = wrap_untrusted_external(
-                        f"email_triage:{sender_addr or 'unknown'}",
-                        "\n".join(raw_bits),
-                    )
-                    allow_urgent_wake = True
-                    effective_severity = triage["severity"]
-                    if triage["severity"] == "urgent" and not self._allow_triage_urgent_wake(sender_addr):
-                        allow_urgent_wake = False
-                        effective_severity = "normal"
-                    sig = self.world.monitors.record_signal(
-                        being_id=being_id,
-                        category=triage["category"],
-                        severity=effective_severity,
-                        title=f"Email ({triage['category']}): {parsed['subject'][:120]}",
-                        summary=wrapped_summary,
-                        detail={"message_id": msg_id, "from": parsed["from_raw"], "triage": triage},
-                        dedup_key=f"email:{uid_hash}",
-                        wake_if_urgent=allow_urgent_wake,
-                    )
-                    if sig.get("created"):
-                        signals_created += 1
-                    if sig.get("woke_being"):
-                        urgent_wakes += 1
-            # Always mark processed mail seen (even when triage is disabled) so it is never re-parsed every tick.
-            self.world.store.kv_set(seen_k, True)
-            if fkey:
-                self.world.store.kv_set(fkey, True)
+            # Recheck after fetching: a second process may already have
+            # committed this message. Reserve the rate limit, signal and
+            # mailbox checkpoints in a single transaction.
+            with self.world.store.tx():
+                if self.world.store.kv_get(seen_k, False):
+                    if fkey:
+                        self.world.store.kv_set(fkey, True)
+                    continue
+                if cfg.email_triage_enabled and not is_creator_sender:
+                    triage = classify_email_triage(parsed["subject"], parsed["from_raw"], parsed["body"])
+                    if triage["severity"] in ("urgent", "normal"):
+                        raw_bits = [f"From: {parsed['from_raw']}", f"Subject: {parsed['subject']}"]
+                        if triage.get("amounts"):
+                            raw_bits.append(f"Amounts: {', '.join(triage['amounts'])}")
+                        raw_bits.append(f"Triage: {triage['reason']}")
+                        if parsed["body"]:
+                            raw_bits.append(parsed["body"][:280])
+                        wrapped_summary = wrap_untrusted_external(
+                            f"email_triage:{sender_addr or 'unknown'}",
+                            "\n".join(raw_bits),
+                        )
+                        allow_urgent_wake = True
+                        effective_severity = triage["severity"]
+                        if triage["severity"] == "urgent" and not self._allow_triage_urgent_wake(sender_addr):
+                            allow_urgent_wake = False
+                            effective_severity = "normal"
+                        # The shared mailbox has one triage destination, independent
+                        # of which poller wins. The oldest enabled monitor owns it.
+                        owner = self.world.store.query_one(
+                            "SELECT being_id FROM monitors WHERE enabled=1 AND kind='email_triage' ORDER BY id LIMIT 1"
+                        )
+                        sig = self.world.monitors.record_signal(
+                            being_id=owner["being_id"] if owner else "primary",
+                            category=triage["category"],
+                            severity=effective_severity,
+                            title=f"Email ({triage['category']}): {parsed['subject'][:120]}",
+                            summary=wrapped_summary,
+                            detail={"message_id": msg_id, "from": parsed["from_raw"], "triage": triage},
+                            dedup_key=f"email:{uid_hash}",
+                            wake_if_urgent=allow_urgent_wake,
+                        )
+                        if sig.get("created"):
+                            signals_created += 1
+                        if sig.get("woke_being"):
+                            urgent_wakes += 1
+                # Always mark processed mail seen (even when triage is disabled) so it is never re-parsed every tick.
+                self.world.store.kv_set(seen_k, True)
+                if fkey:
+                    self.world.store.kv_set(fkey, True)
 
         if cursor_update:
             self.world.store.kv_set(

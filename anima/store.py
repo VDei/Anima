@@ -14,7 +14,7 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 
 def utc_now() -> str:
@@ -511,6 +511,7 @@ class Store:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._tx_depth = 0
+        self._after_commit: list[Callable[[], None]] = []
         self.conn = sqlite3.connect(
             str(self.db_path),
             check_same_thread=False,
@@ -520,6 +521,8 @@ class Store:
         self.conn.row_factory = sqlite3.Row
         with self._lock:
             self.conn.executescript(SCHEMA)
+        # Serialize schema inspection and migration across CLI and daemon connections.
+        with self.tx():
             cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(beings)").fetchall()}
             if "background_model" not in cols:
                 self.conn.execute("ALTER TABLE beings ADD COLUMN background_model TEXT NOT NULL DEFAULT ''")
@@ -559,10 +562,19 @@ class Store:
         with self._lock:
             self.conn.close()
 
+    def after_commit(self, callback: Callable[[], None]) -> None:
+        """Publish only durable changes, including when a caller owns an outer transaction."""
+        with self._lock:
+            if self._tx_depth:
+                self._after_commit.append(callback)
+                return
+        callback()
+
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
             if self._tx_depth > 0:
+                checkpoint = len(self._after_commit)
                 sp = f"sp_{self._tx_depth}"
                 self.conn.execute(f"SAVEPOINT {sp}")
                 self._tx_depth += 1
@@ -570,6 +582,7 @@ class Store:
                     yield self.conn
                     self.conn.execute(f"RELEASE SAVEPOINT {sp}")
                 except BaseException:
+                    del self._after_commit[checkpoint:]
                     if self.conn.in_transaction:  # see below
                         self.conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
                         self.conn.execute(f"RELEASE SAVEPOINT {sp}")
@@ -588,6 +601,9 @@ class Store:
                 raise
             finally:
                 self._tx_depth = 0
+                callbacks, self._after_commit = self._after_commit, []
+        for callback in callbacks:
+            callback()
 
     def query(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         with self._lock:

@@ -7,6 +7,8 @@ async function checkUI(page, base) {
   const people = [{ id: "primary", name: "Mica", model: "openai:mica" },
     { id: "nora", name: "Nora", model: "openai:nora" }];
   const modelChanges = [];
+  const settings = { life_partner_mode: true, morning_briefing_time: "08:30" };
+  const saves = [];
   const mail = { id: 42, being_id: "nora", action_type: "send_email", summary: "Letter",
     payload: { to: "test@example.org", subject: "Hello", body: "Test email" } };
   const sent = [];
@@ -18,7 +20,12 @@ async function checkUI(page, base) {
     const request = route.request();
     const url = request.url().slice(base.length);
     let json = {};
-    if (url === "/api/state") json = { beings: people, pending_approvals: approvals };
+    if (url === "/api/state") json = { beings: people, pending_approvals: approvals, ...settings };
+    if (url === "/api/settings") {
+      const fields = request.postDataJSON();
+      saves.push(fields);
+      Object.assign(settings, fields);
+    }
     if (url === "/api/approvals/42/reject") approvals = [];
     if (url === "/api/message") sent.push(request.postDataJSON());
     if (url === "/api/models") json = { local: [], cloud: [], chatgpt: {} };
@@ -103,7 +110,18 @@ async function checkUI(page, base) {
   check(await page.inputValue("#custom-model-input") === "openai:mica", "other model changed");
   await page.click("#close-model-modal");
   if (errors.length) throw Error(errors.join(", "));
-  return "Recipient, models, drafts, activity and approval state OK";
+  await page.click("#btn-settings");
+  await page.waitForSelector("#settings-dialog[open]");
+  // The other tab saves its privacy setting while this form is open.
+  settings.life_partner_mode = false;
+  await page.fill("#set-briefing-time", "10:53");
+  const saved = page.waitForResponse(base + "/api/settings");
+  await page.click("#settings-form button[type=submit]");
+  await saved;
+  check(saves.length === 1 && !("life_partner_mode" in saves[0]), "stale privacy setting submitted");
+  check(!settings.life_partner_mode && settings.morning_briefing_time === "10:53", "concurrent edit lost");
+  if (errors.length) throw Error(errors.join(", "));
+  return "Recipient, models, drafts, activity, settings and approval state OK";
 }
 
 test("late responses and dismissed approvals cannot cross resident views", async () => {

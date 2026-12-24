@@ -191,6 +191,67 @@ def _model_candidates(being: dict[str, Any], config: Config, trigger: str) -> li
     return [m for m in dict.fromkeys(ordered) if m]
 
 
+def _upgrade_turn(
+    store: Store, memory: MemoryEngine, being: dict[str, Any], running: dict[str, Any], turns: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Recover pre-resume_state prompts, including acknowledged inbox batches."""
+    bid = being["id"]
+    rows = store.query(
+        "SELECT m.*, b.name AS sender_name FROM messages m LEFT JOIN beings b ON b.id=m.sender_id "
+        "WHERE recipient_type='being' AND recipient_id=? AND (read_episode_id=? OR read_at>=?) ORDER BY m.id",
+        (bid, running["id"], running["started_at"]),
+    )
+    trigger = running["trigger"]
+    voice = False
+    first = turns[0].get("text", "") if turns else ""
+    batches = [t.get("text", "") for t in turns[1:] if t["role"] == "user"]
+    initial = []
+    for row in rows:
+        # The old runner cleared read_episode_id on acknowledgement. Match
+        # stored letters, never a channel name quoted by a peer.
+        entry = _format_mid_episode_inbox([row]).split("\n", 1)[1]
+        mid_turn = any(entry in batch for batch in batches)
+        reserved = row["read_episode_id"] == running["id"]
+        in_prompt = entry in first or (reserved and not running["steps"])
+        if in_prompt:
+            initial.append(row)
+        if row["sender_type"] == "creator":
+            if mid_turn or (reserved and running["steps"]):
+                trigger = "creator"
+            if reserved or mid_turn or in_prompt:
+                voice |= row["channel"] == "telegram_voice"
+    resume = {"trigger": trigger, "voice": voice}
+    if turns and turns[-1] == {"role": "user", "text": LETTER_OFFER}:
+        resume["offer_step"] = running["steps"]
+
+    # Legacy profiles and letters both contain unrestricted Markdown. There
+    # is no safe delimiter. Recompose only this ambiguous first turn from
+    # durable inputs, retaining images and all later calls and tool results.
+    if "\n\n## Creator Rhythm & Preferences\n" in first and LIFE_PARTNER_GUIDANCE in running["system_prompt"]:
+        signals = store.query(
+            "SELECT * FROM life_signals WHERE being_id=? AND episode_id=? "
+            "ORDER BY CASE severity WHEN 'urgent' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, id",
+            (bid, running["id"]),
+        )
+        turns[0]["text"] = build_wake_message(
+            being=being, trigger=running["trigger"], unread_messages=initial, life_signals=signals,
+            recent_memories=memory.recent_memories(bid, limit=6), associative_memories=[],
+            pending_relationships=[], last_episode=None, birth_wish=json.loads(being["identity"]).get("birth_wish", ""),
+        )
+    return resume
+
+
+def _deliver_letter(ctx: ToolContext, resume: dict[str, Any]) -> None:
+    """Retire the durable explicit instruction only with the resulting outbound row."""
+    with ctx.store.tx() as c:
+        result = execute_tool(ctx, "message_creator", {"text": resume["pending_letter"]})
+        if not ctx.messaged_creator:
+            raise RuntimeError(result)
+        del resume["pending_letter"]
+        resume["messaged"] = True
+        c.execute("UPDATE episodes SET resume_state=? WHERE id=?", (json.dumps(resume), ctx.episode_id))
+
+
 def _goes_on_later(store: Store, episode_id: int, resume: dict[str, Any]) -> bool:
     """True if a conversation that broke down should be resumed: once for every step that was saved.
 
@@ -257,30 +318,16 @@ def run_episode(
         steps = int(running["steps"] or 0)
         # Keep the original episode trigger for the journal. Routing can change
         # when a creator letter arrives during an autonomous waking.
+        if not resume:
+            resume = _upgrade_turn(store, memory, being, running, messages)
         trigger = resume.get("trigger", running["trigger"])
         creator_sent_voice = resume.get("voice", False)
-        if not resume:
-            # Upgrade an interrupted pre-migration episode from its reserved inbox.
-            reserved = store.query(
-                "SELECT channel FROM messages WHERE read_episode_id=? AND sender_type='creator'", (episode_id,),
-            )
-            if reserved and steps:
-                trigger = "creator"
-            creator_sent_voice = any(row["channel"] == "telegram_voice" for row in reserved)
-            resume = {"trigger": trigger, "voice": creator_sent_voice}
-            if messages and messages[-1] == {"role": "user", "text": LETTER_OFFER}:
-                resume["offer_step"] = steps
-            # Legacy snapshots embedded a generated profile in the first turn.
-            if messages and LIFE_PARTNER_GUIDANCE in system_prompt:
-                first = messages[0]
-                before, marker, after = first.get("text", "").rpartition("\n\n## Creator Rhythm & Preferences\n")
-                if marker:
-                    _, heading, tail = after.partition("\n\n## ")
-                    first["text"] = before + heading + tail
         model_spec = being["model"]
         with store.tx() as c:
             if respect_pause and store.kv_get("paused", False):
                 return {"ok": True, "skipped": "paused", "being_id": being_id}
+            c.execute("UPDATE episodes SET messages=?, resume_state=? WHERE id=?",
+                      (json.dumps(messages, ensure_ascii=False), json.dumps(resume), episode_id))
             c.execute(
                 "UPDATE beings SET status = 'awake', last_wake_at = ?, wake_requested_at = ? WHERE id = ?",
                 (now, _follow_up_wake(c, being_id, now), being_id),
@@ -443,14 +490,15 @@ def run_episode(
             if included_signal_ids:
                 # A rescan or settings change may have withdrawn a signal
                 # while memories were being gathered. Do not send stale text.
+                config.refresh()
                 if monitors is not None:
                     monitors.dismiss_disabled_prompts()
                 marks = ",".join("?" for _ in included_signal_ids)
-                current = c.execute(
-                    f"SELECT COUNT(*) FROM life_signals WHERE id IN ({marks}) AND consumed_at IS NULL",
+                current = dict(c.execute(
+                    f"SELECT id, summary FROM life_signals WHERE id IN ({marks}) AND consumed_at IS NULL",
                     included_signal_ids,
-                ).fetchone()[0]
-                if current != len(included_signal_ids):
+                ))
+                if any(current.get(s["id"]) != s["summary"] for s in pending_signals if s["id"] in included_signal_ids):
                     return {"ok": True, "skipped": "prompt_changed", "being_id": being_id}
             cur = c.execute(
                 "INSERT INTO episodes(being_id, trigger, status, started_at, model, system_prompt, messages, steps, habit_eligible, resume_state) "
@@ -519,7 +567,14 @@ def run_episode(
         soft_limit = max(2, int(config.max_steps_per_wake))
         wrapup_bonus = max(0, int(getattr(config, "wrapup_steps_per_wake", 10)))
         max_steps = soft_limit + wrapup_bonus
-        while steps < max_steps:
+        ctx.sleep_requested = resume.get("sleep")
+        if resume.get("pending_letter"):
+            _deliver_letter(ctx, resume)
+        # New mail still unread after a crash will request its own waking.
+        sent_last = (ctx.messaged_creator and messages and messages[-1].get("role") == "assistant"
+                     and not messages[-1].get("tool_calls"))
+        while steps < max_steps and ctx.sleep_requested is None and not sent_last:
+            config.refresh()
             # Refresh current models in case user switched them live
             cur_being = store.query_one("SELECT model, background_model, fallback_model FROM beings WHERE id = ?", (being_id,))
             candidates = _model_candidates(cur_being or being, config, trigger)
@@ -585,14 +640,13 @@ def run_episode(
                         (utc_now(), being_id, episode_id),
                     )
 
-                # This opt-in belongs to the turn that just finished. Persist
-                # the letter with that turn before handling any newer mail.
+                # Save the exact opt-in before trying delivery. A failed
+                # write must not force another model call to recreate it.
                 if (not reply.tool_calls and nudge_step == steps - 1 and not ctx.messaged_creator
                         and trigger in ("creator", "birth") and reply.text.startswith("/message_creator ")):
                     letter = reply.text.removeprefix("/message_creator ").strip()
                     if letter:
-                        execute_tool(ctx, "message_creator", {"text": letter})
-                        resume["messaged"] = ctx.messaged_creator
+                        resume["pending_letter"] = letter
                 c.execute(
                     "UPDATE episodes SET messages=?, steps=?, model=?, resume_state=?, "
                     "habit_eligible=habit_eligible AND ? WHERE id=?",
@@ -600,6 +654,8 @@ def run_episode(
                      int(config.life_partner_mode), episode_id),
                 )
 
+            if resume.get("pending_letter"):
+                _deliver_letter(ctx, resume)
             if on_event and (reply.text or reply.thinking):
                 on_event("being_thought", {
                     "being_id": being_id,
@@ -613,6 +669,10 @@ def run_episode(
                 for tc in reply.tool_calls:
                     result = execute_tool(ctx, tc.name, tc.arguments)
                     resume["messaged"] = ctx.messaged_creator
+                    if ctx.sleep_requested is not None:
+                        resume["sleep"] = ctx.sleep_requested
+                        resume["wake_at"] = (datetime.now(timezone.utc) + timedelta(
+                            hours=ctx.sleep_requested["wake_in_hours"])).isoformat(timespec="seconds")
                     messages.append({
                         "role": "tool",
                         "tool_call_id": tc.id,
@@ -719,7 +779,7 @@ def run_episode(
         intention = sleep_info.get("intention") if "intention" in sleep_info else state.get("intention", "")
         wake_hours = float(sleep_info.get("wake_in_hours") or config.default_sleep_hours)
         ended = utc_now()
-        next_wake = (datetime.now(timezone.utc) + timedelta(hours=wake_hours)).isoformat(timespec="seconds")
+        next_wake = resume.get("wake_at") or (datetime.now(timezone.utc) + timedelta(hours=wake_hours)).isoformat(timespec="seconds")
 
         # Reload state in case tools modified identity/state
         latest = store.query_one("SELECT state FROM beings WHERE id = ?", (being_id,))
@@ -730,6 +790,14 @@ def run_episode(
         latest_state["birth_done"] = True
 
         with store.tx() as c:
+            # A reduced step limit can prevent processing an already reserved
+            # batch. Return only that unseen batch, never acknowledged inputs.
+            released = c.execute(
+                "UPDATE messages SET read_at=NULL, read_episode_id=NULL WHERE read_episode_id=?", (episode_id,),
+            )
+            if released.rowcount:
+                c.execute("UPDATE beings SET wake_requested_at=COALESCE(wake_requested_at, ?) WHERE id=?",
+                          (_follow_up_wake(c, being_id, ended), being_id))
             c.execute(
                 "UPDATE episodes SET status = 'done', ended_at = ?, summary = ?, mood = ?, intention = ?, steps = ? WHERE id = ?",
                 (ended, summary, mood, intention, steps, episode_id),
