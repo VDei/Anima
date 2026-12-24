@@ -585,13 +585,25 @@ class EmailChannel:
         msg.set_content(str(body or ""))
         port = int(cfg.email_smtp_port or 587)
         tls_ctx = ssl.create_default_context()
-        if port == 465:
-            with smtplib.SMTP_SSL(host, port, context=tls_ctx, timeout=20) as smtp:
-                smtp.login(user, pwd)
-                smtp.send_message(msg)
-        else:
-            with smtplib.SMTP(host, port, timeout=20) as smtp:
+        smtp = (smtplib.SMTP_SSL(host, port, context=tls_ctx, timeout=20) if port == 465
+                else smtplib.SMTP(host, port, timeout=20))
+        try:
+            if port != 465:
                 smtp.starttls(context=tls_ctx)
-                smtp.login(user, pwd)
-                smtp.send_message(msg)
+            smtp.login(user, pwd)
+            smtp.send_message(msg)
+        finally:
+            # SMTP.__exit__ can raise on QUIT even after a successful DATA, or
+            # mask a lost DATA acknowledgement. Preserve the actual send outcome.
+            try:
+                smtp.quit()
+            except OSError:
+                log.warning("SMTP session shutdown failed")
+            finally:
+                # A non-221 reply does not change successful DATA acceptance.
+                # Explicit close also covers a dropped connection during QUIT.
+                try:
+                    smtp.close()
+                except OSError:
+                    pass
         return {"ok": True, "to": to_addr.strip(), "subject": msg["Subject"]}

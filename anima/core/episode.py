@@ -171,8 +171,9 @@ def _mark_interrupted_tools(messages: list[dict[str, Any]]) -> list[dict[str, An
 def _model_candidates(being: dict[str, Any], config: Config, trigger: str) -> list[str]:
     """Build ordered failover list depending on whether this is a live conversation or autonomous background wake."""
     primary = str(being.get("model") or config.default_model or "").strip()
-    bg = str(being.get("background_model") or config.background_model or "").strip()
-    fb = str(being.get("fallback_model") or config.fallback_model or "").strip()
+    # Home defaults are copied at creation. Empty roles are deliberately off.
+    bg = str(being.get("background_model") or "").strip()
+    fb = str(being.get("fallback_model") or "").strip()
     if trigger == "schedule":
         ordered = [bg or primary, fb, primary]
     else:
@@ -461,7 +462,7 @@ def run_episode(
     wrapup_bonus = max(0, int(getattr(config, "wrapup_steps_per_wake", 10)))
     max_steps = soft_limit + wrapup_bonus
     wrapup_notified = False
-    nudge_sent = False
+    nudge_step: int | None = None
     last_plain_text = ""
 
     try:
@@ -587,7 +588,7 @@ def run_episode(
                 if new_rows:
                     if any(r["sender_type"] == "creator" for r in new_rows):
                         ctx.messaged_creator = False
-                        nudge_sent = False
+                        nudge_step = None
                         trigger = "creator"
                     if new_voice:
                         ctx.creator_sent_voice = True
@@ -620,14 +621,16 @@ def run_episode(
                 continue
 
             if trigger in ("creator", "birth") and not ctx.messaged_creator:
-                if not nudge_sent and steps < max_steps:
-                    nudge_sent = True
+                if nudge_step is None and steps < max_steps:
+                    nudge_step = steps
                     messages.append({
                         "role": "user",
                         "text": (
                             "(Home) Your previous text was recorded as private inner thought. "
                             "If you want to speak to your creator, call `message_creator`. "
-                            "Otherwise, call `sleep` when you are ready to rest."
+                            "If tool calls are unavailable, you may instead start your next reply "
+                            "with `/message_creator ` followed only by the letter you want to send. "
+                            "You can also call `sleep` or simply stay silent."
                         ),
                     })
                     with store.tx() as c:
@@ -636,10 +639,12 @@ def run_episode(
                             (json.dumps(messages, ensure_ascii=False), episode_id),
                         )
                     continue
-                # Fallback for small local models that don't reliably invoke tool calls:
-                # deliver their direct text reply so they are never stuck mute.
-                if last_plain_text.strip():
-                    execute_tool(ctx, "message_creator", {"text": last_plain_text.strip()})
+                # Only an explicit response to the offer can speak for a tool-less
+                # model. Journal text (including earlier turns) is never a letter.
+                if nudge_step == steps - 1 and reply.text.startswith("/message_creator "):
+                    letter = reply.text.removeprefix("/message_creator ").strip()
+                    if letter:
+                        execute_tool(ctx, "message_creator", {"text": letter})
                 break
             else:
                 break

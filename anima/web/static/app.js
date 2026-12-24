@@ -276,7 +276,12 @@
 
   let lang = localStorage.getItem("anima_ui_lang") || "en";
   let homeState = null;
+  // Only commit the visible recipient together with the corresponding data.
   let activeBeingId = "primary";
+  let requestedBeingId = activeBeingId;
+  let stateVersion = 0;
+  let viewVersion = 0;
+  const drafts = new Map();
   let overview = null;
   let activityData = null;
   let activeTab = "letters";
@@ -350,7 +355,7 @@
           {
             type: "button",
             class: "being-item" + (b.id === activeBeingId ? " active" : ""),
-            onclick: () => { activeBeingId = b.id; loadBeing(); },
+            onclick: () => loadBeing(b.id).catch(err => showToast(err.message)),
           },
           el(
             "div",
@@ -820,13 +825,18 @@
     const pending = homeState?.pending_approvals || [];
     if (!pending.length) {
       banner.hidden = true;
+      $("approval-banner-text").textContent = "";
+      delete $("btn-app-approve").dataset.id;
+      delete $("btn-app-reject").dataset.id;
       return;
     }
     const top = pending[0];
+    const owner = homeState.beings.find(b => b.id === top.being_id);
+    const requester = owner ? owner.name + " (" + owner.id + ")" : top.being_id;
     const detail = formatApprovalPayload(top);
     $("approval-banner-text").textContent = detail
-      ? `🛡️ #${top.id} [${top.action_type}] ${top.summary} — ${detail}`
-      : `🛡️ #${top.id} [${top.action_type}] ${top.summary}`;
+      ? `🛡️ ${requester} #${top.id} [${top.action_type}] ${top.summary} — ${detail}`
+      : `🛡️ ${requester} #${top.id} [${top.action_type}] ${top.summary}`;
     $("btn-app-approve").dataset.id = String(top.id);
     $("btn-app-reject").dataset.id = String(top.id);
     banner.hidden = false;
@@ -1075,32 +1085,61 @@
   }
 
   async function loadState() {
-    homeState = await api("/api/state");
+    const version = ++stateVersion;
+    const state = await api("/api/state");
+    if (version !== stateVersion) return;
+    homeState = state;
     if (!localStorage.getItem("anima_ui_lang") && homeState.ui_language) {
       lang = homeState.ui_language;
     }
-    if (!homeState.beings.find((b) => b.id === activeBeingId) && homeState.beings.length) {
-      activeBeingId = homeState.beings[0].id;
-    }
     applyI18n();
-    await loadBeing();
+    const id = state.beings.some(b => b.id === requestedBeingId) ? requestedBeingId : state.beings[0]?.id;
+    if (id) await loadBeing(id);
   }
 
-  async function loadBeing() {
-    if (!activeBeingId) return;
-    overview = await api(`/api/beings/${encodeURIComponent(activeBeingId)}`);
+  function updateComposer() {
+    const blocked = !overview || activeBeingId !== requestedBeingId;
+    for (const id of ["chat-input", "btn-send", "btn-attach-image"]) $(id).disabled = blocked;
+  }
+
+  async function loadBeing(id = requestedBeingId) {
+    const version = ++viewVersion;
+    requestedBeingId = id;
+    updateComposer();
     try {
-      activityData = await api(`/api/activity?being=${encodeURIComponent(activeBeingId)}`);
-    } catch (_) {
-      activityData = null;
+      const key = encodeURIComponent(id);
+      const [next, activity] = await Promise.all([
+        api(`/api/beings/${key}`),
+        api(`/api/activity?being=${key}`).catch(() => null),
+      ]);
+      if (version !== viewVersion) return;
+      if (next.being?.id !== id) throw new Error("Unexpected letter recipient");
+      if (id !== activeBeingId) {
+        const input = $("chat-input");
+        drafts.set(activeBeingId, { text: input.value, images: pendingImages });
+        const draft = drafts.get(id);
+        drafts.delete(id);
+        input.value = draft?.text || "";
+        pendingImages = draft?.images || [];
+        renderAttachPreview();
+      }
+      activeBeingId = id;
+      overview = next;
+      activityData = activity?.being_id === id ? activity : null;
+      renderAll();
+    } catch (err) {
+      if (version !== viewVersion) return;
+      requestedBeingId = activeBeingId;
+      throw err;
+    } finally {
+      if (version === viewVersion) updateComposer();
     }
-    renderAll();
   }
 
   function currentRoleModel() {
     const b = overview?.being;
-    if (activeModelRole === "background") return b?.background_model || homeState?.background_model || "";
-    if (activeModelRole === "fallback") return b?.fallback_model || homeState?.fallback_model || "";
+    if (activeModelRole === "background") return b?.background_model || "";
+    if (activeModelRole === "fallback") return b?.fallback_model || "";
     return b?.model || homeState?.default_model || "";
   }
 
@@ -1299,13 +1338,14 @@
 
   $("btn-attach-image").addEventListener("click", () => $("chat-image-input").click());
   $("chat-image-input").addEventListener("change", (e) => {
+    const images = pendingImages;
     const files = Array.from(e.target.files || []);
     for (const file of files.slice(0, 4)) {
       const reader = new FileReader();
       reader.onload = () => {
         const result = String(reader.result || "");
         const b64 = result.includes(",") ? result.split(",", 2)[1] : result;
-        pendingImages.push({ name: file.name, mime_type: file.type || "image/jpeg", data_b64: b64 });
+        images.push({ name: file.name, mime_type: file.type || "image/jpeg", data_b64: b64 });
         renderAttachPreview();
       };
       reader.readAsDataURL(file);
@@ -1315,6 +1355,8 @@
 
   $("chat-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const recipient = overview?.being?.id;
+    if (!recipient || recipient !== activeBeingId || recipient !== requestedBeingId) return;
     const input = $("chat-input");
     const text = input.value.trim();
     if (!text && !pendingImages.length) return;
@@ -1325,11 +1367,11 @@
     try {
       const res = await api("/api/message", {
         method: "POST",
-        body: JSON.stringify({ text: text || "[Image attached]", being_id: activeBeingId, async: true, images: imgs }),
+        body: JSON.stringify({ text: text || "[Image attached]", being_id: recipient, async: true, images: imgs }),
       });
       if (res.reply) {
         commandReplies.push({
-          being_id: activeBeingId,
+          being_id: recipient,
           sender_type: "system",
           content: res.reply,
           created_at: new Date().toISOString(),
@@ -1570,5 +1612,6 @@
     });
   }
 
+  updateComposer();
   loadState().then(connectEvents).catch((err) => showToast(err.message));
 })();

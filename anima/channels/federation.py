@@ -610,7 +610,9 @@ class FederationHub:
     def receive_inbox(self, payload: dict[str, Any], *, wake_async: bool = True) -> dict[str, Any]:
         from_inst = _clean_single_line(payload.get("from_instance") or "remote", 60) or "remote"
         from_name = _clean_single_line(payload.get("from_being_name") or payload.get("from_being_id") or from_inst, 60) or from_inst
-        to_ref = _clean_single_line(payload.get("to_being") or "primary", 60) or "primary"
+        to_ref = payload.get("to_being", "primary")
+        if not isinstance(to_ref, str) or not to_ref.strip() or len(to_ref.strip()) > 60:
+            return {"ok": False, "status_code": 400, "error": "Invalid target being."}
         topic = _clean_single_line(payload.get("topic") or "", 120)
         req_tid = _clean_single_line(payload.get("thread_id") or "", 60)
         raw_expect = payload.get("expect_reply")
@@ -619,7 +621,7 @@ class FederationHub:
         if not text:
             return {"ok": False, "status_code": 400, "error": "Empty peer message text."}
 
-        target = self.world.get_being(to_ref) or self.world.get_being("primary")
+        target = self.world.get_being(to_ref.strip())
         if not target:
             return {"ok": False, "status_code": 404, "error": "Target being not found."}
         bid = str(target["id"])
@@ -707,7 +709,7 @@ class FederationHub:
             {"id": msg_id, "being_id": bid, "from_instance": safe_inst, "from_being": safe_name, "topic": topic, "thread_id": tid, "turn": turn, "woke": should_wake},
         )
         if should_wake and wake_async and not self.world.is_paused():
-            self.world.wake_being_async(bid, "peer")
+            self.world.wake_being_async(bid, "pending")
         return {
             "ok": True,
             "status_code": 200,

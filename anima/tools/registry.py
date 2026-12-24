@@ -1195,7 +1195,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 peer_name=str(args.get("peer") or ""),
                 text=str(args.get("text") or ""),
                 topic=str(args.get("topic") or ""),
-                to_being=str(args.get("to_being") or "primary"),
+                to_being=str(args.get("to_being", "primary")),
                 thread_id=str(args.get("thread_id") or ""),
                 expect_reply=_parse_bool(args.get("expect_reply"), default=True),
             )
@@ -1224,7 +1224,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     if not preps and not warnings:
                         return f"No upcoming meetings within the next {w_mins} minutes."
                     lines = [
-                        f"- In {p['minutes_until']}m ({p['start'][:16]}): {p['title']}"
+                        f"- In {p['minutes_until']}m ({ctx.connectors.local_event_time(p['start'])}): {p['title']}"
                         + (f" @ {p['location']}" if p.get("location") else "")
                         + (f" | Attendees: {', '.join(p['attendees'][:6])}" if p.get("attendees") else "")
                         + (f"\n  Notes: {p['description'][:260]}" if p.get("description") else "")
@@ -1232,10 +1232,10 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     ]
                     return _UNTRUSTED_NOTICE + "\n" + wrap_untrusted_external("meeting_prep", "\n".join(warnings[:5] + lines))
                 try:
-                    hours = 24 if act == "calendar_today" else max(1, min(336, int(args.get("hours_ahead") or 48)))
+                    hours = max(1, min(336, int(args.get("hours_ahead") or 48)))
                 except (TypeError, ValueError):
                     hours = 48
-                cal = ctx.connectors.format_calendar_summary(hours_ahead=hours)
+                cal = ctx.connectors.format_calendar_summary(hours_ahead=hours, today=act == "calendar_today")
                 if act == "calendar_conflicts":
                     if not cal["conflicts"] and not cal.get("warnings"):
                         return "No overlapping calendar conflicts detected."

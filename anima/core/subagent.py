@@ -248,9 +248,9 @@ class SubagentRunner:
         being = self.store.query_one("SELECT model, background_model, fallback_model FROM beings WHERE id = ?", (being_id,))
         candidates = [
             m for m in dict.fromkeys([
-                str((being or {}).get("background_model") or self.world.config.background_model or "").strip(),
+                str((being or {}).get("background_model") or "").strip(),
                 str((being or {}).get("model") or self.world.config.default_model or "").strip(),
-                str((being or {}).get("fallback_model") or self.world.config.fallback_model or "").strip(),
+                str((being or {}).get("fallback_model") or "").strip(),
             ]) if m
         ]
         all_tools = available_tools(self.world.config)

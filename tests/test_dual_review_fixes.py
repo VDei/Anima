@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -169,6 +170,8 @@ def test_email_tls_verification_spoofing_maildir_pagination_and_wake_dos(
         def __exit__(self, *a: Any) -> None: pass
         def login(self, u: str, p: str) -> None: pass
         def send_message(self, msg: Any) -> None: pass
+        def quit(self) -> None: pass
+        def close(self) -> None: pass
 
     class DummySMTP:
         def __init__(self, host: str, port: int, timeout: float = 20) -> None: pass
@@ -178,6 +181,8 @@ def test_email_tls_verification_spoofing_maildir_pagination_and_wake_dos(
             seen_contexts.append(("smtp_starttls", context))
         def login(self, u: str, p: str) -> None: pass
         def send_message(self, msg: Any) -> None: pass
+        def quit(self) -> None: pass
+        def close(self) -> None: pass
 
     monkeypatch.setattr(imaplib, "IMAP4_SSL", DummyIMAP)
     monkeypatch.setattr(smtplib, "SMTP_SSL", DummySMTPSSL)
@@ -597,13 +602,13 @@ def test_federation_tokens_replay_closing_trigger_priority_and_mid_episode_drain
 
         # 7. Unread silent peer note does NOT hijack briefing trigger in step_once()
         w.proactive.trigger_briefing("primary", wake_now=True, manual=True)
-        seen_triggers: list[str] = []
-        w.wake_being = lambda bid, trig: (seen_triggers.append(trig), {"ok": True})[1]  # type: ignore[method-assign]
         w.set_paused(False)
         with w.store.tx() as c:
             c.execute("UPDATE beings SET status = 'sleeping' WHERE id = 'primary'")
-        w.step_once()
-        assert seen_triggers == ["briefing"]
+        with patch("anima.core.world.run_episode", return_value={"ok": True}) as run:
+            w.step_once()
+        run.assert_called_once()
+        assert run.call_args.kwargs["trigger"] == "briefing"
 
         # 8. _drain_mid_episode_messages preserves wake_requested_at when urgent life_signals remain unconsumed
         with w.store.tx() as c:

@@ -373,13 +373,16 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     self._send_json({"ok": False, "error": str(exc)}, 400)
                     return
                 if wake_async and not world.is_paused():
-                    world.wake_being_async(str(res.get("being_id") or bid), "briefing")
+                    world.wake_being_async(str(res.get("being_id") or bid), "pending")
                 self._send_json(res)
                 return
 
             if path == "/api/message":
                 text = str(data.get("text") or "")
-                being_id = str(data.get("being_id") or "primary")
+                being_id = str(data.get("being_id", "primary"))
+                if not world.get_being(being_id):
+                    self._send_json({"ok": False, "error": "Target being not found."}, 404)
+                    return
                 wake_async = bool(data.get("async", True))
                 attachments: list[dict[str, Any]] = []
                 raw_imgs = data.get("images")
@@ -418,7 +421,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 model_spec = str(data.get("model") or "").strip()
                 role = str(data.get("role") or "primary").strip().lower()
                 being_id = data.get("being_id")
-                apply_all = bool(data.get("apply_all", False))
+                apply_all = data.get("apply_all") is True
                 if role == "primary" and not model_spec:
                     self._send_json({"ok": False, "error": "Primary model is required"}, 400)
                     return
@@ -427,7 +430,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         model_spec,
                         being_id=None if apply_all else (str(being_id) if being_id else "primary"),
                         role=role,
-                        set_default=True,
+                        set_default=apply_all,
                     )
                     self._send_json({"ok": True, **res})
                 except Exception as exc:

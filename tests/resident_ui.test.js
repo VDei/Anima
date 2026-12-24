@@ -1,0 +1,97 @@
+// Run with Node and Playwright installed: node --test tests/resident_ui.test.js
+const { test } = require("node:test");
+const path = require("node:path");
+const { chromium } = require("playwright");
+
+async function checkUI(page, base) {
+  const people = [{ id: "primary", name: "Mica" }, { id: "nora", name: "Nora" }];
+  const mail = { id: 42, being_id: "nora", action_type: "send_email", summary: "Letter",
+    payload: { to: "test@example.org", subject: "Hello", body: "Test email" } };
+  const sent = [];
+  let approvals = [mail];
+  let release;
+  const delayed = new Promise((resolve) => { release = resolve; });
+  let first = true;
+  await page.route(base + "/api/**", async route => {
+    const request = route.request();
+    const url = request.url().slice(base.length);
+    let json = {};
+    if (url === "/api/state") json = { beings: people, pending_approvals: approvals };
+    if (url === "/api/approvals/42/reject") approvals = [];
+    if (url === "/api/message") sent.push(request.postDataJSON());
+    if (url.startsWith("/api/activity?being=")) {
+      const id = url.split("=")[1];
+      json = { being_id: id, recent_episodes: [{ id: 1, summary: "activity-" + id }] };
+    }
+    if (url.startsWith("/api/beings/")) {
+      const being = people.find(b => url.endsWith("/" + b.id));
+      if (first && being.id === "nora") {
+        first = false;
+        await delayed;
+      }
+      json = { being, messages: [{ sender_type: "being", content: "letter-" + being.id }] };
+    }
+    await route.fulfill({ json });
+  });
+  const errors = [];
+  const check = (condition, name) => { if (!condition) errors.push(name); };
+  const select = name => page.locator(".being-item", { hasText: name }).click();
+  const title = page.locator("#being-name");
+  await page.goto(base + "/");
+  await page.waitForFunction(() => document.querySelector("#being-name").textContent === "Mica");
+  const banner = page.locator("#approval-banner");
+  check((await banner.textContent()).includes("Nora"), "requester missing");
+  await page.click("#btn-app-reject");
+  await page.waitForFunction(() => document.querySelector("#approval-banner").hidden);
+  check(!await banner.isVisible(), "stale approval visible");
+  check(!await page.locator("#cu-banner").isVisible(), "stale computer access visible");
+  check(!(await banner.textContent()).includes("Test email"), "stale approval body");
+  check(!await page.getAttribute("#btn-app-approve", "data-id"), "stale approval ID");
+
+  const input = page.locator("#chat-input");
+  await input.fill("Only for Mica");
+  const started = page.waitForRequest(base + "/api/beings/nora");
+  await select("Nora");
+  await started;
+  check(await page.isDisabled("#btn-send"), "send enabled during switch");
+  const loaded = page.waitForResponse(base + "/api/beings/primary");
+  await select("Mica");
+  await loaded;
+  const late = page.waitForResponse(base + "/api/beings/nora");
+  release();
+  await (await late).finished();
+  await page.waitForFunction(() => !document.querySelector("#btn-send").disabled);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  check(await title.textContent() === "Mica", "stale title");
+  check((await page.textContent("#chat-feed")).includes("letter-primary"), "stale letters");
+  check((await page.textContent("#panel-activity")).includes("activity-primary"), "stale activity");
+  await select("Nora");
+  await page.waitForFunction(() => document.querySelector("#being-name").textContent === "Nora");
+  check(await input.inputValue() === "", "draft crossed chats");
+  await input.fill("Only for Nora");
+  const posted = page.waitForResponse(base + "/api/message");
+  await page.click("#btn-send");
+  await posted;
+  check(sent.length === 1 && sent[0].being_id === "nora", "wrong recipient");
+  await select("Mica");
+  await page.waitForFunction(() => document.querySelector("#being-name").textContent === "Mica");
+  check(await input.inputValue() === "Only for Mica", "draft not restored");
+  if (errors.length) throw Error(errors.join(", "));
+  return "Recipient, drafts, activity and approval state OK";
+}
+
+test("late responses and dismissed approvals cannot cross resident views", async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    const base = "http://127.0.0.1:8000";
+    await page.route(base + "/**", route => {
+      const asset = route.request().url().slice(base.length);
+      const file = { "/": "index.html", "/style.css": "style.css", "/app.js": "app.js" }[asset];
+      return file ? route.fulfill({ path: path.join(__dirname, "../anima/web/static", file) }) : route.abort();
+    });
+    await checkUI(page, base);
+  } finally {
+    await browser.close();
+  }
+});

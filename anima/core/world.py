@@ -175,8 +175,8 @@ class World:
 
     def get_being(self, ref: str = "primary") -> dict[str, Any] | None:
         row = self.store.query_one(
-            "SELECT * FROM beings WHERE id = ? OR lower(name) = lower(?) LIMIT 1",
-            (ref, ref),
+            "SELECT * FROM beings WHERE id = ? OR lower(name) = lower(?) ORDER BY id = ? DESC LIMIT 1",
+            (ref, ref, ref),
         )
         if not row and ref == "primary":
             row = self.store.query_one("SELECT * FROM beings ORDER BY created_at ASC LIMIT 1")
@@ -203,7 +203,7 @@ class World:
         *,
         being_id: str | None = None,
         role: str = "primary",
-        set_default: bool = True,
+        set_default: bool | None = None,
     ) -> dict[str, Any]:
         role = role.strip().lower()
         if role not in ("primary", "background", "fallback"):
@@ -221,14 +221,17 @@ class World:
 
         updated: list[str] = []
         with self.store.tx() as c:
-            if being_id:
-                c.execute(f"UPDATE beings SET {col} = ? WHERE id = ?", (full, being_id))
+            if being_id is not None:
+                if not c.execute(f"UPDATE beings SET {col} = ? WHERE id = ?", (full, being_id)).rowcount:
+                    raise ValueError("Target being not found.")
                 updated.append(being_id)
             else:
                 rows = c.execute("SELECT id FROM beings").fetchall()
                 for r in rows:
                     c.execute(f"UPDATE beings SET {col} = ? WHERE id = ?", (full, r["id"]))
                     updated.append(r["id"])
+        if set_default is None:
+            set_default = being_id is None
         if set_default:
             with self.config.locked():
                 if role == "primary":
@@ -266,10 +269,11 @@ class World:
             cleaned = "[Sent an image]"
 
         being = self.get_being(being_id)
+        if not being and being_id == "primary":
+            self.ensure_initialized()
+            being = self.get_being("primary")
         if not being:
-            being = self.ensure_initialized()
-            being = self.get_being(being["id"])
-        assert being is not None
+            return {"ok": False, "error": "Target being not found."}
         bid = being["id"]
 
         # Slash commands work identically in Web UI, CLI, and Telegram
@@ -301,7 +305,7 @@ class World:
                     role, spec_str = "background", sub[1].strip()
                 elif sub[0].lower() in ("fallback", "backup", "fb") and len(sub) == 2:
                     role, spec_str = "fallback", sub[1].strip()
-                res = self.set_model(spec_str, being_id=bid, role=role, set_default=True)
+                res = self.set_model(spec_str, being_id=bid, role=role)
                 label = res["model"] or "(cleared)"
                 return {
                     "ok": True,
@@ -439,7 +443,7 @@ class World:
             if cmd == "/briefing":
                 res = self.proactive.trigger_briefing(bid, wake_now=True, manual=True)
                 if wake_async and not self.is_paused():
-                    self.wake_being_async(bid, "briefing")
+                    self.wake_being_async(bid, "pending")
                 return {"ok": True, "command": "/briefing", "reply": f"Morning briefing triggered for {being['name']} ({res['day']})."}
 
             if cmd == "/monitors":
@@ -537,11 +541,11 @@ class World:
             return {"ok": True, "message_id": msg_id, "being_id": bid, "waking": False}
 
         if wake_async and not self.is_paused():
-            threading.Thread(target=self.wake_being, args=(bid, "creator"), daemon=True).start()
+            self.wake_being_async(bid, "pending")
             return {"ok": True, "message_id": msg_id, "being_id": bid, "waking": True}
 
         if not wake_async and not self.is_paused():
-            ep = self.wake_being(bid, "creator")
+            ep = self.wake_being(bid, "pending")
             return {"ok": True, "message_id": msg_id, "being_id": bid, "episode": ep}
 
         return {"ok": True, "message_id": msg_id, "being_id": bid, "waking": False, "paused": True}
@@ -562,6 +566,43 @@ class World:
                 self._wake_locks[being_id] = _HomeLock(self.config.home / f".wake-{key}.lock")
             return self._wake_locks[being_id]
 
+    def _pending_trigger(self, being_id: str) -> str | None:
+        """Recheck the queue under the wake lock. Another worker may have finished it."""
+        with self.store.tx():
+            if self.is_paused():
+                return None
+            row = self.store.query_one(
+                "SELECT wake_requested_at FROM beings WHERE id=? AND status='sleeping' "
+                "AND (wake_requested_at IS NOT NULL OR next_wake_at <= ?)",
+                (being_id, utc_now()),
+            )
+            if not row:
+                return None
+            if not row["wake_requested_at"]:
+                return "schedule"
+            senders = {
+                r["sender_type"] for r in self.store.query(
+                    "SELECT DISTINCT sender_type FROM messages WHERE recipient_type='being' "
+                    "AND recipient_id=? AND read_at IS NULL AND requests_wake=1", (being_id,),
+                )
+            }
+            if "creator" in senders:
+                return "creator"
+            signal = self.store.query_one(
+                "SELECT category, severity FROM life_signals WHERE being_id=? AND consumed_at IS NULL "
+                "ORDER BY CASE WHEN severity!='urgent' THEN 3 WHEN category='briefing' THEN 0 "
+                "WHEN category='life_checkin' THEN 1 ELSE 2 END, id DESC LIMIT 1", (being_id,),
+            )
+            if not signal or signal["severity"] != "urgent":
+                for sender in ("peer", "being"):
+                    if sender in senders:
+                        return sender
+            if signal:
+                category = signal["category"]
+                return category if category in ("briefing", "life_checkin") else "urgent_signal"
+            # A recovered episode will restore its own trigger.
+            return "schedule"
+
     def wake_being_async(self, being_id: str, trigger: str = "schedule") -> None:
         threading.Thread(target=self.wake_being, args=(being_id, trigger), daemon=True).start()
 
@@ -571,6 +612,11 @@ class World:
             return {"ok": True, "skipped": "already_awake", "being_id": being_id}
         try:
             self.monitors.dismiss_disabled_prompts(locked_being=being_id)
+            if trigger == "pending":
+                pending = self._pending_trigger(being_id)
+                if pending is None:
+                    return {"ok": True, "skipped": "not_due", "being_id": being_id}
+                trigger = pending
             if trigger in ("briefing", "life_checkin") and not self.config.life_partner_mode:
                 if not self.get_being(being_id)["wake_requested_at"]:
                     return {"ok": True, "skipped": "automatic_prompt_disabled", "being_id": being_id}
@@ -809,11 +855,15 @@ class World:
             self.monitors.tick_due()
         except Exception as exc:
             log.warning("Monitor tick failed: %s", exc)
+        if self.is_paused():
+            return []
         try:
             if self.email_channel.enabled:
                 self.email_channel.tick_due(being_id="primary")
         except Exception as exc:
             log.warning("Email channel poll failed: %s", exc)
+        if self.is_paused():
+            return []
         try:
             self.proactive.tick_due()
         except Exception as exc:
@@ -821,7 +871,7 @@ class World:
 
         now = utc_now()
         due = self.store.query(
-            "SELECT id, wake_requested_at, next_wake_at FROM beings "
+            "SELECT id FROM beings "
             "WHERE status = 'sleeping' AND ("
             "  wake_requested_at IS NOT NULL "
             "  OR (next_wake_at IS NOT NULL AND next_wake_at <= ?)"
@@ -830,43 +880,14 @@ class World:
         )
         results: list[dict[str, Any]] = []
         for row in due:
-            trig = "schedule"
-            if row["wake_requested_at"]:
-                unread_types = {
-                    str(r["sender_type"])
-                    for r in self.store.query(
-                        "SELECT DISTINCT sender_type FROM messages WHERE recipient_type = 'being' AND recipient_id = ? AND read_at IS NULL AND requests_wake=1",
-                        (row["id"],),
-                    )
-                }
-                if "creator" in unread_types:
-                    trig = "creator"
-                else:
-                    urgent_sig = self.store.query_one(
-                        "SELECT category FROM life_signals WHERE being_id = ? AND consumed_at IS NULL AND severity = 'urgent' "
-                        "ORDER BY CASE category WHEN 'briefing' THEN 0 WHEN 'life_checkin' THEN 1 ELSE 2 END, id DESC LIMIT 1",
-                        (row["id"],),
-                    )
-                    if urgent_sig and urgent_sig.get("category") in ("briefing", "life_checkin"):
-                        trig = str(urgent_sig["category"])
-                    elif urgent_sig:
-                        trig = "urgent_signal"
-                    elif "peer" in unread_types:
-                        trig = "peer"
-                    elif "being" in unread_types:
-                        trig = "being"
-                    else:
-                        top_sig = self.store.query_one(
-                            "SELECT category FROM life_signals WHERE being_id = ? AND consumed_at IS NULL ORDER BY id DESC LIMIT 1",
-                            (row["id"],),
-                        )
-                        if top_sig and top_sig.get("category") in ("briefing", "life_checkin"):
-                            trig = str(top_sig["category"])
-                        elif top_sig:
-                            trig = "urgent_signal"
-                        else:
-                            trig = "creator"
-            results.append(self.wake_being(row["id"], trig))
+            if self.is_paused():
+                break
+            result = self.wake_being(row["id"], "pending")
+            if not result.get("skipped"):
+                results.append(result)
+
+        if self.is_paused():
+            return results
 
         # Tick adopted animals (Jev System One API or local fallback rules)
         try:

@@ -117,7 +117,7 @@ def cmd_model(args: argparse.Namespace) -> int:
                     f"  fallback:   {b.get('fallback_model') or '(none)'}"
                 )
             return 0
-        res = w.set_model(args.spec, being_id=None if args.all else args.being, role=args.role, set_default=True)
+        res = w.set_model(args.spec, being_id=None if args.all else args.being, role=args.role)
         label = res["model"] or "(cleared)"
         print(f"Set {res['role']} model to `{label}` for: {', '.join(res['updated_beings'])}")
         return 0

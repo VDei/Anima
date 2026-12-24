@@ -402,6 +402,8 @@ input[type=text], input[type=password], select {
   background: var(--bg);
 }
 
+[hidden] { display: none !important; }
+
 .cu-banner {
   display: flex;
   align-items: center;

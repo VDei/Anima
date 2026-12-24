@@ -249,6 +249,9 @@ def parse_ics_events(
                 }
                 dur = end_dt - start_dt
                 ev_tz = cur.get("tz") or default_tz or timezone.utc
+                # A DATE lasts calendar days, including 23/25-hour local days.
+                if cur.get("all_day") and cur.get("end_dt"):
+                    dur = end_dt.astimezone(ev_tz) - start_dt.astimezone(ev_tz)
                 rrule = str(cur.get("rrule") or "").upper()
                 starts = [start_dt]
                 if rrule and window_start and window_end:
@@ -267,10 +270,11 @@ def parse_ics_events(
                 for os_dt in starts:
                     if os_dt in excluded:
                         continue
-                    oe_dt = os_dt + dur
-                    if window_start and oe_dt < window_start:
+                    oe_dt = ((os_dt.astimezone(ev_tz) + dur).astimezone(timezone.utc)
+                             if cur.get("all_day") else os_dt + dur)
+                    if window_start and oe_dt <= window_start and os_dt < window_start:
                         continue
-                    if window_end and os_dt > window_end:
+                    if window_end and os_dt >= window_end:
                         continue
                     ev = dict(base_ev)
                     ev["start"] = os_dt.isoformat(timespec="seconds")
@@ -471,16 +475,22 @@ class ConnectorManager:
         *,
         hours_ahead: int = 48,
         hours_behind: int = 2,
+        today: bool = False,
         warnings: list[str] | None = None,
         now_utc: datetime | None = None,
     ) -> list[dict[str, Any]]:
         self._require_enabled()
         now = now_utc or datetime.now(timezone.utc)
-        win_start = now - timedelta(hours=max(0, hours_behind))
-        win_end = now + timedelta(hours=max(1, hours_ahead))
+        default_tz = self.config.get_timezone()
+        if today:
+            midnight = now.astimezone(default_tz).replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
+            win_start = midnight.astimezone(timezone.utc)
+            win_end = (midnight + timedelta(days=1)).astimezone(timezone.utc)
+        else:
+            win_start = now - timedelta(hours=max(0, hours_behind))
+            win_end = now + timedelta(hours=max(1, hours_ahead))
         all_events: list[dict[str, Any]] = []
 
-        default_tz = self.config.get_timezone()
         problems = warnings if warnings is not None else []
         loaded = 0
 
@@ -563,14 +573,19 @@ class ConnectorManager:
         all_events.sort(key=lambda e: e["start"])
         return all_events
 
+    def local_event_time(self, iso_str: str) -> str:
+        local = datetime.fromisoformat(iso_str).astimezone(self.config.get_timezone())
+        return local.strftime("%Y-%m-%d %H:%M %Z")
+
     def format_calendar_summary(
         self,
         *,
         hours_ahead: int = 24,
+        today: bool = False,
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
         warnings: list[str] = []
-        events = self.fetch_calendar_events(hours_ahead=hours_ahead, now_utc=now_utc, warnings=warnings)
+        events = self.fetch_calendar_events(hours_ahead=hours_ahead, today=today, now_utc=now_utc, warnings=warnings)
         conflicts = detect_calendar_conflicts(events, now_utc=now_utc or datetime.now(timezone.utc))
         prep = upcoming_meeting_prep(events, now_utc=now_utc, within_minutes=120)
         display_tz = self.config.get_timezone()
