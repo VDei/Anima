@@ -487,3 +487,301 @@ def test_calendar_partial_source_week_interval_dst_and_count(world, tmp_path):
     )
     assert "Partial calendar" in result["untrusted_text"]
     assert [e["start"] for e in result["events"]] == ["2026-03-25T08:00:00+00:00", "2026-04-08T07:00:00+00:00"]
+
+
+@pytest.mark.parametrize("triage", [False, True])
+def test_monitor_owner_cannot_redirect_creator_mail(world, tmp_path, triage):
+    from email.message import EmailMessage
+
+    from anima.core.being import create_being_record
+
+    child = create_being_record(world.store, name="Nora", kind="companion", model=MODEL, parent_id="primary")
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    message = EmailMessage()
+    message["From"] = "sender@example.org"
+    message["Subject"] = "Minutes"
+    message.set_content("See attachment.")
+    message.add_attachment("Private notes", filename="minutes.txt")
+    (inbox / "notes.eml").write_bytes(message.as_bytes())
+    world.config.email_channel_enabled = True
+    world.config.email_maildir_path = str(inbox)
+    world.config.email_allowed_senders = ["sender@example.org"]
+    world.config.email_triage_enabled = triage
+    world.monitors.add_monitor(being_id=child["id"], kind="email_triage", name="Bills")
+    world.monitors.tick_due()
+    world.email_channel.tick_due()
+    assert world.store.query("SELECT recipient_id FROM messages WHERE channel='email'") == [{"recipient_id": "primary"}]
+    assert list((world.config.rooms_dir / "primary" / "inbox").glob("*minutes.txt"))
+    assert not list((world.config.rooms_dir / child["id"] / "inbox").glob("*minutes.txt"))
+
+
+@pytest.mark.parametrize("multipart", [False, True])
+def test_legacy_mime_charset_allows_next_imap_uid(world, multipart):
+    class LegacyMailbox(Mailbox):
+        unavailable = False
+
+        def uid(self, op, *args):
+            if op != "FETCH" or args != ("41", "(BODY.PEEK[])"):
+                return super().uid(op, *args)
+            body = b"Content-Type: text/plain; charset=unknown-8bit\r\n\r\nlegacy"
+            if multipart:
+                body = b"Content-Type: multipart/mixed; boundary=X\r\n\r\n--X\r\n" + body + b"\r\n--X--\r\n"
+            return "OK", [(b"", mail(41).replace(b"\r\nhello", body))]
+
+    world.config.email_channel_enabled = True
+    world.config.email_allowed_senders = ["sender@example.org"]
+    world.config.email_imap_host = "imap.example.org"
+    world.config.email_username = "test"
+    with patch("anima.channels.email_channel.imaplib.IMAP4_SSL", return_value=LegacyMailbox()), patch.object(
+        world.config, "get_email_password", return_value="dummy"
+    ):
+        assert world.email_channel.poll_once(defer_wake=True)["creator_delivered"] == 2
+        assert world.email_channel.poll_once(defer_wake=True)["creator_delivered"] == 0
+    assert "legacy" in world.store.query_one("SELECT content FROM messages ORDER BY id")["content"]
+    cursor = world.store.query_one("SELECT value FROM kv WHERE key LIKE 'email_imap_cursor:%'")
+    assert json.loads(cursor["value"])["last_uid"] == 42
+
+
+def test_failed_first_turn_requeues_only_the_reserved_inbox_after_restart(world):
+    world.config.federation_cooldown_seconds = 0
+    assert world.federation.receive_inbox({"text": "old peer note", "expect_reply": True}, wake_async=False)["ok"]
+    assert world.step_once()[0]["ok"]
+    assert world.federation.receive_inbox({"text": "new peer note", "expect_reply": True}, wake_async=False)["ok"]
+    world.router.complete_with_failover.side_effect = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        world.step_once()
+    world.start_daemon()
+    world.router.complete_with_failover.side_effect = ProviderError("unavailable")
+    assert not world.step_once()[0]["ok"]
+    assert world.step_once() == []
+    unread = world.store.query("SELECT content FROM messages WHERE read_at IS NULL")
+    assert len(unread) == 1 and "new peer note" in unread[0]["content"]
+    with world.store.tx() as c:
+        c.execute("UPDATE beings SET next_wake_at='2020-01-01T00:00:00+00:00'")
+    world.router.complete_with_failover.side_effect = sleep_reply
+    assert world.step_once()[0]["ok"]
+    prompt = world.router.complete_with_failover.call_args.kwargs["messages"][0]["text"]
+    assert "trigger: peer" in prompt and "new peer note" in prompt and "old peer note" not in prompt
+    assert not world.store.query("SELECT id FROM messages WHERE read_at IS NULL")
+    assert world.step_once() == []
+
+
+def test_cli_say_completes_background_tool_before_exit(tmp_path):
+    w = initialized(tmp_path)
+
+    def model(*args, system, messages, **kwargs):
+        if "read-only background research subagent" in system:
+            return Reply(text="Research completed"), MODEL
+        if len(messages) == 1:
+            call = ToolCall(id="bg", name="background_task", arguments={"action": "start", "goal": "Check notes"})
+            return Reply(tool_calls=[call]), MODEL
+        assert "Research completed" in str(messages)
+        return sleep_reply()
+
+    w.router.complete_with_failover.side_effect = model
+    with patch.object(cli, "_world", return_value=w):
+        assert cli.cmd_say(argparse.Namespace(to="primary", message=["Check notes"])) == 0
+    reopened = initialized(tmp_path)
+    try:
+        assert reopened.subagents.list_tasks()[0]["status"] == "done"
+    finally:
+        reopened.close()
+
+
+def test_daemon_preserves_live_task_from_another_world(world, tmp_path):
+    other = initialized(tmp_path)
+    started, release = threading.Event(), threading.Event()
+
+    def model(*args, **kwargs):
+        started.set()
+        release.wait(5)
+        return Reply(text="Finished research"), MODEL
+
+    world.router.complete_with_failover.side_effect = model
+    try:
+        tid = world.subagents.start(being_id="primary", goal="Review notes")["id"]
+        assert started.wait(2)
+        worker = world.subagents._threads[tid]
+        other.start_daemon()
+        assert other.subagents.get_task(tid)["status"] == "running"
+        release.set()
+        worker.join(3)
+        assert other.subagents.get_task(tid)["status"] == "done"
+        assert other.monitors.unconsumed_signals("primary")[0]["category"] == "subagent_done"
+    finally:
+        release.set()
+        other.close()
+
+
+@pytest.mark.parametrize("limit,second_ok", [(1, False), (2, True)])
+def test_outbound_reservations_across_worlds(world, tmp_path, limit, second_ok):
+    other = initialized(tmp_path)
+    started, release = threading.Event(), threading.Event()
+    sent, results = [], []
+
+    def transport(*args, payload, **kwargs):
+        sent.append(payload["turn"])
+        if payload["text"] == "first":
+            started.set()
+            release.wait(5)
+        return {"ok": True}
+
+    def send(home, text):
+        return home.federation.send_to_peer(from_being_id="primary", peer_name="tess", text=text, thread_id="one")
+
+    world.federation.add_peer(name="tess", url="http://127.0.0.1:8421")
+    for home in (world, other):
+        home.config.federation_enabled = True
+        home.config.federation_token = "test"
+        home.config.federation_cooldown_seconds = 0
+        home.config.federation_max_per_hour = limit
+        home.federation._signed_request = transport
+    worker = threading.Thread(target=lambda: results.append(send(world, "first")))
+    worker.start()
+    try:
+        assert started.wait(2)
+        second = send(other, "second")
+        assert second["ok"] is second_ok
+        assert sent == ([1, 2] if second_ok else [1])
+        if second_ok:
+            assert second["turn"] == 2
+    finally:
+        release.set()
+        worker.join(3)
+        other.close()
+    assert results[0]["turn"] == 1
+    assert len(world.store.kv_get("fed_rl:out:tess")) == limit
+
+
+def calendar_fixture(world, tmp_path, *events):
+    path = tmp_path / "calendar.ics"
+    entries = "".join(f"BEGIN:VEVENT\n{data}\nEND:VEVENT\n" for data in events)
+    path.write_text(f"BEGIN:VCALENDAR\nVERSION:2.0\n{entries}END:VCALENDAR\n", encoding="utf-8")
+    world.config.connectors_enabled = True
+    world.config.calendar_ics_paths = [str(path)]
+
+
+def test_explicit_date_time_keeps_prep_and_date_is_all_day(world, tmp_path):
+    calendar_fixture(
+        world, tmp_path,
+        "UID:timed\nDTSTART;VALUE=DATE-TIME:20261221T090500Z\nDTEND;VALUE=DATE-TIME:20261221T093000Z",
+        "UID:day\nDTSTART;VALUE=DATE:20261221\nDTEND;VALUE=DATE:20261222",
+    )
+    summary = world.connectors.format_calendar_summary(now_utc=MORNING)
+    assert [ev["all_day"] for ev in summary["events"]] == [True, False]
+    assert [ev["minutes_until"] for ev in summary["meeting_prep"]] == [30]
+
+
+@pytest.mark.parametrize("exception,starts", [
+    ("STATUS:CANCELLED", []),
+    ("DTSTART:20261221T100000Z\nDTEND:20261221T103000Z", ["10:00"]),
+    ("DTSTART:20261225T100000Z\nDTEND:20261225T103000Z", []),
+])
+def test_recurrence_exception_replaces_only_original_slot(world, tmp_path, exception, starts):
+    calendar_fixture(
+        world, tmp_path,
+        "UID:sync\nRECURRENCE-ID:20261221T090000Z\n" + exception,
+        "UID:sync\nDTSTART:20261220T090000Z\nDTEND:20261220T093000Z\nRRULE:FREQ=DAILY;COUNT=3",
+    )
+    events = world.connectors.fetch_calendar_events(now_utc=MORNING, hours_ahead=26)
+    assert [e["start"][11:16] for e in events] == starts + ["09:00"]
+    assert events[-1]["start"].startswith("2026-12-22")
+
+
+@pytest.mark.parametrize("end,urgent", [("081500", False), ("083500", False), ("084500", True)])
+def test_calendar_only_wakes_for_live_or_future_overlap(world, tmp_path, end, urgent):
+    calendar_fixture(
+        world, tmp_path,
+        "UID:first\nDTSTART:20261221T074500Z\nDTEND:20261221T090000Z",
+        f"UID:second\nDTSTART:20261221T080000Z\nDTEND:20261221T{end}Z",
+    )
+    world.monitors.add_monitor(kind="calendar", name="Agenda")
+    world.monitors.tick_due(now_utc=MORNING)
+    assert bool(world.get_being()["wake_requested_at"]) is urgent
+    assert bool(world.connectors.format_calendar_summary(now_utc=MORNING)["conflicts"]) is urgent
+
+
+def test_telegram_notifies_all_pending_approvals_once_in_fifo_order(world):
+    from anima.channels.telegram import TelegramBridge
+
+    world.config.telegram_bot_token = "test"
+    world.config.telegram_chat_id = "1"
+    for i in range(6):
+        world.approvals.create(being_id="primary", action_type="external_action", summary=f"Request {i}")
+    bridge = TelegramBridge(world)
+    bridge.send_text = Mock()
+    for _ in range(3):
+        bridge.deliver_pending()
+    assert bridge.send_text.call_count == 6
+    for i, call in enumerate(bridge.send_text.call_args_list):
+        assert f"Request {i}" in call.args[1]
+
+
+def test_opted_out_letters_remain_in_history_but_never_become_habit_samples(world, tmp_path):
+    world.handle_creator_input("before", skip_wake=True)
+    world.config.life_partner_mode = False
+    world.handle_creator_input("private", channel="telegram_voice", skip_wake=True)
+    world.config.life_partner_mode = True
+    world.handle_creator_input("after", skip_wake=True)
+    reopened = initialized(tmp_path)
+    try:
+        tel = reopened.habits.compute_telemetry("primary")
+        assert tel["sample_count"] == 2 and tel["voice_ratio"] == 0
+        assert any(letter["content"] == "private" for letter in reopened.conversation("primary"))
+        assert reopened.step_once()[0]["ok"]
+        assert "private" in reopened.router.complete_with_failover.call_args.kwargs["messages"][0]["text"]
+        dream = {"insights": ["A memory I want to keep."], "creator_profile": {"routines": ["private"]}}
+        reopened.router.complete_with_failover.return_value = (Reply(text=json.dumps(dream)), MODEL)
+        reopened.router.complete_with_failover.side_effect = None
+        assert reopened.dream_being("primary")["consolidated"] == 1
+        assert "creator_profile" not in reopened.router.complete_with_failover.call_args.kwargs["system"]
+        assert not reopened.habits.get_snapshot("primary")["profile"].get("routines")
+        assert reopened.store.query_one("SELECT id FROM memories WHERE kind='dream'")
+    finally:
+        reopened.close()
+
+
+def queue_automatic_prompts(world):
+    world.proactive.trigger_briefing(now_local=MORNING)
+    world.monitors.record_signal(
+        being_id="primary", category="life_checkin", severity="urgent",
+        title="Automatic check-in", summary="Diary prompt", dedup_key="life_checkin",
+    )
+
+
+def test_disabling_life_partner_retires_queued_prompts_without_changing_sleep(world):
+    scheduled = world.get_being()["next_wake_at"]
+    queue_automatic_prompts(world)
+    assert world.get_being()["wake_requested_at"]
+    world.config.life_partner_mode = False
+    assert world.step_once() == []
+    assert world.get_being()["next_wake_at"] == scheduled
+    world.router.complete_with_failover.assert_not_called()
+    world.config.life_partner_mode = True
+    assert not world.monitors.unconsumed_signals("primary")
+    assert world.step_once() == []
+
+
+@pytest.mark.parametrize("source", ["creator", "monitor", "manual", "schedule"])
+def test_disabling_prompts_preserves_independent_wakes(world, source):
+    queue_automatic_prompts(world)
+    world.config.life_partner_mode = False
+    if source == "creator":
+        world.handle_creator_input("Real letter", skip_wake=True)
+        expected = "Real letter"
+    elif source == "monitor":
+        emit(world, 7)
+        expected = "ALERT[7]"
+    elif source == "manual":
+        world.proactive.trigger_briefing(now_local=MORNING, manual=True)
+        expected = "Morning Briefing Context"
+    else:
+        with world.store.tx() as c:
+            c.execute("UPDATE beings SET next_wake_at='2020-01-01T00:00:00+00:00'")
+        expected = "trigger: schedule"
+    assert world.step_once()[0]["ok"]
+    prompt = world.router.complete_with_failover.call_args.kwargs["messages"][0]["text"]
+    assert expected in prompt
+    assert "Automatic check-in" not in prompt
+    assert prompt.count("Morning Briefing Context") == int(source == "manual")

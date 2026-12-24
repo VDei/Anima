@@ -504,18 +504,40 @@ class FederationHub:
         if not clean_text:
             return {"ok": False, "error": "Message text cannot be empty."}
         peer_key = self._canonical_peer_key(peer["name"])
-        # Preview rate limit & thread without committing until HTTP delivery succeeds
-        ok_rl, err_rl = self._check_rate_limit("out", peer_key, commit=False)
-        if not ok_rl:
-            return {"ok": False, "error": err_rl}
         tok = self.world.config.get_federation_token(peer.get("token_env") or "FEDERATION_TOKEN")
         if not tok:
             return {"ok": False, "error": f"Token env '{peer.get('token_env')}' is not set."}
 
         clean_topic = _clean_single_line(topic, 120)
-        tid, turn = self._compute_thread(peer_key, thread_id=thread_id, topic=clean_topic, commit=False)
         being = self.world.get_being(from_being_id)
         from_name = _clean_single_line((being or {}).get("name") or from_being_id, 60)
+        # Reserve both counters across processes. Never hold a SQLite write
+        # transaction over HTTP, including when a peer calls us back.
+        rate_key = f"fed_rl:out:{peer_key}"
+        thread_key = f"fed_thread:{peer_key}"
+        with self.store.tx():
+            ok_rl, err_rl = self._check_rate_limit("out", peer_key)
+            if not ok_rl:
+                return {"ok": False, "error": err_rl}
+            stamps = self.store.kv_get(rate_key, [])
+            stamp = stamps[-1] if stamps else None
+            previous = self.store.kv_get(thread_key)
+            tid, turn = self._advance_thread(peer_key, thread_id=thread_id, topic=clean_topic)
+            reserved = self.store.kv_get(thread_key)
+
+        def release_reservation() -> None:
+            with self.store.tx() as c:
+                current = self.store.kv_get(rate_key, [])
+                if stamp is not None and stamp in current:
+                    current.remove(stamp)
+                    self.store.kv_set(rate_key, current)
+                # A later exchange may already have used the next turn.
+                if self.store.kv_get(thread_key) == reserved:
+                    if previous is None:
+                        c.execute("DELETE FROM kv WHERE key=?", (thread_key,))
+                    else:
+                        self.store.kv_set(thread_key, previous)
+
         payload = {
             "from_instance": self.instance_name(),
             "from_being_id": from_being_id,
@@ -530,7 +552,11 @@ class FederationHub:
         }
         try:
             resp = self._signed_request(f"{peer['url']}/api/federation/inbox", tok, payload=payload, method="POST")
+            if resp.get("ok") is False:
+                release_reservation()
+                return {"ok": False, "error": str(resp.get("error") or "Peer rejected the message.")}
         except urllib.error.HTTPError as exc:
+            release_reservation()
             detail = ""
             try:
                 detail = exc.read(500).decode("utf-8", errors="replace")
@@ -543,13 +569,12 @@ class FederationHub:
                     pass
             return {"ok": False, "error": f"Peer HTTP {exc.code}: {detail or exc.reason}"}
         except Exception as exc:
+            release_reservation()
             return {"ok": False, "error": f"Peer unreachable: {exc}"}
 
         now = utc_now()
         closing_tag = " (closing/FYI)" if not expect_reply else ""
         with self.store.tx() as c:
-            self._check_rate_limit("out", peer_key, commit=True)
-            tid, turn = self._compute_thread(peer_key, thread_id=tid, topic=clean_topic, commit=True)
             c.execute("UPDATE federation_peers SET last_seen_at = ? WHERE id = ?", (now, int(peer["id"])))
             c.execute(
                 "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at) "

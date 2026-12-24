@@ -9,6 +9,7 @@ non-allowlisted inbox mail (bills/account updates), and creator-approved outboun
 from __future__ import annotations
 
 import email
+import email.errors
 import email.header
 import email.policy
 import email.utils
@@ -43,6 +44,14 @@ log = logging.getLogger("anima.email")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
+def _decode_text(payload: bytes, charset: str | None) -> str:
+    try:
+        return payload.decode(charset or "utf-8", errors="replace")
+    except (LookupError, UnicodeError, ValueError):
+        # Legacy mail clients sometimes declare non-codecs such as unknown-8bit.
+        return payload.decode("utf-8", errors="replace")
+
+
 def _decode_header_str(raw: Any) -> str:
     if not raw:
         return ""
@@ -51,7 +60,7 @@ def _decode_header_str(raw: Any) -> str:
         out: list[str] = []
         for chunk, enc in parts:
             if isinstance(chunk, bytes):
-                out.append(chunk.decode(enc or "utf-8", errors="replace"))
+                out.append(_decode_text(chunk, enc))
             else:
                 out.append(str(chunk))
         return "".join(out).strip()
@@ -110,14 +119,14 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
                 continue
             charset = part.get_content_charset() or "utf-8"
             if ctype == "text/plain":
-                plain_parts.append(payload.decode(charset, errors="replace"))
+                plain_parts.append(_decode_text(payload, charset))
             elif ctype == "text/html":
-                html_parts.append(payload.decode(charset, errors="replace"))
+                html_parts.append(_decode_text(payload, charset))
     else:
         payload = msg.get_payload(decode=True) or b""
         ctype = str(msg.get_content_type() or "text/plain").lower()
         charset = msg.get_content_charset() or "utf-8"
-        txt = payload.decode(charset, errors="replace")
+        txt = _decode_text(payload, charset)
         if ctype == "text/html":
             html_parts.append(txt)
         else:
@@ -142,6 +151,15 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
         "body": body[:20_000],
         "attachments": raw_attachments[:8],
     }
+
+
+def _parse_entry(raw: bytes) -> dict[str, Any] | None:
+    try:
+        return _parse_mime_bytes(raw)
+    except (email.errors.MessageError, LookupError, ValueError, TypeError, RecursionError) as exc:
+        # Only skip structural MIME failures. Fetch and storage errors must retry.
+        log.warning("Skipping malformed message %s (%s)", hashlib.sha256(raw).hexdigest()[:12], type(exc).__name__)
+        return None
 
 
 class EmailChannel:
@@ -354,7 +372,9 @@ class EmailChannel:
         raws = self._fetch_raw_messages(max_fetch=limit, only_unseen_imap=False)
         out: list[dict[str, Any]] = []
         for raw in raws:
-            parsed = _parse_mime_bytes(raw)
+            parsed = _parse_entry(raw)
+            if parsed is None:
+                continue
             triage = classify_email_triage(parsed["subject"], parsed["from_raw"], parsed["body"])
             out.append({
                 "message_id": parsed["message_id"],
@@ -453,7 +473,11 @@ class EmailChannel:
         urgent_wakes = 0
 
         for raw, fkey in entries:
-            parsed = _parse_mime_bytes(raw)
+            parsed = _parse_entry(raw)
+            if parsed is None:
+                if fkey:
+                    self.world.store.kv_set(fkey, True)
+                continue
             msg_id = parsed["message_id"]
             seen_k = self._seen_key(msg_id)
             if self.world.store.kv_get(seen_k, False):
@@ -466,7 +490,10 @@ class EmailChannel:
             is_creator_sender = bool(allowlist and parsed.get("single_sender") and sender_addr in allowlist)
 
             if cfg.email_channel_enabled and is_creator_sender:
-                saved_atts, doc_notes = self._ingest_attachments(being_id, uid_hash, parsed["attachments"])
+                # There is one shared creator inbox. A monitor's owner only
+                # selects the recipient of non-creator triage signals.
+                recipient = "primary"
+                saved_atts, doc_notes = self._ingest_attachments(recipient, uid_hash, parsed["attachments"])
                 header_line = f"[Email from {parsed['from_raw']}] Subject: {parsed['subject']}"
                 body_wrapped = wrap_untrusted_external(f"email:{sender_addr}", parsed["body"][:8000])
                 full_text = header_line + "\n" + body_wrapped
@@ -475,7 +502,7 @@ class EmailChannel:
                 # Commit dedup markers with the durable creator message and wake request.
                 delivered = self.world.handle_creator_input(
                     full_text,
-                    being_id=being_id,
+                    being_id=recipient,
                     channel="email",
                     attachments=saved_atts,
                     wake_async=wake_async,

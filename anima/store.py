@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS episodes (
     summary TEXT,
     mood TEXT,
     intention TEXT,
+    habit_eligible INTEGER NOT NULL DEFAULT 1,
     consolidated INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_episodes_being ON episodes(being_id, id DESC);
@@ -222,6 +223,8 @@ CREATE TABLE IF NOT EXISTS messages (
     episode_id INTEGER,
     created_at TEXT NOT NULL,
     read_at TEXT,
+    read_episode_id INTEGER,
+    habit_eligible INTEGER NOT NULL DEFAULT 1,
     delivered_telegram INTEGER NOT NULL DEFAULT 0,
     want_voice INTEGER NOT NULL DEFAULT 0,
     attachments TEXT NOT NULL DEFAULT '[]',      -- JSON list of {"path", "mime_type", "kind"}
@@ -516,6 +519,14 @@ class Store:
             if "fallback_model" not in cols:
                 self.conn.execute("ALTER TABLE beings ADD COLUMN fallback_model TEXT NOT NULL DEFAULT ''")
             mcols = {row["name"] for row in self.conn.execute("PRAGMA table_info(messages)").fetchall()}
+            if "read_episode_id" not in mcols:
+                self.conn.execute("ALTER TABLE messages ADD COLUMN read_episode_id INTEGER")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_read_episode ON messages(read_episode_id)")
+            if "habit_eligible" not in mcols:
+                self.conn.execute("ALTER TABLE messages ADD COLUMN habit_eligible INTEGER NOT NULL DEFAULT 1")
+            ecols = {row["name"] for row in self.conn.execute("PRAGMA table_info(episodes)")}
+            if "habit_eligible" not in ecols:
+                self.conn.execute("ALTER TABLE episodes ADD COLUMN habit_eligible INTEGER NOT NULL DEFAULT 1")
             if "want_voice" not in mcols:
                 self.conn.execute("ALTER TABLE messages ADD COLUMN want_voice INTEGER NOT NULL DEFAULT 0")
             if "attachments" not in mcols:

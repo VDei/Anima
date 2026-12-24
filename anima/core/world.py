@@ -489,8 +489,8 @@ class World:
                     duplicate_id = int(dup["id"])
             if duplicate_id is None:
                 cur = c.execute(
-                    "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at, attachments, telegram_update_id) "
-                    "VALUES ('creator', 'creator', 'being', ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at, attachments, telegram_update_id, habit_eligible) "
+                    "VALUES ('creator', 'creator', 'being', ?, ?, ?, ?, ?, ?, ?)",
                     (
                         bid,
                         cleaned,
@@ -498,6 +498,7 @@ class World:
                         now,
                         json.dumps(atts, ensure_ascii=False),
                         int(telegram_update_id) if telegram_update_id is not None else None,
+                        int(self.config.life_partner_mode),
                     ),
                 )
                 msg_id = int(cur.lastrowid)
@@ -547,6 +548,13 @@ class World:
 
     # ---- Waking, Dreaming, LoRA Export ----
 
+    def task_lock(self, task_id: int) -> _HomeLock:
+        return _HomeLock(self.config.home / f".task-{task_id}.lock")
+
+    @property
+    def daemon_running(self) -> bool:
+        return self._daemon_started
+
     def _lock_for(self, being_id: str) -> _HomeLock:
         with self._lock_guard:
             if being_id not in self._wake_locks:
@@ -562,6 +570,7 @@ class World:
         if not lock.acquire():
             return {"ok": True, "skipped": "already_awake", "being_id": being_id}
         try:
+            self.monitors.dismiss_disabled_prompts()
             res = run_episode(
                 store=self.store,
                 memory=self.memory,
@@ -788,6 +797,7 @@ class World:
 
     def step_once(self) -> list[dict[str, Any]]:
         """Run sleep-active monitors/email/proactive checks and wake any due beings."""
+        self.monitors.dismiss_disabled_prompts()
         if self.is_paused():
             return []
 

@@ -1317,7 +1317,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     mode=str(args.get("mode") or "research"),
                     parent_episode_id=ctx.episode_id,
                     notify_when_done=_parse_bool(args.get("notify_when_done"), default=False),
-                    run_async=True,
+                    # Short-lived CLI commands close their World after the wake.
+                    run_async=ctx.subagents.world.daemon_running,
                 )
                 return json.dumps(res, ensure_ascii=False)
             if act == "list":

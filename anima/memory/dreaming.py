@@ -54,7 +54,7 @@ def consolidate_sleep(
     """
     being_id = being_row["id"]
     episodes = store.query(
-        "SELECT id, trigger, started_at, ended_at, summary, mood, intention, messages "
+        "SELECT id, trigger, started_at, ended_at, summary, mood, intention, messages, habit_eligible "
         "FROM episodes WHERE being_id = ? AND status = 'done' AND consolidated = 0 AND trigger != 'dream' "
         "ORDER BY id ASC LIMIT ?",
         (being_id, max_episodes),
@@ -62,6 +62,9 @@ def consolidate_sleep(
     if not episodes:
         return {"consolidated": 0, "insights": [], "focus_threads": []}
 
+    # DREAM still consolidates autobiographical memories. Do not infer a
+    # creator profile from a digest that includes opted-out conversation.
+    life_partner_mode = life_partner_mode and all(ep["habit_eligible"] for ep in episodes)
     identity = json.loads(being_row["identity"])
     state = json.loads(being_row["state"])
 

@@ -665,8 +665,8 @@ class TelegramBridge:
 
         # Also alert the creator in Telegram for any pending Human-in-the-Loop approvals
         try:
-            pending_apps = self.world.approvals.list(status="pending", limit=5)
-            for app in reversed(pending_apps):
+            pending_apps = self.world.approvals.list(status="pending", limit=5, awaiting_telegram=True)
+            for app in pending_apps:
                 aid = int(app["id"])
                 notified_k = f"tg_approval_notified:{aid}"
                 if self.world.store.kv_get(notified_k, False):

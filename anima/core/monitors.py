@@ -84,6 +84,40 @@ class MonitorEngine:
 
     # ---- Life Signals ----
 
+    @staticmethod
+    def _automatic_prompt(category: str, detail: dict[str, Any]) -> bool:
+        return category == "life_checkin" or (category == "briefing" and not detail.get("manual"))
+
+    def dismiss_disabled_prompts(self) -> None:
+        """Retire queued automatic prompts without disrupting live or scheduled episodes."""
+        if self.world.config.life_partner_mode:
+            return
+        rows = self.store.query(
+            "SELECT id, being_id, category, detail FROM life_signals "
+            "WHERE consumed_at IS NULL AND episode_id IS NULL AND category IN ('briefing','life_checkin')"
+        )
+        pending = [row for row in rows if self._automatic_prompt(row["category"], json.loads(row["detail"]))]
+        if not pending:
+            return
+        now = utc_now()
+        with self.store.tx() as c:
+            affected = set()
+            for row in pending:
+                changed = c.execute(
+                    "UPDATE life_signals SET consumed_at=? WHERE id=? AND consumed_at IS NULL AND episode_id IS NULL",
+                    (now, row["id"]),
+                )
+                if changed.rowcount:
+                    affected.add(row["being_id"])
+            for bid in affected:
+                c.execute(
+                    "UPDATE beings SET wake_requested_at=NULL WHERE id=? "
+                    "AND NOT EXISTS (SELECT 1 FROM messages WHERE recipient_type='being' AND recipient_id=? AND read_at IS NULL) "
+                    "AND NOT EXISTS (SELECT 1 FROM life_signals WHERE being_id=? AND severity='urgent' AND consumed_at IS NULL) "
+                    "AND NOT EXISTS (SELECT 1 FROM episodes WHERE being_id=? AND status='running')",
+                    (bid, bid, bid, bid),
+                )
+
     def record_signal(
         self,
         *,
@@ -107,6 +141,8 @@ class MonitorEngine:
         clean_title = str(title or "").replace("\r", " ").replace("\n", " ").strip()[:200]
         woke = False
         with self.store.tx() as c:
+            if not self.world.config.life_partner_mode and self._automatic_prompt(category, detail or {}):
+                return {"created": False, "deduped": False, "skipped": "disabled", "woke_being": False}
             if dedup_key:
                 cutoff = (now_dt - timedelta(minutes=max(1, int(cooldown_minutes)))).isoformat(timespec="seconds")
                 dup = self.store.query_one(
@@ -293,8 +329,11 @@ class MonitorEngine:
             elif kind == "calendar":
                 emitted, new_state = self._check_calendar(bid, cfg, cooldown, now_dt)
             elif kind == "email_triage":
-                res = self.world.email_channel.poll_once(being_id=bid, wake_async=False, defer_wake=True)
-                new_state = {"last_poll": res, "checked_at": now}
+                if self.world.config.email_triage_enabled:
+                    res = self.world.email_channel.poll_once(being_id=bid, wake_async=False, defer_wake=True)
+                    new_state = {"last_poll": res, "checked_at": now}
+                else:
+                    new_state = {"skipped": "triage_disabled"}
             elif kind == "system_metric":
                 emitted, new_state = self._check_system_metric(bid, monitor["name"], cfg, cooldown)
         except Exception as exc:
@@ -435,7 +474,7 @@ class MonitorEngine:
         urgent_prep_mins = int(cfg.get("urgent_prep_minutes") or 25)
         warnings: list[str] = []
         events = self.world.connectors.fetch_calendar_events(hours_ahead=hours_ahead, now_utc=now_dt, warnings=warnings)
-        conflicts = detect_calendar_conflicts(events)
+        conflicts = detect_calendar_conflicts(events, now_utc=now_dt)
         upcoming = upcoming_meeting_prep(events, now_utc=now_dt, within_minutes=prep_mins)
 
         display_tz = self.world.config.get_timezone()

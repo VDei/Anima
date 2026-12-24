@@ -52,7 +52,7 @@ class HabitTracker:
             return {}
         rows = self.store.query(
             "SELECT content, channel, created_at FROM messages "
-            "WHERE sender_type = 'creator' AND recipient_type = 'being' AND recipient_id = ? "
+            "WHERE sender_type = 'creator' AND recipient_type = 'being' AND recipient_id = ? AND habit_eligible = 1 "
             "ORDER BY id DESC LIMIT ?",
             (being_id, sample_limit),
         )

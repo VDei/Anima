@@ -98,7 +98,7 @@ def _unescape_ics(val: str) -> str:
 def _parse_ics_dt(raw_val: str, params: str = "", default_tz: Any = None) -> tuple[datetime | None, bool, Any]:
     """Return (aware_utc_datetime, is_all_day, event_tz), honoring TZID=... via stdlib zoneinfo."""
     v = raw_val.strip()
-    is_date = "VALUE=DATE" in params.upper() or (len(v) == 8 and v.isdigit())
+    is_date = any(p.strip().upper() == "VALUE=DATE" for p in params.split(";")) or (len(v) == 8 and v.isdigit())
     tz = default_tz or datetime.now().astimezone().tzinfo or timezone.utc
     tz_m = re.search(r"TZID=([^;:]+)", params, re.IGNORECASE)
     if tz_m:
@@ -204,6 +204,8 @@ def parse_ics_events(
 ) -> list[dict[str, Any]]:
     """Parse RFC 5545 VEVENT blocks into normalized UTC event dicts (with DST-safe DAILY/WEEKLY RRULE expansion)."""
     events: list[dict[str, Any]] = []
+    overrides: set[tuple[str, datetime]] = set()
+    replacements: list[dict[str, Any]] = []
     cur: dict[str, Any] | None = None
     in_valarm = 0
     for line in _unfold_ics_lines(ics_text):
@@ -222,6 +224,10 @@ def parse_ics_events(
             continue
         if u == "END:VEVENT":
             in_valarm = 0
+            if cur and cur.get("uid") and cur.get("recurrence_id"):
+                # An exception replaces its original slot even if cancelled,
+                # missing DTSTART, or moved outside the requested window.
+                overrides.add((cur["uid"], cur["recurrence_id"]))
             if cur and cur.get("start_dt"):
                 start_dt: datetime = cur["start_dt"]
                 end_dt: datetime | None = cur.get("end_dt")
@@ -271,7 +277,10 @@ def parse_ics_events(
                     ev["end"] = oe_dt.isoformat(timespec="seconds")
                     ev["_start_dt"] = os_dt
                     ev["_end_dt"] = oe_dt
-                    events.append(ev)
+                    if cur.get("recurrence_id"):
+                        replacements.append(ev)
+                    else:
+                        events.append(ev)
             elif cur and cur.get("status") != "CANCELLED" and warnings is not None:
                 warnings.append("Calendar entry has no valid start time.")
             cur = None
@@ -294,6 +303,12 @@ def parse_ics_events(
             cur["location"] = _unescape_ics(val)
         elif prop == "STATUS":
             cur["status"] = val.strip().upper()
+        elif prop == "RECURRENCE-ID":
+            original, _, _ = _parse_ics_dt(val, params, default_tz=default_tz)
+            if original:
+                cur["recurrence_id"] = original
+            elif warnings is not None:
+                warnings.append("Invalid calendar recurrence identifier.")
         elif prop == "EXDATE":
             cur.setdefault("exdates", []).extend((v.strip(), params) for v in val.split(","))
         elif prop == "RRULE":
@@ -317,11 +332,16 @@ def parse_ics_events(
         elif prop == "DURATION":
             cur["duration_raw"] = val.strip()
 
+    if overrides:
+        events = [e for e in events if (e["uid"], e["_start_dt"]) not in overrides]
+    events.extend(replacements)
     events.sort(key=lambda e: e["start"])
     return events
 
 
-def detect_calendar_conflicts(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def detect_calendar_conflicts(
+    events: list[dict[str, Any]], *, now_utc: datetime | None = None,
+) -> list[dict[str, Any]]:
     """Detect overlapping timed, non-cancelled events."""
     timed = [
         e for e in events
@@ -339,6 +359,8 @@ def detect_calendar_conflicts(events: list[dict[str, Any]]) -> list[dict[str, An
                 break
             b_end = b.get("_end_dt") or datetime.fromisoformat(b["end"])
             overlap_end = min(a_end, b_end)
+            if now_utc is not None and overlap_end <= now_utc:
+                continue
             overlap_mins = int((overlap_end - b_start).total_seconds() // 60)
             if overlap_mins > 0:
                 conflicts.append({
@@ -549,7 +571,7 @@ class ConnectorManager:
     ) -> dict[str, Any]:
         warnings: list[str] = []
         events = self.fetch_calendar_events(hours_ahead=hours_ahead, now_utc=now_utc, warnings=warnings)
-        conflicts = detect_calendar_conflicts(events)
+        conflicts = detect_calendar_conflicts(events, now_utc=now_utc or datetime.now(timezone.utc))
         prep = upcoming_meeting_prep(events, now_utc=now_utc, within_minutes=120)
         display_tz = self.config.get_timezone()
 

@@ -71,12 +71,22 @@ class SubagentRunner:
         Must only be called by World.start_daemon(), never by short-lived CLI commands.
         """
         with self.store.tx() as c:
-            cur = c.execute(
-                "UPDATE background_tasks SET status = 'interrupted', error = 'Interrupted by process restart', ended_at = ? "
-                "WHERE status IN ('queued', 'running')",
-                (utc_now(),),
-            )
-            return int(cur.rowcount or 0)
+            rows = c.execute("SELECT id FROM background_tasks WHERE status IN ('queued','running')").fetchall()
+            recovered = 0
+            for row in rows:
+                lock = self.world.task_lock(row["id"])
+                if not lock.acquire():
+                    continue  # Another process still owns this task.
+                try:
+                    c.execute(
+                        "UPDATE background_tasks SET status='interrupted', error='Interrupted by process restart', "
+                        "ended_at=? WHERE id=?", (utc_now(), row["id"]),
+                    )
+                    recovered += 1
+                finally:
+                    lock.release()
+                    lock.path.unlink(missing_ok=True)
+            return recovered
 
     def active_count(self) -> int:
         with self._guard:
@@ -121,7 +131,15 @@ class SubagentRunner:
                     (being_id, parent_episode_id, clean_goal, clean_mode, step_limit, 1 if notify_when_done else 0, now),
                 )
                 task_id = int(cur.lastrowid)
+                # Own the task before its queued row becomes visible to recovery.
+                lock = self.world.task_lock(task_id)
+                if not lock.acquire():
+                    raise RuntimeError(f"Background task #{task_id} is already owned.")
             self._cancel_events[task_id] = cancel_ev
+
+        def release_lock() -> None:
+            lock.release()
+            lock.path.unlink(missing_ok=True)
 
         def run() -> dict[str, Any]:
             try:
@@ -131,6 +149,7 @@ class SubagentRunner:
                 )
             finally:
                 self._release(task_id)
+                release_lock()
 
         try:
             self.world.publish(
@@ -142,12 +161,14 @@ class SubagentRunner:
                 with self._guard:
                     if cancel_ev.is_set():
                         self._cancel_events.pop(task_id, None)
+                        release_lock()
                         return {"ok": False, "id": task_id, "status": "cancelled"}
                     self._threads[task_id] = th
                     th.start()
                 return {"ok": True, "id": task_id, "status": "queued", "max_steps": step_limit}
         except BaseException as exc:
             self._release(task_id)
+            release_lock()
             with self.store.tx() as c:
                 c.execute(
                     "UPDATE background_tasks SET status='failed', ended_at=?, error=? WHERE id=? AND status='queued'",
