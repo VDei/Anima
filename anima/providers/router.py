@@ -75,6 +75,7 @@ class ModelRouter:
         self._state_lock = threading.RLock()
         self._tls = threading.local()
         self._resolved_urls: dict[str, str] = {}
+        self._resolved_for: dict[str, tuple[Any, ...]] = {}  # configured URLs the resolved one was picked from
         self._cooldowns: dict[str, float] = {}   # model_spec -> monotonic timestamp until retry
 
     @property
@@ -249,6 +250,10 @@ class ModelRouter:
         spec = parse_model_spec(model_spec)
         settings = self.config.provider_settings(spec.provider)
         kind = str(settings.get("kind") or "openai")
+        configured_urls = (settings.get("base_url"), *(settings.get("fallback_urls") or ()))
+        if self._resolved_for.get(spec.provider) != configured_urls:  # a new API key must not go to the old host
+            self._resolved_urls.pop(spec.provider, None)
+            self._resolved_for[spec.provider] = configured_urls
         base_url = self._resolve_base_url(spec.provider, settings)
         if settings.get("local") and base_url and not _tcp_reachable(base_url, timeout=1.5):
             raise ProviderError(
@@ -361,6 +366,7 @@ class ModelRouter:
                     else:
                         rows = list_openai_compat_models(url, api_key=api_key, timeout=probe_timeout, local=True)
                     self._resolved_urls[name] = url
+                    self._resolved_for[name] = tuple(urls)
                     if rows:
                         loaded_row = next((r for r in rows if r.get("loaded") is True), None)
                         active_row = loaded_row or (rows[0] if not any(r.get("loaded") is False for r in rows) else None)

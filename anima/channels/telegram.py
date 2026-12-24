@@ -3,17 +3,21 @@
 Hardened against:
 - API key / bot-token leakage via HTTP redirects (strict _NoRedirectHandler)
 - Outbound queue wedging on permanent per-message errors (falls back voice->text, skips after 3 permanent 4xx)
-- Lost or duplicate incoming messages (atomic message insert + telegram_offset advance + update_id dedup)
+- Lost or duplicate incoming messages (atomic message insert + telegram_offset advance + update_id dedup, one offset per bot)
+- Inbound queue wedging on a bad update (retries transient errors, then gives up on it and tells the creator)
 - Auto-pairing race conditions & group-chat hijacking (serialized via Config.locked(), private chats only)
 """
 
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import logging
 import os
+import re
 import shutil
+import sqlite3
 import ssl
 import subprocess
 import tempfile
@@ -21,6 +25,7 @@ import threading
 import urllib.error
 import urllib.request
 from contextvars import ContextVar
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +43,7 @@ from ..tools.documents import (
     wrap_untrusted_document,
     write_private_bytes,
 )
+from ..tools.web import redact_all_secrets
 
 log = logging.getLogger("anima.telegram")
 
@@ -45,6 +51,8 @@ GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 GEMINI_STT_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
 OPENAI_STT_URL = "https://api.openai.com/v1/audio/transcriptions"
 _MAX_PERMANENT_DELIVERY_FAILURES = 3
+_MAX_UPDATE_ATTEMPTS = 3
+_ATTACHMENTS = {"photo": "photo", "voice": "voice message", "animation": "GIF", "document": "file"}
 MAX_INCOMING_AUDIO_BYTES = 20 * 1024 * 1024  # Telegram Bot API getFile download limit (20 MB)
 MAX_THUMB_BYTES = 1 * 1024 * 1024
 _STATIC_IMAGE_MIMES = frozenset({"image/jpeg", "image/jpg", "image/png", "image/webp"})
@@ -70,6 +78,15 @@ def _secure_opener(url: str) -> urllib.request.OpenerDirector:
     if url.startswith("https://"):
         handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
     return urllib.request.build_opener(*handlers)
+
+
+def _is_permanent(exc: Exception) -> bool:
+    """True if handling the same update again is bound to fail the same way."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return 400 <= exc.code < 500 and exc.code not in (408, 429)
+    if isinstance(exc, json.JSONDecodeError):
+        return False  # a garbled answer from Telegram, not a malformed update
+    return isinstance(exc, (ValueError, LookupError, TypeError, AttributeError))
 
 
 class TelegramBridge:
@@ -353,9 +370,12 @@ class TelegramBridge:
         url = f"{self.api_base}/file/bot{token}/{fpath}"
         with _secure_opener(url).open(url, timeout=30.0) as resp:
             raw = resp.read(max_bytes + 1)
+            missing = resp.length
         if len(raw) > max_bytes:
             self._last_stt_reason = "oversized_audio"
             raise ValueError(f"Incoming file exceeds {max_bytes} byte limit")
+        if missing:  # read(n) does not report a download cut off half way
+            raise http.client.IncompleteRead(raw, missing)
         return raw
 
     def _transcribe_multipart_whisper(self, url: str, api_key: str, model: str, ogg_bytes: bytes) -> str:
@@ -727,12 +747,120 @@ class TelegramBridge:
     def poll_once(self) -> int:
         if not self.enabled:
             return 0
-        offset = int(self.world.store.kv_get("telegram_offset", 0) or 0)
+        offset, done = self._update_offset()
         data = self._call(
             "getUpdates", {"offset": offset, "timeout": 10, "allowed_updates": ["message", "message_reaction"]},
             timeout=20.0,
         )
         updates = data.get("result") or []
+        if updates and int(updates[-1]["update_id"]) < offset - 10:  # Telegram has ignored it, see _update_offset
+            self.world.store.kv_set("telegram_offset", 0)
+        handled = 0
+        for upd in updates:
+            uid = int(upd.get("update_id") or 0)
+            if done - 100 <= uid < done:  # from the last batch, 100 at most, that Telegram has not been told about
+                self._advance_offset(done)  # over all of them at once, or an error in between would repeat the rest
+                continue
+            try:
+                self.world.config.refresh()  # e.g. `anima telegram --chat-id` while this poll was waiting
+                handled += self._handle_updates([upd])
+            except Exception as exc:
+                self._give_up_on_update(upd, exc)
+        return handled
+
+    def _update_offset(self) -> tuple[int, int]:
+        """Where to go on reading, as (offset, done).
+
+        Every bot counts its own updates, and after a quiet week the count starts again at a random number. An offset
+        from another count must not be used: if it lies in the future, Telegram ignores it and returns the same updates
+        at every poll, so that commands are carried out again and again. In doubt the offset is 0, which means whatever
+        is waiting; what lies just below `done` has been handled before.
+        """
+        store = self.world.store
+        bot = self.world.config.get_telegram_token().rpartition(":")[0]
+        known = store.kv_get("telegram_offset_bot")
+        if known is None:
+            store.kv_set("telegram_offset_bot", bot)
+            known = bot
+        row = store.query_one("SELECT updated_at FROM kv WHERE key = 'telegram_offset'")
+        since = row["updated_at"] if row else ""
+        # Updates wait for 24 hours only: after two days without any, there is nothing left that an offset could confirm.
+        two_days_ago = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat(timespec="seconds")
+        if known != bot or (since and since < two_days_ago):
+            with store.tx() as c:  # put the offset aside under the bot it belongs to
+                c.execute("UPDATE OR REPLACE kv SET key = ? WHERE key = 'telegram_offset'", (f"telegram_offset:{known}",))
+                c.execute("UPDATE kv SET value = ? WHERE key = 'telegram_offset_bot'", (json.dumps(bot),))
+                # A new letter may get a number that an old one had, and is no duplicate then.
+                c.execute(
+                    "UPDATE messages SET telegram_update_id = NULL WHERE telegram_update_id IS NOT NULL AND created_at <= ?",
+                    (since,),
+                )
+        offset = int(store.kv_get("telegram_offset", 0) or 0)
+        return offset, 0 if offset else int(store.kv_get(f"telegram_offset:{bot}", 0) or 0)
+
+    def _give_up_on_update(self, upd: dict[str, Any], exc: Exception) -> None:
+        """Get an update that cannot be handled out of the way of those behind it, e.g. `/revoke_computer`.
+
+        Raises `exc` again while another attempt may help; the update then stays in Telegram's queue.
+        After that a letter arrives without its attachment, anything else is skipped, and the creator is told.
+        """
+        store = self.world.store
+        uid = int(upd.get("update_id") or 0)
+        error = self._error_text(exc)
+        if int(store.kv_get("telegram_offset", 0) or 0) > uid:
+            log.warning("Telegram update %s was handled, but the reply was not sent: %s", uid, error)
+            return
+        failed_uid, attempts = store.kv_get("telegram_failed_update") or (0, 0)
+        attempts = attempts + 1 if failed_uid == uid else 1
+        # Raises, and so does not count, while the database is locked: that is not the fault of this update.
+        store.kv_set("telegram_failed_update", [uid, attempts])
+        # A file that Telegram itself cannot get at for a moment is a 400, too.
+        if attempts < _MAX_UPDATE_ATTEMPTS and (not _is_permanent(exc) or "temporarily unavailable" in error):
+            log.warning("Telegram update %s failed (attempt %s/%s): %s", uid, attempts, _MAX_UPDATE_ATTEMPTS, error)
+            raise exc
+
+        log.warning("Giving up on Telegram update %s: %s", uid, error)
+        missing = self._deliver_without_attachment(upd, error)
+        self._advance_offset(uid + 1)
+        chat = (upd.get("message") or upd.get("message_reaction") or {}).get("chat") or {}
+        paired_chat = str(self.world.config.telegram_chat_id or "").strip()
+        if paired_chat and str(chat.get("id") or "") == paired_chat:
+            what = f"The {missing} you sent could not be received" if missing else "Your message could not be processed and was skipped"
+            try:
+                self._send_notice(paired_chat, f"⚠️ {what}: {error}")
+            except Exception as note_exc:
+                log.warning("Could not tell the creator about it: %s", type(note_exc).__name__)
+
+    def _error_text(self, exc: Exception) -> str:
+        text = f"{type(exc).__name__}: {exc}"
+        if isinstance(exc, urllib.error.HTTPError):
+            try:
+                text = f"HTTP {exc.code}: {json.loads(exc.read(2000))['description']}"
+            except Exception:
+                text = f"HTTP {exc.code}: {exc.reason}"
+        return redact_all_secrets(text, self.world.config.get_telegram_token())[:300]
+
+    def _deliver_without_attachment(self, upd: dict[str, Any], error: str) -> str:
+        """Deliver the text of a message whose attachment cannot be had; returns what is missing, or "" if nothing went."""
+        msg = upd.get("message") or {}
+        kind = next((label for key, label in _ATTACHMENTS.items() if msg.get(key)), "")
+        if not kind:
+            return ""
+        text = str(msg.get("text") or msg.get("caption") or "").strip()
+        if not re.match(r"(@\s*\S+\s+)?/", text):  # nothing may be added to a command
+            text = f"{text}\n\n[Creator sent a {kind}, but it could not be received: {error}]".strip()
+        rest = {k: v for k, v in msg.items() if k not in _ATTACHMENTS}
+        try:
+            self._handle_updates([{**upd, "message": {**rest, "text": text}}])
+        except sqlite3.OperationalError:
+            raise  # nothing can be stored right now, so wait instead of losing it
+        except Exception as exc:
+            log.warning("Telegram update %s failed without its %s, too: %s", upd.get("update_id"), kind, type(exc).__name__)
+            if int(self.world.store.kv_get("telegram_offset", 0) or 0) <= int(upd["update_id"]):
+                return ""  # else it was handled, and only the reply was not sent
+        return kind
+
+    def _handle_updates(self, updates: list[dict[str, Any]]) -> int:
         handled = 0
 
         for upd in updates:
@@ -1042,20 +1170,22 @@ class TelegramBridge:
         return handled
 
     def start(self) -> None:
-        if not self.enabled or (self._thread and self._thread.is_alive()):
+        if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
 
         def _loop() -> None:
             while not self._stop.is_set():
+                pause = 4.0  # after an error, or without a token: one may still be set later
                 try:
+                    self.world.config.refresh()  # the heartbeat may be busy with a waking for minutes
                     self.deliver_pending()
                     self.poll_once()
+                    if self.enabled:
+                        pause = 1.0
                 except Exception as exc:
                     log.debug("Telegram poll error: %s", exc)
-                    self._stop.wait(4.0)
-                else:
-                    self._stop.wait(1.0)
+                self._stop.wait(pause)
 
         self._thread = threading.Thread(target=_loop, name="anima-telegram", daemon=True)
         self._thread.start()

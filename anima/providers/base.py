@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import ssl
@@ -167,7 +168,6 @@ def http_json(
         req_headers["Content-Type"] = "application/json"
     if headers:
         req_headers.update(headers)
-    req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
 
     handlers: list[Any] = [_NoRedirectHandler()]
     if bypass_proxy:
@@ -178,6 +178,7 @@ def http_json(
     opener = urllib.request.build_opener(*handlers)
 
     try:
+        req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
         with opener.open(req, timeout=timeout) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as exc:
@@ -196,8 +197,10 @@ def http_json(
         raise ProviderError(f"Connection failed ({url}): {exc.reason}", retryable=True) from None
     except TimeoutError:
         raise ProviderError(f"Request timed out ({url})", retryable=True) from None
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:  # HTTPException: e.g. a reply cut off mid-body
         raise ProviderError(f"Network error ({url}): {exc}", retryable=True) from None
+    except ValueError as exc:  # e.g. "Invalid header value b'Bearer sk-...\\r'": do not repeat it, it quotes the API key
+        raise ProviderError(f"Cannot send a request to {url} ({type(exc).__name__}): check the URL and the API key") from None
 
     try:
         data = json.loads(raw.decode("utf-8", errors="replace"))

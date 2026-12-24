@@ -523,6 +523,7 @@ def available_tools(config: Any) -> list[dict[str, Any]]:
 
 
 def execute_tool(ctx: ToolContext, name: str, args: dict[str, Any]) -> str:
+    ctx.config.refresh()  # `anima server-mode off` must also reach a waking that is already under way
     result = _execute_tool_inner(ctx, name, args)
     if (
         isinstance(result, str)

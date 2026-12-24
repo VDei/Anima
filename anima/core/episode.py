@@ -191,6 +191,21 @@ def _model_candidates(being: dict[str, Any], config: Config, trigger: str) -> li
     return [m for m in dict.fromkeys(ordered) if m]
 
 
+def _goes_on_later(store: Store, episode_id: int, resume: dict[str, Any]) -> bool:
+    """True if a conversation that broke down should be resumed: once for every step that was saved.
+
+    The letters and signals she has read by then exist only in this conversation, so ending it would lose them.
+    """
+    with store.tx() as c:
+        saved = c.execute("SELECT steps, resume_state FROM episodes WHERE id = ?", (episode_id,)).fetchone()
+        resume = json.loads(saved["resume_state"]) or resume
+        if not saved["steps"] or resume.get("broke_at") == saved["steps"]:
+            return False
+        resume = {**resume, "broke_at": saved["steps"]}
+        c.execute("UPDATE episodes SET resume_state = ? WHERE id = ?", (json.dumps(resume), episode_id))
+        return True
+
+
 def run_episode(
     *,
     store: Store,
@@ -267,8 +282,8 @@ def run_episode(
             if respect_pause and store.kv_get("paused", False):
                 return {"ok": True, "skipped": "paused", "being_id": being_id}
             c.execute(
-                "UPDATE beings SET status = 'awake', wake_requested_at = ? WHERE id = ?",
-                (_follow_up_wake(c, being_id, now), being_id),
+                "UPDATE beings SET status = 'awake', last_wake_at = ?, wake_requested_at = ? WHERE id = ?",
+                (now, _follow_up_wake(c, being_id, now), being_id),
             )
     else:
         if not state.get("birth_done"):
@@ -489,9 +504,6 @@ def run_episode(
         on_event=on_event,
     )
 
-    soft_limit = max(2, int(config.max_steps_per_wake))
-    wrapup_bonus = max(0, int(getattr(config, "wrapup_steps_per_wake", 10)))
-    max_steps = soft_limit + wrapup_bonus
     wrapup_notified = False
     nudge_step = resume.get("offer_step")
     ctx.messaged_creator = resume.get("messaged", False)
@@ -504,6 +516,9 @@ def run_episode(
             log.debug("Habit hint unavailable", exc_info=True)
 
     try:
+        soft_limit = max(2, int(config.max_steps_per_wake))
+        wrapup_bonus = max(0, int(getattr(config, "wrapup_steps_per_wake", 10)))
+        max_steps = soft_limit + wrapup_bonus
         while steps < max_steps:
             # Refresh current models in case user switched them live
             cur_being = store.query_one("SELECT model, background_model, fallback_model FROM beings WHERE id = ?", (being_id,))
@@ -724,38 +739,23 @@ def run_episode(
                 (next_wake, json.dumps(latest_state, ensure_ascii=False), being_id),
             )
 
-        store.log_event(
-            "episode_done",
-            {"episode_id": episode_id, "steps": steps, "mood": mood, "next_wake_at": next_wake},
-            being_id=being_id,
-        )
-        if on_event:
-            on_event("episode_done", {
-                "being_id": being_id,
-                "episode_id": episode_id,
-                "steps": steps,
-                "summary": summary,
-                "mood": mood,
-                "next_wake_at": next_wake,
-            })
-        return {
-            "ok": True,
-            "episode_id": episode_id,
-            "being_id": being_id,
-            "steps": steps,
-            "summary": summary,
-            "mood": mood,
-            "next_wake_at": next_wake,
-            "messaged_creator": ctx.messaged_creator,
-        }
-
-    except ProviderError as exc:
+    except Exception as exc:
+        # She must not stay marked awake. If saving that fails too, World.wake_being takes over,
+        # and also if the conversation is to be resumed after the rest that it gives her.
+        if not isinstance(exc, ProviderError) and _goes_on_later(store, episode_id, resume):
+            raise
+        if isinstance(exc, ProviderError):
+            error, summary = str(exc), f"Provider error: {exc}"
+        else:
+            log.exception("Episode #%s of %s failed", episode_id, being_id)
+            error = redact_all_secrets(f"{type(exc).__name__}: {exc}")
+            summary = f"Unexpected error: {error}"
         ended = utc_now()
         retry_at = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(timespec="seconds")
         with store.tx() as c:
             c.execute(
                 "UPDATE episodes SET status = 'failed', ended_at = ?, summary = ? WHERE id = ?",
-                (ended, f"Provider error: {exc}", episode_id),
+                (ended, summary, episode_id),
             )
             # Preserve arrivals that were not in the prompt without letting
             # restored inbox rows bypass provider backoff. The episode link
@@ -765,11 +765,10 @@ def run_episode(
                 "UPDATE messages SET read_at=NULL, read_episode_id=NULL WHERE read_episode_id=?",
                 (episode_id,),
             )
-            if steps == 0:
-                c.execute(
-                    "UPDATE life_signals SET episode_id = NULL WHERE being_id = ? AND episode_id = ? AND consumed_at IS NULL",
-                    (being_id, episode_id),
-                )
+            c.execute(
+                "UPDATE life_signals SET episode_id = NULL WHERE being_id = ? AND episode_id = ? AND consumed_at IS NULL",
+                (being_id, episode_id),
+            )
             # Keep changes made by tools on earlier successful turns.
             state = json.loads(c.execute("SELECT state FROM beings WHERE id=?", (being_id,)).fetchone()["state"])
             state["active_episode_id"] = None
@@ -777,7 +776,33 @@ def run_episode(
                 "UPDATE beings SET status = 'sleeping', next_wake_at = ?, wake_requested_at = ?, state = ? WHERE id = ?",
                 (retry_at, follow_up, json.dumps(state, ensure_ascii=False), being_id),
             )
-        store.log_event("episode_failed", {"episode_id": episode_id, "error": str(exc)}, being_id=being_id)
+        store.log_event("episode_failed", {"episode_id": episode_id, "error": error}, being_id=being_id)
         if on_event:
-            on_event("episode_failed", {"being_id": being_id, "episode_id": episode_id, "error": str(exc)})
-        return {"ok": False, "episode_id": episode_id, "being_id": being_id, "error": str(exc)}
+            on_event("episode_failed", {"being_id": being_id, "episode_id": episode_id, "error": error})
+        return {"ok": False, "episode_id": episode_id, "being_id": being_id, "error": error}
+
+    # The waking is saved as done; from here on an error cannot turn it into a failed one.
+    store.log_event(
+        "episode_done",
+        {"episode_id": episode_id, "steps": steps, "mood": mood, "next_wake_at": next_wake},
+        being_id=being_id,
+    )
+    if on_event:
+        on_event("episode_done", {
+            "being_id": being_id,
+            "episode_id": episode_id,
+            "steps": steps,
+            "summary": summary,
+            "mood": mood,
+            "next_wake_at": next_wake,
+        })
+    return {
+        "ok": True,
+        "episode_id": episode_id,
+        "being_id": being_id,
+        "steps": steps,
+        "summary": summary,
+        "mood": mood,
+        "next_wake_at": next_wake,
+        "messaged_creator": ctx.messaged_creator,
+    }

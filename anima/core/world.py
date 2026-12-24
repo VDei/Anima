@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import queue
+import sqlite3
 import threading
 import time
 from datetime import datetime, timezone
@@ -19,7 +20,7 @@ from ..memory.dreaming import consolidate_sleep, should_dream
 from ..memory.embeddings import EmbeddingClient
 from ..memory.lora import export_lora_dataset, run_lora_training
 from ..memory.recall import MemoryEngine
-from ..providers.base import parse_model_spec
+from ..providers.base import ProviderError, parse_model_spec
 from ..providers.router import ModelRouter
 from ..store import Store, utc_now
 from ..tools.browser import BrowserManager
@@ -107,6 +108,9 @@ class World:
         self._sub_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._bg_thread: threading.Thread | None = None
+        self._unsettled: dict[str, tuple[str, str]] = {}  # being_id -> (failed at, wake again at), see _rest()
+        self._resting: dict[str, float] = {}  # being_id -> monotonic time until which the heartbeat lets her be
+        self._federation_settings: tuple[Any, ...] = ()  # what the listener was started with
 
     def close(self) -> None:
         self.stop_background()
@@ -216,6 +220,13 @@ class World:
             full, prov, mname = spec.full, spec.provider, spec.model
             self.router.clear_cooldown(full)
 
+        if set_default is None:
+            set_default = being_id is None
+        if set_default:  # first, because it can fail; then nothing has changed yet
+            setting = {"primary": "default_model", "background": "background_model", "fallback": "fallback_model"}[role]
+            saved = self.config.mutate(lambda c: setattr(c, setting, full))
+            if not saved["ok"]:
+                raise OSError(saved["error"])
         updated: list[str] = []
         with self.store.tx() as c:
             if being_id is not None:
@@ -227,17 +238,6 @@ class World:
                 for r in rows:
                     c.execute(f"UPDATE beings SET {col} = ? WHERE id = ?", (full, r["id"]))
                     updated.append(r["id"])
-        if set_default is None:
-            set_default = being_id is None
-        if set_default:
-            with self.config.locked():
-                if role == "primary":
-                    self.config.default_model = full
-                elif role == "background":
-                    self.config.background_model = full
-                else:
-                    self.config.fallback_model = full
-                self.config.save()
         self.store.log_event("model_changed", {"role": role, "model": full, "beings": updated}, being_id=being_id)
         self.publish("model_changed", {"role": role, "model": full, "being_id": being_id, "beings": updated})
         return {"role": role, "model": full, "provider": prov, "model_name": mname, "updated_beings": updated}
@@ -302,7 +302,10 @@ class World:
                     role, spec_str = "background", sub[1].strip()
                 elif sub[0].lower() in ("fallback", "backup", "fb") and len(sub) == 2:
                     role, spec_str = "fallback", sub[1].strip()
-                res = self.set_model(spec_str, being_id=bid, role=role)
+                try:
+                    res = self.set_model(spec_str, being_id=bid, role=role)
+                except ValueError as exc:
+                    return {"ok": False, "command": "/model", "error": str(exc), "reply": f"Model not changed: {exc}"}
                 label = res["model"] or "(cleared)"
                 return {
                     "ok": True,
@@ -321,7 +324,10 @@ class World:
                 return {"ok": True, "command": "/resume", "reply": "Home resumed."}
 
             if cmd == "/dream":
-                res = self.dream_being(bid)
+                try:
+                    res = self.dream_being(bid)
+                except ProviderError as exc:
+                    return {"ok": False, "command": "/dream", "error": str(exc), "reply": f"Dream failed: {exc}"}
                 return {
                     "ok": True,
                     "command": "/dream",
@@ -615,9 +621,12 @@ class World:
     def wake_being(
         self, being_id: str, trigger: str = "schedule", *, signal_id: int | None = None,
     ) -> dict[str, Any]:
+        self.config.refresh()
         lock = self._lock_for(being_id)
         if not lock.acquire():
             return {"ok": True, "skipped": "already_awake", "being_id": being_id}
+        self._unsettled.pop(being_id, None)
+        self._resting.pop(being_id, None)
         try:
             queued = trigger == "pending"
             if queued:
@@ -663,8 +672,42 @@ class World:
                 except Exception as exc:
                     log.warning("Dream consolidation skipped: %s", exc)
             return res
+        except Exception as exc:
+            # run_episode ends a failed waking itself, unless it broke down before the start, could not save that, or
+            # the conversation is to be resumed.
+            log.exception("Waking %s failed", being_id)
+            if not isinstance(exc, sqlite3.OperationalError):  # a locked database is worth another try once it is free
+                self._resting[being_id] = time.monotonic() + 600
+            self._rest(being_id)
+            return {"ok": False, "being_id": being_id, "error": f"{type(exc).__name__}: {exc}"}
         finally:
             lock.release()
+
+    def _rest(self, being_id: str) -> None:
+        """Put a being who broke down in a waking to sleep for 10 minutes, as soon as the database allows."""
+        in_ten_minutes = datetime.fromtimestamp(time.time() + 600, timezone.utc).isoformat(timespec="seconds")
+        self._unsettled[being_id] = (utc_now(), in_ten_minutes)
+        self._settle()
+
+    def _settle(self) -> bool:
+        """Carry out what `_rest` asked for. False if the database refuses, which leaves it to the next heartbeat."""
+        for being_id, (since, until) in list(self._unsettled.items()):
+            try:
+                with self.store.tx() as c:
+                    settled = c.execute(  # unless another process has woken her again since
+                        "UPDATE beings SET status = 'sleeping', next_wake_at = ? "
+                        "WHERE id = ? AND status != 'sleeping' AND COALESCE(last_wake_at, '') <= ?",
+                        (until, being_id, since),
+                    ).rowcount
+                if settled:  # a waiting letter must not start the same waking over at every heartbeat
+                    self._resting[being_id] = time.monotonic() + 600
+            except sqlite3.Error as exc:
+                log.warning("Could not put %s to sleep yet: %s", being_id, exc)
+                return False
+            except (ValueError, OverflowError):  # an id that SQLite cannot store, so there is no such being
+                pass
+            self._unsettled.pop(being_id, None)
+        return True
 
     def dream_being(self, being_id: str, *, acquire_lock: bool = True) -> dict[str, Any]:
         lock = self._lock_for(being_id)
@@ -896,6 +939,7 @@ class World:
             ")) ORDER BY CASE WHEN wake_requested_at IS NOT NULL THEN 0 ELSE 1 END, next_wake_at ASC",
             (now,),
         )
+        due = [row for row in due if self._resting.get(row["id"], 0) <= time.monotonic()]
         results: list[dict[str, Any]] = []
         for row in due:
             if self.is_paused():
@@ -903,6 +947,8 @@ class World:
             result = self.wake_being(row["id"], "pending")
             if not result.get("skipped"):
                 results.append(result)
+            if self._unsettled:  # nothing can be saved now, and every further try would block the home for 15 s
+                return results
 
         if self.is_paused():
             return results
@@ -1009,8 +1055,7 @@ class World:
                     self.monitors.dismiss_disabled_prompts(locked_being=bid)
                 finally:
                     lock.release()
-            if self.config.federation_enabled:
-                self.federation.start_server()
+            self.follow_federation_settings(retry=True)
             self._daemon_started = True
         except BaseException:
             self._daemon_lock.release()
@@ -1024,14 +1069,33 @@ class World:
 
         def _loop() -> None:
             while not self._stop_event.is_set():
-                try:
-                    self.step_once()
-                except Exception as exc:
-                    log.exception("Background pulse error: %s", exc)
+                self.pulse()
                 self._stop_event.wait(interval)
 
         self._bg_thread = threading.Thread(target=_loop, name="anima-pulse", daemon=True)
         self._bg_thread.start()
+
+    def follow_federation_settings(self, *, retry: bool = False) -> None:
+        """Start, move or stop the listener if its settings have changed, maybe by hand or in another process."""
+        cfg = self.config
+        settings = (cfg.federation_enabled, cfg.federation_listen_host, cfg.federation_listen_port)
+        if settings != self._federation_settings:
+            self._federation_settings = settings
+            self.federation.stop_server()
+        elif not retry:
+            return
+        self.federation.start_server()  # does nothing if it runs already, or if federation is off
+
+    def pulse(self) -> None:
+        """One heartbeat: apply settings another process saved, then `step_once`. Logs errors instead of raising."""
+        try:
+            self.config.refresh()
+            if self._daemon_started:
+                self.follow_federation_settings()
+            if self._settle():
+                self.step_once()
+        except Exception as exc:
+            log.exception("Background pulse error: %s", exc)
 
     def stop_background(self) -> None:
         self._stop_event.set()

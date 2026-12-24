@@ -570,8 +570,9 @@ class Store:
                     yield self.conn
                     self.conn.execute(f"RELEASE SAVEPOINT {sp}")
                 except BaseException:
-                    self.conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
-                    self.conn.execute(f"RELEASE SAVEPOINT {sp}")
+                    if self.conn.in_transaction:  # see below
+                        self.conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                        self.conn.execute(f"RELEASE SAVEPOINT {sp}")
                     raise
                 finally:
                     self._tx_depth -= 1
@@ -582,7 +583,8 @@ class Store:
                 yield self.conn
                 self.conn.execute("COMMIT")
             except BaseException:
-                self.conn.execute("ROLLBACK")
+                if self.conn.in_transaction:  # a full disk ends it by itself, and a failing ROLLBACK would hide that
+                    self.conn.execute("ROLLBACK")
                 raise
             finally:
                 self._tx_depth = 0

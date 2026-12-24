@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import copy
 import platform
@@ -14,6 +15,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+
+log = logging.getLogger("anima.config")
 
 
 PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
@@ -133,6 +141,21 @@ def _read_dotenv(path: Path) -> dict[str, str]:
     return out
 
 
+_ABSENT = object()  # marks a dict entry that one side of a merge does not have
+
+
+def _merge(seen: Any, ours: Any, theirs: Any) -> Any:
+    """Three-way merge of one setting: our own change wins, otherwise take theirs. Dicts merge by entry."""
+    if isinstance(ours, dict) and isinstance(theirs, dict):
+        seen = seen if isinstance(seen, dict) else {}
+        merged = {
+            key: _merge(seen.get(key, _ABSENT), ours.get(key, _ABSENT), theirs.get(key, _ABSENT))
+            for key in {**theirs, **ours}
+        }
+        return {key: val for key, val in merged.items() if val is not _ABSENT}
+    return theirs if ours == seen else ours
+
+
 def default_home_dir() -> Path:
     env = os.environ.get("ANIMA_HOME")
     if env:
@@ -221,6 +244,17 @@ class Config:
     providers: dict[str, dict[str, Any]] = field(default_factory=dict)
     api_keys: dict[str, str] = field(default_factory=dict)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
+    # Settings as last seen on disk: tells a change made here from one made by another process.
+    _synced: dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)
+    _raw: dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)  # parsed config.json
+    _disk_stamp: tuple[int, ...] = field(default=(), init=False, repr=False, compare=False)
+    _bad_stamp: tuple[int, ...] = field(default=(), init=False, repr=False, compare=False)
+    _assigned: set[str] = field(default_factory=set, init=False, repr=False, compare=False)  # set here since the last save
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if "_assigned" in vars(self):
+            self._assigned.add(name)  # so that `anima server-mode on` is saved even where that is the default
 
     @contextmanager
     def locked(self) -> Iterator["Config"]:
@@ -468,10 +502,87 @@ class Config:
             "api_keys": self.api_keys,
         }
 
-    def save(self) -> None:
+    def _settings(self) -> dict[str, Any]:
+        """Independent copy of every persisted setting (all public fields except `home`)."""
+        return {k: copy.deepcopy(v) for k, v in vars(self).items() if k != "home" and not k.startswith("_")}
+
+    @contextmanager
+    def _file_lock(self) -> Iterator[None]:
+        """Keep two processes (CLI vs running home) from saving over each other, where the file system can lock."""
+        if fcntl is None:
+            yield
+            return
+        fd = os.open(self.home / ".config.lock", os.O_CREAT | os.O_RDONLY, 0o644)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError:  # e.g. some network shares
+                pass
+            yield
+        finally:
+            os.close(fd)  # also releases the lock
+
+    def _read_changes(self) -> tuple[dict[str, Any], dict[str, Any], set[str]]:
+        """Read config.json: its raw content, the settings another process changed there, and those it says nothing about.
+
+        Raises OSError when the file exists but cannot be read, because then nobody knows what it says.
+        """
+        try:
+            disk = Config.load(self.home)
+        except ValueError as exc:
+            raise OSError(f"{self.config_path} is not valid JSON: {exc}") from exc
+        changes: dict[str, Any] = {}
+        absent: set[str] = set()
+        for name, value in disk._synced.items():
+            if name not in disk._raw or disk._raw[name] != value:  # left out, or load() rejected the value
+                absent.add(name)
+            elif value != self._synced.get(name, value):
+                changes[name] = value
+        return disk._raw, changes, absent
+
+    def refresh(self) -> None:
+        """Apply settings saved by another process, e.g. `anima server-mode off`.
+
+        Cheap enough for every heartbeat and tool call: while the file is unchanged this is one stat().
+        """
+        try:
+            st = self.config_path.stat()
+        except OSError:
+            return
+        stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+        if stamp == self._disk_stamp:
+            return
         with self._lock:
-            self.home.mkdir(parents=True, exist_ok=True)
-            payload = json.dumps(self.to_dict(), indent=2, ensure_ascii=False) + "\n"
+            try:
+                _, changes, _ = self._read_changes()
+            except OSError as exc:  # try again next time, but complain once
+                if stamp != self._bad_stamp:
+                    log.warning("Settings changed on disk were not applied: %s", exc)
+                self._bad_stamp = stamp
+                return
+            for name, theirs in changes.items():
+                vars(self)[name] = _merge(self._synced[name], getattr(self, name), theirs)  # not set here, so not _assigned
+                self._synced[name] = copy.deepcopy(theirs)
+            self._disk_stamp = stamp
+
+    def save(self) -> None:
+        """Write our settings to disk without undoing what another process has changed there.
+
+        A setting that a hand edit left out stays out until somebody sets it. A CLI process knows only the default for
+        it, and a running home would take that for an order. Without a config.json a complete one is written.
+
+        Raises OSError rather than overwrite a config.json that cannot be read, e.g. after a hand edit with a typo.
+        """
+        self.home.mkdir(parents=True, exist_ok=True)
+        with self._lock, self._file_lock():
+            raw, changes, absent = self._read_changes()
+            merged = {name: _merge(self._synced[name], getattr(self, name), val) for name, val in changes.items()}
+            ours = self.to_dict()
+            if self.config_path.exists():
+                for name in absent - self._assigned:
+                    if getattr(self, name) == self._synced.get(name, _ABSENT):
+                        ours.pop(name, None)
+            payload = json.dumps({**raw, **ours, **merged}, indent=2, ensure_ascii=False) + "\n"
             fd, tmp_name = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=str(self.home))
             tmp_path = Path(tmp_name)
             try:
@@ -501,18 +612,22 @@ class Config:
                 except OSError:
                     pass
                 raise
+            for name, val in merged.items():
+                setattr(self, name, val)
+            self._synced = self._settings()
+            self._assigned.clear()
 
     def mutate(self, fn: Callable[["Config"], Any]) -> dict[str, Any]:
         """Atomically apply a config mutation in RAM and on disk; roll back RAM if save fails."""
         with self._lock:
+            self.refresh()  # so that setting a value back to what we remember still counts as a change
             snapshot = copy.deepcopy(self.to_dict())
             try:
                 fn(self)
                 self.save()
                 return {"ok": True, "committed": True}
             except BaseException as exc:
-                for key, val in snapshot.items():
-                    setattr(self, key, val)
+                vars(self).update(snapshot)
                 return {"ok": False, "committed": False, "error": str(exc)}
 
     @classmethod
@@ -522,6 +637,7 @@ class Config:
         if cfg.config_path.exists():
             raw = json.loads(cfg.config_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
+                cfg._raw = raw
                 for key in (
                     "default_model", "background_model", "fallback_model",
                     "ui_language", "ui_host", "ui_port",
@@ -555,4 +671,6 @@ class Config:
                     cfg.providers = raw["providers"]
                 if isinstance(raw.get("api_keys"), dict):
                     cfg.api_keys = raw["api_keys"]
+        cfg._synced = cfg._settings()
+        cfg._assigned.clear()
         return cfg

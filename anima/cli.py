@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import sys
 import time
@@ -60,7 +61,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             print("Telegram bridge active.")
         print(f"Anima home running headless at {w.config.home}. Ctrl+C to stop.")
         while True:
-            w.step_once()
+            tg.start()  # no-op while it runs; without a token it waits for `anima telegram --token`
+            w.pulse()
             time.sleep(3.0)
     except KeyboardInterrupt:
         print("\nStopping Anima safely...")
@@ -471,18 +473,24 @@ def cmd_telegram(args: argparse.Namespace) -> int:
             w.config.telegram_bot_token = args.token.strip()
         if args.chat_id:
             w.config.telegram_chat_id = args.chat_id.strip()
-        w.config.save()
         tg = TelegramBridge(w)
         if not tg.enabled:
+            w.config.save()
             print("Telegram token not set. Use: anima telegram --token <BOT_TOKEN>")
             return 0
         try:
             me = tg.verify_bot()
-            user = (me.get("result") or {}).get("username") or "unknown"
-            print(f"Telegram bot verified: @{user} (chat_id: {w.config.telegram_chat_id or 'auto-pair on first message'})")
         except Exception as exc:
             print(f"Telegram verification failed: {exc}", file=sys.stderr)
+            damaged = isinstance(exc, (http.client.InvalidURL, UnicodeError))  # e.g. a space or "…" inside
+            if damaged or getattr(exc, "code", None) in (401, 404):
+                print("Telegram does not know this token, so nothing was saved.", file=sys.stderr)
+            else:
+                w.config.save()  # setting up offline is fine
             return 1
+        w.config.save()
+        user = (me.get("result") or {}).get("username") or "unknown"
+        print(f"Telegram bot verified: @{user} (chat_id: {w.config.telegram_chat_id or 'auto-pair on first message'})")
         return 0
     finally:
         w.close()

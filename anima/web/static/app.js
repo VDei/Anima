@@ -1463,7 +1463,15 @@
     if (spec || activeModelRole !== "primary") applyModel(spec || "off");
   });
 
-  $("btn-settings").addEventListener("click", () => {
+  let settingsShown = null;
+  $("btn-settings").addEventListener("click", async () => {
+    // The CLI may have changed settings since this tab last looked.
+    showSettings(await api("/api/state").catch(() => homeState));
+  });
+  function showSettings(homeState) {  // the fresh answer, not the state the rest of the page was drawn from
+    if ($("settings-dialog").open) return;  // clicked twice on a slow line
+    settingsShown = homeState;
+    for (const secret of document.querySelectorAll("#settings-form input[type=password]")) secret.value = "";
     $("set-web-enabled").checked = Boolean(homeState?.web_enabled);
     $("set-server-mode").checked = Boolean(homeState?.server_mode);
     $("set-cu-mode").value = homeState?.computer_use_mode || "ask";
@@ -1486,7 +1494,7 @@
     if ($("set-splash-url")) $("set-splash-url").value = homeState?.provider_urls?.splash || "";
     if ($("set-unsloth-url")) $("set-unsloth-url").value = homeState?.provider_urls?.unsloth || "";
     $("settings-dialog").showModal();
-  });
+  }
   $("close-settings-modal").addEventListener("click", () => $("settings-dialog").close());
   $("settings-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -1508,9 +1516,9 @@
     };
     const providerUrls = {};
     const splashUrl = $("set-splash-url") ? $("set-splash-url").value.trim() : "";
-    if (splashUrl) providerUrls.splash = splashUrl;
+    if (splashUrl && splashUrl !== settingsShown?.provider_urls?.splash) providerUrls.splash = splashUrl;
     const unslothUrl = $("set-unsloth-url").value.trim();
-    if (unslothUrl) providerUrls.unsloth = unslothUrl;
+    if (unslothUrl && unslothUrl !== settingsShown?.provider_urls?.unsloth) providerUrls.unsloth = unslothUrl;
     if (Object.keys(providerUrls).length) payload.provider_urls = providerUrls;
     const tav = $("set-tavily").value.trim();
     if (tav) payload.tavily_api_key = tav;
@@ -1529,6 +1537,14 @@
     if ($("set-connectors-enabled")) payload.connectors_enabled = $("set-connectors-enabled").checked;
     if ($("set-federation-enabled")) payload.federation_enabled = $("set-federation-enabled").checked;
 
+    // Post only what was changed here: the CLI may have changed the rest while the dialog was open.
+    const shown = {
+      ...settingsShown,
+      telegram_chat_id: String(settingsShown?.telegram_chat_id),  // a number after a hand edit
+      tts_voice_mode: settingsShown?.tts?.voice_mode,
+      tts_speaking_rate: settingsShown?.tts?.speaking_rate,
+    };
+    for (const key of Object.keys(payload)) if (payload[key] === shown[key]) delete payload[key];
     try {
       await api("/api/settings", { method: "POST", body: JSON.stringify(payload) });
       $("settings-dialog").close();

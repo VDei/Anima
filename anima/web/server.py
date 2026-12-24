@@ -125,6 +125,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 return
 
             if path == "/api/state":
+                world.config.refresh()
                 beings = world.list_beings()
                 self._send_json({
                     "home": str(world.config.home),
@@ -517,6 +518,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 changed = False
                 urls_to_clear: list[str] = []
                 with world.config.locked():
+                    world.config.refresh()
                     _cfg_snapshot = copy.deepcopy(world.config.to_dict())
                     if data.get("ui_language") in ("en", "uk"):
                         world.config.ui_language = data["ui_language"]
@@ -611,7 +613,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     if isinstance(data.get("api_keys"), dict):
                         for k, v in data["api_keys"].items():
                             if isinstance(v, str) and v.strip():
-                                world.config.api_keys[str(k).strip().lower()] = v.strip()
+                                world.config.api_keys = {**world.config.api_keys, str(k).strip().lower(): v.strip()}
                                 changed = True
                     if isinstance(data.get("provider_url"), dict):
                         pname = str(data["provider_url"].get("provider") or "").strip().lower()
@@ -632,21 +634,21 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         try:
                             world.config.save()
                         except OSError as exc:
-                            for key, val in _cfg_snapshot.items():
-                                setattr(world.config, key, val)
+                            vars(world.config).update(_cfg_snapshot)
                             self._send_json({"ok": False, "error": f"Failed to persist settings: {exc}"}, 500)
                             return
                         for pname in urls_to_clear:
                             world.router._resolved_urls.pop(pname, None)
+                # The dialog posts only what was changed, but Save also means: look for the local servers again,
+                # and retry a listener that could not start.
+                for pname in ("splash", "unsloth"):
+                    world.router._resolved_urls.pop(pname, None)
+                world.follow_federation_settings(retry=True)
                 if changed:
                     if {"life_partner_mode", "morning_briefing_enabled", "life_checkin_enabled"} & data.keys():
                         world.monitors.dismiss_disabled_prompts()
                     if telegram and telegram.enabled:
                         telegram.start()
-                    if world.config.federation_enabled:
-                        world.federation.start_server()
-                    else:
-                        world.federation.stop_server()
                     world.publish("settings_updated", {"ui_language": world.config.ui_language})
                 self._send_json({"ok": True, "ui_language": world.config.ui_language})
                 return
@@ -671,8 +673,7 @@ def run_ui(world: World, *, host: str | None = None, port: int | None = None, op
     world.ensure_initialized()
     world.start_background()
     tg = TelegramBridge(world)
-    if tg.enabled:
-        tg.start()
+    tg.start()
     server = create_server(world, host=host, port=port, telegram=tg)
     addr, actual_port = server.server_address
     url = f"http://{addr}:{actual_port}"
