@@ -20,6 +20,7 @@ import tempfile
 import threading
 import urllib.error
 import urllib.request
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -95,6 +96,9 @@ class TelegramBridge:
         self.openai_stt_url = openai_stt_url
         self._stop = threading.Event()
         self._approval_cursor = 0
+        # All parts of one delivery (text, voice and files) have the same owner.
+        # Service notifications have no conversational owner or quotable body.
+        self._sender: ContextVar[str | None] = ContextVar("telegram_sender", default="primary")
         self._thread: threading.Thread | None = None
         self._last_stt_reason = "not_configured"
 
@@ -232,9 +236,33 @@ class TelegramBridge:
         message_id = (data.get("result") or {}).get("message_id")
         if not isinstance(message_id, int) or message_id <= 0:
             return
+        sender = self._sender.get()
+        entry = {"sender": sender, "text": (text[:1600] + ("…" if len(text) > 1600 else "")) if sender else ""}
+        with self.world.store.tx():
+            recent = self.world.store.kv_get("telegram_sent_context", {})
+            recent[self._sent_key(chat_id, message_id)] = entry
+            self.world.store.kv_set("telegram_sent_context", dict(list(recent.items())[-256:]))
+
+    def _send_notice(self, chat_id: str, text: str) -> None:
+        token = self._sender.set(None)
+        try:
+            self.send_text(chat_id, text)
+        finally:
+            self._sender.reset(token)
+
+    def _reply_target(self, chat_id: str, message_id: int) -> tuple[str | None, str]:
         recent = self.world.store.kv_get("telegram_sent_context", {})
-        recent[self._sent_key(chat_id, message_id)] = text[:1600] + ("…" if len(text) > 1600 else "")
-        self.world.store.kv_set("telegram_sent_context", dict(list(recent.items())[-256:]))
+        entry = recent.get(self._sent_key(chat_id, message_id))
+        if isinstance(entry, dict):
+            sender = entry.get("sender")
+            if sender and self.world.store.query_one("SELECT id FROM beings WHERE id=?", (sender,)):
+                return sender, entry["text"]
+            return None, ""
+        # Older caches only contained strings. Never infer a resident from
+        # quoted text, or pass an old approval preview to the model.
+        if self.world.store.query_one("SELECT id FROM beings WHERE id!='primary' LIMIT 1"):
+            return None, ""
+        return "primary", ""
 
     def _advance_offset(self, next_offset: int) -> None:
         if next_offset <= 0:
@@ -294,12 +322,14 @@ class TelegramBridge:
             return False
         old_label = json.dumps(old, ensure_ascii=False) if old else "none"
         new_label = json.dumps(new, ensure_ascii=False) if new else "none"
-        recent = self.world.store.kv_get("telegram_sent_context", {})
-        quoted = recent.get(self._sent_key(chat_id, message_id))
+        sender, quoted = self._reply_target(chat_id, message_id)
+        if not sender:
+            return False
         context = json.dumps(quoted, ensure_ascii=False) if quoted else None
         res = self.world.handle_creator_input(
             f"[Creator changed their Telegram reaction on message #{message_id}: {old_label} → {new_label}]",
             reply_context=context,
+            being_id=sender,
             channel="telegram_reaction",
             wake_async=True,
             telegram_update_id=update_id,
@@ -573,6 +603,7 @@ class TelegramBridge:
                     being_voice = json.loads(row["sender_identity"]).get("tts_voice")
                 except Exception:
                     pass
+            sender_token = self._sender.set(str(row["sender_id"]))
             try:
                 part_key = f"tg_voice_parts_sent:{mid}"
                 text_key = f"tg_text_sent:{mid}"
@@ -641,6 +672,8 @@ class TelegramBridge:
             except Exception as exc:
                 log.warning("Telegram delivery failed for message #%s: %s", mid, exc)
                 break
+            finally:
+                self._sender.reset(sender_token)
 
         # Also alert the creator in Telegram if a being requested Computer Use access
         cu_pending = (self.world.computer.status() or {}).get("pending")
@@ -654,7 +687,7 @@ class TelegramBridge:
                 mins = int(cu_pending.get("minutes") or 30)
                 reason = cu_pending.get("reason") or ""
                 try:
-                    self.send_text(
+                    self._send_notice(
                         chat_id,
                         f"🖥️ {bname} is asking for Computer Use access ({mins} min):\n"
                         f"\"{reason}\"\n\n"
@@ -678,7 +711,7 @@ class TelegramBridge:
                 preview = self.world.approvals.format_payload_preview(app, max_body=280)
                 preview_block = f"\n\nPreview:\n{preview}\nFull action: /approval {aid}" if preview else ""
                 try:
-                    self.send_text(
+                    self._send_notice(
                         chat_id,
                         f"🛡️ {bname} is asking for approval (#{aid}, {app['action_type']}):\n"
                         f"{app['summary']}{preview_block}\n\n"
@@ -742,12 +775,16 @@ class TelegramBridge:
                 continue
             if newly_paired:
                 try:
-                    self.send_text(chat_id, "Paired with Anima home.")
+                    self._send_notice(chat_id, "Paired with Anima home.")
                 except Exception as exc:
                     log.debug("Pairing greeting failed: %s", exc)
 
             # Resolve @BeingName target early so attached documents land in the right being's room/inbox
             being_id = "primary"
+            replied = msg.get("reply_to_message")
+            reply_target, quoted = None, ""
+            if isinstance(replied, dict):
+                reply_target, quoted = self._reply_target(chat_id, replied.get("message_id", 0))
             if text.startswith("@"):
                 parts = text[1:].split(None, 1)
                 found = self.world.get_being(parts[0]) if parts else None
@@ -755,10 +792,21 @@ class TelegramBridge:
                     # Reject before downloading any media. A missing or ambiguous
                     # address never grants permission to deliver to primary.
                     self._advance_offset(uid + 1)
-                    self.send_text(chat_id, "Unknown or ambiguous recipient. Please resend using @<being-id>.")
+                    self._send_notice(chat_id, "Unknown or ambiguous recipient. Please resend using @<being-id>.")
                     continue
                 being_id = found["id"]
                 text = parts[1].strip() if len(parts) == 2 else ""
+            elif isinstance(replied, dict):
+                command = text.split(maxsplit=1)[0].lower() if text else ""
+                if reply_target:
+                    being_id = reply_target
+                elif voice_obj or photos or has_doc or has_anim or command not in {
+                    "/approve", "/approval", "/reject", "/allow_computer", "/approve_computer",
+                    "/revoke_computer", "/deny_computer",
+                }:
+                    self._advance_offset(uid + 1)
+                    self._send_notice(chat_id, "Cannot identify a conversation. Use @<being-id> or the requested command.")
+                    continue
 
             channel = "telegram"
             attachments: list[dict[str, Any]] = []
@@ -962,9 +1010,11 @@ class TelegramBridge:
                     text = f"{text}\n\n{doc_block}".strip() if text else doc_block
 
             reply_context = None
-            replied = msg.get("reply_to_message")
-            if isinstance(replied, dict):
-                quoted = replied.get("text") or replied.get("caption")
+            if isinstance(replied, dict) and reply_target == being_id:
+                # The local record is authoritative. Older replies without an
+                # ID are accepted only in single-resident homes.
+                if not replied.get("message_id"):
+                    quoted = replied.get("text") or replied.get("caption")
                 if isinstance(quoted, str) and quoted.strip():
                     quoted = quoted.strip()
                     if len(quoted) > 1600:
@@ -986,7 +1036,7 @@ class TelegramBridge:
             if res.get("command") or not res.get("ok"):
                 self._advance_offset(uid + 1)
             if res.get("reply"):
-                self.send_text(chat_id, res["reply"])
+                self._send_notice(chat_id, res["reply"])
             if not res.get("duplicate"):
                 handled += 1
         return handled

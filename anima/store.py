@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS episodes (
     system_prompt TEXT NOT NULL,
     messages TEXT NOT NULL DEFAULT '[]',         -- JSON array of conversation turns, persisted every step
     steps INTEGER NOT NULL DEFAULT 0,
+    resume_state TEXT NOT NULL DEFAULT '{}',
     summary TEXT,
     mood TEXT,
     intention TEXT,
@@ -474,6 +475,11 @@ CREATE TABLE IF NOT EXISTS background_tasks (
 );
 CREATE INDEX IF NOT EXISTS idx_bg_tasks_being ON background_tasks(being_id, status, id DESC);
 
+CREATE TABLE IF NOT EXISTS pending_task_notices (
+    task_id INTEGER PRIMARY KEY REFERENCES background_tasks(id),
+    report_path TEXT NOT NULL
+);
+
 CREATE TRIGGER IF NOT EXISTS bg_tasks_no_delete BEFORE DELETE ON background_tasks BEGIN
     SELECT RAISE(ABORT, 'Background task history cannot be deleted');
 END;
@@ -528,6 +534,8 @@ class Store:
             if "habit_eligible" not in mcols:
                 self.conn.execute("ALTER TABLE messages ADD COLUMN habit_eligible INTEGER NOT NULL DEFAULT 1")
             ecols = {row["name"] for row in self.conn.execute("PRAGMA table_info(episodes)")}
+            if "resume_state" not in ecols:
+                self.conn.execute("ALTER TABLE episodes ADD COLUMN resume_state TEXT NOT NULL DEFAULT '{}'")
             if "habit_eligible" not in ecols:
                 self.conn.execute("ALTER TABLE episodes ADD COLUMN habit_eligible INTEGER NOT NULL DEFAULT 1")
             if "want_voice" not in mcols:

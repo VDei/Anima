@@ -612,7 +612,9 @@ class World:
     def wake_being_async(self, being_id: str, trigger: str = "schedule") -> None:
         threading.Thread(target=self.wake_being, args=(being_id, trigger), daemon=True).start()
 
-    def wake_being(self, being_id: str, trigger: str = "schedule") -> dict[str, Any]:
+    def wake_being(
+        self, being_id: str, trigger: str = "schedule", *, signal_id: int | None = None,
+    ) -> dict[str, Any]:
         lock = self._lock_for(being_id)
         if not lock.acquire():
             return {"ok": True, "skipped": "already_awake", "being_id": being_id}
@@ -622,6 +624,11 @@ class World:
                 self._recover_abandoned_wake(being_id)
             self.monitors.dismiss_disabled_prompts(locked_being=being_id)
             if queued:
+                if signal_id is not None and not self.store.query_one(
+                    "SELECT 1 FROM life_signals WHERE id=? AND being_id=? AND consumed_at IS NULL",
+                    (signal_id, being_id),
+                ):
+                    return {"ok": True, "skipped": "already_handled", "being_id": being_id}
                 pending = self._pending_trigger(being_id)
                 if pending is None:
                     return {"ok": True, "skipped": "not_due", "being_id": being_id}
@@ -858,6 +865,9 @@ class World:
         if self.is_paused():
             return []
 
+        # Another process can exit after committing a report but before notifying us.
+        self.subagents.deliver_pending_notices()
+
         # 1. Sleep-active deterministic monitors & email channel (0 LLM calls unless urgent!)
         try:
             self.monitors.tick_due()
@@ -978,6 +988,7 @@ class World:
             raise RuntimeError("Another Anima daemon already owns this home.")
         try:
             self.subagents.recover_orphaned_tasks()
+            self.subagents.deliver_pending_notices()
             # Older versions left the claim in "approved" on an SMTP crash.
             # Do not silently retry a send whose outcome cannot be proven.
             with self.store.tx() as c:

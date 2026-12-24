@@ -4,7 +4,9 @@ const path = require("node:path");
 const { chromium } = require("playwright");
 
 async function checkUI(page, base) {
-  const people = [{ id: "primary", name: "Mica" }, { id: "nora", name: "Nora" }];
+  const people = [{ id: "primary", name: "Mica", model: "openai:mica" },
+    { id: "nora", name: "Nora", model: "openai:nora" }];
+  const modelChanges = [];
   const mail = { id: 42, being_id: "nora", action_type: "send_email", summary: "Letter",
     payload: { to: "test@example.org", subject: "Hello", body: "Test email" } };
   const sent = [];
@@ -19,6 +21,13 @@ async function checkUI(page, base) {
     if (url === "/api/state") json = { beings: people, pending_approvals: approvals };
     if (url === "/api/approvals/42/reject") approvals = [];
     if (url === "/api/message") sent.push(request.postDataJSON());
+    if (url === "/api/models") json = { local: [], cloud: [], chatgpt: {} };
+    if (url === "/api/model") {
+      const change = request.postDataJSON();
+      modelChanges.push(change);
+      people.find(b => b.id === change.being_id).model = change.model;
+      json = change;
+    }
     if (url.startsWith("/api/activity?being=")) {
       const id = url.split("=")[1];
       json = { being_id: id, recent_episodes: [{ id: 1, summary: "activity-" + id }] };
@@ -54,6 +63,10 @@ async function checkUI(page, base) {
   await select("Nora");
   await started;
   check(await page.isDisabled("#btn-send"), "send enabled during switch");
+  check(await page.isDisabled("#open-model-modal"), "model selector enabled during switch");
+  await page.evaluate(() => document.getElementById("open-model-modal").click());
+  check(!await page.locator("#model-dialog").isVisible(), "stale model dialog opened");
+  if (errors.length) throw Error(errors.join(", "));
   const loaded = page.waitForResponse(base + "/api/beings/primary");
   await select("Mica");
   await loaded;
@@ -68,6 +81,16 @@ async function checkUI(page, base) {
   await select("Nora");
   await page.waitForFunction(() => document.querySelector("#being-name").textContent === "Nora");
   check(await input.inputValue() === "", "draft crossed chats");
+  await page.click("#open-model-modal");
+  check(await page.inputValue("#custom-model-input") === "openai:nora", "wrong model displayed");
+  await page.fill("#custom-model-input", "openai:updated");
+  const applied = page.waitForResponse(base + "/api/model");
+  await page.click("#custom-model-form button[type=submit]");
+  await applied;
+  await page.waitForFunction(() => document.querySelector("#model-circuit-summary").textContent.includes("openai:updated"));
+  check(modelChanges.length === 1 && modelChanges[0].being_id === "nora" && !modelChanges[0].apply_all,
+    "model applied to wrong resident");
+  await page.click("#close-model-modal");
   await input.fill("Only for Nora");
   const posted = page.waitForResponse(base + "/api/message");
   await page.click("#btn-send");
@@ -76,8 +99,11 @@ async function checkUI(page, base) {
   await select("Mica");
   await page.waitForFunction(() => document.querySelector("#being-name").textContent === "Mica");
   check(await input.inputValue() === "Only for Mica", "draft not restored");
+  await page.click("#open-model-modal");
+  check(await page.inputValue("#custom-model-input") === "openai:mica", "other model changed");
+  await page.click("#close-model-modal");
   if (errors.length) throw Error(errors.join(", "));
-  return "Recipient, drafts, activity and approval state OK";
+  return "Recipient, models, drafts, activity and approval state OK";
 }
 
 test("late responses and dismissed approvals cannot cross resident views", async () => {

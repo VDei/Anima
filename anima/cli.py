@@ -696,7 +696,20 @@ def cmd_briefing(args: argparse.Namespace) -> int:
         res = world.proactive.trigger_briefing(bid, wake_now=True, manual=True)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         if args.wake:
-            ep = world.wake_being(bid, "briefing")
+            signal = res["signal"]
+            if not signal.get("created"):
+                print("Briefing was not queued.")
+                return 1
+            ep = world.wake_being(bid, "pending", signal_id=signal["id"])
+            if not ep.get("ok"):
+                print(f"Briefing failed: {ep.get('error', 'unknown error')}")
+                return 1
+            if ep.get("skipped"):
+                print(f"Briefing wake skipped: {ep['skipped']}")
+                return 0 if ep["skipped"] == "already_handled" else 1
+            if world.store.query_one("SELECT id FROM life_signals WHERE id=? AND consumed_at IS NULL", (signal["id"],)):
+                print("Briefing is still queued.")
+                return 1
             print(f"Briefing episode done: {ep.get('summary', '')}")
         return 0
     finally:

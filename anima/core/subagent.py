@@ -88,6 +88,42 @@ class SubagentRunner:
                     lock.path.unlink(missing_ok=True)
             return recovered
 
+    def deliver_pending_notices(self) -> None:
+        for row in self.store.query("SELECT task_id FROM pending_task_notices ORDER BY task_id"):
+            self._deliver_notice(row["task_id"])
+
+    def _deliver_notice(self, task_id: int) -> None:
+        try:
+            self._commit_notice(task_id)
+        except Exception:
+            # The report is already durable. A transient notification error
+            # must not stop daemon startup or block unrelated conversations.
+            log.warning("Task #%s notification deferred", task_id, exc_info=True)
+
+    def _commit_notice(self, task_id: int) -> None:
+        # A daemon and the originating CLI may race to finish delivery. The
+        # notice, wake flag and removal of the pending row commit together.
+        with self.store.tx() as c:
+            task = c.execute(
+                "SELECT t.*, p.report_path FROM pending_task_notices p "
+                "JOIN background_tasks t ON t.id=p.task_id WHERE p.task_id=?", (task_id,),
+            ).fetchone()
+            if not task:
+                return
+            notify = bool(task["notify_when_done"])
+            self.world.monitors.record_signal(
+                being_id=task["being_id"],
+                category="subagent_done",
+                severity="urgent" if notify else "normal",
+                title=f"Background task #{task_id} finished: {task['goal'][:90]}",
+                summary=task["result_summary"][:1800] or "(no text output)",
+                detail={"task_id": task_id, "goal": task["goal"], "steps": task["steps"],
+                        "model": task["model"], "report_path": task["report_path"]},
+                dedup_key=f"subagent_done:{task_id}",
+                wake_if_urgent=notify,
+            )
+            c.execute("DELETE FROM pending_task_notices WHERE task_id=?", (task_id,))
+
     def active_count(self) -> int:
         with self._guard:
             # Reservations include queued tasks before Thread.start().
@@ -145,8 +181,17 @@ class SubagentRunner:
             try:
                 return self._run_task(
                     task_id, being_id, clean_goal, clean_mode, step_limit,
-                    notify_when_done, cancel_ev, parent_episode_id,
+                    cancel_ev, parent_episode_id,
                 )
+            except BaseException:
+                # A CLI interrupt must not leave a phantom running task in
+                # another daemon. Never overwrite a completed or cancelled task.
+                with self.store.tx() as c:
+                    c.execute(
+                        "UPDATE background_tasks SET status='interrupted', ended_at=?, error='Worker interrupted' "
+                        "WHERE id=? AND status IN ('queued','running')", (utc_now(), task_id),
+                    )
+                raise
             finally:
                 self._release(task_id)
                 release_lock()
@@ -238,7 +283,6 @@ class SubagentRunner:
         goal: str,
         mode: str,
         max_steps: int,
-        notify_when_done: bool,
         cancel_ev: threading.Event,
         parent_episode_id: int | None = None,
     ) -> dict[str, Any]:
@@ -401,23 +445,16 @@ class SubagentRunner:
                     else:
                         summary = final_text[:1800] if final_text else (err_text[:400] if err_text else "(completed with no summary)")
                     c.execute("UPDATE background_tasks SET result_summary=? WHERE id=?", (summary, task_id))
+                    if status == "done":
+                        c.execute("INSERT INTO pending_task_notices(task_id, report_path) VALUES (?, ?)",
+                                  (task_id, report_rel))
 
         self.world.publish(
             "subagent_updated",
             {"id": task_id, "being_id": being_id, "status": status, "steps": steps, "summary": summary[:240]},
         )
         if status == "done":
-            self.world.monitors.record_signal(
-                being_id=being_id,
-                category="subagent_done",
-                severity="urgent" if notify_when_done else "normal",
-                title=f"Background task #{task_id} finished: {goal[:90]}",
-                summary=summary[:1800] or "(no text output)",
-                detail={"task_id": task_id, "goal": goal, "steps": steps, "model": used_model, "report_path": report_rel},
-                dedup_key=f"subagent_done:{task_id}",
-                cooldown_minutes=60,
-                wake_if_urgent=bool(notify_when_done),
-            )
+            self._deliver_notice(task_id)
         return {
             "ok": status == "done",
             "id": task_id,

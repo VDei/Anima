@@ -22,6 +22,7 @@ from ..store import Store, utc_now
 from ..tools.registry import ToolContext, available_tools, execute_tool
 from ..tools.web import contains_likely_secret, redact_all_secrets, scrub_url_credentials
 from .charter import (
+    LIFE_PARTNER_GUIDANCE,
     RECENT_CONVERSATION_LIMIT,
     _image_attachment_hints,
     build_system_prompt,
@@ -30,6 +31,15 @@ from .charter import (
 )
 
 log = logging.getLogger("anima.episode")
+
+
+LETTER_OFFER = (
+    "(Home) Your previous text was recorded as private inner thought. "
+    "If you want to speak to your creator, call `message_creator`. "
+    "If tool calls are unavailable, you may instead start your next reply "
+    "with `/message_creator ` followed only by the letter you want to send. "
+    "You can also call `sleep` or simply stay silent."
+)
 
 
 def _scrub_web_tool_args(tool_name: str, args: Any, *, secret: str = "") -> Any:
@@ -221,13 +231,37 @@ def run_episode(
     # Only messages arriving after the snapshot can break a provider backoff.
     # A full initial page must not cause the same 20 rows to retry in a loop.
     inbox_at_start = store.query_one("SELECT COALESCE(MAX(id), 0) AS last_id FROM messages")["last_id"]
+    rn_being_key = f"release_note:{being_id}"
+    rn_seen_key = f"release_note_seen:{being_id}"
+    resume = json.loads(running["resume_state"]) if running else {}
     creator_sent_voice = False
     if running:
         episode_id = int(running["id"])
         system_prompt = running["system_prompt"]
         messages = _mark_interrupted_tools(json.loads(running["messages"] or "[]"))
         steps = int(running["steps"] or 0)
-        trigger = running["trigger"]
+        # Keep the original episode trigger for the journal. Routing can change
+        # when a creator letter arrives during an autonomous waking.
+        trigger = resume.get("trigger", running["trigger"])
+        creator_sent_voice = resume.get("voice", False)
+        if not resume:
+            # Upgrade an interrupted pre-migration episode from its reserved inbox.
+            reserved = store.query(
+                "SELECT channel FROM messages WHERE read_episode_id=? AND sender_type='creator'", (episode_id,),
+            )
+            if reserved and steps:
+                trigger = "creator"
+            creator_sent_voice = any(row["channel"] == "telegram_voice" for row in reserved)
+            resume = {"trigger": trigger, "voice": creator_sent_voice}
+            if messages and messages[-1] == {"role": "user", "text": LETTER_OFFER}:
+                resume["offer_step"] = steps
+            # Legacy snapshots embedded a generated profile in the first turn.
+            if messages and LIFE_PARTNER_GUIDANCE in system_prompt:
+                first = messages[0]
+                before, marker, after = first.get("text", "").rpartition("\n\n## Creator Rhythm & Preferences\n")
+                if marker:
+                    _, heading, tail = after.partition("\n\n## ")
+                    first["text"] = before + heading + tail
         model_spec = being["model"]
         with store.tx() as c:
             if respect_pause and store.kv_get("paused", False):
@@ -298,13 +332,6 @@ def run_episode(
         except Exception:
             relevant_skills = []
 
-        habit_hint = ""
-        if habits is not None and config.life_partner_mode:
-            try:
-                habit_hint = habits.format_wake_hint(being_id)
-            except Exception:
-                habit_hint = ""
-
         fed_peers = federation.list_peers() if (federation is not None and getattr(config, "federation_enabled", False)) else []
         system_prompt = build_system_prompt(
             being,
@@ -313,7 +340,7 @@ def run_episode(
             mental_models=mental_models,
             server_mode=bool(getattr(config, "server_mode", False)),
             web_enabled=bool(getattr(config, "web_enabled", False)),
-            life_partner_mode=bool(getattr(config, "life_partner_mode", True)),
+            life_partner_mode=config.life_partner_mode,
             federation_peers=fed_peers,
         )
         animals_glimpse = animals.wake_glimpse() if animals is not None else []
@@ -324,16 +351,17 @@ def run_episode(
             "ORDER BY id DESC LIMIT 1",
             (being_id, being_id),
         )
-        rn_being_key = f"release_note:{being_id}"
         rn_being = str(store.kv_get(rn_being_key, "") or "").strip()
         rn_all = str(store.kv_get("release_note:all", "") or "").strip()
-        rn_seen_key = f"release_note_seen:{being_id}"
         release_note_parts: list[str] = []
         if rn_being:
             release_note_parts.append(rn_being)
-        if rn_all and str(store.kv_get(rn_seen_key, "") or "") != rn_all:
+        if rn_all == str(store.kv_get(rn_seen_key, "") or ""):
+            rn_all = ""
+        if rn_all:
             release_note_parts.append(rn_all)
         release_note = "\n".join(release_note_parts)
+        resume = {"trigger": trigger, "voice": creator_sent_voice, "note": rn_being, "global_note": rn_all}
 
         unread_ids = {int(m["id"]) for m in unread}
         recent_rows = store.query(
@@ -366,7 +394,6 @@ def run_episode(
             relevant_skills=relevant_skills,
             life_signals=pending_signals,
             included_signal_ids=included_signal_ids,
-            habit_hint=habit_hint,
         )
         wake_images: list[dict[str, str]] = []
         for m in unread:
@@ -411,9 +438,10 @@ def run_episode(
                 if current != len(included_signal_ids):
                     return {"ok": True, "skipped": "prompt_changed", "being_id": being_id}
             cur = c.execute(
-                "INSERT INTO episodes(being_id, trigger, status, started_at, model, system_prompt, messages, steps, habit_eligible) "
-                "VALUES (?, ?, 'running', ?, ?, ?, ?, 0, ?)",
-                (being_id, trigger, now, model_spec, system_prompt, json.dumps(messages, ensure_ascii=False), int(habit_eligible)),
+                "INSERT INTO episodes(being_id, trigger, status, started_at, model, system_prompt, messages, steps, habit_eligible, resume_state) "
+                "VALUES (?, ?, 'running', ?, ?, ?, ?, 0, ?, ?)",
+                (being_id, trigger, now, model_spec, system_prompt, json.dumps(messages, ensure_ascii=False),
+                 int(habit_eligible), json.dumps(resume)),
             )
             episode_id = int(cur.lastrowid)
             if unread:
@@ -437,10 +465,6 @@ def run_episode(
                 "UPDATE beings SET status = 'awake', last_wake_at = ?, wake_requested_at = ?, state = ? WHERE id = ?",
                 (now, _follow_up_wake(c, being_id, now), json.dumps(state, ensure_ascii=False), being_id),
             )
-        if rn_being:
-            store.kv_set(rn_being_key, "")
-        if rn_all and str(store.kv_get(rn_seen_key, "") or "") != rn_all:
-            store.kv_set(rn_seen_key, rn_all)
 
     if on_event:
         on_event("episode_started", {"being_id": being_id, "episode_id": episode_id, "trigger": trigger, "model": model_spec})
@@ -469,7 +493,15 @@ def run_episode(
     wrapup_bonus = max(0, int(getattr(config, "wrapup_steps_per_wake", 10)))
     max_steps = soft_limit + wrapup_bonus
     wrapup_notified = False
-    nudge_step: int | None = None
+    nudge_step = resume.get("offer_step")
+    ctx.messaged_creator = resume.get("messaged", False)
+    # Never bake a mutable preference profile into a resumable conversation.
+    habit_hint = ""
+    if habits is not None and config.life_partner_mode:
+        try:
+            habit_hint = habits.format_wake_hint(being_id).strip()
+        except Exception:
+            log.debug("Habit hint unavailable", exc_info=True)
 
     try:
         while steps < max_steps:
@@ -478,10 +510,17 @@ def run_episode(
             candidates = _model_candidates(cur_being or being, config, trigger)
             preferred = candidates[0] if candidates else model_spec
 
+            system = system_prompt
+            turns = messages
+            if not config.life_partner_mode:
+                system = system_prompt.replace(LIFE_PARTNER_GUIDANCE, "", 1)
+            elif habit_hint and messages:
+                wake = messages[0]["text"] + "\n\n## Creator Rhythm & Preferences\n" + habit_hint
+                turns = [dict(messages[0], text=wake), *messages[1:]]
             reply, used_model = router.complete_with_failover(
                 candidates,
-                system=system_prompt,
-                messages=messages,
+                system=system,
+                messages=turns,
                 tools=tools,
             )
             if used_model != preferred and on_event:
@@ -516,18 +555,35 @@ def run_episode(
 
             # Persist immediately after model response (crash safety)
             with store.tx() as c:
-                c.execute(
-                    "UPDATE episodes SET messages = ?, steps = ?, model = ? WHERE id = ?",
-                    (json.dumps(messages, ensure_ascii=False), steps, model_spec, episode_id),
-                )
-
                 # Acknowledge only the inputs the provider has now seen.
                 c.execute("UPDATE messages SET read_episode_id=NULL WHERE read_episode_id=?", (episode_id,))
                 if steps == 1:
+                    # Only acknowledge notes actually shown, preserving concurrent edits.
+                    note = resume.pop("note", "")
+                    global_note = resume.pop("global_note", "")
+                    if note and str(store.kv_get(rn_being_key, "") or "").strip() == note:
+                        store.kv_set(rn_being_key, "")
+                    if global_note and str(store.kv_get("release_note:all", "") or "").strip() == global_note:
+                        store.kv_set(rn_seen_key, global_note)
                     c.execute(
                         "UPDATE life_signals SET consumed_at = ? WHERE being_id = ? AND episode_id = ? AND consumed_at IS NULL",
                         (utc_now(), being_id, episode_id),
                     )
+
+                # This opt-in belongs to the turn that just finished. Persist
+                # the letter with that turn before handling any newer mail.
+                if (not reply.tool_calls and nudge_step == steps - 1 and not ctx.messaged_creator
+                        and trigger in ("creator", "birth") and reply.text.startswith("/message_creator ")):
+                    letter = reply.text.removeprefix("/message_creator ").strip()
+                    if letter:
+                        execute_tool(ctx, "message_creator", {"text": letter})
+                        resume["messaged"] = ctx.messaged_creator
+                c.execute(
+                    "UPDATE episodes SET messages=?, steps=?, model=?, resume_state=?, "
+                    "habit_eligible=habit_eligible AND ? WHERE id=?",
+                    (json.dumps(messages, ensure_ascii=False), steps, model_spec, json.dumps(resume),
+                     int(config.life_partner_mode), episode_id),
+                )
 
             if on_event and (reply.text or reply.thinking):
                 on_event("being_thought", {
@@ -541,6 +597,7 @@ def run_episode(
             if reply.tool_calls:
                 for tc in reply.tool_calls:
                     result = execute_tool(ctx, tc.name, tc.arguments)
+                    resume["messaged"] = ctx.messaged_creator
                     messages.append({
                         "role": "tool",
                         "tool_call_id": tc.id,
@@ -549,8 +606,8 @@ def run_episode(
                     })
                     with store.tx() as c:
                         c.execute(
-                            "UPDATE episodes SET messages = ? WHERE id = ?",
-                            (json.dumps(messages, ensure_ascii=False), episode_id),
+                            "UPDATE episodes SET messages=?, resume_state=? WHERE id=?",
+                            (json.dumps(messages, ensure_ascii=False), json.dumps(resume), episode_id),
                         )
                     if on_event:
                         on_event("tool_used", {
@@ -585,17 +642,17 @@ def run_episode(
                         if new_imgs:
                             inj_msg["images"] = new_imgs
                         messages.append(inj_msg)
+                        if any(r["sender_type"] == "creator" for r in new_rows):
+                            ctx.messaged_creator = False
+                            nudge_step = None
+                            trigger = "creator"
+                            ctx.creator_sent_voice = ctx.creator_sent_voice or new_voice
+                            resume.update(trigger=trigger, voice=ctx.creator_sent_voice, messaged=False, offer_step=None)
                         c.execute(
-                            "UPDATE episodes SET messages = ? WHERE id = ?",
-                            (json.dumps(messages, ensure_ascii=False), episode_id),
+                            "UPDATE episodes SET messages=?, resume_state=? WHERE id=?",
+                            (json.dumps(messages, ensure_ascii=False), json.dumps(resume), episode_id),
                         )
                 if new_rows:
-                    if any(r["sender_type"] == "creator" for r in new_rows):
-                        ctx.messaged_creator = False
-                        nudge_step = None
-                        trigger = "creator"
-                    if new_voice:
-                        ctx.creator_sent_voice = True
                     if on_event:
                         on_event("mid_episode_message_received", {
                             "being_id": being_id,
@@ -624,34 +681,18 @@ def run_episode(
                         )
                 continue
 
-            if trigger in ("creator", "birth") and not ctx.messaged_creator:
-                if nudge_step is None and steps < max_steps:
-                    nudge_step = steps
-                    messages.append({
-                        "role": "user",
-                        "text": (
-                            "(Home) Your previous text was recorded as private inner thought. "
-                            "If you want to speak to your creator, call `message_creator`. "
-                            "If tool calls are unavailable, you may instead start your next reply "
-                            "with `/message_creator ` followed only by the letter you want to send. "
-                            "You can also call `sleep` or simply stay silent."
-                        ),
-                    })
-                    with store.tx() as c:
-                        c.execute(
-                            "UPDATE episodes SET messages = ? WHERE id = ?",
-                            (json.dumps(messages, ensure_ascii=False), episode_id),
-                        )
-                    continue
-                # Only an explicit response to the offer can speak for a tool-less
-                # model. Journal text (including earlier turns) is never a letter.
-                if nudge_step == steps - 1 and reply.text.startswith("/message_creator "):
-                    letter = reply.text.removeprefix("/message_creator ").strip()
-                    if letter:
-                        execute_tool(ctx, "message_creator", {"text": letter})
-                break
-            else:
-                break
+            if (trigger in ("creator", "birth") and not ctx.messaged_creator
+                    and nudge_step is None and steps < max_steps):
+                nudge_step = steps
+                resume["offer_step"] = steps
+                messages.append({"role": "user", "text": LETTER_OFFER})
+                with store.tx() as c:
+                    c.execute(
+                        "UPDATE episodes SET messages=?, resume_state=? WHERE id=?",
+                        (json.dumps(messages, ensure_ascii=False), json.dumps(resume), episode_id),
+                    )
+                continue
+            break
 
         # Finalize episode
         sleep_info = ctx.sleep_requested or {}

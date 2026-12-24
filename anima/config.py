@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
@@ -361,12 +362,20 @@ class Config:
         return self._lookup_env_or_dotenv("GROQ_API_KEY")
 
     def get_timezone(self) -> Any:
-        tz_name = str(self.user_timezone or "").strip()
-        if tz_name:
+        # astimezone().tzinfo captures today's offset only. Calendar arithmetic
+        # needs the rules for the date of the event, including DST transitions.
+        env_zone = os.environ.get("TZ", "").lstrip(":")
+        for name in (str(self.user_timezone or "").strip(), env_zone):
+            if name:
+                try:
+                    return ZoneInfo(name)
+                except (ZoneInfoNotFoundError, ValueError):
+                    pass
+        if not env_zone or os.path.isabs(env_zone):
             try:
-                from zoneinfo import ZoneInfo
-                return ZoneInfo(tz_name)
-            except Exception:
+                with Path(env_zone or "/etc/localtime").open("rb") as localtime:
+                    return ZoneInfo.from_file(localtime)
+            except (OSError, ValueError):
                 pass
         return datetime.now().astimezone().tzinfo or timezone.utc
 

@@ -94,15 +94,18 @@ class MonitorEngine:
 
     def dismiss_disabled_prompts(self, *, locked_being: str | None = None) -> None:
         """Retire automatic work only. Never interrupt a live wake."""
-        cfg = self.world.config
-        if cfg.life_partner_mode and cfg.morning_briefing_enabled and cfg.life_checkin_enabled:
-            return
         rows = self.store.query(
             "SELECT id, being_id, category, detail, episode_id FROM life_signals "
             "WHERE consumed_at IS NULL AND (episode_id IS NULL OR being_id=?) "
             "AND category IN ('briefing','life_checkin')", (locked_being,),
         )
-        pending = [row for row in rows if self._prompt_disabled(row["category"], json.loads(row["detail"]))]
+        # A check-in may have waited in the queue across a quiet-hours
+        # boundary. Release its dedup key so tick_due can reassess it later.
+        pending = [
+            row for row in rows
+            if self._prompt_disabled(row["category"], json.loads(row["detail"]))
+            or (row["category"] == "life_checkin" and self.world.habits.is_quiet_hours(row["being_id"]))
+        ]
         self._dismiss_pending(pending, locked_being=locked_being)
 
     def _dismiss_pending(
@@ -506,9 +509,12 @@ class MonitorEngine:
         def slot(event: dict[str, Any]) -> tuple[str, str, str]:
             return (event.get("uid", ""), event["start"], event["title"])
 
+        def conflict_slot(event: dict[str, Any]) -> tuple[str, str, str, str]:
+            return (*slot(event), event["end"])
+
         live = {slot(e) for e in events}
         prep = {slot(e): e for e in upcoming}
-        overlaps = {frozenset((slot(c["event_a"]), slot(c["event_b"]))) for c in conflicts}
+        overlaps = {frozenset((conflict_slot(c["event_a"]), conflict_slot(c["event_b"]))) for c in conflicts}
         pending = self.store.query(
             "SELECT id, being_id, category, detail, episode_id, severity FROM life_signals "
             "WHERE being_id=? AND consumed_at IS NULL "
@@ -530,7 +536,7 @@ class MonitorEngine:
                 pair = (detail["event_a"], detail["event_b"])
                 expired = min(datetime.fromisoformat(e["end"]) for e in pair) <= now
                 in_window = max(datetime.fromisoformat(e["start"]) for e in pair) <= end
-                if expired or (complete and in_window and frozenset(map(slot, pair)) not in overlaps):
+                if expired or (complete and in_window and frozenset(map(conflict_slot, pair)) not in overlaps):
                     stale.append(row)
         if any(row["episode_id"] is not None for row in stale):
             # A scanner may overlap a live provider call in another process.

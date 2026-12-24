@@ -286,6 +286,8 @@
   let activityData = null;
   let activeTab = "letters";
   let activeModelRole = "primary";
+  let modelTarget = null;
+  let catalogVersion = 0;
   let commandReplies = [];
   let pendingImages = [];
 
@@ -1099,7 +1101,8 @@
 
   function updateComposer() {
     const blocked = !overview || activeBeingId !== requestedBeingId;
-    for (const id of ["chat-input", "btn-send", "btn-attach-image"]) $(id).disabled = blocked;
+    for (const id of ["chat-input", "btn-send", "btn-attach-image", "open-model-modal"]) $(id).disabled = blocked;
+    if (blocked && $("model-dialog").open) $("model-dialog").close();
   }
 
   async function loadBeing(id = requestedBeingId) {
@@ -1200,16 +1203,19 @@
   }
 
   async function loadModelsDialog() {
+    if (!$("model-dialog").open || modelTarget !== activeBeingId) return;
+    const version = ++catalogVersion;
     renderCircuitSummary();
+    $("custom-model-input").value = currentRoleModel();
     const localBox = $("local-models-list");
     const cloudBox = $("cloud-models-list");
     localBox.replaceChildren(el("p", { class: "muted", text: "…" }));
     cloudBox.replaceChildren();
 
     const catalog = await api("/api/models");
+    if (version !== catalogVersion || !$("model-dialog").open || modelTarget !== activeBeingId) return;
     renderChatGPTBanner(catalog.chatgpt);
     const current = currentRoleModel();
-    $("custom-model-input").value = current;
 
     localBox.replaceChildren();
     for (const req of (catalog.auth_required || [])) {
@@ -1256,14 +1262,18 @@
   }
 
   async function applyModel(spec) {
+    const target = modelTarget;
+    if (!$("model-dialog").open || target !== activeBeingId || target !== requestedBeingId) return;
+    const version = catalogVersion;
     const applyAll = $("apply-all-beings").checked;
     try {
       const res = await api("/api/model", {
         method: "POST",
-        body: JSON.stringify({ model: spec, role: activeModelRole, being_id: activeBeingId, apply_all: applyAll }),
+        body: JSON.stringify({ model: spec, role: activeModelRole, being_id: target, apply_all: applyAll }),
       });
       showToast(`${t("model_switched")}[${res.role}] ${res.model || "(cleared)"}`);
       await loadState();
+      if (version !== catalogVersion || !$("model-dialog").open || target !== modelTarget) return;
       renderCircuitSummary();
       $("custom-model-input").value = currentRoleModel();
     } catch (err) {
@@ -1391,6 +1401,9 @@
   });
 
   $("open-model-modal").addEventListener("click", () => {
+    if (!overview || activeBeingId !== requestedBeingId) return;
+    modelTarget = activeBeingId;
+    $("apply-all-beings").checked = false;
     $("model-dialog").showModal();
     loadModelsDialog().catch((err) => showToast(err.message));
   });
