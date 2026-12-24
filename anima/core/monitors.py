@@ -96,6 +96,7 @@ class MonitorEngine:
         dedup_key: str = "",
         cooldown_minutes: int = 60,
         wake_if_urgent: bool = True,
+        checkpoint: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         sev = str(severity or "normal").strip().lower()
         if sev not in ("urgent", "normal", "info"):
@@ -103,18 +104,17 @@ class MonitorEngine:
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat(timespec="seconds")
 
-        if dedup_key:
-            cutoff = (now_dt - timedelta(minutes=max(1, int(cooldown_minutes)))).isoformat(timespec="seconds")
-            dup = self.store.query_one(
-                "SELECT id FROM life_signals WHERE being_id = ? AND dedup_key = ? AND created_at >= ? LIMIT 1",
-                (being_id, dedup_key, cutoff),
-            )
-            if dup:
-                return {"created": False, "deduped": True, "id": int(dup["id"]), "woke_being": False}
-
         clean_title = str(title or "").replace("\r", " ").replace("\n", " ").strip()[:200]
         woke = False
         with self.store.tx() as c:
+            if dedup_key:
+                cutoff = (now_dt - timedelta(minutes=max(1, int(cooldown_minutes)))).isoformat(timespec="seconds")
+                dup = self.store.query_one(
+                    "SELECT id FROM life_signals WHERE being_id = ? AND dedup_key = ? AND created_at >= ? LIMIT 1",
+                    (being_id, dedup_key[:160], cutoff),
+                )
+                if dup:
+                    return {"created": False, "deduped": True, "id": int(dup["id"]), "woke_being": False}
             cur = c.execute(
                 "INSERT INTO life_signals(being_id, category, severity, title, summary, detail, dedup_key, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -130,6 +130,9 @@ class MonitorEngine:
                 ),
             )
             sig_id = int(cur.lastrowid)
+            # Checkpoints must never become visible before their signal.
+            for key, value in (checkpoint or {}).items():
+                self.store.kv_set(key, value)
             if sev == "urgent" and wake_if_urgent:
                 c.execute(
                     "UPDATE beings SET wake_requested_at = COALESCE(wake_requested_at, ?) WHERE id = ?",
@@ -430,7 +433,8 @@ class MonitorEngine:
         hours_ahead = int(cfg.get("hours_ahead") or 36)
         prep_mins = int(cfg.get("meeting_prep_minutes") or 60)
         urgent_prep_mins = int(cfg.get("urgent_prep_minutes") or 25)
-        events = self.world.connectors.fetch_calendar_events(hours_ahead=hours_ahead, now_utc=now_dt)
+        warnings: list[str] = []
+        events = self.world.connectors.fetch_calendar_events(hours_ahead=hours_ahead, now_utc=now_dt, warnings=warnings)
         conflicts = detect_calendar_conflicts(events)
         upcoming = upcoming_meeting_prep(events, now_utc=now_dt, within_minutes=prep_mins)
 
@@ -486,7 +490,10 @@ class MonitorEngine:
             )
             emitted.append(sig)
 
-        return emitted, {"events_seen": len(events), "conflicts": len(conflicts), "upcoming": len(upcoming)}
+        return emitted, {
+            "events_seen": len(events), "conflicts": len(conflicts), "upcoming": len(upcoming),
+            "warnings": list(dict.fromkeys(warnings)),
+        }
 
     def _check_system_metric(
         self,

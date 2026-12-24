@@ -331,6 +331,7 @@ def build_wake_message(
     recent_conversation: list[dict[str, Any]] | None = None,
     relevant_skills: list[dict[str, Any]] | None = None,
     life_signals: list[dict[str, Any]] | None = None,
+    included_signal_ids: list[int] | None = None,
     habit_hint: str = "",
 ) -> str:
     now_local = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -449,6 +450,8 @@ def build_wake_message(
                 break
             parts.append(entry)
             sig_used += len(entry)
+            if included_signal_ids is not None:
+                included_signal_ids.append(int(s['id']))
 
     if relevant_skills:
         parts.append("\n## Relevant Playbooks (room/skills — call `skill(action='read', slug=...)` if needed)")

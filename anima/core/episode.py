@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -63,6 +64,24 @@ def _load_message_images(rows: list[dict[str, Any]], *, max_images: int = 4) -> 
     return images
 
 
+def _follow_up_wake(c: sqlite3.Connection, being_id: str, now: str, *, backoff: bool = False) -> str | None:
+    """Preserve concurrent arrivals, but defer the alert backlog during provider backoff."""
+    unread = c.execute(
+        "SELECT 1 FROM messages WHERE recipient_type='being' AND recipient_id=? AND read_at IS NULL LIMIT 1",
+        (being_id,),
+    ).fetchone()
+    if unread:
+        return now
+    if backoff:
+        return None
+    urgent = c.execute(
+        "SELECT 1 FROM life_signals WHERE being_id=? AND severity='urgent' "
+        "AND consumed_at IS NULL AND episode_id IS NULL LIMIT 1",
+        (being_id,),
+    ).fetchone()
+    return now if urgent else None
+
+
 def _drain_mid_episode_messages(store: Store, being_id: str) -> tuple[list[dict[str, Any]], list[dict[str, str]], bool]:
     """Atomically fetch and mark unread messages that arrived while a being is mid-waking.
 
@@ -86,15 +105,7 @@ def _drain_mid_episode_messages(store: Store, being_id: str) -> tuple[list[dict[
         ids = tuple(int(r["id"]) for r in rows)
         placeholders = ",".join("?" for _ in ids)
         c.execute(f"UPDATE messages SET read_at = ? WHERE id IN ({placeholders})", (now, *ids))
-        remaining = c.execute(
-            "SELECT 1 FROM messages WHERE recipient_type = 'being' AND recipient_id = ? AND read_at IS NULL LIMIT 1",
-            (being_id,),
-        ).fetchone()
-        urgent_sig = c.execute(
-            "SELECT 1 FROM life_signals WHERE being_id = ? AND consumed_at IS NULL AND severity = 'urgent' LIMIT 1",
-            (being_id,),
-        ).fetchone()
-        if remaining is None and urgent_sig is None:
+        if not _follow_up_wake(c, being_id, now):
             c.execute("UPDATE beings SET wake_requested_at = NULL WHERE id = ?", (being_id,))
     images = _load_message_images(rows, max_images=4)
     has_voice = any(r.get("sender_type") == "creator" and r.get("channel") == "telegram_voice" for r in rows)
@@ -203,6 +214,11 @@ def run_episode(
         steps = int(running["steps"] or 0)
         trigger = running["trigger"]
         model_spec = being["model"]
+        with store.tx() as c:
+            c.execute(
+                "UPDATE beings SET status = 'awake', wake_requested_at = ? WHERE id = ?",
+                (_follow_up_wake(c, being_id, now), being_id),
+            )
     else:
         if not state.get("birth_done"):
             trigger = "birth"
@@ -259,7 +275,7 @@ def run_episode(
             relevant_skills = []
 
         habit_hint = ""
-        if habits is not None:
+        if habits is not None and config.life_partner_mode:
             try:
                 habit_hint = habits.format_wake_hint(being_id)
             except Exception:
@@ -309,6 +325,7 @@ def run_episode(
             r for r in reversed(recent_rows) if int(r["id"]) not in unread_ids
         ][-RECENT_CONVERSATION_LIMIT:]
 
+        included_signal_ids: list[int] = []
         wake_text = build_wake_message(
             being=being,
             trigger=trigger,
@@ -324,6 +341,7 @@ def run_episode(
             recent_conversation=recent_conversation,
             relevant_skills=relevant_skills,
             life_signals=pending_signals,
+            included_signal_ids=included_signal_ids,
             habit_hint=habit_hint,
         )
         wake_images: list[dict[str, str]] = []
@@ -359,17 +377,19 @@ def run_episode(
                 ids = tuple(int(m["id"]) for m in unread)
                 placeholders = ",".join("?" for _ in ids)
                 c.execute(f"UPDATE messages SET read_at = ? WHERE id IN ({placeholders})", (now, *ids))
-            if pending_signals:
-                sig_ids = tuple(int(s["id"]) for s in pending_signals)
-                s_ph = ",".join("?" for _ in sig_ids)
-                c.execute(
-                    f"UPDATE life_signals SET consumed_at = ?, episode_id = ? WHERE id IN ({s_ph}) AND consumed_at IS NULL",
-                    (now, episode_id, *sig_ids),
+            # Reserve only the entries present in this persisted prompt. A restart
+            # resumes the same episode, so the reservation survives a process exit.
+            if included_signal_ids:
+                c.executemany(
+                    "UPDATE life_signals SET episode_id = ? WHERE id = ? AND being_id = ? AND consumed_at IS NULL",
+                    [(episode_id, sid, being_id) for sid in included_signal_ids],
                 )
+            # Recheck inside the write transaction: messages and urgent signals
+            # can arrive while we fetch memories or render the initial prompt.
             state["active_episode_id"] = episode_id
             c.execute(
-                "UPDATE beings SET status = 'awake', last_wake_at = ?, wake_requested_at = NULL, state = ? WHERE id = ?",
-                (now, json.dumps(state, ensure_ascii=False), being_id),
+                "UPDATE beings SET status = 'awake', last_wake_at = ?, wake_requested_at = ?, state = ? WHERE id = ?",
+                (now, _follow_up_wake(c, being_id, now), json.dumps(state, ensure_ascii=False), being_id),
             )
         if rn_being:
             store.kv_set(rn_being_key, "")
@@ -457,6 +477,12 @@ def run_episode(
                     "UPDATE episodes SET messages = ?, steps = ?, model = ? WHERE id = ?",
                     (json.dumps(messages, ensure_ascii=False), steps, model_spec, episode_id),
                 )
+
+                if steps == 1:
+                    c.execute(
+                        "UPDATE life_signals SET consumed_at = ? WHERE being_id = ? AND episode_id = ? AND consumed_at IS NULL",
+                        (utc_now(), being_id, episode_id),
+                    )
 
             if on_event and (reply.text or reply.thinking):
                 on_event("being_thought", {
@@ -664,10 +690,17 @@ def run_episode(
                 "UPDATE episodes SET status = 'failed', ended_at = ?, summary = ? WHERE id = ?",
                 (ended, f"Provider error: {exc}", episode_id),
             )
+            # A first-turn failure has no recorded reply. Retry those signals
+            # at the normal provider backoff without replaying completed actions.
+            if steps == 0:
+                c.execute(
+                    "UPDATE life_signals SET episode_id = NULL WHERE being_id = ? AND episode_id = ? AND consumed_at IS NULL",
+                    (being_id, episode_id),
+                )
             state["active_episode_id"] = None
             c.execute(
-                "UPDATE beings SET status = 'sleeping', next_wake_at = ?, state = ? WHERE id = ?",
-                (retry_at, json.dumps(state, ensure_ascii=False), being_id),
+                "UPDATE beings SET status = 'sleeping', next_wake_at = ?, wake_requested_at = ?, state = ? WHERE id = ?",
+                (retry_at, _follow_up_wake(c, being_id, ended, backoff=True), json.dumps(state, ensure_ascii=False), being_id),
             )
         store.log_event("episode_failed", {"episode_id": episode_id, "error": str(exc)}, being_id=being_id)
         if on_event:

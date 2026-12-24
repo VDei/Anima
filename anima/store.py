@@ -440,7 +440,7 @@ CREATE TABLE IF NOT EXISTS pending_approvals (
     action_type TEXT NOT NULL,                   -- send_email | external_action | run_task | other
     summary TEXT NOT NULL,
     payload TEXT NOT NULL DEFAULT '{}',
-    status TEXT NOT NULL DEFAULT 'pending',      -- pending | approved | rejected | executed | failed | expired
+    status TEXT NOT NULL DEFAULT 'pending',      -- pending | approved | rejected | executed | failed | delivery_unknown | expired
     created_at TEXT NOT NULL,
     decided_at TEXT,
     decided_by TEXT NOT NULL DEFAULT '',

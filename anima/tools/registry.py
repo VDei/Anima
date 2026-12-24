@@ -1218,9 +1218,10 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                         w_mins = max(5, min(1440, int(args.get("within_minutes") or 120)))
                     except (TypeError, ValueError):
                         w_mins = 120
-                    evs = ctx.connectors.fetch_calendar_events(hours_ahead=max(3, w_mins // 60 + 2))
+                    warnings: list[str] = []
+                    evs = ctx.connectors.fetch_calendar_events(hours_ahead=max(3, w_mins // 60 + 2), warnings=warnings)
                     preps = upcoming_meeting_prep(evs, within_minutes=w_mins)
-                    if not preps:
+                    if not preps and not warnings:
                         return f"No upcoming meetings within the next {w_mins} minutes."
                     lines = [
                         f"- In {p['minutes_until']}m ({p['start'][:16]}): {p['title']}"
@@ -1229,14 +1230,14 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                         + (f"\n  Notes: {p['description'][:260]}" if p.get("description") else "")
                         for p in preps
                     ]
-                    return _UNTRUSTED_NOTICE + "\n" + wrap_untrusted_external("meeting_prep", "\n".join(lines))
+                    return _UNTRUSTED_NOTICE + "\n" + wrap_untrusted_external("meeting_prep", "\n".join(warnings[:5] + lines))
                 try:
                     hours = 24 if act == "calendar_today" else max(1, min(336, int(args.get("hours_ahead") or 48)))
                 except (TypeError, ValueError):
                     hours = 48
                 cal = ctx.connectors.format_calendar_summary(hours_ahead=hours)
                 if act == "calendar_conflicts":
-                    if not cal["conflicts"]:
+                    if not cal["conflicts"] and not cal.get("warnings"):
                         return "No overlapping calendar conflicts detected."
                     return cal["notice"] + "\n" + cal["untrusted_text"]
                 return cal["notice"] + "\n" + cal["untrusted_text"]

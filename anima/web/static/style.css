@@ -416,6 +416,13 @@ input[type=text], input[type=password], select {
   background: rgba(180, 83, 9, 0.14);
   border-bottom-color: var(--warn);
 }
+#approval-banner-text {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 28vh;
+  overflow-y: auto;
+}
 .cu-banner-text {
   font-weight: 500;
 }

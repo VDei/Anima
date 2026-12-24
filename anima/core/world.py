@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import os
 import queue
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any
+from pathlib import Path
+from typing import Any, BinaryIO
 
 from ..animals import AnimalHouse
 from ..config import Config
@@ -33,6 +36,40 @@ from .proactive import ApprovalQueue, ProactiveLifeEngine
 from .subagent import SubagentRunner
 
 log = logging.getLogger("anima.world")
+
+
+class _HomeLock:
+    """Non-blocking ownership released by the OS even on an unclean exit."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._file: BinaryIO | None = None
+        self._local = threading.Lock()
+
+    def acquire(self) -> bool:
+        if not self._local.acquire(blocking=False):
+            return False
+        try:
+            self._file = self.path.open("a+b")
+            if os.name == "nt":
+                import msvcrt
+                self._file.seek(0)
+                msvcrt.locking(self._file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self._file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError as exc:
+            self.release()
+            if isinstance(exc, BlockingIOError) or (os.name == "nt" and isinstance(exc, PermissionError)):
+                return False
+            raise
+
+    def release(self) -> None:
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+        self._local.release()
 
 
 class World:
@@ -62,7 +99,9 @@ class World:
         self.proactive = ProactiveLifeEngine(self)
         self.subagents = SubagentRunner(self)
         self.federation = FederationHub(self)
-        self._wake_locks: dict[str, threading.Lock] = {}
+        self._daemon_lock = _HomeLock(config.home / ".daemon.lock")
+        self._daemon_started = False
+        self._wake_locks: dict[str, _HomeLock] = {}
         self._lock_guard = threading.Lock()
         self._subscribers: list[queue.Queue[dict[str, Any]]] = []
         self._sub_lock = threading.Lock()
@@ -71,7 +110,6 @@ class World:
 
     def close(self) -> None:
         self.stop_background()
-        self.federation.stop_server()
         self.subagents.cancel_all()
         self.computer.close()
         self.browser.close()
@@ -218,6 +256,7 @@ class World:
         telegram_update_id: int | None = None,
         advance_telegram_offset: int | None = None,
         skip_wake: bool = False,
+        email_seen_keys: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         cleaned = text.strip()
         atts = attachments or []
@@ -368,6 +407,15 @@ class World:
                 self.publish("computer_use_updated", self.computer.status())
                 return {"ok": True, "command": cmd, "reply": "Computer Use access revoked."}
 
+            if cmd == "/approval":
+                item = self.approvals.get(int(arg)) if arg.isdigit() else None
+                if not item:
+                    return {"ok": False, "command": cmd, "reply": "Use /approval <existing ID>."}
+                detail = self.approvals.format_payload_preview(item)
+                return {"ok": True, "command": cmd, "reply": (
+                    f"#{item['id']} [{item['status']}] {item['summary']}\n{detail}\n{item['result']}"
+                ).strip()}
+
             if cmd == "/approve":
                 if not arg.isdigit():
                     pend = self.approvals.list(status="pending", limit=10)
@@ -378,7 +426,7 @@ class World:
                         preview = self.approvals.format_payload_preview(p, max_body=160)
                         extra = ("\n  " + preview.replace("\n", "\n  ")) if preview else ""
                         lines.append(f"- #{p['id']} [{p['action_type']}]: {p['summary']}{extra}")
-                    return {"ok": True, "command": "/approve", "reply": "Pending approvals:\n" + "\n".join(lines) + "\nReply `/approve <id>` or `/reject <id>`."}
+                    return {"ok": True, "command": "/approve", "reply": "Pending approvals (full details: /approval <id>):\n" + "\n".join(lines) + "\nReply `/approve <id>` or `/reject <id>`."}
                 res = self.approvals.decide(int(arg), approve=True, decided_by=channel)
                 return {"ok": bool(res.get("ok")), "command": "/approve", "reply": res.get("error") or f"Approval #{arg} → `{res['status']}`. {res.get('result', '')}".strip()}
 
@@ -430,6 +478,8 @@ class World:
         now = utc_now()
         duplicate_id: int | None = None
         with self.store.tx() as c:
+            if email_seen_keys and self.store.kv_get(email_seen_keys[0], False):
+                return {"ok": True, "duplicate": True, "being_id": bid}
             if telegram_update_id is not None:
                 dup = c.execute(
                     "SELECT id FROM messages WHERE telegram_update_id = ? LIMIT 1",
@@ -451,6 +501,8 @@ class World:
                     ),
                 )
                 msg_id = int(cur.lastrowid)
+                for key in email_seen_keys:
+                    self.store.kv_set(key, True)
                 c.execute("UPDATE beings SET wake_requested_at = ? WHERE id = ?", (now, bid))
             else:
                 msg_id = duplicate_id
@@ -495,10 +547,11 @@ class World:
 
     # ---- Waking, Dreaming, LoRA Export ----
 
-    def _lock_for(self, being_id: str) -> threading.Lock:
+    def _lock_for(self, being_id: str) -> _HomeLock:
         with self._lock_guard:
             if being_id not in self._wake_locks:
-                self._wake_locks[being_id] = threading.Lock()
+                key = hashlib.sha256(being_id.encode()).hexdigest()[:24]
+                self._wake_locks[being_id] = _HomeLock(self.config.home / f".wake-{key}.lock")
             return self._wake_locks[being_id]
 
     def wake_being_async(self, being_id: str, trigger: str = "schedule") -> None:
@@ -506,7 +559,7 @@ class World:
 
     def wake_being(self, being_id: str, trigger: str = "schedule") -> dict[str, Any]:
         lock = self._lock_for(being_id)
-        if not lock.acquire(blocking=False):
+        if not lock.acquire():
             return {"ok": True, "skipped": "already_awake", "being_id": being_id}
         try:
             res = run_episode(
@@ -540,7 +593,7 @@ class World:
 
     def dream_being(self, being_id: str, *, acquire_lock: bool = True) -> dict[str, Any]:
         lock = self._lock_for(being_id)
-        if acquire_lock and not lock.acquire(blocking=False):
+        if acquire_lock and not lock.acquire():
             return {"consolidated": 0, "insights": [], "focus_threads": [], "skipped": "busy"}
         try:
             row = self.store.query_one("SELECT * FROM beings WHERE id = ?", (being_id,))
@@ -550,7 +603,7 @@ class World:
                 c.execute("UPDATE beings SET status = 'dreaming' WHERE id = ?", (being_id,))
             self.publish("dream_started", {"being_id": being_id})
             try:
-                res = consolidate_sleep(self.store, self.memory, self.router, row)
+                res = consolidate_sleep(self.store, self.memory, self.router, row, life_partner_mode=self.config.life_partner_mode)
             finally:
                 with self.store.tx() as c:
                     c.execute("UPDATE beings SET status = 'sleeping' WHERE id = ?", (being_id,))
@@ -875,14 +928,50 @@ class World:
                 log.warning("Monthly auto LoRA training skipped: %s", exc)
         return results
 
+    def start_daemon(self) -> None:
+        """Shared initialization for the UI thread and the headless foreground loop."""
+        if self._daemon_started:
+            return
+        if not self._daemon_lock.acquire():
+            raise RuntimeError("Another Anima daemon already owns this home.")
+        try:
+            self.subagents.recover_orphaned_tasks()
+            # Older versions left the claim in "approved" on an SMTP crash.
+            # Do not silently retry a send whose outcome cannot be proven.
+            with self.store.tx() as c:
+                c.execute(
+                    "UPDATE pending_approvals SET status='delivery_unknown', result=? "
+                    "WHERE action_type='send_email' AND status='approved'",
+                    ("Delivery unconfirmed. Verify the sent mailbox before retrying.",),
+                )
+            # A separate CLI process can still own a live wake. Only recover
+            # abandoned work, and let step_once respect the home pause flag.
+            for row in self.store.query("SELECT id FROM beings WHERE status IN ('awake', 'dreaming')"):
+                bid = row["id"]
+                lock = self._lock_for(bid)
+                if not lock.acquire():
+                    continue
+                try:
+                    with self.store.tx() as c:
+                        c.execute(
+                            "UPDATE beings SET status = 'sleeping', wake_requested_at = CASE "
+                            "WHEN status = 'awake' THEN COALESCE(wake_requested_at, ?) ELSE wake_requested_at END "
+                            "WHERE id = ? AND status IN ('awake', 'dreaming')",
+                            (utc_now(), bid),
+                        )
+                finally:
+                    lock.release()
+            if self.config.federation_enabled:
+                self.federation.start_server()
+            self._daemon_started = True
+        except BaseException:
+            self._daemon_lock.release()
+            raise
+
     def start_background(self, *, interval: float = 4.0) -> None:
         if self._bg_thread and self._bg_thread.is_alive():
             return
-        # Mark orphaned subagent tasks from a previous crashed daemon ONLY when starting a daemon
-        self.subagents.recover_orphaned_tasks()
-        # Start dedicated auth-only federation listener (works in both headless `anima run` and `anima ui`)
-        if self.config.federation_enabled:
-            self.federation.start_server()
+        self.start_daemon()
         self._stop_event.clear()
 
         def _loop() -> None:
@@ -901,3 +990,6 @@ class World:
         if self._bg_thread and self._bg_thread.is_alive():
             self._bg_thread.join(timeout=3.0)
         self.federation.stop_server()
+        if self._daemon_started:
+            self._daemon_lock.release()
+            self._daemon_started = False

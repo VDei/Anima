@@ -119,7 +119,8 @@
       check_now: "Check now",
       trigger_briefing: "Morning Briefing Now",
       act_focus: "Active Focus Threads",
-      act_approvals: "Pending Approvals (Human-in-the-Loop)",
+      act_approvals: "Pending Approvals",
+      act_email_results: "Recent email delivery results",
       act_tasks: "Background Subagent Tasks",
       act_monitors: "Sleep-Active Monitors",
       act_signals: "Recent Life Signals",
@@ -253,7 +254,8 @@
       check_now: "Перевірити",
       trigger_briefing: "Ранковий брифінг зараз",
       act_focus: "Активні нитки уваги (Focus Threads)",
-      act_approvals: "Черга підтверджень (Human-in-the-Loop)",
+      act_approvals: "Черга підтверджень",
+      act_email_results: "Останні результати надсилання листів",
       act_tasks: "Фонові задачі суб-агентів",
       act_monitors: "Фонові монітори (працюють уві сні)",
       act_signals: "Останні життєві сигнали",
@@ -780,11 +782,11 @@
     if (item.action_type === "send_email") {
       const to = String(p.to || "(missing)");
       const subj = String(p.subject || "(no subject)");
-      const body = String(p.body || "").slice(0, 260);
+      const body = String(p.body || "");
       return `To: ${to} | Subject: ${subj}\n${body}`;
     }
     try {
-      return "Payload: " + JSON.stringify(p).slice(0, 260);
+      return "Payload: " + JSON.stringify(p);
     } catch (_) {
       return "";
     }
@@ -802,6 +804,16 @@
     }
   }
 
+  async function approveAction(id) {
+    try {
+      const result = await api(`/api/approvals/${id}/approve`, { method: "POST", body: "{}" });
+      showToast("#" + id + " · " + (result.result || result.status));
+    } finally {
+      // A failed SMTP attempt is terminal too. Never leave a stale Approve button.
+      await loadState();
+    }
+  }
+
   function renderApprovalBanner() {
     const banner = $("approval-banner");
     if (!banner) return;
@@ -813,7 +825,7 @@
     const top = pending[0];
     const detail = formatApprovalPayload(top);
     $("approval-banner-text").textContent = detail
-      ? `🛡️ #${top.id} [${top.action_type}] ${top.summary} — ${detail.replace(/\n+/g, " | ")}`
+      ? `🛡️ #${top.id} [${top.action_type}] ${top.summary} — ${detail}`
       : `🛡️ #${top.id} [${top.action_type}] ${top.summary}`;
     $("btn-app-approve").dataset.id = String(top.id);
     $("btn-app-reject").dataset.id = String(top.id);
@@ -918,9 +930,7 @@
               class: "btn small primary",
               text: t("approve"),
               onclick: (ev) => runButtonAction(ev, async () => {
-                const res = await api(`/api/approvals/${a.id}/approve`, { method: "POST", body: "{}" });
-                showToast(`#${a.id}: ${res.status || "approved"}`);
-                await loadState();
+                await approveAction(a.id);
               }),
             }),
             el("button", {
@@ -936,6 +946,15 @@
           ),
         );
         appCard.appendChild(itemEl);
+      }
+    }
+    const deliveries = (act.recent_approvals || []).filter(
+      (a) => a.action_type === "send_email" && ["executed", "failed", "delivery_unknown"].includes(a.status),
+    );
+    if (deliveries.length) {
+      appCard.appendChild(el("h4", { class: "subhead", text: t("act_email_results") }));
+      for (const a of deliveries) {
+        appCard.appendChild(el("p", { class: "act-item", text: "#" + a.id + " · " + a.status + " · " + a.result }));
       }
     }
     grid.appendChild(appCard);
@@ -1526,15 +1545,9 @@
   });
 
   if ($("btn-app-approve")) {
-    $("btn-app-approve").addEventListener("click", async () => {
-      const id = $("btn-app-approve").dataset.id;
-      if (!id) return;
-      try {
-        await api(`/api/approvals/${id}/approve`, { method: "POST", body: "{}" });
-        await loadState();
-      } catch (err) {
-        showToast(err.message);
-      }
+    $("btn-app-approve").addEventListener("click", (ev) => {
+      const id = ev.currentTarget.dataset.id;
+      if (id) runButtonAction(ev, () => approveAction(id));
     });
   }
   if ($("btn-app-reject")) {

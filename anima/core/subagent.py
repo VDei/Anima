@@ -68,27 +68,25 @@ class SubagentRunner:
     def recover_orphaned_tasks(self) -> int:
         """Mark any tasks still in queued/running from a previous crashed daemon as interrupted.
 
-        Must ONLY be called by daemon startup (`World.start_background()`), never by short-lived CLI commands.
+        Must only be called by World.start_daemon(), never by short-lived CLI commands.
         """
-        try:
-            now = utc_now()
-            with self.store.tx() as c:
-                cur = c.execute(
-                    "UPDATE background_tasks SET status = 'interrupted', error = 'Interrupted by process restart', ended_at = ? "
-                    "WHERE status IN ('queued', 'running')",
-                    (now,),
-                )
-                return int(cur.rowcount or 0)
-        except Exception:
-            return 0
+        with self.store.tx() as c:
+            cur = c.execute(
+                "UPDATE background_tasks SET status = 'interrupted', error = 'Interrupted by process restart', ended_at = ? "
+                "WHERE status IN ('queued', 'running')",
+                (utc_now(),),
+            )
+            return int(cur.rowcount or 0)
 
     def active_count(self) -> int:
         with self._guard:
-            alive = [tid for tid, th in self._threads.items() if th.is_alive()]
-            for dead in set(self._threads) - set(alive):
-                self._threads.pop(dead, None)
-                self._cancel_events.pop(dead, None)
-            return len(alive)
+            # Reservations include queued tasks before Thread.start().
+            return len(self._cancel_events)
+
+    def _release(self, task_id: int) -> None:
+        with self._guard:
+            self._cancel_events.pop(task_id, None)
+            self._threads.pop(task_id, None)
 
     def start(
         self,
@@ -110,12 +108,7 @@ class SubagentRunner:
         step_limit = max(1, min(int(max_steps or cfg_steps), cfg_steps))
         cancel_ev = threading.Event()
         with self._guard:
-            # Prune finished threads & enforce concurrency atomically inside the lock
-            dead = [tid for tid, th in self._threads.items() if not th.is_alive()]
-            for d in dead:
-                self._threads.pop(d, None)
-                self._cancel_events.pop(d, None)
-            if run_async and len(self._threads) >= cap_conc:
+            if len(self._cancel_events) >= cap_conc:
                 return {
                     "ok": False,
                     "error": f"Maximum concurrent background tasks ({cap_conc}) already running. Wait for one to finish or cancel it.",
@@ -129,26 +122,39 @@ class SubagentRunner:
                 )
                 task_id = int(cur.lastrowid)
             self._cancel_events[task_id] = cancel_ev
-            th: threading.Thread | None = None
-            if run_async:
-                th = threading.Thread(
-                    target=self._run_task,
-                    args=(task_id, being_id, clean_goal, clean_mode, step_limit, notify_when_done, cancel_ev, parent_episode_id),
-                    name=f"anima-subagent-{task_id}",
-                    daemon=True,
+
+        def run() -> dict[str, Any]:
+            try:
+                return self._run_task(
+                    task_id, being_id, clean_goal, clean_mode, step_limit,
+                    notify_when_done, cancel_ev, parent_episode_id,
                 )
-                self._threads[task_id] = th
+            finally:
+                self._release(task_id)
 
-        self.world.publish(
-            "subagent_updated",
-            {"id": task_id, "being_id": being_id, "status": "queued", "goal": clean_goal[:140]},
-        )
-
-        if run_async and th is not None:
-            th.start()
-            return {"ok": True, "id": task_id, "status": "queued", "max_steps": step_limit}
-
-        return self._run_task(task_id, being_id, clean_goal, clean_mode, step_limit, notify_when_done, cancel_ev, parent_episode_id)
+        try:
+            self.world.publish(
+                "subagent_updated",
+                {"id": task_id, "being_id": being_id, "status": "queued", "goal": clean_goal[:140]},
+            )
+            if run_async:
+                th = threading.Thread(target=run, name=f"anima-subagent-{task_id}", daemon=True)
+                with self._guard:
+                    if cancel_ev.is_set():
+                        self._cancel_events.pop(task_id, None)
+                        return {"ok": False, "id": task_id, "status": "cancelled"}
+                    self._threads[task_id] = th
+                    th.start()
+                return {"ok": True, "id": task_id, "status": "queued", "max_steps": step_limit}
+        except BaseException as exc:
+            self._release(task_id)
+            with self.store.tx() as c:
+                c.execute(
+                    "UPDATE background_tasks SET status='failed', ended_at=?, error=? WHERE id=? AND status='queued'",
+                    (utc_now(), str(exc)[:500], task_id),
+                )
+            raise
+        return run()
 
     def cancel(self, task_id: int, *, being_id: str | None = None) -> dict[str, Any]:
         if being_id:
@@ -176,8 +182,20 @@ class SubagentRunner:
 
     def cancel_all(self) -> None:
         with self._guard:
+            ids = list(self._cancel_events)
+            threads = list(self._threads.values())
             for ev in self._cancel_events.values():
                 ev.set()
+        if ids:
+            with self.store.tx() as c:
+                c.executemany(
+                    "UPDATE background_tasks SET status='cancelled', ended_at=? "
+                    "WHERE id=? AND status IN ('queued','running')",
+                    [(utc_now(), tid) for tid in ids],
+                )
+        for th in threads:
+            if th is not threading.current_thread():
+                th.join(timeout=1.0)
 
     def list_tasks(self, being_id: str | None = None, *, limit: int = 20) -> list[dict[str, Any]]:
         if being_id:
@@ -204,9 +222,6 @@ class SubagentRunner:
         parent_episode_id: int | None = None,
     ) -> dict[str, Any]:
         if cancel_ev.is_set():
-            with self._guard:
-                self._cancel_events.pop(task_id, None)
-                self._threads.pop(task_id, None)
             return {"ok": False, "id": task_id, "status": "cancelled", "steps": 0, "result_summary": "", "report_path": "", "error": ""}
 
         being = self.store.query_one("SELECT model, background_model, fallback_model FROM beings WHERE id = ?", (being_id,))
@@ -224,9 +239,6 @@ class SubagentRunner:
             cur = c.execute("UPDATE background_tasks SET status = 'running' WHERE id = ? AND status = 'queued'", (task_id,))
             transitioned = cur.rowcount > 0
         if not transitioned or cancel_ev.is_set():
-            with self._guard:
-                self._cancel_events.pop(task_id, None)
-                self._threads.pop(task_id, None)
             return {"ok": False, "id": task_id, "status": "cancelled", "steps": 0, "result_summary": "", "report_path": "", "error": ""}
         self.world.publish("subagent_updated", {"id": task_id, "being_id": being_id, "status": "running", "goal": goal[:140]})
 
@@ -282,6 +294,9 @@ class SubagentRunner:
                     temperature=0.4,
                     max_tokens=8192,
                 )
+                if cancel_ev.is_set():
+                    status = "cancelled"
+                    break
                 steps += 1
                 if reply.text.strip():
                     final_text = reply.text.strip()
@@ -303,11 +318,11 @@ class SubagentRunner:
                             "tool_name": tc.name,
                             "content": result[:8000],
                         })
-                    with self.store.tx() as c:
-                        c.execute("UPDATE background_tasks SET steps = ?, model = ? WHERE id = ?", (steps, used_model, task_id))
                     if cancel_ev.is_set():
                         status = "cancelled"
                         break
+                    with self.store.tx() as c:
+                        c.execute("UPDATE background_tasks SET steps = ?, model = ? WHERE id = ? AND status='running'", (steps, used_model, task_id))
                     if wrapup_bonus > 0 and not wrapup_notified and steps >= max_steps and steps < hard_limit:
                         wrapup_notified = True
                         messages.append({
@@ -345,15 +360,18 @@ class SubagentRunner:
                 summary = final_text + f"\n\n[Full report also saved in your room: `{report_rel}`]"
             else:
                 summary = final_text[:1800] if final_text else (err_text[:400] if err_text else "(completed with no summary)")
-            with self.store.tx() as c:
-                c.execute(
-                    "UPDATE background_tasks SET status = ?, model = ?, steps = ?, result_summary = ?, error = ?, ended_at = ? "
-                    "WHERE id = ? AND status != 'cancelled'",
-                    (status, used_model, steps, summary, err_text[:500], ended, task_id),
-                )
-            with self._guard:
-                self._cancel_events.pop(task_id, None)
-                self._threads.pop(task_id, None)
+            # cancel() and cancel_all() persist the terminal state themselves.
+            # A slow provider can return after the home database was closed.
+            if not cancel_ev.is_set():
+                with self.store.tx() as c:
+                    updated = c.execute(
+                        "UPDATE background_tasks SET status = ?, model = ?, steps = ?, result_summary = ?, error = ?, ended_at = ? "
+                        "WHERE id = ? AND status = 'running'",
+                        (status, used_model, steps, summary, err_text[:500], ended, task_id),
+                    )
+
+                    if not updated.rowcount:
+                        status = "cancelled"
 
         self.world.publish(
             "subagent_updated",

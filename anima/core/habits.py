@@ -48,6 +48,8 @@ class HabitTracker:
         self.config = config
 
     def compute_telemetry(self, being_id: str, *, sample_limit: int = 200) -> dict[str, Any]:
+        if not self.config.life_partner_mode:
+            return {}
         rows = self.store.query(
             "SELECT content, channel, created_at FROM messages "
             "WHERE sender_type = 'creator' AND recipient_type = 'being' AND recipient_id = ? "
@@ -168,6 +170,8 @@ class HabitTracker:
                 )
 
     def get_snapshot(self, being_id: str, *, refresh_telemetry: bool = False) -> dict[str, Any]:
+        if not self.config.life_partner_mode:
+            return {"telemetry": {}, "profile": {}, "updated_at": ""}
         if refresh_telemetry:
             self.compute_telemetry(being_id)
         row = self.store.query_one("SELECT telemetry, profile, updated_at FROM creator_habits WHERE being_id = ?", (being_id,))
@@ -187,6 +191,8 @@ class HabitTracker:
     def update_dialectical_profile(self, being_id: str, updates: dict[str, Any]) -> dict[str, Any]:
         """Merge DREAM's dialectical observations (routines, preferences, life_priorities, open_hypotheses)."""
         if not isinstance(updates, dict):
+            return {}
+        if not self.config.life_partner_mode:
             return {}
         snap = self.get_snapshot(being_id)
         prof = dict(snap.get("profile") or {})

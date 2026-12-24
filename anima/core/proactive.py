@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import smtplib
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
@@ -23,8 +24,8 @@ class ApprovalQueue:
         self.store: Store = world.store
 
     @staticmethod
-    def format_payload_preview(item: dict[str, Any], *, max_body: int = 240) -> str:
-        """Render the exact execution payload so creators verify real recipients/contents, not just LLM summary."""
+    def format_payload_preview(item: dict[str, Any], *, max_body: int | None = None) -> str:
+        """Render the full stored action by default. Short alerts can link to /approval ID."""
         atype = str(item.get("action_type") or "").strip()
         payload = item.get("payload")
         if isinstance(payload, str):
@@ -38,11 +39,11 @@ class ApprovalQueue:
             to_v = str(payload.get("to") or "").replace("\r", "").replace("\n", " ").strip()
             subj_v = str(payload.get("subject") or "").replace("\r", "").replace("\n", " ").strip()
             body_v = str(payload.get("body") or "").strip()
-            if len(body_v) > max_body:
+            if max_body is not None and len(body_v) > max_body:
                 body_v = body_v[:max_body].rstrip() + "…"
             return f"To: {to_v}\nSubject: {subj_v}\nBody: {body_v}"
         raw_j = json.dumps(payload, ensure_ascii=False)
-        if len(raw_j) > max_body:
+        if max_body is not None and len(raw_j) > max_body:
             raw_j = raw_j[:max_body].rstrip() + "…"
         return f"Payload: {raw_j}"
 
@@ -70,7 +71,9 @@ class ApprovalQueue:
                 raise ValueError("send_email approval requires a non-empty payload.subject.")
             if not body:
                 raise ValueError("send_email approval requires a non-empty payload.body.")
-            clean_payload = {"to": to_addr[:200], "subject": subj[:200], "body": body[:10_000]}
+            if len(to_addr) > 200 or len(subj) > 200 or len(body) > 10_000:
+                raise ValueError("Email exceeds the recipient, subject or body limit (200/200/10000 characters).")
+            clean_payload = {"to": to_addr, "subject": subj, "body": body}
         now = utc_now()
         with self.store.tx() as c:
             cur = c.execute(
@@ -150,6 +153,14 @@ class ApprovalQueue:
                 return {"ok": False, "error": f"Approval #{approval_id} is already '{existing['status']}'."}
             row = c.execute("SELECT * FROM pending_approvals WHERE id = ?", (int(approval_id),)).fetchone()
 
+            # Durable claim before SMTP. If the process dies after the server
+            # accepts DATA there is no safe way to infer delivery or resend.
+            if approve and row["action_type"] == "send_email":
+                c.execute(
+                    "UPDATE pending_approvals SET status='delivery_unknown', result=? WHERE id=?",
+                    ("Approved. Delivery unconfirmed. Verify the sent mailbox before retrying.", approval_id),
+                )
+
         item = dict(row)
         try:
             payload = json.loads(item.get("payload") or "{}")
@@ -166,8 +177,13 @@ class ApprovalQueue:
                     subject=str(payload.get("subject") or ""),
                     body=str(payload.get("body") or ""),
                 )
+                if not res.get("ok", True):
+                    raise RuntimeError(res.get("error") or "SMTP rejected the message")
                 final_status = "executed"
                 result_text = f"Email sent to {res['to']} ({res['subject']})."
+            except (TimeoutError, ConnectionError, smtplib.SMTPServerDisconnected):
+                final_status = "delivery_unknown"
+                result_text = "Delivery unconfirmed. Verify the sent mailbox before retrying."
             except Exception as exc:
                 final_status = "failed"
                 result_text = f"Email send failed: {exc}"
@@ -201,7 +217,10 @@ class ApprovalQueue:
             cooldown_minutes=60,
             wake_if_urgent=approve,
         )
-        return {"ok": True, "id": int(approval_id), "status": final_status, "result": result_text, "summary": item["summary"]}
+        outcome = {"id": int(approval_id), "status": final_status, "result": result_text, "summary": item["summary"]}
+        if final_status in ("failed", "delivery_unknown"):
+            return {"ok": False, "error": result_text, **outcome}
+        return {"ok": True, **outcome}
 
 
 def _parse_hhmm(raw: str) -> tuple[int, int]:
@@ -295,8 +314,6 @@ class ProactiveLifeEngine:
         bundle = "\n\n".join(sections)
         if len(bundle) > 1900:
             bundle = bundle[:1880].rstrip() + "\n… (truncated)"
-        self.store.kv_set(f"last_briefing_day:{bid}", today_str)
-        self.store.kv_set(f"last_briefing_at:{bid}", now_utc.isoformat(timespec="seconds"))
         sig = self.world.monitors.record_signal(
             being_id=bid,
             category="briefing",
@@ -307,11 +324,17 @@ class ProactiveLifeEngine:
             dedup_key="" if manual else f"briefing:{today_str}",
             cooldown_minutes=0 if manual else 720,
             wake_if_urgent=wake_now,
+            checkpoint={
+                f"last_briefing_day:{bid}": today_str,
+                f"last_briefing_at:{bid}": now_utc.isoformat(timespec="seconds"),
+            },
         )
         return {"ok": True, "being_id": bid, "day": today_str, "signal": sig, "calendar_events": cal_events_count, "calendar_conflicts": cal_conflicts_count}
 
     def tick_due(self, *, now_local: datetime | None = None) -> dict[str, Any]:
         """Evaluate scheduled morning briefings and gentle life check-ins for all sleeping beings."""
+        if not self.world.config.life_partner_mode:
+            return {"briefings": [], "checkins": []}
         now_l, now_utc = self._resolve_local_and_utc(now_local)
         today_str = now_l.strftime("%Y-%m-%d")
         briefings_fired: list[str] = []

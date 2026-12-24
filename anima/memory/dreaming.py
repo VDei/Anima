@@ -45,6 +45,7 @@ def consolidate_sleep(
     being_row: dict[str, Any],
     *,
     max_episodes: int = 8,
+    life_partner_mode: bool = True,
 ) -> dict[str, Any]:
     """Run a quiet sleep-consolidation pass for a being.
 
@@ -102,7 +103,7 @@ def consolidate_sleep(
     )
     habit_row = store.query_one("SELECT profile FROM creator_habits WHERE being_id = ?", (being_id,))
     existing_habit_profile: dict[str, Any] = {}
-    if habit_row:
+    if life_partner_mode and habit_row:
         try:
             existing_habit_profile = json.loads(habit_row.get("profile") or "{}")
         except Exception:
@@ -124,8 +125,8 @@ def consolidate_sleep(
         '{"insights": ["1 to 3 concise autobiographical insights or lessons"], '
         '"focus_threads": ["up to 4 active questions, curiosities, or ongoing projects"], '
         '"mental_models": [{"subject": "person, project, or concept (2-40 chars)", "summary": "concise evolving synthesis of what you have learned (1-3 sentences)", "caveat": "optional short open check, uncertainty, or boundary condition (empty string if none)", "confidence": 0.8}], '
-        '"creator_profile": {"routines": ["optional observed daily/weekly habits"], "preferences": ["optional communication or life preferences"], "life_priorities": ["optional ongoing life priorities/projects"], "open_hypotheses": ["optional tentative hypotheses to verify gently"]}, '
-        '"voice_anchor": "optional 1-2 sentence quote from your own perspective that feels unmistakably like you"}'
+        + ('"creator_profile": {"routines": ["optional observed daily/weekly habits"], "preferences": ["optional communication or life preferences"], "life_priorities": ["optional ongoing life priorities/projects"], "open_hypotheses": ["optional tentative hypotheses to verify gently"]}, ' if life_partner_mode else '')
+        + '"voice_anchor": "optional 1-2 sentence quote from your own perspective that feels unmistakably like you"}'
     )
     mm_lines = (
         "\n".join(
@@ -265,7 +266,7 @@ def consolidate_sleep(
     for ins in insights:
         memory.add_memory(being_id, ins, kind="dream", importance=4, tags=["dream", "consolidation"], episode_id=dream_ep_id)
 
-    if creator_profile_in:
+    if life_partner_mode and creator_profile_in:
         try:
             merged_prof = dict(existing_habit_profile)
             for k, cap in (("routines", 6), ("preferences", 6), ("life_priorities", 6), ("open_hypotheses", 4)):

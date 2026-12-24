@@ -136,12 +136,70 @@ def _parse_ics_duration(raw_dur: str) -> timedelta:
     return td if td.total_seconds() > 0 else timedelta(hours=1)
 
 
+_WEEKDAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+
+
+def _recurring_starts(
+    start: datetime, tz: Any, rule: str, earliest: datetime, latest: datetime,
+) -> list[datetime]:
+    """Expand daily/weekly recurrence in wall time. COUNT precedes EXDATE filtering."""
+    parts = dict(pair.split("=", 1) for pair in rule.split(";") if "=" in pair)
+    freq = parts.get("FREQ")
+    if freq not in ("DAILY", "WEEKLY") or set(parts) - {"FREQ", "BYDAY", "WKST", "INTERVAL", "COUNT", "UNTIL"}:
+        raise ValueError("Unsupported recurrence rule")
+    interval = int(parts.get("INTERVAL", "1"))
+    count = int(parts["COUNT"]) if "COUNT" in parts else None
+    if interval < 1 or (count is not None and count < 1):
+        raise ValueError("Invalid recurrence interval or count")
+    if "UNTIL" in parts:
+        until, _, _ = _parse_ics_dt(parts["UNTIL"], default_tz=tz)
+        if not until:
+            raise ValueError("Invalid recurrence end")
+        latest = min(latest, until)
+    if start > latest or earliest > latest:
+        return []
+    local_start = start.astimezone(tz)
+    first = local_start.date()
+    days = {_WEEKDAYS.index(d) for d in parts["BYDAY"].split(",")} if "BYDAY" in parts else set()
+    # Represent a repeating block by its valid day offsets. For filtered DAILY
+    # rules the weekday pattern repeats every seven intervals.
+    if freq == "WEEKLY":
+        wkst = _WEEKDAYS.index(parts.get("WKST", "MO"))
+        offset = (first.weekday() - wkst) % 7
+        period = interval * 7
+        offsets = sorted(((d - wkst) % 7 - offset) % period for d in (days or {first.weekday()}))
+    elif days:
+        period = 7 * interval
+        offsets = [i * interval for i in range(7) if (first.weekday() + i * interval) % 7 in days]
+    else:
+        period, offsets = interval, [0]
+    if not offsets:
+        return []
+    first_block = max(0, (earliest.astimezone(tz).date() - first).days // period)
+    last_day = (latest.astimezone(tz).date() - first).days
+    result = []
+    for block in range(first_block, last_day // period + 1):
+        for i, delta in enumerate(offsets):
+            if count is not None and block * len(offsets) + i >= count:
+                return result
+            day = block * period + delta
+            if day > last_day:
+                break
+            occurrence = (local_start + timedelta(days=day)).astimezone(timezone.utc)
+            if earliest <= occurrence <= latest:
+                if len(result) >= 5000:
+                    raise ValueError("Too many occurrences in the requested calendar window")
+                result.append(occurrence)
+    return result
+
+
 def parse_ics_events(
     ics_text: str,
     *,
     window_start: datetime | None = None,
     window_end: datetime | None = None,
     source: str = "ics",
+    warnings: list[str] | None = None,
     default_tz: Any = None,
 ) -> list[dict[str, Any]]:
     """Parse RFC 5545 VEVENT blocks into normalized UTC event dicts (with DST-safe DAILY/WEEKLY RRULE expansion)."""
@@ -186,52 +244,24 @@ def parse_ics_events(
                 dur = end_dt - start_dt
                 ev_tz = cur.get("tz") or default_tz or timezone.utc
                 rrule = str(cur.get("rrule") or "").upper()
-                occurrences: list[tuple[datetime, datetime]] = []
+                starts = [start_dt]
                 if rrule and window_start and window_end:
-                    rparts = dict(p.split("=", 1) for p in rrule.split(";") if "=" in p)
-                    freq = rparts.get("FREQ", "")
-                    interval = max(1, int(rparts.get("INTERVAL", "1") or 1)) if str(rparts.get("INTERVAL", "1")).isdigit() else 1
-                    step_days = 1 * interval if freq == "DAILY" else (7 * interval if freq == "WEEKLY" else 0)
-                    until_dt = window_end
-                    if "UNTIL" in rparts:
-                        u_dt, _, _ = _parse_ics_dt(rparts["UNTIL"], default_tz=ev_tz)
-                        if u_dt and u_dt < until_dt:
-                            until_dt = u_dt
-                    has_count = str(rparts.get("COUNT", "")).isdigit()
-                    max_count = min(int(rparts["COUNT"]), 5000) if has_count else 1000
-                    if step_days > 0:
-                        local_start = start_dt.astimezone(ev_tz)
-                        cur_date = local_start.date()
-                        if not has_count and start_dt < window_start:
-                            delta_days = (window_start - start_dt).days - 2
-                            if delta_days > 0:
-                                skip_steps = delta_days // step_days
-                                cur_date += timedelta(days=skip_steps * step_days)
-                        seen_n = 0
-                        while seen_n < max_count:
-                            occ_local = datetime(
-                                cur_date.year,
-                                cur_date.month,
-                                cur_date.day,
-                                local_start.hour,
-                                local_start.minute,
-                                local_start.second,
-                                tzinfo=ev_tz,
-                            )
-                            occ_start = occ_local.astimezone(timezone.utc)
-                            if occ_start > until_dt:
-                                break
-                            occ_end = occ_start + dur
-                            if occ_end >= window_start and occ_start <= window_end:
-                                occurrences.append((occ_start, occ_end))
-                            cur_date += timedelta(days=step_days)
-                            seen_n += 1
-                    else:
-                        occurrences.append((start_dt, end_dt))
-                else:
-                    occurrences.append((start_dt, end_dt))
-
-                for os_dt, oe_dt in occurrences:
+                    try:
+                        starts = _recurring_starts(start_dt, ev_tz, rrule, window_start - dur, window_end)
+                    except (ValueError, OverflowError):
+                        if warnings is not None:
+                            warnings.append("Unsupported calendar recurrence. Some dates may be missing.")
+                excluded = set()
+                for val, params in cur.get("exdates", []):
+                    ex_dt, _, _ = _parse_ics_dt(val, params, default_tz=ev_tz)
+                    if ex_dt is not None:
+                        excluded.add(ex_dt)
+                    elif warnings is not None:
+                        warnings.append("Invalid calendar exclusion date.")
+                for os_dt in starts:
+                    if os_dt in excluded:
+                        continue
+                    oe_dt = os_dt + dur
                     if window_start and oe_dt < window_start:
                         continue
                     if window_end and os_dt > window_end:
@@ -242,6 +272,8 @@ def parse_ics_events(
                     ev["_start_dt"] = os_dt
                     ev["_end_dt"] = oe_dt
                     events.append(ev)
+            elif cur and cur.get("status") != "CANCELLED" and warnings is not None:
+                warnings.append("Calendar entry has no valid start time.")
             cur = None
             continue
         if cur is None or in_valarm > 0 or ":" not in line:
@@ -262,6 +294,8 @@ def parse_ics_events(
             cur["location"] = _unescape_ics(val)
         elif prop == "STATUS":
             cur["status"] = val.strip().upper()
+        elif prop == "EXDATE":
+            cur.setdefault("exdates", []).extend((v.strip(), params) for v in val.split(","))
         elif prop == "RRULE":
             cur["rrule"] = val.strip()
         elif prop == "ATTENDEE":
@@ -415,6 +449,7 @@ class ConnectorManager:
         *,
         hours_ahead: int = 48,
         hours_behind: int = 2,
+        warnings: list[str] | None = None,
         now_utc: datetime | None = None,
     ) -> list[dict[str, Any]]:
         self._require_enabled()
@@ -424,31 +459,48 @@ class ConnectorManager:
         all_events: list[dict[str, Any]] = []
 
         default_tz = self.config.get_timezone()
-        for raw_p in list(self.config.calendar_ics_paths or []):
-            p = Path(str(raw_p)).expanduser()
-            if p.exists() and p.is_file() and p.stat().st_size <= 10_000_000:
-                try:
-                    txt = p.read_text(encoding="utf-8", errors="replace")
-                    all_events.extend(parse_ics_events(txt, window_start=win_start, window_end=win_end, source=p.name, default_tz=default_tz))
-                except OSError:
-                    continue
+        problems = warnings if warnings is not None else []
+        loaded = 0
+
+        def add_ics(raw: str, source: str) -> None:
+            nonlocal loaded
+            upper = raw.upper()
+            if (
+                "BEGIN:VCALENDAR" not in upper or "END:VCALENDAR" not in upper
+                or upper.count("BEGIN:VEVENT") != upper.count("END:VEVENT")
+            ):
+                raise ValueError("Incomplete calendar")
+            all_events.extend(parse_ics_events(
+                raw, window_start=win_start, window_end=win_end, source=source,
+                default_tz=default_tz, warnings=problems,
+            ))
+            loaded += 1
+
+        for index, raw_p in enumerate(self.config.calendar_ics_paths or [], 1):
+            try:
+                p = Path(str(raw_p)).expanduser()
+                if not p.is_file() or p.stat().st_size > 10_000_000:
+                    raise ValueError("Missing or oversized calendar")
+                add_ics(p.read_text(encoding="utf-8", errors="replace"), p.name)
+            except (OSError, ValueError, OverflowError, RuntimeError):
+                problems.append(f"Calendar file #{index} unavailable.")
 
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
             _NoRedirectHandler(),
             urllib.request.HTTPSHandler(context=ssl.create_default_context()),
         )
-        for url in list(self.config.calendar_ics_urls or []):
-            ok, _ = _is_public_url(str(url))
-            if not ok:
-                continue
+        for index, url in enumerate(self.config.calendar_ics_urls or [], 1):
             try:
+                ok, _ = _is_public_url(str(url))
+                if not ok:
+                    raise ValueError("Invalid calendar URL")
                 req = urllib.request.Request(str(url), headers={"User-Agent": "Anima/1.0 CalendarConnector"})
                 with opener.open(req, timeout=15) as resp:
                     raw = _read_bounded(resp, 5_000_000, timeout=15.0).decode("utf-8", errors="replace")
-                all_events.extend(parse_ics_events(raw, window_start=win_start, window_end=win_end, source="ics_url", default_tz=default_tz))
+                add_ics(raw, "ics_url")
             except Exception:
-                continue
+                problems.append(f"Remote calendar #{index} unavailable.")
 
         cli_cmd = str(self.config.calendar_cli_cmd or "").strip()
         if cli_cmd:
@@ -456,10 +508,13 @@ class ConnectorManager:
                 argv = shlex.split(cli_cmd)
                 if argv:
                     res = subprocess.run(argv, capture_output=True, text=True, timeout=15, shell=False)
-                    if res.returncode == 0 and res.stdout.strip():
-                        if "BEGIN:VCALENDAR" in res.stdout:
-                            all_events.extend(parse_ics_events(res.stdout, window_start=win_start, window_end=win_end, source="cli", default_tz=default_tz))
-                        else:
+                    if res.returncode:
+                        raise ValueError("Calendar command failed")
+                    if "BEGIN:VCALENDAR" in res.stdout.upper():
+                        add_ics(res.stdout, "cli")
+                    else:
+                        loaded += 1
+                        if res.stdout.strip():
                             for ln in res.stdout.splitlines()[:40]:
                                 ln = ln.strip()
                                 if ln:
@@ -476,8 +531,13 @@ class ConnectorManager:
                                         "end": (now + timedelta(hours=1)).isoformat(timespec="seconds"),
                                     })
             except Exception:
-                pass
+                problems.append("Calendar command unavailable.")
 
+        if not loaded:
+            problems.insert(0, "Calendar unavailable. The schedule could not be verified.")
+        elif problems:
+            problems.insert(0, "Partial calendar. Some events may be missing.")
+        all_events = [e for e in all_events if e["status"] != "CANCELLED"]
         all_events.sort(key=lambda e: e["start"])
         return all_events
 
@@ -487,7 +547,8 @@ class ConnectorManager:
         hours_ahead: int = 24,
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
-        events = self.fetch_calendar_events(hours_ahead=hours_ahead, now_utc=now_utc)
+        warnings: list[str] = []
+        events = self.fetch_calendar_events(hours_ahead=hours_ahead, now_utc=now_utc, warnings=warnings)
         conflicts = detect_calendar_conflicts(events)
         prep = upcoming_meeting_prep(events, now_utc=now_utc, within_minutes=120)
         display_tz = self.config.get_timezone()
@@ -499,7 +560,7 @@ class ConnectorManager:
             loc = dt.astimezone(display_tz)
             return loc.strftime("%Y-%m-%d %H:%M"), (loc.tzname() or "UTC")
 
-        lines: list[str] = []
+        lines = list(dict.fromkeys(warnings))[:5]
         for e in events[:25]:
             s_str, tz_lbl = _fmt_dt(e["start"], e.get("_start_dt"))
             e_str, _ = _fmt_dt(e["end"], e.get("_end_dt"))
@@ -524,6 +585,7 @@ class ConnectorManager:
                 )
         body = "\n".join(lines) if lines else "(No scheduled events in this window.)"
         return {
+            "warnings": list(dict.fromkeys(warnings)),
             "events": _strip_private_keys(events),
             "conflicts": conflicts,
             "meeting_prep": prep,

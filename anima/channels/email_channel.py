@@ -294,6 +294,7 @@ class EmailChannel:
             if not parsed_uids:
                 return [], None
             # For incremental polling, advance chronologically from oldest unseen; for recent summaries, take newest.
+            parsed_uids.sort()
             batch = parsed_uids[:max_fetch] if (only_unseen_imap and skip_seen) else parsed_uids[-max_fetch:]
             max_seen_uid = last_uid
             for uid_int in batch:
@@ -309,16 +310,28 @@ class EmailChannel:
                     m_sz = re.search(rb"RFC822\.SIZE\s+(\d+)", sz_blob)
                     if m_sz:
                         msg_size = int(m_sz.group(1))
+                if only_unseen_imap and skip_seen and (sz_status != "OK" or not msg_size):
+                    log.warning("IMAP size unavailable at UID %s, retrying next poll", uid_int)
+                    break
                 if msg_size > max_raw_bytes:
+                    log.warning("Skipping oversized IMAP message UID %s (%s bytes)", uid_int, msg_size)
                     max_seen_uid = max(max_seen_uid, uid_int)
                     continue
                 f_status, msg_data = conn.uid("FETCH", uid_str, "(BODY.PEEK[])")
-                if f_status == "OK" and msg_data:
-                    for item in msg_data:
-                        if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], (bytes, bytearray)):
-                            if len(item[1]) <= max_raw_bytes:
-                                entries.append((bytes(item[1]), ""))
-                            break
+                body = next((
+                    item[1] for item in (msg_data or [])
+                    if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], (bytes, bytearray))
+                ), None)
+                if f_status != "OK" or not body:
+                    # Do not let a subsequent success move the UID cursor past a gap.
+                    if only_unseen_imap and skip_seen:
+                        log.warning("IMAP fetch incomplete at UID %s, retrying next poll", uid_int)
+                        break
+                    continue
+                if len(body) <= max_raw_bytes:
+                    entries.append((bytes(body), ""))
+                else:
+                    log.warning("Skipping oversized IMAP body UID %s", uid_int)
                 max_seen_uid = max(max_seen_uid, uid_int)
             if only_unseen_imap and skip_seen and max_seen_uid > last_uid:
                 cursor_update = {"key": cursor_key, "uidvalidity": uidvalidity, "last_uid": max_seen_uid}
@@ -459,19 +472,20 @@ class EmailChannel:
                 full_text = header_line + "\n" + body_wrapped
                 if doc_notes:
                     full_text += "\n\n" + "\n\n".join(doc_notes)
-                # Mark seen BEFORE potentially waking so a crash mid-episode never re-ingests the same email.
-                self.world.store.kv_set(seen_k, True)
-                if fkey:
-                    self.world.store.kv_set(fkey, True)
-                self.world.handle_creator_input(
+                # Commit dedup markers with the durable creator message and wake request.
+                delivered = self.world.handle_creator_input(
                     full_text,
                     being_id=being_id,
                     channel="email",
                     attachments=saved_atts,
                     wake_async=wake_async,
                     skip_wake=defer_wake,
+                    email_seen_keys=(seen_k, fkey) if fkey else (seen_k,),
                 )
-                creator_delivered += 1
+                if not delivered.get("ok"):
+                    raise RuntimeError("Email was not stored, keeping inbox cursor for retry.")
+                if not delivered.get("duplicate"):
+                    creator_delivered += 1
                 continue
 
             if cfg.email_triage_enabled:

@@ -674,7 +674,7 @@ class TelegramBridge:
                 b = self.world.get_being(str(app.get("being_id") or "primary"))
                 bname = b["name"] if b else str(app.get("being_id") or "Anima")
                 preview = self.world.approvals.format_payload_preview(app, max_body=280)
-                preview_block = f"\n\nExact payload:\n{preview}" if preview else ""
+                preview_block = f"\n\nPreview:\n{preview}\nFull action: /approval {aid}" if preview else ""
                 self.send_text(
                     chat_id,
                     f"🛡️ {bname} is asking for approval (#{aid}, {app['action_type']}):\n"

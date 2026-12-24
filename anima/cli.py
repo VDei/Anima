@@ -53,11 +53,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     w = _world(args)
     w.ensure_initialized()
     tg = TelegramBridge(w)
-    if tg.enabled:
-        tg.start()
-        print("Telegram bridge active.")
-    print(f"Anima home running headless at {w.config.home}. Ctrl+C to stop.")
     try:
+        w.start_daemon()
+        if tg.enabled:
+            tg.start()
+            print("Telegram bridge active.")
+        print(f"Anima home running headless at {w.config.home}. Ctrl+C to stop.")
         while True:
             w.step_once()
             time.sleep(3.0)
@@ -83,7 +84,7 @@ def cmd_say(args: argparse.Namespace) -> int:
         res = w.handle_creator_input(text, being_id=args.to, channel="cli", wake_async=False)
         if res.get("reply"):
             print(res["reply"])
-            return 0
+            return 0 if res.get("ok") else 1
         if not res.get("ok"):
             print(f"Error: {res.get('error')}", file=sys.stderr)
             return 1
@@ -665,7 +666,7 @@ def cmd_approvals(args: argparse.Namespace) -> int:
                 return 0
             for a in items:
                 print(f"- #{a['id']} [{a['status']}] ({a['action_type']}) {a['summary']}")
-                preview = world.approvals.format_payload_preview(a, max_body=240)
+                preview = world.approvals.format_payload_preview(a)
                 if preview:
                     for ln in preview.splitlines():
                         print(f"    {ln}")
