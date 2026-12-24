@@ -9,6 +9,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from anima.channels.federation import create_federation_server
 from anima.config import Config
 from anima.core.world import World
 from anima.providers.base import Reply, ToolCall
@@ -106,7 +107,8 @@ def test_two_instance_tailscale_federation_auth_and_anti_loop(tmp_path: Path) ->
     w_mica.set_paused(True)
     w_tess.set_paused(True)
 
-    srv_tess = create_server(w_tess, host="127.0.0.1", port=0)
+    # Federation runs exclusively on its dedicated auth-only HTTP server (never on the unauthenticated Web UI)
+    srv_tess = create_federation_server(w_tess, host="127.0.0.1", port=0)
     port_tess = srv_tess.server_address[1]
     threading.Thread(target=srv_tess.serve_forever, daemon=True).start()
     try:
@@ -380,10 +382,16 @@ def test_subagent_wrapup_full_report_feeds_and_orphan_recovery(tmp_path: Path) -
     finally:
         world.close()
 
+    # Opening a short-lived CLI World(cfg) must NOT interrupt a live daemon's running task;
+    # recovery runs only on explicit daemon startup (`recover_orphaned_tasks()` / `start_background()`).
     world2 = World(cfg)
     try:
         stale_row = world2.subagents.get_task(stale_id)
-        assert stale_row is not None and stale_row["status"] == "interrupted"
+        assert stale_row is not None and stale_row["status"] == "running"
+        recovered = world2.subagents.recover_orphaned_tasks()
+        assert recovered >= 1
+        stale_row2 = world2.subagents.get_task(stale_id)
+        assert stale_row2 is not None and stale_row2["status"] == "interrupted"
     finally:
         world2.close()
 

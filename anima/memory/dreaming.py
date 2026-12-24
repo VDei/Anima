@@ -269,10 +269,12 @@ def consolidate_sleep(
         try:
             merged_prof = dict(existing_habit_profile)
             for k, cap in (("routines", 6), ("preferences", 6), ("life_priorities", 6), ("open_hypotheses", 4)):
+                if k not in creator_profile_in:
+                    continue
                 raw_v = creator_profile_in.get(k)
                 if isinstance(raw_v, list):
                     cleaned = [str(x).strip()[:200] for x in raw_v if str(x).strip()]
-                    if cleaned:
+                    if cleaned or k == "open_hypotheses":
                         merged_prof[k] = list(dict.fromkeys(cleaned))[:cap]
             if merged_prof:
                 with store.tx() as c:

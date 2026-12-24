@@ -665,6 +665,10 @@ def cmd_approvals(args: argparse.Namespace) -> int:
                 return 0
             for a in items:
                 print(f"- #{a['id']} [{a['status']}] ({a['action_type']}) {a['summary']}")
+                preview = world.approvals.format_payload_preview(a, max_body=240)
+                if preview:
+                    for ln in preview.splitlines():
+                        print(f"    {ln}")
             return 0
         if args.action in ("approve", "reject"):
             if not args.id:

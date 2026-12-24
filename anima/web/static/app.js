@@ -774,6 +774,34 @@
     renderApprovalBanner();
   }
 
+  function formatApprovalPayload(item) {
+    const p = item?.payload;
+    if (!p || typeof p !== "object" || !Object.keys(p).length) return "";
+    if (item.action_type === "send_email") {
+      const to = String(p.to || "(missing)");
+      const subj = String(p.subject || "(no subject)");
+      const body = String(p.body || "").slice(0, 260);
+      return `To: ${to} | Subject: ${subj}\n${body}`;
+    }
+    try {
+      return "Payload: " + JSON.stringify(p).slice(0, 260);
+    } catch (_) {
+      return "";
+    }
+  }
+
+  async function runButtonAction(ev, fn) {
+    const btn = ev?.currentTarget;
+    if (btn) btn.disabled = true;
+    try {
+      await fn();
+    } catch (err) {
+      showToast(err?.message || "Action failed");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   function renderApprovalBanner() {
     const banner = $("approval-banner");
     if (!banner) return;
@@ -783,7 +811,10 @@
       return;
     }
     const top = pending[0];
-    $("approval-banner-text").textContent = `🛡️ #${top.id} [${top.action_type}] ${top.summary}`;
+    const detail = formatApprovalPayload(top);
+    $("approval-banner-text").textContent = detail
+      ? `🛡️ #${top.id} [${top.action_type}] ${top.summary} — ${detail.replace(/\n+/g, " | ")}`
+      : `🛡️ #${top.id} [${top.action_type}] ${top.summary}`;
     $("btn-app-approve").dataset.id = String(top.id);
     $("btn-app-reject").dataset.id = String(top.id);
     banner.hidden = false;
@@ -817,20 +848,20 @@
           type: "button",
           class: "btn small " + (isPaused ? "primary" : "ghost"),
           text: isPaused ? t("resume") : t("pause"),
-          onclick: async () => {
+          onclick: (ev) => runButtonAction(ev, async () => {
             await api("/api/pause", { method: "POST", body: JSON.stringify({ paused: !isPaused }) });
             await loadState();
-          },
+          }),
         }),
         el("button", {
           type: "button",
           class: "btn small ghost",
           text: t("trigger_briefing"),
-          onclick: async () => {
+          onclick: (ev) => runButtonAction(ev, async () => {
             const r = await api("/api/briefing", { method: "POST", body: JSON.stringify({ being_id: activeBeingId, async: true }) });
             showToast(`Briefing queued (${r.day || "today"})`);
             await loadState();
-          },
+          }),
         }),
       ),
     );
@@ -869,37 +900,42 @@
       appCard.appendChild(el("p", { class: "muted", text: t("act_none") }));
     } else {
       for (const a of apps) {
-        appCard.appendChild(
+        const payloadPreview = formatApprovalPayload(a);
+        const itemEl = el(
+          "div",
+          { class: "act-item" },
+          el("div", {}, el("span", { class: "badge urgent", text: `#${a.id} ${a.action_type}` }), " ", el("span", { text: a.summary })),
+        );
+        if (payloadPreview) {
+          itemEl.appendChild(el("pre", { class: "code-view", text: payloadPreview }));
+        }
+        itemEl.appendChild(
           el(
             "div",
-            { class: "act-item" },
-            el("div", {}, el("span", { class: "badge urgent", text: `#${a.id} ${a.action_type}` }), " ", el("span", { text: a.summary })),
-            el(
-              "div",
-              { class: "row" },
-              el("button", {
-                type: "button",
-                class: "btn small primary",
-                text: t("approve"),
-                onclick: async () => {
-                  const res = await api(`/api/approvals/${a.id}/approve`, { method: "POST", body: "{}" });
-                  showToast(`#${a.id}: ${res.status || "approved"}`);
-                  await loadState();
-                },
+            { class: "row" },
+            el("button", {
+              type: "button",
+              class: "btn small primary",
+              text: t("approve"),
+              onclick: (ev) => runButtonAction(ev, async () => {
+                const res = await api(`/api/approvals/${a.id}/approve`, { method: "POST", body: "{}" });
+                showToast(`#${a.id}: ${res.status || "approved"}`);
+                await loadState();
               }),
-              el("button", {
-                type: "button",
-                class: "btn small ghost",
-                text: t("reject"),
-                onclick: async () => {
-                  await api(`/api/approvals/${a.id}/reject`, { method: "POST", body: "{}" });
-                  showToast(`#${a.id}: rejected`);
-                  await loadState();
-                },
+            }),
+            el("button", {
+              type: "button",
+              class: "btn small ghost",
+              text: t("reject"),
+              onclick: (ev) => runButtonAction(ev, async () => {
+                await api(`/api/approvals/${a.id}/reject`, { method: "POST", body: "{}" });
+                showToast(`#${a.id}: rejected`);
+                await loadState();
               }),
-            ),
+            }),
           ),
         );
+        appCard.appendChild(itemEl);
       }
     }
     grid.appendChild(appCard);
@@ -923,10 +959,10 @@
             type: "button",
             class: "btn small ghost",
             text: t("cancel"),
-            onclick: async () => {
+            onclick: (ev) => runButtonAction(ev, async () => {
               await api(`/api/tasks/${tk.id}/cancel`, { method: "POST", body: "{}" });
               await loadState();
-            },
+            }),
           }));
         }
         taskCard.appendChild(rowNode);
@@ -950,11 +986,11 @@
               type: "button",
               class: "btn small ghost",
               text: t("check_now"),
-              onclick: async () => {
+              onclick: (ev) => runButtonAction(ev, async () => {
                 await api(`/api/monitors/${m.id}/check`, { method: "POST", body: "{}" });
                 showToast(`Checked '${m.name}'`);
                 await loadState();
-              },
+              }),
             }),
           ),
         );
@@ -1180,7 +1216,33 @@
   function connectEvents() {
     const es = new EventSource("/api/events");
     $("live-status").textContent = t("connected");
-    const refresh = () => { loadState().catch(() => {}); };
+    let refreshTimer = null;
+    let refreshInFlight = false;
+    let refreshPending = false;
+    const runRefresh = async () => {
+      if (refreshInFlight) {
+        refreshPending = true;
+        return;
+      }
+      refreshInFlight = true;
+      try {
+        await loadState();
+      } catch (_) {
+      } finally {
+        refreshInFlight = false;
+        if (refreshPending) {
+          refreshPending = false;
+          scheduleRefresh();
+        }
+      }
+    };
+    const scheduleRefresh = () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        runRefresh();
+      }, 400);
+    };
     ["episode_started", "being_thought", "tool_used", "message_to_creator", "message_from_creator", "episode_done", "episode_failed", "model_changed", "model_failover", "dream_done", "being_created", "animal_updated", "home_status", "computer_use_requested", "computer_use_updated", "life_signal", "approval_requested", "approval_decided", "subagent_updated", "peer_message_received"]
       .forEach((evt) => {
         es.addEventListener(evt, (e) => {
@@ -1191,7 +1253,7 @@
             else if (evt === "episode_done") $("live-status").textContent = t("connected");
             else if (evt === "episode_failed") $("live-status").textContent = payload.data.error || "Error";
           } catch (_) {}
-          refresh();
+          scheduleRefresh();
         });
       });
   }

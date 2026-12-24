@@ -97,17 +97,41 @@ class SkillManager:
     """Manage versioned procedural skills inside `<rooms_dir>/<being_id>/skills/`."""
 
     def __init__(self, rooms_dir: Path, being_id: str) -> None:
-        self.room_root = (Path(rooms_dir) / being_id).resolve()
+        rooms_root = Path(rooms_dir).resolve()
+        bid = str(being_id or "").strip()
+        if not bid or "/" in bid or "\\" in bid or bid in (".", ".."):
+            raise ValueError("Invalid being_id for SkillManager.")
+        candidate = (rooms_root / bid).resolve()
+        if not candidate.is_relative_to(rooms_root) or candidate == rooms_root:
+            raise ValueError("SkillManager room path escapes rooms_dir.")
+        self.room_root = candidate
         self.skills_dir = self.room_root / "skills"
         self.versions_dir = self.room_root / ".versions" / "skills"
 
-    def _safe_skill_path(self, slug: str) -> Path:
+    def _assert_safe_dir(self, path: Path, *, create: bool) -> bool:
+        """Verify `path` (and parent `.versions`) is not a symlink escaping room_root."""
+        if create:
+            for anc in (path.parent, path):
+                if anc == self.room_root:
+                    continue
+                if anc.is_symlink():
+                    raise ValueError(f"Directory {anc.name} cannot be a symlink.")
+            path.mkdir(parents=True, exist_ok=True)
+        else:
+            if not path.exists() and not path.is_symlink():
+                return False
+        st_dir = os.lstat(str(path))
+        if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+            raise ValueError(f"Directory {path.name} cannot be a symlink or non-directory.")
+        if not path.resolve().is_relative_to(self.room_root):
+            raise ValueError(f"Directory {path.name} escapes room_root.")
+        return True
+
+    def _safe_skill_path(self, slug: str, *, create: bool = True) -> Path:
         clean = _sanitize_slug(slug)
-        self.skills_dir.mkdir(parents=True, exist_ok=True)
-        # Ensure skills_dir itself is not a symlink escaping room_root
-        st_dir = os.lstat(str(self.skills_dir))
-        if stat.S_ISLNK(st_dir.st_mode):
-            raise ValueError("Skills directory cannot be a symlink.")
+        exists = self._assert_safe_dir(self.skills_dir, create=create)
+        if not exists:
+            raise FileNotFoundError(f"No skill named '{clean}'.")
         target = self.skills_dir / f"{clean}.md"
         if target.exists() or target.is_symlink():
             st = os.lstat(str(target))
@@ -121,7 +145,7 @@ class SkillManager:
     def _archive_version(self, slug: str, target: Path) -> None:
         if not target.exists():
             return
-        self.versions_dir.mkdir(parents=True, exist_ok=True)
+        self._assert_safe_dir(self.versions_dir, create=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         dest = self.versions_dir / f"{slug}.{stamp}.md"
         i = 1
@@ -195,7 +219,10 @@ class SkillManager:
         return {"slug": clean, "status": "archived", "path": f"skills/{clean}.md"}
 
     def list_skills(self, *, include_archived: bool = False) -> list[dict[str, Any]]:
-        if not self.skills_dir.exists():
+        try:
+            if not self._assert_safe_dir(self.skills_dir, create=False):
+                return []
+        except ValueError:
             return []
         out: list[dict[str, Any]] = []
         for path in sorted(self.skills_dir.glob("*.md")):
@@ -229,7 +256,7 @@ class SkillManager:
 
     def read_skill(self, slug: str) -> dict[str, Any]:
         clean = _sanitize_slug(slug)
-        target = self._safe_skill_path(clean)
+        target = self._safe_skill_path(clean, create=False)
         if not target.exists():
             raise FileNotFoundError(f"No skill named '{clean}'.")
         raw = target.read_text(encoding="utf-8", errors="replace")
@@ -267,7 +294,11 @@ class SkillManager:
                 tl = trig.lower().strip()
                 if not tl:
                     continue
-                if tl in q_lower:
+                if len(tl) <= 4:
+                    matched = bool(re.search(rf"(?<![a-zA-Z0-9\u0400-\u04ff]){re.escape(tl)}(?![a-zA-Z0-9\u0400-\u04ff])", q_lower))
+                else:
+                    matched = tl in q_lower
+                if matched:
                     score += 0.65
                 else:
                     t_words = _tokenize(tl)

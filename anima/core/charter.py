@@ -434,12 +434,17 @@ def build_wake_message(
 
     if life_signals:
         parts.append("\n## Pending Life Signals & Monitors")
-        sig_budget = 2200
+        sig_budget = 3800
         sig_used = 0
         for s in life_signals[:10]:
             sev = str(s.get("severity") or "normal").upper()
             cat = str(s.get("category") or "info")
-            entry = f"- [{sev} / {cat}] **{s.get('title', '')}** ({str(s.get('created_at') or '')[:16]}):\n  {_fit_text(str(s.get('summary') or ''), 420)}"
+            raw_sum = str(s.get("summary") or "")
+            per_cap = 1900 if cat in ("briefing", "subagent_done") else 600
+            fitted = _fit_text(raw_sum, per_cap)
+            if "<untrusted_external_content" in fitted and "</untrusted_external_content>" not in fitted:
+                fitted = fitted.rstrip() + "\n</untrusted_external_content>"
+            entry = f"- [{sev} / {cat}] **{s.get('title', '')}** ({str(s.get('created_at') or '')[:16]}):\n  {fitted}"
             if sig_used > 0 and sig_used + len(entry) > sig_budget:
                 break
             parts.append(entry)

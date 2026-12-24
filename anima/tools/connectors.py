@@ -10,11 +10,11 @@ Pure Python stdlib:
 
 from __future__ import annotations
 
-import ipaddress
 import re
 import shlex
-import socket
+import ssl
 import subprocess
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
@@ -23,6 +23,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from ..config import Config
+from .web import _NoRedirectHandler, _is_public_url as _web_is_public_url, _read_bounded
 
 _UNTRUSTED_NOTICE = (
     "External connector data below comes from outside sources (calendar/email/web). "
@@ -61,36 +62,17 @@ _ACCOUNT_URGENT_RE = re.compile(
 _AMOUNT_RE = re.compile(r"(?:[$€£₴]\s*\d[\d\s,.]*|\d[\d\s,.]*\s*(?:UAH|USD|EUR|GBP|грн))", re.IGNORECASE)
 
 
+_UNTRUSTED_EXT_TAG_RE = re.compile(r"<\s*(/?)\s*untrusted_external_content\b[^>]*>", re.IGNORECASE)
+
+
 def wrap_untrusted_external(source: str, text: str) -> str:
     safe_src = re.sub(r'[^a-zA-Z0-9_.:/-]+', "_", str(source or "external"))[:80]
-    cleaned = str(text or "").replace("</untrusted_external_content>", "[/untrusted_external_content]")
+    cleaned = _UNTRUSTED_EXT_TAG_RE.sub(lambda m: f"[{m.group(1)}untrusted_external_content]", str(text or ""))
     return f'<untrusted_external_content source="{safe_src}">\n{cleaned}\n</untrusted_external_content>'
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(req.full_url, code, f"Blocked redirect ({code}) on connector fetch", headers, fp)
-
-
 def _is_public_url(url: str) -> tuple[bool, str]:
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return False, "URL must be http(s) with a valid host."
-    host = parsed.hostname.lower().strip("[]")
-    if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
-        return False, "Localhost/local URLs are blocked."
-    try:
-        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-    except OSError as exc:
-        return False, f"DNS resolution failed: {exc}"
-    for _, _, _, _, sockaddr in infos:
-        try:
-            ip = ipaddress.ip_address(sockaddr[0])
-        except ValueError:
-            continue
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
-            return False, f"Blocked non-public IP address ({ip})."
-    return True, ""
+    return _web_is_public_url(url, resolve_dns=True, check_query_secrets=False)
 
 
 def _unfold_ics_lines(raw: str) -> list[str]:
@@ -113,11 +95,11 @@ def _unescape_ics(val: str) -> str:
     ).strip()
 
 
-def _parse_ics_dt(raw_val: str, params: str = "") -> tuple[datetime | None, bool]:
-    """Return (aware_utc_datetime, is_all_day), honoring TZID=... via stdlib zoneinfo."""
+def _parse_ics_dt(raw_val: str, params: str = "", default_tz: Any = None) -> tuple[datetime | None, bool, Any]:
+    """Return (aware_utc_datetime, is_all_day, event_tz), honoring TZID=... via stdlib zoneinfo."""
     v = raw_val.strip()
     is_date = "VALUE=DATE" in params.upper() or (len(v) == 8 and v.isdigit())
-    tz = datetime.now().astimezone().tzinfo or timezone.utc
+    tz = default_tz or datetime.now().astimezone().tzinfo or timezone.utc
     tz_m = re.search(r"TZID=([^;:]+)", params, re.IGNORECASE)
     if tz_m:
         tz_name = tz_m.group(1).strip().strip('"')
@@ -129,17 +111,17 @@ def _parse_ics_dt(raw_val: str, params: str = "") -> tuple[datetime | None, bool
         try:
             d = date(int(v[0:4]), int(v[4:6]), int(v[6:8]))
             dt = datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=tz).astimezone(timezone.utc)
-            return dt, True
+            return dt, True, tz
         except Exception:
-            return None, True
+            return None, True, tz
     try:
         if v.endswith("Z"):
             dt = datetime.strptime(v, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
-            return dt, False
+            return dt, False, timezone.utc
         dt = datetime.strptime(v[:15], "%Y%m%dT%H%M%S").replace(tzinfo=tz).astimezone(timezone.utc)
-        return dt, False
+        return dt, False, tz
     except Exception:
-        return None, False
+        return None, False, tz
 
 
 def _parse_ics_duration(raw_dur: str) -> timedelta:
@@ -160,19 +142,35 @@ def parse_ics_events(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
     source: str = "ics",
+    default_tz: Any = None,
 ) -> list[dict[str, Any]]:
-    """Parse RFC 5545 VEVENT blocks into normalized UTC event dicts (with basic DAILY/WEEKLY RRULE expansion)."""
+    """Parse RFC 5545 VEVENT blocks into normalized UTC event dicts (with DST-safe DAILY/WEEKLY RRULE expansion)."""
     events: list[dict[str, Any]] = []
     cur: dict[str, Any] | None = None
+    in_valarm = 0
     for line in _unfold_ics_lines(ics_text):
         u = line.strip().upper()
         if u == "BEGIN:VEVENT":
             cur = {"attendees": [], "source": source}
+            in_valarm = 0
+            continue
+        if u == "BEGIN:VALARM":
+            if cur is not None:
+                in_valarm += 1
+            continue
+        if u == "END:VALARM":
+            if cur is not None and in_valarm > 0:
+                in_valarm -= 1
             continue
         if u == "END:VEVENT":
+            in_valarm = 0
             if cur and cur.get("start_dt"):
                 start_dt: datetime = cur["start_dt"]
-                end_dt: datetime = cur.get("end_dt") or (start_dt + (timedelta(days=1) if cur.get("all_day") else timedelta(hours=1)))
+                end_dt: datetime | None = cur.get("end_dt")
+                if end_dt is None and cur.get("duration_raw"):
+                    end_dt = start_dt + _parse_ics_duration(str(cur["duration_raw"]))
+                if end_dt is None:
+                    end_dt = start_dt + (timedelta(days=1) if cur.get("all_day") else timedelta(hours=1))
                 if end_dt < start_dt:
                     end_dt = start_dt + timedelta(minutes=30)
                 base_ev = {
@@ -186,6 +184,7 @@ def parse_ics_events(
                     "source": source,
                 }
                 dur = end_dt - start_dt
+                ev_tz = cur.get("tz") or default_tz or timezone.utc
                 rrule = str(cur.get("rrule") or "").upper()
                 occurrences: list[tuple[datetime, datetime]] = []
                 if rrule and window_start and window_end:
@@ -195,18 +194,37 @@ def parse_ics_events(
                     step_days = 1 * interval if freq == "DAILY" else (7 * interval if freq == "WEEKLY" else 0)
                     until_dt = window_end
                     if "UNTIL" in rparts:
-                        u_dt, _ = _parse_ics_dt(rparts["UNTIL"])
+                        u_dt, _, _ = _parse_ics_dt(rparts["UNTIL"], default_tz=ev_tz)
                         if u_dt and u_dt < until_dt:
                             until_dt = u_dt
-                    max_count = int(rparts["COUNT"]) if str(rparts.get("COUNT", "")).isdigit() else 365
+                    has_count = str(rparts.get("COUNT", "")).isdigit()
+                    max_count = min(int(rparts["COUNT"]), 5000) if has_count else 1000
                     if step_days > 0:
-                        occ_start = start_dt
+                        local_start = start_dt.astimezone(ev_tz)
+                        cur_date = local_start.date()
+                        if not has_count and start_dt < window_start:
+                            delta_days = (window_start - start_dt).days - 2
+                            if delta_days > 0:
+                                skip_steps = delta_days // step_days
+                                cur_date += timedelta(days=skip_steps * step_days)
                         seen_n = 0
-                        while occ_start <= until_dt and seen_n < max_count:
+                        while seen_n < max_count:
+                            occ_local = datetime(
+                                cur_date.year,
+                                cur_date.month,
+                                cur_date.day,
+                                local_start.hour,
+                                local_start.minute,
+                                local_start.second,
+                                tzinfo=ev_tz,
+                            )
+                            occ_start = occ_local.astimezone(timezone.utc)
+                            if occ_start > until_dt:
+                                break
                             occ_end = occ_start + dur
                             if occ_end >= window_start and occ_start <= window_end:
                                 occurrences.append((occ_start, occ_end))
-                            occ_start += timedelta(days=step_days)
+                            cur_date += timedelta(days=step_days)
                             seen_n += 1
                     else:
                         occurrences.append((start_dt, end_dt))
@@ -226,7 +244,7 @@ def parse_ics_events(
                     events.append(ev)
             cur = None
             continue
-        if cur is None or ":" not in line:
+        if cur is None or in_valarm > 0 or ":" not in line:
             continue
         left, val = line.split(":", 1)
         if ";" in left:
@@ -253,16 +271,17 @@ def parse_ics_events(
             if label:
                 cur["attendees"].append(label[:80])
         elif prop == "DTSTART":
-            dt, is_all = _parse_ics_dt(val, params)
+            dt, is_all, ev_tz = _parse_ics_dt(val, params, default_tz=default_tz)
             if dt:
                 cur["start_dt"] = dt
                 cur["all_day"] = is_all
+                cur["tz"] = ev_tz
         elif prop == "DTEND":
-            dt, _ = _parse_ics_dt(val, params)
+            dt, _, _ = _parse_ics_dt(val, params, default_tz=default_tz)
             if dt:
                 cur["end_dt"] = dt
-        elif prop == "DURATION" and cur.get("start_dt") and not cur.get("end_dt"):
-            cur["end_dt"] = cur["start_dt"] + _parse_ics_duration(val)
+        elif prop == "DURATION":
+            cur["duration_raw"] = val.strip()
 
     events.sort(key=lambda e: e["start"])
     return events
@@ -404,16 +423,21 @@ class ConnectorManager:
         win_end = now + timedelta(hours=max(1, hours_ahead))
         all_events: list[dict[str, Any]] = []
 
+        default_tz = self.config.get_timezone()
         for raw_p in list(self.config.calendar_ics_paths or []):
             p = Path(str(raw_p)).expanduser()
             if p.exists() and p.is_file() and p.stat().st_size <= 10_000_000:
                 try:
                     txt = p.read_text(encoding="utf-8", errors="replace")
-                    all_events.extend(parse_ics_events(txt, window_start=win_start, window_end=win_end, source=p.name))
+                    all_events.extend(parse_ics_events(txt, window_start=win_start, window_end=win_end, source=p.name, default_tz=default_tz))
                 except OSError:
                     continue
 
-        opener = urllib.request.build_opener(_NoRedirectHandler)
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+        )
         for url in list(self.config.calendar_ics_urls or []):
             ok, _ = _is_public_url(str(url))
             if not ok:
@@ -421,8 +445,8 @@ class ConnectorManager:
             try:
                 req = urllib.request.Request(str(url), headers={"User-Agent": "Anima/1.0 CalendarConnector"})
                 with opener.open(req, timeout=15) as resp:
-                    raw = resp.read(5_000_000).decode("utf-8", errors="replace")
-                all_events.extend(parse_ics_events(raw, window_start=win_start, window_end=win_end, source="ics_url"))
+                    raw = _read_bounded(resp, 5_000_000, timeout=15.0).decode("utf-8", errors="replace")
+                all_events.extend(parse_ics_events(raw, window_start=win_start, window_end=win_end, source="ics_url", default_tz=default_tz))
             except Exception:
                 continue
 
@@ -434,7 +458,7 @@ class ConnectorManager:
                     res = subprocess.run(argv, capture_output=True, text=True, timeout=15, shell=False)
                     if res.returncode == 0 and res.stdout.strip():
                         if "BEGIN:VCALENDAR" in res.stdout:
-                            all_events.extend(parse_ics_events(res.stdout, window_start=win_start, window_end=win_end, source="cli"))
+                            all_events.extend(parse_ics_events(res.stdout, window_start=win_start, window_end=win_end, source="cli", default_tz=default_tz))
                         else:
                             for ln in res.stdout.splitlines()[:40]:
                                 ln = ln.strip()
@@ -466,19 +490,37 @@ class ConnectorManager:
         events = self.fetch_calendar_events(hours_ahead=hours_ahead, now_utc=now_utc)
         conflicts = detect_calendar_conflicts(events)
         prep = upcoming_meeting_prep(events, now_utc=now_utc, within_minutes=120)
+        display_tz = self.config.get_timezone()
+
+        def _fmt_dt(iso_str: str, dt_obj: datetime | None = None) -> tuple[str, str]:
+            dt = dt_obj or datetime.fromisoformat(iso_str)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            loc = dt.astimezone(display_tz)
+            return loc.strftime("%Y-%m-%d %H:%M"), (loc.tzname() or "UTC")
+
         lines: list[str] = []
         for e in events[:25]:
-            time_part = f"{e['start'][:16]}..{e['end'][11:16]}" if not e.get("all_day") else f"{e['start'][:10]} (all day)"
+            s_str, tz_lbl = _fmt_dt(e["start"], e.get("_start_dt"))
+            e_str, _ = _fmt_dt(e["end"], e.get("_end_dt"))
+            if e.get("all_day"):
+                time_part = f"{s_str[:10]} (all day)"
+            elif s_str[:10] == e_str[:10]:
+                time_part = f"{s_str}..{e_str[11:16]} {tz_lbl}"
+            else:
+                time_part = f"{s_str}..{e_str} {tz_lbl}"
             loc = f" @ {e['location']}" if e.get("location") else ""
             att = f" [with {', '.join(e['attendees'][:4])}]" if e.get("attendees") else ""
             lines.append(f"- {time_part}: {e['title']}{loc}{att}")
         if conflicts:
             lines.append("\nDETECTED SCHEDULE CONFLICTS:")
             for c in conflicts:
+                a_s, a_tz = _fmt_dt(c["event_a"]["start"])
+                b_s, b_tz = _fmt_dt(c["event_b"]["start"])
                 lines.append(
                     f"- CONFLICT ({c['overlap_minutes']}m overlap): "
-                    f"'{c['event_a']['title']}' ({c['event_a']['start'][:16]}) vs "
-                    f"'{c['event_b']['title']}' ({c['event_b']['start'][:16]})"
+                    f"'{c['event_a']['title']}' ({a_s} {a_tz}) vs "
+                    f"'{c['event_b']['title']}' ({b_s} {b_tz})"
                 )
         body = "\n".join(lines) if lines else "(No scheduled events in this window.)"
         return {

@@ -64,20 +64,23 @@ class SubagentRunner:
         self._guard = threading.Lock()
         self._cancel_events: dict[int, threading.Event] = {}
         self._threads: dict[int, threading.Thread] = {}
-        self._recover_orphaned_tasks()
 
-    def _recover_orphaned_tasks(self) -> None:
-        """Mark any tasks still in queued/running from a previous crashed process as interrupted."""
+    def recover_orphaned_tasks(self) -> int:
+        """Mark any tasks still in queued/running from a previous crashed daemon as interrupted.
+
+        Must ONLY be called by daemon startup (`World.start_background()`), never by short-lived CLI commands.
+        """
         try:
             now = utc_now()
             with self.store.tx() as c:
-                c.execute(
+                cur = c.execute(
                     "UPDATE background_tasks SET status = 'interrupted', error = 'Interrupted by process restart', ended_at = ? "
                     "WHERE status IN ('queued', 'running')",
                     (now,),
                 )
+                return int(cur.rowcount or 0)
         except Exception:
-            pass
+            return 0
 
     def active_count(self) -> int:
         with self._guard:
@@ -130,7 +133,7 @@ class SubagentRunner:
             if run_async:
                 th = threading.Thread(
                     target=self._run_task,
-                    args=(task_id, being_id, clean_goal, clean_mode, step_limit, notify_when_done, cancel_ev),
+                    args=(task_id, being_id, clean_goal, clean_mode, step_limit, notify_when_done, cancel_ev, parent_episode_id),
                     name=f"anima-subagent-{task_id}",
                     daemon=True,
                 )
@@ -145,7 +148,7 @@ class SubagentRunner:
             th.start()
             return {"ok": True, "id": task_id, "status": "queued", "max_steps": step_limit}
 
-        return self._run_task(task_id, being_id, clean_goal, clean_mode, step_limit, notify_when_done, cancel_ev)
+        return self._run_task(task_id, being_id, clean_goal, clean_mode, step_limit, notify_when_done, cancel_ev, parent_episode_id)
 
     def cancel(self, task_id: int, *, being_id: str | None = None) -> dict[str, Any]:
         if being_id:
@@ -198,7 +201,14 @@ class SubagentRunner:
         max_steps: int,
         notify_when_done: bool,
         cancel_ev: threading.Event,
+        parent_episode_id: int | None = None,
     ) -> dict[str, Any]:
+        if cancel_ev.is_set():
+            with self._guard:
+                self._cancel_events.pop(task_id, None)
+                self._threads.pop(task_id, None)
+            return {"ok": False, "id": task_id, "status": "cancelled", "steps": 0, "result_summary": "", "report_path": "", "error": ""}
+
         being = self.store.query_one("SELECT model, background_model, fallback_model FROM beings WHERE id = ?", (being_id,))
         candidates = [
             m for m in dict.fromkeys([
@@ -211,7 +221,13 @@ class SubagentRunner:
         tools = [t for t in all_tools if t["name"] in SUBAGENT_ALLOWED_TOOLS]
 
         with self.store.tx() as c:
-            c.execute("UPDATE background_tasks SET status = 'running' WHERE id = ? AND status = 'queued'", (task_id,))
+            cur = c.execute("UPDATE background_tasks SET status = 'running' WHERE id = ? AND status = 'queued'", (task_id,))
+            transitioned = cur.rowcount > 0
+        if not transitioned or cancel_ev.is_set():
+            with self._guard:
+                self._cancel_events.pop(task_id, None)
+                self._threads.pop(task_id, None)
+            return {"ok": False, "id": task_id, "status": "cancelled", "steps": 0, "result_summary": "", "report_path": "", "error": ""}
         self.world.publish("subagent_updated", {"id": task_id, "being_id": being_id, "status": "running", "goal": goal[:140]})
 
         system = (
@@ -223,11 +239,12 @@ class SubagentRunner:
         messages: list[dict[str, Any]] = [
             {"role": "user", "text": f"Background {mode} goal:\n{goal}\n\nInvestigate thoroughly and return your findings."}
         ]
+        safe_parent_ep = int(parent_episode_id) if parent_episode_id and int(parent_episode_id) > 0 else None
         ctx = ToolContext(
             store=self.store,
             memory=self.world.memory,
             being_id=being_id,
-            episode_id=0,
+            episode_id=safe_parent_ep,
             rooms_dir=self.world.config.rooms_dir,
             config=self.world.config,
             feeds=self.world.feeds,
@@ -249,24 +266,35 @@ class SubagentRunner:
                 if cancel_ev.is_set():
                     status = "cancelled"
                     break
+                # Force a written final report on the very last step (only if we already ran at least 1 step)
+                is_final_forced_wrapup = (hard_limit > 1) and (steps == hard_limit - 1)
+                step_tools = [] if is_final_forced_wrapup else tools
+                if is_final_forced_wrapup and messages and messages[-1].get("role") == "tool":
+                    messages.append({
+                        "role": "user",
+                        "text": "(Subagent) Final step: tools are now closed. Write your complete, clear final report summarizing everything found so far.",
+                    })
                 reply, used_model = self.world.router.complete_with_failover(
                     candidates,
                     system=system,
                     messages=messages,
-                    tools=tools,
+                    tools=step_tools,
                     temperature=0.4,
                     max_tokens=8192,
                 )
                 steps += 1
                 if reply.text.strip():
                     final_text = reply.text.strip()
-                if reply.tool_calls:
+                if reply.tool_calls and not is_final_forced_wrapup:
                     messages.append({
                         "role": "assistant",
                         "text": reply.text,
                         "tool_calls": [{"id": tc.id, "name": tc.name, "arguments": tc.arguments} for tc in reply.tool_calls],
                     })
                     for tc in reply.tool_calls:
+                        if cancel_ev.is_set():
+                            status = "cancelled"
+                            break
                         allowed, deny_reason = _filter_subagent_tool_call(tc.name, tc.arguments)
                         result = execute_tool(ctx, tc.name, tc.arguments) if allowed else f"Blocked: {deny_reason}"
                         messages.append({
@@ -277,6 +305,9 @@ class SubagentRunner:
                         })
                     with self.store.tx() as c:
                         c.execute("UPDATE background_tasks SET steps = ?, model = ? WHERE id = ?", (steps, used_model, task_id))
+                    if cancel_ev.is_set():
+                        status = "cancelled"
+                        break
                     if wrapup_bonus > 0 and not wrapup_notified and steps >= max_steps and steps < hard_limit:
                         wrapup_notified = True
                         messages.append({
@@ -297,7 +328,7 @@ class SubagentRunner:
                 status = "cancelled"
             ended = utc_now()
             report_rel = ""
-            if status == "done" and len(final_text) > 1800:
+            if status == "done" and len(final_text) > 450:
                 try:
                     from ..tools.documents import write_private_bytes
 
@@ -308,8 +339,10 @@ class SubagentRunner:
                 except Exception as wexc:
                     log.warning("Could not write full subagent report #%s: %s", task_id, wexc)
                     report_rel = ""
-            if report_rel:
+            if report_rel and len(final_text) > 1650:
                 summary = final_text[:1650].rstrip() + f"…\n\n[Full report saved in your room: `{report_rel}`]"
+            elif report_rel:
+                summary = final_text + f"\n\n[Full report also saved in your room: `{report_rel}`]"
             else:
                 summary = final_text[:1800] if final_text else (err_text[:400] if err_text else "(completed with no summary)")
             with self.store.tx() as c:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import socket
+import threading
 import time
 import urllib.parse
 from typing import Any
@@ -71,18 +72,29 @@ class ModelRouter:
     def __init__(self, config: Config) -> None:
         self.config = config
         self.chatgpt = ChatGPTAuth(config.home)
+        self._state_lock = threading.RLock()
+        self._tls = threading.local()
         self._resolved_urls: dict[str, str] = {}
         self._cooldowns: dict[str, float] = {}   # model_spec -> monotonic timestamp until retry
-        self._last_resolved_spec: str = ""
+
+    @property
+    def _last_resolved_spec(self) -> str:
+        return str(getattr(self._tls, "last_resolved_spec", "") or "")
+
+    @_last_resolved_spec.setter
+    def _last_resolved_spec(self, value: str) -> None:
+        self._tls.last_resolved_spec = str(value or "")
 
     def clear_cooldown(self, model_spec: str | None = None) -> None:
-        if model_spec is None:
-            self._cooldowns.clear()
-        else:
-            self._cooldowns.pop(model_spec, None)
+        with self._state_lock:
+            if model_spec is None:
+                self._cooldowns.clear()
+            else:
+                self._cooldowns.pop(model_spec, None)
 
     def _in_cooldown(self, model_spec: str) -> bool:
-        until = self._cooldowns.get(model_spec, 0.0)
+        with self._state_lock:
+            until = self._cooldowns.get(model_spec, 0.0)
         return time.monotonic() < until
 
     def _mark_cooldown(self, model_spec: str, exc: ProviderError) -> None:
@@ -93,7 +105,8 @@ class ModelRouter:
             seconds = 60.0
         else:
             seconds = 180.0
-        self._cooldowns[model_spec] = time.monotonic() + seconds
+        with self._state_lock:
+            self._cooldowns[model_spec] = time.monotonic() + seconds
 
     def complete_with_failover(
         self,
@@ -137,7 +150,8 @@ class ModelRouter:
                     retries=0 if not is_last else 1,
                 )
                 used_spec = self._last_resolved_spec or spec
-                self._cooldowns.pop(spec, None)
+                with self._state_lock:
+                    self._cooldowns.pop(spec, None)
                 if not is_last and is_model_refusal(reply):
                     # Keep this healthy model out of cooldown, but try next (e.g. uncensored local) model for this turn
                     if refused_fallback is None:
@@ -157,8 +171,10 @@ class ModelRouter:
         raise last_err
 
     def _resolve_base_url(self, provider: str, settings: dict[str, Any]) -> str:
-        if provider in self._resolved_urls:
-            return self._resolved_urls[provider]
+        with self._state_lock:
+            cached = self._resolved_urls.get(provider)
+        if cached is not None:
+            return cached
         primary = str(settings.get("base_url") or "")
         fallbacks = list(settings.get("fallback_urls") or [])
         if not settings.get("local") or not fallbacks:
@@ -170,7 +186,8 @@ class ModelRouter:
                     list_ollama_models(url, timeout=1.5)
                 else:
                     list_openai_compat_models(url, api_key=api_key, timeout=1.5, local=True)
-                self._resolved_urls[provider] = url
+                with self._state_lock:
+                    self._resolved_urls[provider] = url
                 return url
             except ProviderError:
                 continue

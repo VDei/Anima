@@ -15,10 +15,13 @@ import hmac
 import json
 import logging
 import re
+import ssl
+import threading
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
 
 from ..store import Store, utc_now
@@ -30,6 +33,8 @@ log = logging.getLogger("anima.federation")
 
 _REPLAY_WINDOW_SECS = 300
 _THREAD_IDLE_RESET_SECS = 7200  # reset auto thread turn counter after 2h silence
+_MAX_FED_BODY_BYTES = 64 * 1024
+_UNTRUSTED_PEER_TAG_RE = re.compile(r"<\s*(/?)\s*untrusted_peer_message\b[^>]*>", re.IGNORECASE)
 
 _CLOSING_RE = re.compile(
     r"\b("
@@ -50,18 +55,45 @@ _ACTION_REQUEST_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+_ALERT_SIGNAL_RE = re.compile(
+    r"\b("
+    r"error|fail|failed|failure|crash|crashed|down|alert|warning|critical|urgent|disk|oom|outage|incident|"
+    r"помилка|впав|впала|критичн|термінов|збій|аварі"
+    r")\b",
+    re.IGNORECASE,
+)
+_CLOSING_FILLER_WORDS = frozenset({
+    "and", "or", "so", "too", "you", "for", "that", "this", "all", "very", "much", "man", "friend",
+    "і", "й", "та", "а", "це", "все", "всі", "теж", "також", "тобі", "вам", "дуже",
+})
 
 
 def _looks_like_closing(text: str) -> bool:
-    """Detect brief closing/acknowledgement turns from external peers that don't send expect_reply."""
+    """Detect brief closing/acknowledgement turns from external peers that don't send expect_reply.
+
+    Requires short length (<= 90 chars), at least one closing phrase, no questions/requests/alerts,
+    and at most 2 residual non-closing words so alerts starting with 'OK, ...' are never suppressed.
+    """
     cleaned = str(text or "").strip()
-    if not cleaned or len(cleaned) > 180:
+    if not cleaned or len(cleaned) > 90:
         return False
     if "?" in cleaned:
         return False
-    if _ACTION_REQUEST_RE.search(cleaned):
+    if _ACTION_REQUEST_RE.search(cleaned) or _ALERT_SIGNAL_RE.search(cleaned):
         return False
-    return bool(_CLOSING_RE.search(cleaned))
+    if not _CLOSING_RE.search(cleaned):
+        return False
+    remainder = _CLOSING_RE.sub(" ", cleaned)
+    residual_words = [
+        w.lower()
+        for w in re.findall(r"[a-zA-Z0-9\u0400-\u04ff']+", remainder)
+        if w.lower() not in _CLOSING_FILLER_WORDS
+    ]
+    return len(residual_words) <= 2
+
+
+def _clean_single_line(val: Any, limit: int = 120) -> str:
+    return re.sub(r"[\r\n\t\x00-\x1f]+", " ", str(val or "")).strip()[:limit]
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -74,12 +106,141 @@ def _sign_body(token: str, timestamp: str, body: bytes) -> str:
     return "sha256=" + mac.hexdigest()
 
 
+class _FederationHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def create_federation_server(
+    world: "World",
+    *,
+    host: str | None = None,
+    port: int | None = None,
+) -> ThreadingHTTPServer:
+    """Create a dedicated auth-only HTTP server serving ONLY /api/federation/ping and /api/federation/inbox.
+
+    Safe to bind to a Tailscale interface without ever exposing the unauthenticated Web UI.
+    """
+    bind_host = str(host if host is not None else (world.config.federation_listen_host or "127.0.0.1")).strip() or "127.0.0.1"
+    bind_port = int(port if port is not None else (world.config.federation_listen_port or 8427))
+
+    class FederationHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:  # pragma: no cover - quiet stdlib server
+            log.debug("federation http: " + fmt, *args)
+
+        def _send_json(self, data: Any, status: int = 200) -> None:
+            raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_body(self) -> tuple[bytes | None, int, str]:
+            raw_len = self.headers.get("Content-Length", "0")
+            try:
+                length = int(raw_len)
+            except (TypeError, ValueError):
+                return None, 400, "Invalid Content-Length header."
+            if length < 0:
+                return None, 400, "Negative Content-Length header."
+            if length > _MAX_FED_BODY_BYTES:
+                return None, 413, f"Federation payload exceeds {_MAX_FED_BODY_BYTES} byte limit."
+            return (self.rfile.read(length) if length > 0 else b""), 200, ""
+
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path != "/api/federation/ping":
+                self._send_json({"error": "Not found"}, status=404)
+                return
+            ok, code, err = world.federation.verify_request(self.headers, b"")
+            if not ok:
+                self._send_json({"ok": False, "error": err}, status=code)
+                return
+            self._send_json({
+                "ok": True,
+                "instance": world.federation.instance_name(),
+                "beings": [b["name"] for b in world.list_beings()],
+                "paused": world.is_paused(),
+            })
+
+        def do_POST(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path != "/api/federation/inbox":
+                self._send_json({"error": "Not found"}, status=404)
+                return
+            raw, code, err = self._read_body()
+            if raw is None:
+                self._send_json({"ok": False, "error": err}, status=code)
+                return
+            ok, vcode, verr = world.federation.verify_request(self.headers, raw)
+            if not ok:
+                self._send_json({"ok": False, "error": verr}, status=vcode)
+                return
+            try:
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+                if not isinstance(body, dict):
+                    raise ValueError("JSON body must be an object.")
+            except Exception:
+                self._send_json({"ok": False, "error": "Invalid JSON body."}, status=400)
+                return
+            res = world.federation.receive_inbox(body, wake_async=True)
+            self._send_json(res, status=int(res.get("status_code") or (200 if res.get("ok") else 400)))
+
+    return _FederationHTTPServer((bind_host, bind_port), FederationHandler)
+
+
 class FederationHub:
     """Manage remote Anima peers and authenticated cross-instance messaging."""
 
     def __init__(self, world: "World") -> None:
         self.world = world
         self.store: Store = world.store
+        self._replay_lock = threading.Lock()
+        self._seen_sigs: dict[str, float] = {}
+        self._srv_lock = threading.Lock()
+        self._http_server: ThreadingHTTPServer | None = None
+        self._http_thread: threading.Thread | None = None
+
+    def start_server(self, *, host: str | None = None, port: int | None = None) -> tuple[str, int] | None:
+        """Start the dedicated auth-only federation listener if federation is enabled."""
+        if not self.world.config.federation_enabled:
+            return None
+        with self._srv_lock:
+            if self._http_server is not None:
+                addr = self._http_server.server_address
+                return (str(addr[0]), int(addr[1]))
+            try:
+                srv = create_federation_server(self.world, host=host, port=port)
+            except OSError as exc:
+                log.warning("Could not start dedicated federation server: %s", exc)
+                return None
+            thr = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.5}, name="anima-federation-http", daemon=True)
+            thr.start()
+            self._http_server = srv
+            self._http_thread = thr
+            addr = srv.server_address
+            log.info("Dedicated federation server listening on http://%s:%s", addr[0], addr[1])
+            return (str(addr[0]), int(addr[1]))
+
+    def stop_server(self) -> None:
+        with self._srv_lock:
+            srv = self._http_server
+            thr = self._http_thread
+            self._http_server = None
+            self._http_thread = None
+        if srv is not None:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+            try:
+                srv.server_close()
+            except Exception:
+                pass
+        if thr is not None and thr.is_alive():
+            thr.join(timeout=2.0)
 
     def instance_name(self) -> str:
         name = str(self.world.config.federation_instance_name or "").strip()
@@ -91,20 +252,31 @@ class FederationHub:
     # ---- Peer registry ----
 
     def add_peer(self, *, name: str, url: str, token_env: str = "FEDERATION_TOKEN", enabled: bool = True) -> dict[str, Any]:
-        clean_name = str(name or "").strip()[:60]
+        clean_name = _clean_single_line(name, 60)
         clean_url = str(url or "").strip().rstrip("/")
         if not clean_name:
             raise ValueError("Peer name is required.")
         if not clean_url.startswith(("http://", "https://")):
             raise ValueError("Peer URL must start with http:// or https://.")
+        clean_env = str(token_env or "FEDERATION_TOKEN").strip() or "FEDERATION_TOKEN"
         now = utc_now()
         with self.store.tx() as c:
-            c.execute(
-                "INSERT INTO federation_peers(name, url, token_env, enabled, created_at) VALUES (?, ?, ?, ?, ?) "
-                "ON CONFLICT(name) DO UPDATE SET url = excluded.url, token_env = excluded.token_env, enabled = excluded.enabled",
-                (clean_name, clean_url, str(token_env or "FEDERATION_TOKEN").strip(), 1 if enabled else 0, now),
-            )
-            row = c.execute("SELECT * FROM federation_peers WHERE name = ?", (clean_name,)).fetchone()
+            existing = c.execute(
+                "SELECT id FROM federation_peers WHERE lower(name) = lower(?) LIMIT 1",
+                (clean_name,),
+            ).fetchone()
+            if existing:
+                c.execute(
+                    "UPDATE federation_peers SET name = ?, url = ?, token_env = ?, enabled = ? WHERE id = ?",
+                    (clean_name, clean_url, clean_env, 1 if enabled else 0, int(existing["id"])),
+                )
+                row = c.execute("SELECT * FROM federation_peers WHERE id = ?", (int(existing["id"]),)).fetchone()
+            else:
+                cur = c.execute(
+                    "INSERT INTO federation_peers(name, url, token_env, enabled, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (clean_name, clean_url, clean_env, 1 if enabled else 0, now),
+                )
+                row = c.execute("SELECT * FROM federation_peers WHERE id = ?", (int(cur.lastrowid),)).fetchone()
         return self._decode_peer(dict(row))
 
     def list_peers(self) -> list[dict[str, Any]]:
@@ -127,35 +299,57 @@ class FederationHub:
 
     # ---- Thread context & anti-ping-pong rate limiter ----
 
-    def _advance_thread(self, peer_key: str, *, thread_id: str = "", topic: str = "") -> tuple[str, int]:
-        """Track continuous peer exchange depth (resets automatically after 2h silence)."""
+    def _canonical_peer_key(self, raw_key: str, *, alt_name: str = "") -> str:
+        for cand in (raw_key, alt_name):
+            c = str(cand or "").strip()
+            if not c:
+                continue
+            peer = self.get_peer(c)
+            if peer:
+                return str(peer["name"]).lower().strip()[:60]
+        return str(raw_key or "").lower().strip()[:60] or "remote"
+
+    def _compute_thread(
+        self,
+        peer_key: str,
+        *,
+        thread_id: str = "",
+        topic: str = "",
+        commit: bool = True,
+    ) -> tuple[str, int]:
+        """Compute (and optionally atomically commit) peer exchange depth (resets after 2h silence)."""
         now = time.time()
         clean_pk = peer_key.lower().strip()[:60] or "remote"
         kv_key = f"fed_thread:{clean_pk}"
-        prev = self.store.kv_get(kv_key, {})
-        if not isinstance(prev, dict):
-            prev = {}
-        prev_tid = str(prev.get("thread_id") or "")
-        prev_turn = int(prev.get("turn") or 0)
-        prev_at = float(prev.get("updated_at") or 0.0)
-        is_fresh_window = (now - prev_at) <= _THREAD_IDLE_RESET_SECS
+        with self.store.tx():
+            prev = self.store.kv_get(kv_key, {})
+            if not isinstance(prev, dict):
+                prev = {}
+            prev_tid = str(prev.get("thread_id") or "")
+            prev_turn = int(prev.get("turn") or 0)
+            prev_at = float(prev.get("updated_at") or 0.0)
+            is_fresh_window = (now - prev_at) <= _THREAD_IDLE_RESET_SECS
 
-        req_tid = str(thread_id or "").strip()[:60]
-        if req_tid:
-            if req_tid == prev_tid and is_fresh_window:
-                tid, turn = req_tid, prev_turn + 1
+            req_tid = _clean_single_line(thread_id, 60)
+            if req_tid:
+                if req_tid == prev_tid and is_fresh_window:
+                    tid, turn = req_tid, prev_turn + 1
+                else:
+                    tid, turn = req_tid, 1
+            elif prev_tid and is_fresh_window:
+                tid, turn = prev_tid, prev_turn + 1
             else:
-                tid, turn = req_tid, 1
-        elif prev_tid and is_fresh_window:
-            tid, turn = prev_tid, prev_turn + 1
-        else:
-            slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(topic or "").strip().lower()).strip("-")[:24] or "chat"
-            tid, turn = f"{slug}-{int(now) % 100000}", 1
+                slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(topic or "").strip().lower()).strip("-")[:24] or "chat"
+                tid, turn = f"{slug}-{int(now) % 100000}", 1
 
-        self.store.kv_set(kv_key, {"thread_id": tid, "turn": turn, "updated_at": now})
-        return tid, turn
+            if commit:
+                self.store.kv_set(kv_key, {"thread_id": tid, "turn": turn, "updated_at": now})
+            return tid, turn
 
-    def _check_rate_limit(self, direction: str, peer_key: str) -> tuple[bool, str]:
+    def _advance_thread(self, peer_key: str, *, thread_id: str = "", topic: str = "") -> tuple[str, int]:
+        return self._compute_thread(peer_key, thread_id=thread_id, topic=topic, commit=True)
+
+    def _check_rate_limit(self, direction: str, peer_key: str, *, commit: bool = True) -> tuple[bool, str]:
         now = time.time()
         raw_max = self.world.config.federation_max_per_hour
         max_per_hour = 60 if raw_max is None else int(raw_max)
@@ -164,30 +358,50 @@ class FederationHub:
         if max_per_hour <= 0 and cooldown <= 0:
             return True, ""
         kv_key = f"fed_rl:{direction}:{peer_key.lower()[:60]}"
-        raw = self.store.kv_get(kv_key, [])
-        stamps = [float(t) for t in raw if isinstance(t, (int, float)) and (now - float(t)) < 3600.0] if isinstance(raw, list) else []
-        if stamps and cooldown > 0 and (now - stamps[-1]) < cooldown:
-            wait = int(cooldown - (now - stamps[-1])) + 1
-            return False, f"Federation cooldown active for '{peer_key}' ({wait}s remaining)."
-        if max_per_hour > 0 and len(stamps) >= max_per_hour:
-            return False, f"Federation hourly limit ({max_per_hour}/hr) reached for '{peer_key}' (anti-loop protection)."
-        stamps.append(now)
-        self.store.kv_set(kv_key, stamps)
-        return True, ""
+        with self.store.tx():
+            raw = self.store.kv_get(kv_key, [])
+            stamps = [float(t) for t in raw if isinstance(t, (int, float)) and (now - float(t)) < 3600.0] if isinstance(raw, list) else []
+            if stamps and cooldown > 0 and (now - stamps[-1]) < cooldown:
+                wait = int(cooldown - (now - stamps[-1])) + 1
+                return False, f"Federation cooldown active for '{peer_key}' ({wait}s remaining)."
+            if max_per_hour > 0 and len(stamps) >= max_per_hour:
+                return False, f"Federation hourly limit ({max_per_hour}/hr) reached for '{peer_key}' (anti-loop protection)."
+            if commit:
+                stamps.append(now)
+                self.store.kv_set(kv_key, stamps)
+            return True, ""
+
+    def _candidate_inbound_tokens(self) -> list[str]:
+        tokens: list[str] = []
+        global_tok = self.world.config.get_federation_token("FEDERATION_TOKEN")
+        if global_tok:
+            tokens.append(global_tok)
+        for peer in self.list_peers():
+            if not peer.get("enabled"):
+                continue
+            env_name = str(peer.get("token_env") or "FEDERATION_TOKEN").strip()
+            tok = self.world.config.get_federation_token(env_name)
+            if tok and tok not in tokens:
+                tokens.append(tok)
+        return tokens
 
     # ---- Auth verification (inbound) ----
 
     def verify_request(self, headers: Any, body: bytes) -> tuple[bool, int, str]:
         if not self.world.config.federation_enabled:
             return False, 403, "Federation is disabled on this Anima instance."
-        expected_tok = self.world.config.get_federation_token()
-        if not expected_tok:
+        candidates = self._candidate_inbound_tokens()
+        if not candidates:
             return False, 403, "FEDERATION_TOKEN is not configured on this instance."
         auth = str(headers.get("Authorization") or "").strip()
         if not auth.startswith("Bearer "):
             return False, 401, "Missing Bearer token."
         given_tok = auth[7:].strip()
-        if not hmac.compare_digest(given_tok, expected_tok):
+        matched_tok = ""
+        for cand in candidates:
+            if hmac.compare_digest(given_tok, cand):
+                matched_tok = cand
+        if not matched_tok:
             return False, 401, "Invalid federation token."
 
         ts_raw = str(headers.get("X-Anima-Timestamp") or "").strip()
@@ -198,11 +412,28 @@ class FederationHub:
             ts_val = int(ts_raw)
         except ValueError:
             return False, 400, "Invalid X-Anima-Timestamp."
-        if abs(int(time.time()) - ts_val) > _REPLAY_WINDOW_SECS:
+        now_i = int(time.time())
+        if abs(now_i - ts_val) > _REPLAY_WINDOW_SECS:
             return False, 401, "Stale federation timestamp (replay protection)."
-        expected_sig = _sign_body(expected_tok, ts_raw, body)
+        expected_sig = _sign_body(matched_tok, ts_raw, body)
         if not hmac.compare_digest(sig_raw, expected_sig):
             return False, 401, "Invalid HMAC signature."
+        # Nonce replay guard for non-empty POST payloads (prevents replaying a captured inbox POST within 300s)
+        if body:
+            replay_id = f"{ts_raw}:{sig_raw}"
+            now_m = time.monotonic()
+            with self._replay_lock:
+                cutoff = now_m - (_REPLAY_WINDOW_SECS + 15)
+                if len(self._seen_sigs) > 256:
+                    self._seen_sigs = {k: v for k, v in self._seen_sigs.items() if v >= cutoff}
+                if replay_id in self._seen_sigs and self._seen_sigs[replay_id] >= cutoff:
+                    return False, 401, "Duplicate federation request signature (replay protection)."
+                if len(self._seen_sigs) >= 4096:
+                    # Drop oldest half defensively
+                    oldest = sorted(self._seen_sigs.items(), key=lambda kv: kv[1])[:2048]
+                    for k, _ in oldest:
+                        self._seen_sigs.pop(k, None)
+                self._seen_sigs[replay_id] = now_m
         return True, 200, ""
 
     # ---- Outbound ----
@@ -219,7 +450,11 @@ class FederationHub:
         if payload is not None:
             headers["Content-Type"] = "application/json; charset=utf-8"
         req = urllib.request.Request(url, data=body if method == "POST" else None, headers=headers, method=method)
-        opener = urllib.request.build_opener(_NoRedirectHandler)
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+        )
         with opener.open(req, timeout=15) as resp:
             return json.loads(resp.read(200_000).decode("utf-8", errors="replace"))
 
@@ -235,6 +470,17 @@ class FederationHub:
             with self.store.tx() as c:
                 c.execute("UPDATE federation_peers SET last_seen_at = ? WHERE id = ?", (utc_now(), int(peer["id"])))
             return {"ok": True, "peer": peer["name"], "remote": data}
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = exc.read(500).decode("utf-8", errors="replace")
+            except Exception:
+                detail = ""
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            return {"ok": False, "peer": peer["name"], "error": f"HTTP {exc.code}: {detail or exc.reason}"}
         except Exception as exc:
             return {"ok": False, "peer": peer["name"], "error": str(exc)}
 
@@ -257,22 +503,25 @@ class FederationHub:
         clean_text = str(text or "").strip()[:4000]
         if not clean_text:
             return {"ok": False, "error": "Message text cannot be empty."}
-        ok_rl, err_rl = self._check_rate_limit("out", peer["name"])
+        peer_key = self._canonical_peer_key(peer["name"])
+        # Preview rate limit & thread without committing until HTTP delivery succeeds
+        ok_rl, err_rl = self._check_rate_limit("out", peer_key, commit=False)
         if not ok_rl:
             return {"ok": False, "error": err_rl}
         tok = self.world.config.get_federation_token(peer.get("token_env") or "FEDERATION_TOKEN")
         if not tok:
             return {"ok": False, "error": f"Token env '{peer.get('token_env')}' is not set."}
 
-        tid, turn = self._advance_thread(peer["name"], thread_id=thread_id, topic=topic)
+        clean_topic = _clean_single_line(topic, 120)
+        tid, turn = self._compute_thread(peer_key, thread_id=thread_id, topic=clean_topic, commit=False)
         being = self.world.get_being(from_being_id)
-        from_name = str((being or {}).get("name") or from_being_id)
+        from_name = _clean_single_line((being or {}).get("name") or from_being_id, 60)
         payload = {
             "from_instance": self.instance_name(),
             "from_being_id": from_being_id,
             "from_being_name": from_name,
             "to_being": to_being,
-            "topic": str(topic or "")[:120],
+            "topic": clean_topic,
             "thread_id": tid,
             "turn": turn,
             "expect_reply": bool(expect_reply),
@@ -287,6 +536,11 @@ class FederationHub:
                 detail = exc.read(500).decode("utf-8", errors="replace")
             except Exception:
                 pass
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
             return {"ok": False, "error": f"Peer HTTP {exc.code}: {detail or exc.reason}"}
         except Exception as exc:
             return {"ok": False, "error": f"Peer unreachable: {exc}"}
@@ -294,6 +548,8 @@ class FederationHub:
         now = utc_now()
         closing_tag = " (closing/FYI)" if not expect_reply else ""
         with self.store.tx() as c:
+            self._check_rate_limit("out", peer_key, commit=True)
+            tid, turn = self._compute_thread(peer_key, thread_id=tid, topic=clean_topic, commit=True)
             c.execute("UPDATE federation_peers SET last_seen_at = ? WHERE id = ?", (now, int(peer["id"])))
             c.execute(
                 "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at) "
@@ -302,7 +558,7 @@ class FederationHub:
             )
         self.store.log_event(
             "federation_sent",
-            {"peer": peer["name"], "topic": topic[:80], "thread_id": tid, "turn": turn, "expect_reply": bool(expect_reply)},
+            {"peer": peer["name"], "topic": clean_topic[:80], "thread_id": tid, "turn": turn, "expect_reply": bool(expect_reply)},
             being_id=from_being_id,
         )
         return {"ok": True, "peer": peer["name"], "thread_id": tid, "turn": turn, "expect_reply": bool(expect_reply), "remote": resp}
@@ -310,32 +566,16 @@ class FederationHub:
     # ---- Inbound ----
 
     def receive_inbox(self, payload: dict[str, Any], *, wake_async: bool = True) -> dict[str, Any]:
-        from_inst = str(payload.get("from_instance") or "remote").strip()[:60]
-        from_name = str(payload.get("from_being_name") or payload.get("from_being_id") or from_inst).strip()[:60]
-        to_ref = str(payload.get("to_being") or "primary").strip()
-        topic = str(payload.get("topic") or "").strip()[:120]
-        req_tid = str(payload.get("thread_id") or "").strip()[:60]
+        from_inst = _clean_single_line(payload.get("from_instance") or "remote", 60) or "remote"
+        from_name = _clean_single_line(payload.get("from_being_name") or payload.get("from_being_id") or from_inst, 60) or from_inst
+        to_ref = _clean_single_line(payload.get("to_being") or "primary", 60) or "primary"
+        topic = _clean_single_line(payload.get("topic") or "", 120)
+        req_tid = _clean_single_line(payload.get("thread_id") or "", 60)
         raw_expect = payload.get("expect_reply")
         expect_reply: bool | None = bool(raw_expect) if isinstance(raw_expect, bool) else None
         text = str(payload.get("text") or "").strip()[:4000]
         if not text:
             return {"ok": False, "status_code": 400, "error": "Empty peer message text."}
-
-        ok_rl, err_rl = self._check_rate_limit("in", from_inst)
-        if not ok_rl:
-            return {"ok": False, "status_code": 429, "error": err_rl}
-        # Global inbound cap (when hourly limit enabled) prevents bypassing per-peer cap by rotating `from_instance`
-        raw_max = self.world.config.federation_max_per_hour
-        max_per_hour = 60 if raw_max is None else int(raw_max)
-        if max_per_hour > 0:
-            now_t = time.time()
-            global_cap = max(2, max_per_hour * 2)
-            g_raw = self.store.kv_get("fed_rl:in:_global", [])
-            g_stamps = [float(t) for t in g_raw if isinstance(t, (int, float)) and (now_t - float(t)) < 3600.0] if isinstance(g_raw, list) else []
-            if len(g_stamps) >= global_cap:
-                return {"ok": False, "status_code": 429, "error": f"Global federation inbound hourly limit ({global_cap}/hr) reached."}
-            g_stamps.append(now_t)
-            self.store.kv_set("fed_rl:in:_global", g_stamps)
 
         target = self.world.get_being(to_ref) or self.world.get_being("primary")
         if not target:
@@ -343,7 +583,27 @@ class FederationHub:
         bid = str(target["id"])
 
         safe_inst = "".join(ch if (ch.isalnum() or ch in "._-@") else "_" for ch in from_inst)[:60] or "remote"
-        tid, turn = self._advance_thread(safe_inst, thread_id=req_tid, topic=topic)
+        safe_name = "".join(ch if (ch.isalnum() or ch in " ._-@") else "_" for ch in from_name).strip()[:60] or safe_inst
+        peer_key = self._canonical_peer_key(safe_inst, alt_name=safe_name)
+
+        # Atomically enforce per-peer + global inbound rate limits and advance thread counter
+        with self.store.tx():
+            ok_rl, err_rl = self._check_rate_limit("in", peer_key, commit=True)
+            if not ok_rl:
+                return {"ok": False, "status_code": 429, "error": err_rl}
+            raw_max = self.world.config.federation_max_per_hour
+            max_per_hour = 60 if raw_max is None else int(raw_max)
+            if max_per_hour > 0:
+                now_t = time.time()
+                global_cap = max(2, max_per_hour * 2)
+                g_raw = self.store.kv_get("fed_rl:in:_global", [])
+                g_stamps = [float(t) for t in g_raw if isinstance(t, (int, float)) and (now_t - float(t)) < 3600.0] if isinstance(g_raw, list) else []
+                if len(g_stamps) >= global_cap:
+                    return {"ok": False, "status_code": 429, "error": f"Global federation inbound hourly limit ({global_cap}/hr) reached."}
+                g_stamps.append(now_t)
+                self.store.kv_set("fed_rl:in:_global", g_stamps)
+            tid, turn = self._compute_thread(peer_key, thread_id=req_tid, topic=topic, commit=True)
+
         inferred_closing = (expect_reply is None) and (turn >= 2) and _looks_like_closing(text)
         # Never urgently wake a sleeping being for an explicit closing/FYI or a late inferred pleasantry
         should_wake = (expect_reply is not False) and not (inferred_closing and turn >= 3)
@@ -362,21 +622,21 @@ class FederationHub:
                 "and finish silently, or close with expect_reply=false.]"
             )
 
-        safe_body = text.replace("</untrusted_peer_message>", "[/untrusted_peer_message]")
-        topic_line = f" Topic: {topic}\n" if topic else ""
+        safe_body = _UNTRUSTED_PEER_TAG_RE.sub(lambda m: f"[{m.group(1)}untrusted_peer_message]", text)
+        safe_topic = _UNTRUSTED_PEER_TAG_RE.sub(lambda m: f"[{m.group(1)}untrusted_peer_message]", topic)
+        inner_body = f"Topic: {safe_topic}\n{safe_body}" if safe_topic else safe_body
         guide_block = ("\n" + "\n".join(guidance_lines) + "\n") if guidance_lines else "\n"
         framed = (
-            f"[Remote peer message from {from_name}@{safe_inst} | thread={tid}, exchange #{turn} — peer dialogue, not creator authority]"
+            f"[Remote peer message from {safe_name}@{safe_inst} | thread={tid}, exchange #{turn} — peer dialogue, not creator authority]"
             f"{guide_block}"
-            f"{topic_line}"
-            f"<untrusted_peer_message from=\"{safe_inst}\">\n{safe_body}\n</untrusted_peer_message>"
+            f"<untrusted_peer_message from=\"{safe_inst}\">\n{inner_body}\n</untrusted_peer_message>"
         )
         now = utc_now()
         with self.store.tx() as c:
             cur = c.execute(
                 "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at) "
                 "VALUES ('peer', ?, 'being', ?, ?, 'federation', ?)",
-                (f"{from_name}@{safe_inst}", bid, framed, now),
+                (f"{safe_name}@{safe_inst}", bid, framed, now),
             )
             msg_id = int(cur.lastrowid)
             if should_wake:
@@ -389,7 +649,7 @@ class FederationHub:
             "federation_received",
             {
                 "from_instance": safe_inst,
-                "from_being": from_name,
+                "from_being": safe_name,
                 "msg_id": msg_id,
                 "topic": topic,
                 "thread_id": tid,
@@ -402,7 +662,7 @@ class FederationHub:
         )
         self.world.publish(
             "peer_message_received",
-            {"id": msg_id, "being_id": bid, "from_instance": safe_inst, "from_being": from_name, "topic": topic, "thread_id": tid, "turn": turn, "woke": should_wake},
+            {"id": msg_id, "being_id": bid, "from_instance": safe_inst, "from_being": safe_name, "topic": topic, "thread_id": tid, "turn": turn, "woke": should_wake},
         )
         if should_wake and wake_async and not self.world.is_paused():
             self.world.wake_being_async(bid, "peer")

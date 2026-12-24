@@ -49,11 +49,12 @@ class OutputBuffer:
 
         now = utc_now()
         clean_label = str(label or tool_name).strip()[:200]
+        ep_id = None if not episode_id or int(episode_id) <= 0 else int(episode_id)
         with self.store.tx() as c:
             cur = c.execute(
                 "INSERT INTO tool_outputs(being_id, episode_id, tool_name, label, content, char_count, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (being_id, episode_id, tool_name, clean_label, content, len(content), now),
+                (being_id, ep_id, tool_name, clean_label, content, len(content), now),
             )
             out_id = int(cur.lastrowid)
 

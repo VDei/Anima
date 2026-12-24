@@ -24,7 +24,7 @@ class ToolContext:
     store: Store
     memory: MemoryEngine
     being_id: str
-    episode_id: int
+    episode_id: int | None
     rooms_dir: Any
     config: Any
     animals: Any = None
@@ -41,6 +41,21 @@ class ToolContext:
     sleep_requested: dict[str, Any] | None = None
     messaged_creator: bool = False
     pending_images: list[dict[str, str]] | None = None
+
+
+def _parse_bool(val: Any, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    s = str(val).strip().lower()
+    if s in ("false", "0", "no", "off", "n", ""):
+        return False
+    if s in ("true", "1", "yes", "on", "y"):
+        return True
+    return default
 
 
 def _schema(props: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
@@ -973,7 +988,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if target["id"] == ctx.being_id:
                 return "You can use notes or memories to talk to yourself."
             now = utc_now()
-            expect_reply = bool(args.get("expect_reply", True))
+            expect_reply = _parse_bool(args.get("expect_reply"), default=True)
             stored_text = text if expect_reply else f"[FYI / closing note — no reply expected]\n{text}"
             with ctx.store.tx() as c:
                 c.execute(
@@ -1182,7 +1197,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 topic=str(args.get("topic") or ""),
                 to_being=str(args.get("to_being") or "primary"),
                 thread_id=str(args.get("thread_id") or ""),
-                expect_reply=bool(args.get("expect_reply", True)),
+                expect_reply=_parse_bool(args.get("expect_reply"), default=True),
             )
             if not res.get("ok"):
                 return f"Could not send peer message: {res.get('error')}"
@@ -1196,16 +1211,13 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if act == "status":
                 return json.dumps(ctx.connectors.status(), ensure_ascii=False, indent=2)
             if act in ("calendar_today", "calendar_upcoming", "calendar_conflicts", "meeting_prep"):
-                hours = 24 if act == "calendar_today" else int(args.get("hours_ahead") or 48)
-                cal = ctx.connectors.format_calendar_summary(hours_ahead=hours)
-                if act == "calendar_conflicts":
-                    if not cal["conflicts"]:
-                        return "No overlapping calendar conflicts detected."
-                    return cal["notice"] + "\n" + cal["untrusted_text"]
                 if act == "meeting_prep":
-                    from .connectors import upcoming_meeting_prep, wrap_untrusted_external
+                    from .connectors import _UNTRUSTED_NOTICE, upcoming_meeting_prep, wrap_untrusted_external
 
-                    w_mins = int(args.get("within_minutes") or 120)
+                    try:
+                        w_mins = max(5, min(1440, int(args.get("within_minutes") or 120)))
+                    except (TypeError, ValueError):
+                        w_mins = 120
                     evs = ctx.connectors.fetch_calendar_events(hours_ahead=max(3, w_mins // 60 + 2))
                     preps = upcoming_meeting_prep(evs, within_minutes=w_mins)
                     if not preps:
@@ -1217,7 +1229,16 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                         + (f"\n  Notes: {p['description'][:260]}" if p.get("description") else "")
                         for p in preps
                     ]
-                    return cal["notice"] + "\n" + wrap_untrusted_external("meeting_prep", "\n".join(lines))
+                    return _UNTRUSTED_NOTICE + "\n" + wrap_untrusted_external("meeting_prep", "\n".join(lines))
+                try:
+                    hours = 24 if act == "calendar_today" else max(1, min(336, int(args.get("hours_ahead") or 48)))
+                except (TypeError, ValueError):
+                    hours = 48
+                cal = ctx.connectors.format_calendar_summary(hours_ahead=hours)
+                if act == "calendar_conflicts":
+                    if not cal["conflicts"]:
+                        return "No overlapping calendar conflicts detected."
+                    return cal["notice"] + "\n" + cal["untrusted_text"]
                 return cal["notice"] + "\n" + cal["untrusted_text"]
             if act in ("email_inbox", "email_bills"):
                 if not getattr(ctx.config, "connectors_enabled", False):
@@ -1279,7 +1300,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 if not sigs:
                     return "No life signals recorded yet."
                 return "\n".join(
-                    f"- #{s['id']} [{s['severity']}/{s['category']}] {s['title']} ({s['created_at'][:16]}): {s['summary'][:160]}"
+                    f"- #{s['id']} [{s['severity']}/{s['category']}] {s['title']} ({s['created_at'][:16]}): {s['summary'][:500]}"
                     for s in sigs
                 )
             return f"Unknown monitor action '{act}'."
@@ -1294,7 +1315,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     goal=str(args.get("goal") or ""),
                     mode=str(args.get("mode") or "research"),
                     parent_episode_id=ctx.episode_id,
-                    notify_when_done=bool(args.get("notify_when_done", False)),
+                    notify_when_done=_parse_bool(args.get("notify_when_done"), default=False),
                     run_async=True,
                 )
                 return json.dumps(res, ensure_ascii=False)

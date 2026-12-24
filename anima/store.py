@@ -500,6 +500,7 @@ class Store:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._tx_depth = 0
         self.conn = sqlite3.connect(
             str(self.db_path),
             check_same_thread=False,
@@ -539,13 +540,30 @@ class Store:
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
+            if self._tx_depth > 0:
+                sp = f"sp_{self._tx_depth}"
+                self.conn.execute(f"SAVEPOINT {sp}")
+                self._tx_depth += 1
+                try:
+                    yield self.conn
+                    self.conn.execute(f"RELEASE SAVEPOINT {sp}")
+                except BaseException:
+                    self.conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                    self.conn.execute(f"RELEASE SAVEPOINT {sp}")
+                    raise
+                finally:
+                    self._tx_depth -= 1
+                return
             self.conn.execute("BEGIN IMMEDIATE")
+            self._tx_depth = 1
             try:
                 yield self.conn
                 self.conn.execute("COMMIT")
             except BaseException:
                 self.conn.execute("ROLLBACK")
                 raise
+            finally:
+                self._tx_depth = 0
 
     def query(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         with self._lock:

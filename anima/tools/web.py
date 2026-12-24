@@ -183,7 +183,19 @@ def _http_opener(url: str, *, block_redirects: bool = False) -> urllib.request.O
 
 
 def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(
+        ip.is_global
+        and not (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_multicast
+            or ip.is_unspecified
+        )
+    )
 
 
 def _is_public_url(url: str, *, resolve_dns: bool = True, check_query_secrets: bool = True) -> tuple[bool, str]:
@@ -198,6 +210,10 @@ def _is_public_url(url: str, *, resolve_dns: bool = True, check_query_secrets: b
         return False, "Malformed URL."
     if parsed.scheme not in ("http", "https"):
         return False, "Only http:// and https:// URLs are allowed."
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return False, "Malformed URL port."
     if parsed.username or parsed.password:
         return False, "URLs with embedded credentials are not allowed."
     if "%" in (parsed.netloc or ""):
@@ -226,17 +242,23 @@ def _is_public_url(url: str, *, resolve_dns: bool = True, check_query_secrets: b
     if not resolve_dns:
         return True, ""
     try:
-        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
         return False, f"DNS resolution failed for {host}: {exc}"
+    if not infos:
+        return False, f"DNS resolution returned no addresses for {host}."
+    checked = 0
     for info in infos:
         ip_str = info[4][0]
         try:
             ip = ipaddress.ip_address(ip_str)
         except ValueError:
-            continue
+            return False, f"Address {host} resolved to an unparseable IP."
+        checked += 1
         if not _is_public_ip(ip):
             return False, f"Address {host} resolves to a non-public IP."
+    if checked == 0:
+        return False, f"DNS resolution returned no valid IP addresses for {host}."
     return True, ""
 
 

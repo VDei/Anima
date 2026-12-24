@@ -90,7 +90,11 @@ def _drain_mid_episode_messages(store: Store, being_id: str) -> tuple[list[dict[
             "SELECT 1 FROM messages WHERE recipient_type = 'being' AND recipient_id = ? AND read_at IS NULL LIMIT 1",
             (being_id,),
         ).fetchone()
-        if remaining is None:
+        urgent_sig = c.execute(
+            "SELECT 1 FROM life_signals WHERE being_id = ? AND consumed_at IS NULL AND severity = 'urgent' LIMIT 1",
+            (being_id,),
+        ).fetchone()
+        if remaining is None and urgent_sig is None:
             c.execute("UPDATE beings SET wake_requested_at = NULL WHERE id = ?", (being_id,))
     images = _load_message_images(rows, max_images=4)
     has_voice = any(r.get("sender_type") == "creator" and r.get("channel") == "telegram_voice" for r in rows)

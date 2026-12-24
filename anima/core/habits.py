@@ -17,14 +17,14 @@ from ..config import Config
 from ..store import Store, utc_now
 
 
-def _parse_local_hour(iso_ts: str) -> int | None:
+def _parse_local_hour(iso_ts: str, tz: Any = None) -> int | None:
     if not iso_ts:
         return None
     try:
         dt = datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone().hour
+        return dt.astimezone(tz).hour if tz is not None else dt.astimezone().hour
     except Exception:
         return None
 
@@ -71,8 +71,9 @@ class HabitTracker:
         lengths: list[int] = []
         voice_count = 0
 
+        tz = self.config.get_timezone()
         for r in rows:
-            h = _parse_local_hour(str(r.get("created_at") or ""))
+            h = _parse_local_hour(str(r.get("created_at") or ""), tz=tz)
             if h is not None:
                 hour_counts[h] += 1
             ch = str(r.get("channel") or "web").strip()
@@ -143,20 +144,28 @@ class HabitTracker:
         telemetry: dict[str, Any] | None = None,
         profile: dict[str, Any] | None = None,
     ) -> None:
+        if telemetry is None and profile is None:
+            return
         now = utc_now()
-        existing = self.store.query_one("SELECT telemetry, profile FROM creator_habits WHERE being_id = ?", (being_id,))
-        cur_tel = json.loads(existing["telemetry"]) if existing else {}
-        cur_prof = json.loads(existing["profile"]) if existing else {}
-        if telemetry is not None:
-            cur_tel = telemetry
-        if profile is not None:
-            cur_prof = profile
         with self.store.tx() as c:
-            c.execute(
-                "INSERT INTO creator_habits(being_id, telemetry, profile, updated_at) VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(being_id) DO UPDATE SET telemetry = excluded.telemetry, profile = excluded.profile, updated_at = excluded.updated_at",
-                (being_id, json.dumps(cur_tel, ensure_ascii=False), json.dumps(cur_prof, ensure_ascii=False), now),
-            )
+            if telemetry is not None and profile is not None:
+                c.execute(
+                    "INSERT INTO creator_habits(being_id, telemetry, profile, updated_at) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(being_id) DO UPDATE SET telemetry = excluded.telemetry, profile = excluded.profile, updated_at = excluded.updated_at",
+                    (being_id, json.dumps(telemetry, ensure_ascii=False), json.dumps(profile, ensure_ascii=False), now),
+                )
+            elif telemetry is not None:
+                c.execute(
+                    "INSERT INTO creator_habits(being_id, telemetry, profile, updated_at) VALUES (?, ?, '{}', ?) "
+                    "ON CONFLICT(being_id) DO UPDATE SET telemetry = excluded.telemetry, updated_at = excluded.updated_at",
+                    (being_id, json.dumps(telemetry, ensure_ascii=False), now),
+                )
+            else:
+                c.execute(
+                    "INSERT INTO creator_habits(being_id, telemetry, profile, updated_at) VALUES (?, '{}', ?, ?) "
+                    "ON CONFLICT(being_id) DO UPDATE SET profile = excluded.profile, updated_at = excluded.updated_at",
+                    (being_id, json.dumps(profile, ensure_ascii=False), now),
+                )
 
     def get_snapshot(self, being_id: str, *, refresh_telemetry: bool = False) -> dict[str, Any]:
         if refresh_telemetry:
@@ -182,23 +191,25 @@ class HabitTracker:
         snap = self.get_snapshot(being_id)
         prof = dict(snap.get("profile") or {})
 
-        def _merge_list(key: str, cap: int = 8) -> None:
+        def _merge_list(key: str, cap: int = 8, *, allow_clear: bool = False) -> None:
+            if key not in updates:
+                return
             raw = updates.get(key)
             if not isinstance(raw, list):
                 return
             cleaned = [str(x).strip()[:200] for x in raw if str(x).strip()]
-            if cleaned:
+            if cleaned or allow_clear:
                 prof[key] = list(dict.fromkeys(cleaned))[:cap]
 
         _merge_list("routines", 6)
         _merge_list("preferences", 6)
         _merge_list("life_priorities", 6)
-        _merge_list("open_hypotheses", 4)
+        _merge_list("open_hypotheses", 4, allow_clear=True)
         self._save_part(being_id, profile=prof)
         return prof
 
     def is_quiet_hours(self, being_id: str, *, now_local: datetime | None = None) -> bool:
-        now = now_local or datetime.now()
+        now = now_local if now_local is not None else datetime.now(self.config.get_timezone())
         # Explicit config quiet hours ALWAYS take precedence for safety
         if _hour_in_range(now.hour, int(self.config.quiet_hours_start), int(self.config.quiet_hours_end)):
             return True

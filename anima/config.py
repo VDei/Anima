@@ -10,6 +10,7 @@ import tempfile
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -185,6 +186,7 @@ class Config:
     telegram_chat_id: str = ""
     # Proactive Life Partner, Connectors, Dedicated Email, Federation & Subagents
     life_partner_mode: bool = True
+    user_timezone: str = ""                       # optional IANA timezone e.g. Europe/Kyiv (empty = system local)
     morning_briefing_enabled: bool = False
     morning_briefing_time: str = "08:30"          # HH:MM local time
     quiet_hours_start: int = 23                   # 0..23 local hour
@@ -208,6 +210,8 @@ class Config:
     federation_enabled: bool = False
     federation_instance_name: str = ""
     federation_token: str = ""
+    federation_listen_host: str = "127.0.0.1"     # dedicated auth-only federation listener (bind to Tailscale IP)
+    federation_listen_port: int = 8427
     federation_max_per_hour: int = 60             # 0 = unlimited
     federation_cooldown_seconds: int = 5          # 0 = no cooldown
     subagent_max_concurrent: int = 3
@@ -356,14 +360,24 @@ class Config:
             return str(self.api_keys["groq"]).strip()
         return self._lookup_env_or_dotenv("GROQ_API_KEY")
 
+    def get_timezone(self) -> Any:
+        tz_name = str(self.user_timezone or "").strip()
+        if tz_name:
+            try:
+                from zoneinfo import ZoneInfo
+                return ZoneInfo(tz_name)
+            except Exception:
+                pass
+        return datetime.now().astimezone().tzinfo or timezone.utc
+
     def get_federation_token(self, env_var: str = "FEDERATION_TOKEN") -> str:
-        if env_var and env_var != "FEDERATION_TOKEN":
-            val = self._lookup_env_or_dotenv(env_var)
-            if val:
-                return val
+        name = str(env_var or "").strip()
+        if name and name != "FEDERATION_TOKEN":
+            # Explicitly configured per-peer env var must NEVER silently fall back to the global token
+            return self._lookup_env_or_dotenv(name)
         if self.federation_token.strip():
             return self.federation_token.strip()
-        return self._lookup_env_or_dotenv(env_var or "FEDERATION_TOKEN")
+        return self._lookup_env_or_dotenv("FEDERATION_TOKEN")
 
     def get_email_password(self) -> str:
         return self._lookup_env_or_dotenv("ANIMA_EMAIL_PASSWORD") or self._lookup_env_or_dotenv("EMAIL_PASSWORD")
@@ -410,6 +424,7 @@ class Config:
             "telegram_bot_token": self.telegram_bot_token,
             "telegram_chat_id": self.telegram_chat_id,
             "life_partner_mode": bool(self.life_partner_mode),
+            "user_timezone": str(self.user_timezone or ""),
             "morning_briefing_enabled": bool(self.morning_briefing_enabled),
             "morning_briefing_time": str(self.morning_briefing_time or "08:30"),
             "quiet_hours_start": int(self.quiet_hours_start),
@@ -433,6 +448,8 @@ class Config:
             "federation_enabled": bool(self.federation_enabled),
             "federation_instance_name": str(self.federation_instance_name or ""),
             "federation_token": str(self.federation_token or ""),
+            "federation_listen_host": str(self.federation_listen_host or "127.0.0.1"),
+            "federation_listen_port": int(self.federation_listen_port or 8427),
             "federation_max_per_hour": int(self.federation_max_per_hour) if self.federation_max_per_hour is not None else 60,
             "federation_cooldown_seconds": int(self.federation_cooldown_seconds) if self.federation_cooldown_seconds is not None else 5,
             "subagent_max_concurrent": int(self.subagent_max_concurrent or 3),
@@ -508,13 +525,14 @@ class Config:
                     "google_tts_api_key", "google_tts_api_key_2", "tts_voice", "tts_voice_mode",
                     "tts_speaking_rate", "tts_monthly_char_cap_per_key", "groq_api_key",
                     "telegram_bot_token", "telegram_chat_id",
-                    "life_partner_mode", "morning_briefing_enabled", "morning_briefing_time",
+                    "life_partner_mode", "user_timezone", "morning_briefing_enabled", "morning_briefing_time",
                     "quiet_hours_start", "quiet_hours_end", "life_checkin_enabled", "life_checkin_min_hours",
                     "connectors_enabled", "calendar_ics_paths", "calendar_ics_urls", "calendar_cli_cmd",
                     "email_channel_enabled", "email_imap_host", "email_imap_port",
                     "email_smtp_host", "email_smtp_port", "email_address", "email_username",
                     "email_allowed_senders", "email_maildir_path", "email_triage_enabled",
                     "federation_enabled", "federation_instance_name", "federation_token",
+                    "federation_listen_host", "federation_listen_port",
                     "federation_max_per_hour", "federation_cooldown_seconds",
                     "subagent_max_concurrent", "subagent_max_steps", "subagent_wrapup_steps",
                 ):

@@ -17,6 +17,8 @@ import imaplib
 import logging
 import re
 import smtplib
+import ssl
+import time
 from email.message import EmailMessage
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -57,9 +59,20 @@ def _decode_header_str(raw: Any) -> str:
         return str(raw).strip()
 
 
-def _extract_sender_addr(from_hdr: str) -> str:
-    _, addr = email.utils.parseaddr(from_hdr or "")
-    return addr.strip().lower()
+def _extract_sender_addrs(msg: Any) -> tuple[str, bool]:
+    """Return (sender_email_lower, is_single_unambiguous_sender).
+
+    Rejects multi-From headers and multi-address From fields for creator-authority checks.
+    """
+    from_headers = msg.get_all("From", []) or []
+    decoded_headers = [_decode_header_str(h) for h in from_headers]
+    addrs = [
+        addr.strip().lower()
+        for _, addr in email.utils.getaddresses(decoded_headers)
+        if addr and "@" in addr
+    ]
+    is_single = len(from_headers) == 1 and len(addrs) == 1
+    return (addrs[0] if addrs else ""), is_single
 
 
 def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
@@ -67,10 +80,10 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
     msg_id = str(msg.get("Message-ID") or "").strip()
     if not msg_id:
         msg_id = f"sha256:{hashlib.sha256(raw_bytes).hexdigest()[:24]}"
-    subject = _decode_header_str(msg.get("Subject")) or "(no subject)"
-    from_raw = _decode_header_str(msg.get("From"))
-    sender_addr = _extract_sender_addr(from_raw)
-    to_raw = _decode_header_str(msg.get("To"))
+    subject = (_decode_header_str(msg.get("Subject")) or "(no subject)").replace("\r", " ").replace("\n", " ").strip()
+    from_raw = _decode_header_str(msg.get("From")).replace("\r", " ").replace("\n", " ").strip()
+    sender_addr, single_sender = _extract_sender_addrs(msg)
+    to_raw = _decode_header_str(msg.get("To")).replace("\r", " ").replace("\n", " ").strip()
     date_raw = str(msg.get("Date") or "").strip()
 
     plain_parts: list[str] = []
@@ -123,6 +136,7 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
         "subject": subject[:300],
         "from_raw": from_raw[:200],
         "sender_addr": sender_addr,
+        "single_sender": single_sender,
         "to_raw": to_raw[:200],
         "date_raw": date_raw[:100],
         "body": body[:20_000],
@@ -161,61 +175,166 @@ class EmailChannel:
         digest = hashlib.sha256(msg_id.encode("utf-8", errors="replace")).hexdigest()[:24]
         return f"email_seen:{digest}"
 
-    def _fetch_raw_messages(self, *, max_fetch: int = 15, only_unseen_imap: bool = True) -> list[bytes]:
+    def _file_seen_key(self, rp: Path, st_size: int, st_mtime_ns: int) -> str:
+        sig = f"{rp}:{st_size}:{st_mtime_ns}"
+        return f"email_file_seen:{hashlib.sha256(sig.encode('utf-8', errors='replace')).hexdigest()[:24]}"
+
+    def _allow_triage_urgent_wake(self, sender_addr: str) -> bool:
+        """Rate-limit urgent email-triage wakes (max 3/hr per sender, 6/hr global) to block wake-DoS."""
+        now_ts = time.time()
+        cutoff = now_ts - 3600.0
+        sender_hash = hashlib.sha256((sender_addr or "unknown").encode("utf-8", errors="replace")).hexdigest()[:16]
+        k_sender = f"email_triage_wake_rl:{sender_hash}"
+        k_global = "email_triage_wake_rl:__global__"
+        with self.world.store.tx():
+            s_hits = [float(t) for t in (self.world.store.kv_get(k_sender, []) or []) if float(t) >= cutoff]
+            g_hits = [float(t) for t in (self.world.store.kv_get(k_global, []) or []) if float(t) >= cutoff]
+            if len(s_hits) >= 3 or len(g_hits) >= 6:
+                self.world.store.kv_set(k_sender, s_hits)
+                self.world.store.kv_set(k_global, g_hits)
+                return False
+            s_hits.append(now_ts)
+            g_hits.append(now_ts)
+            self.world.store.kv_set(k_sender, s_hits)
+            self.world.store.kv_set(k_global, g_hits)
+            return True
+
+    def _fetch_entries(
+        self,
+        *,
+        max_fetch: int = 15,
+        only_unseen_imap: bool = True,
+        skip_seen: bool = False,
+    ) -> tuple[list[tuple[bytes, str]], dict[str, Any] | None]:
         cfg = self.world.config
-        raw_list: list[bytes] = []
+        entries: list[tuple[bytes, str]] = []
+        max_raw_bytes = MAX_DOC_BYTES + 2_000_000
 
         # 1. Local maildir / .eml folder (works offline and with mbsync/getmail/postfix)
         mdir = str(cfg.email_maildir_path or "").strip()
         if mdir:
             root = Path(mdir).expanduser()
-            candidates: list[Path] = []
+            candidates: list[tuple[float, str, Path, int, int]] = []
+            seen_paths: set[Path] = set()
             if root.exists() and root.is_dir():
                 for sub in (root / "new", root / "cur", root):
                     if sub.exists() and sub.is_dir():
-                        for fp in sorted(sub.iterdir()):
-                            if fp.is_file() and not fp.name.startswith(".") and fp.stat().st_size <= MAX_DOC_BYTES + 2_000_000:
-                                candidates.append(fp)
-            seen_paths: set[Path] = set()
-            for fp in candidates:
-                rp = fp.resolve()
-                if rp in seen_paths:
+                        for fp in sub.iterdir():
+                            if not fp.is_file() or fp.name.startswith("."):
+                                continue
+                            try:
+                                rp = fp.resolve()
+                                if rp in seen_paths:
+                                    continue
+                                st = fp.stat()
+                            except OSError:
+                                continue
+                            if st.st_size > max_raw_bytes:
+                                continue
+                            seen_paths.add(rp)
+                            candidates.append((st.st_mtime, fp.name, rp, st.st_size, st.st_mtime_ns))
+            # Process newest files first and skip already-processed maildir files so >max_fetch old files never starve new mail.
+            candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            for _, _, rp, st_size, st_mtime_ns in candidates:
+                fkey = self._file_seen_key(rp, st_size, st_mtime_ns)
+                if skip_seen and self.world.store.kv_get(fkey, False):
                     continue
-                seen_paths.add(rp)
                 try:
-                    raw_list.append(fp.read_bytes())
+                    entries.append((rp.read_bytes(), fkey))
                 except OSError:
                     continue
-                if len(raw_list) >= max_fetch:
+                if len(entries) >= max_fetch:
                     break
-            return raw_list
+            return entries, None
 
-        # 2. Remote IMAP4_SSL (readonly=True so we never destructively alter user's mailbox!)
+        # 2. Remote IMAP4_SSL (readonly=True, verified TLS, UID cursor + RFC822.SIZE guard)
         host = str(cfg.email_imap_host or "").strip()
         user = str(cfg.email_username or cfg.email_address or "").strip()
         pwd = cfg.get_email_password()
         if not (host and user and pwd):
-            return []
+            return [], None
         port = int(cfg.email_imap_port or 993)
-        conn = imaplib.IMAP4_SSL(host, port, timeout=20)
+        ctx = ssl.create_default_context()
+        conn = imaplib.IMAP4_SSL(host, port, ssl_context=ctx, timeout=20)
+        cursor_update: dict[str, Any] | None = None
         try:
             conn.login(user, pwd)
             conn.select("INBOX", readonly=True)
-            criteria = "UNSEEN" if only_unseen_imap else "ALL"
-            status, data = conn.search(None, criteria)
+            uv_code, uv_vals = conn.response("UIDVALIDITY")
+            uidvalidity = ""
+            if uv_vals and uv_vals[0]:
+                uv_raw = uv_vals[0]
+                uidvalidity = uv_raw.decode("ascii", errors="replace").strip() if isinstance(uv_raw, bytes) else str(uv_raw).strip()
+            cursor_key = f"email_imap_cursor:{hashlib.sha256(f'{host}:{port}:{user}'.encode('utf-8')).hexdigest()[:16]}"
+            saved_cursor = self.world.store.kv_get(cursor_key, {}) if (only_unseen_imap and skip_seen) else {}
+            last_uid = 0
+            if isinstance(saved_cursor, dict) and str(saved_cursor.get("uidvalidity") or "") == uidvalidity:
+                try:
+                    last_uid = int(saved_cursor.get("last_uid") or 0)
+                except (TypeError, ValueError):
+                    last_uid = 0
+
+            if only_unseen_imap and skip_seen and last_uid > 0:
+                status, data = conn.uid("SEARCH", None, "UID", f"{last_uid + 1}:*", "UNSEEN")
+            else:
+                criteria = "UNSEEN" if only_unseen_imap else "ALL"
+                status, data = conn.uid("SEARCH", None, criteria)
             if status != "OK" or not data or not data[0]:
-                return []
-            ids = data[0].split()[-max_fetch:]
-            for num in ids:
-                f_status, msg_data = conn.fetch(num, "(BODY.PEEK[])")
-                if f_status == "OK" and msg_data and isinstance(msg_data[0], tuple):
-                    raw_list.append(msg_data[0][1])
+                return [], None
+
+            uids_raw = data[0].split()
+            parsed_uids: list[int] = []
+            for u in uids_raw:
+                try:
+                    uid_int = int(u)
+                    if not (only_unseen_imap and skip_seen and uid_int <= last_uid):
+                        parsed_uids.append(uid_int)
+                except ValueError:
+                    continue
+            if not parsed_uids:
+                return [], None
+            # For incremental polling, advance chronologically from oldest unseen; for recent summaries, take newest.
+            batch = parsed_uids[:max_fetch] if (only_unseen_imap and skip_seen) else parsed_uids[-max_fetch:]
+            max_seen_uid = last_uid
+            for uid_int in batch:
+                uid_str = str(uid_int)
+                # Guard against huge attachments before downloading full message body
+                sz_status, sz_data = conn.uid("FETCH", uid_str, "(RFC822.SIZE)")
+                msg_size = 0
+                if sz_status == "OK" and sz_data:
+                    sz_blob = b" ".join(
+                        item if isinstance(item, bytes) else (item[0] if isinstance(item, tuple) and isinstance(item[0], bytes) else b"")
+                        for item in sz_data
+                    )
+                    m_sz = re.search(rb"RFC822\.SIZE\s+(\d+)", sz_blob)
+                    if m_sz:
+                        msg_size = int(m_sz.group(1))
+                if msg_size > max_raw_bytes:
+                    max_seen_uid = max(max_seen_uid, uid_int)
+                    continue
+                f_status, msg_data = conn.uid("FETCH", uid_str, "(BODY.PEEK[])")
+                if f_status == "OK" and msg_data:
+                    for item in msg_data:
+                        if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], (bytes, bytearray)):
+                            if len(item[1]) <= max_raw_bytes:
+                                entries.append((bytes(item[1]), ""))
+                            break
+                max_seen_uid = max(max_seen_uid, uid_int)
+            if only_unseen_imap and skip_seen and max_seen_uid > last_uid:
+                cursor_update = {"key": cursor_key, "uidvalidity": uidvalidity, "last_uid": max_seen_uid}
         finally:
             try:
                 conn.logout()
             except Exception:
-                pass
-        return raw_list
+                try:
+                    conn.shutdown()
+                except Exception:
+                    pass
+        return entries, cursor_update
+
+    def _fetch_raw_messages(self, *, max_fetch: int = 15, only_unseen_imap: bool = True) -> list[bytes]:
+        entries, _ = self._fetch_entries(max_fetch=max_fetch, only_unseen_imap=only_unseen_imap, skip_seen=False)
+        return [raw for raw, _ in entries]
 
     def read_recent_summaries(self, *, limit: int = 12) -> list[dict[str, Any]]:
         """Read-only inbox inspection (for connectors tool / bills view) without consuming creator queue."""
@@ -272,7 +391,7 @@ class EmailChannel:
                 continue
 
             # Safe document ingestion into room/inbox/
-            doc_path = inbox_dir / f"email_{uid_hash}_{fname}"
+            doc_path = inbox_dir / f"email_{uid_hash}_{idx}_{fname}"
             write_private_bytes(doc_path, raw_bytes)
             extracted = extract_document_text(doc_path, mime_type=mime)
             saved_atts.append({
@@ -295,7 +414,7 @@ class EmailChannel:
                 rendered = render_pdf_pages(doc_path, sel) if sel else []
                 for rp in rendered:
                     pno = int(rp["page"])
-                    img_out = media_dir / f"email_{uid_hash}_p{pno}{rp['ext']}"
+                    img_out = media_dir / f"email_{uid_hash}_{idx}_p{pno}{rp['ext']}"
                     write_private_bytes(img_out, rp["bytes"])
                     saved_atts.append({
                         "kind": "image",
@@ -314,22 +433,24 @@ class EmailChannel:
 
         cfg = self.world.config
         allowlist = {str(a).strip().lower() for a in (cfg.email_allowed_senders or []) if str(a).strip()}
-        raws = self._fetch_raw_messages(max_fetch=15, only_unseen_imap=True)
+        entries, cursor_update = self._fetch_entries(max_fetch=15, only_unseen_imap=True, skip_seen=True)
 
         creator_delivered = 0
         signals_created = 0
         urgent_wakes = 0
 
-        for raw in raws:
+        for raw, fkey in entries:
             parsed = _parse_mime_bytes(raw)
             msg_id = parsed["message_id"]
             seen_k = self._seen_key(msg_id)
             if self.world.store.kv_get(seen_k, False):
+                if fkey:
+                    self.world.store.kv_set(fkey, True)
                 continue
 
             uid_hash = hashlib.sha256(msg_id.encode("utf-8", errors="replace")).hexdigest()[:12]
             sender_addr = parsed["sender_addr"]
-            is_creator_sender = bool(allowlist and sender_addr in allowlist)
+            is_creator_sender = bool(allowlist and parsed.get("single_sender") and sender_addr in allowlist)
 
             if cfg.email_channel_enabled and is_creator_sender:
                 saved_atts, doc_notes = self._ingest_attachments(being_id, uid_hash, parsed["attachments"])
@@ -340,6 +461,8 @@ class EmailChannel:
                     full_text += "\n\n" + "\n\n".join(doc_notes)
                 # Mark seen BEFORE potentially waking so a crash mid-episode never re-ingests the same email.
                 self.world.store.kv_set(seen_k, True)
+                if fkey:
+                    self.world.store.kv_set(fkey, True)
                 self.world.handle_creator_input(
                     full_text,
                     being_id=being_id,
@@ -354,27 +477,45 @@ class EmailChannel:
             if cfg.email_triage_enabled:
                 triage = classify_email_triage(parsed["subject"], parsed["from_raw"], parsed["body"])
                 if triage["severity"] in ("urgent", "normal"):
-                    summary_bits = [f"From: {parsed['from_raw']}", f"Subject: {parsed['subject']}"]
+                    raw_bits = [f"From: {parsed['from_raw']}", f"Subject: {parsed['subject']}"]
                     if triage.get("amounts"):
-                        summary_bits.append(f"Amounts: {', '.join(triage['amounts'])}")
-                    summary_bits.append(triage["reason"])
+                        raw_bits.append(f"Amounts: {', '.join(triage['amounts'])}")
+                    raw_bits.append(f"Triage: {triage['reason']}")
                     if parsed["body"]:
-                        summary_bits.append(parsed["body"][:280])
+                        raw_bits.append(parsed["body"][:280])
+                    wrapped_summary = wrap_untrusted_external(
+                        f"email_triage:{sender_addr or 'unknown'}",
+                        "\n".join(raw_bits),
+                    )
+                    allow_urgent_wake = True
+                    effective_severity = triage["severity"]
+                    if triage["severity"] == "urgent" and not self._allow_triage_urgent_wake(sender_addr):
+                        allow_urgent_wake = False
+                        effective_severity = "normal"
                     sig = self.world.monitors.record_signal(
                         being_id=being_id,
                         category=triage["category"],
-                        severity=triage["severity"],
+                        severity=effective_severity,
                         title=f"Email ({triage['category']}): {parsed['subject'][:120]}",
-                        summary="\n".join(summary_bits),
+                        summary=wrapped_summary,
                         detail={"message_id": msg_id, "from": parsed["from_raw"], "triage": triage},
                         dedup_key=f"email:{uid_hash}",
-                        wake_if_urgent=True,
+                        wake_if_urgent=allow_urgent_wake,
                     )
                     if sig.get("created"):
                         signals_created += 1
                     if sig.get("woke_being"):
                         urgent_wakes += 1
-                self.world.store.kv_set(seen_k, True)
+            # Always mark processed mail seen (even when triage is disabled) so it is never re-parsed every tick.
+            self.world.store.kv_set(seen_k, True)
+            if fkey:
+                self.world.store.kv_set(fkey, True)
+
+        if cursor_update:
+            self.world.store.kv_set(
+                cursor_update["key"],
+                {"uidvalidity": cursor_update["uidvalidity"], "last_uid": cursor_update["last_uid"]},
+            )
 
         return {
             "creator_delivered": creator_delivered,
@@ -402,13 +543,14 @@ class EmailChannel:
         msg["Subject"] = str(subject or "(no subject)").replace("\r", "").replace("\n", " ")[:200]
         msg.set_content(str(body or ""))
         port = int(cfg.email_smtp_port or 587)
+        tls_ctx = ssl.create_default_context()
         if port == 465:
-            with smtplib.SMTP_SSL(host, port, timeout=20) as smtp:
+            with smtplib.SMTP_SSL(host, port, context=tls_ctx, timeout=20) as smtp:
                 smtp.login(user, pwd)
                 smtp.send_message(msg)
         else:
             with smtplib.SMTP(host, port, timeout=20) as smtp:
-                smtp.starttls()
+                smtp.starttls(context=tls_ctx)
                 smtp.login(user, pwd)
                 smtp.send_message(msg)
         return {"ok": True, "to": to_addr.strip(), "subject": msg["Subject"]}

@@ -44,21 +44,55 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
             self._send_headers(status, "application/json; charset=utf-8", len(body))
             self.wfile.write(body)
 
-        def _read_raw_body(self) -> bytes:
-            length = int(self.headers.get("Content-Length") or 0)
-            if length <= 0 or length > 15_000_000:
-                return b""
-            return self.rfile.read(length)
+        def _read_raw_body(self) -> tuple[bytes | None, int, str]:
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None or str(raw_len).strip() == "":
+                return b"", 200, ""
+            try:
+                length = int(raw_len)
+            except (TypeError, ValueError):
+                return None, 400, "Invalid Content-Length header."
+            if length < 0:
+                return None, 400, "Negative Content-Length header."
+            if length > 15_000_000:
+                return None, 413, "Request payload exceeds 15 MB limit."
+            return (self.rfile.read(length) if length > 0 else b""), 200, ""
 
-        def _read_json(self) -> dict[str, Any]:
-            raw = self._read_raw_body()
+        def _check_csrf(self) -> tuple[bool, int, str]:
+            """Block cross-origin and simple-form/text-plain CSRF POSTs against the local Web UI."""
+            sec_site = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_site == "cross-site":
+                return False, 403, "Cross-site POST requests are blocked."
+            origin = str(self.headers.get("Origin") or "").strip()
+            if origin:
+                if origin.lower() == "null":
+                    return False, 403, "Null-origin POST requests are blocked."
+                try:
+                    parsed_origin = urllib.parse.urlparse(origin)
+                except Exception:
+                    return False, 403, "Invalid Origin header."
+                req_host = str(self.headers.get("Host") or "").strip().lower()
+                origin_host = str(parsed_origin.netloc or "").strip().lower()
+                if not req_host or origin_host != req_host:
+                    return False, 403, "Cross-origin POST requests are blocked."
+            ctype = str(self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            raw_len = str(self.headers.get("Content-Length") or "0").strip()
+            has_body = raw_len.isdigit() and int(raw_len) > 0
+            if (has_body or ctype) and ctype != "application/json":
+                return False, 415, "POST requests require Content-Type: application/json."
+            return True, 200, ""
+
+        def _read_json(self) -> tuple[dict[str, Any] | None, int, str]:
+            raw, code, err = self._read_raw_body()
+            if raw is None:
+                return None, code, err
             if not raw:
-                return {}
+                return {}, 200, ""
             try:
                 val = json.loads(raw.decode("utf-8", errors="replace"))
-                return val if isinstance(val, dict) else {}
+                return (val if isinstance(val, dict) else {}), 200, ""
             except json.JSONDecodeError:
-                return {}
+                return None, 400, "Invalid JSON body."
 
         def _serve_static(self, rel: str) -> None:
             safe = rel.lstrip("/") or "index.html"
@@ -142,18 +176,10 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 return
 
             if path == "/api/peers":
-                self._send_json({"peers": world.federation.list_peers(), "enabled": bool(world.config.federation_enabled)})
-                return
-
-            if path == "/api/federation/ping":
-                ok, code, err = world.federation.verify_request(self.headers, b"")
-                if not ok:
-                    self._send_json({"ok": False, "error": err}, code)
-                    return
                 self._send_json({
-                    "ok": True,
-                    "instance": world.federation.instance_name(),
-                    "beings": [b["name"] for b in world.list_beings()],
+                    "peers": world.federation.list_peers(),
+                    "enabled": bool(world.config.federation_enabled),
+                    "listen": f"{world.config.federation_listen_host}:{world.config.federation_listen_port}",
                 })
                 return
 
@@ -263,22 +289,15 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
 
-            if path == "/api/federation/inbox":
-                raw = self._read_raw_body()
-                ok, code, err = world.federation.verify_request(self.headers, raw)
-                if not ok:
-                    self._send_json({"ok": False, "error": err}, code)
-                    return
-                try:
-                    payload = json.loads(raw.decode("utf-8", errors="replace")) if raw else {}
-                except json.JSONDecodeError:
-                    self._send_json({"ok": False, "error": "Invalid JSON body"}, 400)
-                    return
-                res = world.federation.receive_inbox(payload if isinstance(payload, dict) else {}, wake_async=True)
-                self._send_json(res, int(res.get("status_code") or (200 if res.get("ok") else 400)))
+            ok_csrf, csrf_code, csrf_err = self._check_csrf()
+            if not ok_csrf:
+                self._send_json({"ok": False, "error": csrf_err}, csrf_code)
                 return
 
-            data = self._read_json()
+            data, read_code, read_err = self._read_json()
+            if data is None:
+                self._send_json({"ok": False, "error": read_err}, read_code)
+                return
 
             if path.startswith("/api/approvals/"):
                 parts = [p for p in path.split("/") if p]
@@ -345,9 +364,16 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
             if path == "/api/briefing":
                 bid = str(data.get("being_id") or "primary")
                 wake_async = bool(data.get("async", True))
-                res = world.proactive.trigger_briefing(bid, wake_now=True, manual=True)
+                try:
+                    res = world.proactive.trigger_briefing(bid, wake_now=True, manual=True)
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 404)
+                    return
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 400)
+                    return
                 if wake_async and not world.is_paused():
-                    world.wake_being_async(bid, "briefing")
+                    world.wake_being_async(str(res.get("being_id") or bid), "briefing")
                 self._send_json(res)
                 return
 
@@ -555,6 +581,9 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     if "life_partner_mode" in data:
                         world.config.life_partner_mode = bool(data["life_partner_mode"])
                         changed = True
+                    if isinstance(data.get("user_timezone"), str):
+                        world.config.user_timezone = data["user_timezone"].strip()[:64]
+                        changed = True
                     if "morning_briefing_enabled" in data:
                         world.config.morning_briefing_enabled = bool(data["morning_briefing_enabled"])
                         changed = True
@@ -609,6 +638,10 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 if changed:
                     if telegram and telegram.enabled:
                         telegram.start()
+                    if world.config.federation_enabled:
+                        world.federation.start_server()
+                    else:
+                        world.federation.stop_server()
                     world.publish("settings_updated", {"ui_language": world.config.ui_language})
                 self._send_json({"ok": True, "ui_language": world.config.ui_language})
                 return
@@ -618,10 +651,15 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
     return Handler
 
 
+class _WebHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 def create_server(world: World, *, host: str | None = None, port: int | None = None, telegram: TelegramBridge | None = None) -> ThreadingHTTPServer:
     bind_host = host or world.config.ui_host
     bind_port = world.config.ui_port if port is None else port
-    return ThreadingHTTPServer((bind_host, bind_port), _make_handler(world, telegram))
+    return _WebHTTPServer((bind_host, bind_port), _make_handler(world, telegram))
 
 
 def run_ui(world: World, *, host: str | None = None, port: int | None = None, open_browser: bool = True) -> None:

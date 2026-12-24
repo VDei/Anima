@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import shutil
+import ssl
 import time
 import urllib.error
 import urllib.request
@@ -27,12 +28,12 @@ from typing import TYPE_CHECKING, Any
 
 from ..store import Store, utc_now
 from ..tools.connectors import (
-    _NoRedirectHandler,
     _is_public_url,
     detect_calendar_conflicts,
     upcoming_meeting_prep,
     wrap_untrusted_external,
 )
+from ..tools.web import _NoRedirectHandler, _read_bounded
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -111,6 +112,7 @@ class MonitorEngine:
             if dup:
                 return {"created": False, "deduped": True, "id": int(dup["id"]), "woke_being": False}
 
+        clean_title = str(title or "").replace("\r", " ").replace("\n", " ").strip()[:200]
         woke = False
         with self.store.tx() as c:
             cur = c.execute(
@@ -120,7 +122,7 @@ class MonitorEngine:
                     being_id,
                     str(category or "info")[:40],
                     sev,
-                    str(title or "")[:200],
+                    clean_title,
                     str(summary or "")[:2000],
                     json.dumps(detail or {}, ensure_ascii=False),
                     str(dedup_key or "")[:160],
@@ -182,6 +184,17 @@ class MonitorEngine:
                 (now, int(episode_id), *signal_ids),
             )
 
+    def prune_old_signals(self, *, ttl_days: int = 30) -> int:
+        """Delete consumed life_signals older than `ttl_days` to keep SQLite bounded."""
+        days = max(1, int(ttl_days or 30))
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+        with self.store.tx() as c:
+            cur = c.execute(
+                "DELETE FROM life_signals WHERE consumed_at IS NOT NULL AND created_at < ?",
+                (cutoff,),
+            )
+            return int(cur.rowcount or 0)
+
     # ---- Monitor CRUD ----
 
     def add_monitor(
@@ -218,6 +231,7 @@ class MonitorEngine:
                 "INSERT INTO monitors(being_id, name, kind, config, interval_minutes, cooldown_minutes, enabled, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(being_id, name) DO UPDATE SET "
+                "  last_state = CASE WHEN monitors.kind != excluded.kind OR monitors.config != excluded.config THEN '{}' ELSE monitors.last_state END, "
                 "  kind = excluded.kind, config = excluded.config, interval_minutes = excluded.interval_minutes, "
                 "  cooldown_minutes = excluded.cooldown_minutes, enabled = excluded.enabled",
                 (being_id, clean_name, k, json.dumps(cfg_obj, ensure_ascii=False), interval, cooldown, 1 if enabled else 0, now),
@@ -333,7 +347,11 @@ class MonitorEngine:
         urgent_on_down = bool(cfg.get("urgent_on_down", True))
         urgent_on_change = bool(cfg.get("urgent_on_change", False))
 
-        opener = urllib.request.build_opener(_NoRedirectHandler)
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+        )
         req = urllib.request.Request(url, headers={"User-Agent": "Anima/1.0 Monitor"})
         t0 = time.monotonic()
         status = 0
@@ -342,17 +360,28 @@ class MonitorEngine:
         try:
             with opener.open(req, timeout=15) as resp:
                 status = int(resp.status)
-                body_text = resp.read(250_000).decode("utf-8", errors="replace")
+                body_text = _read_bounded(resp, 250_000, timeout=15.0).decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
             status = int(exc.code)
-            err_msg = str(exc)
+            try:
+                if status == expected and (must_contain or track_change):
+                    body_text = _read_bounded(exc, 250_000, timeout=15.0).decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            if status != expected:
+                err_msg = str(exc)
         except Exception as exc:
             err_msg = str(exc)
         ms = int((time.monotonic() - t0) * 1000)
 
         emitted: list[dict[str, Any]] = []
         content_hash = hashlib.sha256(body_text.encode("utf-8", errors="replace")).hexdigest()[:16] if body_text else ""
-        is_down = (status != expected) or bool(err_msg) or (must_contain and must_contain not in body_text)
+        is_down = bool((status != expected) or err_msg or (must_contain and must_contain not in body_text))
         new_state = {
             "status": status,
             "latency_ms": ms,
@@ -405,6 +434,15 @@ class MonitorEngine:
         conflicts = detect_calendar_conflicts(events)
         upcoming = upcoming_meeting_prep(events, now_utc=now_dt, within_minutes=prep_mins)
 
+        display_tz = self.world.config.get_timezone()
+
+        def _fmt_ev_time(iso_str: str) -> str:
+            dt = _parse_iso(iso_str)
+            if not dt:
+                return iso_str[:16]
+            loc = dt.astimezone(display_tz)
+            return f"{loc.strftime('%Y-%m-%d %H:%M')} {loc.tzname() or 'UTC'}"
+
         emitted: list[dict[str, Any]] = []
         for conf in conflicts:
             a, b = conf["event_a"], conf["event_b"]
@@ -416,8 +454,8 @@ class MonitorEngine:
                 title=f"Calendar conflict ({conf['overlap_minutes']}m overlap)",
                 summary=wrap_untrusted_external(
                     "calendar",
-                    f"'{a['title']}' ({a['start'][:16]}..{a['end'][11:16]}) overlaps with "
-                    f"'{b['title']}' ({b['start'][:16]}..{b['end'][11:16]}) by {conf['overlap_minutes']} minutes.",
+                    f"'{a['title']}' ({_fmt_ev_time(a['start'])}) overlaps with "
+                    f"'{b['title']}' ({_fmt_ev_time(b['start'])}) by {conf['overlap_minutes']} minutes.",
                 ),
                 detail=conf,
                 dedup_key=dkey,
@@ -428,7 +466,7 @@ class MonitorEngine:
 
         for ev in upcoming:
             sev = "urgent" if int(ev["minutes_until"]) <= urgent_prep_mins else "normal"
-            dkey = f"cal_prep:{ev['start'][:16]}:{ev['title'][:40]}"
+            dkey = f"cal_prep:{sev}:{ev['start'][:16]}:{ev['title'][:40]}"
             att_str = f"\nAttendees: {', '.join(ev['attendees'][:6])}" if ev.get("attendees") else ""
             loc_str = f"\nLocation: {ev['location']}" if ev.get("location") else ""
             desc_str = f"\nNotes: {ev['description'][:260]}" if ev.get("description") else ""
@@ -436,8 +474,11 @@ class MonitorEngine:
                 being_id=being_id,
                 category="meeting_prep",
                 severity=sev,
-                title=f"Upcoming in {ev['minutes_until']}m: {ev['title'][:100]}",
-                summary=wrap_untrusted_external("calendar", f"Starts at {ev['start'][:16]} ({ev['minutes_until']}m left).{loc_str}{att_str}{desc_str}"),
+                title=f"Upcoming meeting in {ev['minutes_until']}m",
+                summary=wrap_untrusted_external(
+                    "calendar",
+                    f"Event: {ev['title']}\nStarts at {_fmt_ev_time(ev['start'])} ({ev['minutes_until']}m left).{loc_str}{att_str}{desc_str}",
+                ),
                 detail=ev,
                 dedup_key=dkey,
                 cooldown_minutes=max(cooldown, 90),

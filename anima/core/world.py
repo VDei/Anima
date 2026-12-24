@@ -71,6 +71,7 @@ class World:
 
     def close(self) -> None:
         self.stop_background()
+        self.federation.stop_server()
         self.subagents.cancel_all()
         self.computer.close()
         self.browser.close()
@@ -372,7 +373,11 @@ class World:
                     pend = self.approvals.list(status="pending", limit=10)
                     if not pend:
                         return {"ok": True, "command": "/approve", "reply": "No pending approvals."}
-                    lines = [f"- #{p['id']} [{p['action_type']}]: {p['summary']}" for p in pend]
+                    lines = []
+                    for p in pend:
+                        preview = self.approvals.format_payload_preview(p, max_body=160)
+                        extra = ("\n  " + preview.replace("\n", "\n  ")) if preview else ""
+                        lines.append(f"- #{p['id']} [{p['action_type']}]: {p['summary']}{extra}")
                     return {"ok": True, "command": "/approve", "reply": "Pending approvals:\n" + "\n".join(lines) + "\nReply `/approve <id>` or `/reject <id>`."}
                 res = self.approvals.decide(int(arg), approve=True, decided_by=channel)
                 return {"ok": bool(res.get("ok")), "command": "/approve", "reply": res.get("error") or f"Approval #{arg} → `{res['status']}`. {res.get('result', '')}".strip()}
@@ -670,13 +675,21 @@ class World:
     def activity_snapshot(self, being_id: str = "primary") -> dict[str, Any]:
         """Live Activity View payload for Web UI & CLI."""
         being = self.get_being(being_id)
-        bid = being["id"] if being else being_id
+        if being is None:
+            being = self.get_being("primary")
+        bid = str(being["id"]) if being else ""
         beings = self.list_beings()
-        recent_eps = self.store.query(
-            "SELECT id, being_id, trigger, status, started_at, ended_at, model, steps, summary, mood, intention "
-            "FROM episodes WHERE being_id = ? ORDER BY id DESC LIMIT 12",
-            (bid,),
+        recent_eps = (
+            self.store.query(
+                "SELECT id, being_id, trigger, status, started_at, ended_at, model, steps, summary, mood, intention "
+                "FROM episodes WHERE being_id = ? ORDER BY id DESC LIMIT 12",
+                (bid,),
+            )
+            if bid
+            else []
         )
+        skills_list = SkillManager(self.config.rooms_dir, bid).list_skills() if bid else []
+        habits_snap = self.habits.get_snapshot(bid) if bid else {"telemetry": {}, "profile": {}, "updated_at": ""}
         return {
             "paused": self.is_paused(),
             "being_id": bid,
@@ -696,23 +709,25 @@ class World:
             ],
             "focus_threads": ((being or {}).get("state") or {}).get("focus_threads") or [],
             "recent_episodes": recent_eps,
-            "background_tasks": self.subagents.list_tasks(bid, limit=15),
-            "pending_approvals": self.approvals.list(being_id=bid, status="pending", limit=15),
-            "recent_approvals": self.approvals.list(being_id=bid, limit=15),
-            "monitors": self.monitors.list_monitors(bid),
-            "life_signals": self.monitors.recent_signals(bid, limit=20),
-            "skills": SkillManager(self.config.rooms_dir, bid).list_skills(),
+            "background_tasks": self.subagents.list_tasks(bid, limit=15) if bid else [],
+            "pending_approvals": self.approvals.list(being_id=bid, status="pending", limit=15) if bid else [],
+            "recent_approvals": self.approvals.list(being_id=bid, limit=15) if bid else [],
+            "monitors": self.monitors.list_monitors(bid) if bid else [],
+            "life_signals": self.monitors.recent_signals(bid, limit=20) if bid else [],
+            "skills": skills_list,
             "peers": self.federation.list_peers(),
-            "habits": self.habits.get_snapshot(bid),
+            "habits": habits_snap,
             "connectors": self.connectors.status(),
             "proactive_config": {
                 "life_partner_mode": bool(self.config.life_partner_mode),
+                "user_timezone": str(self.config.user_timezone or ""),
                 "morning_briefing_enabled": bool(self.config.morning_briefing_enabled),
                 "morning_briefing_time": self.config.morning_briefing_time,
                 "life_checkin_enabled": bool(self.config.life_checkin_enabled),
                 "quiet_hours": [int(self.config.quiet_hours_start), int(self.config.quiet_hours_end)],
                 "email_channel_enabled": bool(self.config.email_channel_enabled),
                 "federation_enabled": bool(self.config.federation_enabled),
+                "federation_listen": f"{self.config.federation_listen_host}:{self.config.federation_listen_port}",
             },
         }
 
@@ -760,21 +775,31 @@ class World:
                 }
                 if "creator" in unread_types:
                     trig = "creator"
-                elif "peer" in unread_types:
-                    trig = "peer"
-                elif "being" in unread_types:
-                    trig = "being"
                 else:
-                    top_sig = self.store.query_one(
-                        "SELECT category FROM life_signals WHERE being_id = ? AND consumed_at IS NULL ORDER BY id DESC LIMIT 1",
+                    urgent_sig = self.store.query_one(
+                        "SELECT category FROM life_signals WHERE being_id = ? AND consumed_at IS NULL AND severity = 'urgent' "
+                        "ORDER BY CASE category WHEN 'briefing' THEN 0 WHEN 'life_checkin' THEN 1 ELSE 2 END, id DESC LIMIT 1",
                         (row["id"],),
                     )
-                    if top_sig and top_sig.get("category") in ("briefing", "life_checkin"):
-                        trig = str(top_sig["category"])
-                    elif top_sig:
+                    if urgent_sig and urgent_sig.get("category") in ("briefing", "life_checkin"):
+                        trig = str(urgent_sig["category"])
+                    elif urgent_sig:
                         trig = "urgent_signal"
+                    elif "peer" in unread_types:
+                        trig = "peer"
+                    elif "being" in unread_types:
+                        trig = "being"
                     else:
-                        trig = "creator"
+                        top_sig = self.store.query_one(
+                            "SELECT category FROM life_signals WHERE being_id = ? AND consumed_at IS NULL ORDER BY id DESC LIMIT 1",
+                            (row["id"],),
+                        )
+                        if top_sig and top_sig.get("category") in ("briefing", "life_checkin"):
+                            trig = str(top_sig["category"])
+                        elif top_sig:
+                            trig = "urgent_signal"
+                        else:
+                            trig = "creator"
             results.append(self.wake_being(row["id"], trig))
 
         # Tick adopted animals (Jev System One API or local fallback rules)
@@ -795,6 +820,21 @@ class World:
                 self.store.kv_set("last_web_output_prune_day", today)
             except Exception as exc:
                 log.warning("Daily web output prune failed: %s", exc)
+
+        # Daily life_signals + stale kv housekeeping
+        if self.store.kv_get("last_proactive_prune_day") != today:
+            try:
+                self.monitors.prune_old_signals(ttl_days=30)
+                with self.store.tx() as c:
+                    c.execute(
+                        "DELETE FROM kv WHERE key LIKE 'tg_approval_notified:%' "
+                        "AND CAST(SUBSTR(key, 22) AS INTEGER) IN ("
+                        "  SELECT id FROM pending_approvals WHERE status != 'pending'"
+                        ")"
+                    )
+                self.store.kv_set("last_proactive_prune_day", today)
+            except Exception as exc:
+                log.warning("Daily proactive housekeeping failed: %s", exc)
 
         # Daily automatic backup
         if self.store.kv_get("last_backup_day") != today:
@@ -838,6 +878,11 @@ class World:
     def start_background(self, *, interval: float = 4.0) -> None:
         if self._bg_thread and self._bg_thread.is_alive():
             return
+        # Mark orphaned subagent tasks from a previous crashed daemon ONLY when starting a daemon
+        self.subagents.recover_orphaned_tasks()
+        # Start dedicated auth-only federation listener (works in both headless `anima run` and `anima ui`)
+        if self.config.federation_enabled:
+            self.federation.start_server()
         self._stop_event.clear()
 
         def _loop() -> None:
@@ -855,3 +900,4 @@ class World:
         self._stop_event.set()
         if self._bg_thread and self._bg_thread.is_alive():
             self._bg_thread.join(timeout=3.0)
+        self.federation.stop_server()

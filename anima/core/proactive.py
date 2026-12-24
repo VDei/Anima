@@ -22,6 +22,30 @@ class ApprovalQueue:
         self.world = world
         self.store: Store = world.store
 
+    @staticmethod
+    def format_payload_preview(item: dict[str, Any], *, max_body: int = 240) -> str:
+        """Render the exact execution payload so creators verify real recipients/contents, not just LLM summary."""
+        atype = str(item.get("action_type") or "").strip()
+        payload = item.get("payload")
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except Exception:
+                payload = {}
+        if not isinstance(payload, dict) or not payload:
+            return ""
+        if atype == "send_email":
+            to_v = str(payload.get("to") or "").replace("\r", "").replace("\n", " ").strip()
+            subj_v = str(payload.get("subject") or "").replace("\r", "").replace("\n", " ").strip()
+            body_v = str(payload.get("body") or "").strip()
+            if len(body_v) > max_body:
+                body_v = body_v[:max_body].rstrip() + "…"
+            return f"To: {to_v}\nSubject: {subj_v}\nBody: {body_v}"
+        raw_j = json.dumps(payload, ensure_ascii=False)
+        if len(raw_j) > max_body:
+            raw_j = raw_j[:max_body].rstrip() + "…"
+        return f"Payload: {raw_j}"
+
     def create(
         self,
         *,
@@ -35,12 +59,24 @@ class ApprovalQueue:
         summ = str(summary or "").strip()[:500]
         if not summ:
             raise ValueError("Approval summary is required.")
+        clean_payload = dict(payload or {})
+        if atype == "send_email":
+            to_addr = str(clean_payload.get("to") or "").strip()
+            subj = str(clean_payload.get("subject") or "").replace("\r", "").replace("\n", " ").strip()
+            body = str(clean_payload.get("body") or "").strip()
+            if not to_addr or "@" not in to_addr or "\r" in to_addr or "\n" in to_addr:
+                raise ValueError("send_email approval requires a valid payload.to email address.")
+            if not subj:
+                raise ValueError("send_email approval requires a non-empty payload.subject.")
+            if not body:
+                raise ValueError("send_email approval requires a non-empty payload.body.")
+            clean_payload = {"to": to_addr[:200], "subject": subj[:200], "body": body[:10_000]}
         now = utc_now()
         with self.store.tx() as c:
             cur = c.execute(
                 "INSERT INTO pending_approvals(being_id, episode_id, action_type, summary, payload, status, created_at) "
                 "VALUES (?, ?, ?, ?, ?, 'pending', ?)",
-                (being_id, episode_id, atype, summ, json.dumps(payload or {}, ensure_ascii=False), now),
+                (being_id, episode_id, atype, summ, json.dumps(clean_payload, ensure_ascii=False), now),
             )
             aid = int(cur.lastrowid)
         item = {
@@ -49,7 +85,7 @@ class ApprovalQueue:
             "episode_id": episode_id,
             "action_type": atype,
             "summary": summ,
-            "payload": payload or {},
+            "payload": clean_payload,
             "status": "pending",
             "created_at": now,
         }
@@ -183,6 +219,16 @@ class ProactiveLifeEngine:
         self.world = world
         self.store: Store = world.store
 
+    def _resolve_local_and_utc(self, now_local: datetime | None) -> tuple[datetime, datetime]:
+        tz = self.world.config.get_timezone()
+        if now_local is None:
+            now_l = datetime.now(tz)
+        elif now_local.tzinfo is None:
+            now_l = now_local.replace(tzinfo=tz)
+        else:
+            now_l = now_local
+        return now_l, now_l.astimezone(timezone.utc)
+
     def trigger_briefing(
         self,
         being_id: str = "primary",
@@ -191,12 +237,16 @@ class ProactiveLifeEngine:
         wake_now: bool = True,
         manual: bool = False,
     ) -> dict[str, Any]:
-        """Compile a grounded morning briefing bundle (calendar, conflicts, bills, signals, diary threads) and queue a wake."""
-        now_l = now_local or datetime.now()
-        now_utc = now_l.astimezone(timezone.utc) if now_l.tzinfo else datetime.now(timezone.utc)
+        """Compile a grounded morning briefing bundle (calendar, conflicts, signals count, diary threads) and queue a wake."""
+        being = self.world.get_being(being_id)
+        if not being:
+            raise ValueError(f"Unknown being '{being_id}'.")
+        bid = str(being["id"])
+        now_l, now_utc = self._resolve_local_and_utc(now_local)
         today_str = now_l.strftime("%Y-%m-%d")
+        tz_lbl = now_l.tzname() or "local"
 
-        sections: list[str] = [f"Morning Briefing Context ({today_str}, {now_l.strftime('%H:%M')} local):"]
+        sections: list[str] = [f"Morning Briefing Context ({today_str}, {now_l.strftime('%H:%M')} {tz_lbl}):"]
 
         # 1. Read-only Calendar (today + conflicts + imminent prep) if creator enabled connectors
         cal_events_count = 0
@@ -206,25 +256,35 @@ class ProactiveLifeEngine:
                 cal = self.world.connectors.format_calendar_summary(hours_ahead=24, now_utc=now_utc)
                 cal_events_count = len(cal["events"])
                 cal_conflicts_count = len(cal["conflicts"])
-                sections.append("Calendar (next 24h):\n" + cal["untrusted_text"])
+                cal_txt = str(cal["untrusted_text"] or "")
+                if len(cal_txt) > 1150:
+                    # Trim inner lines cleanly without ever severing </untrusted_external_content>
+                    close_tag = "</untrusted_external_content>"
+                    if close_tag in cal_txt:
+                        head = cal_txt[:1100].rstrip()
+                        cal_txt = f"{head}\n... (truncated)\n{close_tag}"
+                    else:
+                        cal_txt = cal_txt[:1150]
+                sections.append("Calendar (next 24h):\n" + cal_txt)
             except Exception as exc:
                 sections.append(f"Calendar: unavailable ({exc})")
 
-        # 2. Recent bills / account alerts from email triage or monitor signals
-        pending_sigs = self.world.monitors.unconsumed_signals(being_id, limit=12)
+        # 2. Note pending life signals (they are delivered intact in the wake prompt right alongside this briefing)
+        pending_sigs = [s for s in self.world.monitors.unconsumed_signals(bid, limit=12) if s.get("category") != "briefing"]
         if pending_sigs:
-            sig_lines = [f"- [{s['severity']}/{s['category']}] {s['title']}: {s['summary'][:200]}" for s in pending_sigs]
-            sections.append("Pending Life Signals & Alerts:\n" + "\n".join(sig_lines))
+            urgent_n = sum(1 for s in pending_sigs if s.get("severity") == "urgent")
+            sections.append(
+                f"Queued Life Signals & Alerts: {len(pending_sigs)} pending ({urgent_n} urgent) — "
+                "review the individual signal items shown below."
+            )
 
         # 3. Active focus threads & recent personal diary notes
-        being = self.world.get_being(being_id)
-        if being:
-            threads = list((being.get("state") or {}).get("focus_threads") or [])
-            if threads:
-                sections.append("Active Focus Threads:\n" + "\n".join(f"- {t}" for t in threads[:5]))
+        threads = list((being.get("state") or {}).get("focus_threads") or [])
+        if threads:
+            sections.append("Active Focus Threads:\n" + "\n".join(f"- {t}" for t in threads[:5]))
         recent_notes = self.store.query(
             "SELECT title, updated_at FROM notes WHERE being_id = ? ORDER BY updated_at DESC LIMIT 4",
-            (being_id,),
+            (bid,),
         )
         if recent_notes:
             sections.append(
@@ -233,24 +293,26 @@ class ProactiveLifeEngine:
             )
 
         bundle = "\n\n".join(sections)
-        self.store.kv_set(f"last_briefing_day:{being_id}", today_str)
-        self.store.kv_set(f"last_briefing_at:{being_id}", now_utc.isoformat(timespec="seconds"))
+        if len(bundle) > 1900:
+            bundle = bundle[:1880].rstrip() + "\n… (truncated)"
+        self.store.kv_set(f"last_briefing_day:{bid}", today_str)
+        self.store.kv_set(f"last_briefing_at:{bid}", now_utc.isoformat(timespec="seconds"))
         sig = self.world.monitors.record_signal(
-            being_id=being_id,
+            being_id=bid,
             category="briefing",
             severity="urgent" if wake_now else "normal",
             title=f"Morning Briefing ({today_str})",
-            summary=bundle[:1900],
+            summary=bundle,
             detail={"day": today_str, "calendar_events": cal_events_count, "calendar_conflicts": cal_conflicts_count, "manual": bool(manual)},
             dedup_key="" if manual else f"briefing:{today_str}",
             cooldown_minutes=0 if manual else 720,
             wake_if_urgent=wake_now,
         )
-        return {"ok": True, "day": today_str, "signal": sig, "calendar_events": cal_events_count, "calendar_conflicts": cal_conflicts_count}
+        return {"ok": True, "being_id": bid, "day": today_str, "signal": sig, "calendar_events": cal_events_count, "calendar_conflicts": cal_conflicts_count}
 
     def tick_due(self, *, now_local: datetime | None = None) -> dict[str, Any]:
         """Evaluate scheduled morning briefings and gentle life check-ins for all sleeping beings."""
-        now_l = now_local or datetime.now()
+        now_l, now_utc = self._resolve_local_and_utc(now_local)
         today_str = now_l.strftime("%Y-%m-%d")
         briefings_fired: list[str] = []
         checkins_fired: list[str] = []
@@ -273,7 +335,6 @@ class ProactiveLifeEngine:
             if self.world.config.life_checkin_enabled:
                 if self.world.habits.is_quiet_hours(bid, now_local=now_l):
                     continue
-                now_utc = now_l.astimezone(timezone.utc) if now_l.tzinfo else datetime.now(timezone.utc)
                 last_br_at = str(self.store.kv_get(f"last_briefing_at:{bid}", "") or "")
                 if last_br_at:
                     try:
@@ -330,7 +391,7 @@ class ProactiveLifeEngine:
                         + "\n".join(context_bits)
                     ),
                     detail={"hours_idle": round(hours_idle, 1), "threads": threads[:3]},
-                    dedup_key=f"life_checkin:{today_str}",
+                    dedup_key="life_checkin",
                     cooldown_minutes=int(min_hours * 60),
                     wake_if_urgent=True,
                 )
