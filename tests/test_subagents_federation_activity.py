@@ -225,3 +225,91 @@ def test_proactive_cli_subcommands(tmp_path: Path) -> None:
         ["--home", str(tmp_path), "briefing"],
     ]:
         assert main(argv) == 0, argv
+
+
+def test_audit_hardening_regressions(tmp_path: Path) -> None:
+    """Verify all second-pass security & correctness audit findings stay fixed."""
+    from datetime import datetime, timezone
+    from anima.core.being import create_being_record
+    from anima.tools.connectors import parse_ics_events
+
+    # 1. ICS TZID=Europe/Kyiv (UTC+2 in December) parses accurately regardless of server TZ
+    ics_tz = (
+        "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:tz1\nSUMMARY:Kyiv Call\n"
+        "DTSTART;TZID=Europe/Kyiv:20261224T120000\nDTEND;TZID=Europe/Kyiv:20261224T130000\n"
+        "END:VEVENT\nEND:VCALENDAR\n"
+    )
+    evs = parse_ics_events(ics_tz)
+    assert len(evs) == 1
+    assert evs[0]["start"] == "2026-12-24T10:00:00+00:00"
+
+    # 2. Federation strictly rejects missing HMAC signature even with valid Bearer token
+    token = "strict-hmac-tok"
+    world = World(Config(
+        home=tmp_path,
+        default_model="openai:test",
+        federation_enabled=True,
+        federation_token=token,
+        connectors_enabled=True,
+        email_channel_enabled=True,
+        email_maildir_path=str(tmp_path / "mail"),
+    ))
+    world.ensure_initialized(primary_name="Mica")
+    beta = create_being_record(world.store, name="Beta", kind="companion", model="openai:test")
+    (tmp_path / "mail").mkdir(parents=True, exist_ok=True)
+    try:
+        ok_no_sig, code_no_sig, _ = world.federation.verify_request({"Authorization": f"Bearer {token}"}, b"{}")
+        assert not ok_no_sig and code_no_sig == 401
+
+        # 3. LLM monitor tool cannot bypass SSRF with allow_private=True & cannot inspect other being's monitors/tasks
+        ctx_primary = ToolContext(
+            store=world.store, memory=world.memory, being_id="primary", episode_id=1,
+            rooms_dir=world.config.rooms_dir, config=world.config,
+            monitors=world.monitors, subagents=world.subagents, connectors=world.connectors,
+        )
+        ssrf_res = execute_tool(
+            ctx_primary,
+            "monitor",
+            {"action": "add", "name": "ssrf-try", "kind": "http", "config": {"url": "http://127.0.0.1:8420/api/state", "allow_private": True}},
+        )
+        assert "blocked" in ssrf_res.lower()
+
+        m_pri = world.monitors.add_monitor(being_id="primary", name="pri-disk", kind="system_metric", config={"disk_pct_warn": 99.0})
+        ctx_beta = ToolContext(
+            store=world.store, memory=world.memory, being_id=beta["id"], episode_id=1,
+            rooms_dir=world.config.rooms_dir, config=world.config,
+            monitors=world.monitors, subagents=world.subagents,
+        )
+        assert "not found" in execute_tool(ctx_beta, "monitor", {"action": "check_now", "monitor_id": m_pri["id"]}).lower()
+
+        # 4. Email channel tick_due throttles rapid heartbeat polls (no 4-second IMAP hammering!)
+        r_e1 = world.email_channel.tick_due(min_interval_seconds=180.0)
+        assert "skipped" not in r_e1
+        r_e2 = world.email_channel.tick_due(min_interval_seconds=180.0)
+        assert r_e2.get("skipped") == "cooldown"
+
+        # 5. Manual /briefing can be re-triggered same day without dedup swallowing it
+        b1 = world.proactive.trigger_briefing("primary", wake_now=False, manual=True)
+        b2 = world.proactive.trigger_briefing("primary", wake_now=False, manual=True)
+        assert b1["signal"]["created"] is True and b2["signal"]["created"] is True
+
+        # 6. Unread peer message wakes with trigger='peer' (NOT 'creator' -> no accidental nudge/reply to creator!)
+        with world.store.tx() as c:
+            c.execute(
+                "UPDATE beings SET status = 'sleeping', wake_requested_at = '2026-12-24T00:00:00+00:00', state = '{\"birth_done\":true}' WHERE id = 'primary'"
+            )
+            c.execute("UPDATE life_signals SET consumed_at = '2026-12-24T00:00:00+00:00' WHERE being_id = 'primary'")
+            c.execute(
+                "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at) "
+                "VALUES ('peer', 'Tess@Redmi', 'being', 'primary', 'Hi Mica!', 'federation', '2026-12-24T00:00:00+00:00')"
+            )
+        seen_triggers: list[str] = []
+        world.router.complete = lambda m, system, messages, **kw: (seen_triggers.append(messages[0]["text"]) or Reply(text="Private peer thought"))  # type: ignore[method-assign]
+        world.step_once()
+        assert seen_triggers and "trigger: peer" in seen_triggers[0]
+        # Verify primary's private peer thought was NOT auto-forwarded to creator!
+        assert world.store.query(
+            "SELECT id FROM messages WHERE sender_type = 'being' AND sender_id = 'primary' AND recipient_type = 'creator'"
+        ) == []
+    finally:
+        world.close()

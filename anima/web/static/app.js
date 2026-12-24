@@ -882,7 +882,8 @@
                 class: "btn small primary",
                 text: t("approve"),
                 onclick: async () => {
-                  await api(`/api/approvals/${a.id}/approve`, { method: "POST", body: "{}" });
+                  const res = await api(`/api/approvals/${a.id}/approve`, { method: "POST", body: "{}" });
+                  showToast(`#${a.id}: ${res.status || "approved"}`);
                   await loadState();
                 },
               }),
@@ -892,6 +893,7 @@
                 text: t("reject"),
                 onclick: async () => {
                   await api(`/api/approvals/${a.id}/reject`, { method: "POST", body: "{}" });
+                  showToast(`#${a.id}: rejected`);
                   await loadState();
                 },
               }),
@@ -950,6 +952,7 @@
               text: t("check_now"),
               onclick: async () => {
                 await api(`/api/monitors/${m.id}/check`, { method: "POST", body: "{}" });
+                showToast(`Checked '${m.name}'`);
                 await loadState();
               },
             }),

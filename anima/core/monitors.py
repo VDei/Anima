@@ -276,7 +276,7 @@ class MonitorEngine:
             elif kind == "calendar":
                 emitted, new_state = self._check_calendar(bid, cfg, cooldown, now_dt)
             elif kind == "email_triage":
-                res = self.world.email_channel.poll_once(being_id=bid, wake_async=False)
+                res = self.world.email_channel.poll_once(being_id=bid, wake_async=False, defer_wake=True)
                 new_state = {"last_poll": res, "checked_at": now}
             elif kind == "system_metric":
                 emitted, new_state = self._check_system_metric(bid, monitor["name"], cfg, cooldown)
@@ -292,8 +292,11 @@ class MonitorEngine:
             )
         return {"monitor_id": mid, "name": monitor["name"], "kind": kind, "signals": emitted, "state": new_state}
 
-    def run_monitor_by_id(self, monitor_id: int) -> dict[str, Any]:
-        row = self.store.query_one("SELECT * FROM monitors WHERE id = ?", (int(monitor_id),))
+    def run_monitor_by_id(self, monitor_id: int, *, being_id: str | None = None) -> dict[str, Any]:
+        if being_id:
+            row = self.store.query_one("SELECT * FROM monitors WHERE id = ? AND being_id = ?", (int(monitor_id), being_id))
+        else:
+            row = self.store.query_one("SELECT * FROM monitors WHERE id = ?", (int(monitor_id),))
         if not row:
             raise ValueError(f"Monitor #{monitor_id} not found.")
         return self.run_monitor(self._decode_monitor(row))

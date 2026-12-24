@@ -135,6 +135,7 @@ class EmailChannel:
 
     def __init__(self, world: "World") -> None:
         self.world = world
+        self._last_poll_mono: float = 0.0
 
     @property
     def enabled(self) -> bool:
@@ -142,6 +143,19 @@ class EmailChannel:
         if not (cfg.email_channel_enabled or cfg.email_triage_enabled):
             return False
         return bool(cfg.email_maildir_path or (cfg.email_imap_host and (cfg.email_username or cfg.email_address)))
+
+    def tick_due(self, *, being_id: str = "primary", min_interval_seconds: float = 180.0) -> dict[str, Any]:
+        """Rate-limited polling for the 4-second heartbeat loop (avoids hammering IMAP servers)."""
+        if not self.enabled:
+            return {"skipped": "disabled", "creator_delivered": 0, "signals_created": 0, "urgent_wakes": 0}
+        import time as _time
+
+        now_m = _time.monotonic()
+        if self._last_poll_mono > 0.0 and (now_m - self._last_poll_mono) < max(5.0, float(min_interval_seconds)):
+            return {"skipped": "cooldown", "creator_delivered": 0, "signals_created": 0, "urgent_wakes": 0}
+        self._last_poll_mono = now_m
+        # Never block the heartbeat synchronously; let step_once wake the being cleanly via wake_requested_at.
+        return self.poll_once(being_id=being_id, wake_async=False, defer_wake=True)
 
     def _seen_key(self, msg_id: str) -> str:
         digest = hashlib.sha256(msg_id.encode("utf-8", errors="replace")).hexdigest()[:24]
@@ -293,7 +307,7 @@ class EmailChannel:
 
         return saved_atts, doc_notes
 
-    def poll_once(self, *, being_id: str = "primary", wake_async: bool = True) -> dict[str, Any]:
+    def poll_once(self, *, being_id: str = "primary", wake_async: bool = True, defer_wake: bool = False) -> dict[str, Any]:
         """Poll inbox once: deliver creator-allowlisted forwards as messages, triage others into life_signals."""
         if not self.enabled:
             return {"creator_delivered": 0, "signals_created": 0, "urgent_wakes": 0}
@@ -324,14 +338,16 @@ class EmailChannel:
                 full_text = header_line + "\n" + body_wrapped
                 if doc_notes:
                     full_text += "\n\n" + "\n\n".join(doc_notes)
+                # Mark seen BEFORE potentially waking so a crash mid-episode never re-ingests the same email.
+                self.world.store.kv_set(seen_k, True)
                 self.world.handle_creator_input(
                     full_text,
                     being_id=being_id,
                     channel="email",
                     attachments=saved_atts,
                     wake_async=wake_async,
+                    skip_wake=defer_wake,
                 )
-                self.world.store.kv_set(seen_k, True)
                 creator_delivered += 1
                 continue
 
@@ -375,11 +391,14 @@ class EmailChannel:
         pwd = cfg.get_email_password()
         if not (host and from_addr and pwd):
             raise RuntimeError("SMTP is not configured (set email_smtp_host, email_address, and ANIMA_EMAIL_PASSWORD).")
-        if not to_addr or "@" not in to_addr:
+        if not to_addr or "@" not in to_addr or "\r" in to_addr or "\n" in to_addr:
+            raise ValueError("Invalid recipient email address.")
+        _, clean_to = email.utils.parseaddr(to_addr.strip())
+        if not clean_to or "@" not in clean_to or "\r" in clean_to or "\n" in clean_to:
             raise ValueError("Invalid recipient email address.")
         msg = EmailMessage()
         msg["From"] = from_addr
-        msg["To"] = to_addr.strip()
+        msg["To"] = clean_to
         msg["Subject"] = str(subject or "(no subject)").replace("\r", "").replace("\n", " ")[:200]
         msg.set_content(str(body or ""))
         port = int(cfg.email_smtp_port or 587)

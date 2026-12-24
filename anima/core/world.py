@@ -57,6 +57,7 @@ class World:
         from ..channels.federation import FederationHub
 
         self.email_channel = EmailChannel(self)
+        self.connectors.email_channel = self.email_channel
         self.approvals = ApprovalQueue(self)
         self.proactive = ProactiveLifeEngine(self)
         self.subagents = SubagentRunner(self)
@@ -70,6 +71,7 @@ class World:
 
     def close(self) -> None:
         self.stop_background()
+        self.subagents.cancel_all()
         self.computer.close()
         self.browser.close()
         self.store.close()
@@ -214,6 +216,7 @@ class World:
         reply_context: str | None = None,
         telegram_update_id: int | None = None,
         advance_telegram_offset: int | None = None,
+        skip_wake: bool = False,
     ) -> dict[str, Any]:
         cleaned = text.strip()
         atts = attachments or []
@@ -381,7 +384,7 @@ class World:
                 return {"ok": bool(res.get("ok")), "command": "/reject", "reply": res.get("error") or f"Approval #{arg} rejected."}
 
             if cmd == "/briefing":
-                res = self.proactive.trigger_briefing(bid, wake_now=True)
+                res = self.proactive.trigger_briefing(bid, wake_now=True, manual=True)
                 if wake_async and not self.is_paused():
                     self.wake_being_async(bid, "briefing")
                 return {"ok": True, "command": "/briefing", "reply": f"Morning briefing triggered for {being['name']} ({res['day']})."}
@@ -471,6 +474,9 @@ class World:
             self.habits.compute_telemetry(bid)
         except Exception:
             pass
+
+        if skip_wake:
+            return {"ok": True, "message_id": msg_id, "being_id": bid, "waking": False}
 
         if wake_async and not self.is_paused():
             threading.Thread(target=self.wake_being, args=(bid, "creator"), daemon=True).start()
@@ -724,7 +730,7 @@ class World:
             log.warning("Monitor tick failed: %s", exc)
         try:
             if self.email_channel.enabled:
-                self.email_channel.poll_once(being_id="primary", wake_async=False)
+                self.email_channel.tick_due(being_id="primary")
         except Exception as exc:
             log.warning("Email channel poll failed: %s", exc)
         try:
@@ -743,14 +749,22 @@ class World:
         )
         results: list[dict[str, Any]] = []
         for row in due:
-            trig = "creator" if row["wake_requested_at"] else "schedule"
+            trig = "schedule"
             if row["wake_requested_at"]:
-                # Distinguish urgent signal/briefing wake from direct creator letter when no unread creator message exists
-                unread_creator = self.store.query_one(
-                    "SELECT 1 FROM messages WHERE recipient_type = 'being' AND recipient_id = ? AND read_at IS NULL LIMIT 1",
-                    (row["id"],),
-                )
-                if not unread_creator:
+                unread_types = {
+                    str(r["sender_type"])
+                    for r in self.store.query(
+                        "SELECT DISTINCT sender_type FROM messages WHERE recipient_type = 'being' AND recipient_id = ? AND read_at IS NULL",
+                        (row["id"],),
+                    )
+                }
+                if "creator" in unread_types:
+                    trig = "creator"
+                elif "peer" in unread_types:
+                    trig = "peer"
+                elif "being" in unread_types:
+                    trig = "being"
+                else:
                     top_sig = self.store.query_one(
                         "SELECT category FROM life_signals WHERE being_id = ? AND consumed_at IS NULL ORDER BY id DESC LIMIT 1",
                         (row["id"],),
@@ -759,6 +773,8 @@ class World:
                         trig = str(top_sig["category"])
                     elif top_sig:
                         trig = "urgent_signal"
+                    else:
+                        trig = "creator"
             results.append(self.wake_being(row["id"], trig))
 
         # Tick adopted animals (Jev System One API or local fallback rules)

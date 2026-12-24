@@ -683,7 +683,7 @@ def cmd_briefing(args: argparse.Namespace) -> int:
     try:
         b = world.get_being(args.being)
         bid = b["id"] if b else args.being
-        res = world.proactive.trigger_briefing(bid, wake_now=True)
+        res = world.proactive.trigger_briefing(bid, wake_now=True, manual=True)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         if args.wake:
             ep = world.wake_being(bid, "briefing")

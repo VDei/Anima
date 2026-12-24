@@ -100,8 +100,14 @@ def _drain_mid_episode_messages(store: Store, being_id: str) -> tuple[list[dict[
 def _format_mid_episode_inbox(rows: list[dict[str, Any]]) -> str:
     lines = ["(Home) New message(s) arrived while you are awake:"]
     for m in rows:
-        sender = "Creator" if m.get("sender_type") == "creator" else f"Being ({m.get('sender_name') or m.get('sender_id')})"
-        hints = _image_attachment_hints(m.get("attachments"), m.get("id"), sender_type=str(m.get("sender_type") or ""))
+        stype = str(m.get("sender_type") or "")
+        if stype == "creator":
+            sender = "Creator"
+        elif stype == "peer":
+            sender = f"Remote Peer ({m.get('sender_id') or 'peer'})"
+        else:
+            sender = f"Being ({m.get('sender_name') or m.get('sender_id')})"
+        hints = _image_attachment_hints(m.get("attachments"), m.get("id"), sender_type=stype)
         id_bit = f", message #{m['id']}" if (hints and m.get("id") is not None) else ""
         lines.append(f"- From **{sender}** ({str(m.get('created_at') or '')[:16]}, via {m.get('channel') or 'web'}{id_bit}):\n  {m.get('content') or ''}")
     return "\n".join(lines)

@@ -274,7 +274,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 except json.JSONDecodeError:
                     self._send_json({"ok": False, "error": "Invalid JSON body"}, 400)
                     return
-                res = world.federation.receive_inbox(payload if isinstance(payload, dict) else {}, wake_async=bool(payload.get("wake_async", True)) if isinstance(payload, dict) else True)
+                res = world.federation.receive_inbox(payload if isinstance(payload, dict) else {}, wake_async=True)
                 self._send_json(res, int(res.get("status_code") or (200 if res.get("ok") else 400)))
                 return
 
@@ -345,7 +345,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
             if path == "/api/briefing":
                 bid = str(data.get("being_id") or "primary")
                 wake_async = bool(data.get("async", True))
-                res = world.proactive.trigger_briefing(bid, wake_now=True)
+                res = world.proactive.trigger_briefing(bid, wake_now=True, manual=True)
                 if wake_async and not world.is_paused():
                     world.wake_being_async(bid, "briefing")
                 self._send_json(res)

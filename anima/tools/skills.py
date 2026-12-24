@@ -68,13 +68,17 @@ def _parse_frontmatter(raw: str) -> tuple[dict[str, Any], str]:
     return meta, body
 
 
+def _clean_hdr(val: Any) -> str:
+    return str(val or "").replace("\r", " ").replace("\n", " ").strip()
+
+
 def _render_skill(meta: dict[str, Any], body: str) -> str:
-    triggers = ", ".join(str(x).strip() for x in (meta.get("triggers") or []) if str(x).strip())
-    tags = ", ".join(str(x).strip() for x in (meta.get("tags") or []) if str(x).strip())
-    name = str(meta.get("name") or "").replace("\n", " ").strip()
-    summary = str(meta.get("summary") or "").replace("\n", " ").strip()
-    status = str(meta.get("status") or "active").strip().lower()
-    updated_at = str(meta.get("updated_at") or utc_now()).strip()
+    triggers = ", ".join(_clean_hdr(x) for x in (meta.get("triggers") or []) if _clean_hdr(x))
+    tags = ", ".join(_clean_hdr(x) for x in (meta.get("tags") or []) if _clean_hdr(x))
+    name = _clean_hdr(meta.get("name"))
+    summary = _clean_hdr(meta.get("summary"))
+    status = _clean_hdr(meta.get("status") or "active").lower()
+    updated_at = _clean_hdr(meta.get("updated_at") or utc_now())
     header = [
         "---",
         f"name: {name}",

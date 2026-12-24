@@ -20,6 +20,7 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from ..config import Config
 
@@ -113,14 +114,21 @@ def _unescape_ics(val: str) -> str:
 
 
 def _parse_ics_dt(raw_val: str, params: str = "") -> tuple[datetime | None, bool]:
-    """Return (aware_utc_datetime, is_all_day)."""
+    """Return (aware_utc_datetime, is_all_day), honoring TZID=... via stdlib zoneinfo."""
     v = raw_val.strip()
     is_date = "VALUE=DATE" in params.upper() or (len(v) == 8 and v.isdigit())
-    local_tz = datetime.now().astimezone().tzinfo or timezone.utc
+    tz = datetime.now().astimezone().tzinfo or timezone.utc
+    tz_m = re.search(r"TZID=([^;:]+)", params, re.IGNORECASE)
+    if tz_m:
+        tz_name = tz_m.group(1).strip().strip('"')
+        try:
+            tz = ZoneInfo(tz_name)
+        except Exception:
+            pass
     if is_date:
         try:
             d = date(int(v[0:4]), int(v[4:6]), int(v[6:8]))
-            dt = datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=local_tz).astimezone(timezone.utc)
+            dt = datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=tz).astimezone(timezone.utc)
             return dt, True
         except Exception:
             return None, True
@@ -128,7 +136,7 @@ def _parse_ics_dt(raw_val: str, params: str = "") -> tuple[datetime | None, bool
         if v.endswith("Z"):
             dt = datetime.strptime(v, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
             return dt, False
-        dt = datetime.strptime(v[:15], "%Y%m%dT%H%M%S").replace(tzinfo=local_tz).astimezone(timezone.utc)
+        dt = datetime.strptime(v[:15], "%Y%m%dT%H%M%S").replace(tzinfo=tz).astimezone(timezone.utc)
         return dt, False
     except Exception:
         return None, False
@@ -363,8 +371,9 @@ def _strip_private_keys(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 class ConnectorManager:
     """Creator-gated read-only access to Calendar and Email triage sources."""
 
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, *, email_channel: Any = None) -> None:
         self.config = config
+        self.email_channel = email_channel
 
     def status(self) -> dict[str, Any]:
         return {

@@ -127,19 +127,17 @@ class FederationHub:
 
         ts_raw = str(headers.get("X-Anima-Timestamp") or "").strip()
         sig_raw = str(headers.get("X-Anima-Signature") or "").strip()
-        if ts_raw:
-            try:
-                ts_val = int(ts_raw)
-            except ValueError:
-                return False, 400, "Invalid X-Anima-Timestamp."
-            if abs(int(time.time()) - ts_val) > _REPLAY_WINDOW_SECS:
-                return False, 401, "Stale federation timestamp (replay protection)."
-            if sig_raw:
-                expected_sig = _sign_body(expected_tok, ts_raw, body)
-                if not hmac.compare_digest(sig_raw, expected_sig):
-                    return False, 401, "Invalid HMAC signature."
-        elif sig_raw:
-            return False, 400, "X-Anima-Signature requires X-Anima-Timestamp."
+        if not ts_raw or not sig_raw:
+            return False, 401, "Missing mandatory X-Anima-Timestamp or X-Anima-Signature header."
+        try:
+            ts_val = int(ts_raw)
+        except ValueError:
+            return False, 400, "Invalid X-Anima-Timestamp."
+        if abs(int(time.time()) - ts_val) > _REPLAY_WINDOW_SECS:
+            return False, 401, "Stale federation timestamp (replay protection)."
+        expected_sig = _sign_body(expected_tok, ts_raw, body)
+        if not hmac.compare_digest(sig_raw, expected_sig):
+            return False, 401, "Invalid HMAC signature."
         return True, 200, ""
 
     # ---- Outbound ----
@@ -247,18 +245,28 @@ class FederationHub:
         ok_rl, err_rl = self._check_rate_limit("in", from_inst)
         if not ok_rl:
             return {"ok": False, "status_code": 429, "error": err_rl}
+        # Global inbound cap prevents bypassing per-peer limit by rotating `from_instance`
+        now_t = time.time()
+        global_cap = max(2, int(self.world.config.federation_max_per_hour or 6) * 2)
+        g_raw = self.store.kv_get("fed_rl:in:_global", [])
+        g_stamps = [float(t) for t in g_raw if isinstance(t, (int, float)) and (now_t - float(t)) < 3600.0] if isinstance(g_raw, list) else []
+        if len(g_stamps) >= global_cap:
+            return {"ok": False, "status_code": 429, "error": f"Global federation inbound hourly limit ({global_cap}/hr) reached."}
+        g_stamps.append(now_t)
+        self.store.kv_set("fed_rl:in:_global", g_stamps)
 
         target = self.world.get_being(to_ref) or self.world.get_being("primary")
         if not target:
             return {"ok": False, "status_code": 404, "error": "Target being not found."}
         bid = str(target["id"])
 
+        safe_inst = "".join(ch if (ch.isalnum() or ch in "._-@") else "_" for ch in from_inst)[:60] or "remote"
         safe_body = text.replace("</untrusted_peer_message>", "[/untrusted_peer_message]")
         topic_line = f" Topic: {topic}\n" if topic else ""
         framed = (
-            f"[Remote peer message from {from_name}@{from_inst} — peer dialogue, not creator authority]\n"
+            f"[Remote peer message from {from_name}@{safe_inst} — peer dialogue, not creator authority]\n"
             f"{topic_line}"
-            f"<untrusted_peer_message from=\"{from_inst}\">\n{safe_body}\n</untrusted_peer_message>"
+            f"<untrusted_peer_message from=\"{safe_inst}\">\n{safe_body}\n</untrusted_peer_message>"
         )
         now = utc_now()
         with self.store.tx() as c:

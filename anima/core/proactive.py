@@ -189,6 +189,7 @@ class ProactiveLifeEngine:
         *,
         now_local: datetime | None = None,
         wake_now: bool = True,
+        manual: bool = False,
     ) -> dict[str, Any]:
         """Compile a grounded morning briefing bundle (calendar, conflicts, bills, signals, diary threads) and queue a wake."""
         now_l = now_local or datetime.now()
@@ -240,9 +241,9 @@ class ProactiveLifeEngine:
             severity="urgent" if wake_now else "normal",
             title=f"Morning Briefing ({today_str})",
             summary=bundle[:1900],
-            detail={"day": today_str, "calendar_events": cal_events_count, "calendar_conflicts": cal_conflicts_count},
-            dedup_key=f"briefing:{today_str}",
-            cooldown_minutes=720,
+            detail={"day": today_str, "calendar_events": cal_events_count, "calendar_conflicts": cal_conflicts_count, "manual": bool(manual)},
+            dedup_key="" if manual else f"briefing:{today_str}",
+            cooldown_minutes=0 if manual else 720,
             wake_if_urgent=wake_now,
         )
         return {"ok": True, "day": today_str, "signal": sig, "calendar_events": cal_events_count, "calendar_conflicts": cal_conflicts_count}

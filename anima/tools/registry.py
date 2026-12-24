@@ -1209,8 +1209,10 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if act in ("email_inbox", "email_bills"):
                 if not getattr(ctx.config, "connectors_enabled", False):
                     return "Read-only connectors are disabled by your creator."
-                world_email = getattr(ctx.monitors, "world", None)
-                em_chan = getattr(world_email, "email_channel", None) if world_email is not None else None
+                em_chan = getattr(ctx.connectors, "email_channel", None)
+                if em_chan is None:
+                    world_email = getattr(ctx.monitors, "world", None)
+                    em_chan = getattr(world_email, "email_channel", None) if world_email is not None else None
                 if em_chan is None:
                     return "Email channel is not configured."
                 from .connectors import wrap_untrusted_external
@@ -1240,11 +1242,15 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     for m in mons
                 )
             if act == "add":
+                raw_cfg = dict(args.get("config")) if isinstance(args.get("config"), dict) else {}
+                # LLM tool calls must NEVER bypass SSRF private-network blocking or monitor arbitrary host paths
+                raw_cfg.pop("allow_private", None)
+                raw_cfg.pop("path", None)
                 m = ctx.monitors.add_monitor(
                     being_id=ctx.being_id,
                     name=str(args.get("name") or ""),
                     kind=str(args.get("kind") or ""),
-                    config=args.get("config") if isinstance(args.get("config"), dict) else {},
+                    config=raw_cfg,
                     interval_minutes=int(args.get("interval_minutes") or 15),
                     cooldown_minutes=int(args.get("cooldown_minutes") or 60),
                 )
@@ -1253,7 +1259,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 ok = ctx.monitors.remove_monitor(int(args.get("monitor_id") or 0), being_id=ctx.being_id)
                 return "Monitor removed." if ok else "Monitor not found."
             if act == "check_now":
-                res = ctx.monitors.run_monitor_by_id(int(args.get("monitor_id") or 0))
+                res = ctx.monitors.run_monitor_by_id(int(args.get("monitor_id") or 0), being_id=ctx.being_id)
                 return json.dumps(res, ensure_ascii=False, indent=2)
             if act == "signals":
                 sigs = ctx.monitors.recent_signals(ctx.being_id, limit=12)
@@ -1289,10 +1295,10 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     for t in tasks
                 )
             if act == "status":
-                t = ctx.subagents.get_task(int(args.get("task_id") or 0))
+                t = ctx.subagents.get_task(int(args.get("task_id") or 0), being_id=ctx.being_id)
                 return json.dumps(t, ensure_ascii=False, indent=2) if t else "Task not found."
             if act == "cancel":
-                return json.dumps(ctx.subagents.cancel(int(args.get("task_id") or 0)), ensure_ascii=False)
+                return json.dumps(ctx.subagents.cancel(int(args.get("task_id") or 0), being_id=ctx.being_id), ensure_ascii=False)
             return f"Unknown background_task action '{act}'."
 
         if name == "request_approval":
