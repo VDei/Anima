@@ -7,7 +7,7 @@ import socket
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from ..core.being import BeingRoom, create_being_record, update_being_identity
+from ..core.being import BeingRoom, create_being_record, resolve_being, update_being_identity
 from ..memory.lint import format_lint_report, format_lint_summary_line, lint_memory_graph
 from ..memory.recall import MemoryEngine
 from ..store import Store, utc_now
@@ -979,12 +979,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             text = str(args.get("text") or "").strip()
             if not target_ref or not text:
                 return "Error: 'to' and 'text' are required."
-            target = ctx.store.query_one(
-                "SELECT id, name FROM beings WHERE id = ? OR lower(name) = lower(?)",
-                (target_ref, target_ref),
-            )
+            target = resolve_being(ctx.store, target_ref)
             if not target:
-                return f"No being found matching '{target_ref}'."
+                return f"No unique being found matching '{target_ref}'. Use an exact ID."
             if target["id"] == ctx.being_id:
                 return "You can use notes or memories to talk to yourself."
             now = utc_now()

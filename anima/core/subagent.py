@@ -294,9 +294,15 @@ class SubagentRunner:
         err_text = ""
         status = "done"
 
+        def cancelled() -> bool:
+            # The daemon and a CLI worker share SQLite, not threading.Event.
+            return cancel_ev.is_set() or not self.store.query_one(
+                "SELECT 1 FROM background_tasks WHERE id=? AND status='running'", (task_id,),
+            )
+
         try:
             while steps < hard_limit:
-                if cancel_ev.is_set():
+                if cancelled():
                     status = "cancelled"
                     break
                 # Force a written final report on the very last step (only if we already ran at least 1 step)
@@ -315,7 +321,7 @@ class SubagentRunner:
                     temperature=0.4,
                     max_tokens=8192,
                 )
-                if cancel_ev.is_set():
+                if cancelled():
                     status = "cancelled"
                     break
                 steps += 1
@@ -328,7 +334,7 @@ class SubagentRunner:
                         "tool_calls": [{"id": tc.id, "name": tc.name, "arguments": tc.arguments} for tc in reply.tool_calls],
                     })
                     for tc in reply.tool_calls:
-                        if cancel_ev.is_set():
+                        if cancelled():
                             status = "cancelled"
                             break
                         allowed, deny_reason = _filter_subagent_tool_call(tc.name, tc.arguments)
@@ -339,7 +345,7 @@ class SubagentRunner:
                             "tool_name": tc.name,
                             "content": result[:8000],
                         })
-                    if cancel_ev.is_set():
+                    if cancelled():
                         status = "cancelled"
                         break
                     with self.store.tx() as c:
@@ -359,40 +365,42 @@ class SubagentRunner:
             status = "failed"
             err_text = f"{type(exc).__name__}: {exc}"
             log.warning("Subagent task #%s failed: %s", task_id, err_text)
-        finally:
-            if cancel_ev.is_set():
-                status = "cancelled"
-            ended = utc_now()
-            report_rel = ""
-            if status == "done" and len(final_text) > 450:
-                try:
-                    from ..tools.documents import write_private_bytes
 
-                    report_rel = f"reports/task_{task_id}.md"
-                    report_path = self.world.config.rooms_dir / being_id / report_rel
-                    header = f"# Background Task #{task_id}\nGoal: {goal}\nModel: {used_model} | Steps: {steps}\nCompleted: {ended}\n\n"
-                    write_private_bytes(report_path, (header + final_text + "\n").encode("utf-8"))
-                except Exception as wexc:
-                    log.warning("Could not write full subagent report #%s: %s", task_id, wexc)
-                    report_rel = ""
-            if report_rel and len(final_text) > 1650:
-                summary = final_text[:1650].rstrip() + f"…\n\n[Full report saved in your room: `{report_rel}`]"
-            elif report_rel:
-                summary = final_text + f"\n\n[Full report also saved in your room: `{report_rel}`]"
-            else:
-                summary = final_text[:1800] if final_text else (err_text[:400] if err_text else "(completed with no summary)")
-            # cancel() and cancel_all() persist the terminal state themselves.
-            # A slow provider can return after the home database was closed.
-            if not cancel_ev.is_set():
-                with self.store.tx() as c:
-                    updated = c.execute(
-                        "UPDATE background_tasks SET status = ?, model = ?, steps = ?, result_summary = ?, error = ?, ended_at = ? "
-                        "WHERE id = ? AND status = 'running'",
-                        (status, used_model, steps, summary, err_text[:500], ended, task_id),
-                    )
+        ended = utc_now()
+        report_rel = ""
+        summary = ""
+        if cancel_ev.is_set():
+            status = "cancelled"
+        else:
+            # Serialize the terminal transition with cancel(). Only the winning
+            # worker may write a local report. No model or network I/O here.
+            with self.store.tx() as c:
+                claimed = c.execute(
+                    "UPDATE background_tasks SET status=?, model=?, steps=?, error=?, ended_at=? "
+                    "WHERE id=? AND status='running'",
+                    (status, used_model, steps, err_text[:500], ended, task_id),
+                )
+                if not claimed.rowcount:
+                    status = "cancelled"
+                elif status != "cancelled":
+                    if status == "done" and len(final_text) > 450:
+                        try:
+                            from ..tools.documents import write_private_bytes
 
-                    if not updated.rowcount:
-                        status = "cancelled"
+                            report_rel = f"reports/task_{task_id}.md"
+                            report_path = self.world.config.rooms_dir / being_id / report_rel
+                            header = f"# Background Task #{task_id}\nGoal: {goal}\nModel: {used_model} | Steps: {steps}\nCompleted: {ended}\n\n"
+                            write_private_bytes(report_path, (header + final_text + "\n").encode("utf-8"))
+                        except Exception as wexc:
+                            log.warning("Could not write full subagent report #%s: %s", task_id, wexc)
+                            report_rel = ""
+                    if report_rel and len(final_text) > 1650:
+                        summary = final_text[:1650].rstrip() + f"…\n\n[Full report saved in your room: `{report_rel}`]"
+                    elif report_rel:
+                        summary = final_text + f"\n\n[Full report also saved in your room: `{report_rel}`]"
+                    else:
+                        summary = final_text[:1800] if final_text else (err_text[:400] if err_text else "(completed with no summary)")
+                    c.execute("UPDATE background_tasks SET result_summary=? WHERE id=?", (summary, task_id))
 
         self.world.publish(
             "subagent_updated",

@@ -84,20 +84,25 @@ class MonitorEngine:
 
     # ---- Life Signals ----
 
-    @staticmethod
-    def _automatic_prompt(category: str, detail: dict[str, Any]) -> bool:
-        return category == "life_checkin" or (category == "briefing" and not detail.get("manual"))
+    def _prompt_disabled(self, category: str, detail: dict[str, Any]) -> bool:
+        cfg = self.world.config
+        if category == "life_checkin":
+            return not (cfg.life_partner_mode and cfg.life_checkin_enabled)
+        if category == "briefing" and not detail.get("manual"):
+            return not (cfg.life_partner_mode and cfg.morning_briefing_enabled)
+        return False
 
     def dismiss_disabled_prompts(self, *, locked_being: str | None = None) -> None:
         """Retire automatic work only. Never interrupt a live wake."""
-        if self.world.config.life_partner_mode:
+        cfg = self.world.config
+        if cfg.life_partner_mode and cfg.morning_briefing_enabled and cfg.life_checkin_enabled:
             return
         rows = self.store.query(
             "SELECT id, being_id, category, detail, episode_id FROM life_signals "
             "WHERE consumed_at IS NULL AND (episode_id IS NULL OR being_id=?) "
             "AND category IN ('briefing','life_checkin')", (locked_being,),
         )
-        pending = [row for row in rows if self._automatic_prompt(row["category"], json.loads(row["detail"]))]
+        pending = [row for row in rows if self._prompt_disabled(row["category"], json.loads(row["detail"]))]
         self._dismiss_pending(pending, locked_being=locked_being)
 
     def _dismiss_pending(
@@ -166,7 +171,7 @@ class MonitorEngine:
         clean_title = str(title or "").replace("\r", " ").replace("\n", " ").strip()[:200]
         woke = False
         with self.store.tx() as c:
-            if not self.world.config.life_partner_mode and self._automatic_prompt(category, detail or {}):
+            if self._prompt_disabled(category, detail or {}):
                 return {"created": False, "deduped": False, "skipped": "disabled", "woke_being": False}
             if dedup_key:
                 cutoff = (now_dt - timedelta(minutes=max(1, int(cooldown_minutes)))).isoformat(timespec="seconds")
@@ -223,6 +228,13 @@ class MonitorEngine:
                 r["detail"] = json.loads(r.get("detail") or "{}")
             except Exception:
                 r["detail"] = {}
+            # A meeting can wait in the queue. Do not present its scan-time
+            # countdown as the time remaining when the resident wakes.
+            if r["category"] == "meeting_prep" and r["dedup_key"].startswith("cal_prep:"):
+                start = _parse_iso(r["detail"].get("start"))
+                if start:
+                    minutes = int((start - datetime.now(timezone.utc)).total_seconds() // 60)
+                    r["title"] = f"Upcoming meeting in {minutes}m" if minutes >= 0 else "Meeting"
         return rows
 
     def recent_signals(self, being_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
@@ -488,15 +500,17 @@ class MonitorEngine:
     def _retire_calendar_alerts(
         self, being_id: str, now: datetime, end: datetime,
         events: list[dict[str, Any]], conflicts: list[dict[str, Any]], *, complete: bool,
+        upcoming: list[dict[str, Any]], urgent_minutes: int,
     ) -> None:
         """Withdraw only stale, unreserved alerts inside a verified calendar window."""
         def slot(event: dict[str, Any]) -> tuple[str, str, str]:
             return (event.get("uid", ""), event["start"], event["title"])
 
         live = {slot(e) for e in events}
+        prep = {slot(e): e for e in upcoming}
         overlaps = {frozenset((slot(c["event_a"]), slot(c["event_b"]))) for c in conflicts}
         pending = self.store.query(
-            "SELECT id, being_id, category, detail, episode_id FROM life_signals "
+            "SELECT id, being_id, category, detail, episode_id, severity FROM life_signals "
             "WHERE being_id=? AND consumed_at IS NULL "
             "AND (dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%')", (being_id,),
         )
@@ -505,7 +519,12 @@ class MonitorEngine:
             detail = json.loads(row["detail"])
             if row["category"] == "meeting_prep":
                 start = datetime.fromisoformat(detail["start"])
-                if start < now or (complete and start <= end and slot(detail) not in live):
+                current = prep.get(slot(detail))
+                changed = current and any(
+                    current.get(field) != detail.get(field) for field in ("end", "location", "attendees", "description")
+                )
+                promoted = current and current["minutes_until"] <= urgent_minutes and row["severity"] != "urgent"
+                if changed or promoted or start < now or (complete and start < end and slot(detail) not in live):
                     stale.append(row)
             elif row["category"] == "calendar_conflict":
                 pair = (detail["event_a"], detail["event_b"])
@@ -543,7 +562,7 @@ class MonitorEngine:
         upcoming = upcoming_meeting_prep(events, now_utc=now_dt, within_minutes=prep_mins)
         self._retire_calendar_alerts(
             being_id, now_dt, now_dt + timedelta(hours=max(1, hours_ahead)),
-            events, conflicts, complete=not warnings,
+            events, conflicts, complete=not warnings, upcoming=upcoming, urgent_minutes=urgent_prep_mins,
         )
 
         display_tz = self.world.config.get_timezone()
@@ -578,7 +597,7 @@ class MonitorEngine:
 
         for ev in upcoming:
             sev = "urgent" if int(ev["minutes_until"]) <= urgent_prep_mins else "normal"
-            dkey = f"cal_prep:{sev}:{ev['start'][:16]}:{ev['title'][:40]}"
+            dkey = f"cal_prep:{sev}:{ev['start']}:{ev['title'][:40]}:{ev.get('uid', '')}"
             att_str = f"\nAttendees: {', '.join(ev['attendees'][:6])}" if ev.get("attendees") else ""
             loc_str = f"\nLocation: {ev['location']}" if ev.get("location") else ""
             desc_str = f"\nNotes: {ev['description'][:260]}" if ev.get("description") else ""
@@ -586,10 +605,10 @@ class MonitorEngine:
                 being_id=being_id,
                 category="meeting_prep",
                 severity=sev,
-                title=f"Upcoming meeting in {ev['minutes_until']}m",
+                title="Meeting preparation",
                 summary=wrap_untrusted_external(
                     "calendar",
-                    f"Event: {ev['title']}\nStarts at {_fmt_ev_time(ev['start'])} ({ev['minutes_until']}m left).{loc_str}{att_str}{desc_str}",
+                    f"Event: {ev['title']}\nStarts at {_fmt_ev_time(ev['start'])}.{loc_str}{att_str}{desc_str}",
                 ),
                 detail=ev,
                 dedup_key=dkey,

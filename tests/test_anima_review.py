@@ -352,6 +352,7 @@ def test_cancelled_event_not_presented_as_live(world, tmp_path):
 
 
 def test_missing_calendar_source_is_not_an_empty_schedule(world, tmp_path):
+    world.config.morning_briefing_enabled = True
     world.config.connectors_enabled = True
     world.config.calendar_ics_paths = [str(tmp_path / "missing.ics")]
     world.proactive.trigger_briefing(now_local=MORNING)
@@ -455,6 +456,7 @@ def test_subagent_start_failure_releases_slot(world):
 
 
 def test_briefing_checkpoint_and_signal_roll_back_together(world):
+    world.config.morning_briefing_enabled = True
     real_set = world.store.kv_set
 
     def fail_second(key, value):
@@ -743,6 +745,7 @@ def test_opted_out_letters_remain_in_history_but_never_become_habit_samples(worl
 
 
 def queue_automatic_prompts(world):
+    world.config.morning_briefing_enabled = world.config.life_checkin_enabled = True
     world.proactive.trigger_briefing(now_local=MORNING)
     world.monitors.record_signal(
         being_id="primary", category="life_checkin", severity="urgent",
@@ -917,7 +920,7 @@ def test_federation_timeout_keeps_reservation_after_possible_acceptance(world, g
     msg = dict(from_being_id="primary", peer_name="tess", text="Hello")
     assert world.federation.send_to_peer(**msg)["delivery_unknown"]
     assert not world.federation.send_to_peer(**msg)["ok"]
-    assert world.store.kv_get("fed_thread:tess")["turn"] == 1
+    assert world.store.kv_get(world.federation._thread_key("tess", "primary", "primary"))["turn"] == 1
     world.federation._signed_request.assert_called_once()
 
 

@@ -21,6 +21,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
@@ -310,45 +311,42 @@ class FederationHub:
                 return str(peer["name"]).lower().strip()[:60]
         return str(raw_key or "").lower().strip()[:60] or "remote"
 
-    def _compute_thread(
+    @staticmethod
+    def _thread_key(peer: str, local: str, remote: str) -> str:
+        # Never reuse the old peer-wide state. Its participants are unknowable.
+        return "fed_dialog:" + json.dumps([peer, local, remote], separators=(",", ":"))
+
+    def _advance_thread(
         self,
-        peer_key: str,
+        kv_key: str,
         *,
         thread_id: str = "",
         topic: str = "",
-        commit: bool = True,
     ) -> tuple[str, int]:
-        """Compute (and optionally atomically commit) peer exchange depth (resets after 2h silence)."""
+        """Advance one pair's exchange inside the caller's rate-limit transaction."""
         now = time.time()
-        clean_pk = peer_key.lower().strip()[:60] or "remote"
-        kv_key = f"fed_thread:{clean_pk}"
-        with self.store.tx():
-            prev = self.store.kv_get(kv_key, {})
-            if not isinstance(prev, dict):
-                prev = {}
-            prev_tid = str(prev.get("thread_id") or "")
-            prev_turn = int(prev.get("turn") or 0)
-            prev_at = float(prev.get("updated_at") or 0.0)
-            is_fresh_window = (now - prev_at) <= _THREAD_IDLE_RESET_SECS
+        prev = self.store.kv_get(kv_key, {})
+        if not isinstance(prev, dict):
+            prev = {}
+        prev_tid = str(prev.get("thread_id") or "")
+        prev_turn = int(prev.get("turn") or 0)
+        prev_at = float(prev.get("updated_at") or 0.0)
+        is_fresh_window = (now - prev_at) <= _THREAD_IDLE_RESET_SECS
 
-            req_tid = _clean_single_line(thread_id, 60)
-            if req_tid:
-                if req_tid == prev_tid and is_fresh_window:
-                    tid, turn = req_tid, prev_turn + 1
-                else:
-                    tid, turn = req_tid, 1
-            elif prev_tid and is_fresh_window:
-                tid, turn = prev_tid, prev_turn + 1
+        req_tid = _clean_single_line(thread_id, 60)
+        if req_tid:
+            if req_tid == prev_tid and is_fresh_window:
+                tid, turn = req_tid, prev_turn + 1
             else:
-                slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(topic or "").strip().lower()).strip("-")[:24] or "chat"
-                tid, turn = f"{slug}-{int(now) % 100000}", 1
+                tid, turn = req_tid, 1
+        elif prev_tid and is_fresh_window:
+            tid, turn = prev_tid, prev_turn + 1
+        else:
+            slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(topic or "").strip().lower()).strip("-")[:24] or "chat"
+            tid, turn = f"{slug}-{uuid.uuid4().hex[:12]}", 1
 
-            if commit:
-                self.store.kv_set(kv_key, {"thread_id": tid, "turn": turn, "updated_at": now})
-            return tid, turn
-
-    def _advance_thread(self, peer_key: str, *, thread_id: str = "", topic: str = "") -> tuple[str, int]:
-        return self._compute_thread(peer_key, thread_id=thread_id, topic=topic, commit=True)
+        self.store.kv_set(kv_key, {"thread_id": tid, "turn": turn, "updated_at": now})
+        return tid, turn
 
     def _check_rate_limit(self, direction: str, peer_key: str, *, commit: bool = True) -> tuple[bool, str]:
         now = time.time()
@@ -515,7 +513,7 @@ class FederationHub:
         # Reserve both counters across processes. Never hold a SQLite write
         # transaction over HTTP, including when a peer calls us back.
         rate_key = f"fed_rl:out:{peer_key}"
-        thread_key = f"fed_thread:{peer_key}"
+        thread_key = self._thread_key(peer_key, from_being_id, to_being.strip())
         with self.store.tx():
             ok_rl, err_rl = self._check_rate_limit("out", peer_key)
             if not ok_rl:
@@ -525,7 +523,7 @@ class FederationHub:
             limited = limits.federation_max_per_hour != 0 or limits.federation_cooldown_seconds != 0
             stamp = stamps[-1] if limited and stamps else None
             previous = self.store.kv_get(thread_key)
-            tid, turn = self._advance_thread(peer_key, thread_id=thread_id, topic=clean_topic)
+            tid, turn = self._advance_thread(thread_key, thread_id=thread_id, topic=clean_topic)
             reserved = self.store.kv_get(thread_key)
 
         def release_reservation() -> None:
@@ -646,7 +644,9 @@ class FederationHub:
                     return {"ok": False, "status_code": 429, "error": f"Global federation inbound hourly limit ({global_cap}/hr) reached."}
                 g_stamps.append(now_t)
                 self.store.kv_set("fed_rl:in:_global", g_stamps)
-            tid, turn = self._compute_thread(peer_key, thread_id=req_tid, topic=topic, commit=True)
+            remote_id = _clean_single_line(payload.get("from_being_id") or payload.get("from_being_name"), 60)
+            key = self._thread_key(peer_key, bid, remote_id or "primary")
+            tid, turn = self._advance_thread(key, thread_id=req_tid, topic=topic)
 
         inferred_closing = (expect_reply is None) and (turn >= 2) and _looks_like_closing(text)
         # Never urgently wake a sleeping being for an explicit closing/FYI or a late inferred pleasantry

@@ -80,8 +80,13 @@ def cmd_say(args: argparse.Namespace) -> int:
         if not text:
             print("Nothing to send.", file=sys.stderr)
             return 1
-        before_ids = {m["id"] for m in w.conversation(args.to, limit=100)}
-        res = w.handle_creator_input(text, being_id=args.to, channel="cli", wake_async=False)
+        target = w.get_being(args.to)
+        if not target:
+            print("Unknown or ambiguous recipient. Use an exact ID.", file=sys.stderr)
+            return 1
+        bid = target["id"]
+        before_ids = {m["id"] for m in w.conversation(bid, limit=100)}
+        res = w.handle_creator_input(text, being_id=bid, channel="cli", wake_async=False)
         if res.get("reply"):
             print(res["reply"])
             return 0 if res.get("ok") else 1
@@ -92,13 +97,13 @@ def cmd_say(args: argparse.Namespace) -> int:
         if ep and not ep.get("ok"):
             print(f"Model error: {ep.get('error')}", file=sys.stderr)
             return 1
-        after = w.conversation(args.to, limit=100)
+        after = w.conversation(bid, limit=100)
         new_replies = [m for m in after if m["id"] not in before_ids and m["sender_type"] == "being"]
         if new_replies:
             for m in new_replies:
                 print(m["content"])
         else:
-            print(f"(No letter sent; waking summary: {ep.get('summary', 'quiet')})")
+            print("(No letter sent.)")
         return 0
     finally:
         w.close()

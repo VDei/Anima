@@ -189,6 +189,7 @@ def run_episode(
     config: Config,
     being_id: str,
     trigger: str = "schedule",
+    respect_pause: bool = False,
     animals: Any = None,
     feeds: Any = None,
     computer: Any = None,
@@ -229,6 +230,8 @@ def run_episode(
         trigger = running["trigger"]
         model_spec = being["model"]
         with store.tx() as c:
+            if respect_pause and store.kv_get("paused", False):
+                return {"ok": True, "skipped": "paused", "being_id": being_id}
             c.execute(
                 "UPDATE beings SET status = 'awake', wake_requested_at = ? WHERE id = ?",
                 (_follow_up_wake(c, being_id, now), being_id),
@@ -391,10 +394,14 @@ def run_episode(
             m["habit_eligible"] for m in unread + recent_conversation
         )
         with store.tx() as c:
+            # Prompt assembly may take time. Commit ownership and the pause
+            # check together, without interrupting an already active thought.
+            if respect_pause and store.kv_get("paused", False):
+                return {"ok": True, "skipped": "paused", "being_id": being_id}
             if included_signal_ids:
                 # A rescan or settings change may have withdrawn a signal
                 # while memories were being gathered. Do not send stale text.
-                if monitors is not None and not config.life_partner_mode:
+                if monitors is not None:
                     monitors.dismiss_disabled_prompts()
                 marks = ",".join("?" for _ in included_signal_ids)
                 current = c.execute(
@@ -463,7 +470,6 @@ def run_episode(
     max_steps = soft_limit + wrapup_bonus
     wrapup_notified = False
     nudge_step: int | None = None
-    last_plain_text = ""
 
     try:
         while steps < max_steps:
@@ -507,8 +513,6 @@ def run_episode(
                 "model": model_spec,
             }
             messages.append(assistant_msg)
-            if reply.text:
-                last_plain_text = reply.text
 
             # Persist immediately after model response (crash safety)
             with store.tx() as c:
@@ -652,10 +656,8 @@ def run_episode(
         # Finalize episode
         sleep_info = ctx.sleep_requested or {}
         sent_texts = delivered_creator_messages(store, being_id, episode_id)
-        fallback_text = (
-            last_plain_text.strip()
-            or (" / ".join(sent_texts[-2:]) if sent_texts else "")
-        )
+        # Journal text stays available for DREAM and the journal view only.
+        fallback_text = " / ".join(sent_texts[-2:])
         summary = sleep_info.get("summary") or (fallback_text[:280] if fallback_text else "Quiet waking.")
         mood = sleep_info.get("mood") or state.get("mood") or "calm"
         intention = sleep_info.get("intention") if "intention" in sleep_info else state.get("intention", "")

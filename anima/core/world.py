@@ -28,7 +28,7 @@ from ..tools.connectors import ConnectorManager
 from ..tools.feeds import FeedManager
 from ..tools.skills import SkillManager
 from ..tts import CHIRP3_VOICES, TTSEngine, clamp_speaking_rate, normalize_voice_name
-from .being import BeingRoom, create_being_record
+from .being import BeingRoom, create_being_record, resolve_being
 from .episode import run_episode
 from .habits import HabitTracker
 from .monitors import MonitorEngine
@@ -174,10 +174,7 @@ class World:
         return out
 
     def get_being(self, ref: str = "primary") -> dict[str, Any] | None:
-        row = self.store.query_one(
-            "SELECT * FROM beings WHERE id = ? OR lower(name) = lower(?) ORDER BY id = ? DESC LIMIT 1",
-            (ref, ref, ref),
-        )
+        row = resolve_being(self.store, ref)
         if not row and ref == "primary":
             row = self.store.query_one("SELECT * FROM beings ORDER BY created_at ASC LIMIT 1")
         if not row:
@@ -566,6 +563,15 @@ class World:
                 self._wake_locks[being_id] = _HomeLock(self.config.home / f".wake-{key}.lock")
             return self._wake_locks[being_id]
 
+    def _recover_abandoned_wake(self, being_id: str) -> None:
+        """Only the current wake lock holder may recover a crashed CLI or daemon."""
+        with self.store.tx() as c:
+            c.execute(
+                "UPDATE beings SET status='sleeping', wake_requested_at=CASE "
+                "WHEN status='awake' THEN COALESCE(wake_requested_at, ?) ELSE wake_requested_at END "
+                "WHERE id=? AND status IN ('awake','dreaming')", (utc_now(), being_id),
+            )
+
     def _pending_trigger(self, being_id: str) -> str | None:
         """Recheck the queue under the wake lock. Another worker may have finished it."""
         with self.store.tx():
@@ -611,8 +617,11 @@ class World:
         if not lock.acquire():
             return {"ok": True, "skipped": "already_awake", "being_id": being_id}
         try:
+            queued = trigger == "pending"
+            if queued:
+                self._recover_abandoned_wake(being_id)
             self.monitors.dismiss_disabled_prompts(locked_being=being_id)
-            if trigger == "pending":
+            if queued:
                 pending = self._pending_trigger(being_id)
                 if pending is None:
                     return {"ok": True, "skipped": "not_due", "being_id": being_id}
@@ -627,6 +636,7 @@ class World:
                 config=self.config,
                 being_id=being_id,
                 trigger=trigger,
+                respect_pause=queued,
                 animals=self.animals,
                 feeds=self.feeds,
                 computer=self.computer,
@@ -640,7 +650,7 @@ class World:
                 on_event=self.publish,
             )
             # Trigger automatic dreaming if enough unconsolidated episodes accumulated
-            if res.get("ok") and should_dream(self.store, being_id, threshold=self.config.dream_every_episodes):
+            if res.get("ok") and not res.get("skipped") and should_dream(self.store, being_id, threshold=self.config.dream_every_episodes):
                 try:
                     self.dream_being(being_id, acquire_lock=False)
                 except Exception as exc:
@@ -786,8 +796,6 @@ class World:
     def activity_snapshot(self, being_id: str = "primary") -> dict[str, Any]:
         """Live Activity View payload for Web UI & CLI."""
         being = self.get_being(being_id)
-        if being is None:
-            being = self.get_being("primary")
         bid = str(being["id"]) if being else ""
         beings = self.list_beings()
         recent_eps = (
@@ -872,10 +880,10 @@ class World:
         now = utc_now()
         due = self.store.query(
             "SELECT id FROM beings "
-            "WHERE status = 'sleeping' AND ("
+            "WHERE status IN ('awake','dreaming') OR (status = 'sleeping' AND ("
             "  wake_requested_at IS NOT NULL "
             "  OR (next_wake_at IS NOT NULL AND next_wake_at <= ?)"
-            ") ORDER BY CASE WHEN wake_requested_at IS NOT NULL THEN 0 ELSE 1 END, next_wake_at ASC",
+            ")) ORDER BY CASE WHEN wake_requested_at IS NOT NULL THEN 0 ELSE 1 END, next_wake_at ASC",
             (now,),
         )
         results: list[dict[str, Any]] = []
@@ -986,14 +994,8 @@ class World:
                 if not lock.acquire():
                     continue
                 try:
-                    with self.store.tx() as c:
-                        c.execute(
-                            "UPDATE beings SET status = 'sleeping', wake_requested_at = CASE "
-                            "WHEN status = 'awake' THEN COALESCE(wake_requested_at, ?) ELSE wake_requested_at END "
-                            "WHERE id = ? AND status IN ('awake', 'dreaming')",
-                            (utc_now(), bid),
-                        )
-                        self.monitors.dismiss_disabled_prompts(locked_being=bid)
+                    self._recover_abandoned_wake(bid)
+                    self.monitors.dismiss_disabled_prompts(locked_being=bid)
                 finally:
                     lock.release()
             if self.config.federation_enabled:

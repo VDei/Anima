@@ -18,6 +18,17 @@ def make_being_id(prefix: str = "being") -> str:
     return f"{prefix}-{uuid.uuid4().hex[:8]}"
 
 
+def resolve_being(store: Store, ref: str) -> dict[str, Any] | None:
+    """An exact ID always wins. A display name is usable only if unambiguous."""
+    matches = store.query(
+        "SELECT * FROM beings WHERE id=? OR lower(name)=lower(?) ORDER BY id=? DESC LIMIT 2",
+        (ref, ref, ref),
+    )
+    if not matches or (len(matches) > 1 and matches[0]["id"] != ref):
+        return None
+    return matches[0]
+
+
 def create_being_record(
     store: Store,
     *,

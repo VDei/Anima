@@ -639,7 +639,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         for pname in urls_to_clear:
                             world.router._resolved_urls.pop(pname, None)
                 if changed:
-                    if "life_partner_mode" in data:
+                    if {"life_partner_mode", "morning_briefing_enabled", "life_checkin_enabled"} & data.keys():
                         world.monitors.dismiss_disabled_prompts()
                     if telegram and telegram.enabled:
                         telegram.start()

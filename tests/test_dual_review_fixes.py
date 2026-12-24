@@ -573,7 +573,7 @@ def test_federation_tokens_replay_closing_trigger_priority_and_mid_episode_drain
         r_fail = w.federation.send_to_peer(from_being_id="primary", peer_name="tess", text="Ping unreachable")
         assert r_fail["ok"] is False
         assert w.store.kv_get("fed_rl:out:tess", []) == []
-        assert w.store.kv_get("fed_thread:tess", None) is None
+        assert w.store.kv_get(w.federation._thread_key("tess", "primary", "primary"), None) is None
 
         # 4. Tightened _looks_like_closing rejects alerts starting with "OK, ..."
         assert _looks_like_closing("OK, server disk hit 96% and Postgres crashed") is False

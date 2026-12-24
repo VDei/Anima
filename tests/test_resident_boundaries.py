@@ -268,3 +268,190 @@ def test_all_day_event_ends_at_next_local_midnight(home, day, expected_hours):
         default_tz=home.config.get_timezone(),
     )
     assert (event["_end_dt"] - event["_start_dt"]).total_seconds() == expected_hours * 3600
+
+
+def test_peer_threads_are_private_to_each_pair_but_quota_is_shared(home):
+    home.config.federation_cooldown_seconds = 0
+    home.config.federation_max_per_hour = 4
+    peer = {"from_instance": "Tess", "text": "Happy to help, thanks!"}
+    receive = home.federation.receive_inbox
+    assert receive(dict(peer, thread_id="private-appointment"), wake_async=False)["turn"] == 1
+    assert receive(peer, wake_async=False)["turn"] == 2
+    for target in (dict(peer, to_being="Nora"), dict(peer, from_being_id="friend")):
+        result = receive(target, wake_async=False)
+        assert result["turn"] == 1 and result["woke"]
+        assert "private-appointment" not in result["thread_id"]
+    assert receive(dict(peer, to_being="Nora"), wake_async=False)["status_code"] == 429
+
+
+def test_outbound_thread_and_rollback_are_scoped_to_the_pair(home):
+    from urllib.error import HTTPError
+
+    home.config.federation_enabled = True
+    home.config.federation_token = "test"
+    home.config.federation_cooldown_seconds = 0
+    hub = home.federation
+    hub.add_peer(name="Tess", url="http://127.0.0.1:1")
+    hub._signed_request = Mock(return_value={"ok": True})
+
+    def send(source="primary", dest="primary", thread=""):
+        return hub.send_to_peer(from_being_id=source, peer_name="Tess", to_being=dest,
+                                text="Hello", thread_id=thread)
+
+    assert send(thread="private-appointment")["turn"] == 1
+    assert send(home.get_being("Nora")["id"])["turn"] == 1
+    assert send(dest="Bob")["turn"] == 1
+    hub._signed_request.side_effect = HTTPError("http://peer.test", 404, "gone", {}, None)
+    assert not send()["ok"]
+    hub._signed_request.side_effect = None
+    follow_up = send()
+    assert follow_up["turn"] == 2 and follow_up["thread_id"] == "private-appointment"
+
+
+def test_pause_during_prompt_build_defers_inbox_until_resume(home):
+    home.handle_creator_input("Please wait", skip_wake=True)
+    with patch.object(home.memory, "associate", side_effect=lambda *a, **k: home.set_paused(True) or []):
+        assert home.step_once() == []
+    assert not home.store.query("SELECT * FROM episodes")
+    assert home.store.query_one("SELECT read_at FROM messages")["read_at"] is None
+    home.router.complete_with_failover.assert_not_called()
+    home.set_paused(False)
+    assert home.step_once()[0]["ok"]
+    home.router.complete_with_failover.assert_called_once()
+
+
+@pytest.mark.parametrize("another_letter", [False, True])
+def test_daemon_resumes_interrupted_cli_wake_without_restart(home, another_letter):
+    home.start_daemon()
+    cli = World(Config.load(home.config.home))
+    try:
+        cli.router.complete_with_failover = Mock(side_effect=KeyboardInterrupt)
+        with pytest.raises(KeyboardInterrupt):
+            cli.handle_creator_input("Initial", wake_async=False)
+    finally:
+        cli.close()
+    original = home.store.query_one("SELECT id FROM episodes WHERE status='running'")["id"]
+    if another_letter:
+        resumed = home.handle_creator_input("Follow-up", wake_async=False)["episode"]
+    else:
+        resumed = home.step_once()[0]
+    assert resumed["episode_id"] == original
+    home.step_once()
+    assert not home.store.query("SELECT * FROM messages WHERE read_at IS NULL")
+    assert not home.step_once()
+
+
+def test_private_text_does_not_escape_as_a_summary(home, capsys):
+    from anima.cli import main
+
+    private = "I am keeping this to myself."
+    with patch("anima.providers.router.ModelRouter.complete_with_failover", return_value=(Reply(text=private), "openai:mica")):
+        assert main(["--home", str(home.config.home), "say", "Hello"]) == 0
+    assert private not in capsys.readouterr().out
+    journal = home.store.query_one("SELECT summary, messages FROM episodes")
+    assert private not in journal["summary"]
+    assert private in journal["messages"]
+
+
+@pytest.mark.parametrize("cancel_at", ["reply", "tool", "report"])
+def test_worker_observes_cancellation_from_another_home_process(home, cancel_at):
+    other = World(Config.load(home.config.home))
+    calls = []
+
+    def cancel():
+        task = other.subagents.list_tasks()[0]
+        assert other.subagents.cancel(task["id"])["ok"]
+
+    def respond(*args, **kwargs):
+        if not calls and cancel_at == "reply":
+            cancel()
+        if cancel_at == "report":
+            cancel()
+            return Reply(text="long " * 120), "openai:mica"
+        if calls:
+            return Reply(text="long " * 120), "openai:mica"
+        return Reply(tool_calls=[ToolCall(id=str(i), name="list_notes", arguments={}) for i in range(2)]), "openai:mica"
+
+    def run_tool(*args):
+        if not calls and cancel_at == "tool":
+            cancel()
+        calls.append(1)
+        return "ok"
+
+    try:
+        with patch("anima.core.subagent.execute_tool", side_effect=run_tool):
+            home.router.complete_with_failover.side_effect = respond
+            result = home.subagents.start(being_id="primary", goal="Review notes", run_async=False)
+        assert result["status"] == "cancelled"
+        assert not result["report_path"] and not result["result_summary"]
+        assert len(calls) == int(cancel_at == "tool")
+        home.router.complete_with_failover.assert_called_once()
+        assert not list(home.config.rooms_dir.rglob("task_*.md"))
+        assert not home.monitors.unconsumed_signals("primary")
+    finally:
+        other.close()
+
+
+def test_exact_id_wins_over_names_and_ambiguous_names_are_rejected(home):
+    nora = home.get_being("Nora")["id"]
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET name=? WHERE id='primary'", (nora,))
+    other = create_being_record(home.store, kind="companion", name="Nora", model="openai:other")
+    ctx = ToolContext(home.store, home.memory, other["id"], None, home.config.rooms_dir, home.config)
+    execute_tool(ctx, "message_being", {"to": nora, "text": "Personal"})
+    execute_tool(ctx, "message_being", {"to": "Nora", "text": "Ambiguous"})
+    rejected = home.federation.receive_inbox({"to_being": "Nora", "text": "Ambiguous"}, wake_async=False)
+    assert not rejected["ok"]
+    assert home.store.query("SELECT recipient_id FROM messages") == [{"recipient_id": nora}]
+
+
+@pytest.mark.parametrize("kind,setting", [("briefing", "morning_briefing_enabled"), ("life_checkin", "life_checkin_enabled")])
+def test_feature_opt_out_clears_queued_and_late_automatic_signals_only(home, kind, setting):
+    assert home.config.life_partner_mode
+    setattr(home.config, setting, True)
+
+    def queue():
+        return home.monitors.record_signal(being_id="primary", category=kind, severity="urgent",
+                                           title="Automatic", summary="Automated notice")
+
+    assert queue()["created"]
+    setattr(home.config, setting, False)
+    assert home.step_once() == []
+    assert not queue()["created"]
+    assert not home.monitors.unconsumed_signals("primary")
+    assert home.proactive.trigger_briefing(manual=True)["signal"]["created"]
+    assert home.step_once()[0]["ok"]
+    assert home.config.life_partner_mode
+
+
+def test_meeting_escalation_and_room_change_replace_outdated_prep(home):
+    from datetime import timedelta
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    start = now + timedelta(minutes=50)
+    home.config.connectors_enabled = True
+    file = home.config.home / "events.ics"
+    home.config.calendar_ics_paths = [str(file)]
+    mon = home.monitors.add_monitor(kind="calendar", name="Calendar")
+    for offset, room in [(0, "Room A"), (5, "Room B"), (30, "Room C")]:
+        file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:team\nSUMMARY:Standup\n"
+                        f"DTSTART:{start:%Y%m%dT%H%M%SZ}\nLOCATION:{room}\nEND:VEVENT\nEND:VCALENDAR\n")
+        home.monitors.run_monitor(mon, now_utc=now + timedelta(minutes=offset))
+        pending = home.monitors.unconsumed_signals("primary")
+        assert len(pending) == 1 and room in pending[0]["summary"]
+    assert pending[0]["severity"] == "urgent"
+    assert home.step_once()[0]["ok"]
+    prompt = home.router.complete_with_failover.call_args.kwargs["messages"][0]["text"]
+    assert "Room C" in prompt and "Room A" not in prompt and "Room B" not in prompt
+    assert "20m left" not in prompt
+
+
+def test_cli_name_routes_both_letter_and_response(home, capsys):
+    from anima.cli import main
+
+    reply = rest()
+    reply.tool_calls.insert(0, ToolCall(id="letter", name="message_creator", arguments={"text": "From Nora"}))
+    with patch("anima.providers.router.ModelRouter.complete_with_failover", return_value=(reply, "openai:nora")):
+        assert main(["--home", str(home.config.home), "say", "--to", "Nora", "Hello"]) == 0
+    assert capsys.readouterr().out.strip() == "From Nora"
+    assert not home.conversation("primary")
