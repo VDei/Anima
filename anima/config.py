@@ -492,7 +492,7 @@ class Config:
             "federation_instance_name": str(self.federation_instance_name or ""),
             "federation_token": str(self.federation_token or ""),
             "federation_listen_host": str(self.federation_listen_host or "127.0.0.1"),
-            "federation_listen_port": int(self.federation_listen_port or 8427),
+            "federation_listen_port": int(8427 if self.federation_listen_port in (None, "") else self.federation_listen_port),
             "federation_max_per_hour": int(self.federation_max_per_hour) if self.federation_max_per_hour is not None else 60,
             "federation_cooldown_seconds": int(self.federation_cooldown_seconds) if self.federation_cooldown_seconds is not None else 5,
             "subagent_max_concurrent": int(self.subagent_max_concurrent or 3),

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -457,6 +458,10 @@ CREATE TRIGGER IF NOT EXISTS approvals_no_delete BEFORE DELETE ON pending_approv
     SELECT RAISE(ABORT, 'Approval audit records cannot be deleted');
 END;
 
+CREATE TABLE IF NOT EXISTS pending_approval_notices (
+    approval_id INTEGER PRIMARY KEY REFERENCES pending_approvals(id)
+);
+
 CREATE TABLE IF NOT EXISTS background_tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     being_id TEXT NOT NULL REFERENCES beings(id),
@@ -519,8 +524,18 @@ class Store:
             isolation_level=None,  # explicit transactions
         )
         self.conn.row_factory = sqlite3.Row
-        with self._lock:
-            self.conn.executescript(SCHEMA)
+        # Concurrent first opens may get SQLITE_BUSY immediately while
+        # switching to WAL, even with a busy timeout. Schema DDL is idempotent.
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                self.conn.executescript(SCHEMA)
+                break
+            except sqlite3.OperationalError as exc:
+                if "database is locked" not in str(exc) or time.monotonic() >= deadline:
+                    self.conn.close()
+                    raise
+                time.sleep(0.05)
         # Serialize schema inspection and migration across CLI and daemon connections.
         with self.tx():
             cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(beings)").fetchall()}

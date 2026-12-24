@@ -1343,7 +1343,7 @@ def test_dream_that_loses_the_database_is_settled_by_a_later_heartbeat(home: Wor
     assert being is not None and (being["status"], being["next_wake_at"]) == ("sleeping", next_wake_at)
 
 
-@pytest.mark.parametrize("by", ["web", "cli"])
+@pytest.mark.parametrize("by", ["web", "cli", "same_second"])
 def test_heartbeat_does_not_put_her_to_sleep_once_a_letter_has_woken_her_again(
     home: World, monkeypatch, by: str
 ) -> None:
@@ -1356,11 +1356,16 @@ def test_heartbeat_does_not_put_her_to_sleep_once_a_letter_has_woken_her_again(
 
     home.router.complete = second_waking  # type: ignore[method-assign]
     woken_by = home
-    if by == "cli":  # `anima say` is another process
+    if by != "web":  # `anima say` is another process
         woken_by = World(Config.load(home.config.home))
-        time.sleep(1.1)  # timestamps have whole seconds
+        if by == "cli":
+            time.sleep(1.1)  # timestamps have whole seconds
 
     def answer(*args: Any, **kwargs: Any) -> Reply:
+        if by == "same_second":
+            _, until = home._unsettled["primary"]
+            stamp = home.store.query_one("SELECT last_wake_at FROM beings WHERE id='primary'")["last_wake_at"]
+            home._unsettled["primary"] = (stamp, until)
         heartbeat = threading.Thread(target=home.pulse)
         heartbeat.start()
         heartbeat.join(timeout=10)
@@ -1369,7 +1374,7 @@ def test_heartbeat_does_not_put_her_to_sleep_once_a_letter_has_woken_her_again(
 
     woken_by.router.complete = answer  # type: ignore[method-assign]
     woken_by.handle_creator_input("hi", wake_async=False)
-    if by == "cli":
+    if by != "web":
         woken_by.close()
     assert seen and set(seen) == {"awake"}
 

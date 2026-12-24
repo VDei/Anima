@@ -138,6 +138,8 @@ def test_dedicated_federation_server_isolation_and_webui_csrf(tmp_path: Path) ->
         # 5. Headless start_background() launches dedicated FederationServer automatically
         world.start_background(interval=60.0)
         assert world.federation._http_server is not None
+        assert Config.load(tmp_path).federation_listen_port == 0
+        assert world.federation._http_server.server_address[1] > 0
         world.stop_background()
         assert world.federation._http_server is None
     finally:

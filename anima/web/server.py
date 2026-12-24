@@ -645,7 +645,8 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     world.router._resolved_urls.pop(pname, None)
                 world.follow_federation_settings(retry=True)
                 if changed:
-                    if {"life_partner_mode", "morning_briefing_enabled", "life_checkin_enabled"} & data.keys():
+                    if {"life_partner_mode", "morning_briefing_enabled", "life_checkin_enabled",
+                        "connectors_enabled", "email_triage_enabled"} & data.keys():
                         world.monitors.dismiss_disabled_prompts()
                     if telegram and telegram.enabled:
                         telegram.start()

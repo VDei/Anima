@@ -10,6 +10,7 @@ import base64
 import json
 import logging
 import sqlite3
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -19,7 +20,7 @@ from ..memory.recall import MemoryEngine
 from ..providers.base import ProviderError
 from ..providers.router import ModelRouter
 from ..store import Store, utc_now
-from ..tools.registry import ToolContext, available_tools, execute_tool
+from ..tools.registry import ToolContext, available_tools, execute_tool, sleep_decision
 from ..tools.web import contains_likely_secret, redact_all_secrets, scrub_url_credentials
 from .charter import (
     LIFE_PARTNER_GUIDANCE,
@@ -32,6 +33,8 @@ from .charter import (
 
 log = logging.getLogger("anima.episode")
 
+
+VISUAL_OBSERVATION = "(Visual observation attached from your tool call.)"
 
 LETTER_OFFER = (
     "(Home) Your previous text was recorded as private inner thought. "
@@ -241,6 +244,25 @@ def _upgrade_turn(
     return resume
 
 
+def _recorded_sleep(turns: list[dict[str, Any]], default_hours: float) -> dict[str, Any] | None:
+    """Old snapshots kept tool results but did not checkpoint sleep decisions."""
+    completed = set()
+    for turn in reversed(turns):
+        if turn.get("role") == "user" and turn.get("text") == VISUAL_OBSERVATION and turn.get("images"):
+            continue
+        if turn.get("role") == "tool":
+            if turn.get("tool_name") == "sleep" and str(turn.get("content", "")).startswith("Going to sleep now."):
+                completed.add(turn["tool_call_id"])
+        elif turn.get("role") == "assistant":
+            for call in reversed(turn.get("tool_calls") or []):
+                if call["name"] == "sleep" and call["id"] in completed:
+                    return sleep_decision(call["arguments"], default_hours)
+            break
+        else:
+            break
+    return None
+
+
 def _deliver_letter(ctx: ToolContext, resume: dict[str, Any]) -> None:
     """Retire the durable explicit instruction only with the resulting outbound row."""
     with ctx.store.tx() as c:
@@ -260,6 +282,9 @@ def _goes_on_later(store: Store, episode_id: int, resume: dict[str, Any]) -> boo
     with store.tx() as c:
         saved = c.execute("SELECT steps, resume_state FROM episodes WHERE id = ?", (episode_id,)).fetchone()
         resume = json.loads(saved["resume_state"]) or resume
+        if resume.get("pending_letter") or resume.get("sleep"):
+            # Finishing a committed letter or sleep never repeats a provider step.
+            return True
         if not saved["steps"] or resume.get("broke_at") == saved["steps"]:
             return False
         resume = {**resume, "broke_at": saved["steps"]}
@@ -320,6 +345,13 @@ def run_episode(
         # when a creator letter arrives during an autonomous waking.
         if not resume:
             resume = _upgrade_turn(store, memory, being, running, messages)
+        if "sleep" not in resume:
+            decision = _recorded_sleep(messages, config.default_sleep_hours)
+            if decision:
+                # The old format records wake start but no tool timestamp.
+                start = datetime.fromisoformat(running["started_at"].replace("Z", "+00:00"))
+                wake_at = start + timedelta(hours=decision["wake_in_hours"])
+                resume.update(sleep=decision, wake_at=wake_at.isoformat(timespec="seconds"))
         trigger = resume.get("trigger", running["trigger"])
         creator_sent_voice = resume.get("voice", False)
         model_spec = being["model"]
@@ -667,23 +699,26 @@ def run_episode(
 
             if reply.tool_calls:
                 for tc in reply.tool_calls:
-                    result = execute_tool(ctx, tc.name, tc.arguments)
-                    resume["messaged"] = ctx.messaged_creator
-                    if ctx.sleep_requested is not None:
-                        resume["sleep"] = ctx.sleep_requested
-                        resume["wake_at"] = (datetime.now(timezone.utc) + timedelta(
-                            hours=ctx.sleep_requested["wake_in_hours"])).isoformat(timespec="seconds")
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "tool_name": tc.name,
-                        "content": result,
-                    })
-                    with store.tx() as c:
-                        c.execute(
-                            "UPDATE episodes SET messages=?, resume_state=? WHERE id=?",
-                            (json.dumps(messages, ensure_ascii=False), json.dumps(resume), episode_id),
-                        )
+                    # A native letter and its tool checkpoint must be visible
+                    # together. Never hold a write lock over network tools.
+                    with store.tx() if tc.name == "message_creator" else nullcontext():
+                        result = execute_tool(ctx, tc.name, tc.arguments)
+                        resume["messaged"] = ctx.messaged_creator
+                        if ctx.sleep_requested is not None:
+                            resume["sleep"] = ctx.sleep_requested
+                            resume["wake_at"] = (datetime.now(timezone.utc) + timedelta(
+                                hours=ctx.sleep_requested["wake_in_hours"])).isoformat(timespec="seconds")
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "tool_name": tc.name,
+                            "content": result,
+                        })
+                        with store.tx() as c:
+                            c.execute(
+                                "UPDATE episodes SET messages=?, resume_state=? WHERE id=?",
+                                (json.dumps(messages, ensure_ascii=False), json.dumps(resume), episode_id),
+                            )
                     if on_event:
                         on_event("tool_used", {
                             "being_id": being_id,
@@ -694,7 +729,7 @@ def run_episode(
                 if ctx.pending_images:
                     messages.append({
                         "role": "user",
-                        "text": "(Visual observation attached from your tool call.)",
+                        "text": VISUAL_OBSERVATION,
                         "images": list(ctx.pending_images),
                     })
                     ctx.pending_images.clear()

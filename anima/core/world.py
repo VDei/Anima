@@ -258,6 +258,9 @@ class World:
         skip_wake: bool = False,
         email_seen_keys: tuple[str, ...] = (),
     ) -> dict[str, Any]:
+        # Eligibility belongs to the time of receipt, before a queued or
+        # paused letter can reach the next heartbeat.
+        self.config.refresh()
         cleaned = text.strip()
         atts = attachments or []
         if not cleaned and not atts:
@@ -655,8 +658,10 @@ class World:
                 pending = self._pending_trigger(being_id)
                 if pending is None:
                     return {"ok": True, "skipped": "not_due", "being_id": being_id}
+                # Queue selection already retired disabled automatic prompts.
+                # A manual briefing can be due solely through retry backoff.
                 trigger = pending
-            if trigger in ("briefing", "life_checkin") and not self.config.life_partner_mode:
+            elif trigger in ("briefing", "life_checkin") and not self.config.life_partner_mode:
                 if not self.get_being(being_id)["wake_requested_at"]:
                     return {"ok": True, "skipped": "automatic_prompt_disabled", "being_id": being_id}
             res = run_episode(
@@ -701,12 +706,21 @@ class World:
         """Put a being who broke down in a waking to sleep for 10 minutes, as soon as the database allows."""
         in_ten_minutes = datetime.fromtimestamp(time.time() + 600, timezone.utc).isoformat(timespec="seconds")
         self._unsettled[being_id] = (utc_now(), in_ten_minutes)
-        self._settle()
+        self._settle(owned=being_id)
 
-    def _settle(self) -> bool:
+    def _settle(self, *, owned: str | None = None) -> bool:
         """Carry out what `_rest` asked for. False if the database refuses, which leaves it to the next heartbeat."""
         for being_id, (since, until) in list(self._unsettled.items()):
+            if owned is not None and owned != being_id:
+                continue
+            # A different process can acquire the same wake within the same
+            # timestamp second. Never settle over a live worker.
+            lock = self._lock_for(being_id) if owned is None else None
+            if lock and not lock.acquire():
+                continue
             try:
+                if self._unsettled.get(being_id) != (since, until):
+                    continue
                 with self.store.tx() as c:
                     settled = c.execute(  # unless another process has woken her again since
                         "UPDATE beings SET status = 'sleeping', next_wake_at = ? "
@@ -720,7 +734,11 @@ class World:
                 return False
             except (ValueError, OverflowError):  # an id that SQLite cannot store, so there is no such being
                 pass
-            self._unsettled.pop(being_id, None)
+            finally:
+                if lock:
+                    lock.release()
+            if self._unsettled.get(being_id) == (since, until):
+                self._unsettled.pop(being_id, None)
         return True
 
     def dream_being(self, being_id: str, *, acquire_lock: bool = True) -> dict[str, Any]:
@@ -924,6 +942,7 @@ class World:
 
         # Another process can exit after committing a report but before notifying us.
         self.subagents.deliver_pending_notices()
+        self.approvals.deliver_pending_notices()
 
         # 1. Sleep-active deterministic monitors & email channel (0 LLM calls unless urgent!)
         try:
@@ -961,7 +980,7 @@ class World:
             result = self.wake_being(row["id"], "pending")
             if not result.get("skipped"):
                 results.append(result)
-            if self._unsettled:  # nothing can be saved now, and every further try would block the home for 15 s
+            if row["id"] in self._unsettled and not result.get("skipped"):  # avoid another 15 s database wait
                 return results
 
         if self.is_paused():
@@ -1049,6 +1068,7 @@ class World:
         try:
             self.subagents.recover_orphaned_tasks()
             self.subagents.deliver_pending_notices()
+            self.approvals.deliver_pending_notices()
             # Older versions left the claim in "approved" on an SMTP crash.
             # Do not silently retry a send whose outcome cannot be proven.
             with self.store.tx() as c:

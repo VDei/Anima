@@ -172,6 +172,9 @@ class ApprovalQueue:
                     "UPDATE pending_approvals SET status='delivery_unknown', result=? WHERE id=?",
                     ("Approved. Delivery unconfirmed. Verify the sent mailbox before retrying.", approval_id),
                 )
+            else:
+                c.execute("UPDATE pending_approvals SET result=? WHERE id=?", (note.strip()[:600], approval_id))
+                c.execute("INSERT INTO pending_approval_notices VALUES (?)", (approval_id,))
 
         item = dict(row)
         try:
@@ -204,9 +207,7 @@ class ApprovalQueue:
                     "UPDATE pending_approvals SET status = ?, result = ? WHERE id = ?",
                     (final_status, result_text[:600], int(approval_id)),
                 )
-        elif result_text:
-            with self.store.tx() as c:
-                c.execute("UPDATE pending_approvals SET result = ? WHERE id = ?", (result_text[:600], int(approval_id)))
+                c.execute("INSERT INTO pending_approval_notices VALUES (?)", (approval_id,))
 
         self.store.log_event(
             "approval_decided",
@@ -217,22 +218,39 @@ class ApprovalQueue:
             "approval_decided",
             {"id": int(approval_id), "being_id": bid, "status": final_status, "result": result_text},
         )
-        # Notify the being via urgent life signal so she sees the creator's decision
-        self.world.monitors.record_signal(
-            being_id=bid,
-            category="approval_decision",
-            severity="urgent" if approve else "normal",
-            title=f"Creator {final_status} approval #{approval_id}: {item['summary'][:100]}",
-            summary=f"Action type: {item['action_type']}\nStatus: {final_status}\n{result_text}".strip(),
-            detail={"approval_id": int(approval_id), "status": final_status, "action_type": item["action_type"]},
-            dedup_key=f"approval_dec:{approval_id}",
-            cooldown_minutes=60,
-            wake_if_urgent=approve,
-        )
+        self._deliver_notice(approval_id)
         outcome = {"id": int(approval_id), "status": final_status, "result": result_text, "summary": item["summary"]}
         if final_status in ("failed", "delivery_unknown"):
             return {"ok": False, "error": result_text, **outcome}
         return {"ok": True, **outcome}
+
+    def deliver_pending_notices(self) -> None:
+        for row in self.store.query("SELECT approval_id FROM pending_approval_notices ORDER BY approval_id"):
+            self._deliver_notice(row["approval_id"])
+
+    def _deliver_notice(self, approval_id: int) -> None:
+        # Only the notification is retryable. Never invoke SMTP in recovery.
+        try:
+            with self.store.tx() as c:
+                item = c.execute(
+                    "SELECT a.* FROM pending_approvals a JOIN pending_approval_notices n ON n.approval_id=a.id "
+                    "WHERE a.id=?", (approval_id,),
+                ).fetchone()
+                if not item:
+                    return
+                status = item["status"]
+                notify = status != "rejected"
+                self.world.monitors.record_signal(
+                    being_id=item["being_id"], category="approval_decision",
+                    severity="urgent" if notify else "normal",
+                    title=f"Creator {status} approval #{approval_id}: {item['summary'][:100]}",
+                    summary=f"Action type: {item['action_type']}\nStatus: {status}\n{item['result']}".strip(),
+                    detail={"approval_id": approval_id, "status": status, "action_type": item["action_type"]},
+                    dedup_key=f"approval_dec:{approval_id}", wake_if_urgent=notify,
+                )
+                c.execute("DELETE FROM pending_approval_notices WHERE approval_id=?", (approval_id,))
+        except Exception:
+            log.warning("Approval #%s notification deferred", approval_id, exc_info=True)
 
 
 def _parse_hhmm(raw: str) -> tuple[int, int]:

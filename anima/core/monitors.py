@@ -92,6 +92,11 @@ class MonitorEngine:
             return not (cfg.life_partner_mode and cfg.morning_briefing_enabled)
         return False
 
+    @staticmethod
+    def _includes_calendar(summary: str, detail: dict[str, Any]) -> bool:
+        # Legacy briefings lack a separate version without connector content.
+        return bool(detail.get("without_calendar") or detail.get("calendar_events") or "\n\nCalendar" in summary)
+
     def dismiss_disabled_prompts(self, *, locked_being: str | None = None) -> None:
         """Retire automatic work only. Never interrupt a live wake."""
         rows = self.store.query(
@@ -120,8 +125,7 @@ class MonitorEngine:
                     retire |= last["id"] > prior if prior is not None else last["created_at"] >= row["created_at"]
                 retire |= self.world.habits.is_quiet_hours(bid)
             elif category == "briefing" and not retire and not cfg.connectors_enabled:
-                if (detail.get("without_calendar") or detail.get("calendar_events") or
-                        "\n\nCalendar" in row["summary"]):
+                if self._includes_calendar(row["summary"], detail):
                     row["replacement"] = detail.get("without_calendar") or f"Morning Briefing Context ({detail.get('day', '')})"
                     retire = True
             elif row["dedup_key"].startswith(("cal_prep:", "cal_conflict:")):
@@ -285,6 +289,27 @@ class MonitorEngine:
             except Exception:
                 r["detail"] = {}
         return rows
+
+    def model_signals(self, being_id: str, *, limit: int = 12) -> list[dict[str, Any]]:
+        """The creator's activity history also contains withdrawn, never delivered records."""
+        cfg = self.world.config
+        visible = []
+        for signal in self.recent_signals(being_id, limit=limit):
+            if signal["consumed_at"] and signal["episode_id"] is None:
+                continue
+            category = signal["category"]
+            detail = signal["detail"]
+            if self._prompt_disabled(category, detail):
+                continue
+            if not cfg.email_triage_enabled and signal["dedup_key"].startswith("email:"):
+                continue
+            if not cfg.connectors_enabled:
+                if category in ("calendar_conflict", "meeting_prep"):
+                    continue
+                if category == "briefing" and self._includes_calendar(signal["summary"], detail):
+                    continue
+            visible.append(signal)
+        return visible
 
     def mark_consumed(self, signal_ids: list[int], episode_id: int) -> None:
         if not signal_ids:

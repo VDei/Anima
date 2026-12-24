@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -125,10 +126,12 @@ def test_global_commands_can_reply_to_service_notices(home):
     assert not home.store.query("SELECT * FROM messages")
 
 
-def test_concurrent_migration(tmp_path):
+@pytest.mark.parametrize("existing", [False, True])
+def test_concurrent_migration(tmp_path, existing):
     path = tmp_path / "existing.db"
-    with closing(Store(path)) as store:
-        store.conn.execute("ALTER TABLE episodes DROP COLUMN resume_state")
+    if existing:
+        with closing(Store(path)) as store:
+            store.conn.execute("ALTER TABLE episodes DROP COLUMN resume_state")
     barrier = threading.Barrier(8)
 
     def upgrade(_):
@@ -176,13 +179,17 @@ def test_stale_config_cannot_reenable_life_partner(home):
     other = Config.load(home.config.home)
     other.life_partner_mode = False
     other.save()
+    home.handle_creator_input("Private letter", skip_wake=True)
+    assert not home.store.query_one("SELECT habit_eligible FROM messages")["habit_eligible"]
     home.set_model("openai:updated")
     assert not Config.load(home.config.home).life_partner_mode
     home.wake_being("primary")
     assert "PRIVATE_ROUTINE" not in prompt(home)
 
 
-def test_urgent_retry_keeps_live_model_and_backoff(home):
+@pytest.mark.parametrize("partner", [True, False])
+def test_urgent_retry_keeps_live_model_and_backoff(home, partner):
+    home.config.life_partner_mode = partner
     home.proactive.trigger_briefing(manual=True, wake_now=True)
     home.router.complete_with_failover.side_effect = ProviderError("offline")
     assert not home.step_once()[0]["ok"]
@@ -226,6 +233,7 @@ def test_failed_explicit_letter_write_retries_exact_text_once(home):
                   "BEGIN SELECT RAISE(ABORT, 'no space'); END")
     result = home.handle_creator_input("Hello", wake_async=False)
     assert not result["episode"]["ok"]
+    assert not home.wake_being("primary")["ok"]
     assert not home.store.query("SELECT * FROM messages WHERE recipient_type='creator'")
     with home.store.tx() as c:
         c.execute("DROP TRIGGER fail_outbound")
@@ -380,6 +388,13 @@ def test_connector_revocation_scrubs_alert_and_keeps_manual_briefing(home, inter
     assert home.step_once()[0]["ok"]
     assert "Morning Briefing Context" in prompt(home) and "Private calendar event" not in prompt(home)
     assert home.step_once() == []
+    ctx = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config,
+                      connectors=home.connectors, monitors=home.monitors)
+    for enabled in (False, True):
+        home.config.connectors_enabled = enabled
+        history = execute_tool(ctx, "monitor", {"action": "signals"})
+        assert "Private calendar event" not in history
+        assert "Morning Briefing Context" in history
 
 
 def test_expired_meeting_does_not_wake_before_next_scan(home):
@@ -401,7 +416,8 @@ def test_creator_letter_supersedes_queued_checkin(home):
     assert not home.monitors.unconsumed_signals("primary")
 
 
-def test_sleep_decision_survives_crash_after_result(home):
+@pytest.mark.parametrize("legacy", [None, {}, {"trigger": "schedule", "voice": False}])
+def test_sleep_decision_survives_crash_after_result(home, legacy):
     def interrupted(kind, data):
         if kind == "tool_used" and data["tool"] == "sleep":
             raise KeyboardInterrupt
@@ -409,6 +425,15 @@ def test_sleep_decision_survives_crash_after_result(home):
     with patch.object(home, "publish", side_effect=interrupted), pytest.raises(KeyboardInterrupt):
         home.wake_being("primary")
     expected = json.loads(home.store.query_one("SELECT resume_state FROM episodes")["resume_state"])["wake_at"]
+    if legacy is not None:
+        with home.store.tx() as c:
+            turns = json.loads(c.execute("SELECT messages FROM episodes").fetchone()[0])
+            if not legacy:
+                # A batch with an image-producing tool writes its observation
+                # after all the results, including the sleep acknowledgement.
+                turns.append({"role": "user", "text": "(Visual observation attached from your tool call.)",
+                              "images": [{"mime_type": "image/png", "data_b64": "AA=="}]})
+            c.execute("UPDATE episodes SET resume_state=?, messages=?", (json.dumps(legacy), json.dumps(turns)))
     with closing(World(Config.load(home.config.home))) as reopened:
         reopened.router.complete_with_failover = Mock(side_effect=AssertionError("sleep was already chosen"))
         reopened.start_daemon()
@@ -416,5 +441,64 @@ def test_sleep_decision_survives_crash_after_result(home):
         reopened.router.complete_with_failover.assert_not_called()
         being = reopened.get_being()
         assert being["state"]["intention"] == "Finish research later"
-        assert being["next_wake_at"] == expected
+        if legacy is None:
+            assert being["next_wake_at"] == expected
+        else:
+            expected = being["next_wake_at"]
         assert datetime.fromisoformat(expected) - datetime.now(timezone.utc) > timedelta(hours=10)
+
+
+def test_native_letter_event_occurs_after_tool_checkpoint(home):
+    def interrupted(kind, data):
+        if kind == "message_to_creator":
+            raise KeyboardInterrupt
+
+    home.router.complete_with_failover.side_effect = [tool("message_creator", text="Already sent")]
+    with patch.object(home, "publish", side_effect=interrupted), pytest.raises(KeyboardInterrupt):
+        home.handle_creator_input("Hello", wake_async=False)
+    saved = home.store.query_one("SELECT messages, resume_state FROM episodes")
+    assert json.loads(saved["resume_state"])["messaged"]
+    assert json.loads(saved["messages"])[-1]["tool_name"] == "message_creator"
+    home.router.complete_with_failover.side_effect = [(Reply(text="Done"), "openai:main")]
+    assert home.wake_being("primary")["ok"]
+    assert home.store.query("SELECT content FROM messages WHERE recipient_type='creator'") == [{"content": "Already sent"}]
+
+
+def test_federation_inbox_rollback_does_not_spend_quota_or_turn(home):
+    home.config.federation_max_per_hour = 1
+    home.config.federation_cooldown_seconds = 0
+    data = {"text": "Hi", "from_instance": "other", "thread_id": "chat"}
+    with home.store.tx() as c:
+        c.execute("CREATE TRIGGER fail_peer BEFORE INSERT ON messages WHEN NEW.sender_type='peer' "
+                  "BEGIN SELECT RAISE(ABORT, 'no space'); END")
+    with pytest.raises(sqlite3.IntegrityError):
+        home.federation.receive_inbox(data, wake_async=False)
+    with home.store.tx() as c:
+        c.execute("DROP TRIGGER fail_peer")
+    result = home.federation.receive_inbox(data, wake_async=False)
+    assert result["ok"] and result["turn"] == 1
+    assert len(home.store.kv_get("fed_rl:in:_global")) == 1
+
+
+@pytest.mark.parametrize("email", [False, True])
+def test_approval_notice_retries_without_repeating_the_action(home, email):
+    item = home.approvals.create(being_id="primary", action_type="send_email" if email else "external_action",
+                                 summary="Test", payload={"to": "test@example.org", "subject": "Yes", "body": "Hello"})
+    with home.store.tx() as c:
+        c.execute("CREATE TRIGGER fail_decision BEFORE INSERT ON life_signals WHEN NEW.category='approval_decision' "
+                  "BEGIN SELECT RAISE(ABORT, 'no space'); END")
+    send = Mock(return_value={"ok": True, "to": "test@example.org", "subject": "Yes"})
+    home.email_channel.send_approved_email = send
+    assert home.approvals.decide(item["id"], approve=True)["ok"]
+    assert not home.store.query("SELECT * FROM life_signals")
+    with home.store.tx() as c:
+        c.execute("DROP TRIGGER fail_decision")
+    with closing(World(Config.load(home.config.home))) as reopened:
+        reopened.email_channel.send_approved_email = send
+        reopened.router.complete_with_failover = Mock(side_effect=sleep)
+        reopened.start_daemon()
+        assert reopened.step_once()[0]["ok"]
+        assert reopened.step_once() == []
+        assert len(reopened.store.query("SELECT * FROM life_signals WHERE category='approval_decision'")) == 1
+        assert not reopened.approvals.decide(item["id"], approve=True)["ok"]
+    assert send.call_count == int(email)

@@ -522,6 +522,20 @@ def available_tools(config: Any) -> list[dict[str, Any]]:
     return out
 
 
+def sleep_decision(args: dict[str, Any], default_hours: float) -> dict[str, Any]:
+    """Normalize sleep arguments identically for live and recovered decisions."""
+    try:
+        hours = float(args.get("wake_in_hours", default_hours))
+    except (TypeError, ValueError):
+        hours = float(default_hours)
+    return {
+        "summary": str(args.get("summary") or "Finished waking.").strip()[:1000],
+        "mood": str(args.get("mood") or "").strip()[:120],
+        "intention": str(args.get("intention") or "").strip()[:400],
+        "wake_in_hours": max(0.25, min(72.0, hours)),
+    }
+
+
 def execute_tool(ctx: ToolContext, name: str, args: dict[str, Any]) -> str:
     ctx.config.refresh()  # `anima server-mode off` must also reach a waking that is already under way
     result = _execute_tool_inner(ctx, name, args)
@@ -1299,7 +1313,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 res = ctx.monitors.run_monitor_by_id(int(args.get("monitor_id") or 0), being_id=ctx.being_id)
                 return json.dumps(res, ensure_ascii=False, indent=2)
             if act == "signals":
-                sigs = ctx.monitors.recent_signals(ctx.being_id, limit=12)
+                sigs = ctx.monitors.model_signals(ctx.being_id, limit=12)
                 if not sigs:
                     return "No life signals recorded yet."
                 return "\n".join(
@@ -1355,20 +1369,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             )
 
         if name == "sleep":
-            summary = str(args.get("summary") or "Finished waking.").strip()[:1000]
-            mood = str(args.get("mood") or "").strip()[:120]
-            intention = str(args.get("intention") or "").strip()[:400]
-            try:
-                hours = float(args.get("wake_in_hours", ctx.config.default_sleep_hours))
-            except (TypeError, ValueError):
-                hours = float(ctx.config.default_sleep_hours)
-            hours = max(0.25, min(72.0, hours))
-            ctx.sleep_requested = {
-                "summary": summary,
-                "mood": mood,
-                "intention": intention,
-                "wake_in_hours": hours,
-            }
+            ctx.sleep_requested = sleep_decision(args, ctx.config.default_sleep_hours)
+            hours = ctx.sleep_requested["wake_in_hours"]
             return f"Going to sleep now. Next scheduled waking in {hours:.2g} hours."
 
         return f"Unknown tool '{name}'."
