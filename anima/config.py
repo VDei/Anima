@@ -183,6 +183,35 @@ class Config:
     groq_api_key: str = ""
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
+    # Proactive Life Partner, Connectors, Dedicated Email, Federation & Subagents
+    life_partner_mode: bool = True
+    morning_briefing_enabled: bool = False
+    morning_briefing_time: str = "08:30"          # HH:MM local time
+    quiet_hours_start: int = 23                   # 0..23 local hour
+    quiet_hours_end: int = 8                      # 0..23 local hour
+    life_checkin_enabled: bool = False
+    life_checkin_min_hours: float = 18.0
+    connectors_enabled: bool = False              # creator-gated read-only calendar/email connectors
+    calendar_ics_paths: list[str] = field(default_factory=list)
+    calendar_ics_urls: list[str] = field(default_factory=list)
+    calendar_cli_cmd: str = ""                    # optional whitelisted read-only CLI command
+    email_channel_enabled: bool = False
+    email_imap_host: str = ""
+    email_imap_port: int = 993
+    email_smtp_host: str = ""
+    email_smtp_port: int = 587
+    email_address: str = ""
+    email_username: str = ""
+    email_allowed_senders: list[str] = field(default_factory=list)
+    email_maildir_path: str = ""                  # optional local .eml folder (self-hosted maildir / offline tests)
+    email_triage_enabled: bool = False
+    federation_enabled: bool = False
+    federation_instance_name: str = ""
+    federation_token: str = ""
+    federation_max_per_hour: int = 6
+    federation_cooldown_seconds: int = 30
+    subagent_max_concurrent: int = 2
+    subagent_max_steps: int = 10
     providers: dict[str, dict[str, Any]] = field(default_factory=dict)
     api_keys: dict[str, str] = field(default_factory=dict)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
@@ -326,6 +355,18 @@ class Config:
             return str(self.api_keys["groq"]).strip()
         return self._lookup_env_or_dotenv("GROQ_API_KEY")
 
+    def get_federation_token(self, env_var: str = "FEDERATION_TOKEN") -> str:
+        if env_var and env_var != "FEDERATION_TOKEN":
+            val = self._lookup_env_or_dotenv(env_var)
+            if val:
+                return val
+        if self.federation_token.strip():
+            return self.federation_token.strip()
+        return self._lookup_env_or_dotenv(env_var or "FEDERATION_TOKEN")
+
+    def get_email_password(self) -> str:
+        return self._lookup_env_or_dotenv("ANIMA_EMAIL_PASSWORD") or self._lookup_env_or_dotenv("EMAIL_PASSWORD")
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "default_model": self.default_model,
@@ -367,6 +408,34 @@ class Config:
             "groq_api_key": self.groq_api_key,
             "telegram_bot_token": self.telegram_bot_token,
             "telegram_chat_id": self.telegram_chat_id,
+            "life_partner_mode": bool(self.life_partner_mode),
+            "morning_briefing_enabled": bool(self.morning_briefing_enabled),
+            "morning_briefing_time": str(self.morning_briefing_time or "08:30"),
+            "quiet_hours_start": int(self.quiet_hours_start),
+            "quiet_hours_end": int(self.quiet_hours_end),
+            "life_checkin_enabled": bool(self.life_checkin_enabled),
+            "life_checkin_min_hours": float(self.life_checkin_min_hours),
+            "connectors_enabled": bool(self.connectors_enabled),
+            "calendar_ics_paths": list(self.calendar_ics_paths),
+            "calendar_ics_urls": list(self.calendar_ics_urls),
+            "calendar_cli_cmd": str(self.calendar_cli_cmd or ""),
+            "email_channel_enabled": bool(self.email_channel_enabled),
+            "email_imap_host": str(self.email_imap_host or ""),
+            "email_imap_port": int(self.email_imap_port or 993),
+            "email_smtp_host": str(self.email_smtp_host or ""),
+            "email_smtp_port": int(self.email_smtp_port or 587),
+            "email_address": str(self.email_address or ""),
+            "email_username": str(self.email_username or ""),
+            "email_allowed_senders": list(self.email_allowed_senders),
+            "email_maildir_path": str(self.email_maildir_path or ""),
+            "email_triage_enabled": bool(self.email_triage_enabled),
+            "federation_enabled": bool(self.federation_enabled),
+            "federation_instance_name": str(self.federation_instance_name or ""),
+            "federation_token": str(self.federation_token or ""),
+            "federation_max_per_hour": int(self.federation_max_per_hour or 6),
+            "federation_cooldown_seconds": int(self.federation_cooldown_seconds) if self.federation_cooldown_seconds is not None else 30,
+            "subagent_max_concurrent": int(self.subagent_max_concurrent or 2),
+            "subagent_max_steps": int(self.subagent_max_steps or 10),
             "providers": self.providers,
             "api_keys": self.api_keys,
         }
@@ -437,6 +506,15 @@ class Config:
                     "google_tts_api_key", "google_tts_api_key_2", "tts_voice", "tts_voice_mode",
                     "tts_speaking_rate", "tts_monthly_char_cap_per_key", "groq_api_key",
                     "telegram_bot_token", "telegram_chat_id",
+                    "life_partner_mode", "morning_briefing_enabled", "morning_briefing_time",
+                    "quiet_hours_start", "quiet_hours_end", "life_checkin_enabled", "life_checkin_min_hours",
+                    "connectors_enabled", "calendar_ics_paths", "calendar_ics_urls", "calendar_cli_cmd",
+                    "email_channel_enabled", "email_imap_host", "email_imap_port",
+                    "email_smtp_host", "email_smtp_port", "email_address", "email_username",
+                    "email_allowed_senders", "email_maildir_path", "email_triage_enabled",
+                    "federation_enabled", "federation_instance_name", "federation_token",
+                    "federation_max_per_hour", "federation_cooldown_seconds",
+                    "subagent_max_concurrent", "subagent_max_steps",
                 ):
                     if key in raw and raw[key] is not None:
                         val = raw[key]

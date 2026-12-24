@@ -1,0 +1,491 @@
+"""Sleep-active deterministic monitor engine (zero LLM calls on quiet ticks).
+
+Runs inside `world.step_once()` even while beings are sleeping:
+- `http`: service uptime, status code, latency, optional content-hash / price-change tracking
+- `calendar`: schedule conflict detection and upcoming meeting-prep alerts
+- `email_triage`: delegates to EmailChannel for bills/invoices and security/account alerts
+- `system_metric`: pure-stdlib disk / RAM / load-average health checks (no shell needed)
+
+Triage policy:
+- `severity == 'urgent'` -> inserts into `life_signals` AND wakes the sleeping being immediately
+- `severity in ('normal', 'info')` -> stores quietly in `life_signals` for the next wake or briefing
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import shutil
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from ..store import Store, utc_now
+from ..tools.connectors import (
+    _NoRedirectHandler,
+    _is_public_url,
+    detect_calendar_conflicts,
+    upcoming_meeting_prep,
+    wrap_untrusted_external,
+)
+
+if TYPE_CHECKING:
+    from ..core.world import World
+
+log = logging.getLogger("anima.monitors")
+
+VALID_MONITOR_KINDS = ("http", "calendar", "email_triage", "system_metric")
+
+
+def _parse_iso(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def _read_linux_mem_pct() -> float | None:
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.exists():
+        return None
+    try:
+        vals: dict[str, int] = {}
+        for ln in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+            if ":" not in ln:
+                continue
+            k, rest = ln.split(":", 1)
+            toks = rest.strip().split()
+            if toks and toks[0].isdigit():
+                vals[k.strip()] = int(toks[0])
+        total = vals.get("MemTotal", 0)
+        avail = vals.get("MemAvailable", vals.get("MemFree", 0))
+        if total > 0:
+            return round((1.0 - avail / total) * 100.0, 1)
+    except OSError:
+        return None
+    return None
+
+
+class MonitorEngine:
+    """Manage persistent watchers and triaged life signals."""
+
+    def __init__(self, world: "World") -> None:
+        self.world = world
+        self.store: Store = world.store
+
+    # ---- Life Signals ----
+
+    def record_signal(
+        self,
+        *,
+        being_id: str,
+        category: str,
+        severity: str,
+        title: str,
+        summary: str,
+        detail: dict[str, Any] | None = None,
+        dedup_key: str = "",
+        cooldown_minutes: int = 60,
+        wake_if_urgent: bool = True,
+    ) -> dict[str, Any]:
+        sev = str(severity or "normal").strip().lower()
+        if sev not in ("urgent", "normal", "info"):
+            sev = "normal"
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat(timespec="seconds")
+
+        if dedup_key:
+            cutoff = (now_dt - timedelta(minutes=max(1, int(cooldown_minutes)))).isoformat(timespec="seconds")
+            dup = self.store.query_one(
+                "SELECT id FROM life_signals WHERE being_id = ? AND dedup_key = ? AND created_at >= ? LIMIT 1",
+                (being_id, dedup_key, cutoff),
+            )
+            if dup:
+                return {"created": False, "deduped": True, "id": int(dup["id"]), "woke_being": False}
+
+        woke = False
+        with self.store.tx() as c:
+            cur = c.execute(
+                "INSERT INTO life_signals(being_id, category, severity, title, summary, detail, dedup_key, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    being_id,
+                    str(category or "info")[:40],
+                    sev,
+                    str(title or "")[:200],
+                    str(summary or "")[:2000],
+                    json.dumps(detail or {}, ensure_ascii=False),
+                    str(dedup_key or "")[:160],
+                    now,
+                ),
+            )
+            sig_id = int(cur.lastrowid)
+            if sev == "urgent" and wake_if_urgent:
+                c.execute(
+                    "UPDATE beings SET wake_requested_at = COALESCE(wake_requested_at, ?) WHERE id = ?",
+                    (now, being_id),
+                )
+                woke = True
+
+        self.store.log_event(
+            "life_signal",
+            {"id": sig_id, "category": category, "severity": sev, "title": title[:120], "woke_being": woke},
+            being_id=being_id,
+        )
+        self.world.publish(
+            "life_signal",
+            {"id": sig_id, "being_id": being_id, "category": category, "severity": sev, "title": title, "woke_being": woke},
+        )
+        return {"created": True, "deduped": False, "id": sig_id, "severity": sev, "woke_being": woke}
+
+    def unconsumed_signals(self, being_id: str, *, limit: int = 15) -> list[dict[str, Any]]:
+        rows = self.store.query(
+            "SELECT * FROM life_signals WHERE being_id = ? AND consumed_at IS NULL "
+            "ORDER BY CASE severity WHEN 'urgent' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, id ASC LIMIT ?",
+            (being_id, limit),
+        )
+        for r in rows:
+            try:
+                r["detail"] = json.loads(r.get("detail") or "{}")
+            except Exception:
+                r["detail"] = {}
+        return rows
+
+    def recent_signals(self, being_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self.store.query(
+            "SELECT * FROM life_signals WHERE being_id = ? ORDER BY id DESC LIMIT ?",
+            (being_id, limit),
+        )
+        for r in rows:
+            try:
+                r["detail"] = json.loads(r.get("detail") or "{}")
+            except Exception:
+                r["detail"] = {}
+        return rows
+
+    def mark_consumed(self, signal_ids: list[int], episode_id: int) -> None:
+        if not signal_ids:
+            return
+        now = utc_now()
+        placeholders = ",".join("?" for _ in signal_ids)
+        with self.store.tx() as c:
+            c.execute(
+                f"UPDATE life_signals SET consumed_at = ?, episode_id = ? WHERE id IN ({placeholders}) AND consumed_at IS NULL",
+                (now, int(episode_id), *signal_ids),
+            )
+
+    # ---- Monitor CRUD ----
+
+    def add_monitor(
+        self,
+        *,
+        being_id: str = "primary",
+        name: str,
+        kind: str,
+        config: dict[str, Any] | None = None,
+        interval_minutes: int = 15,
+        cooldown_minutes: int = 60,
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        k = str(kind or "").strip().lower()
+        if k not in VALID_MONITOR_KINDS:
+            raise ValueError(f"Monitor kind must be one of: {', '.join(VALID_MONITOR_KINDS)}")
+        clean_name = str(name or "").strip()[:80]
+        if not clean_name:
+            raise ValueError("Monitor name is required.")
+        cfg_obj = dict(config or {})
+        if k == "http":
+            url = str(cfg_obj.get("url") or "").strip()
+            if not url:
+                raise ValueError("HTTP monitor requires config.url.")
+            if not cfg_obj.get("allow_private"):
+                ok, reason = _is_public_url(url)
+                if not ok:
+                    raise ValueError(f"HTTP monitor URL blocked: {reason}")
+        interval = max(1, min(1440, int(interval_minutes or 15)))
+        cooldown = max(1, min(10080, int(cooldown_minutes or 60)))
+        now = utc_now()
+        with self.store.tx() as c:
+            c.execute(
+                "INSERT INTO monitors(being_id, name, kind, config, interval_minutes, cooldown_minutes, enabled, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(being_id, name) DO UPDATE SET "
+                "  kind = excluded.kind, config = excluded.config, interval_minutes = excluded.interval_minutes, "
+                "  cooldown_minutes = excluded.cooldown_minutes, enabled = excluded.enabled",
+                (being_id, clean_name, k, json.dumps(cfg_obj, ensure_ascii=False), interval, cooldown, 1 if enabled else 0, now),
+            )
+            row = c.execute("SELECT * FROM monitors WHERE being_id = ? AND name = ?", (being_id, clean_name)).fetchone()
+        return self._decode_monitor(dict(row))
+
+    def list_monitors(self, being_id: str | None = None) -> list[dict[str, Any]]:
+        if being_id:
+            rows = self.store.query("SELECT * FROM monitors WHERE being_id = ? ORDER BY id ASC", (being_id,))
+        else:
+            rows = self.store.query("SELECT * FROM monitors ORDER BY id ASC")
+        return [self._decode_monitor(r) for r in rows]
+
+    def toggle_monitor(self, monitor_id: int, enabled: bool) -> dict[str, Any] | None:
+        with self.store.tx() as c:
+            c.execute("UPDATE monitors SET enabled = ? WHERE id = ?", (1 if enabled else 0, int(monitor_id)))
+            row = c.execute("SELECT * FROM monitors WHERE id = ?", (int(monitor_id),)).fetchone()
+        return self._decode_monitor(dict(row)) if row else None
+
+    def remove_monitor(self, monitor_id: int, *, being_id: str | None = None) -> bool:
+        with self.store.tx() as c:
+            if being_id:
+                cur = c.execute("DELETE FROM monitors WHERE id = ? AND being_id = ?", (int(monitor_id), being_id))
+            else:
+                cur = c.execute("DELETE FROM monitors WHERE id = ?", (int(monitor_id),))
+            return cur.rowcount > 0
+
+    def _decode_monitor(self, row: dict[str, Any]) -> dict[str, Any]:
+        out = dict(row)
+        for field in ("config", "last_state"):
+            try:
+                out[field] = json.loads(out.get(field) or "{}")
+            except Exception:
+                out[field] = {}
+        out["enabled"] = bool(out.get("enabled"))
+        return out
+
+    # ---- Execution ----
+
+    def run_monitor(self, monitor: dict[str, Any], *, now_utc: datetime | None = None) -> dict[str, Any]:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        now = now_dt.isoformat(timespec="seconds")
+        mid = int(monitor["id"])
+        bid = str(monitor["being_id"])
+        kind = str(monitor["kind"])
+        cfg = monitor.get("config") or {}
+        prev_state = monitor.get("last_state") or {}
+        cooldown = int(monitor.get("cooldown_minutes") or 60)
+        new_state = dict(prev_state)
+        emitted: list[dict[str, Any]] = []
+
+        try:
+            if kind == "http":
+                emitted, new_state = self._check_http(bid, monitor["name"], cfg, prev_state, cooldown)
+            elif kind == "calendar":
+                emitted, new_state = self._check_calendar(bid, cfg, cooldown, now_dt)
+            elif kind == "email_triage":
+                res = self.world.email_channel.poll_once(being_id=bid, wake_async=False)
+                new_state = {"last_poll": res, "checked_at": now}
+            elif kind == "system_metric":
+                emitted, new_state = self._check_system_metric(bid, monitor["name"], cfg, cooldown)
+        except Exception as exc:
+            log.warning("Monitor #%s (%s) check error: %s", mid, monitor["name"], exc)
+            new_state["last_error"] = str(exc)[:240]
+
+        last_alert = now if any(s.get("created") for s in emitted) else monitor.get("last_alert_at")
+        with self.store.tx() as c:
+            c.execute(
+                "UPDATE monitors SET last_checked_at = ?, last_state = ?, last_alert_at = ? WHERE id = ?",
+                (now, json.dumps(new_state, ensure_ascii=False), last_alert, mid),
+            )
+        return {"monitor_id": mid, "name": monitor["name"], "kind": kind, "signals": emitted, "state": new_state}
+
+    def run_monitor_by_id(self, monitor_id: int) -> dict[str, Any]:
+        row = self.store.query_one("SELECT * FROM monitors WHERE id = ?", (int(monitor_id),))
+        if not row:
+            raise ValueError(f"Monitor #{monitor_id} not found.")
+        return self.run_monitor(self._decode_monitor(row))
+
+    def tick_due(self, *, now_utc: datetime | None = None) -> list[dict[str, Any]]:
+        now_dt = now_utc or datetime.now(timezone.utc)
+        rows = self.store.query("SELECT * FROM monitors WHERE enabled = 1 ORDER BY id ASC")
+        results: list[dict[str, Any]] = []
+        for raw in rows:
+            mon = self._decode_monitor(raw)
+            last_dt = _parse_iso(mon.get("last_checked_at"))
+            interval = timedelta(minutes=max(1, int(mon.get("interval_minutes") or 15)))
+            if last_dt is not None and (now_dt - last_dt) < interval:
+                continue
+            results.append(self.run_monitor(mon, now_utc=now_dt))
+        return results
+
+    def _check_http(
+        self,
+        being_id: str,
+        name: str,
+        cfg: dict[str, Any],
+        prev_state: dict[str, Any],
+        cooldown: int,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        url = str(cfg.get("url") or "").strip()
+        if not cfg.get("allow_private"):
+            ok, reason = _is_public_url(url)
+            if not ok:
+                return [], {"error": reason}
+        expected = int(cfg.get("expected_status") or 200)
+        must_contain = str(cfg.get("must_contain") or "")
+        track_change = bool(cfg.get("track_change", False))
+        urgent_on_down = bool(cfg.get("urgent_on_down", True))
+        urgent_on_change = bool(cfg.get("urgent_on_change", False))
+
+        opener = urllib.request.build_opener(_NoRedirectHandler)
+        req = urllib.request.Request(url, headers={"User-Agent": "Anima/1.0 Monitor"})
+        t0 = time.monotonic()
+        status = 0
+        body_text = ""
+        err_msg = ""
+        try:
+            with opener.open(req, timeout=15) as resp:
+                status = int(resp.status)
+                body_text = resp.read(250_000).decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            status = int(exc.code)
+            err_msg = str(exc)
+        except Exception as exc:
+            err_msg = str(exc)
+        ms = int((time.monotonic() - t0) * 1000)
+
+        emitted: list[dict[str, Any]] = []
+        content_hash = hashlib.sha256(body_text.encode("utf-8", errors="replace")).hexdigest()[:16] if body_text else ""
+        is_down = (status != expected) or bool(err_msg) or (must_contain and must_contain not in body_text)
+        new_state = {
+            "status": status,
+            "latency_ms": ms,
+            "content_hash": content_hash,
+            "down": is_down,
+            "error": err_msg[:200],
+        }
+        if is_down:
+            detail_msg = err_msg or (f"HTTP {status} (expected {expected})" if status != expected else f"Missing expected text '{must_contain}'")
+            sig = self.record_signal(
+                being_id=being_id,
+                category="metric_alert",
+                severity="urgent" if urgent_on_down else "normal",
+                title=f"Monitor '{name}' alert ({status or 'offline'})",
+                summary=wrap_untrusted_external(f"monitor:{name}", f"URL: {url}\nIssue: {detail_msg}\nLatency: {ms}ms"),
+                detail={"monitor": name, "url": url, "status": status, "latency_ms": ms},
+                dedup_key=f"http_down:{name}:{status}",
+                cooldown_minutes=cooldown,
+                wake_if_urgent=True,
+            )
+            emitted.append(sig)
+        elif track_change and prev_state.get("content_hash") and content_hash and prev_state["content_hash"] != content_hash:
+            sig = self.record_signal(
+                being_id=being_id,
+                category="metric_alert",
+                severity="urgent" if urgent_on_change else "normal",
+                title=f"Monitor '{name}' content changed",
+                summary=wrap_untrusted_external(f"monitor:{name}", f"URL: {url}\nContent hash changed ({prev_state['content_hash']} -> {content_hash})."),
+                detail={"monitor": name, "url": url, "old_hash": prev_state["content_hash"], "new_hash": content_hash},
+                dedup_key=f"http_chg:{name}:{content_hash}",
+                cooldown_minutes=cooldown,
+                wake_if_urgent=True,
+            )
+            emitted.append(sig)
+        return emitted, new_state
+
+    def _check_calendar(
+        self,
+        being_id: str,
+        cfg: dict[str, Any],
+        cooldown: int,
+        now_dt: datetime,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        if not self.world.config.connectors_enabled:
+            return [], {"skipped": "connectors_disabled"}
+        hours_ahead = int(cfg.get("hours_ahead") or 36)
+        prep_mins = int(cfg.get("meeting_prep_minutes") or 60)
+        urgent_prep_mins = int(cfg.get("urgent_prep_minutes") or 25)
+        events = self.world.connectors.fetch_calendar_events(hours_ahead=hours_ahead, now_utc=now_dt)
+        conflicts = detect_calendar_conflicts(events)
+        upcoming = upcoming_meeting_prep(events, now_utc=now_dt, within_minutes=prep_mins)
+
+        emitted: list[dict[str, Any]] = []
+        for conf in conflicts:
+            a, b = conf["event_a"], conf["event_b"]
+            dkey = f"cal_conflict:{a['start'][:16]}:{a['title'][:30]}:{b['title'][:30]}"
+            sig = self.record_signal(
+                being_id=being_id,
+                category="calendar_conflict",
+                severity="urgent",
+                title=f"Calendar conflict ({conf['overlap_minutes']}m overlap)",
+                summary=wrap_untrusted_external(
+                    "calendar",
+                    f"'{a['title']}' ({a['start'][:16]}..{a['end'][11:16]}) overlaps with "
+                    f"'{b['title']}' ({b['start'][:16]}..{b['end'][11:16]}) by {conf['overlap_minutes']} minutes.",
+                ),
+                detail=conf,
+                dedup_key=dkey,
+                cooldown_minutes=max(cooldown, 180),
+                wake_if_urgent=True,
+            )
+            emitted.append(sig)
+
+        for ev in upcoming:
+            sev = "urgent" if int(ev["minutes_until"]) <= urgent_prep_mins else "normal"
+            dkey = f"cal_prep:{ev['start'][:16]}:{ev['title'][:40]}"
+            att_str = f"\nAttendees: {', '.join(ev['attendees'][:6])}" if ev.get("attendees") else ""
+            loc_str = f"\nLocation: {ev['location']}" if ev.get("location") else ""
+            desc_str = f"\nNotes: {ev['description'][:260]}" if ev.get("description") else ""
+            sig = self.record_signal(
+                being_id=being_id,
+                category="meeting_prep",
+                severity=sev,
+                title=f"Upcoming in {ev['minutes_until']}m: {ev['title'][:100]}",
+                summary=wrap_untrusted_external("calendar", f"Starts at {ev['start'][:16]} ({ev['minutes_until']}m left).{loc_str}{att_str}{desc_str}"),
+                detail=ev,
+                dedup_key=dkey,
+                cooldown_minutes=max(cooldown, 90),
+                wake_if_urgent=True,
+            )
+            emitted.append(sig)
+
+        return emitted, {"events_seen": len(events), "conflicts": len(conflicts), "upcoming": len(upcoming)}
+
+    def _check_system_metric(
+        self,
+        being_id: str,
+        name: str,
+        cfg: dict[str, Any],
+        cooldown: int,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        disk_warn = float(cfg.get("disk_pct_warn") or 90.0)
+        mem_warn = float(cfg.get("mem_pct_warn") or 90.0)
+        load_warn = float(cfg.get("load_warn") or 0.0)
+        disk_path = str(cfg.get("path") or self.world.config.home)
+        usage = shutil.disk_usage(disk_path)
+        disk_pct = round((usage.used / max(1, usage.total)) * 100.0, 1)
+        mem_pct = _read_linux_mem_pct()
+        load_1m = None
+        if hasattr(os, "getloadavg"):
+            try:
+                load_1m = round(os.getloadavg()[0], 2)
+            except OSError:
+                load_1m = None
+
+        issues: list[str] = []
+        if disk_pct >= disk_warn:
+            issues.append(f"Disk usage {disk_pct}% >= {disk_warn}% on {disk_path}")
+        if mem_pct is not None and mem_pct >= mem_warn:
+            issues.append(f"RAM usage {mem_pct}% >= {mem_warn}%")
+        if load_warn > 0 and load_1m is not None and load_1m >= load_warn:
+            issues.append(f"CPU load {load_1m} >= {load_warn}")
+
+        emitted: list[dict[str, Any]] = []
+        state = {"disk_pct": disk_pct, "mem_pct": mem_pct, "load_1m": load_1m, "issues": issues}
+        if issues:
+            sig = self.record_signal(
+                being_id=being_id,
+                category="metric_alert",
+                severity="urgent",
+                title=f"System health alert ({name})",
+                summary="; ".join(issues),
+                detail=state,
+                dedup_key=f"sys_metric:{name}:{'|'.join(i.split()[0] for i in issues)}",
+                cooldown_minutes=cooldown,
+                wake_if_urgent=True,
+            )
+            emitted.append(sig)
+        return emitted, state

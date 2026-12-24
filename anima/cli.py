@@ -568,6 +568,131 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         w.close()
 
 
+def cmd_skills(args: argparse.Namespace) -> int:
+    from .tools.skills import SkillManager
+
+    world = _world(args)
+    try:
+        b = world.get_being(args.being)
+        bid = b["id"] if b else args.being
+        sm = SkillManager(world.config.rooms_dir, bid)
+        items = sm.list_skills(include_archived=bool(args.all))
+        if not items:
+            print("No saved skills yet.")
+            return 0
+        for s in items:
+            print(f"- {s['slug']} [{s['status']}] — {s['name']}: {s['summary']} (triggers: {', '.join(s['triggers']) or '-'})")
+        return 0
+    finally:
+        world.close()
+
+
+def cmd_peer(args: argparse.Namespace) -> int:
+    world = _world(args)
+    try:
+        if args.action == "list":
+            peers = world.federation.list_peers()
+            if not peers:
+                print("No federation peers configured.")
+                return 0
+            for p in peers:
+                print(f"- {p['name']} -> {p['url']} ({'on' if p['enabled'] else 'off'}, last seen: {p.get('last_seen_at') or 'never'})")
+            return 0
+        if args.action == "add":
+            if not args.name or not args.url:
+                print("Provide --name and --url.")
+                return 2
+            p = world.federation.add_peer(name=args.name, url=args.url, token_env=args.token_env)
+            print(f"Added peer '{p['name']}' -> {p['url']}")
+            return 0
+        if args.action == "remove":
+            if not args.name:
+                print("Provide --name.")
+                return 2
+            ok = world.federation.remove_peer(args.name)
+            print("Removed." if ok else "Peer not found.")
+            return 0 if ok else 1
+        if args.action == "ping":
+            if not args.name:
+                print("Provide --name.")
+                return 2
+            res = world.federation.ping_peer(args.name)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok") else 1
+        return 2
+    finally:
+        world.close()
+
+
+def cmd_monitor(args: argparse.Namespace) -> int:
+    world = _world(args)
+    try:
+        b = world.get_being(args.being)
+        bid = b["id"] if b else args.being
+        if args.action == "list":
+            mons = world.monitors.list_monitors(bid)
+            if not mons:
+                print("No monitors configured.")
+                return 0
+            for m in mons:
+                print(f"- #{m['id']} [{m['kind']}] {m['name']} ({'on' if m['enabled'] else 'off'}, every {m['interval_minutes']}m, last: {m.get('last_checked_at') or 'never'})")
+            return 0
+        if args.action == "signals":
+            sigs = world.monitors.recent_signals(bid, limit=20)
+            if not sigs:
+                print("No life signals yet.")
+                return 0
+            for s in sigs:
+                state = "consumed" if s.get("consumed_at") else "pending"
+                print(f"- #{s['id']} [{s['severity']}/{s['category']}] ({state}) {s['title']}: {s['summary'][:140]}")
+            return 0
+        if args.action == "tick":
+            res = world.monitors.tick_due()
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        return 2
+    finally:
+        world.close()
+
+
+def cmd_approvals(args: argparse.Namespace) -> int:
+    world = _world(args)
+    try:
+        if args.action == "list":
+            items = world.approvals.list(status=None if args.all else "pending", limit=20)
+            if not items:
+                print("No approvals found.")
+                return 0
+            for a in items:
+                print(f"- #{a['id']} [{a['status']}] ({a['action_type']}) {a['summary']}")
+            return 0
+        if args.action in ("approve", "reject"):
+            if not args.id:
+                print("Provide approval ID.")
+                return 2
+            res = world.approvals.decide(int(args.id), approve=(args.action == "approve"), decided_by="cli")
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok") else 1
+        return 2
+    finally:
+        world.close()
+
+
+def cmd_briefing(args: argparse.Namespace) -> int:
+    world = _world(args)
+    try:
+        b = world.get_being(args.being)
+        bid = b["id"] if b else args.being
+        res = world.proactive.trigger_briefing(bid, wake_now=True)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        if args.wake:
+            ep = world.wake_being(bid, "briefing")
+            print(f"Briefing episode done: {ep.get('summary', '')}")
+        return 0
+    finally:
+        world.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="anima", description="Anima — a clean home for autonomous digital beings")
     p.add_argument("--home", help="Path to Anima home directory (default: ANIMA_HOME or OS app data dir)")
@@ -690,6 +815,34 @@ def build_parser() -> argparse.ArgumentParser:
     s_doc = sub.add_parser("doctor", help="Check home health and optionally test live model")
     s_doc.add_argument("--live", action="store_true", help="Send a live ping to the configured model")
     s_doc.set_defaults(func=cmd_doctor)
+
+    s_sk = sub.add_parser("skills", help="List saved playbooks in room/skills/")
+    s_sk.add_argument("--being", default="primary", help="Being ID or name")
+    s_sk.add_argument("--all", action="store_true", help="Include archived skills")
+    s_sk.set_defaults(func=cmd_skills)
+
+    s_peer = sub.add_parser("peer", help="Manage federated Tailscale Anima peers (Mica <-> Tess)")
+    s_peer.add_argument("action", choices=["list", "add", "remove", "ping"], help="Peer action")
+    s_peer.add_argument("--name", help="Peer name (e.g. 'tess')")
+    s_peer.add_argument("--url", help="Peer base URL (e.g. http://100.x.y.z:8420)")
+    s_peer.add_argument("--token-env", default="FEDERATION_TOKEN", help="Env var holding shared federation token")
+    s_peer.set_defaults(func=cmd_peer)
+
+    s_mon = sub.add_parser("monitor", help="Inspect sleep-active monitors and life signals")
+    s_mon.add_argument("action", choices=["list", "signals", "tick"], help="Monitor action")
+    s_mon.add_argument("--being", default="primary", help="Being ID or name")
+    s_mon.set_defaults(func=cmd_monitor)
+
+    s_app = sub.add_parser("approvals", help="Inspect or decide Human-in-the-Loop approval requests")
+    s_app.add_argument("action", choices=["list", "approve", "reject"], help="Approval action")
+    s_app.add_argument("id", nargs="?", type=int, help="Approval ID (for approve/reject)")
+    s_app.add_argument("--all", action="store_true", help="Show decided approvals too")
+    s_app.set_defaults(func=cmd_approvals)
+
+    s_br = sub.add_parser("briefing", help="Compile and queue a morning briefing now")
+    s_br.add_argument("--being", default="primary", help="Being ID or name")
+    s_br.add_argument("--wake", action="store_true", help="Run the briefing wake episode synchronously")
+    s_br.set_defaults(func=cmd_briefing)
 
     return p
 

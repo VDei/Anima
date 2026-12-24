@@ -31,6 +31,11 @@ class ToolContext:
     feeds: FeedManager | None = None
     computer: ComputerController | None = None
     browser: BrowserManager | None = None
+    connectors: Any = None
+    monitors: Any = None
+    approvals: Any = None
+    subagents: Any = None
+    federation: Any = None
     creator_sent_voice: bool = False
     on_event: Callable[[str, dict[str, Any]], None] | None = None
     sleep_requested: dict[str, Any] | None = None
@@ -363,6 +368,97 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         ),
     },
     {
+        "name": "skill",
+        "description": (
+            "Save, search, read, list, or archive reusable personal playbooks/recipes in `room/skills/`. "
+            "Active skills are surfaced automatically in future wakes ONLY when relevant to the conversation or triggers."
+        ),
+        "parameters": _schema(
+            {
+                "action": {"type": "string", "enum": ["save", "list", "read", "search", "archive"], "description": "Action to perform."},
+                "slug": {"type": "string", "description": "Short filename slug (e.g. 'vps-health-check') for save/read/archive."},
+                "name": {"type": "string", "description": "Human-friendly skill title (for save)."},
+                "summary": {"type": "string", "description": "One-sentence summary of when/why to use this skill (for save)."},
+                "triggers": {"type": "array", "items": {"type": "string"}, "description": "Keywords/triggers that should surface this skill."},
+                "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional tags."},
+                "content": {"type": "string", "description": "Markdown step-by-step instructions (for save)."},
+                "query": {"type": "string", "description": "Search query (for search)."},
+            },
+            required=["action"],
+        ),
+    },
+    {
+        "name": "message_peer",
+        "description": "Send a message to a federated remote Anima instance over Tailscale (e.g. Mica <-> Tess). Rate-limited to prevent loops.",
+        "parameters": _schema(
+            {
+                "peer": {"type": "string", "description": "Configured peer name (e.g. 'tess' or 'mica')."},
+                "text": {"type": "string", "description": "Your message to the remote peer."},
+                "topic": {"type": "string", "description": "Optional short topic label."},
+                "to_being": {"type": "string", "description": "Target being on the remote instance (default 'primary')."},
+            },
+            required=["peer", "text"],
+        ),
+    },
+    {
+        "name": "connectors",
+        "description": "Creator-gated read-only external connectors: check calendar schedule, detect schedule conflicts, prepare for upcoming meetings, or inspect read-only email triage/bills.",
+        "parameters": _schema(
+            {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "calendar_today", "calendar_upcoming", "calendar_conflicts", "meeting_prep", "email_inbox", "email_bills"],
+                    "description": "Read-only connector query.",
+                },
+                "hours_ahead": {"type": "integer", "description": "Hours ahead for calendar_upcoming (default 48)."},
+                "within_minutes": {"type": "integer", "description": "Window in minutes for meeting_prep (default 120)."},
+            },
+            required=["action"],
+        ),
+    },
+    {
+        "name": "monitor",
+        "description": "Manage sleep-active background monitors (http service/price watch, calendar conflict watch, email bill/account triage, system disk/RAM metrics) and inspect pending life signals.",
+        "parameters": _schema(
+            {
+                "action": {"type": "string", "enum": ["list", "add", "remove", "check_now", "signals"], "description": "Action to perform."},
+                "name": {"type": "string", "description": "Monitor name (for add)."},
+                "kind": {"type": "string", "enum": ["http", "calendar", "email_triage", "system_metric"], "description": "Monitor kind (for add)."},
+                "config": {"type": "object", "description": "Kind-specific config JSON (e.g. {url, track_change} for http)."},
+                "interval_minutes": {"type": "integer", "description": "Check interval in minutes (default 15)."},
+                "cooldown_minutes": {"type": "integer", "description": "Alert dedup cooldown in minutes (default 60)."},
+                "monitor_id": {"type": "integer", "description": "Monitor ID (for remove/check_now)."},
+            },
+            required=["action"],
+        ),
+    },
+    {
+        "name": "background_task",
+        "description": "Spawn or inspect a bounded read-only background subagent (research or verification) that runs asynchronously using your background model.",
+        "parameters": _schema(
+            {
+                "action": {"type": "string", "enum": ["start", "status", "list", "cancel"], "description": "Action to perform."},
+                "goal": {"type": "string", "description": "Clear read-only research or verification goal (for start)."},
+                "mode": {"type": "string", "enum": ["research", "check"], "description": "Task mode (default 'research')."},
+                "notify_when_done": {"type": "boolean", "description": "If true, wake you immediately when the subagent finishes."},
+                "task_id": {"type": "integer", "description": "Task ID (for status/cancel)."},
+            },
+            required=["action"],
+        ),
+    },
+    {
+        "name": "request_approval",
+        "description": "Queue a sensitive external action (such as sending an email via SMTP or executing an external side-effect) for explicit creator human-in-the-loop approval via Telegram or Web UI.",
+        "parameters": _schema(
+            {
+                "action_type": {"type": "string", "enum": ["send_email", "external_action", "run_task", "other"], "description": "Category of action."},
+                "summary": {"type": "string", "description": "Clear, honest explanation of what you want to do and why."},
+                "payload": {"type": "object", "description": "Structured parameters (for send_email: {to, subject, body})."},
+            },
+            required=["action_type", "summary"],
+        ),
+    },
+    {
         "name": "inspect_output",
         "description": "Search or read slices of large tool outputs (web pages, shell commands, feeds) that were automatically offloaded to SQLite FTS5 to keep your context lean.",
         "parameters": _schema(
@@ -385,6 +481,8 @@ def available_tools(config: Any) -> list[dict[str, Any]]:
     cu_mode = str(getattr(config, "computer_use_mode", "ask") or "ask").lower()
     has_bridge = bool(config.get_browser_bridge_url()) if hasattr(config, "get_browser_bridge_url") else False
     browser_on = web_on and (has_bridge or playwright_available())
+    conn_on = bool(getattr(config, "connectors_enabled", False))
+    fed_on = bool(getattr(config, "federation_enabled", False))
     out: list[dict[str, Any]] = []
     for t in TOOL_SCHEMAS:
         if t["name"] in ("web_search", "read_page", "feeds") and not web_on:
@@ -394,6 +492,10 @@ def available_tools(config: Any) -> list[dict[str, Any]]:
         if t["name"] in ("run_shell", "self_code") and not server_on:
             continue
         if t["name"] == "computer_use" and cu_mode == "off":
+            continue
+        if t["name"] == "connectors" and not conn_on:
+            continue
+        if t["name"] == "message_peer" and not fed_on:
             continue
         out.append(t)
     return out
@@ -1023,6 +1125,190 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     secret=t_key,
                 )
             return f"Unknown inspect_output action '{act}'."
+
+        if name == "skill":
+            from .skills import SkillManager
+
+            sm = SkillManager(ctx.rooms_dir, ctx.being_id)
+            act = str(args.get("action") or "list").strip().lower()
+            if act == "list":
+                items = sm.list_skills()
+                if not items:
+                    return "No saved playbooks in room/skills/ yet."
+                return "\n".join(
+                    f"- `{s['slug']}` — **{s['name']}**: {s['summary']} (triggers: {', '.join(s['triggers']) or '-'})"
+                    for s in items
+                )
+            if act == "save":
+                res = sm.save_skill(
+                    str(args.get("slug") or ""),
+                    name=str(args.get("name") or ""),
+                    content=str(args.get("content") or ""),
+                    summary=str(args.get("summary") or ""),
+                    triggers=args.get("triggers"),
+                    tags=args.get("tags"),
+                )
+                return f"Saved skill `{res['slug']}` to `{res['path']}` (triggers: {', '.join(res['triggers']) or 'none'})."
+            if act == "read":
+                sk = sm.read_skill(str(args.get("slug") or ""))
+                return f"# {sk['name']} (`{sk['slug']}`)\nSummary: {sk['summary']}\nTriggers: {', '.join(sk['triggers'])}\n\n{sk['content']}"
+            if act == "search":
+                hits = sm.find_relevant(str(args.get("query") or ""), limit=5, min_score=0.08)
+                if not hits:
+                    return "No matching skills found."
+                return "\n".join(f"- `{s['slug']}` ({s['relevance']:.2f}) — **{s['name']}**: {s['summary']}" for s in hits)
+            if act == "archive":
+                res = sm.archive_skill(str(args.get("slug") or ""))
+                return f"Archived skill `{res['slug']}` (previous version preserved in .versions/)."
+            return f"Unknown skill action '{act}'."
+
+        if name == "message_peer":
+            if ctx.federation is None:
+                return "Federation hub is not available."
+            res = ctx.federation.send_to_peer(
+                from_being_id=ctx.being_id,
+                peer_name=str(args.get("peer") or ""),
+                text=str(args.get("text") or ""),
+                topic=str(args.get("topic") or ""),
+                to_being=str(args.get("to_being") or "primary"),
+            )
+            if not res.get("ok"):
+                return f"Could not send peer message: {res.get('error')}"
+            return f"Delivered peer message to '{res['peer']}'."
+
+        if name == "connectors":
+            if ctx.connectors is None:
+                return "Connectors are not initialized."
+            act = str(args.get("action") or "status").strip().lower()
+            if act == "status":
+                return json.dumps(ctx.connectors.status(), ensure_ascii=False, indent=2)
+            if act in ("calendar_today", "calendar_upcoming", "calendar_conflicts", "meeting_prep"):
+                hours = 24 if act == "calendar_today" else int(args.get("hours_ahead") or 48)
+                cal = ctx.connectors.format_calendar_summary(hours_ahead=hours)
+                if act == "calendar_conflicts":
+                    if not cal["conflicts"]:
+                        return "No overlapping calendar conflicts detected."
+                    return cal["notice"] + "\n" + cal["untrusted_text"]
+                if act == "meeting_prep":
+                    from .connectors import upcoming_meeting_prep, wrap_untrusted_external
+
+                    w_mins = int(args.get("within_minutes") or 120)
+                    evs = ctx.connectors.fetch_calendar_events(hours_ahead=max(3, w_mins // 60 + 2))
+                    preps = upcoming_meeting_prep(evs, within_minutes=w_mins)
+                    if not preps:
+                        return f"No upcoming meetings within the next {w_mins} minutes."
+                    lines = [
+                        f"- In {p['minutes_until']}m ({p['start'][:16]}): {p['title']}"
+                        + (f" @ {p['location']}" if p.get("location") else "")
+                        + (f" | Attendees: {', '.join(p['attendees'][:6])}" if p.get("attendees") else "")
+                        + (f"\n  Notes: {p['description'][:260]}" if p.get("description") else "")
+                        for p in preps
+                    ]
+                    return cal["notice"] + "\n" + wrap_untrusted_external("meeting_prep", "\n".join(lines))
+                return cal["notice"] + "\n" + cal["untrusted_text"]
+            if act in ("email_inbox", "email_bills"):
+                if not getattr(ctx.config, "connectors_enabled", False):
+                    return "Read-only connectors are disabled by your creator."
+                world_email = getattr(ctx.monitors, "world", None)
+                em_chan = getattr(world_email, "email_channel", None) if world_email is not None else None
+                if em_chan is None:
+                    return "Email channel is not configured."
+                from .connectors import wrap_untrusted_external
+
+                items = em_chan.read_recent_summaries(limit=15)
+                if act == "email_bills":
+                    items = [x for x in items if (x.get("triage") or {}).get("category") in ("bill_invoice", "account_update")]
+                if not items:
+                    return "No matching emails found."
+                lines = [
+                    f"- [{x['triage']['severity']}/{x['triage']['category']}] {x['subject']} | From: {x['from']} | {x['snippet'][:180]}"
+                    for x in items[:12]
+                ]
+                return wrap_untrusted_external(act, "\n".join(lines))
+            return f"Unknown connectors action '{act}'."
+
+        if name == "monitor":
+            if ctx.monitors is None:
+                return "Monitor engine is not available."
+            act = str(args.get("action") or "list").strip().lower()
+            if act == "list":
+                mons = ctx.monitors.list_monitors(ctx.being_id)
+                if not mons:
+                    return "No background monitors configured."
+                return "\n".join(
+                    f"- #{m['id']} [{m['kind']}] **{m['name']}** ({'on' if m['enabled'] else 'off'}, every {m['interval_minutes']}m, last: {m.get('last_checked_at') or 'never'})"
+                    for m in mons
+                )
+            if act == "add":
+                m = ctx.monitors.add_monitor(
+                    being_id=ctx.being_id,
+                    name=str(args.get("name") or ""),
+                    kind=str(args.get("kind") or ""),
+                    config=args.get("config") if isinstance(args.get("config"), dict) else {},
+                    interval_minutes=int(args.get("interval_minutes") or 15),
+                    cooldown_minutes=int(args.get("cooldown_minutes") or 60),
+                )
+                return f"Added monitor #{m['id']} '{m['name']}' ({m['kind']}, every {m['interval_minutes']}m)."
+            if act == "remove":
+                ok = ctx.monitors.remove_monitor(int(args.get("monitor_id") or 0), being_id=ctx.being_id)
+                return "Monitor removed." if ok else "Monitor not found."
+            if act == "check_now":
+                res = ctx.monitors.run_monitor_by_id(int(args.get("monitor_id") or 0))
+                return json.dumps(res, ensure_ascii=False, indent=2)
+            if act == "signals":
+                sigs = ctx.monitors.recent_signals(ctx.being_id, limit=12)
+                if not sigs:
+                    return "No life signals recorded yet."
+                return "\n".join(
+                    f"- #{s['id']} [{s['severity']}/{s['category']}] {s['title']} ({s['created_at'][:16]}): {s['summary'][:160]}"
+                    for s in sigs
+                )
+            return f"Unknown monitor action '{act}'."
+
+        if name == "background_task":
+            if ctx.subagents is None:
+                return "Background subagent runner is not available."
+            act = str(args.get("action") or "list").strip().lower()
+            if act == "start":
+                res = ctx.subagents.start(
+                    being_id=ctx.being_id,
+                    goal=str(args.get("goal") or ""),
+                    mode=str(args.get("mode") or "research"),
+                    parent_episode_id=ctx.episode_id,
+                    notify_when_done=bool(args.get("notify_when_done", False)),
+                    run_async=True,
+                )
+                return json.dumps(res, ensure_ascii=False)
+            if act == "list":
+                tasks = ctx.subagents.list_tasks(ctx.being_id, limit=10)
+                if not tasks:
+                    return "No background tasks yet."
+                return "\n".join(
+                    f"- #{t['id']} [{t['status']}] ({t['steps']}/{t['max_steps']} steps) {t['goal'][:100]}"
+                    + (f" — {t['result_summary'][:140]}" if t.get("result_summary") else "")
+                    for t in tasks
+                )
+            if act == "status":
+                t = ctx.subagents.get_task(int(args.get("task_id") or 0))
+                return json.dumps(t, ensure_ascii=False, indent=2) if t else "Task not found."
+            if act == "cancel":
+                return json.dumps(ctx.subagents.cancel(int(args.get("task_id") or 0)), ensure_ascii=False)
+            return f"Unknown background_task action '{act}'."
+
+        if name == "request_approval":
+            if ctx.approvals is None:
+                return "Approval queue is not available."
+            item = ctx.approvals.create(
+                being_id=ctx.being_id,
+                action_type=str(args.get("action_type") or "external_action"),
+                summary=str(args.get("summary") or ""),
+                payload=args.get("payload") if isinstance(args.get("payload"), dict) else {},
+                episode_id=ctx.episode_id,
+            )
+            return (
+                f"Queued human-in-the-loop approval #{item['id']} ({item['action_type']}): {item['summary']}. "
+                "Wait for your creator to approve via Telegram (`/approve " + str(item["id"]) + "`) or Web UI."
+            )
 
         if name == "sleep":
             summary = str(args.get("summary") or "Finished waking.").strip()[:1000]

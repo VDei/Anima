@@ -1,0 +1,339 @@
+"""Proactive Life Partner Engine: morning briefings, diary-based life check-ins, and Human-in-the-Loop approvals."""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING, Any
+
+from ..store import Store, utc_now
+
+if TYPE_CHECKING:
+    from ..core.world import World
+
+log = logging.getLogger("anima.proactive")
+
+
+class ApprovalQueue:
+    """Universal Human-in-the-Loop approval queue for sensitive external actions."""
+
+    def __init__(self, world: "World") -> None:
+        self.world = world
+        self.store: Store = world.store
+
+    def create(
+        self,
+        *,
+        being_id: str,
+        action_type: str,
+        summary: str,
+        payload: dict[str, Any] | None = None,
+        episode_id: int | None = None,
+    ) -> dict[str, Any]:
+        atype = str(action_type or "external_action").strip()[:40]
+        summ = str(summary or "").strip()[:500]
+        if not summ:
+            raise ValueError("Approval summary is required.")
+        now = utc_now()
+        with self.store.tx() as c:
+            cur = c.execute(
+                "INSERT INTO pending_approvals(being_id, episode_id, action_type, summary, payload, status, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+                (being_id, episode_id, atype, summ, json.dumps(payload or {}, ensure_ascii=False), now),
+            )
+            aid = int(cur.lastrowid)
+        item = {
+            "id": aid,
+            "being_id": being_id,
+            "episode_id": episode_id,
+            "action_type": atype,
+            "summary": summ,
+            "payload": payload or {},
+            "status": "pending",
+            "created_at": now,
+        }
+        self.store.log_event("approval_requested", {"id": aid, "action_type": atype, "summary": summ[:160]}, being_id=being_id)
+        self.world.publish("approval_requested", item)
+        return item
+
+    def list(self, *, being_id: str | None = None, status: str | None = None, limit: int = 25) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if being_id:
+            clauses.append("being_id = ?")
+            params.append(being_id)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(limit)
+        rows = self.store.query(f"SELECT * FROM pending_approvals {where} ORDER BY id DESC LIMIT ?", tuple(params))
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            try:
+                item["payload"] = json.loads(item.get("payload") or "{}")
+            except Exception:
+                item["payload"] = {}
+            out.append(item)
+        return out
+
+    def get(self, approval_id: int) -> dict[str, Any] | None:
+        row = self.store.query_one("SELECT * FROM pending_approvals WHERE id = ?", (int(approval_id),))
+        if not row:
+            return None
+        item = dict(row)
+        try:
+            item["payload"] = json.loads(item.get("payload") or "{}")
+        except Exception:
+            item["payload"] = {}
+        return item
+
+    def decide(
+        self,
+        approval_id: int,
+        *,
+        approve: bool,
+        decided_by: str = "creator",
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Atomically approve or reject a pending request (prevents double-execution)."""
+        now = utc_now()
+        target_status = "approved" if approve else "rejected"
+        with self.store.tx() as c:
+            cur = c.execute(
+                "UPDATE pending_approvals SET status = ?, decided_at = ?, decided_by = ? "
+                "WHERE id = ? AND status = 'pending'",
+                (target_status, now, decided_by, int(approval_id)),
+            )
+            if cur.rowcount == 0:
+                existing = c.execute("SELECT status FROM pending_approvals WHERE id = ?", (int(approval_id),)).fetchone()
+                if not existing:
+                    return {"ok": False, "error": f"Approval #{approval_id} not found."}
+                return {"ok": False, "error": f"Approval #{approval_id} is already '{existing['status']}'."}
+            row = c.execute("SELECT * FROM pending_approvals WHERE id = ?", (int(approval_id),)).fetchone()
+
+        item = dict(row)
+        try:
+            payload = json.loads(item.get("payload") or "{}")
+        except Exception:
+            payload = {}
+        bid = str(item["being_id"])
+        final_status = target_status
+        result_text = note.strip()
+
+        if approve and item["action_type"] == "send_email":
+            try:
+                res = self.world.email_channel.send_approved_email(
+                    to_addr=str(payload.get("to") or ""),
+                    subject=str(payload.get("subject") or ""),
+                    body=str(payload.get("body") or ""),
+                )
+                final_status = "executed"
+                result_text = f"Email sent to {res['to']} ({res['subject']})."
+            except Exception as exc:
+                final_status = "failed"
+                result_text = f"Email send failed: {exc}"
+            with self.store.tx() as c:
+                c.execute(
+                    "UPDATE pending_approvals SET status = ?, result = ? WHERE id = ?",
+                    (final_status, result_text[:600], int(approval_id)),
+                )
+        elif result_text:
+            with self.store.tx() as c:
+                c.execute("UPDATE pending_approvals SET result = ? WHERE id = ?", (result_text[:600], int(approval_id)))
+
+        self.store.log_event(
+            "approval_decided",
+            {"id": int(approval_id), "status": final_status, "decided_by": decided_by},
+            being_id=bid,
+        )
+        self.world.publish(
+            "approval_decided",
+            {"id": int(approval_id), "being_id": bid, "status": final_status, "result": result_text},
+        )
+        # Notify the being via urgent life signal so she sees the creator's decision
+        self.world.monitors.record_signal(
+            being_id=bid,
+            category="approval_decision",
+            severity="urgent" if approve else "normal",
+            title=f"Creator {final_status} approval #{approval_id}: {item['summary'][:100]}",
+            summary=f"Action type: {item['action_type']}\nStatus: {final_status}\n{result_text}".strip(),
+            detail={"approval_id": int(approval_id), "status": final_status, "action_type": item["action_type"]},
+            dedup_key=f"approval_dec:{approval_id}",
+            cooldown_minutes=60,
+            wake_if_urgent=approve,
+        )
+        return {"ok": True, "id": int(approval_id), "status": final_status, "result": result_text, "summary": item["summary"]}
+
+
+def _parse_hhmm(raw: str) -> tuple[int, int]:
+    try:
+        h_s, m_s = str(raw or "08:30").strip().split(":", 1)
+        return max(0, min(23, int(h_s))), max(0, min(59, int(m_s)))
+    except Exception:
+        return 8, 30
+
+
+class ProactiveLifeEngine:
+    """Coordinate morning briefings and warm diary/context-based life check-ins."""
+
+    def __init__(self, world: "World") -> None:
+        self.world = world
+        self.store: Store = world.store
+
+    def trigger_briefing(
+        self,
+        being_id: str = "primary",
+        *,
+        now_local: datetime | None = None,
+        wake_now: bool = True,
+    ) -> dict[str, Any]:
+        """Compile a grounded morning briefing bundle (calendar, conflicts, bills, signals, diary threads) and queue a wake."""
+        now_l = now_local or datetime.now()
+        now_utc = now_l.astimezone(timezone.utc) if now_l.tzinfo else datetime.now(timezone.utc)
+        today_str = now_l.strftime("%Y-%m-%d")
+
+        sections: list[str] = [f"Morning Briefing Context ({today_str}, {now_l.strftime('%H:%M')} local):"]
+
+        # 1. Read-only Calendar (today + conflicts + imminent prep) if creator enabled connectors
+        cal_events_count = 0
+        cal_conflicts_count = 0
+        if self.world.config.connectors_enabled:
+            try:
+                cal = self.world.connectors.format_calendar_summary(hours_ahead=24, now_utc=now_utc)
+                cal_events_count = len(cal["events"])
+                cal_conflicts_count = len(cal["conflicts"])
+                sections.append("Calendar (next 24h):\n" + cal["untrusted_text"])
+            except Exception as exc:
+                sections.append(f"Calendar: unavailable ({exc})")
+
+        # 2. Recent bills / account alerts from email triage or monitor signals
+        pending_sigs = self.world.monitors.unconsumed_signals(being_id, limit=12)
+        if pending_sigs:
+            sig_lines = [f"- [{s['severity']}/{s['category']}] {s['title']}: {s['summary'][:200]}" for s in pending_sigs]
+            sections.append("Pending Life Signals & Alerts:\n" + "\n".join(sig_lines))
+
+        # 3. Active focus threads & recent personal diary notes
+        being = self.world.get_being(being_id)
+        if being:
+            threads = list((being.get("state") or {}).get("focus_threads") or [])
+            if threads:
+                sections.append("Active Focus Threads:\n" + "\n".join(f"- {t}" for t in threads[:5]))
+        recent_notes = self.store.query(
+            "SELECT title, updated_at FROM notes WHERE being_id = ? ORDER BY updated_at DESC LIMIT 4",
+            (being_id,),
+        )
+        if recent_notes:
+            sections.append(
+                "Recent Diary / Notes:\n"
+                + "\n".join(f"- {n['title']} (updated {str(n['updated_at'])[:10]})" for n in recent_notes)
+            )
+
+        bundle = "\n\n".join(sections)
+        self.store.kv_set(f"last_briefing_day:{being_id}", today_str)
+        self.store.kv_set(f"last_briefing_at:{being_id}", now_utc.isoformat(timespec="seconds"))
+        sig = self.world.monitors.record_signal(
+            being_id=being_id,
+            category="briefing",
+            severity="urgent" if wake_now else "normal",
+            title=f"Morning Briefing ({today_str})",
+            summary=bundle[:1900],
+            detail={"day": today_str, "calendar_events": cal_events_count, "calendar_conflicts": cal_conflicts_count},
+            dedup_key=f"briefing:{today_str}",
+            cooldown_minutes=720,
+            wake_if_urgent=wake_now,
+        )
+        return {"ok": True, "day": today_str, "signal": sig, "calendar_events": cal_events_count, "calendar_conflicts": cal_conflicts_count}
+
+    def tick_due(self, *, now_local: datetime | None = None) -> dict[str, Any]:
+        """Evaluate scheduled morning briefings and gentle life check-ins for all sleeping beings."""
+        now_l = now_local or datetime.now()
+        today_str = now_l.strftime("%Y-%m-%d")
+        briefings_fired: list[str] = []
+        checkins_fired: list[str] = []
+
+        beings = self.store.query("SELECT id, status, state FROM beings WHERE status = 'sleeping'")
+        for row in beings:
+            bid = str(row["id"])
+            # 1. Morning Briefing
+            if self.world.config.morning_briefing_enabled:
+                if self.store.kv_get(f"last_briefing_day:{bid}", "") != today_str:
+                    bh, bm = _parse_hhmm(self.world.config.morning_briefing_time)
+                    target_dt = now_l.replace(hour=bh, minute=bm, second=0, microsecond=0)
+                    delta_mins = (now_l - target_dt).total_seconds() / 60.0
+                    if 0.0 <= delta_mins <= 150.0:
+                        self.trigger_briefing(bid, now_local=now_l, wake_now=True)
+                        briefings_fired.append(bid)
+                        continue
+
+            # 2. Gentle Diary / Life Context Check-in (strictly respects quiet hours & cooldown)
+            if self.world.config.life_checkin_enabled:
+                if self.world.habits.is_quiet_hours(bid, now_local=now_l):
+                    continue
+                now_utc = now_l.astimezone(timezone.utc) if now_l.tzinfo else datetime.now(timezone.utc)
+                last_br_at = str(self.store.kv_get(f"last_briefing_at:{bid}", "") or "")
+                if last_br_at:
+                    try:
+                        br_dt = datetime.fromisoformat(last_br_at.replace("Z", "+00:00"))
+                        if br_dt.tzinfo is None:
+                            br_dt = br_dt.replace(tzinfo=timezone.utc)
+                        if (now_utc - br_dt).total_seconds() < 4 * 3600:
+                            continue
+                    except Exception:
+                        pass
+                min_hours = max(4.0, float(self.world.config.life_checkin_min_hours or 18.0))
+                last_msg = self.store.query_one(
+                    "SELECT created_at FROM messages "
+                    "WHERE (sender_type = 'creator' AND recipient_id = ?) OR (sender_id = ? AND recipient_type = 'creator') "
+                    "ORDER BY id DESC LIMIT 1",
+                    (bid, bid),
+                )
+                if not last_msg:
+                    continue
+                try:
+                    last_dt = datetime.fromisoformat(str(last_msg["created_at"]).replace("Z", "+00:00"))
+                    if last_dt.tzinfo is None:
+                        last_dt = last_dt.replace(tzinfo=timezone.utc)
+                    hours_idle = (now_utc - last_dt).total_seconds() / 3600.0
+                except Exception:
+                    continue
+                if hours_idle < min_hours:
+                    continue
+                # Only trigger if there is genuine diary / focus_thread context worth checking in on
+                try:
+                    st = json.loads(row.get("state") or "{}")
+                except Exception:
+                    st = {}
+                threads = list(st.get("focus_threads") or [])
+                notes = self.store.query(
+                    "SELECT title FROM notes WHERE being_id = ? ORDER BY updated_at DESC LIMIT 3",
+                    (bid,),
+                )
+                if not threads and not notes:
+                    continue
+                context_bits = []
+                if threads:
+                    context_bits.append("Focus threads: " + "; ".join(threads[:3]))
+                if notes:
+                    context_bits.append("Recent diary/notes: " + ", ".join(n["title"] for n in notes))
+                sig = self.world.monitors.record_signal(
+                    being_id=bid,
+                    category="life_checkin",
+                    severity="urgent",
+                    title=f"Gentle life check-in ({int(hours_idle)}h since last exchange)",
+                    summary=(
+                        f"It has been ~{int(hours_idle)} hours since your last exchange with your creator. "
+                        "Check your diary/notes and decide naturally whether a warm, brief check-in feels helpful.\n"
+                        + "\n".join(context_bits)
+                    ),
+                    detail={"hours_idle": round(hours_idle, 1), "threads": threads[:3]},
+                    dedup_key=f"life_checkin:{today_str}",
+                    cooldown_minutes=int(min_hours * 60),
+                    wake_if_urgent=True,
+                )
+                if sig.get("created"):
+                    checkins_fired.append(bid)
+
+        return {"briefings": briefings_fired, "checkins": checkins_fired}

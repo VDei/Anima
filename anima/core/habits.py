@@ -1,0 +1,231 @@
+"""Lightweight built-in creator habit tracker & dialectical user modeling (Honcho-style).
+
+Combines two zero-dependency layers:
+1. Passive zero-LLM rhythm telemetry from `messages` timestamps (active hours,
+   quiet hours, preferred channel, voice ratio, concise/detailed preference).
+2. Dialectical profile updates produced during sleep consolidation (`DREAM`):
+   observed routines, preferences, life priorities, and open hypotheses (`caveat`).
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from typing import Any
+
+from ..config import Config
+from ..store import Store, utc_now
+
+
+def _parse_local_hour(iso_ts: str) -> int | None:
+    if not iso_ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone().hour
+    except Exception:
+        return None
+
+
+def _hour_in_range(hour: int, start: int, end: int) -> bool:
+    h = hour % 24
+    s = start % 24
+    e = end % 24
+    if s == e:
+        return False
+    if s < e:
+        return s <= h < e
+    return h >= s or h < e
+
+
+class HabitTracker:
+    """Compute passive creator rhythm telemetry and store dialectical user profiles."""
+
+    def __init__(self, store: Store, config: Config) -> None:
+        self.store = store
+        self.config = config
+
+    def compute_telemetry(self, being_id: str, *, sample_limit: int = 200) -> dict[str, Any]:
+        rows = self.store.query(
+            "SELECT content, channel, created_at FROM messages "
+            "WHERE sender_type = 'creator' AND recipient_type = 'being' AND recipient_id = ? "
+            "ORDER BY id DESC LIMIT ?",
+            (being_id, sample_limit),
+        )
+        if not rows:
+            return {
+                "sample_count": 0,
+                "active_hours": [],
+                "quiet_hours": [int(self.config.quiet_hours_start), int(self.config.quiet_hours_end)],
+                "suggested_briefing_time": str(self.config.morning_briefing_time or "08:30"),
+                "preferred_channel": "telegram",
+                "style_hint": "balanced",
+                "voice_ratio": 0.0,
+                "last_creator_at": "",
+            }
+
+        hour_counts = [0] * 24
+        channel_counts: dict[str, int] = {}
+        lengths: list[int] = []
+        voice_count = 0
+
+        for r in rows:
+            h = _parse_local_hour(str(r.get("created_at") or ""))
+            if h is not None:
+                hour_counts[h] += 1
+            ch = str(r.get("channel") or "web").strip()
+            channel_counts[ch] = channel_counts.get(ch, 0) + 1
+            if "voice" in ch:
+                voice_count += 1
+            lengths.append(len(str(r.get("content") or "").strip()))
+
+        total = len(rows)
+        active_hours = [h for h, cnt in enumerate(hour_counts) if cnt > 0]
+        # Find longest contiguous silent stretch when we have enough signal (>= 12 messages)
+        q_start = int(self.config.quiet_hours_start) % 24
+        q_end = int(self.config.quiet_hours_end) % 24
+        if total >= 12:
+            best_len = 0
+            best_start = q_start
+            cur_len = 0
+            cur_start = 0
+            # Scan 48 hours to handle midnight wrap cleanly
+            for i in range(48):
+                if hour_counts[i % 24] == 0:
+                    if cur_len == 0:
+                        cur_start = i % 24
+                    cur_len += 1
+                    if cur_len > best_len and cur_len <= 12:
+                        best_len = cur_len
+                        best_start = cur_start
+                else:
+                    cur_len = 0
+            if best_len >= 5:
+                q_start = best_start
+                q_end = (best_start + best_len) % 24
+
+        # Pick earliest morning active hour between 06..11 if enough data, else config default
+        suggested_briefing = str(self.config.morning_briefing_time or "08:30")
+        if total >= 12:
+            morning_hits = [h for h in range(6, 12) if hour_counts[h] > 0]
+            if morning_hits:
+                suggested_briefing = f"{morning_hits[0]:02d}:15"
+
+        lengths.sort()
+        median_len = lengths[len(lengths) // 2] if lengths else 0
+        if median_len < 60:
+            style_hint = "concise"
+        elif median_len > 220:
+            style_hint = "detailed"
+        else:
+            style_hint = "balanced"
+
+        pref_channel = max(channel_counts.items(), key=lambda kv: kv[1])[0] if channel_counts else "telegram"
+        telemetry = {
+            "sample_count": total,
+            "active_hours": active_hours,
+            "quiet_hours": [q_start, q_end],
+            "suggested_briefing_time": suggested_briefing,
+            "preferred_channel": pref_channel,
+            "style_hint": style_hint,
+            "voice_ratio": round(voice_count / max(1, total), 2),
+            "last_creator_at": str(rows[0].get("created_at") or ""),
+        }
+        self._save_part(being_id, telemetry=telemetry)
+        return telemetry
+
+    def _save_part(
+        self,
+        being_id: str,
+        *,
+        telemetry: dict[str, Any] | None = None,
+        profile: dict[str, Any] | None = None,
+    ) -> None:
+        now = utc_now()
+        existing = self.store.query_one("SELECT telemetry, profile FROM creator_habits WHERE being_id = ?", (being_id,))
+        cur_tel = json.loads(existing["telemetry"]) if existing else {}
+        cur_prof = json.loads(existing["profile"]) if existing else {}
+        if telemetry is not None:
+            cur_tel = telemetry
+        if profile is not None:
+            cur_prof = profile
+        with self.store.tx() as c:
+            c.execute(
+                "INSERT INTO creator_habits(being_id, telemetry, profile, updated_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(being_id) DO UPDATE SET telemetry = excluded.telemetry, profile = excluded.profile, updated_at = excluded.updated_at",
+                (being_id, json.dumps(cur_tel, ensure_ascii=False), json.dumps(cur_prof, ensure_ascii=False), now),
+            )
+
+    def get_snapshot(self, being_id: str, *, refresh_telemetry: bool = False) -> dict[str, Any]:
+        if refresh_telemetry:
+            self.compute_telemetry(being_id)
+        row = self.store.query_one("SELECT telemetry, profile, updated_at FROM creator_habits WHERE being_id = ?", (being_id,))
+        if not row:
+            tel = self.compute_telemetry(being_id)
+            return {"telemetry": tel, "profile": {}, "updated_at": utc_now()}
+        try:
+            tel = json.loads(row["telemetry"] or "{}")
+        except Exception:
+            tel = {}
+        try:
+            prof = json.loads(row["profile"] or "{}")
+        except Exception:
+            prof = {}
+        return {"telemetry": tel, "profile": prof, "updated_at": row["updated_at"]}
+
+    def update_dialectical_profile(self, being_id: str, updates: dict[str, Any]) -> dict[str, Any]:
+        """Merge DREAM's dialectical observations (routines, preferences, life_priorities, open_hypotheses)."""
+        if not isinstance(updates, dict):
+            return {}
+        snap = self.get_snapshot(being_id)
+        prof = dict(snap.get("profile") or {})
+
+        def _merge_list(key: str, cap: int = 8) -> None:
+            raw = updates.get(key)
+            if not isinstance(raw, list):
+                return
+            cleaned = [str(x).strip()[:200] for x in raw if str(x).strip()]
+            if cleaned:
+                prof[key] = list(dict.fromkeys(cleaned))[:cap]
+
+        _merge_list("routines", 6)
+        _merge_list("preferences", 6)
+        _merge_list("life_priorities", 6)
+        _merge_list("open_hypotheses", 4)
+        self._save_part(being_id, profile=prof)
+        return prof
+
+    def is_quiet_hours(self, being_id: str, *, now_local: datetime | None = None) -> bool:
+        now = now_local or datetime.now()
+        # Explicit config quiet hours ALWAYS take precedence for safety
+        if _hour_in_range(now.hour, int(self.config.quiet_hours_start), int(self.config.quiet_hours_end)):
+            return True
+        return False
+
+    def format_wake_hint(self, being_id: str) -> str:
+        snap = self.get_snapshot(being_id)
+        tel = snap.get("telemetry") or {}
+        prof = snap.get("profile") or {}
+        lines: list[str] = []
+        if int(tel.get("sample_count") or 0) >= 3:
+            qh = tel.get("quiet_hours") or [self.config.quiet_hours_start, self.config.quiet_hours_end]
+            bits = [
+                f"preferred channel: {tel.get('preferred_channel', 'telegram')}",
+                f"typical message style: {tel.get('style_hint', 'balanced')}",
+                f"quiet hours: {int(qh[0]):02d}:00–{int(qh[1]):02d}:00",
+            ]
+            if float(tel.get("voice_ratio") or 0.0) >= 0.35:
+                bits.append("often uses voice notes")
+            lines.append("- Observed rhythm: " + "; ".join(bits) + ".")
+        if prof.get("routines"):
+            lines.append("- Routines: " + "; ".join(prof["routines"][:4]))
+        if prof.get("life_priorities"):
+            lines.append("- Active life priorities: " + "; ".join(prof["life_priorities"][:4]))
+        if prof.get("preferences"):
+            lines.append("- Preferences: " + "; ".join(prof["preferences"][:4]))
+        if prof.get("open_hypotheses"):
+            lines.append("- Open hypotheses to verify gently: " + "; ".join(prof["open_hypotheses"][:2]))
+        out = "\n".join(lines).strip()
+        return out[:550] if len(out) > 550 else out

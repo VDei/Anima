@@ -399,6 +399,97 @@ END;
 CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events BEGIN
     SELECT RAISE(ABORT, 'Events are immutable');
 END;
+
+CREATE TABLE IF NOT EXISTS monitors (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    being_id TEXT NOT NULL REFERENCES beings(id),
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,                          -- http | calendar | email_triage | system_metric
+    config TEXT NOT NULL DEFAULT '{}',           -- JSON config per monitor kind
+    interval_minutes INTEGER NOT NULL DEFAULT 15,
+    cooldown_minutes INTEGER NOT NULL DEFAULT 60,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_checked_at TEXT,
+    last_state TEXT NOT NULL DEFAULT '{}',       -- JSON snapshot for diff/change detection
+    last_alert_at TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(being_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_monitors_due ON monitors(enabled, being_id, last_checked_at);
+
+CREATE TABLE IF NOT EXISTS life_signals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    being_id TEXT NOT NULL REFERENCES beings(id),
+    category TEXT NOT NULL,                      -- calendar_conflict | meeting_prep | bill_invoice | account_update | metric_alert | subagent_done | email | peer | life_checkin | briefing
+    severity TEXT NOT NULL DEFAULT 'normal',     -- urgent | normal | info
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '{}',
+    dedup_key TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    consumed_at TEXT,
+    episode_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_life_signals_being ON life_signals(being_id, consumed_at, id DESC);
+CREATE INDEX IF NOT EXISTS idx_life_signals_dedup ON life_signals(being_id, dedup_key, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS pending_approvals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    being_id TEXT NOT NULL REFERENCES beings(id),
+    episode_id INTEGER,
+    action_type TEXT NOT NULL,                   -- send_email | external_action | run_task | other
+    summary TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'pending',      -- pending | approved | rejected | executed | failed | expired
+    created_at TEXT NOT NULL,
+    decided_at TEXT,
+    decided_by TEXT NOT NULL DEFAULT '',
+    result TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_status ON pending_approvals(status, being_id, id DESC);
+
+CREATE TRIGGER IF NOT EXISTS approvals_no_delete BEFORE DELETE ON pending_approvals BEGIN
+    SELECT RAISE(ABORT, 'Approval audit records cannot be deleted');
+END;
+
+CREATE TABLE IF NOT EXISTS background_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    being_id TEXT NOT NULL REFERENCES beings(id),
+    parent_episode_id INTEGER,
+    goal TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'research',       -- research | check
+    status TEXT NOT NULL DEFAULT 'queued',       -- queued | running | done | failed | cancelled
+    model TEXT NOT NULL DEFAULT '',
+    steps INTEGER NOT NULL DEFAULT 0,
+    max_steps INTEGER NOT NULL DEFAULT 10,
+    notify_when_done INTEGER NOT NULL DEFAULT 0,
+    result_summary TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL,
+    ended_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_bg_tasks_being ON background_tasks(being_id, status, id DESC);
+
+CREATE TRIGGER IF NOT EXISTS bg_tasks_no_delete BEFORE DELETE ON background_tasks BEGIN
+    SELECT RAISE(ABORT, 'Background task history cannot be deleted');
+END;
+
+CREATE TABLE IF NOT EXISTS federation_peers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    url TEXT NOT NULL,
+    token_env TEXT NOT NULL DEFAULT 'FEDERATION_TOKEN',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_seen_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS creator_habits (
+    being_id TEXT PRIMARY KEY REFERENCES beings(id),
+    telemetry TEXT NOT NULL DEFAULT '{}',        -- JSON: active_hours, quiet_hours, avg_msg_len, preferred_channel, checkin_reply_rate
+    profile TEXT NOT NULL DEFAULT '{}',          -- JSON: dialectical synthesis, routines, open_hypotheses
+    updated_at TEXT NOT NULL
+);
 """
 
 

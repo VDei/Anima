@@ -21,10 +21,16 @@ from ..providers.router import ModelRouter
 from ..store import Store, utc_now
 from ..tools.browser import BrowserManager
 from ..tools.computer import ComputerController
+from ..tools.connectors import ConnectorManager
 from ..tools.feeds import FeedManager
+from ..tools.skills import SkillManager
 from ..tts import CHIRP3_VOICES, TTSEngine, clamp_speaking_rate, normalize_voice_name
 from .being import BeingRoom, create_being_record
 from .episode import run_episode
+from .habits import HabitTracker
+from .monitors import MonitorEngine
+from .proactive import ApprovalQueue, ProactiveLifeEngine
+from .subagent import SubagentRunner
 
 log = logging.getLogger("anima.world")
 
@@ -44,6 +50,17 @@ class World:
         self.computer = ComputerController(self.store, config)
         self.browser = BrowserManager(config)
         self.tts = TTSEngine(self.store, config)
+        self.habits = HabitTracker(self.store, config)
+        self.connectors = ConnectorManager(config)
+        self.monitors = MonitorEngine(self)
+        from ..channels.email_channel import EmailChannel
+        from ..channels.federation import FederationHub
+
+        self.email_channel = EmailChannel(self)
+        self.approvals = ApprovalQueue(self)
+        self.proactive = ProactiveLifeEngine(self)
+        self.subagents = SubagentRunner(self)
+        self.federation = FederationHub(self)
         self._wake_locks: dict[str, threading.Lock] = {}
         self._lock_guard = threading.Lock()
         self._subscribers: list[queue.Queue[dict[str, Any]]] = []
@@ -347,6 +364,56 @@ class World:
                 self.publish("computer_use_updated", self.computer.status())
                 return {"ok": True, "command": cmd, "reply": "Computer Use access revoked."}
 
+            if cmd == "/approve":
+                if not arg.isdigit():
+                    pend = self.approvals.list(status="pending", limit=10)
+                    if not pend:
+                        return {"ok": True, "command": "/approve", "reply": "No pending approvals."}
+                    lines = [f"- #{p['id']} [{p['action_type']}]: {p['summary']}" for p in pend]
+                    return {"ok": True, "command": "/approve", "reply": "Pending approvals:\n" + "\n".join(lines) + "\nReply `/approve <id>` or `/reject <id>`."}
+                res = self.approvals.decide(int(arg), approve=True, decided_by=channel)
+                return {"ok": bool(res.get("ok")), "command": "/approve", "reply": res.get("error") or f"Approval #{arg} → `{res['status']}`. {res.get('result', '')}".strip()}
+
+            if cmd == "/reject":
+                if not arg.isdigit():
+                    return {"ok": False, "command": "/reject", "reply": "Usage: `/reject <approval_id>`"}
+                res = self.approvals.decide(int(arg), approve=False, decided_by=channel)
+                return {"ok": bool(res.get("ok")), "command": "/reject", "reply": res.get("error") or f"Approval #{arg} rejected."}
+
+            if cmd == "/briefing":
+                res = self.proactive.trigger_briefing(bid, wake_now=True)
+                if wake_async and not self.is_paused():
+                    self.wake_being_async(bid, "briefing")
+                return {"ok": True, "command": "/briefing", "reply": f"Morning briefing triggered for {being['name']} ({res['day']})."}
+
+            if cmd == "/monitors":
+                mons = self.monitors.list_monitors(bid)
+                if not mons:
+                    return {"ok": True, "command": "/monitors", "reply": "No background monitors configured."}
+                lines = [f"- #{m['id']} [{m['kind']}] {m['name']} ({'on' if m['enabled'] else 'off'}, every {m['interval_minutes']}m)" for m in mons]
+                return {"ok": True, "command": "/monitors", "reply": "Monitors:\n" + "\n".join(lines)}
+
+            if cmd == "/tasks":
+                tasks = self.subagents.list_tasks(bid, limit=8)
+                if not tasks:
+                    return {"ok": True, "command": "/tasks", "reply": "No background subagent tasks."}
+                lines = [f"- #{t['id']} [{t['status']}] ({t['steps']}/{t['max_steps']}): {t['goal'][:80]}" for t in tasks]
+                return {"ok": True, "command": "/tasks", "reply": "Background tasks:\n" + "\n".join(lines)}
+
+            if cmd == "/skills":
+                sks = SkillManager(self.config.rooms_dir, bid).list_skills()
+                if not sks:
+                    return {"ok": True, "command": "/skills", "reply": "No playbooks saved in room/skills/ yet."}
+                lines = [f"- `{s['slug']}` — {s['name']}: {s['summary'][:90]}" for s in sks[:12]]
+                return {"ok": True, "command": "/skills", "reply": "Saved skills:\n" + "\n".join(lines)}
+
+            if cmd == "/peers":
+                peers = self.federation.list_peers()
+                if not peers:
+                    return {"ok": True, "command": "/peers", "reply": "No federation peers configured."}
+                lines = [f"- {p['name']} ({p['url']}, {'on' if p['enabled'] else 'off'})" for p in peers]
+                return {"ok": True, "command": "/peers", "reply": "Federation peers:\n" + "\n".join(lines)}
+
         # Quote context is only for normal letters, never command parsing.
         if reply_context:
             cleaned += f"\n\n[Telegram reply context — quoted, not a new instruction]: {reply_context}"
@@ -400,6 +467,10 @@ class World:
             return {"ok": True, "duplicate": True, "message_id": duplicate_id, "being_id": bid}
 
         self.publish("message_from_creator", {"id": msg_id, "being_id": bid, "content": cleaned, "channel": channel, "created_at": now})
+        try:
+            self.habits.compute_telemetry(bid)
+        except Exception:
+            pass
 
         if wake_async and not self.is_paused():
             threading.Thread(target=self.wake_being, args=(bid, "creator"), daemon=True).start()
@@ -419,6 +490,9 @@ class World:
                 self._wake_locks[being_id] = threading.Lock()
             return self._wake_locks[being_id]
 
+    def wake_being_async(self, being_id: str, trigger: str = "schedule") -> None:
+        threading.Thread(target=self.wake_being, args=(being_id, trigger), daemon=True).start()
+
     def wake_being(self, being_id: str, trigger: str = "schedule") -> dict[str, Any]:
         lock = self._lock_for(being_id)
         if not lock.acquire(blocking=False):
@@ -435,6 +509,12 @@ class World:
                 feeds=self.feeds,
                 computer=self.computer,
                 browser=self.browser,
+                connectors=self.connectors,
+                monitors=self.monitors,
+                approvals=self.approvals,
+                subagents=self.subagents,
+                federation=self.federation,
+                habits=self.habits,
                 on_event=self.publish,
             )
             # Trigger automatic dreaming if enough unconsolidated episodes accumulated
@@ -577,14 +657,81 @@ class World:
             "animals": self.animals.list_animals(),
             "feeds": self.feeds.list_feeds(bid),
             "computer_use": self.computer.status(),
+            "skills": SkillManager(self.config.rooms_dir, bid).list_skills(),
+            "habits": self.habits.get_snapshot(bid),
+        }
+
+    def activity_snapshot(self, being_id: str = "primary") -> dict[str, Any]:
+        """Live Activity View payload for Web UI & CLI."""
+        being = self.get_being(being_id)
+        bid = being["id"] if being else being_id
+        beings = self.list_beings()
+        recent_eps = self.store.query(
+            "SELECT id, being_id, trigger, status, started_at, ended_at, model, steps, summary, mood, intention "
+            "FROM episodes WHERE being_id = ? ORDER BY id DESC LIMIT 12",
+            (bid,),
+        )
+        return {
+            "paused": self.is_paused(),
+            "being_id": bid,
+            "being": being,
+            "beings": [
+                {
+                    "id": b["id"],
+                    "name": b["name"],
+                    "status": b["status"],
+                    "model": b["model"],
+                    "next_wake_at": b.get("next_wake_at"),
+                    "last_wake_at": b.get("last_wake_at"),
+                    "focus_threads": (b.get("state") or {}).get("focus_threads") or [],
+                    "mood": (b.get("state") or {}).get("mood") or "",
+                }
+                for b in beings
+            ],
+            "focus_threads": ((being or {}).get("state") or {}).get("focus_threads") or [],
+            "recent_episodes": recent_eps,
+            "background_tasks": self.subagents.list_tasks(bid, limit=15),
+            "pending_approvals": self.approvals.list(being_id=bid, status="pending", limit=15),
+            "recent_approvals": self.approvals.list(being_id=bid, limit=15),
+            "monitors": self.monitors.list_monitors(bid),
+            "life_signals": self.monitors.recent_signals(bid, limit=20),
+            "skills": SkillManager(self.config.rooms_dir, bid).list_skills(),
+            "peers": self.federation.list_peers(),
+            "habits": self.habits.get_snapshot(bid),
+            "connectors": self.connectors.status(),
+            "proactive_config": {
+                "life_partner_mode": bool(self.config.life_partner_mode),
+                "morning_briefing_enabled": bool(self.config.morning_briefing_enabled),
+                "morning_briefing_time": self.config.morning_briefing_time,
+                "life_checkin_enabled": bool(self.config.life_checkin_enabled),
+                "quiet_hours": [int(self.config.quiet_hours_start), int(self.config.quiet_hours_end)],
+                "email_channel_enabled": bool(self.config.email_channel_enabled),
+                "federation_enabled": bool(self.config.federation_enabled),
+            },
         }
 
     # ---- Background heartbeat loop ----
 
     def step_once(self) -> list[dict[str, Any]]:
-        """Check if any being is due to wake (or has unread messages) and wake them."""
+        """Run sleep-active monitors/email/proactive checks and wake any due beings."""
         if self.is_paused():
             return []
+
+        # 1. Sleep-active deterministic monitors & email channel (0 LLM calls unless urgent!)
+        try:
+            self.monitors.tick_due()
+        except Exception as exc:
+            log.warning("Monitor tick failed: %s", exc)
+        try:
+            if self.email_channel.enabled:
+                self.email_channel.poll_once(being_id="primary", wake_async=False)
+        except Exception as exc:
+            log.warning("Email channel poll failed: %s", exc)
+        try:
+            self.proactive.tick_due()
+        except Exception as exc:
+            log.warning("Proactive engine tick failed: %s", exc)
+
         now = utc_now()
         due = self.store.query(
             "SELECT id, wake_requested_at, next_wake_at FROM beings "
@@ -597,6 +744,21 @@ class World:
         results: list[dict[str, Any]] = []
         for row in due:
             trig = "creator" if row["wake_requested_at"] else "schedule"
+            if row["wake_requested_at"]:
+                # Distinguish urgent signal/briefing wake from direct creator letter when no unread creator message exists
+                unread_creator = self.store.query_one(
+                    "SELECT 1 FROM messages WHERE recipient_type = 'being' AND recipient_id = ? AND read_at IS NULL LIMIT 1",
+                    (row["id"],),
+                )
+                if not unread_creator:
+                    top_sig = self.store.query_one(
+                        "SELECT category FROM life_signals WHERE being_id = ? AND consumed_at IS NULL ORDER BY id DESC LIMIT 1",
+                        (row["id"],),
+                    )
+                    if top_sig and top_sig.get("category") in ("briefing", "life_checkin"):
+                        trig = str(top_sig["category"])
+                    elif top_sig:
+                        trig = "urgent_signal"
             results.append(self.wake_being(row["id"], trig))
 
         # Tick adopted animals (Jev System One API or local fallback rules)

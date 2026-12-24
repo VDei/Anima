@@ -37,6 +37,14 @@
     </div>
   </div>
 
+  <div id="approval-banner" class="cu-banner pending" hidden>
+    <div id="approval-banner-text" class="cu-banner-text"></div>
+    <div class="row">
+      <button type="button" class="btn small primary" id="btn-app-approve" data-i18n="approve">Approve</button>
+      <button type="button" class="btn small ghost" id="btn-app-reject" data-i18n="reject">Reject</button>
+    </div>
+  </div>
+
   <div class="layout">
     <aside class="sidebar">
       <div class="sidebar-section">
@@ -65,6 +73,7 @@
         </div>
         <nav class="tabs" id="tabs" role="tablist">
           <button type="button" class="tab active" data-tab="letters" role="tab" data-i18n="tab_letters">Letters</button>
+          <button type="button" class="tab" data-tab="activity" role="tab" data-i18n="tab_activity">Activity</button>
           <button type="button" class="tab" data-tab="mind" role="tab" data-i18n="tab_mind">Mind & Self</button>
           <button type="button" class="tab" data-tab="notes" role="tab" data-i18n="tab_notes">Notes</button>
           <button type="button" class="tab" data-tab="positions" role="tab" data-i18n="tab_positions">Beliefs & Memory</button>
@@ -90,6 +99,7 @@
         </form>
       </section>
 
+      <section id="panel-activity" class="panel"></section>
       <section id="panel-mind" class="panel"></section>
       <section id="panel-notes" class="panel"></section>
       <section id="panel-positions" class="panel"></section>
@@ -255,6 +265,34 @@
           <input id="set-typesafe" type="password" autocomplete="off" placeholder="ts_...">
         </div>
       </div>
+
+      <h3 data-i18n="proactive_heading">Proactive Life Partner & Connections</h3>
+      <label class="checkbox">
+        <input type="checkbox" id="set-life-partner">
+        <span data-i18n="enable_life_partner">Proactive Personal Life Partner mode (signals, habits, briefings)</span>
+      </label>
+      <div class="two-col">
+        <label class="checkbox">
+          <input type="checkbox" id="set-briefing-enabled">
+          <span data-i18n="enable_briefing">Daily Morning Briefing</span>
+        </label>
+        <div>
+          <label for="set-briefing-time" data-i18n="briefing_time">Briefing Time (HH:MM)</label>
+          <input id="set-briefing-time" type="text" placeholder="08:30">
+        </div>
+      </div>
+      <label class="checkbox">
+        <input type="checkbox" id="set-life-checkin">
+        <span data-i18n="enable_life_checkin">Gentle diary-based life check-ins (respects quiet hours)</span>
+      </label>
+      <label class="checkbox">
+        <input type="checkbox" id="set-connectors-enabled">
+        <span data-i18n="enable_connectors">Enable read-only Calendar & Email connectors (creator-gated)</span>
+      </label>
+      <label class="checkbox">
+        <input type="checkbox" id="set-federation-enabled">
+        <span data-i18n="enable_federation">Enable Tailscale peer federation (Mica ↔ Tess)</span>
+      </label>
 
       <h3 data-i18n="telegram_heading">Telegram Bot (optional)</h3>
       <div class="two-col">

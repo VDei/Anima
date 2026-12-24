@@ -482,6 +482,59 @@ pre.code-view {
   margin-top: 8px;
 }
 
+.activity-header-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.activity-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 12px;
+}
+.act-item {
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.act-item:first-of-type { border-top: 0; }
+.subhead {
+  margin: 12px 0 4px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.compact-list {
+  margin: 4px 0 0 18px;
+  padding: 0;
+  font-size: 13.5px;
+}
+.badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+}
+.badge.ok {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.badge.urgent {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+.badge.running {
+  border-color: #2563eb;
+  color: #2563eb;
+}
+
 @media (max-width: 780px) {
   .layout { grid-template-columns: 1fr; }
   .sidebar { border-right: 0; border-bottom: 1px solid var(--border); }

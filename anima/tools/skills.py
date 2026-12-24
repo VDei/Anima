@@ -1,0 +1,300 @@
+"""Hermes-style lightweight procedural skills stored in a being's personal room/skills/.
+
+Skills are Markdown playbooks with simple YAML-like frontmatter (`name`, `summary`,
+`triggers`, `tags`, `status`, `updated_at`). They are versioned into `.versions/` on
+every update (never permanently deleted) and only surfaced in wake prompts when relevant
+to the current conversation, trigger, or active focus threads.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import stat
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from ..store import utc_now
+
+_SLUG_RE = re.compile(r"[^a-z0-9_-]+")
+_WORD_RE = re.compile(r"[a-zA-Z0-9\u0400-\u04ff]{2,}")
+MAX_SKILL_BYTES = 64_000
+
+
+def _sanitize_slug(raw: str) -> str:
+    slug = _SLUG_RE.sub("-", str(raw or "").strip().lower()).strip("-_")
+    slug = slug[:64]
+    if not slug or slug in (".", ".."):
+        raise ValueError("Skill slug must contain alphanumeric characters.")
+    return slug
+
+
+def _tokenize(text: str) -> set[str]:
+    return {m.group(0).lower() for m in _WORD_RE.finditer(text or "")}
+
+
+def _trigrams(text: str) -> set[str]:
+    cleaned = re.sub(r"\s+", " ", (text or "").lower()).strip()
+    if len(cleaned) < 3:
+        return {cleaned} if cleaned else set()
+    return {cleaned[i:i + 3] for i in range(len(cleaned) - 2)}
+
+
+def _parse_frontmatter(raw: str) -> tuple[dict[str, Any], str]:
+    text = raw.lstrip("\ufeff")
+    if not text.startswith("---\n") and not text.startswith("---\r\n"):
+        return {}, text
+    lines = text.splitlines()
+    end_idx = -1
+    for i in range(1, min(len(lines), 40)):
+        if lines[i].strip() == "---":
+            end_idx = i
+            break
+    if end_idx == -1:
+        return {}, text
+    meta: dict[str, Any] = {}
+    for ln in lines[1:end_idx]:
+        if ":" not in ln:
+            continue
+        k, v = ln.split(":", 1)
+        k = k.strip().lower()
+        v = v.strip()
+        if k in ("triggers", "tags"):
+            meta[k] = [x.strip() for x in re.split(r"[,;]", v) if x.strip()]
+        else:
+            meta[k] = v
+    body = "\n".join(lines[end_idx + 1:]).lstrip("\n")
+    return meta, body
+
+
+def _render_skill(meta: dict[str, Any], body: str) -> str:
+    triggers = ", ".join(str(x).strip() for x in (meta.get("triggers") or []) if str(x).strip())
+    tags = ", ".join(str(x).strip() for x in (meta.get("tags") or []) if str(x).strip())
+    name = str(meta.get("name") or "").replace("\n", " ").strip()
+    summary = str(meta.get("summary") or "").replace("\n", " ").strip()
+    status = str(meta.get("status") or "active").strip().lower()
+    updated_at = str(meta.get("updated_at") or utc_now()).strip()
+    header = [
+        "---",
+        f"name: {name}",
+        f"summary: {summary}",
+        f"triggers: {triggers}",
+        f"tags: {tags}",
+        f"status: {status}",
+        f"updated_at: {updated_at}",
+        "---",
+        "",
+    ]
+    return "\n".join(header) + body.strip() + "\n"
+
+
+class SkillManager:
+    """Manage versioned procedural skills inside `<rooms_dir>/<being_id>/skills/`."""
+
+    def __init__(self, rooms_dir: Path, being_id: str) -> None:
+        self.room_root = (Path(rooms_dir) / being_id).resolve()
+        self.skills_dir = self.room_root / "skills"
+        self.versions_dir = self.room_root / ".versions" / "skills"
+
+    def _safe_skill_path(self, slug: str) -> Path:
+        clean = _sanitize_slug(slug)
+        self.skills_dir.mkdir(parents=True, exist_ok=True)
+        # Ensure skills_dir itself is not a symlink escaping room_root
+        st_dir = os.lstat(str(self.skills_dir))
+        if stat.S_ISLNK(st_dir.st_mode):
+            raise ValueError("Skills directory cannot be a symlink.")
+        target = self.skills_dir / f"{clean}.md"
+        if target.exists() or target.is_symlink():
+            st = os.lstat(str(target))
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise ValueError("Skill file cannot be a symlink or non-regular file.")
+        resolved = target.resolve()
+        if not resolved.is_relative_to(self.skills_dir.resolve()):
+            raise ValueError("Skill path escapes skills directory.")
+        return target
+
+    def _archive_version(self, slug: str, target: Path) -> None:
+        if not target.exists():
+            return
+        self.versions_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        dest = self.versions_dir / f"{slug}.{stamp}.md"
+        i = 1
+        while dest.exists():
+            dest = self.versions_dir / f"{slug}.{stamp}_{i}.md"
+            i += 1
+        dest.write_text(target.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
+
+    def save_skill(
+        self,
+        slug: str,
+        *,
+        name: str = "",
+        content: str = "",
+        summary: str = "",
+        triggers: list[str] | str | None = None,
+        tags: list[str] | str | None = None,
+    ) -> dict[str, Any]:
+        clean = _sanitize_slug(slug)
+        body = str(content or "").strip()
+        if not body:
+            raise ValueError("Skill content cannot be empty.")
+        if len(body.encode("utf-8")) > MAX_SKILL_BYTES:
+            raise ValueError(f"Skill content exceeds {MAX_SKILL_BYTES} byte limit.")
+
+        target = self._safe_skill_path(clean)
+        if target.exists():
+            self._archive_version(clean, target)
+
+        def _norm_list(val: list[str] | str | None) -> list[str]:
+            if val is None:
+                return []
+            if isinstance(val, str):
+                return [x.strip() for x in re.split(r"[,;]", val) if x.strip()][:16]
+            return [str(x).strip() for x in val if str(x).strip()][:16]
+
+        trig_list = _norm_list(triggers)
+        tag_list = _norm_list(tags)
+        title = str(name or "").strip() or clean.replace("-", " ").replace("_", " ").title()
+        summ = str(summary or "").strip()
+        if not summ:
+            first_line = next((ln.strip().lstrip("#-* ") for ln in body.splitlines() if ln.strip()), "")
+            summ = first_line[:180]
+        meta = {
+            "name": title[:100],
+            "summary": summ[:240],
+            "triggers": trig_list,
+            "tags": tag_list,
+            "status": "active",
+            "updated_at": utc_now(),
+        }
+        target.write_text(_render_skill(meta, body), encoding="utf-8")
+        return {
+            "slug": clean,
+            "path": f"skills/{clean}.md",
+            **meta,
+        }
+
+    def archive_skill(self, slug: str) -> dict[str, Any]:
+        clean = _sanitize_slug(slug)
+        target = self._safe_skill_path(clean)
+        if not target.exists():
+            raise FileNotFoundError(f"No skill named '{clean}'.")
+        raw = target.read_text(encoding="utf-8", errors="replace")
+        meta, body = _parse_frontmatter(raw)
+        self._archive_version(clean, target)
+        meta["status"] = "archived"
+        meta["updated_at"] = utc_now()
+        meta.setdefault("name", clean)
+        target.write_text(_render_skill(meta, body), encoding="utf-8")
+        return {"slug": clean, "status": "archived", "path": f"skills/{clean}.md"}
+
+    def list_skills(self, *, include_archived: bool = False) -> list[dict[str, Any]]:
+        if not self.skills_dir.exists():
+            return []
+        out: list[dict[str, Any]] = []
+        for path in sorted(self.skills_dir.glob("*.md")):
+            try:
+                st = os.lstat(str(path))
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    continue
+                if st.st_size > MAX_SKILL_BYTES * 2:
+                    continue
+                raw = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            meta, body = _parse_frontmatter(raw)
+            status = str(meta.get("status") or "active").lower()
+            if not include_archived and status == "archived":
+                continue
+            slug = path.stem
+            out.append({
+                "slug": slug,
+                "path": f"skills/{path.name}",
+                "name": str(meta.get("name") or slug),
+                "summary": str(meta.get("summary") or (body.splitlines()[0][:160] if body.splitlines() else "")),
+                "triggers": list(meta.get("triggers") or []),
+                "tags": list(meta.get("tags") or []),
+                "status": status,
+                "updated_at": str(meta.get("updated_at") or ""),
+                "size_bytes": st.st_size,
+            })
+        out.sort(key=lambda x: x.get("updated_at") or "", reverse=True)
+        return out
+
+    def read_skill(self, slug: str) -> dict[str, Any]:
+        clean = _sanitize_slug(slug)
+        target = self._safe_skill_path(clean)
+        if not target.exists():
+            raise FileNotFoundError(f"No skill named '{clean}'.")
+        raw = target.read_text(encoding="utf-8", errors="replace")
+        meta, body = _parse_frontmatter(raw)
+        return {
+            "slug": clean,
+            "path": f"skills/{clean}.md",
+            "name": str(meta.get("name") or clean),
+            "summary": str(meta.get("summary") or ""),
+            "triggers": list(meta.get("triggers") or []),
+            "tags": list(meta.get("tags") or []),
+            "status": str(meta.get("status") or "active"),
+            "updated_at": str(meta.get("updated_at") or ""),
+            "content": body,
+        }
+
+    def find_relevant(self, query_text: str, *, limit: int = 3, min_score: float = 0.12) -> list[dict[str, Any]]:
+        """Return up to `limit` active skills genuinely relevant to `query_text`."""
+        q = str(query_text or "").strip()
+        if not q:
+            return []
+        skills = self.list_skills(include_archived=False)
+        if not skills:
+            return []
+
+        q_lower = q.lower()
+        q_words = _tokenize(q)
+        q_tris = _trigrams(q)
+        scored: list[tuple[float, dict[str, Any]]] = []
+
+        for sk in skills:
+            score = 0.0
+            # Direct trigger substring/word matches get highest priority
+            for trig in sk.get("triggers") or []:
+                tl = trig.lower().strip()
+                if not tl:
+                    continue
+                if tl in q_lower:
+                    score += 0.65
+                else:
+                    t_words = _tokenize(tl)
+                    if t_words and (t_words & q_words):
+                        score += 0.40 * (len(t_words & q_words) / len(t_words))
+
+            meta_text = " ".join([
+                sk.get("slug", ""),
+                sk.get("name", ""),
+                sk.get("summary", ""),
+                " ".join(sk.get("tags") or []),
+                " ".join(sk.get("triggers") or []),
+            ])
+            s_words = _tokenize(meta_text)
+            if q_words and s_words:
+                overlap = len(q_words & s_words)
+                if overlap:
+                    score += 0.35 * (overlap / max(1, min(len(q_words), len(s_words))))
+
+            # Trigram similarity catches Cyrillic/English inflections (e.g. сервер/сервера)
+            s_tris = _trigrams(meta_text)
+            if q_tris and s_tris:
+                tri_inter = len(q_tris & s_tris)
+                if tri_inter >= 3:
+                    jaccard = tri_inter / max(1, len(q_tris | s_tris))
+                    score += 0.45 * min(1.0, jaccard * 3.0)
+
+            if score >= min_score:
+                item = dict(sk)
+                item["relevance"] = round(min(1.0, score), 3)
+                scored.append((score, item))
+
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [item for _, item in scored[:max(1, limit)]]

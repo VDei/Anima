@@ -100,6 +100,13 @@ def consolidate_sleep(
         "WHERE being_id = ? ORDER BY updated_at DESC LIMIT 16",
         (being_id,),
     )
+    habit_row = store.query_one("SELECT profile FROM creator_habits WHERE being_id = ?", (being_id,))
+    existing_habit_profile: dict[str, Any] = {}
+    if habit_row:
+        try:
+            existing_habit_profile = json.loads(habit_row.get("profile") or "{}")
+        except Exception:
+            existing_habit_profile = {}
 
     lint_report: dict[str, Any] = {"issue_count": 0}
     lint_block = ""
@@ -117,6 +124,7 @@ def consolidate_sleep(
         '{"insights": ["1 to 3 concise autobiographical insights or lessons"], '
         '"focus_threads": ["up to 4 active questions, curiosities, or ongoing projects"], '
         '"mental_models": [{"subject": "person, project, or concept (2-40 chars)", "summary": "concise evolving synthesis of what you have learned (1-3 sentences)", "caveat": "optional short open check, uncertainty, or boundary condition (empty string if none)", "confidence": 0.8}], '
+        '"creator_profile": {"routines": ["optional observed daily/weekly habits"], "preferences": ["optional communication or life preferences"], "life_priorities": ["optional ongoing life priorities/projects"], "open_hypotheses": ["optional tentative hypotheses to verify gently"]}, '
         '"voice_anchor": "optional 1-2 sentence quote from your own perspective that feels unmistakably like you"}'
     )
     mm_lines = (
@@ -134,10 +142,17 @@ def consolidate_sleep(
         if lint_block
         else ""
     )
+    habit_section = (
+        f"\nCurrent creator life & habit profile (dialectical — refine or omit if unchanged): "
+        f"{json.dumps(existing_habit_profile, ensure_ascii=False)}"
+        if existing_habit_profile
+        else ""
+    )
     user_msg = (
         f"Who I am right now: {identity.get('name', being_row['name'])} — {identity.get('narrative', '')[:400]}\n"
         f"Previous focus threads: {json.dumps(state.get('focus_threads') or [], ensure_ascii=False)}\n"
         f"Current mental models (refine if new episodes deepened or changed them; omit unchanged ones):\n{mm_lines}"
+        f"{habit_section}"
         f"{lint_section}\n\n"
         "Recent episodes to consolidate:\n\n" + "\n\n".join(digest_parts)
     )
@@ -162,6 +177,7 @@ def consolidate_sleep(
     insights: list[str] = []
     focus_threads: list[str] = list(state.get("focus_threads") or [])
     mental_models_in: list[dict[str, Any]] = []
+    creator_profile_in: dict[str, Any] = {}
     voice_anchor = ""
 
     if parsed:
@@ -184,6 +200,8 @@ def consolidate_sleep(
                         except (TypeError, ValueError):
                             conf = 0.7
                         mental_models_in.append({"subject": subj, "summary": summ, "caveat": caveat, "confidence": conf})
+        if isinstance(parsed.get("creator_profile"), dict):
+            creator_profile_in = parsed["creator_profile"]
         if isinstance(parsed.get("voice_anchor"), str):
             voice_anchor = parsed["voice_anchor"].strip()[:320]
     elif reply.text.strip():
@@ -246,6 +264,25 @@ def consolidate_sleep(
 
     for ins in insights:
         memory.add_memory(being_id, ins, kind="dream", importance=4, tags=["dream", "consolidation"], episode_id=dream_ep_id)
+
+    if creator_profile_in:
+        try:
+            merged_prof = dict(existing_habit_profile)
+            for k, cap in (("routines", 6), ("preferences", 6), ("life_priorities", 6), ("open_hypotheses", 4)):
+                raw_v = creator_profile_in.get(k)
+                if isinstance(raw_v, list):
+                    cleaned = [str(x).strip()[:200] for x in raw_v if str(x).strip()]
+                    if cleaned:
+                        merged_prof[k] = list(dict.fromkeys(cleaned))[:cap]
+            if merged_prof:
+                with store.tx() as c:
+                    c.execute(
+                        "INSERT INTO creator_habits(being_id, telemetry, profile, updated_at) VALUES (?, '{}', ?, ?) "
+                        "ON CONFLICT(being_id) DO UPDATE SET profile = excluded.profile, updated_at = excluded.updated_at",
+                        (being_id, json.dumps(merged_prof, ensure_ascii=False), now),
+                    )
+        except Exception:
+            pass
 
     store.log_event(
         "dream_consolidated",

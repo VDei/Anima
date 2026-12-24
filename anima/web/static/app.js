@@ -30,6 +30,7 @@
       cu_granted_toast: "Computer Use granted",
       cu_revoked_toast: "Computer Use revoked",
       tab_letters: "Letters",
+      tab_activity: "Activity",
       tab_mind: "Mind & Self",
       tab_notes: "Notes",
       tab_positions: "Beliefs & Memory",
@@ -112,6 +113,28 @@
       saved: "Settings saved",
       lora_done: "Exported LoRA dataset: ",
       dream_done: "Sleep consolidated: ",
+      approve: "Approve",
+      reject: "Reject",
+      cancel: "Cancel",
+      check_now: "Check now",
+      trigger_briefing: "Morning Briefing Now",
+      act_focus: "Active Focus Threads",
+      act_approvals: "Pending Approvals (Human-in-the-Loop)",
+      act_tasks: "Background Subagent Tasks",
+      act_monitors: "Sleep-Active Monitors",
+      act_signals: "Recent Life Signals",
+      act_skills: "Saved Playbooks (room/skills)",
+      act_peers: "Federated Peers (Tailscale)",
+      act_episodes: "Recent Wakings",
+      act_habits: "Creator Rhythm & Habits",
+      act_none: "Nothing here yet.",
+      proactive_heading: "Proactive Life Partner & Connections",
+      enable_life_partner: "Proactive Personal Life Partner mode (signals, habits, briefings)",
+      enable_briefing: "Daily Morning Briefing",
+      briefing_time: "Briefing Time (HH:MM)",
+      enable_life_checkin: "Gentle diary-based life check-ins (respects quiet hours)",
+      enable_connectors: "Enable read-only Calendar & Email connectors (creator-gated)",
+      enable_federation: "Enable Tailscale peer federation (Mica ↔ Tess)",
     },
     uk: {
       model: "Модель",
@@ -141,6 +164,7 @@
       cu_granted_toast: "Доступ до Computer Use надано",
       cu_revoked_toast: "Доступ до Computer Use скасовано",
       tab_letters: "Листи",
+      tab_activity: "Активність",
       tab_mind: "Розум і Я",
       tab_notes: "Нотатки",
       tab_positions: "Погляди і Пам'ять",
@@ -223,6 +247,28 @@
       saved: "Налаштування збережено",
       lora_done: "Експортовано LoRA датасет: ",
       dream_done: "Сон осмислено: ",
+      approve: "Схвалити",
+      reject: "Відхилити",
+      cancel: "Скасувати",
+      check_now: "Перевірити",
+      trigger_briefing: "Ранковий брифінг зараз",
+      act_focus: "Активні нитки уваги (Focus Threads)",
+      act_approvals: "Черга підтверджень (Human-in-the-Loop)",
+      act_tasks: "Фонові задачі суб-агентів",
+      act_monitors: "Фонові монітори (працюють уві сні)",
+      act_signals: "Останні життєві сигнали",
+      act_skills: "Збережені скіли (room/skills)",
+      act_peers: "Федерація (Tailscale-піри)",
+      act_episodes: "Останні пробудження",
+      act_habits: "Ритм і звички творця",
+      act_none: "Поки що порожньо.",
+      proactive_heading: "Проактивний партнер і підключення",
+      enable_life_partner: "Режим особистого проактивного партнера (сигнали, звички, брифінги)",
+      enable_briefing: "Щоденний ранковий брифінг",
+      briefing_time: "Час брифінгу (HH:MM)",
+      enable_life_checkin: "М'які життєві check-in за щоденником (з повагою до тихих годин)",
+      enable_connectors: "Дозволити read-only конектори календаря та пошти",
+      enable_federation: "Увімкнути федерацію між інстансами по Tailscale (Міка ↔ Тес)",
     },
   };
 
@@ -230,6 +276,7 @@
   let homeState = null;
   let activeBeingId = "primary";
   let overview = null;
+  let activityData = null;
   let activeTab = "letters";
   let activeModelRole = "primary";
   let commandReplies = [];
@@ -718,11 +765,255 @@
     renderHeader();
     renderLetters();
     renderMind();
+    renderActivity();
     renderNotes();
     renderPositions();
     renderJournal();
     renderAnimals();
     renderRoom();
+    renderApprovalBanner();
+  }
+
+  function renderApprovalBanner() {
+    const banner = $("approval-banner");
+    if (!banner) return;
+    const pending = homeState?.pending_approvals || [];
+    if (!pending.length) {
+      banner.hidden = true;
+      return;
+    }
+    const top = pending[0];
+    $("approval-banner-text").textContent = `🛡️ #${top.id} [${top.action_type}] ${top.summary}`;
+    $("btn-app-approve").dataset.id = String(top.id);
+    $("btn-app-reject").dataset.id = String(top.id);
+    banner.hidden = false;
+  }
+
+  function renderActivity() {
+    const panel = $("panel-activity");
+    if (!panel) return;
+    panel.replaceChildren();
+    const act = activityData;
+    if (!act) {
+      panel.appendChild(el("p", { class: "muted", text: "…" }));
+      return;
+    }
+
+    const isPaused = Boolean(act.paused);
+    const bar = el(
+      "div",
+      { class: "activity-header-bar card" },
+      el(
+        "div",
+        { class: "row" },
+        el("span", { class: "badge " + (isPaused ? "urgent" : "ok"), text: isPaused ? t("status_paused") : (act.being?.status || "sleeping") }),
+        el("strong", { text: act.being?.name || act.being_id }),
+        el("span", { class: "muted", text: act.being?.next_wake_at ? `Next wake: ${String(act.being.next_wake_at).slice(0, 16)}` : "" }),
+      ),
+      el(
+        "div",
+        { class: "row" },
+        el("button", {
+          type: "button",
+          class: "btn small " + (isPaused ? "primary" : "ghost"),
+          text: isPaused ? t("resume") : t("pause"),
+          onclick: async () => {
+            await api("/api/pause", { method: "POST", body: JSON.stringify({ paused: !isPaused }) });
+            await loadState();
+          },
+        }),
+        el("button", {
+          type: "button",
+          class: "btn small ghost",
+          text: t("trigger_briefing"),
+          onclick: async () => {
+            const r = await api("/api/briefing", { method: "POST", body: JSON.stringify({ being_id: activeBeingId, async: true }) });
+            showToast(`Briefing queued (${r.day || "today"})`);
+            await loadState();
+          },
+        }),
+      ),
+    );
+    panel.appendChild(bar);
+
+    const grid = el("div", { class: "activity-grid" });
+
+    // 1. Focus Threads + Creator Habits
+    const focusCard = el("div", { class: "card" }, el("h3", { text: t("act_focus") }));
+    const threads = act.focus_threads || [];
+    if (!threads.length) {
+      focusCard.appendChild(el("p", { class: "muted", text: t("act_none") }));
+    } else {
+      const ul = el("ul", { class: "compact-list" });
+      for (const th of threads) ul.appendChild(el("li", { text: th }));
+      focusCard.appendChild(ul);
+    }
+    const tel = act.habits?.telemetry || {};
+    const prof = act.habits?.profile || {};
+    if (tel.sample_count || Object.keys(prof).length) {
+      focusCard.appendChild(el("h4", { class: "subhead", text: t("act_habits") }));
+      const qh = tel.quiet_hours || [23, 8];
+      focusCard.appendChild(el("p", {
+        class: "muted",
+        text: `Samples: ${tel.sample_count || 0} · Quiet: ${String(qh[0]).padStart(2, "0")}:00–${String(qh[1]).padStart(2, "0")}:00 · Style: ${tel.style_hint || "balanced"}`,
+      }));
+      if (prof.routines?.length) focusCard.appendChild(el("p", { text: "Routines: " + prof.routines.join("; ") }));
+      if (prof.life_priorities?.length) focusCard.appendChild(el("p", { text: "Priorities: " + prof.life_priorities.join("; ") }));
+    }
+    grid.appendChild(focusCard);
+
+    // 2. Pending Approvals
+    const appCard = el("div", { class: "card" }, el("h3", { text: t("act_approvals") }));
+    const apps = act.pending_approvals || [];
+    if (!apps.length) {
+      appCard.appendChild(el("p", { class: "muted", text: t("act_none") }));
+    } else {
+      for (const a of apps) {
+        appCard.appendChild(
+          el(
+            "div",
+            { class: "act-item" },
+            el("div", {}, el("span", { class: "badge urgent", text: `#${a.id} ${a.action_type}` }), " ", el("span", { text: a.summary })),
+            el(
+              "div",
+              { class: "row" },
+              el("button", {
+                type: "button",
+                class: "btn small primary",
+                text: t("approve"),
+                onclick: async () => {
+                  await api(`/api/approvals/${a.id}/approve`, { method: "POST", body: "{}" });
+                  await loadState();
+                },
+              }),
+              el("button", {
+                type: "button",
+                class: "btn small ghost",
+                text: t("reject"),
+                onclick: async () => {
+                  await api(`/api/approvals/${a.id}/reject`, { method: "POST", body: "{}" });
+                  await loadState();
+                },
+              }),
+            ),
+          ),
+        );
+      }
+    }
+    grid.appendChild(appCard);
+
+    // 3. Background Subagent Tasks
+    const taskCard = el("div", { class: "card" }, el("h3", { text: t("act_tasks") }));
+    const tasks = act.background_tasks || [];
+    if (!tasks.length) {
+      taskCard.appendChild(el("p", { class: "muted", text: t("act_none") }));
+    } else {
+      for (const tk of tasks.slice(0, 8)) {
+        const badgeCls = tk.status === "running" || tk.status === "queued" ? "running" : (tk.status === "done" ? "ok" : "urgent");
+        const rowNode = el(
+          "div",
+          { class: "act-item" },
+          el("div", {}, el("span", { class: "badge " + badgeCls, text: `#${tk.id} ${tk.status} (${tk.steps}/${tk.max_steps})` }), " ", el("span", { text: tk.goal })),
+        );
+        if (tk.result_summary) rowNode.appendChild(el("p", { class: "muted", text: tk.result_summary.slice(0, 220) }));
+        if (tk.status === "running" || tk.status === "queued") {
+          rowNode.appendChild(el("button", {
+            type: "button",
+            class: "btn small ghost",
+            text: t("cancel"),
+            onclick: async () => {
+              await api(`/api/tasks/${tk.id}/cancel`, { method: "POST", body: "{}" });
+              await loadState();
+            },
+          }));
+        }
+        taskCard.appendChild(rowNode);
+      }
+    }
+    grid.appendChild(taskCard);
+
+    // 4. Monitors & Life Signals
+    const monCard = el("div", { class: "card" }, el("h3", { text: t("act_monitors") }));
+    const mons = act.monitors || [];
+    if (!mons.length) {
+      monCard.appendChild(el("p", { class: "muted", text: t("act_none") }));
+    } else {
+      for (const m of mons) {
+        monCard.appendChild(
+          el(
+            "div",
+            { class: "act-item" },
+            el("div", {}, el("span", { class: "badge " + (m.enabled ? "ok" : ""), text: m.kind }), " ", el("strong", { text: m.name }), el("span", { class: "muted", text: ` · ${m.interval_minutes}m` })),
+            el("button", {
+              type: "button",
+              class: "btn small ghost",
+              text: t("check_now"),
+              onclick: async () => {
+                await api(`/api/monitors/${m.id}/check`, { method: "POST", body: "{}" });
+                await loadState();
+              },
+            }),
+          ),
+        );
+      }
+    }
+    const sigs = act.life_signals || [];
+    if (sigs.length) {
+      monCard.appendChild(el("h4", { class: "subhead", text: t("act_signals") }));
+      for (const s of sigs.slice(0, 8)) {
+        monCard.appendChild(
+          el(
+            "div",
+            { class: "act-item" },
+            el("div", {}, el("span", { class: "badge " + (s.severity === "urgent" ? "urgent" : "ok"), text: `${s.severity}/${s.category}` }), " ", el("strong", { text: s.title })),
+            el("p", { class: "muted", text: `${String(s.created_at || "").slice(0, 16)} · ${String(s.summary || "").slice(0, 180)}` }),
+          ),
+        );
+      }
+    }
+    grid.appendChild(monCard);
+
+    // 5. Skills & Federation Peers
+    const skCard = el("div", { class: "card" }, el("h3", { text: t("act_skills") }));
+    const skills = act.skills || [];
+    if (!skills.length) {
+      skCard.appendChild(el("p", { class: "muted", text: t("act_none") }));
+    } else {
+      for (const sk of skills.slice(0, 8)) {
+        skCard.appendChild(el("div", { class: "act-item" }, el("strong", { text: `${sk.name} (${sk.slug})` }), el("p", { class: "muted", text: sk.summary })));
+      }
+    }
+    skCard.appendChild(el("h4", { class: "subhead", text: t("act_peers") }));
+    const peers = act.peers || [];
+    if (!peers.length) {
+      skCard.appendChild(el("p", { class: "muted", text: t("act_none") }));
+    } else {
+      for (const p of peers) {
+        skCard.appendChild(el("div", { class: "act-item" }, el("strong", { text: p.name }), el("span", { class: "muted", text: ` · ${p.url}` })));
+      }
+    }
+    grid.appendChild(skCard);
+
+    // 6. Recent Wakings Timeline
+    const epCard = el("div", { class: "card" }, el("h3", { text: t("act_episodes") }));
+    const eps = act.recent_episodes || [];
+    if (!eps.length) {
+      epCard.appendChild(el("p", { class: "muted", text: t("act_none") }));
+    } else {
+      for (const ep of eps.slice(0, 10)) {
+        epCard.appendChild(
+          el(
+            "div",
+            { class: "act-item" },
+            el("div", {}, el("span", { class: "badge", text: `#${ep.id} ${ep.trigger}` }), " ", el("span", { class: "muted", text: `${String(ep.started_at || "").slice(0, 16)} · ${ep.steps} steps · ${ep.mood || "-"}` })),
+            el("p", { text: ep.summary || "(quiet waking)" }),
+          ),
+        );
+      }
+    }
+    grid.appendChild(epCard);
+
+    panel.appendChild(grid);
   }
 
   async function loadState() {
@@ -740,6 +1031,11 @@
   async function loadBeing() {
     if (!activeBeingId) return;
     overview = await api(`/api/beings/${encodeURIComponent(activeBeingId)}`);
+    try {
+      activityData = await api(`/api/activity?being=${encodeURIComponent(activeBeingId)}`);
+    } catch (_) {
+      activityData = null;
+    }
     renderAll();
   }
 
@@ -882,7 +1178,7 @@
     const es = new EventSource("/api/events");
     $("live-status").textContent = t("connected");
     const refresh = () => { loadState().catch(() => {}); };
-    ["episode_started", "being_thought", "tool_used", "message_to_creator", "message_from_creator", "episode_done", "episode_failed", "model_changed", "model_failover", "dream_done", "being_created", "animal_updated", "home_status", "computer_use_requested", "computer_use_updated"]
+    ["episode_started", "being_thought", "tool_used", "message_to_creator", "message_from_creator", "episode_done", "episode_failed", "model_changed", "model_failover", "dream_done", "being_created", "animal_updated", "home_status", "computer_use_requested", "computer_use_updated", "life_signal", "approval_requested", "approval_decided", "subagent_updated", "peer_message_received"]
       .forEach((evt) => {
         es.addEventListener(evt, (e) => {
           try {
@@ -1042,6 +1338,12 @@
       ? `Chirp 3 HD: ${tts.keys_count} key(s) · ${Number(tts.total_remaining_chars).toLocaleString()} free chars left this month (voice: ${tts.voice_default}, rate: ${Number(tts.speaking_rate ?? 1.0).toFixed(2)}x)`
       : "Chirp 3 HD: no GOOGLE_TTS_API_KEY configured yet";
     $("set-tg-chat").value = homeState?.telegram_chat_id || "";
+    if ($("set-life-partner")) $("set-life-partner").checked = Boolean(homeState?.life_partner_mode ?? true);
+    if ($("set-briefing-enabled")) $("set-briefing-enabled").checked = Boolean(homeState?.morning_briefing_enabled);
+    if ($("set-briefing-time")) $("set-briefing-time").value = homeState?.morning_briefing_time || "08:30";
+    if ($("set-life-checkin")) $("set-life-checkin").checked = Boolean(homeState?.life_checkin_enabled);
+    if ($("set-connectors-enabled")) $("set-connectors-enabled").checked = Boolean(homeState?.connectors_enabled);
+    if ($("set-federation-enabled")) $("set-federation-enabled").checked = Boolean(homeState?.federation_enabled);
     if ($("set-splash-url")) $("set-splash-url").value = homeState?.provider_urls?.splash || "";
     if ($("set-unsloth-url")) $("set-unsloth-url").value = homeState?.provider_urls?.unsloth || "";
     $("settings-dialog").showModal();
@@ -1081,6 +1383,12 @@
     if (tgToken) payload.telegram_bot_token = tgToken;
     const tgChat = $("set-tg-chat").value.trim();
     if (tgChat) payload.telegram_chat_id = tgChat;
+    if ($("set-life-partner")) payload.life_partner_mode = $("set-life-partner").checked;
+    if ($("set-briefing-enabled")) payload.morning_briefing_enabled = $("set-briefing-enabled").checked;
+    if ($("set-briefing-time") && $("set-briefing-time").value.trim()) payload.morning_briefing_time = $("set-briefing-time").value.trim();
+    if ($("set-life-checkin")) payload.life_checkin_enabled = $("set-life-checkin").checked;
+    if ($("set-connectors-enabled")) payload.connectors_enabled = $("set-connectors-enabled").checked;
+    if ($("set-federation-enabled")) payload.federation_enabled = $("set-federation-enabled").checked;
 
     try {
       await api("/api/settings", { method: "POST", body: JSON.stringify(payload) });
@@ -1151,6 +1459,31 @@
       showToast(err.message);
     }
   });
+
+  if ($("btn-app-approve")) {
+    $("btn-app-approve").addEventListener("click", async () => {
+      const id = $("btn-app-approve").dataset.id;
+      if (!id) return;
+      try {
+        await api(`/api/approvals/${id}/approve`, { method: "POST", body: "{}" });
+        await loadState();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  }
+  if ($("btn-app-reject")) {
+    $("btn-app-reject").addEventListener("click", async () => {
+      const id = $("btn-app-reject").dataset.id;
+      if (!id) return;
+      try {
+        await api(`/api/approvals/${id}/reject`, { method: "POST", body: "{}" });
+        await loadState();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  }
 
   // Light-dismiss dialogs when clicking backdrop
   for (const dlg of [$("model-dialog"), $("settings-dialog")]) {

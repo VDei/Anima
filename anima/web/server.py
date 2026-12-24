@@ -44,11 +44,16 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
             self._send_headers(status, "application/json; charset=utf-8", len(body))
             self.wfile.write(body)
 
-        def _read_json(self) -> dict[str, Any]:
+        def _read_raw_body(self) -> bytes:
             length = int(self.headers.get("Content-Length") or 0)
             if length <= 0 or length > 15_000_000:
+                return b""
+            return self.rfile.read(length)
+
+        def _read_json(self) -> dict[str, Any]:
+            raw = self._read_raw_body()
+            if not raw:
                 return {}
-            raw = self.rfile.read(length)
             try:
                 val = json.loads(raw.decode("utf-8", errors="replace"))
                 return val if isinstance(val, dict) else {}
@@ -114,6 +119,41 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     },
                     "beings": beings,
                     "animals": world.animals.list_animals(),
+                    "life_partner_mode": bool(world.config.life_partner_mode),
+                    "morning_briefing_enabled": bool(world.config.morning_briefing_enabled),
+                    "morning_briefing_time": world.config.morning_briefing_time,
+                    "life_checkin_enabled": bool(world.config.life_checkin_enabled),
+                    "connectors_enabled": bool(world.config.connectors_enabled),
+                    "email_channel_enabled": bool(world.config.email_channel_enabled),
+                    "email_triage_enabled": bool(world.config.email_triage_enabled),
+                    "federation_enabled": bool(world.config.federation_enabled),
+                    "pending_approvals": world.approvals.list(status="pending", limit=10),
+                })
+                return
+
+            if path == "/api/activity":
+                bid = (qs.get("being") or ["primary"])[0]
+                self._send_json(world.activity_snapshot(bid))
+                return
+
+            if path == "/api/monitors":
+                bid = (qs.get("being") or [None])[0]
+                self._send_json({"monitors": world.monitors.list_monitors(bid)})
+                return
+
+            if path == "/api/peers":
+                self._send_json({"peers": world.federation.list_peers(), "enabled": bool(world.config.federation_enabled)})
+                return
+
+            if path == "/api/federation/ping":
+                ok, code, err = world.federation.verify_request(self.headers, b"")
+                if not ok:
+                    self._send_json({"ok": False, "error": err}, code)
+                    return
+                self._send_json({
+                    "ok": True,
+                    "instance": world.federation.instance_name(),
+                    "beings": [b["name"] for b in world.list_beings()],
                 })
                 return
 
@@ -222,7 +262,94 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+
+            if path == "/api/federation/inbox":
+                raw = self._read_raw_body()
+                ok, code, err = world.federation.verify_request(self.headers, raw)
+                if not ok:
+                    self._send_json({"ok": False, "error": err}, code)
+                    return
+                try:
+                    payload = json.loads(raw.decode("utf-8", errors="replace")) if raw else {}
+                except json.JSONDecodeError:
+                    self._send_json({"ok": False, "error": "Invalid JSON body"}, 400)
+                    return
+                res = world.federation.receive_inbox(payload if isinstance(payload, dict) else {}, wake_async=bool(payload.get("wake_async", True)) if isinstance(payload, dict) else True)
+                self._send_json(res, int(res.get("status_code") or (200 if res.get("ok") else 400)))
+                return
+
             data = self._read_json()
+
+            if path.startswith("/api/approvals/"):
+                parts = [p for p in path.split("/") if p]
+                if len(parts) == 4 and parts[2].isdigit() and parts[3] in ("approve", "reject"):
+                    res = world.approvals.decide(
+                        int(parts[2]),
+                        approve=(parts[3] == "approve"),
+                        decided_by="web",
+                        note=str(data.get("note") or ""),
+                    )
+                    self._send_json(res, 200 if res.get("ok") else 400)
+                    return
+
+            if path.startswith("/api/tasks/"):
+                parts = [p for p in path.split("/") if p]
+                if len(parts) == 4 and parts[2].isdigit() and parts[3] == "cancel":
+                    res = world.subagents.cancel(int(parts[2]))
+                    self._send_json(res, 200 if res.get("ok") else 400)
+                    return
+
+            if path == "/api/monitors":
+                try:
+                    mon = world.monitors.add_monitor(
+                        being_id=str(data.get("being_id") or "primary"),
+                        name=str(data.get("name") or ""),
+                        kind=str(data.get("kind") or ""),
+                        config=data.get("config") if isinstance(data.get("config"), dict) else {},
+                        interval_minutes=int(data.get("interval_minutes") or 15),
+                        cooldown_minutes=int(data.get("cooldown_minutes") or 60),
+                    )
+                    self._send_json({"ok": True, "monitor": mon})
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 400)
+                return
+
+            if path.startswith("/api/monitors/"):
+                parts = [p for p in path.split("/") if p]
+                if len(parts) == 4 and parts[2].isdigit():
+                    mid = int(parts[2])
+                    if parts[3] == "toggle":
+                        mon = world.monitors.toggle_monitor(mid, bool(data.get("enabled", True)))
+                        self._send_json({"ok": bool(mon), "monitor": mon}, 200 if mon else 404)
+                        return
+                    if parts[3] == "check":
+                        try:
+                            res = world.monitors.run_monitor_by_id(mid)
+                            self._send_json({"ok": True, **res})
+                        except Exception as exc:
+                            self._send_json({"ok": False, "error": str(exc)}, 400)
+                        return
+
+            if path == "/api/peers":
+                try:
+                    peer = world.federation.add_peer(
+                        name=str(data.get("name") or ""),
+                        url=str(data.get("url") or ""),
+                        token_env=str(data.get("token_env") or "FEDERATION_TOKEN"),
+                    )
+                    self._send_json({"ok": True, "peer": peer})
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 400)
+                return
+
+            if path == "/api/briefing":
+                bid = str(data.get("being_id") or "primary")
+                wake_async = bool(data.get("async", True))
+                res = world.proactive.trigger_briefing(bid, wake_now=True)
+                if wake_async and not world.is_paused():
+                    world.wake_being_async(bid, "briefing")
+                self._send_json(res)
+                return
 
             if path == "/api/message":
                 text = str(data.get("text") or "")
@@ -424,6 +551,30 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         changed = True
                     if isinstance(data.get("telegram_chat_id"), str):
                         world.config.telegram_chat_id = data["telegram_chat_id"].strip()
+                        changed = True
+                    if "life_partner_mode" in data:
+                        world.config.life_partner_mode = bool(data["life_partner_mode"])
+                        changed = True
+                    if "morning_briefing_enabled" in data:
+                        world.config.morning_briefing_enabled = bool(data["morning_briefing_enabled"])
+                        changed = True
+                    if isinstance(data.get("morning_briefing_time"), str) and ":" in data["morning_briefing_time"]:
+                        world.config.morning_briefing_time = data["morning_briefing_time"].strip()[:5]
+                        changed = True
+                    if "life_checkin_enabled" in data:
+                        world.config.life_checkin_enabled = bool(data["life_checkin_enabled"])
+                        changed = True
+                    if "connectors_enabled" in data:
+                        world.config.connectors_enabled = bool(data["connectors_enabled"])
+                        changed = True
+                    if "email_channel_enabled" in data:
+                        world.config.email_channel_enabled = bool(data["email_channel_enabled"])
+                        changed = True
+                    if "email_triage_enabled" in data:
+                        world.config.email_triage_enabled = bool(data["email_triage_enabled"])
+                        changed = True
+                    if "federation_enabled" in data:
+                        world.config.federation_enabled = bool(data["federation_enabled"])
                         changed = True
                     if isinstance(data.get("api_keys"), dict):
                         for k, v in data["api_keys"].items():

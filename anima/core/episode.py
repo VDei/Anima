@@ -161,6 +161,12 @@ def run_episode(
     feeds: Any = None,
     computer: Any = None,
     browser: Any = None,
+    connectors: Any = None,
+    monitors: Any = None,
+    approvals: Any = None,
+    subagents: Any = None,
+    federation: Any = None,
+    habits: Any = None,
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run (or resume) a single wake episode for a being."""
@@ -225,11 +231,31 @@ def run_episode(
         recent_mems = memory.recent_memories(being_id, limit=6)
 
         # Surface natural associative memories from unread letters & intention
+        pending_signals = monitors.unconsumed_signals(being_id, limit=12) if monitors is not None else []
         cues = [m["content"] for m in unread]
+        cues.extend(f"{s.get('title', '')} {s.get('summary', '')}" for s in pending_signals[:4])
         if state.get("intention"):
             cues.append(state["intention"])
         assoc_mems = memory.associate(being_id, cues, limit=3)
 
+        # Match relevant procedural skills from room/skills/ (zero bloat if none match)
+        relevant_skills: list[dict[str, Any]] = []
+        try:
+            from ..tools.skills import SkillManager
+
+            skill_query = "\n".join(cues + list(state.get("focus_threads") or []) + [trigger])
+            relevant_skills = SkillManager(config.rooms_dir, being_id).find_relevant(skill_query, limit=3)
+        except Exception:
+            relevant_skills = []
+
+        habit_hint = ""
+        if habits is not None:
+            try:
+                habit_hint = habits.format_wake_hint(being_id)
+            except Exception:
+                habit_hint = ""
+
+        fed_peers = federation.list_peers() if (federation is not None and getattr(config, "federation_enabled", False)) else []
         system_prompt = build_system_prompt(
             being,
             positions=positions,
@@ -237,6 +263,8 @@ def run_episode(
             mental_models=mental_models,
             server_mode=bool(getattr(config, "server_mode", False)),
             web_enabled=bool(getattr(config, "web_enabled", False)),
+            life_partner_mode=bool(getattr(config, "life_partner_mode", True)),
+            federation_peers=fed_peers,
         )
         animals_glimpse = animals.wake_glimpse() if animals is not None else []
         last_creator_msg = store.query_one(
@@ -284,6 +312,9 @@ def run_episode(
             last_creator_msg=last_creator_msg,
             release_note=release_note,
             recent_conversation=recent_conversation,
+            relevant_skills=relevant_skills,
+            life_signals=pending_signals,
+            habit_hint=habit_hint,
         )
         wake_images: list[dict[str, str]] = []
         for m in unread:
@@ -318,6 +349,13 @@ def run_episode(
                 ids = tuple(int(m["id"]) for m in unread)
                 placeholders = ",".join("?" for _ in ids)
                 c.execute(f"UPDATE messages SET read_at = ? WHERE id IN ({placeholders})", (now, *ids))
+            if pending_signals:
+                sig_ids = tuple(int(s["id"]) for s in pending_signals)
+                s_ph = ",".join("?" for _ in sig_ids)
+                c.execute(
+                    f"UPDATE life_signals SET consumed_at = ?, episode_id = ? WHERE id IN ({s_ph}) AND consumed_at IS NULL",
+                    (now, episode_id, *sig_ids),
+                )
             state["active_episode_id"] = episode_id
             c.execute(
                 "UPDATE beings SET status = 'awake', last_wake_at = ?, wake_requested_at = NULL, state = ? WHERE id = ?",
@@ -342,6 +380,11 @@ def run_episode(
         feeds=feeds,
         computer=computer,
         browser=browser,
+        connectors=connectors,
+        monitors=monitors,
+        approvals=approvals,
+        subagents=subagents,
+        federation=federation,
         creator_sent_voice=creator_sent_voice,
         on_event=on_event,
     )

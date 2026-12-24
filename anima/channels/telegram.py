@@ -662,6 +662,26 @@ class TelegramBridge:
                     self.world.store.kv_set("telegram_last_cu_req", req_ts)
                 except Exception as exc:
                     log.debug("Failed to send Computer Use alert to Telegram: %s", exc)
+
+        # Also alert the creator in Telegram for any pending Human-in-the-Loop approvals
+        try:
+            pending_apps = self.world.approvals.list(status="pending", limit=5)
+            for app in reversed(pending_apps):
+                aid = int(app["id"])
+                notified_k = f"tg_approval_notified:{aid}"
+                if self.world.store.kv_get(notified_k, False):
+                    continue
+                b = self.world.get_being(str(app.get("being_id") or "primary"))
+                bname = b["name"] if b else str(app.get("being_id") or "Anima")
+                self.send_text(
+                    chat_id,
+                    f"🛡️ {bname} is asking for approval (#{aid}, {app['action_type']}):\n"
+                    f"{app['summary']}\n\n"
+                    f"Reply /approve {aid} to approve, or /reject {aid} to decline.",
+                )
+                self.world.store.kv_set(notified_k, True)
+        except Exception as exc:
+            log.debug("Failed to send approval alert to Telegram: %s", exc)
         return sent
 
     def poll_once(self) -> int:
