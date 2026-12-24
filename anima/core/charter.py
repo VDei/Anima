@@ -139,13 +139,19 @@ def build_system_prompt(
             "- Delegate bounded read-only background research to `background_task` when helpful.\n"
             "- Always use `request_approval` before any sensitive external action (e.g. sending an email or irreversible step)."
         )
-    if federation_peers:
-        peer_str = ", ".join(f"{p['name']}" for p in federation_peers if p.get("enabled", True))
-        if peer_str:
-            lines.append(
-                f"\n## Federated Peer Instances (Tailscale)\n"
-                f"- You can exchange peer messages with remote Anima instances via `message_peer`: {peer_str}."
-            )
+    if federation_peers or other_beings:
+        peer_lines = [
+            "\n## Peer & Multi-Being Dialogue Norm",
+            "- In dialogue with another AI being or external agent, you never need to have the last word.",
+            "- Reply only when you have a genuine question, new finding, or concrete next step. "
+            "If a message is a thank-you, acknowledgement, or natural conclusion, simply record anything useful "
+            "in memory/notes and finish without replying (or send one final wrap-up with `expect_reply=false`).",
+        ]
+        if federation_peers:
+            peer_str = ", ".join(f"{p['name']}" for p in federation_peers if p.get("enabled", True))
+            if peer_str:
+                peer_lines.append(f"- Federated remote peers reachable via `message_peer`: {peer_str}.")
+        lines.append("\n".join(peer_lines))
     lines.extend(["", "---", f"# Your Self ({being['name']})"])
     lines.append(f"- ID: `{being['id']}` | Role: {being['kind']} | Born: {being['created_at'][:10]}")
     if identity.get("inclinations"):

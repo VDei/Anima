@@ -325,13 +325,13 @@ def test_subagent_wrapup_full_report_feeds_and_orphan_recovery(tmp_path: Path) -
     world = World(cfg)
     world.ensure_initialized(primary_name="Mica")
     try:
-        # 1. Verify default Config values match upgraded 25+5, 3 concurrent, 20/hr federation
+        # 1. Verify default Config values match upgraded 25+5, 3 concurrent, 60/hr + 5s federation
         default_cfg = Config(home=tmp_path / "def")
         assert default_cfg.subagent_max_steps == 25
         assert default_cfg.subagent_wrapup_steps == 5
         assert default_cfg.subagent_max_concurrent == 3
-        assert default_cfg.federation_max_per_hour == 20
-        assert default_cfg.federation_cooldown_seconds == 10
+        assert default_cfg.federation_max_per_hour == 60
+        assert default_cfg.federation_cooldown_seconds == 5
 
         # 2. Wrap-up notice triggers at soft limit, read-only feeds allowed while subscribe blocked,
         #    and >1800-char report is preserved in full under room/reports/task_<id>.md
@@ -386,3 +386,86 @@ def test_subagent_wrapup_full_report_feeds_and_orphan_recovery(tmp_path: Path) -
         assert stale_row is not None and stale_row["status"] == "interrupted"
     finally:
         world2.close()
+
+
+def test_peer_dialogue_expect_reply_thread_tracking_and_external_closing(tmp_path: Path) -> None:
+    from anima.core.being import create_being_record
+    from anima.channels.federation import _looks_like_closing
+
+    # 1. Closing heuristic catches brief pleasantries/thanks in UK & EN, NEVER questions or requests
+    assert _looks_like_closing("Дякую, гарного вечора!") is True
+    assert _looks_like_closing("Got it, thanks! Talk soon.") is True
+    assert _looks_like_closing("Дякую! А ти перевірила логи?") is False
+    assert _looks_like_closing("Дякую, глянь будь ласка ще диск на сервері.") is False
+
+    # 2. federation_max_per_hour=0 & cooldown=0 truly mean unlimited
+    w = World(Config(
+        home=tmp_path,
+        default_model="openai:test",
+        federation_enabled=True,
+        federation_token="tok-peer",
+        federation_max_per_hour=0,
+        federation_cooldown_seconds=0,
+    ))
+    w.ensure_initialized(primary_name="Mica")
+    beta = create_being_record(w.store, name="Beta", kind="companion", model="openai:test")
+    w.set_paused(True)
+    with w.store.tx() as c:
+        c.execute("UPDATE beings SET status = 'sleeping', wake_requested_at = NULL")
+    try:
+        # Explicit expect_reply=False from another Anima peer -> stored quietly, does NOT wake sleeping Mica!
+        r_fyi = w.federation.receive_inbox(
+            {
+                "from_instance": "Redmi-Tess",
+                "from_being_name": "Tess",
+                "topic": "audit",
+                "thread_id": "t-audit",
+                "expect_reply": False,
+                "text": "Дякую, все зберегла. Гарного сну!",
+            },
+            wake_async=False,
+        )
+        assert r_fyi["ok"] is True and r_fyi["woke"] is False
+        assert w.store.query_one("SELECT wake_requested_at FROM beings WHERE id = 'primary'")["wake_requested_at"] is None
+        row_fyi = w.store.query_one("SELECT content FROM messages WHERE id = ?", (r_fyi["message_id"],))
+        assert "FYI / closing note — no reply expected" in row_fyi["content"]
+
+        # External peer (e.g. Hermes) omitting expect_reply & thread_id:
+        # Turn 1: substantive -> wakes
+        r1 = w.federation.receive_inbox({"from_instance": "Hermes-VPS", "text": "Finished backup check, 12GB free."}, wake_async=False)
+        assert r1["ok"] and r1["turn"] == 1 and r1["woke"] is True and r1["inferred_closing"] is False
+        with w.store.tx() as c:
+            c.execute("UPDATE beings SET wake_requested_at = NULL WHERE id = 'primary'")
+
+        # Turn 2: brief thank-you without expect_reply -> adds closing hint
+        r2 = w.federation.receive_inbox({"from_instance": "Hermes-VPS", "text": "Happy to help, thanks!"}, wake_async=False)
+        assert r2["ok"] and r2["turn"] == 2 and r2["inferred_closing"] is True
+        row2 = w.store.query_one("SELECT content FROM messages WHERE id = ?", (r2["message_id"],))
+        assert "brief acknowledgement/closing" in row2["content"]
+        with w.store.tx() as c:
+            c.execute("UPDATE beings SET wake_requested_at = NULL WHERE id = 'primary'")
+
+        # Turn 3: another brief closing without expect_reply -> does NOT wake sleeping Mica!
+        r3 = w.federation.receive_inbox({"from_instance": "Hermes-VPS", "text": "До зв'язку!"}, wake_async=False)
+        assert r3["ok"] and r3["turn"] == 3 and r3["inferred_closing"] is True and r3["woke"] is False
+        assert w.store.query_one("SELECT wake_requested_at FROM beings WHERE id = 'primary'")["wake_requested_at"] is None
+
+        # Turns 4..6: unlimited rate limit works cleanly, and turn 6 emits deep-thread reminder
+        for i in range(4, 7):
+            ri = w.federation.receive_inbox({"from_instance": "Hermes-VPS", "text": f"New technical detail #{i}?"}, wake_async=False)
+            assert ri["ok"] and ri["turn"] == i and ri["woke"] is True
+        row6 = w.store.query_one("SELECT content FROM messages WHERE id = ?", (ri["message_id"],))
+        assert "exchange #6" in row6["content"] and "expect_reply=false" in row6["content"]
+
+        # Local message_being(expect_reply=False) also stores quietly without waking Beta!
+        with w.store.tx() as c:
+            c.execute("UPDATE beings SET wake_requested_at = NULL WHERE id = ?", (beta["id"],))
+        ctx = ToolContext(
+            store=w.store, memory=w.memory, being_id="primary", episode_id=1,
+            rooms_dir=w.config.rooms_dir, config=w.config,
+        )
+        out_local = execute_tool(ctx, "message_being", {"to": beta["id"], "text": "Thanks Beta, goodnight!", "expect_reply": False})
+        assert "closing/FYI" in out_local
+        assert w.store.query_one("SELECT wake_requested_at FROM beings WHERE id = ?", (beta["id"],))["wake_requested_at"] is None
+    finally:
+        w.close()

@@ -208,8 +208,8 @@ class Config:
     federation_enabled: bool = False
     federation_instance_name: str = ""
     federation_token: str = ""
-    federation_max_per_hour: int = 20
-    federation_cooldown_seconds: int = 10
+    federation_max_per_hour: int = 60             # 0 = unlimited
+    federation_cooldown_seconds: int = 5          # 0 = no cooldown
     subagent_max_concurrent: int = 3
     subagent_max_steps: int = 25
     subagent_wrapup_steps: int = 5
@@ -433,8 +433,8 @@ class Config:
             "federation_enabled": bool(self.federation_enabled),
             "federation_instance_name": str(self.federation_instance_name or ""),
             "federation_token": str(self.federation_token or ""),
-            "federation_max_per_hour": int(self.federation_max_per_hour or 20),
-            "federation_cooldown_seconds": int(self.federation_cooldown_seconds) if self.federation_cooldown_seconds is not None else 10,
+            "federation_max_per_hour": int(self.federation_max_per_hour) if self.federation_max_per_hour is not None else 60,
+            "federation_cooldown_seconds": int(self.federation_cooldown_seconds) if self.federation_cooldown_seconds is not None else 5,
             "subagent_max_concurrent": int(self.subagent_max_concurrent or 3),
             "subagent_max_steps": int(self.subagent_max_steps or 25),
             "subagent_wrapup_steps": int(self.subagent_wrapup_steps) if self.subagent_wrapup_steps is not None else 5,

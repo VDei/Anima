@@ -282,11 +282,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "message_being",
-        "description": "Send a message to another being living in this home (in any language you two choose).",
+        "description": "Send a message to another being living in this home (in any language you two choose). Set expect_reply=false for closing/FYI notes so she is not woken unnecessarily.",
         "parameters": _schema(
             {
                 "to": {"type": "string", "description": "Being ID or name."},
                 "text": {"type": "string", "description": "Your message."},
+                "expect_reply": {"type": "boolean", "description": "Optional: false for a closing note or FYI (default true)."},
             },
             required=["to", "text"],
         ),
@@ -389,12 +390,17 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "message_peer",
-        "description": "Send a message to a federated remote Anima instance over Tailscale (e.g. Mica <-> Tess). Rate-limited to prevent loops.",
+        "description": (
+            "Send a message to a federated remote Anima instance over Tailscale (e.g. Mica <-> Tess). "
+            "Set expect_reply=false for thank-yous, acknowledgements, or closing notes so the peer is not woken into a polite ping-pong loop."
+        ),
         "parameters": _schema(
             {
                 "peer": {"type": "string", "description": "Configured peer name (e.g. 'tess' or 'mica')."},
                 "text": {"type": "string", "description": "Your message to the remote peer."},
                 "topic": {"type": "string", "description": "Optional short topic label."},
+                "thread_id": {"type": "string", "description": "Optional thread ID to continue an ongoing peer exchange."},
+                "expect_reply": {"type": "boolean", "description": "Optional: false for closing/FYI notes that need no reply (default true)."},
                 "to_being": {"type": "string", "description": "Target being on the remote instance (default 'primary')."},
             },
             required=["peer", "text"],
@@ -967,16 +973,20 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if target["id"] == ctx.being_id:
                 return "You can use notes or memories to talk to yourself."
             now = utc_now()
+            expect_reply = bool(args.get("expect_reply", True))
+            stored_text = text if expect_reply else f"[FYI / closing note — no reply expected]\n{text}"
             with ctx.store.tx() as c:
                 c.execute(
                     "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, episode_id, created_at) "
                     "VALUES ('being', ?, 'being', ?, ?, 'internal', ?, ?)",
-                    (ctx.being_id, target["id"], text, ctx.episode_id, now),
+                    (ctx.being_id, target["id"], stored_text, ctx.episode_id, now),
                 )
-                c.execute("UPDATE beings SET wake_requested_at = ? WHERE id = ?", (now, target["id"]))
+                if expect_reply:
+                    c.execute("UPDATE beings SET wake_requested_at = ? WHERE id = ?", (now, target["id"]))
             if ctx.on_event:
-                ctx.on_event("message_between_beings", {"from": ctx.being_id, "to": target["id"], "content": text})
-            return f"Sent message to {target['name']} (`{target['id']}`)."
+                ctx.on_event("message_between_beings", {"from": ctx.being_id, "to": target["id"], "content": text, "expect_reply": expect_reply})
+            closing_note = " (closing/FYI, will see on next natural wake)" if not expect_reply else ""
+            return f"Sent message to {target['name']} (`{target['id']}`){closing_note}."
 
         if name == "create_being":
             count_row = ctx.store.query_one("SELECT COUNT(*) AS n FROM beings")
@@ -1171,10 +1181,13 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 text=str(args.get("text") or ""),
                 topic=str(args.get("topic") or ""),
                 to_being=str(args.get("to_being") or "primary"),
+                thread_id=str(args.get("thread_id") or ""),
+                expect_reply=bool(args.get("expect_reply", True)),
             )
             if not res.get("ok"):
                 return f"Could not send peer message: {res.get('error')}"
-            return f"Delivered peer message to '{res['peer']}'."
+            tag = " (closing/FYI)" if not res.get("expect_reply", True) else ""
+            return f"Delivered peer message to '{res['peer']}'{tag} (thread={res.get('thread_id')}, exchange #{res.get('turn')})."
 
         if name == "connectors":
             if ctx.connectors is None:
