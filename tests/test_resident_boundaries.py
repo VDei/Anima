@@ -455,3 +455,45 @@ def test_cli_name_routes_both_letter_and_response(home, capsys):
         assert main(["--home", str(home.config.home), "say", "--to", "Nora", "Hello"]) == 0
     assert capsys.readouterr().out.strip() == "From Nora"
     assert not home.conversation("primary")
+
+
+@pytest.mark.parametrize("target", ["Nora", "missing", ""])
+def test_telegram_does_not_redirect_unknown_or_ambiguous_addressees(home, target):
+    from anima.channels.telegram import TelegramBridge
+
+    home.set_paused(True)
+    home.config.telegram_bot_token = "test-token"
+    home.config.telegram_chat_id = "123"
+    create_being_record(home.store, kind="companion", name="Nora", model="openai:other")
+    bridge = TelegramBridge(home)
+    messages = [
+        {"caption": "@" + target, "document": {"file_id": "unused", "file_name": "letter.txt"}},
+        {"text": "@primary @Nora is mentioned in this letter"},
+    ]
+    bridge._call = Mock(return_value={"result": [
+        {"update_id": i, "message": {"chat": {"id": 123}, **msg}} for i, msg in enumerate(messages, 10)
+    ]})
+    with patch.object(bridge, "_download_file", return_value=b"secret") as download, patch.object(bridge, "send_text") as notify:
+        bridge.poll_once()
+    download.assert_not_called()
+    notify.assert_called_once()
+    assert home.store.kv_get("telegram_offset") == 12
+    assert home.store.query("SELECT recipient_id,content FROM messages") == [
+        {"recipient_id": "primary", "content": "@Nora is mentioned in this letter"}
+    ]
+
+
+def test_telegram_resolves_target_only_once(home):
+    from anima.channels.telegram import TelegramBridge
+
+    home.set_paused(True)
+    home.config.telegram_bot_token = "test-token"
+    home.config.telegram_chat_id = "123"
+    bridge = TelegramBridge(home)
+    bridge._call = Mock(return_value={"result": [
+        {"update_id": 1, "message": {"chat": {"id": 123}, "text": "@primary @Nora is in this letter"}},
+        {"update_id": 2, "message": {"chat": {"id": 123}, "text": "@Nora Hi there"}},
+    ]})
+    assert bridge.poll_once() == 2
+    assert [r["content"] for r in home.conversation("primary")] == ["@Nora is in this letter"]
+    assert [r["content"] for r in home.conversation(home.get_being("Nora")["id"])] == ["Hi there"]

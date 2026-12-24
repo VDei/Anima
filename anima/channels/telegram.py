@@ -750,10 +750,15 @@ class TelegramBridge:
             being_id = "primary"
             if text.startswith("@"):
                 parts = text[1:].split(None, 1)
-                found = self.world.get_being(parts[0])
-                if found:
-                    being_id = found["id"]
-                    text = parts[1].strip() if len(parts) == 2 else ""
+                found = self.world.get_being(parts[0]) if parts else None
+                if not found:
+                    # Reject before downloading any media. A missing or ambiguous
+                    # address never grants permission to deliver to primary.
+                    self._advance_offset(uid + 1)
+                    self.send_text(chat_id, "Unknown or ambiguous recipient. Please resend using @<being-id>.")
+                    continue
+                being_id = found["id"]
+                text = parts[1].strip() if len(parts) == 2 else ""
 
             channel = "telegram"
             attachments: list[dict[str, Any]] = []
@@ -955,14 +960,6 @@ class TelegramBridge:
                             )
                     doc_block = "\n".join(doc_lines)
                     text = f"{text}\n\n{doc_block}".strip() if text else doc_block
-
-            if being_id == "primary" and text.startswith("@"):
-                parts = text[1:].split(None, 1)
-                if len(parts) == 2:
-                    found = self.world.get_being(parts[0])
-                    if found:
-                        being_id = found["id"]
-                        text = parts[1].strip()
 
             reply_context = None
             replied = msg.get("reply_to_message")
