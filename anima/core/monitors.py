@@ -98,15 +98,22 @@ class MonitorEngine:
             "AND category IN ('briefing','life_checkin')", (locked_being,),
         )
         pending = [row for row in rows if self._automatic_prompt(row["category"], json.loads(row["detail"]))]
+        self._dismiss_pending(pending, locked_being=locked_being)
+
+    def _dismiss_pending(
+        self, pending: list[dict[str, Any]], *, locked_being: str | None = None,
+    ) -> None:
         if not pending:
             return
+        now = utc_now()
         with self.store.tx() as c:
             # Only the holder of the being's wake lock can abandon a saved
             # first prompt. No model response or tool action has occurred yet.
-            for eid in {r["episode_id"] for r in pending if r["episode_id"] is not None}:
+            reserved = {r["episode_id"] for r in pending if r["being_id"] == locked_being and r["episode_id"] is not None}
+            for eid in reserved:
                 retired = c.execute(
-                    "UPDATE episodes SET status='failed', ended_at=?, summary='Automatic prompt disabled before delivery' "
-                    "WHERE id=? AND being_id=? AND status='running' AND steps=0", (utc_now(), eid, locked_being),
+                    "UPDATE episodes SET status='failed', ended_at=?, summary='Signal withdrawn before delivery' "
+                    "WHERE id=? AND being_id=? AND status='running' AND steps=0", (now, eid, locked_being),
                 )
                 if not retired.rowcount:
                     continue
@@ -114,14 +121,10 @@ class MonitorEngine:
                 c.execute("UPDATE life_signals SET episode_id=NULL WHERE episode_id=? AND consumed_at IS NULL", (eid,))
                 state = json.loads(c.execute("SELECT state FROM beings WHERE id=?", (locked_being,)).fetchone()["state"])
                 state["active_episode_id"] = None
-                c.execute("UPDATE beings SET status='sleeping', state=? WHERE id=?", (json.dumps(state), locked_being))
-            self._dismiss_pending(pending)
-
-    def _dismiss_pending(self, pending: list[dict[str, Any]]) -> None:
-        if not pending:
-            return
-        now = utc_now()
-        with self.store.tx() as c:
+                c.execute(
+                    "UPDATE beings SET status='sleeping', state=?, wake_requested_at=COALESCE(wake_requested_at, ?) WHERE id=?",
+                    (json.dumps(state), now, locked_being),
+                )
             affected = set()
             for row in pending:
                 changed = c.execute(
@@ -493,8 +496,8 @@ class MonitorEngine:
         live = {slot(e) for e in events}
         overlaps = {frozenset((slot(c["event_a"]), slot(c["event_b"]))) for c in conflicts}
         pending = self.store.query(
-            "SELECT id, being_id, category, detail FROM life_signals "
-            "WHERE being_id=? AND consumed_at IS NULL AND episode_id IS NULL "
+            "SELECT id, being_id, category, detail, episode_id FROM life_signals "
+            "WHERE being_id=? AND consumed_at IS NULL "
             "AND (dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%')", (being_id,),
         )
         stale = []
@@ -510,6 +513,16 @@ class MonitorEngine:
                 in_window = max(datetime.fromisoformat(e["start"]) for e in pair) <= end
                 if expired or (complete and in_window and frozenset(map(slot, pair)) not in overlaps):
                     stale.append(row)
+        if any(row["episode_id"] is not None for row in stale):
+            # A scanner may overlap a live provider call in another process.
+            # Only rebuild an interrupted prompt if we can own the wake.
+            lock = self.world._lock_for(being_id)
+            if lock.acquire():
+                try:
+                    self._dismiss_pending(stale, locked_being=being_id)
+                finally:
+                    lock.release()
+                return
         self._dismiss_pending(stale)
 
     def _check_calendar(

@@ -541,6 +541,14 @@ class FederationHub:
                     else:
                         self.store.kv_set(thread_key, previous)
 
+        def unconfirmed() -> dict[str, Any]:
+            # A timeout, broken response or dropped connection may follow
+            # acceptance. Keep the reservation to prevent duplicate turns.
+            return {
+                "ok": False, "delivery_unknown": True, "thread_id": tid, "turn": turn,
+                "error": "Peer delivery unconfirmed. Verify receipt before resending.",
+            }
+
         payload = {
             "from_instance": self.instance_name(),
             "from_being_id": from_being_id,
@@ -559,6 +567,9 @@ class FederationHub:
                 release_reservation()
                 return {"ok": False, "error": str(resp.get("error") or "Peer rejected the message.")}
         except urllib.error.HTTPError as exc:
+            if exc.code == 408 or exc.code >= 500:
+                exc.close()
+                return unconfirmed()
             release_reservation()
             detail = ""
             try:
@@ -576,12 +587,7 @@ class FederationHub:
             if isinstance(reason, (ConnectionRefusedError, PermissionError, socket.gaierror, ssl.SSLCertVerificationError)):
                 release_reservation()
                 return {"ok": False, "error": f"Peer unreachable: {exc}"}
-            # A timeout, broken response or dropped connection may follow
-            # acceptance. Keep the reservation to prevent duplicate turns.
-            return {
-                "ok": False, "delivery_unknown": True, "thread_id": tid, "turn": turn,
-                "error": "Peer delivery unconfirmed. Verify receipt before resending.",
-            }
+            return unconfirmed()
 
         now = utc_now()
         closing_tag = " (closing/FYI)" if not expect_reply else ""

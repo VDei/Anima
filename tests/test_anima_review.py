@@ -903,13 +903,17 @@ def test_telegram_skips_failed_notification_and_retries_only_unsent(world, faile
     assert all(world.store.kv_get(f"tg_approval_notified:{i}") for i in range(1, 7))
 
 
-def test_federation_timeout_keeps_reservation_after_possible_acceptance(world):
+@pytest.mark.parametrize("gateway", [False, True])
+def test_federation_timeout_keeps_reservation_after_possible_acceptance(world, gateway):
+    from urllib.error import HTTPError
+
     world.config.federation_enabled = True
     world.config.federation_token = "test"
     world.config.federation_cooldown_seconds = 0
     world.config.federation_max_per_hour = 1
     world.federation.add_peer(name="tess", url="http://127.0.0.1:8421")
-    world.federation._signed_request = Mock(side_effect=TimeoutError("lost response"))
+    error = HTTPError("http://peer.test", 504, "Gateway timeout", {}, None) if gateway else TimeoutError("lost response")
+    world.federation._signed_request = Mock(side_effect=error)
     msg = dict(from_being_id="primary", peer_name="tess", text="Hello")
     assert world.federation.send_to_peer(**msg)["delivery_unknown"]
     assert not world.federation.send_to_peer(**msg)["ok"]
@@ -917,13 +921,20 @@ def test_federation_timeout_keeps_reservation_after_possible_acceptance(world):
     world.federation._signed_request.assert_called_once()
 
 
-def test_verified_cancellations_retire_alerts_but_missing_source_does_not(world, tmp_path):
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_verified_cancellations_retire_alerts_but_missing_source_does_not(world, tmp_path, interrupted):
     a = "UID:a\nSUMMARY:One\nDTSTART:20261221T085000Z\nDTEND:20261221T093000Z"
     b = "UID:b\nSUMMARY:Two\nDTSTART:20261221T085500Z\nDTEND:20261221T094500Z"
     calendar_fixture(world, tmp_path, a, b)
     mon = world.monitors.add_monitor(kind="calendar", name="Agenda")
     world.monitors.run_monitor(mon, now_utc=MORNING)
     assert len(world.monitors.unconsumed_signals("primary")) == 3
+    if interrupted:
+        world.router.complete_with_failover.side_effect = KeyboardInterrupt()
+        with pytest.raises(KeyboardInterrupt):
+            world.wake_being("primary", "urgent_signal")
+        world.router.complete_with_failover = Mock(side_effect=sleep_reply)
+        world.start_daemon()
     (tmp_path / "calendar.ics").unlink()
     world.monitors.run_monitor(mon, now_utc=MORNING)
     assert len(world.monitors.unconsumed_signals("primary")) == 3
@@ -931,6 +942,8 @@ def test_verified_cancellations_retire_alerts_but_missing_source_does_not(world,
     world.monitors.run_monitor(mon, now_utc=MORNING)
     assert not world.monitors.unconsumed_signals("primary")
     assert not world.get_being()["wake_requested_at"]
+    assert world.step_once() == []
+    world.router.complete_with_failover.assert_not_called()
 
 
 def test_turning_off_habit_updates_during_dream_preserves_memory_only(world):
@@ -948,3 +961,37 @@ def test_turning_off_habit_updates_during_dream_preserves_memory_only(world):
     world.config.life_partner_mode = True
     assert not world.habits.get_snapshot("primary")["profile"].get("routines")
     assert world.store.query_one("SELECT id FROM memories WHERE kind='dream'")
+
+
+def test_calendar_rescan_does_not_interrupt_a_live_thought(world, tmp_path):
+    meeting = "UID:focus\nSUMMARY:Focus\nDTSTART:20261221T085000Z\nDTEND:20261221T093000Z"
+    calendar_fixture(world, tmp_path, meeting)
+    mon = world.monitors.add_monitor(kind="calendar", name="Agenda")
+    world.monitors.run_monitor(mon, now_utc=MORNING)
+
+    def responding(*args, **kwargs):
+        calendar_fixture(world, tmp_path, meeting + "\nSTATUS:CANCELLED")
+        world.monitors.run_monitor(mon, now_utc=MORNING)
+        assert world.get_being()["status"] == "awake"
+        assert world.store.query_one("SELECT id FROM episodes WHERE status='running'")
+        return sleep_reply()
+
+    world.router.complete_with_failover.side_effect = responding
+    assert world.wake_being("primary", "urgent_signal")["ok"]
+    assert world.store.query_one("SELECT status FROM episodes")["status"] == "done"
+
+
+def test_confirmed_peer_rejection_restores_quota_and_turn(world):
+    from urllib.error import HTTPError
+
+    world.config.federation_enabled = True
+    world.config.federation_token = "test"
+    world.config.federation_max_per_hour = 1
+    world.federation.add_peer(name="tess", url="http://127.0.0.1:8421")
+    world.federation._signed_request = Mock(side_effect=[
+        HTTPError("http://peer.test", 429, "Rate limited", {}, None), {"ok": True},
+    ])
+    msg = dict(from_being_id="primary", peer_name="tess", text="Hello")
+    assert not world.federation.send_to_peer(**msg)["ok"]
+    assert world.federation.send_to_peer(**msg)["turn"] == 1
+    assert len(world.store.kv_get("fed_rl:out:tess")) == 1
