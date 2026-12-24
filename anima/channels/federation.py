@@ -95,9 +95,9 @@ class FederationHub:
 
     def _check_rate_limit(self, direction: str, peer_key: str) -> tuple[bool, str]:
         now = time.time()
-        max_per_hour = max(1, int(self.world.config.federation_max_per_hour or 6))
+        max_per_hour = max(1, int(self.world.config.federation_max_per_hour or 20))
         raw_cd = self.world.config.federation_cooldown_seconds
-        cooldown = max(0, 30 if raw_cd is None else int(raw_cd))
+        cooldown = max(0, 10 if raw_cd is None else int(raw_cd))
         kv_key = f"fed_rl:{direction}:{peer_key.lower()[:60]}"
         raw = self.store.kv_get(kv_key, [])
         stamps = [float(t) for t in raw if isinstance(t, (int, float)) and (now - float(t)) < 3600.0] if isinstance(raw, list) else []

@@ -208,10 +208,11 @@ class Config:
     federation_enabled: bool = False
     federation_instance_name: str = ""
     federation_token: str = ""
-    federation_max_per_hour: int = 6
-    federation_cooldown_seconds: int = 30
-    subagent_max_concurrent: int = 2
-    subagent_max_steps: int = 10
+    federation_max_per_hour: int = 20
+    federation_cooldown_seconds: int = 10
+    subagent_max_concurrent: int = 3
+    subagent_max_steps: int = 25
+    subagent_wrapup_steps: int = 5
     providers: dict[str, dict[str, Any]] = field(default_factory=dict)
     api_keys: dict[str, str] = field(default_factory=dict)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
@@ -432,10 +433,11 @@ class Config:
             "federation_enabled": bool(self.federation_enabled),
             "federation_instance_name": str(self.federation_instance_name or ""),
             "federation_token": str(self.federation_token or ""),
-            "federation_max_per_hour": int(self.federation_max_per_hour or 6),
-            "federation_cooldown_seconds": int(self.federation_cooldown_seconds) if self.federation_cooldown_seconds is not None else 30,
-            "subagent_max_concurrent": int(self.subagent_max_concurrent or 2),
-            "subagent_max_steps": int(self.subagent_max_steps or 10),
+            "federation_max_per_hour": int(self.federation_max_per_hour or 20),
+            "federation_cooldown_seconds": int(self.federation_cooldown_seconds) if self.federation_cooldown_seconds is not None else 10,
+            "subagent_max_concurrent": int(self.subagent_max_concurrent or 3),
+            "subagent_max_steps": int(self.subagent_max_steps or 25),
+            "subagent_wrapup_steps": int(self.subagent_wrapup_steps) if self.subagent_wrapup_steps is not None else 5,
             "providers": self.providers,
             "api_keys": self.api_keys,
         }
@@ -514,7 +516,7 @@ class Config:
                     "email_allowed_senders", "email_maildir_path", "email_triage_enabled",
                     "federation_enabled", "federation_instance_name", "federation_token",
                     "federation_max_per_hour", "federation_cooldown_seconds",
-                    "subagent_max_concurrent", "subagent_max_steps",
+                    "subagent_max_concurrent", "subagent_max_steps", "subagent_wrapup_steps",
                 ):
                     if key in raw and raw[key] is not None:
                         val = raw[key]

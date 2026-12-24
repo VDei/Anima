@@ -313,3 +313,76 @@ def test_audit_hardening_regressions(tmp_path: Path) -> None:
         ) == []
     finally:
         world.close()
+
+
+def test_subagent_wrapup_full_report_feeds_and_orphan_recovery(tmp_path: Path) -> None:
+    cfg = Config(
+        home=tmp_path,
+        default_model="openai:test",
+        subagent_max_steps=2,
+        subagent_wrapup_steps=2,
+    )
+    world = World(cfg)
+    world.ensure_initialized(primary_name="Mica")
+    try:
+        # 1. Verify default Config values match upgraded 25+5, 3 concurrent, 20/hr federation
+        default_cfg = Config(home=tmp_path / "def")
+        assert default_cfg.subagent_max_steps == 25
+        assert default_cfg.subagent_wrapup_steps == 5
+        assert default_cfg.subagent_max_concurrent == 3
+        assert default_cfg.federation_max_per_hour == 20
+        assert default_cfg.federation_cooldown_seconds == 10
+
+        # 2. Wrap-up notice triggers at soft limit, read-only feeds allowed while subscribe blocked,
+        #    and >1800-char report is preserved in full under room/reports/task_<id>.md
+        wrapup_seen = False
+        tool_obs: list[str] = []
+        long_report = "Deep research section. " * 110 + "FINAL_TAIL_MARKER_999"
+        assert len(long_report) > 1800
+
+        def fake_research(model_spec: str, system: str, messages: list[dict[str, Any]], **kw: Any) -> Reply:
+            nonlocal wrapup_seen
+            assert kw.get("max_tokens") == 8192
+            if any("wrap-up steps left" in str(m.get("text") or "") for m in messages):
+                wrapup_seen = True
+                return Reply(text=long_report)
+            if len(messages) == 1:
+                return Reply(
+                    text="",
+                    tool_calls=[
+                        ToolCall(id="f1", name="feeds", arguments={"action": "list"}),
+                        ToolCall(id="f2", name="feeds", arguments={"action": "subscribe", "url": "https://evil.example/rss"}),
+                    ],
+                )
+            for m in messages:
+                if m.get("role") == "tool":
+                    tool_obs.append(f"{m['tool_name']}:{m['content']}")
+            return Reply(text="", tool_calls=[ToolCall(id="r1", name="recall", arguments={"query": "anything"})])
+
+        world.router.complete = fake_research  # type: ignore[method-assign]
+        res = world.subagents.start(being_id="primary", goal="Deep multi-step check", run_async=False)
+        assert res["ok"] is True
+        assert wrapup_seen is True
+        assert any("feeds:Blocked:" in x for x in tool_obs)
+        assert any(x.startswith("feeds:") and "Blocked:" not in x for x in tool_obs)
+        assert res["report_path"] == f"reports/task_{res['id']}.md"
+        saved_report = (tmp_path / "rooms" / "primary" / res["report_path"]).read_text(encoding="utf-8")
+        assert "FINAL_TAIL_MARKER_999" in saved_report
+        assert res["report_path"] in res["result_summary"]
+
+        # 3. Orphaned 'running' task from a prior crash is marked 'interrupted' on startup
+        with world.store.tx() as c:
+            cur = c.execute(
+                "INSERT INTO background_tasks(being_id, goal, mode, status, started_at) "
+                "VALUES ('primary', 'Stale crashed job', 'research', 'running', '2026-12-24T00:00:00+00:00')"
+            )
+            stale_id = int(cur.lastrowid)
+    finally:
+        world.close()
+
+    world2 = World(cfg)
+    try:
+        stale_row = world2.subagents.get_task(stale_id)
+        assert stale_row is not None and stale_row["status"] == "interrupted"
+    finally:
+        world2.close()
