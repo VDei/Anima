@@ -203,7 +203,7 @@ def create_federation_server(
             except Exception:
                 self._send_json({"ok": False, "error": "Invalid JSON body."}, status=400)
                 return
-            res = world.federation.receive_inbox(body, wake_async=True)
+            res = world.federation.receive_inbox(body, wake_async=True, from_listener=True)
             self._send_json(res, status=int(res.get("status_code") or (200 if res.get("ok") else 400)))
 
     return _FederationHTTPServer((bind_host, bind_port), FederationHandler)
@@ -569,6 +569,7 @@ class FederationHub:
     # ---- Auth verification (inbound) ----
 
     def verify_request(self, headers: Any, body: bytes) -> tuple[bool, int, str]:
+        self.world.config.refresh()
         if not self.world.config.federation_enabled:
             return False, 403, "Federation is disabled on this Anima instance."
         candidates = self._candidate_inbound_tokens()
@@ -640,6 +641,9 @@ class FederationHub:
             return json.loads(resp.read(200_000).decode("utf-8", errors="replace"))
 
     def ping_peer(self, peer_name: str) -> dict[str, Any]:
+        self.world.config.refresh()
+        if not self.world.config.federation_enabled:
+            return {"ok": False, "error": "Federation is disabled on this Anima instance."}
         peer = self.get_peer(peer_name)
         if not peer:
             return {"ok": False, "error": f"Unknown peer '{peer_name}'."}
@@ -685,6 +689,7 @@ class FederationHub:
         thread_id: str = "",
         expect_reply: bool = True,
     ) -> dict[str, Any]:
+        self.world.config.refresh()
         if not self.world.config.federation_enabled:
             return {"ok": False, "error": "Federation is disabled on this Anima instance."}
         if error := _message_limit_error(text, topic, thread_id, to_being):
@@ -715,11 +720,19 @@ class FederationHub:
         dialog_peer = self._dialog_peer(peer, from_being_id, thread_id)
         if not dialog_peer:
             return {"ok": False, "error": "The selected peer does not match this thread."}
-        with self.store.tx():
+
+        def delivery_current() -> bool:
+            cfg = self.world.config
+            cfg.refresh()
             current = self._reply_peer(peer_name, from_being_id, thread_id)
-            if (not current or not current["enabled"] or self._route(current) != dialog_peer
-                    or any(current[k] != peer[k] for k in ("id", "url", "token_env"))):
-                return {"ok": False, "error": "Peer changed before delivery."}
+            return bool(cfg.federation_enabled and current and current["enabled"]
+                        and self._route(current) == dialog_peer
+                        and all(current[k] == peer[k] for k in ("id", "url", "token_env"))
+                        and cfg.get_federation_token(current["token_env"] or "FEDERATION_TOKEN") == tok)
+
+        with self.store.tx():
+            if not delivery_current():
+                return {"ok": False, "error": "Federation settings or peer changed before delivery."}
             to_being = self._reply_target(dialog_peer, from_being_id, thread_id, to_being.strip())
             if not to_being:
                 return {"ok": False, "error": "Select the remote resident ID for this thread, or use a new thread."}
@@ -778,6 +791,16 @@ class FederationHub:
             "text": clean_text,
             "sent_at": utc_now(),
         }
+        # Discovery and quota reservation may have outlived a settings
+        # change. Only release the reservation if no POST has started.
+        try:
+            current = delivery_current()
+        except Exception:
+            release_reservation()
+            raise
+        if not current:
+            release_reservation()
+            return {"ok": False, "error": "Federation settings or peer changed before delivery."}
         try:
             resp = self._signed_request(f"{peer['url']}/api/federation/inbox", tok, payload=payload, method="POST")
             if not isinstance(resp, dict) or not isinstance(resp.get("ok"), bool):
@@ -837,7 +860,9 @@ class FederationHub:
 
     # ---- Inbound ----
 
-    def receive_inbox(self, payload: dict[str, Any], *, wake_async: bool = True) -> dict[str, Any]:
+    def receive_inbox(
+        self, payload: dict[str, Any], *, wake_async: bool = True, from_listener: bool = False,
+    ) -> dict[str, Any]:
         if not all(_valid_peer_id(payload.get(key, "")) for key in ("from_instance", "from_being_id", "from_being_name")):
             return {"ok": False, "status_code": 400, "error": "Invalid peer sender identifier."}
         from_inst = _clean_single_line(payload.get("from_instance") or "remote", 60) or "remote"
@@ -882,6 +907,10 @@ class FederationHub:
 
         # Commit quota, turn, letter and wake request as one inbox receipt.
         with self.store.tx() as c:
+            if from_listener:
+                self.world.config.refresh()
+                if not self.world.config.federation_enabled:
+                    return {"ok": False, "status_code": 403, "error": "Federation is disabled."}
             routes = self._matching_routes(peer_key)
             if not routes:
                 if self.store.kv_get(f"fed_route:{peer_key}") or self.store.kv_get(f"fed_retired:{peer_key}"):

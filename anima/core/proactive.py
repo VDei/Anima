@@ -371,6 +371,7 @@ class ProactiveLifeEngine:
         with_calendar = self.world.config.connectors_enabled
         source_ids = self.world.connectors.calendar_source_ids() if with_calendar else []
         stamp = {}
+        pause_generation = self.store.kv_get("pause_generation", 0)
         if with_calendar and _attempt >= 2:
             sections.append("Calendar unavailable. Schedule changed during both scans.")
         elif with_calendar:
@@ -435,6 +436,8 @@ class ProactiveLifeEngine:
             wake_if_urgent=wake_now,
             checkpoint=checkpoint,
         )
+        if stamp and sig.get("created") and not self.world.is_paused() and not self.world.config.calendar_ics_paths:
+            self.world.monitors.remember_briefing(sig["id"], pause_generation, stamp)
         if sig.get("skipped") == "configuration_changed" and _attempt < 2:
             return self.trigger_briefing(bid, now_local=now_l, wake_now=wake_now, manual=manual,
                                          schedule=schedule, check_command=check_command, _attempt=_attempt + 1)

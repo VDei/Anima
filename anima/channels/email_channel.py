@@ -18,10 +18,12 @@ import hashlib
 import html
 import imaplib
 import logging
+import os
 import quopri
 import re
 import smtplib
 import ssl
+import stat
 import time
 from email.message import EmailMessage
 from pathlib import Path
@@ -278,6 +280,7 @@ class EmailChannel:
         mdir = str(cfg.email_maildir_path or "").strip()
         if mdir:
             root = Path(mdir).expanduser()
+            incremental = only_unseen_imap and skip_seen
             candidates: list[tuple[float, str, Path, int, int]] = []
             seen_paths: set[Path] = set()
             if not root.is_dir():
@@ -286,15 +289,21 @@ class EmailChannel:
             for sub in (root / "new", root / "cur", root):
                 if sub.exists() and sub.is_dir():
                     for fp in sub.iterdir():
-                        if not fp.is_file() or fp.name.startswith("."):
+                        if fp.name.startswith("."):
                             continue
                         try:
+                            st = fp.stat()
+                            if not stat.S_ISREG(st.st_mode):
+                                continue
                             rp = fp.resolve()
                             if rp in seen_paths:
                                 continue
-                            st = fp.stat()
-                        except OSError:
+                        except OSError as exc:
                             warn("Partial inbox. Some files could not be checked.")
+                            # We do not know this item's position. A client
+                            # may just have moved it between new/ and cur/.
+                            if incremental and not (isinstance(exc, FileNotFoundError) and os.path.islink(fp)):
+                                return [], None
                             continue
                         if st.st_size > max_raw_bytes:
                             warn("Partial inbox. A message exceeded the size limit.")
@@ -303,7 +312,6 @@ class EmailChannel:
                         candidates.append((st.st_mtime, fp.name, rp, st.st_size, st.st_mtime_ns))
             # Deliver corrections after the instructions they amend, across
             # batch boundaries too. Read-only previews show newest mail first.
-            incremental = only_unseen_imap and skip_seen
             candidates.sort(key=lambda item: (item[4], item[1], str(item[2])), reverse=not incremental)
             for _, _, rp, st_size, st_mtime_ns in candidates:
                 fkey = self._file_seen_key(rp, st_size, st_mtime_ns)
@@ -313,6 +321,8 @@ class EmailChannel:
                     entries.append((rp.read_bytes(), fkey))
                 except OSError:
                     warn("Partial inbox. Some files could not be read.")
+                    if incremental:
+                        break  # Only deliver the ordered prefix before the gap.
                     continue
                 if len(entries) >= max_fetch:
                     break

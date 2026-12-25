@@ -129,7 +129,7 @@ class MonitorEngine:
     def __init__(self, world: "World") -> None:
         self.world = world
         self.store: Store = world.store
-        self._recent_calendar: tuple[float, list[str], dict[str, str]] | None = None
+        self._recent_briefing: tuple[int, float, int, dict[str, str]] | None = None
 
     # ---- Life Signals ----
 
@@ -176,30 +176,50 @@ class MonitorEngine:
             return not current
         return not set(detail["calendar_sources"]).issubset(current)
 
+    def remember_briefing(self, signal_id: int, generation: int, stamp: dict[str, str]) -> None:
+        """Reuse only a committed, immediate external read for its own briefing."""
+        receipt = (signal_id, time.monotonic(), generation, dict(stamp))
+        self.store.after_commit(lambda: setattr(self, "_recent_briefing", receipt))
+
     def refresh_calendar_before_wake(self, being_id: str) -> None:
         """Recheck delayed work even when no calendar monitor is due."""
         cfg = self.world.config
         if not cfg.connectors_enabled:
             return
         rows = self.store.query(
-            "SELECT category, summary, detail FROM life_signals WHERE being_id=? AND consumed_at IS NULL "
+            "SELECT id, category, summary, detail FROM life_signals WHERE being_id=? AND consumed_at IS NULL "
             "AND (category='briefing' OR dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%')",
             (being_id,),
         )
-        if not any(row["category"] != "briefing" or self._includes_calendar(row["summary"], json.loads(row["detail"]))
-                   for row in rows):
+        now = datetime.now(timezone.utc)
+        through = None
+        for row in rows:
+            detail = json.loads(row["detail"])
+            if row["category"] == "briefing":
+                if self._includes_calendar(row["summary"], detail):
+                    through = max(through or now, now + timedelta(hours=24))
+                continue
+            events = (detail["event_a"], detail["event_b"]) if row["category"] == "calendar_conflict" else (detail,)
+            for event in events:
+                # The scan end is exclusive. A monitor can cover more than
+                # the 24-hour briefing, including both sides of a conflict.
+                start = _parse_iso(event["start"]) or now
+                through = max(through or now, start + timedelta(seconds=1))
+        if through is None:
             return
+        horizon = max(24, math.ceil((through - now).total_seconds() / 3600))
         # The direct read reconciles existing work only. Its callback defers
         # changes to reserved prompts until we recheck under the wake lock.
         connectors = self.world.connectors
-        recent, self._recent_calendar = self._recent_calendar, None
-        if (recent and not cfg.calendar_ics_paths and time.monotonic() - recent[0] < 5
-                and recent[1] == connectors.calendar_source_ids() and connectors.calendar_read_current(recent[2])):
-            return  # Reuse an immediate URL/CLI scan rather than repeating external I/O.
-        now = datetime.now(timezone.utc)
+        recent, self._recent_briefing = self._recent_briefing, None
+        if (recent and len(rows) == 1 and recent[0] == rows[0]["id"] and not cfg.calendar_ics_paths
+                and time.monotonic() - recent[1] < 5 and recent[2] == self.store.kv_get("pause_generation", 0)
+                and detail.get("calendar_sources") == connectors.calendar_source_ids()
+                and connectors.calendar_read_current(recent[3])):
+            return
         previous = {"digest": self.store.kv_get("calendar_snapshot")}
         try:
-            connectors.fetch_calendar_events(hours_ahead=24, hours_behind=0, now_utc=now)
+            connectors.fetch_calendar_events(hours_ahead=horizon, hours_behind=0, now_utc=now)
         except (OSError, ValueError, OverflowError, RuntimeError) as exc:
             log.warning("Calendar refresh unavailable before wake: %s", exc)
             self.reconcile_calendar_read([], [], ["Calendar unavailable. The schedule could not be verified."],
@@ -1079,11 +1099,6 @@ class MonitorEngine:
         def pair(conflict):
             return frozenset(occurrence(conflict[k]) for k in ("event_a", "event_b"))
 
-        # Immediate delivery can reuse a just-completed external scan from
-        # this process. Never reuse a result queued during a pause.
-        self._recent_calendar = None
-        if stamp and not self.world.is_paused() and not self.world.config.calendar_ics_paths:
-            self._recent_calendar = (time.monotonic(), self.world.connectors.calendar_source_ids(), dict(stamp))
         targets = self.store.query(
             "SELECT DISTINCT being_id FROM life_signals WHERE consumed_at IS NULL AND "
             "(dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%' OR category='briefing')",

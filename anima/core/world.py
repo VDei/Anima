@@ -209,8 +209,9 @@ class World:
         return bool(self.store.kv_get("paused", False))
 
     def set_paused(self, paused: bool) -> None:
-        self.store.kv_set("paused", bool(paused))
-        self.monitors._recent_calendar = None
+        with self.store.tx():
+            self.store.kv_set("paused", bool(paused))
+            self.store.kv_set("pause_generation", self.store.kv_get("pause_generation", 0) + 1)
         self.store.log_event("home_paused" if paused else "home_resumed", {})
         self.publish("home_status", {"paused": bool(paused)})
 

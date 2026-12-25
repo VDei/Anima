@@ -6606,3 +6606,219 @@ def test_delayed_calendar_refresh_failure_cannot_block_a_letter(home):
     first = prompt(home)
     assert "Please write" in first and "Calendar unavailable" in first
     assert "Morning Briefing Context" in first and "Plan" not in first
+
+
+@pytest.mark.parametrize("stage", ["race", "restart"])
+@pytest.mark.parametrize("partial", [True, False])
+@pytest.mark.parametrize("action", ["deleted", "restored"])
+def test_calendar_removal_survives_interrupted_or_superseded_reconciliation(home, stage, partial, action):
+    now = datetime.now(timezone.utc)
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file, other = cfg.home / "events.ics", cfg.home / "other.ics"
+    cfg.calendar_ics_paths = [str(file), str(other)]
+    cfg.save()
+    date = (now + timedelta(minutes=10)).strftime("%Y%m%dT%H%M%SZ")
+    original = ("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:team\nSUMMARY:Lunch\n"
+                f"DTSTART:{date}\nDURATION:PT30M\nEND:VEVENT\nEND:VCALENDAR\n")
+    empty = "BEGIN:VCALENDAR\nEND:VCALENDAR\n"
+    file.write_text(original)
+    other.write_text(empty)
+    home.monitors.run_monitor(home.monitors.add_monitor(kind="calendar", name="Agenda"))
+    assert home.get_being()["wake_requested_at"]
+    file.write_text(empty)
+    if partial:
+        other.unlink()
+
+    def supersede(*args):
+        other.unlink(missing_ok=True)
+        changed = original if action == "restored" else empty
+        file.write_text(changed.replace("BEGIN:VCALENDAR\n", "BEGIN:VCALENDAR\nX-WR-CALNAME:Day\n"))
+        with closing(World(Config.load(cfg.home))) as again:
+            again.connectors.fetch_calendar_events()
+        home.monitors.reconcile_calendar_read(*args)
+
+    if stage == "restart":
+        with patch.object(home.connectors, "on_calendar_read", side_effect=KeyboardInterrupt):
+            with pytest.raises(KeyboardInterrupt):
+                home.connectors.fetch_calendar_events()
+        other.unlink(missing_ok=True)
+        if action == "restored":
+            file.write_text(original)
+    else:
+        with patch.object(home.connectors, "on_calendar_read", side_effect=supersede):
+            home.connectors.fetch_calendar_events()
+    with closing(World(Config.load(cfg.home))) as again:
+        again.router.complete_with_failover = Mock(side_effect=sleep)
+        again.start_daemon()
+        again.connectors.fetch_calendar_events()
+        assert bool(again.get_being()["wake_requested_at"]) == (action == "restored")
+        assert bool(again.step_once()) == (action == "restored")
+        assert again.router.complete_with_failover.call_count == int(action == "restored")
+        assert not again.monitors.unconsumed_signals("primary")
+        again.connectors.fetch_calendar_events()
+        assert not again.store.kv_get("calendar_revisions").get("removed")
+
+
+@pytest.mark.parametrize("stage", ["open", "stat", "move"])
+def test_maildir_gap_cannot_reverse_a_creator_correction(home, stage):
+    import os
+    from pathlib import Path
+    mailbox(home, "creator@example.org", "Original")
+    inbox = Path(home.config.email_maildir_path)
+    (inbox / "test.eml").unlink()
+    (inbox / "new").mkdir()
+    (inbox / "cur").mkdir()
+    for i, subject in enumerate(["First", "Second", "Third"]):
+        msg = EmailMessage()
+        msg["From"] = "creator@example.org"
+        msg["Subject"] = subject
+        msg.set_content(["Initial", "Send the draft", "Cancel the draft"][i])
+        file = inbox / "new" / f"{i}.eml"
+        file.write_bytes(msg.as_bytes())
+        stamp = 1730000000 + i
+        os.utime(file, (stamp, stamp))
+    second = inbox / "new" / "1.eml"
+    attribute = "stat" if stage == "stat" else "read_bytes"
+    original = getattr(Path, attribute)
+
+    def interrupted(path, *args, **kwargs):
+        if path == second:
+            if stage != "move":
+                raise OSError("Temporary mailbox failure")
+            second.rename(inbox / "cur" / "1.eml:2,S")
+        return original(path, *args, **kwargs)
+
+    with patch.object(Path, attribute, interrupted):
+        result = home.email_channel.poll_once(defer_wake=True)
+        assert not any("Cancel the draft" in row["content"] for row in home.conversation("primary"))
+        assert result["warnings"]
+    home.email_channel.poll_once(defer_wake=True)
+    assert len(home.conversation("primary")) == 3
+    assert home.step_once()[0]["ok"]
+    first = prompt(home)
+    assert first.index("Initial") < first.index("Send the draft") < first.index("Cancel the draft")
+
+
+@pytest.mark.parametrize("hours", [30, 72])
+@pytest.mark.parametrize("change", ["delete", "rename", "same"])
+def test_wake_refresh_covers_full_pending_conflict_horizon(home, hours, change):
+    now = datetime.now(timezone.utc)
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file = cfg.home / "events.ics"
+    cfg.calendar_ics_paths = [str(file)]
+    date = (now + timedelta(hours=hours)).strftime("%Y%m%dT%H%M%SZ")
+    first = f"BEGIN:VEVENT\nUID:a\nSUMMARY:Call\nDTSTART:{date}\nDURATION:PT30M\nEND:VEVENT\n"
+    second = first.replace("UID:a", "UID:b").replace("Call", "Meeting")
+    file.write_text("BEGIN:VCALENDAR\n" + first + second + "END:VCALENDAR\n")
+    home.set_paused(True)
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda",
+                                    config={} if hours == 30 else {"hours_ahead": 80})
+    home.monitors.run_monitor(mon)
+    assert home.get_being()["wake_requested_at"]
+    if change == "delete":
+        file.write_text(file.read_text().replace(second, ""))
+    elif change == "rename":
+        file.write_text(file.read_text().replace("Meeting", "Workshop"))
+    home.set_paused(False)
+    assert bool(home.step_once()) == (change != "delete")
+    if change == "delete":
+        home.router.complete_with_failover.assert_not_called()
+    else:
+        first = prompt(home)
+        assert "calendar_conflict" in first
+        assert ("Workshop" in first) == (change == "rename")
+        assert ("'Meeting'" in first) == (change == "same")
+
+
+@pytest.mark.parametrize("when", ["before", "discovery", "reserved"])
+def test_disabling_peer_delivery_never_spends_an_unsent_turn(home, when):
+    cfg = home.config
+    cfg.federation_enabled = True
+    cfg.federation_token = "test"
+    cfg.federation_cooldown_seconds = 0
+    cfg.federation_max_per_hour = 1
+    cfg.save()
+    other = Config.load(cfg.home)
+    hub = home.federation
+    hub.add_peer(name="Friend", url="http://127.0.0.1:1")
+    assert hub.receive_inbox(dict(from_instance="Workshop", from_being_id="guest", text="Hi",
+                                  thread_id="Plan"), wake_async=False)["ok"]
+    calls = []
+
+    def disable():
+        assert other.mutate(lambda c: setattr(c, "federation_enabled", False))["ok"]
+
+    def transport(*args, method, **kwargs):
+        calls.append(method)
+        if when == "discovery" and method == "GET":
+            disable()
+        return {"ok": True, "instance": "Workshop", "to_being": "guest"}
+
+    advance = hub._advance_thread
+    def reserve(*args, **kwargs):
+        result = advance(*args, **kwargs)
+        if when == "reserved":
+            disable()
+        return result
+
+    hub._signed_request = transport
+    if when == "before":
+        disable()
+    details = dict(from_being_id="primary", peer_name="Friend", thread_id="Plan", text="Hello")
+    with patch.object(hub, "_advance_thread", side_effect=reserve):
+        result = hub.send_to_peer(**details)
+    assert not result["ok"] and not result.get("delivery_unknown")
+    assert calls == ([] if when == "before" else ["GET"])
+    assert not home.store.kv_get("fed_rl:out:friend")
+    assert not home.store.query("SELECT id FROM messages WHERE recipient_type='peer'")
+    assert other.mutate(lambda c: setattr(c, "federation_enabled", True))["ok"]
+    when = "enabled"
+    assert hub.send_to_peer(**details)["turn"] == 2
+    assert calls.count("POST") == 1
+
+
+@pytest.mark.parametrize("stage", ["cross_process", "overlap"])
+def test_external_calendar_reuse_is_bound_to_committed_delivery(home, stage):
+    import subprocess
+    cfg = home.config
+    cfg.connectors_enabled = True
+    cfg.calendar_cli_cmd = "fake-calendar"
+    cfg.save()
+    results = [subprocess.CompletedProcess([], 0, stdout=result) for result in ("Lunch", "Dinner", "Dinner")]
+    with patch("anima.tools.connectors.subprocess.run", side_effect=results):
+        home.set_paused(stage == "overlap")
+        home.proactive.trigger_briefing(manual=True)
+        if stage == "cross_process":
+            with closing(World(Config.load(cfg.home))) as again:
+                again.set_paused(True)
+                assert not home.step_once()
+                again.set_paused(False)
+            assert home.step_once()[0]["ok"]
+        else:
+            home.set_paused(False)
+            read = home.store.query
+            def during_read(sql, *args, **kwargs):
+                if "SELECT DISTINCT being_id FROM life_signals" in sql:
+                    with patch.object(home.store, "query", read):
+                        assert home.wake_being("primary", "pending")["ok"]
+                return read(sql, *args, **kwargs)
+            with patch.object(home.store, "query", side_effect=during_read):
+                home.connectors.fetch_calendar_events()
+        assert "Dinner" in prompt(home) and "Lunch" not in prompt(home)
+
+
+def test_listener_rechecks_live_home_setting_before_recording_a_letter(home):
+    cfg = home.config
+    cfg.federation_enabled = True
+    cfg.save()
+    other = Config.load(cfg.home)
+    assert other.mutate(lambda c: setattr(c, "federation_enabled", False))["ok"]
+    incoming = dict(from_instance="Workshop", from_being_id="guest", text="Hello")
+    result = home.federation.receive_inbox(incoming, wake_async=False, from_listener=True)
+    assert not result["ok"] and result["status_code"] == 403
+    assert not home.store.query("SELECT id FROM messages")
+    assert not home.get_being()["wake_requested_at"]
+    assert other.mutate(lambda c: setattr(c, "federation_enabled", True))["ok"]
+    assert home.federation.receive_inbox(incoming, wake_async=False, from_listener=True)["ok"]

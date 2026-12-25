@@ -11,6 +11,7 @@ Pure Python stdlib:
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 import shlex
@@ -708,6 +709,22 @@ class ConnectorManager:
         """Check again inside the transaction that publishes a reminder or briefing."""
         return not stamp or self.store is None or self.store.kv_get("calendar_snapshot") == stamp["digest"]
 
+    def _queued_calendar_slots(self) -> set[tuple[str, str]]:
+        """Only unacknowledged calendar alerts need durable removal evidence."""
+        slots = set()
+        for row in self.store.query(
+            "SELECT category,detail FROM life_signals WHERE consumed_at IS NULL "
+            "AND (dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%')"
+        ):
+            detail = json.loads(row["detail"])
+            events = (detail["event_a"], detail["event_b"]) if row["category"] == "calendar_conflict" else (detail,)
+            for event in events:
+                if event.get("uid"):
+                    original = event.get("recurrence_id")
+                    slot = _revision_key(datetime.fromisoformat(original)) if original else ""
+                    slots.add((_revision_key(event["uid"]), slot))
+        return slots
+
     def _filter_stale_copies(
         self, components: list[dict[str, Any]], *, partial: bool, order: int, snapshot: str,
         changes: list[dict[str, Any]], verified_sources: set[str],
@@ -770,6 +787,7 @@ class ConnectorManager:
             same_sources = previous.get("sources") == sources
             known = previous.get("ranks", {})
             previous_origins = previous.get("origins", {})
+            removed = {tuple(key) for key in previous.get("removed", ())}
             if known:
                 # Compare each detached occurrence with its own last revision.
                 # A missing exception must suppress the corresponding generated
@@ -777,6 +795,7 @@ class ConnectorManager:
                 missing: dict[str, set[str]] = {}
                 for uid, older in known.items():
                     if not partial and uid not in ranks:
+                        removed.update((uid, slot) for slot in older)
                         continue  # verified deletion
                     series = ranks.setdefault(uid, {})
                     master = series.get("", unseen)
@@ -823,7 +842,7 @@ class ConnectorManager:
                                 if not witnesses:
                                     # The only sources that previously listed
                                     # this event have all withdrawn it.
-                                    changes.append({"removed_uid": uid, "removed_slot": slot})
+                                    removed.add((uid, slot))
                                     continue
                             elif not partial:
                                 continue
@@ -870,6 +889,13 @@ class ConnectorManager:
                         item["_excluded_slots"] = excluded.keys() | set(absent)
                     retained.append(item)
                 components = retained
+            # Expansion and queue reconciliation occur after this transaction.
+            # Replay confirmed removals through a crash or a superseding scan
+            # until delivered, withdrawn, or replaced by an actual occurrence.
+            if removed:
+                removed.intersection_update(self._queued_calendar_slots())
+                removed = {(uid, slot) for uid, slot in removed if slot not in ranks.get(uid, {})}
+                changes.extend({"removed_uid": uid, "removed_slot": slot} for uid, slot in removed)
             # All residents and direct reads share the same revision history.
             # Don't let an older read overwrite a newer completed scan.
             if order < previous.get("order", 0):
@@ -879,6 +905,7 @@ class ConnectorManager:
                 current = {
                     "sources": sources, "ranks": ranks, "exclusions": exclusions, "order": order,
                     "masters": {uid: values for uid, values in masters.items() if values},
+                    "removed": sorted(removed),
                     "origins": {uid: {slot: sorted(ids) for slot, ids in series.items()}
                                 for uid, series in origins.items()},
                     "exclusion_origins": {uid: {slot: sorted(ids) for slot, ids in series.items()}
