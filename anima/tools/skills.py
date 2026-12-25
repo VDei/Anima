@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -149,10 +150,31 @@ class SkillManager:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         dest = self.versions_dir / f"{slug}.{stamp}.md"
         i = 1
-        while dest.exists():
-            dest = self.versions_dir / f"{slug}.{stamp}_{i}.md"
-            i += 1
-        dest.write_text(target.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
+        previous = target.read_bytes()
+        while True:
+            try:
+                with dest.open("xb") as archive:
+                    archive.write(previous)
+                break
+            except FileExistsError:
+                dest = self.versions_dir / f"{slug}.{stamp}_{i}.md"
+                i += 1
+
+    def _publish(self, slug: str, target: Path, text: str) -> None:
+        # Match the reader's limit including frontmatter. A failed write must
+        # leave the last active playbook usable, even while archiving it.
+        if len(text.encode("utf-8")) > MAX_SKILL_BYTES * 2:
+            raise ValueError("Skill metadata exceeds the total file size limit.")
+        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".skill-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as out:
+                out.write(text)
+                out.flush()
+                os.fsync(out.fileno())
+            self._archive_version(slug, target)
+            os.replace(tmp, target)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
 
     def save_skill(
         self,
@@ -172,8 +194,6 @@ class SkillManager:
             raise ValueError(f"Skill content exceeds {MAX_SKILL_BYTES} byte limit.")
 
         target = self._safe_skill_path(clean)
-        if target.exists():
-            self._archive_version(clean, target)
 
         def _norm_list(val: list[str] | str | None) -> list[str]:
             if val is None:
@@ -197,7 +217,7 @@ class SkillManager:
             "status": "active",
             "updated_at": utc_now(),
         }
-        target.write_text(_render_skill(meta, body), encoding="utf-8")
+        self._publish(clean, target, _render_skill(meta, body))
         return {
             "slug": clean,
             "path": f"skills/{clean}.md",
@@ -211,11 +231,10 @@ class SkillManager:
             raise FileNotFoundError(f"No skill named '{clean}'.")
         raw = target.read_text(encoding="utf-8", errors="replace")
         meta, body = _parse_frontmatter(raw)
-        self._archive_version(clean, target)
         meta["status"] = "archived"
         meta["updated_at"] = utc_now()
         meta.setdefault("name", clean)
-        target.write_text(_render_skill(meta, body), encoding="utf-8")
+        self._publish(clean, target, _render_skill(meta, body))
         return {"slug": clean, "status": "archived", "path": f"skills/{clean}.md"}
 
     def list_skills(self, *, include_archived: bool = False) -> list[dict[str, Any]]:

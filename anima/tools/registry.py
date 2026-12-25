@@ -48,6 +48,16 @@ class ToolContext:
     attachment_pending: bool = False
 
 
+def _same_room_file(room: BeingRoom, first: str, second: str) -> bool:
+    if first == second:
+        return True
+    try:
+        # Case folding and Unicode normalization depend on the volume.
+        return room._safe_path(first).samefile(room._safe_path(second))
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 def _parse_bool(val: Any, default: bool = False) -> bool:
     if val is None:
         return default
@@ -581,11 +591,11 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             out_attachments: list[dict[str, Any]] = []
             if file_rel:
                 ctx.attachment_pending = True
-                if os.path.normpath(file_rel.lstrip("/")) in ctx.unconfirmed_writes:
-                    return "File not sent. The write failed. Verify the file before sending."
                 from .documents import guess_mime_type, resolve_safe_room_attachment, sanitize_filename
 
                 room = BeingRoom(ctx.rooms_dir, ctx.being_id)
+                if any(_same_room_file(room, path, file_rel) for path in ctx.unconfirmed_writes):
+                    return "File not sent. The write failed. Verify the file before sending."
                 ok_f, resolved_f, err_f = resolve_safe_room_attachment(room.root, file_rel)
                 if not ok_f or resolved_f is None:
                     return f"Error attaching file '{file_rel}': {err_f}"
@@ -962,7 +972,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     str(args.get("content") or ""),
                     mode=str(args.get("mode") or "replace"),
                 )
-                ctx.unconfirmed_writes.discard(key)
+                ctx.unconfirmed_writes = {p for p in ctx.unconfirmed_writes if not _same_room_file(room, p, key)}
                 return f"Saved '{saved}' in your workspace room."
             if action == "view_page":
                 import base64

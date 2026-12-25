@@ -41,6 +41,7 @@ from ..tools.documents import (
     render_pdf_pages,
     resolve_safe_room_attachment,
     sanitize_filename,
+    storage_basename,
     validate_static_image_bytes,
     wrap_untrusted_document,
     write_private_bytes,
@@ -97,11 +98,12 @@ class _PairingChanged(RuntimeError):
 
 def _save_inbox_copy(inbox: Path, name: str, data: bytes, receipt: str) -> str:
     """Keep the original name if available, without replacing an earlier delivery."""
+    name = storage_basename(name)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     try:
         fd = os.open(inbox / name, flags, 0o600)
     except FileExistsError:
-        name = f"{receipt}_{name}"
+        name = storage_basename(f"{receipt}_{name}")
         fd = os.open(inbox / name, flags, 0o600)
     with os.fdopen(fd, "wb") as stream:
         stream.write(data)
@@ -1225,7 +1227,7 @@ class TelegramBridge:
                     if self._legacy_media_replay(uid, being_id, raw_doc, text, filename=safe_name):
                         self._advance_offset(uid + 1)
                         continue
-                    media_path = media_dir / f"{receipt}_{safe_name}"
+                    media_path = media_dir / storage_basename(f"{receipt}_{safe_name}")
                     write_private_bytes(media_path, raw_doc)
 
                     # Copy into the target being's personal room/inbox so she can inspect it via room_file

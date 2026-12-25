@@ -2855,3 +2855,118 @@ def test_prep_keys_preserve_distinct_long_uid_on_upgrade(home):
     home.monitors.run_monitor(home.monitors.list_monitors()[0])
     alerts = home.monitors.unconsumed_signals("primary")
     assert sorted(x["detail"]["uid"] for x in alerts if x["category"] == "meeting_prep") == [uid + "1", uid + "2"]
+
+
+def test_heartbeat_refreshes_pending_briefing_when_replacing_calendar(home):
+    from pathlib import Path
+    add_calendar(home, ("a", "Private day", 420, 480))
+    home.proactive.trigger_briefing(manual=True)
+    file = Path(home.config.calendar_ics_paths[0])
+    new = file.with_name("new.ics")
+    new.write_text(file.read_text().replace("Private", "New"))
+    home.config.calendar_ics_paths = [str(new)]
+    assert home.step_once()[0]["ok"]
+    first = prompt(home)
+    assert "New day" in first and "Private day" not in first and "Travel" in first
+    assert home.step_once() == []
+
+
+@pytest.mark.parametrize("hour,labels", [(5, ["01:30 EDT", "01:30 EST"]), (4, ["00:30..01:30 EDT"])])
+def test_briefing_shows_both_offsets_when_clocks_change(home, hour, labels):
+    now = datetime(2026, 11, 1, 4, tzinfo=timezone.utc)
+    home.config.user_timezone = "America/New_York"
+    file = home.config.home / "events.ics"
+    file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Call\n"
+                    f"DTSTART:20261101T{hour:02}3000Z\nDURATION:PT1H\nEND:VEVENT\nEND:VCALENDAR\n")
+    home.config.calendar_ics_paths = [str(file)]
+    home.config.connectors_enabled = True
+    cal = home.connectors.format_calendar_summary(now_utc=now)
+    assert all(label in cal["untrusted_text"] for label in labels)
+
+
+@pytest.mark.parametrize("alias", ["link", "case", "other"])
+def test_failed_room_write_matches_actual_file_identity(home, alias):
+    file = home.config.rooms_dir / "primary" / "report.txt"
+    file.parent.mkdir(exist_ok=True, parents=True)
+    file.write_text("Original")
+    other = file.with_name("other.txt")
+    if alias == "link":
+        other.hardlink_to(file)
+    elif alias == "case":
+        other = file.with_name("REPORT.txt")
+        if not other.exists():
+            # Exercise the same alias on case-sensitive test volumes.
+            other.hardlink_to(file)
+    else:
+        other.write_text("Separate")
+    batch = Reply(tool_calls=[
+        ToolCall(id="w", name="room_file", arguments=dict(action="write", path=other.name, content="Final")),
+        ToolCall(id="m", name="message_creator", arguments=dict(text="Report", file_path=file.name)),
+        sleep()[0].tool_calls[0],
+    ])
+    home.router.complete_with_failover.side_effect = [(batch, "openai:main"), sleep()]
+    with patch("anima.core.being.BeingRoom.write_file", side_effect=OSError("disk")):
+        home.wake_being("primary")
+    sent = home.store.query("SELECT content FROM messages WHERE recipient_type='creator'")
+    assert bool(sent) == (alias == "other")
+
+
+@pytest.mark.parametrize("action", ["save", "archive", "metadata"])
+def test_incomplete_skill_update_keeps_previous_active_playbook(home, action):
+    from anima.tools.skills import SkillManager, MAX_SKILL_BYTES
+    skills = SkillManager(home.config.rooms_dir, "primary")
+    skills.save_skill("travel", content="Original")
+    target = skills.skills_dir / "travel.md"
+    original = target.read_bytes()
+    if action == "metadata":
+        with pytest.raises(ValueError):
+            skills.save_skill("travel", content="New", tags=["x" * (MAX_SKILL_BYTES * 2)])
+    else:
+        with patch("anima.tools.skills.os.fsync", side_effect=OSError("disk full")), pytest.raises(OSError):
+            if action == "archive":
+                skills.archive_skill("travel")
+            else:
+                skills.save_skill("travel", content="New")
+    assert target.read_bytes() == original
+    assert list(target.parent.iterdir()) == [target]
+    assert skills.list_skills()[0]["slug"] == "travel"
+
+
+@pytest.mark.parametrize("channel", ["email", "telegram"])
+def test_multibyte_attachment_fits_byte_limited_filesystems(home, channel):
+    from pathlib import Path
+    name = "票" * 80 + ".txt"
+    data = b"abc" * 1500
+    home.set_paused(True)
+    if channel == "email":
+        mailbox(home, "creator@example.org", "Original")
+        letter = EmailMessage()
+        letter["From"] = "creator@example.org"
+        letter["Subject"] = "Attached"
+        letter["Message-ID"] = "<two@example.org>"
+        letter.set_content("My document")
+        letter.add_attachment(data, maintype="text", subtype="plain", filename=name)
+        (Path(home.config.email_maildir_path) / "another.eml").write_bytes(letter.as_bytes())
+        home.email_channel.poll_once(wake_async=False, defer_wake=True)
+    else:
+        home.config.telegram_chat_id = "123"
+        home.config.telegram_bot_token = "111:token"
+        bridge = TelegramBridge(home)
+        message = {"chat": {"type": "private", "id": 123}, "caption": "file",
+                   "document": {"file_id": "doc", "file_name": name, "mime_type": "text/plain"}}
+        bridge._call = Mock(return_value={"result": [{"update_id": uid, "message": message} for uid in (12, 13)]})
+        bridge._download_file = Mock(return_value=data)
+        bridge.poll_once()
+    rows = home.conversation("primary")
+    assert len(rows) == 2
+    docs = [a for row in rows for a in row["attachments"]]
+    assert len(docs) == (2 if channel == "telegram" else 1)
+    assert len(set(a["room_path"] for a in docs)) == len(docs)
+    for att in docs:
+        assert att["filename"] == name
+        stored = [Path(att["path"]), home.config.rooms_dir / "primary" / att["room_path"]]
+        if channel == "telegram":
+            stored.append(home.config.rooms_dir / "primary" / att["extracted_room_path"])
+        for file in stored:
+            assert len(file.name.encode("utf-8")) <= 255
+            assert file.suffix == ".txt" and file.read_bytes() == data

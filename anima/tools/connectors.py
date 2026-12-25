@@ -799,11 +799,13 @@ class ConnectorManager:
         lines = list(dict.fromkeys(warnings))[:5]
         for e in events[:25]:
             s_str, tz_lbl = _fmt_dt(e["start"], e.get("_start_dt"))
-            e_str, _ = _fmt_dt(e["end"], e.get("_end_dt"))
+            e_str, end_tz = _fmt_dt(e["end"], e.get("_end_dt"))
             if e.get("all_day"):
                 time_part = f"{s_str[:10]} (all day)"
             elif e["start"] == e["end"]:
                 time_part = f"{s_str} {tz_lbl}"
+            elif tz_lbl != end_tz:
+                time_part = f"{s_str} {tz_lbl}..{e_str} {end_tz}"
             elif s_str[:10] == e_str[:10]:
                 time_part = f"{s_str}..{e_str[11:16]} {tz_lbl}"
             else:

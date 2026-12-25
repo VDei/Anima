@@ -170,6 +170,11 @@ class MonitorEngine:
                     retire = True
                 elif self._includes_calendar(row["summary"], detail) and self._calendar_revoked(detail):
                     row["replacement"] = self._briefing_base(detail)
+                    if cfg.connectors_enabled:
+                        # The heartbeat scrubs old data before its scan. Leave
+                        # the non-calendar sections available for that rebuild.
+                        row["calendar_detail"] = dict(calendar_events=0, calendar_conflicts=0,
+                                                      without_calendar=row["replacement"], calendar_sources=[])
                     retire = True
             elif row["dedup_key"].startswith(("cal_prep:", "cal_conflict:")):
                 events = [detail] if category == "meeting_prep" else [detail["event_a"], detail["event_b"]]

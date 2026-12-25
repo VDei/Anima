@@ -31,6 +31,7 @@ from ..tools.documents import (
     find_pdf_visual_pages,
     render_pdf_pages,
     sanitize_filename,
+    storage_basename,
     validate_static_image_bytes,
     wrap_untrusted_document,
     write_private_bytes,
@@ -452,7 +453,7 @@ class EmailChannel:
                 continue
 
             # Safe document ingestion into room/inbox/
-            doc_path = inbox_dir / f"email_{uid_hash}_{idx}_{fname}"
+            doc_path = inbox_dir / storage_basename(f"email_{uid_hash}_{idx}_{fname}")
             write_private_bytes(doc_path, raw_bytes)
             extracted = extract_document_text(doc_path, mime_type=mime)
             saved_atts.append({

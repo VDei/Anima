@@ -10,6 +10,7 @@ Safely handles incoming files (e.g. Telegram documents or room files) with stric
 
 from __future__ import annotations
 
+import hashlib
 import html
 import mimetypes
 import os
@@ -173,6 +174,17 @@ def sanitize_filename(raw_name: str | None, *, default_ext: str = "") -> str:
         ext = default_ext if default_ext.startswith(".") else f".{default_ext}"
         name = f"{name}{ext}"
     return name
+
+
+def storage_basename(name: str) -> str:
+    """Bound a sanitized name including its receipt, leaving room for version prefixes."""
+    raw = name.encode("utf-8")
+    if len(raw) <= 210:
+        return name
+    # Keep display labels separate and preserve recognized file extensions.
+    suffix = Path(name).suffix[:16]
+    stem = Path(name).stem.encode("utf-8")[:120].decode("utf-8", errors="ignore")
+    return f"{stem}_{hashlib.sha256(raw).hexdigest()[:16]}{suffix}"
 
 
 def _normalize_whitespace(text: str) -> str:
