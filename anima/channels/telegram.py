@@ -25,7 +25,6 @@ import tempfile
 import threading
 import urllib.error
 import urllib.request
-import uuid
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -96,18 +95,39 @@ class _PairingChanged(RuntimeError):
     """Stop processing a batch without acknowledging another bot's update."""
 
 
-def _save_inbox_copy(inbox: Path, name: str, data: bytes, receipt: str) -> str:
-    """Keep the original name if available, without replacing an earlier delivery."""
-    name = storage_basename(name)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+def _same_download(path: Path, data: bytes) -> bool:
     try:
-        fd = os.open(inbox / name, flags, 0o600)
-    except FileExistsError:
-        name = storage_basename(f"{receipt}_{name}")
-        fd = os.open(inbox / name, flags, 0o600)
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(data)
-    return name
+        return (not path.is_symlink() and path.is_file() and path.stat().st_size == len(data)
+                and path.read_bytes() == data)
+    except OSError:
+        return False
+
+
+def _save_download(folder: Path, name: str, data: bytes, *, receipt: str = "", retry: bool = False) -> Path:
+    """Reuse a delivery's own files on retry. Never replace a resident's edits."""
+    plain = storage_basename(name)
+    if receipt and not retry:
+        # Keep a friendly name on first delivery, even with no previous history.
+        try:
+            write_private_bytes(folder / plain, data, exclusive=True)
+            return folder / plain
+        except FileExistsError:
+            pass
+    base = f"{receipt}_{plain}" if receipt else plain
+    candidate = folder / storage_basename(base)
+    if receipt and retry and not candidate.exists():
+        if _same_download(folder / plain, data):
+            return folder / plain
+    index = 0
+    while True:
+        try:
+            write_private_bytes(candidate, data, exclusive=True)
+            return candidate
+        except FileExistsError:
+            if _same_download(candidate, data):
+                return candidate
+            index += 1
+            candidate = folder / storage_basename(f"{index}_{base}")
 
 
 class TelegramBridge:
@@ -1104,7 +1124,9 @@ class TelegramBridge:
                 telegram_context = (self._sent_key(chat_id, msg["message_id"], bot_id), text)
 
             # Update numbers can repeat across bots and after idle periods.
-            receipt = f"tg_{uid}_{uuid.uuid4().hex[:16]}"
+            identity = [self._current_token().rpartition(":")[0], chat_id, being_id, upd]
+            digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+            receipt = f"tg_{uid}_{digest[:24]}"
             channel = "telegram"
             attachments: list[dict[str, Any]] = []
             if voice_obj and not text:
@@ -1140,8 +1162,7 @@ class TelegramBridge:
                             self._advance_offset(uid + 1)
                             continue
                         media_dir = self.world.config.home / "media"
-                        out_path = media_dir / f"{receipt}{canon_ext}"
-                        write_private_bytes(out_path, raw_img)
+                        out_path = _save_download(media_dir, f"{receipt}{canon_ext}", raw_img)
                         attachments.append({"kind": "image", "mime_type": canon_mime, "path": str(out_path), "filename": out_path.name})
                         if not text:
                             text = "[Image attached]"
@@ -1164,8 +1185,7 @@ class TelegramBridge:
                     img_ok, canon_mime, canon_ext, _ = validate_static_image_bytes(raw_thumb, max_bytes=MAX_THUMB_BYTES)
                     if img_ok:
                         media_dir = self.world.config.home / "media"
-                        out_path = media_dir / f"{receipt}_gif_preview{canon_ext}"
-                        write_private_bytes(out_path, raw_thumb)
+                        out_path = _save_download(media_dir, f"{receipt}_gif_preview{canon_ext}", raw_thumb)
                         attachments.append({"kind": "image", "mime_type": canon_mime, "path": str(out_path), "filename": out_path.name})
                         note = "[GIF/Animation attached — showing static Telegram preview frame only; raw animation was not decoded locally for security]"
                     else:
@@ -1183,8 +1203,7 @@ class TelegramBridge:
                             self._advance_offset(uid + 1)
                             continue
                         media_dir = self.world.config.home / "media"
-                        out_path = media_dir / f"{receipt}{canon_ext}"
-                        write_private_bytes(out_path, raw_img)
+                        out_path = _save_download(media_dir, f"{receipt}{canon_ext}", raw_img)
                         attachments.append({"kind": "image", "mime_type": canon_mime, "path": str(out_path), "filename": out_path.name})
                         if not text:
                             text = "[Image attached]"
@@ -1227,14 +1246,15 @@ class TelegramBridge:
                     if self._legacy_media_replay(uid, being_id, raw_doc, text, filename=safe_name):
                         self._advance_offset(uid + 1)
                         continue
-                    media_path = media_dir / storage_basename(f"{receipt}_{safe_name}")
-                    write_private_bytes(media_path, raw_doc)
+                    media_name = storage_basename(f"{receipt}_{safe_name}")
+                    retry = _same_download(media_dir / media_name, raw_doc)
+                    media_path = _save_download(media_dir, media_name, raw_doc)
 
                     # Copy into the target being's personal room/inbox so she can inspect it via room_file
                     room = BeingRoom(self.world.config.rooms_dir, being_id)
                     inbox_dir = room.root / "inbox"
                     inbox_dir.mkdir(parents=True, exist_ok=True)
-                    room_name = _save_inbox_copy(inbox_dir, safe_name, raw_doc, receipt)
+                    room_name = _save_download(inbox_dir, safe_name, raw_doc, receipt=receipt, retry=retry).name
                     rel_room_path = f"inbox/{room_name}"
 
                     extracted = extract_document_text(media_path, mime_type=mime)
@@ -1252,10 +1272,10 @@ class TelegramBridge:
                             )
                         else:
                             # Save full extracted UTF-8 text alongside so she can read/search the entire document
-                            txt_name = _save_inbox_copy(
+                            txt_name = _save_download(
                                 inbox_dir, f"{Path(safe_name).stem}.extracted.txt",
-                                extracted_text.encode("utf-8")[:BeingRoom.MAX_FILE_BYTES], receipt,
-                            )
+                                extracted_text.encode("utf-8")[:BeingRoom.MAX_FILE_BYTES], receipt=receipt, retry=retry,
+                            ).name
                             extracted_rel = f"inbox/{txt_name}"
                             doc_lines.append(
                                 f"Extracted preview ({len(extracted_text):,} chars total{pages_info}; "
@@ -1286,8 +1306,7 @@ class TelegramBridge:
                             shown_nums: list[str] = []
                             for rpage in rendered_pages[:4]:
                                 pno = int(rpage["page"])
-                                img_out = media_dir / f"{receipt}_pdf_p{pno}{rpage['ext']}"
-                                write_private_bytes(img_out, rpage["bytes"])
+                                img_out = _save_download(media_dir, f"{receipt}_pdf_p{pno}{rpage['ext']}", rpage["bytes"])
                                 attachments.append({
                                     "kind": "image",
                                     "mime_type": rpage["mime_type"],

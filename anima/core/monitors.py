@@ -131,6 +131,8 @@ class MonitorEngine:
 
     def dismiss_disabled_prompts(self, *, locked_being: str | None = None) -> None:
         """Retire automatic work only. Never interrupt a live wake."""
+        if locked_being:
+            self.apply_deferred_scans(locked_being)
         rows = self.store.query(
             "SELECT id, being_id, category, detail, episode_id, dedup_key, created_at, summary FROM life_signals "
             "WHERE consumed_at IS NULL AND (episode_id IS NULL OR being_id=?) "
@@ -786,12 +788,21 @@ class MonitorEngine:
         busy = [e for e in events if not e.get("transparent") and not e.get("all_day")]
         revised = {e["uid"]: e["replacement_start"] for e in cancellations if e.get("master")}
         observed = {identity(e) for e in cancellations + events if "start" in e}
+        # Detached occurrences keep their original slot even after multiple
+        # moves. An unrelated feed outage cannot undo an explicit cancellation.
+        replacements = {(e["uid"], e["start"]): e["replacement_start"] for e in cancellations
+                        if "start" in e and "replacement_start" in e}
         active = {conflict_slot(e) for e in busy}
 
         def superseded(event: dict[str, Any]) -> bool:
             # A shorter monitor window can omit an unchanged later slot.
             uid = event.get("uid")
             moved = uid in revised and revised[uid] != event["start"]
+            original = event.get("recurrence_id")
+            if original and (uid, original) in replacements:
+                moved = replacements[uid, original] != event["start"]
+            elif original and (uid, original, "") in observed:
+                moved = True
             return (moved or identity(event) in observed) and conflict_slot(event) not in active
 
         live = {slot(e) for e in busy}
@@ -820,7 +831,8 @@ class MonitorEngine:
                 if len(replacement) > 1900:
                     replacement = replacement[:1880].rstrip() + "\n… (truncated)"
                 source_ids = self.world.connectors.calendar_source_ids()
-                if row["summary"] != replacement or detail.get("calendar_sources") != source_ids:
+                deferred = row["episode_id"] and str(row["id"]) in self.store.kv_get(f"deferred_scan:{being_id}", {})
+                if deferred or row["summary"] != replacement or detail.get("calendar_sources") != source_ids:
                     row["replacement"] = replacement
                     row["calendar_detail"] = dict(calendar_sources=source_ids, calendar_events=len(calendar["events"]),
                                                   calendar_conflicts=len(calendar["conflicts"]), without_calendar=base)
@@ -846,6 +858,27 @@ class MonitorEngine:
                     stale.append(row)
         self._withdraw_alerts(being_id, stale)
 
+    def apply_deferred_scans(self, being_id: str) -> None:
+        """Reconcile first-turn reservations under the wake lock on failure or restart."""
+        key = f"deferred_scan:{being_id}"
+        with self.store.tx() as c:
+            changes = self.store.kv_get(key)
+            if not changes:
+                return
+            pending = []
+            for sid, change in changes.items():
+                row = self.store.query_one(
+                    "SELECT id, being_id, detail, episode_id FROM life_signals WHERE id=? AND being_id=? "
+                    "AND consumed_at IS NULL AND (episode_id IS NULL OR episode_id=?)",
+                    (int(sid), being_id, change["episode_id"]),
+                )
+                if row:
+                    if "replacement" in change:
+                        row.update(replacement=change["replacement"], calendar_detail=change["calendar_detail"])
+                    pending.append(row)
+            self._dismiss_pending(pending, locked_being=being_id)
+            c.execute("DELETE FROM kv WHERE key=?", (key,))
+
     def _withdraw_alerts(self, being_id: str, stale: list[dict[str, Any]]) -> None:
         if any(row["episode_id"] is not None for row in stale):
             # A scanner may overlap a live provider call in another process.
@@ -853,10 +886,24 @@ class MonitorEngine:
             lock = self.world._lock_for(being_id)
             if lock.acquire():
                 try:
+                    self.apply_deferred_scans(being_id)
                     self._dismiss_pending(stale, locked_being=being_id)
                 finally:
                     lock.release()
                 return
+            # The live prompt is immutable. Checkpoint scan changes in the
+            # same transaction as the scan, without changing its ownership.
+            key = f"deferred_scan:{being_id}"
+            with self.store.tx() as c:
+                changes = self.store.kv_get(key, {})
+                for row in stale:
+                    if row["episode_id"] is None:
+                        continue
+                    changes[str(row["id"])] = {k: row[k] for k in ("episode_id", "replacement", "calendar_detail") if k in row}
+                    if "replacement" not in row:
+                        # Allow a revised alert with the same deduplication key.
+                        c.execute("UPDATE life_signals SET dedup_key='' WHERE id=?", (row["id"],))
+                self.store.kv_set(key, changes)
         self._dismiss_pending(stale)
 
     @staticmethod

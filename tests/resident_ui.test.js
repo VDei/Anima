@@ -13,6 +13,7 @@ async function checkUI(page, base) {
   const mail = { id: 42, being_id: "nora", action_type: "send_email", summary: "Letter",
     payload: { to: "test@example.org", subject: "Hello", body: "Test email" } };
   const sent = [];
+  let rejectNext = false;
   let approvals = [mail];
   const decisions = [];
   let triageEnabled = false;
@@ -37,7 +38,13 @@ async function checkUI(page, base) {
     }
     if (url === "/api/monitors/5/check") json = { ok: true, state: checks.shift() };
     if (url === "/api/monitors/5/toggle") triageEnabled = request.postDataJSON().enabled;
-    if (url === "/api/message") sent.push(request.postDataJSON());
+    if (url === "/api/message") {
+      if (rejectNext) {
+        rejectNext = false;
+        return route.fulfill({ status: 413, json: { error: "Request too large" } });
+      }
+      sent.push(request.postDataJSON());
+    }
     if (["/api/wake", "/api/dream", "/api/train-lora", "/api/export-lora", "/api/briefing"].includes(url)) {
       residentActions.push([url, request.postDataJSON().being_id]);
     }
@@ -158,6 +165,39 @@ async function checkUI(page, base) {
   await select("Mica");
   await page.waitForFunction(() => document.querySelector("#being-name").textContent === "Mica");
   check(await input.inputValue() === "Only for Mica", "draft not restored");
+  // A slow image decode and a failed send must stay with this draft.
+  await page.evaluate(() => {
+    const read = FileReader.prototype.readAsDataURL;
+    FileReader.prototype.readAsDataURL = function(file) {
+      window.finishRead = () => read.call(this, file);
+      FileReader.prototype.readAsDataURL = read;
+    };
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(["pixels"], "mica.png", { type: "image/png" }));
+    const picker = document.querySelector("#chat-image-input");
+    picker.files = transfer.files;
+    picker.dispatchEvent(new Event("change"));
+  });
+  check(await page.isDisabled("#btn-send"), "can send draft before its attachment is ready");
+  await select("Nora");
+  await page.waitForFunction(() => document.querySelector("#being-name").textContent === "Nora");
+  await page.evaluate(() => window.finishRead());
+  check(await page.isEnabled("#btn-send") && !await page.isVisible("#attach-preview"), "image crossed chats");
+  await select("Mica");
+  await page.waitForFunction(() => document.querySelector("#being-name").textContent === "Mica"
+    && !document.getElementById("btn-send").disabled && document.querySelector("#attach-preview").textContent.includes("mica.png"));
+  rejectNext = true;
+  await page.click("#btn-send");
+  await page.waitForFunction(() => document.querySelector("#toast").textContent === "Request too large");
+  check(await input.inputValue() === "Only for Mica" && await page.isVisible("#attach-preview"),
+    "failed send erased the draft");
+  if (errors.length) throw Error(errors.join(", "));
+  const retried = page.waitForResponse(base + "/api/message");
+  await page.click("#btn-send");
+  await retried;
+  await page.waitForFunction(() => document.getElementById("chat-input").value === "");
+  check(sent.length === 2 && sent[1].being_id === "primary" && sent[1].images.length === 1,
+    "retried draft lost its recipient or attachment");
   await page.click("#open-model-modal");
   check(await page.inputValue("#custom-model-input") === "openai:mica", "other model changed");
   await page.click("#close-model-modal");

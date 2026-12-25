@@ -581,6 +581,12 @@ def execute_tool(ctx: ToolContext, name: str, args: dict[str, Any]) -> str:
 
 
 def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> str:
+    if name == "room_file":
+        action = str(args.get("action") or "").strip()
+        if ("_raw_invalid_json" in args or action not in ("write", "read", "list", "view_page")
+                or (action == "write" and not str(args.get("path") or "").strip())):
+            # Unknown target. A later attachment in this batch could be an old draft.
+            ctx.unconfirmed_writes.add("")
     if "_raw_invalid_json" in args:
         return f"Error: invalid JSON arguments provided to '{name}'. Please retry with valid JSON."
 
@@ -594,7 +600,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 from .documents import guess_mime_type, resolve_safe_room_attachment, sanitize_filename
 
                 room = BeingRoom(ctx.rooms_dir, ctx.being_id)
-                if any(_same_room_file(room, path, file_rel) for path in ctx.unconfirmed_writes):
+                if any(not path or _same_room_file(room, path, file_rel) for path in ctx.unconfirmed_writes):
                     return "File not sent. The write failed. Verify the file before sending."
                 ok_f, resolved_f, err_f = resolve_safe_room_attachment(room.root, file_rel)
                 if not ok_f or resolved_f is None:

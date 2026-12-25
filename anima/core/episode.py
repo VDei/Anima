@@ -809,6 +809,8 @@ def run_episode(
                 # Acknowledge only the inputs the provider has now seen.
                 c.execute("UPDATE messages SET read_episode_id=NULL WHERE read_episode_id=?", (episode_id,))
                 if steps == 1:
+                    # The saved reply acknowledges the original live prompt.
+                    c.execute("DELETE FROM kv WHERE key=?", (f"deferred_scan:{being_id}",))
                     # Only acknowledge notes actually shown, preserving concurrent edits.
                     note = resume.pop("note", "")
                     global_note = resume.pop("global_note", "")
@@ -1017,6 +1019,8 @@ def run_episode(
                 "UPDATE beings SET status = 'sleeping', next_wake_at = ?, wake_requested_at = ?, state = ? WHERE id = ?",
                 (retry_at, follow_up, json.dumps(state, ensure_ascii=False), being_id),
             )
+            if monitors is not None:
+                monitors.apply_deferred_scans(being_id)
         store.log_event("episode_failed", {"episode_id": episode_id, "error": error}, being_id=being_id)
         if on_event:
             on_event("episode_failed", {"being_id": being_id, "episode_id": episode_id, "error": error})

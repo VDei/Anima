@@ -14,6 +14,8 @@
       export_lora: "Export LoRA Dataset",
       train_lora: "Train LoRA Adapter",
       attach_image: "📎 Image",
+      image_limit: "Attach up to four images per letter.",
+      image_read_error: "Could not read the image. Remove it or try attaching it again.",
       cu_allow: "Allow 30m",
       cu_revoke: "Revoke",
       cu_deny: "Deny",
@@ -159,6 +161,8 @@
       export_lora: "Експорт LoRA датасету",
       train_lora: "Навчити LoRA адаптер",
       attach_image: "📎 Фото",
+      image_limit: "До листа можна додати до чотирьох зображень.",
+      image_read_error: "Не вдалося прочитати зображення. Прибери його або додай ще раз.",
       cu_allow: "Дозволити 30 хв",
       cu_revoke: "Забрати доступ",
       cu_deny: "Відхилити",
@@ -302,6 +306,7 @@
   let stateVersion = 0;
   let viewVersion = 0;
   const drafts = new Map();
+  const sending = new Set();
   let overview = null;
   let activityData = null;
   let activeTab = "letters";
@@ -440,13 +445,15 @@
         el(
           "span",
           { class: "attach-chip" },
-          el("span", { text: `🖼️ ${img.name}` }),
+          el("span", { text: (img.failed ? "⚠️ " : img.data_b64 ? "🖼️ " : "… ") + img.name }),
           el("button", {
             type: "button",
             text: "×",
             onclick: () => {
+              if (sending.has(activeBeingId)) return;
               pendingImages.splice(idx, 1);
               renderAttachPreview();
+              updateResidentControls();
             },
           }),
         ),
@@ -1163,6 +1170,10 @@
       const control = $(id);
       if (control) control.disabled = blocked;
     }
+    const busy = blocked || sending.has(activeBeingId);
+    $("chat-input").disabled = $("btn-attach-image").disabled = busy;
+    $("btn-send").disabled = busy || pendingImages.some(img => !img.data_b64);
+    $("attach-preview").inert = busy;
     const actions = document.querySelector("#panel-activity .activity-grid");
     if (actions) actions.inert = blocked;
     if (blocked && $("model-dialog").open) $("model-dialog").close();
@@ -1413,17 +1424,26 @@
   $("chat-image-input").addEventListener("change", (e) => {
     const images = pendingImages;
     const files = Array.from(e.target.files || []);
-    for (const file of files.slice(0, 4)) {
+    e.target.value = "";
+    if (sending.has(activeBeingId) || activeBeingId !== requestedBeingId) return;
+    if (files.length + images.length > 4) return showToast(t("image_limit"));
+    for (const file of files) {
       const reader = new FileReader();
-      reader.onload = () => {
+      const image = { name: file.name, mime_type: file.type || "image/jpeg" };
+      images.push(image);
+      reader.onloadend = () => {
         const result = String(reader.result || "");
-        const b64 = result.includes(",") ? result.split(",", 2)[1] : result;
-        images.push({ name: file.name, mime_type: file.type || "image/jpeg", data_b64: b64 });
+        image.data_b64 = result.split(",", 2)[1] || "";
+        image.failed = !image.data_b64;
+        if (images !== pendingImages || !images.includes(image)) return;
+        if (image.failed) showToast(t("image_read_error"));
         renderAttachPreview();
+        updateResidentControls();
       };
       reader.readAsDataURL(file);
     }
-    e.target.value = "";
+    renderAttachPreview();
+    updateResidentControls();
   });
 
   $("chat-form").addEventListener("submit", async (e) => {
@@ -1433,15 +1453,22 @@
     const input = $("chat-input");
     const text = input.value.trim();
     if (!text && !pendingImages.length) return;
-    input.value = "";
+    if (sending.has(recipient) || pendingImages.some(img => !img.data_b64)) return;
     const imgs = pendingImages.map((im) => ({ mime_type: im.mime_type, data_b64: im.data_b64 }));
-    pendingImages = [];
-    renderAttachPreview();
+    sending.add(recipient);
+    updateResidentControls();
     try {
       const res = await api("/api/message", {
         method: "POST",
         body: JSON.stringify({ text: text || "[Image attached]", being_id: recipient, async: true, images: imgs }),
       });
+      if (recipient === activeBeingId) {
+        input.value = "";
+        pendingImages = [];
+        renderAttachPreview();
+      } else {
+        drafts.delete(recipient);
+      }
       if (res.reply) {
         commandReplies.push({
           being_id: recipient,
@@ -1453,6 +1480,9 @@
       await loadState();
     } catch (err) {
       showToast(err.message);
+    } finally {
+      sending.delete(recipient);
+      updateResidentControls();
     }
   });
 

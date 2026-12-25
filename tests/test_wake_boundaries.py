@@ -2970,3 +2970,138 @@ def test_multibyte_attachment_fits_byte_limited_filesystems(home, channel):
         for file in stored:
             assert len(file.name.encode("utf-8")) <= 255
             assert file.suffix == ".txt" and file.read_bytes() == data
+
+
+@pytest.mark.parametrize("change", ["cancel", "move", "same", "other_date"])
+def test_partial_scan_reconciles_detached_event_using_original_slot(home, change):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    def stamp(minutes):
+        return (now + timedelta(minutes=minutes)).strftime("%Y%m%dT%H%M%SZ")
+    home.config.connectors_enabled = True
+    file = home.config.home / "events.ics"
+    missing = home.config.home / "other.ics"
+    missing.write_text("BEGIN:VCALENDAR\nEND:VCALENDAR\n")
+    home.config.calendar_ics_paths = [str(file), str(missing)]
+    main = ("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:team\nSUMMARY:Daily sync\n"
+            f"DTSTART:{stamp(10)}\nDURATION:PT30M\nRRULE:FREQ=DAILY;COUNT=3\nEND:VEVENT\n"
+            f"BEGIN:VEVENT\nUID:solo\nSUMMARY:Call\nDTSTART:{stamp(29)}\nDURATION:PT10M\nEND:VEVENT\n")
+    instance = f"BEGIN:VEVENT\nUID:team\nRECURRENCE-ID:{stamp(10)}\n"
+    moved = f"DTSTART:{stamp(20)}\nSUMMARY:Moved\nDURATION:PT30M\nEND:VEVENT\n"
+    file.write_text(main + instance + "SEQUENCE:1\n" + moved + "END:VCALENDAR\n")
+    mon = home.monitors.add_monitor(kind="calendar", name="Day")
+    home.monitors.run_monitor(mon, now_utc=now)
+    assert len(home.monitors.unconsumed_signals("primary")) == 3
+    missing.unlink()
+    if change == "cancel":
+        moved = "STATUS:CANCELLED\nEND:VEVENT\n"
+    elif change == "move":
+        moved = moved.replace(stamp(20), stamp(180))
+    elif change == "other_date":
+        moved += instance.replace(stamp(10), stamp(1450)) + "STATUS:CANCELLED\nEND:VEVENT\n"
+    file.write_text(main + instance + "SEQUENCE:2\n" + moved + "END:VCALENDAR\n")
+    home.monitors.run_monitor(mon, now_utc=now)
+    pending = home.monitors.unconsumed_signals("primary")
+    keep = change in ("same", "other_date")
+    assert len(pending) == (3 if keep else 1)
+    assert bool(home.get_being()["wake_requested_at"]) == keep
+    assert any("Call" in s["summary"] for s in pending)
+
+
+@pytest.mark.parametrize("kind", ["cancellation", "briefing", "metric"])
+@pytest.mark.parametrize("exit_mode", ["failure", "interrupt", "success"])
+def test_scans_during_first_response_survive_failure_and_restart(home, kind, exit_mode):
+    from pathlib import Path
+    if kind == "metric":
+        mon = home.monitors.add_monitor(kind="system_metric", name="Old alert", config={"disk_pct_warn": 0.001})
+        home.monitors.run_monitor(mon)
+    else:
+        add_calendar(home, ("a", "Old alert", 10, 40))
+        mon = home.monitors.list_monitors()[0]
+        if kind == "briefing":
+            home.proactive.trigger_briefing(manual=True)
+
+    def responding(*args, **kwargs):
+        assert "Old alert" in kwargs["messages"][0]["text"]
+        if kind == "metric":
+            home.monitors.remove_monitor(mon["id"])
+        else:
+            file = Path(home.config.calendar_ics_paths[0])
+            file.write_text("BEGIN:VCALENDAR\nEND:VCALENDAR\n")
+            home.monitors.run_monitor_by_id(mon["id"])
+        assert home.get_being()["status"] == "awake"
+        if exit_mode == "failure":
+            raise ProviderError("temporary")
+        if exit_mode == "interrupt":
+            raise KeyboardInterrupt
+        return sleep()
+
+    home.router.complete_with_failover.side_effect = responding
+    if exit_mode == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            home.wake_being("primary")
+    else:
+        assert home.wake_being("primary")["ok"] == (exit_mode == "success")
+    home.handle_creator_input("Next letter", wake_async=False, skip_wake=True)
+    home.router.complete_with_failover.side_effect = sleep
+    assert home.wake_being("primary")["ok"]
+    first = prompt(home)
+    assert "Next letter" in first and "Old alert" not in first
+    assert ("Morning Briefing Context" in first) == (kind == "briefing" and exit_mode != "success")
+    assert not home.monitors.unconsumed_signals("primary")
+
+
+@pytest.mark.parametrize("bad_args", ['{"action":"write","path":"report.txt","content":"a "quote""}', "[]", "{}"])
+def test_unparseable_room_operation_defers_sending_until_verified(home, bad_args):
+    from anima.providers.base import safe_json_loads
+    file = home.config.rooms_dir / "primary" / "report.txt"
+    file.parent.mkdir(exist_ok=True, parents=True)
+    file.write_text("Old draft")
+    batch = Reply(tool_calls=[
+        ToolCall(id="w", name="room_file", arguments=safe_json_loads(bad_args)),
+        ToolCall(id="m", name="message_creator", arguments=dict(text="Report", file_path=file.name)),
+        sleep()[0].tool_calls[0],
+    ])
+    home.router.complete_with_failover.side_effect = [(batch, "openai:main"), sleep()]
+    home.wake_being("primary")
+    assert not home.store.query("SELECT content FROM messages WHERE recipient_type='creator'")
+    assert home.router.complete_with_failover.call_count == 2
+
+
+@pytest.mark.parametrize("kind", ["document", "existing", "photo", "edited"])
+def test_failed_telegram_storage_reuses_only_its_own_downloads(home, kind):
+    import sqlite3
+    from pathlib import Path
+    home.set_paused(True)
+    home.config.telegram_chat_id = "123"
+    home.config.telegram_bot_token = "111:token"
+    bridge = TelegramBridge(home)
+    msg = {"chat": {"type": "private", "id": 123}, "caption": "file"}
+    payload = b"abc" * 1500
+    if kind == "photo":
+        payload = b"\x89PNG\r\n\x1a\nmessage"
+        msg["photo"] = [{"file_id": "p"}]
+    else:
+        msg["document"] = {"file_id": "doc", "file_name": "note.txt", "mime_type": "text/plain"}
+    bridge._call = Mock(return_value={"result": [{"update_id": 678, "message": msg}]})
+    bridge._download_file = Mock(return_value=payload)
+    inbox = home.config.rooms_dir / "primary" / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    file = inbox / "note.txt"
+    if kind == "existing":
+        file.write_bytes(payload)
+    with patch.object(home, "handle_creator_input", side_effect=sqlite3.OperationalError("database is locked")):
+        with pytest.raises(sqlite3.OperationalError):
+            bridge.poll_once()
+    if kind == "edited":
+        file.write_bytes(b"edited")
+    assert bridge.poll_once() == 1
+    assert len(home.conversation("primary")) == 1
+    att = home.conversation("primary")[0]["attachments"][0]
+    assert Path(att["path"]).read_bytes() == payload
+    assert len(list((home.config.home / "media").iterdir())) == 1
+    if kind != "photo":
+        assert (home.config.rooms_dir / "primary" / att["room_path"]).read_bytes() == payload
+        if kind in ("existing", "edited"):
+            assert att["room_path"] != "inbox/note.txt"
+            assert file.read_bytes() == (payload if kind == "existing" else b"edited")
+        assert len(list(inbox.iterdir())) == (3 if kind in ("existing", "edited") else 2)

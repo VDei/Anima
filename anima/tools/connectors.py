@@ -376,7 +376,9 @@ def _expand_components(
                 if cancellations is not None and (
                     cur.get("status") == "CANCELLED" or cur.get("start_dt") != cur["recurrence_id"]
                 ):
-                    cancellations.append({"uid": cur["uid"], "start": cur["recurrence_id"].isoformat(timespec="seconds")})
+                    replacement = None if cur.get("status") == "CANCELLED" else cur["start_dt"].isoformat(timespec="seconds")
+                    cancellations.append({"uid": cur["uid"], "start": cur["recurrence_id"].isoformat(timespec="seconds"),
+                                          "replacement_start": replacement})
             if cur and cur.get("start_dt"):
                 start_dt: datetime = cur["start_dt"]
                 base_ev = {
@@ -440,6 +442,7 @@ def _expand_components(
                     ev["_start_dt"] = os_dt
                     ev["_end_dt"] = oe_dt
                     if cur.get("recurrence_id"):
+                        ev["recurrence_id"] = cur["recurrence_id"].isoformat(timespec="seconds")
                         replacements.append(ev)
                     else:
                         events.append(ev)
@@ -481,8 +484,8 @@ def detect_calendar_conflicts(
             overlap_mins = int((overlap_end - b_start).total_seconds() // 60)
             if overlap_mins > 0:
                 conflicts.append({
-                    "event_a": {"title": a["title"], "start": a["start"], "end": a["end"], "uid": a.get("uid", "")},
-                    "event_b": {"title": b["title"], "start": b["start"], "end": b["end"], "uid": b.get("uid", "")},
+                    "event_a": {k: a[k] for k in ("title", "start", "end", "uid", "recurrence_id") if k in a},
+                    "event_b": {k: b[k] for k in ("title", "start", "end", "uid", "recurrence_id") if k in b},
                     "overlap_minutes": overlap_mins,
                     "_sources": sorted({e["_source_id"] for e in (a, b) if e.get("_source_id")}),
                 })
@@ -510,6 +513,7 @@ def upcoming_meeting_prep(
                 "start": e["start"],
                 "end": e["end"],
                 "minutes_until": mins_left,
+                "recurrence_id": e.get("recurrence_id"),
                 "_sources": [e["_source_id"]] if e.get("_source_id") else [],
                 "location": e.get("location", ""),
                 "attendees": e.get("attendees") or [],
