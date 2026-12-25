@@ -365,17 +365,28 @@ def _revision_key(value: Any) -> str:
     return hashlib.sha256(str(value).encode()).hexdigest()
 
 
+# An undated cancellation cannot be superseded by a timestamp alone.
+# Require a higher SEQUENCE, including after upgrading an old cache.
+_UNDATED_CANCEL = datetime.max.replace(tzinfo=timezone.utc).isoformat()
+
+
 def _revision_rank(item: dict[str, Any]) -> tuple[int, str, bool]:
     # Compare identical sequences by the actual edit time, falling back
     # to the generation time. Cancellation wins a tie.
-    return (item.get("sequence", 0), item.get("LAST-MODIFIED") or item.get("DTSTAMP", ""),
-            item.get("status") == "CANCELLED")
+    cancelled = item.get("status") == "CANCELLED"
+    stamp = item.get("LAST-MODIFIED") or item.get("DTSTAMP", "")
+    return item.get("sequence", 0), stamp or (_UNDATED_CANCEL if cancelled else ""), cancelled
 
 
 def _saved_rank(value: Any) -> tuple[int, str, bool]:
     if isinstance(value, int):  # earlier homes packed the cancellation bit into the sequence
-        return value // 2, "", bool(value % 2)
-    return value[0], value[1], value[2]
+        return value // 2, _UNDATED_CANCEL if value % 2 else "", bool(value % 2)
+    return value[0], value[1] or (_UNDATED_CANCEL if value[2] else ""), value[2]
+
+
+def _exclusion_rank(value: Any) -> tuple[int, str]:
+    # Old EXDATE caches recorded the sequence directly, without a status bit.
+    return (value, "") if isinstance(value, int) else (value[0], value[1])
 
 
 def _latest_components(
@@ -407,13 +418,13 @@ def _latest_components(
         for raw, params in item.get("exdates", []):
             date_utc, _, _ = _parse_ics_dt(raw, params, default_tz=item.get("tz") or default_tz)
             if date_utc:
-                excluded[(uid, date_utc)] = rank[0]
+                excluded[(uid, date_utc)] = rank[:2]
     selected = list(anonymous)
     for (uid, slot), (rank, item) in revisions.items():
         master = revisions.get((uid, None))
         if slot and master and (
-            master[0][-1] or excluded.get((uid, slot), -1) > rank[0]
-            or master[1].get("_cached_exdates", {}).get(_revision_key(slot), -1) > rank[0]
+            master[0][-1] or excluded.get((uid, slot), (-1, "")) > rank[:2]
+            or _exclusion_rank(master[1].get("_cached_exdates", {}).get(_revision_key(slot), -1)) > rank[:2]
         ):
             if cancellations is not None and item.get("start_dt"):
                 cancellations.append({"uid": uid, "start": item["start_dt"].isoformat(timespec="seconds")})
@@ -452,6 +463,7 @@ def _expand_components(
                 base_ev = {
                     "uid": str(cur.get("uid") or ""),
                     "sequence": cur.get("sequence", 0),
+                    "revision_time": _revision_rank(cur)[1],
                     "title": str(cur.get("summary") or "(Untitled event)"),
                     "description": str(cur.get("description") or "")[:600],
                     "location": str(cur.get("location") or "")[:200],
@@ -492,7 +504,8 @@ def _expand_components(
                     if ex_dt is not None:
                         excluded.add(ex_dt)
                         if cancellations is not None and base_ev["uid"]:
-                            cancellations.append({"uid": base_ev["uid"], "start": ex_dt.isoformat(timespec="seconds")})
+                            cancellations.append({"uid": base_ev["uid"], "start": ex_dt.isoformat(timespec="seconds"),
+                                                  "excluded_revision": _revision_rank(cur)[:2]})
                     elif warnings is not None:
                         warnings.append("Invalid calendar exclusion date.")
                 for val, params in cur.get("rdates", []):
@@ -521,7 +534,7 @@ def _expand_components(
                         events.append(ev)
                 if (valid_series and cancellations is not None and base_ev["uid"]
                         and not cur.get("recurrence_id") and base_ev["status"] != "CANCELLED"):
-                    cancellations.append({"uid": base_ev["uid"], "series_sequence": base_ev["sequence"]})
+                    cancellations.append({"uid": base_ev["uid"], "series_revision": _revision_rank(cur)[:2]})
             elif cur and cur.get("status") != "CANCELLED" and warnings is not None:
                 warnings.append("Calendar entry has no valid start time.")
         except (OverflowError, ValueError):
@@ -560,8 +573,8 @@ def detect_calendar_conflicts(
             overlap_mins = int((overlap_end - b_start).total_seconds() // 60)
             if overlap_mins > 0:
                 conflicts.append({
-                    "event_a": {k: a[k] for k in ("title", "start", "end", "uid", "recurrence_id", "sequence") if k in a},
-                    "event_b": {k: b[k] for k in ("title", "start", "end", "uid", "recurrence_id", "sequence") if k in b},
+                    "event_a": {k: a[k] for k in ("title", "start", "end", "uid", "recurrence_id", "sequence", "revision_time") if k in a},
+                    "event_b": {k: b[k] for k in ("title", "start", "end", "uid", "recurrence_id", "sequence", "revision_time") if k in b},
                     "overlap_minutes": overlap_mins,
                     "_sources": sorted({e["_source_id"] for e in (a, b) if e.get("_source_id")}),
                 })
@@ -593,6 +606,7 @@ def upcoming_meeting_prep(
                 "minutes_until": mins_left,
                 "recurrence_id": e.get("recurrence_id"),
                 "sequence": e.get("sequence", 0),
+                "revision_time": e.get("revision_time", ""),
                 "_sources": [e["_source_id"]] if e.get("_source_id") else [],
                 "location": e.get("location", ""),
                 "attendees": e.get("attendees") or [],
@@ -717,18 +731,18 @@ class ConnectorManager:
 
         # Mirrors of the same revision may each omit some EXDATEs. Remember
         # only those slots, so a failed mirror does not hide the rest of the week.
-        exclusions: dict[str, dict[str, int]] = {}
+        exclusions: dict[str, dict[str, tuple[int, str]]] = {}
         for item in components:
             if not item.get("uid") or item.get("recurrence_id") or not item.get("exdates"):
                 continue
             uid = digest(item["uid"])
-            sequence = item.get("sequence", 0)
-            if ranks[uid][""] != _revision_rank(item) or item.get("status") == "CANCELLED":
+            rank = _revision_rank(item)
+            if ranks[uid][""] != rank or rank[-1]:
                 continue
             for raw, params in item["exdates"]:
                 date, _, _ = _parse_ics_dt(raw, params, default_tz=item.get("tz") or self.config.get_timezone())
                 if date is not None:
-                    exclusions.setdefault(uid, {})[digest(date)] = sequence
+                    exclusions.setdefault(uid, {})[digest(date)] = rank[:2]
 
         with self.store.tx():
             if still_current and not still_current():
@@ -766,7 +780,8 @@ class ConnectorManager:
                         if series.get(slot, unseen) < value:
                             missing.setdefault(uid, set()).add(slot)
                             series[slot] = value
-                    cached = previous.get("exclusions", {}).get(uid)
+                    cached = {slot: _exclusion_rank(value) for slot, value in
+                              previous.get("exclusions", {}).get(uid, {}).items()}
                     if cached and not advanced:
                         if "" in missing.get(uid, ()):
                             exclusions[uid] = cached
@@ -785,7 +800,7 @@ class ConnectorManager:
                         continue
                     excluded = exclusions.get(uid, {})
                     if slot:
-                        if "" in absent and excluded.get(slot, -1) > item.get("sequence", 0):
+                        if "" in absent and excluded.get(slot, (-1, "")) > _revision_rank(item)[:2]:
                             continue
                     else:
                         item["_cached_exdates"] = excluded

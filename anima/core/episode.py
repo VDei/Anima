@@ -248,34 +248,51 @@ def _upgrade_turn(
     trigger = running["trigger"]
     voice = False
     first = turns[0].get("text", "") if turns else ""
-    batches = [t.get("text", "") for t in turns[1:] if t["role"] == "user"]
-    # A wrap-up instruction can follow a letter before the next response.
+    # Match newest letters first, consuming each occurrence once. Two
+    # identical texts can have the same legacy timestamp down to the minute.
+    # User turns for visual observations and wrap-up are not inbox batches.
     last_reply = max((i for i, t in enumerate(turns) if t["role"] == "assistant"), default=0)
-    pending_batches = [t.get("text", "") for t in turns[last_reply + 1:] if t["role"] == "user"]
+    header = "(Home) New message(s) arrived while you are awake:"
+    batches = {i: t["text"][len(header):] for i, t in enumerate(turns)
+               if t["role"] == "user" and t.get("text", "").startswith(header + "\n")}
+    batches[0] = first.partition("## Unread Messages")[2]
+    order = sorted(batches, reverse=True)
     initial = []
     reservations = []
-    for row in rows:
-        # The old runner cleared read_episode_id on acknowledgement. Match
-        # stored letters, never a channel name quoted by a peer.
-        # Match the durable letter prefix shared by pre-index image
-        # prompts and current prompts. Image hints follow that prefix.
-        entries = [
-            _format_mid_episode_inbox([row], zone, include_image_hints=False).split("\n", 1)[1]
-            for zone in (None, config.get_timezone())
-        ]
-        mid_turn = any(entry in batch for batch in batches for entry in entries)
+    zones = (None, config.get_timezone())
+    for row in reversed(rows):
+        entries = {
+            _format_mid_episode_inbox([row], zone, include_image_hints=hints).removeprefix(header)
+            for zone in zones for hints in (True, False)
+        }
+        matched = None
+        for index in order:
+            batch = batches[index]
+            if not batch:
+                continue
+            for entry in sorted(entries, key=len, reverse=True):
+                pos = batch.rfind(entry)
+                if pos < 0:
+                    continue
+                suffix = batch[pos + len(entry):]
+                if not suffix or (index == 0 and suffix.startswith("\n\n## ")):
+                    batches[index] = batch[:pos]
+                    matched = index
+                    break
+            if matched is not None:
+                break
         reserved = row["read_episode_id"] == running["id"]
-        in_prompt = any(entry in first for entry in entries) or (reserved and not running["steps"])
+        in_prompt = matched == 0 or (reserved and not running["steps"])
         if in_prompt:
             initial.append(row)
-        final_batch = any(entry in batch for batch in pending_batches for entry in entries)
-        if (in_prompt and not running["steps"]) or final_batch:
+        if (in_prompt and not running["steps"]) or (matched is not None and matched > last_reply):
             reservations.append(row["id"])
         if row["sender_type"] == "creator":
-            if mid_turn or (reserved and running["steps"]):
+            if matched or (reserved and running["steps"]):
                 trigger = "creator"
-            if reserved or mid_turn or in_prompt:
+            if reserved or matched is not None:
                 voice |= row["channel"] == "telegram_voice"
+    initial.reverse()
     resume = {"trigger": trigger, "voice": voice, "legacy_reservations": reservations}
     if turns and turns[-1] == {"role": "user", "text": LETTER_OFFER}:
         resume["offer_step"] = running["steps"]

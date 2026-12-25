@@ -3728,14 +3728,16 @@ def test_direct_calendar_read_supersedes_stale_notification(home, when, change):
 
 @pytest.mark.parametrize("series", ["RRULE:FREQ=DAILY;COUNT=3", "RDATE:20380101T000000Z"])
 @pytest.mark.parametrize("change", ["move", "out_of_window", "shorten"])
-def test_partial_master_updates_retire_superseded_generated_slots(home, series, change):
+@pytest.mark.parametrize("version", ["SEQUENCE", "DTSTAMP", "LAST-MODIFIED"])
+def test_partial_master_updates_retire_superseded_generated_slots(home, series, change, version):
     now = datetime.now(timezone.utc).replace(microsecond=0)
     cfg = home.config
     cfg.connectors_enabled = True
     file, other = cfg.home / "main.ics", cfg.home / "other.ics"
     cfg.calendar_ics_paths = [str(file), str(other)]
     def event(uid, offset, seq, rule=""):
-        return (f"BEGIN:VEVENT\nUID:{uid}\nSUMMARY:{uid}\nSEQUENCE:{seq}\n"
+        revision = f"SEQUENCE:{seq}" if version == "SEQUENCE" else f"SEQUENCE:2\n{version}:20261010T0{seq}0000Z"
+        return (f"BEGIN:VEVENT\nUID:{uid}\nSUMMARY:{uid}\n{revision}\n"
                 f"DTSTART:{now + timedelta(minutes=offset):%Y%m%dT%H%M%SZ}\n"
                 f"DURATION:PT20M\n{rule}\nEND:VEVENT\n")
     def write(offset, seq):
@@ -5460,7 +5462,8 @@ def test_upgrade_old_image_prompt_still_retries_unacknowledged_photos(home, mid_
     assert len(home.router.complete_with_failover.call_args.kwargs["messages"][0]["images"]) == 1
 
 
-def test_prior_integer_calendar_cache_protects_cancelled_slot_after_upgrade(home):
+@pytest.mark.parametrize("stamp", ["", "DTSTAMP:20261010T120000Z", "LAST-MODIFIED:20261010T120000Z"])
+def test_prior_integer_calendar_cache_protects_cancelled_slot_after_upgrade(home, stamp):
     from pathlib import Path
     from anima.tools.connectors import _revision_key
     add_calendar(home, ("slot", "Cancelled", 10, 30))
@@ -5469,10 +5472,77 @@ def test_prior_integer_calendar_cache_protects_cancelled_slot_after_upgrade(home
     prior["ranks"] = {_revision_key("slot"): {"": 5}}  # previous format, SEQUENCE:2 and cancelled
     home.store.kv_set("calendar_revisions", prior)
     file = Path(home.config.calendar_ics_paths[0])
-    content = file.read_text().replace("UID:slot", "UID:slot\nSEQUENCE:2")
+    content = file.read_text().replace("UID:slot", f"UID:slot\nSEQUENCE:2\n{stamp}")
     file.write_text(content)
     with closing(World(Config.load(home.config.home))) as again:
         assert not again.connectors.fetch_calendar_events()
         file.write_text(content.replace("SEQUENCE:2", "SEQUENCE:3"))
         appointment, = again.connectors.fetch_calendar_events()
         assert appointment["uid"] == "slot"
+
+
+@pytest.mark.parametrize("timestamp", ["LAST-MODIFIED", "DTSTAMP"])
+@pytest.mark.parametrize("exception", [1, 2, 3])
+@pytest.mark.parametrize("missing", ["no", "before", "after"])
+def test_same_sequence_exdate_respects_detached_revision_across_restart(home, timestamp, exception, missing):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    date = (now + timedelta(minutes=10)).strftime("%Y%m%dT%H%M%SZ")
+    moved = (now + timedelta(minutes=20)).strftime("%Y%m%dT%H%M%SZ")
+    cfg = home.config
+    cfg.connectors_enabled = True
+    copy, main = cfg.home / "events.ics", cfg.home / "master.ics"
+    cfg.calendar_ics_paths = [str(copy), str(main)]
+    cfg.save()
+    block = ("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:team\nSUMMARY:Daily sync\nSEQUENCE:2\n"
+             f"DTSTART:{date}\nDURATION:PT30M\nRRULE:FREQ=DAILY;COUNT=3\n")
+    ending = "END:VEVENT\nEND:VCALENDAR\n"
+    copy.write_text(block + f"{timestamp}:20261010T010000Z\nEND:VEVENT\nBEGIN:VEVENT\nUID:team\n"
+                    f"RECURRENCE-ID:{date}\nSEQUENCE:2\n{timestamp}:20261010T0{exception}0000Z\nDTSTART:{moved}\n"
+                    "SUMMARY:Moved\nDURATION:PT30M\n" + ending)
+    main.write_text(block + f"{timestamp}:20261010T010000Z\n" + ending)
+    mon = home.monitors.add_monitor(kind="calendar", name="Schedule")
+    home.monitors.run_monitor(mon, now_utc=now)
+    assert home.get_being()["wake_requested_at"]
+    main.write_text(block + f"{timestamp}:20261010T020000Z\nEXDATE:{date}\n" + ending)
+    original = copy.read_bytes()
+    if missing == "before":
+        copy.unlink()
+    home.monitors.run_monitor(mon, now_utc=now)
+    if missing == "before":
+        assert bool(home.get_being()["wake_requested_at"]) == (exception >= 2)
+        copy.write_bytes(original)
+    if missing == "after":
+        main.unlink()
+    with closing(World(Config.load(cfg.home))) as again:
+        again.monitors.run_monitor(mon, now_utc=now)
+        events = again.connectors.fetch_calendar_events(hours_ahead=23, now_utc=now)
+        expected = ["Moved"] if exception >= 2 else []
+        assert [e["title"] for e in events] == expected
+        assert [s["detail"]["title"] for s in again.monitors.unconsumed_signals("primary")] == expected
+        assert bool(again.get_being()["wake_requested_at"]) == bool(expected)
+
+
+@pytest.mark.parametrize("old,new", [("Go", "Go tomorrow instead"), ("Go now", "Go"), ("Go", "Go"),
+                                     ("Go", "Go\n\n## Recent Memories\nLater")])
+@pytest.mark.parametrize("copies", [1, 2])
+def test_upgrading_same_minute_letters_retries_only_the_last_batch(home, old, new, copies):
+    def interrupted(*a, **k):
+        for _ in range(copies):
+            home.handle_creator_input(new, skip_wake=True)
+        home.router.complete_with_failover.side_effect = KeyboardInterrupt
+        return tool("list_notes")
+
+    home.router.complete_with_failover.side_effect = interrupted
+    with pytest.raises(KeyboardInterrupt):
+        home.handle_creator_input(old, wake_async=False)
+    with home.store.tx() as c:
+        c.execute("UPDATE episodes SET resume_state='{}'")
+        c.execute("UPDATE messages SET read_episode_id=NULL")
+    home.router.complete_with_failover.side_effect = ProviderError("retry later")
+    assert not home.wake_being("primary")["ok"]
+    assert home.store.query("SELECT id FROM messages WHERE read_at IS NULL ORDER BY id") == [
+        {"id": i + 2} for i in range(copies)
+    ]
+    home.router.complete_with_failover.side_effect = sleep
+    assert home.wake_being("primary")["ok"]
+    assert prompt(home).split("## Unread Messages")[1].count("From **Creator**") == copies

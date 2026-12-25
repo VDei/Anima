@@ -865,7 +865,9 @@ class MonitorEngine:
 
         busy = [e for e in events if not e.get("transparent") and not e.get("all_day")]
         revised = {e["uid"]: e["replacement_start"] for e in cancellations if e.get("master")}
-        series = {e["uid"]: e["series_sequence"] for e in cancellations if "series_sequence" in e}
+        series = {e["uid"]: tuple(e["series_revision"]) for e in cancellations if "series_revision" in e}
+        exclusions = {(e["uid"], e["start"]): tuple(e["excluded_revision"]) for e in cancellations
+                      if "excluded_revision" in e}
         observed = {identity(e) for e in cancellations + events if "start" in e}
         # Detached occurrences keep their original slot even after multiple
         # moves. An unrelated feed outage cannot undo an explicit cancellation.
@@ -881,11 +883,15 @@ class MonitorEngine:
             # A newer master replaces generated occurrences in the scanned
             # window even during an unrelated outage. Detached exceptions
             # have their own revisions and can be on the unavailable feed.
-            if (not original and series.get(uid, -1) > event.get("sequence", 0)
+            revision = (event.get("sequence", 0), event.get("revision_time", ""))
+            if (not original and series.get(uid, (-1, "")) > revision
                     and datetime.fromisoformat(event["start"]) < end):
                 moved = True
             if original and (uid, original) in replacements:
                 moved = replacements[uid, original] != event["start"]
+            elif original and (uid, original) in exclusions:
+                # The unavailable source may still own a newer detached move.
+                moved = moved or exclusions[uid, original] > revision
             elif original and (uid, original, "") in observed:
                 moved = True
             return (moved or identity(event) in observed) and conflict_slot(event) not in active
