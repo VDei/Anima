@@ -8773,3 +8773,153 @@ def test_unavailable_calendar_when_reminder_elapsed_gets_a_bounded_retry(home, f
         for i in range(4):
             assert not home.step_once()
         assert scan.call_count == 0
+
+
+@pytest.mark.parametrize("change", ["disable", "delete", "normal", "conflicts", "keep"])
+@pytest.mark.parametrize("reserved", [True, False])
+@pytest.mark.parametrize("other", [True, False])
+def test_upgrading_pending_queue_honors_saved_calendar_preferences(home, change, reserved, other):
+    add_calendar(home, ("a", "Travel meeting", 8, 25))
+    home.config.save()
+    if reserved:
+        home.router.complete_with_failover.side_effect = KeyboardInterrupt
+        with pytest.raises(KeyboardInterrupt):
+            home.step_once()
+    if other:
+        home.handle_creator_input("Please check the map", skip_wake=True)
+    # A previous build committed monitor changes without reconciling its queue.
+    with home.store.tx() as c:
+        c.execute("DELETE FROM kv WHERE key='calendar_subscriptions_v1'")
+        if change == "disable":
+            c.execute("UPDATE monitors SET enabled=0")
+        elif change == "delete":
+            c.execute("DELETE FROM monitors")
+        elif change != "keep":
+            field = "meeting_prep_minutes" if change == "conflicts" else "urgent_prep_minutes"
+            c.execute("UPDATE monitors SET config=?", (json.dumps({field: 0}),))
+
+    with closing(World(Config.load(home.config.home))) as w:
+        w.router.complete_with_failover = Mock(side_effect=sleep)
+        w.start_daemon()
+        due = change == "keep" or other
+        assert len(w.step_once()) == int(due)
+        if not due:
+            assert not w.get_being()["wake_requested_at"]
+            assert w.wake_being("primary", "schedule")["ok"]
+        assert ("Travel meeting" in prompt(w)) == (change in ("normal", "keep"))
+        if other and reserved and change == "keep":
+            # The saved first turn predates the new letter. It must
+            # resume unchanged, then leave the letter due immediately.
+            assert "Please check the map" not in prompt(w)
+            assert w.get_being()["wake_requested_at"]
+            assert w.step_once()[0]["ok"]
+        if other:
+            assert "Please check the map" in prompt(w)
+        assert not w.step_once()
+        assert not w.monitors.unconsumed_signals("primary")
+
+
+@pytest.mark.parametrize("interval", [15, 60])
+@pytest.mark.parametrize("restored", [False, True])
+def test_in_progress_event_is_no_longer_prep_but_recovers_after_incomplete_due_scan(home, interval, restored):
+    from pathlib import Path
+    add_calendar(home, ("a", "In progress", 5 - interval, 15), scan=-interval - 1)
+    home.monitors.add_monitor(kind="calendar", name="Schedule", interval_minutes=interval)
+    cal = Path(home.config.calendar_ics_paths[0])
+    cal.unlink()
+    assert not home.step_once()
+    if restored:
+        start = datetime.now(timezone.utc) + timedelta(minutes=6)
+        cal.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Updated plan\nSEQUENCE:2\n"
+                       f"DTSTART:{start:%Y%m%dT%H%M%SZ}\nDURATION:PT10M\nEND:VEVENT\nEND:VCALENDAR\n")
+    assert len(home.step_once()) == int(restored)
+    if restored:
+        assert "Updated plan" in prompt(home) and "In progress" not in prompt(home)
+    with patch.object(home.connectors, "fetch_calendar_events", wraps=home.connectors.fetch_calendar_events) as scan:
+        assert not home.step_once()
+        scan.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["disable", "delete", "normal"])
+@pytest.mark.parametrize("other", ["none", "creator", "schedule", "manual"])
+def test_wake_must_still_be_due_after_concurrent_monitor_change_during_recall(home, change, other):
+    add_calendar(home, ("a", "Travel meeting", 6, 25))
+    home.config.save()
+    original, = home.monitors.list_monitors()
+    if other == "creator":
+        home.handle_creator_input("Please check the map", skip_wake=True)
+    if other == "schedule":
+        with home.store.tx() as c:
+            c.execute("UPDATE beings SET next_wake_at='2001-01-01T00:00:00+00:00'")
+    recall = home.memory.recent_memories
+
+    def change_during_recall(*args, **kwargs):
+        with closing(World(Config.load(home.config.home))) as w:
+            if change == "disable":
+                w.monitors.toggle_monitor(original["id"], False)
+            elif change == "delete":
+                w.monitors.remove_monitor(original["id"])
+            else:
+                w.monitors.add_monitor(name="Schedule", kind="calendar", config={"urgent_prep_minutes": 0})
+        return recall(*args, **kwargs)
+
+    with patch.object(home.memory, "recent_memories", change_during_recall):
+        if other == "manual":
+            assert home.wake_being("primary", "schedule")["ok"]
+        else:
+            assert len(home.step_once()) == int(other != "none")
+    if other == "none":
+        home.router.complete_with_failover.assert_not_called()
+        assert home.get_being()["next_wake_at"].startswith("2099")
+        assert not home.store.query("SELECT id FROM episodes")
+    else:
+        assert ("Travel meeting" in prompt(home)) == (change == "normal")
+        assert ("Please check the map" in prompt(home)) == (other == "creator")
+    assert not home.step_once()
+
+
+@pytest.mark.parametrize("active", ["worker", "sending", "wake", "queued"])
+def test_wait_sleep_observes_work_in_other_processes_until_finished(home, active, capsys):
+    home.config.save()
+    started = threading.Event()
+    release = threading.Event()
+
+    def hold(*args, **kwargs):
+        started.set()
+        assert release.wait(10)
+        if active == "worker":
+            return Reply(text="Research report"), "openai:bg"
+        return {"ok": True, "to": "office@example.org", "subject": "Updated"}
+
+    args = argparse.Namespace(home=home.config.home, timeout=0)
+    with ThreadPoolExecutor(1) as pool:
+        if active == "worker":
+            home.router.complete_with_failover.side_effect = hold
+            job = pool.submit(home.subagents.start, being_id="primary", goal="Review notes",
+                              run_async=False, notify_when_done=False)
+        elif active == "sending":
+            item = home.approvals.create(being_id="primary", action_type="send_email", summary="Plan",
+                                         payload={"to": "office@example.org", "subject": "Updated", "body": "Plan"})
+            home.email_channel.send_approved_email = hold
+            job = pool.submit(home.approvals.decide, item["id"], approve=True)
+        else:
+            if active == "queued":
+                with home.store.tx() as c:
+                    c.execute("INSERT INTO background_tasks (being_id, goal, status, started_at) "
+                              "VALUES ('primary','Check','queued','2026-01-01T00:00:00+00:00')")
+                lock = home.task_lock(1)
+            else:
+                lock = home._lock_for("primary")
+            assert lock.acquire()
+            started.set()
+        try:
+            assert started.wait(5)
+            assert cli.cmd_wait_sleep(args) == 1
+            assert "Timed out" in capsys.readouterr().err
+        finally:
+            release.set()
+            if active in ("queued", "wake"):
+                lock.release()
+            else:
+                assert job.result()["ok"]
+    assert cli.cmd_wait_sleep(args) == 0

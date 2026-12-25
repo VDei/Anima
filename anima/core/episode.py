@@ -657,6 +657,15 @@ def run_episode(
                 ))
                 if any(current.get(s["id"]) != s["summary"] for s in pending_signals if s["id"] in included_signal_ids):
                     return {"ok": True, "skipped": "prompt_changed", "being_id": being_id}
+            # A different process may have withdrawn the only request
+            # before we even read the signal list. Recheck under the same
+            # write lock as the new episode. Manual wakes and interrupted
+            # episodes have their own reasons to proceed.
+            if respect_pause and not c.execute(
+                "SELECT 1 FROM beings WHERE id=? AND (wake_requested_at IS NOT NULL OR next_wake_at<=?)",
+                (being_id, utc_now()),
+            ).fetchone():
+                return {"ok": True, "skipped": "not_due", "being_id": being_id}
             cur = c.execute(
                 "INSERT INTO episodes(being_id, trigger, status, started_at, model, system_prompt, messages, steps, habit_eligible, resume_state) "
                 "VALUES (?, ?, 'running', ?, ?, ?, ?, 0, ?, ?)",

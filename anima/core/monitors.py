@@ -456,9 +456,13 @@ class MonitorEngine:
                 # that slot for the imminent pre-wake reconciliation. If
                 # housekeeping expires it instead, make the next scan due
                 # immediately, even after a pause or daemon restart.
-                if (not retire and not (before_calendar_refresh and row["being_id"] == locked_being)
-                        and any(end is not None and end <= now
-                                for end in (_parse_iso(event.get("end")) for event in events))):
+                # Prep ends at the meeting's start. A conflict stays
+                # relevant throughout the actual overlap.
+                start = _parse_iso(detail.get("start")) if category == "meeting_prep" else None
+                elapsed = (start is not None and start < now) or any(
+                    end is not None and end <= now for end in (_parse_iso(event.get("end")) for event in events)
+                )
+                if elapsed and not retire and not (before_calendar_refresh and row["being_id"] == locked_being):
                     retire = True
                     row["rescan_calendar"] = True
             elif row["dedup_key"].startswith("email:"):
@@ -782,9 +786,24 @@ class MonitorEngine:
                     continue
         return windows
 
-    def _calendar_settings_changed(self, bid: str) -> None:
+    def upgrade_calendar_subscriptions(self) -> None:
+        """Reconcile alerts queued by builds that ignored monitor edits."""
+        key = "calendar_subscriptions_v1"
+        if self.store.kv_get(key):
+            return
+        with self.store.tx() as c:
+            if self.store.kv_get(key):
+                return
+            pending = c.execute(
+                "SELECT DISTINCT being_id FROM life_signals WHERE consumed_at IS NULL "
+                "AND (dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%')"
+            ).fetchall()
+            for row in pending:
+                self._calendar_settings_changed(row["being_id"], upgrade=True)
+            self.store.kv_set(key, True)
+
+    def _calendar_settings_changed(self, bid: str, *, upgrade: bool = False) -> None:
         """Reconcile the shared queue against all remaining subscriptions."""
-        self._request_calendar_scan(bid)
         now = datetime.now(timezone.utc)
         windows = self._calendar_monitor_windows(bid, now)
         stale, routine = [], []
@@ -810,6 +829,8 @@ class MonitorEngine:
                     routine.append((detail, max(cooldown for _, cooldown in eligible)))
             row["settings_change"] = True
             stale.append(row)
+        if stale or not upgrade:
+            self._request_calendar_scan(bid, retry_incomplete=upgrade)
         if stale:
             self._withdraw_alerts(bid, stale)
         for event, cooldown in routine:

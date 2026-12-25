@@ -133,6 +133,7 @@ class World:
         self._unsettled: dict[str, tuple[str, str]] = {}  # being_id -> (failed at, wake again at), see _rest()
         self._resting: dict[str, float] = {}  # being_id -> monotonic time until which the heartbeat lets her be
         self._federation_settings: tuple[Any, ...] = ()  # what the listener was started with
+        self.monitors.upgrade_calendar_subscriptions()
 
     def close(self) -> None:
         self.stop_background()
@@ -698,6 +699,31 @@ class World:
                 key = hashlib.sha256(being_id.encode()).hexdigest()[:24]
                 self._wake_locks[being_id] = _HomeLock(self.config.home / f".wake-{key}.lock")
             return self._wake_locks[being_id]
+
+    def work_in_progress(self) -> list[str]:
+        """Snapshot live work without recovering or cancelling other processes."""
+        def owned(lock: _HomeLock) -> bool:
+            if not lock.acquire(shared=True):
+                return True
+            lock.release()
+            return False
+
+        active = []
+        with self.store.tx() as c:
+            for row in c.execute("SELECT id, name, status FROM beings ORDER BY id"):
+                if row["status"] != "sleeping":
+                    active.append(f"{row['name']} ({row['status']})")
+                elif owned(self._lock_for(row["id"])):
+                    active.append(f"{row['name']} (wake in progress)")
+                for mail in self.approvals.recent_deliveries(row["id"], limit=0):
+                    if mail["status"] == "sending":
+                        active.append(f"email #{mail['id']} (sending)")
+            # The daemon recovers orphaned records. Only a live worker
+            # owns the task lock from queue admission to completion.
+            for row in c.execute("SELECT id, status FROM background_tasks WHERE status IN ('queued','running')"):
+                if owned(self.task_lock(row["id"])):
+                    active.append(f"task #{row['id']} ({row['status']})")
+        return active
 
     def _recover_abandoned_wake(self, being_id: str) -> None:
         """Only the current wake lock holder may recover a crashed CLI or daemon."""

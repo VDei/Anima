@@ -524,18 +524,17 @@ def cmd_pause(args: argparse.Namespace, paused: bool) -> int:
 
 
 def cmd_wait_sleep(args: argparse.Namespace) -> int:
-    """Wait until all beings are safely sleeping so updates never interrupt an active waking."""
+    """Wait for sleeping residents and for active jobs and deliveries to finish."""
     w = _world(args)
     try:
         deadline = time.monotonic() + float(args.timeout)
         while True:
-            awake = [b for b in w.list_beings() if b.get("status") != "sleeping"]
-            if not awake:
-                print("All beings are peacefully sleeping — safe to update/restart.")
+            active = w.work_in_progress()
+            if not active:
+                print("All beings are sleeping. No active background tasks or email sends.")
                 return 0
             if time.monotonic() >= deadline:
-                names = ", ".join(f"{b['name']} ({b['status']})" for b in awake)
-                print(f"Timed out waiting for sleep; still active: {names}", file=sys.stderr)
+                print("Timed out waiting for " + ", ".join(active), file=sys.stderr)
                 return 1
             time.sleep(2.0)
     finally:
@@ -862,7 +861,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_resume = sub.add_parser("resume", help="Resume wakings")
     s_resume.set_defaults(func=lambda a: cmd_pause(a, False))
 
-    s_ws = sub.add_parser("wait-sleep", help="Wait until all beings are sleeping before updating/restarting")
+    s_ws = sub.add_parser("wait-sleep", help="Wait for sleep, background tasks and email sends before restarting")
     s_ws.add_argument("--timeout", type=int, default=300, help="Max seconds to wait (default: 300)")
     s_ws.set_defaults(func=cmd_wait_sleep)
 
