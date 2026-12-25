@@ -144,6 +144,10 @@ class TelegramBridge:
                 raise _PairingChanged("Telegram destination changed during delivery")
             return token
 
+    def _delivery_current(self) -> bool:
+        self._current_token()  # raises _PairingChanged to stop this batch without advancing its offset
+        return True
+
     def _call(self, method: str, payload: dict[str, Any] | None = None, timeout: float = 35.0) -> dict[str, Any]:
         token = self._current_token()
         if not token:
@@ -385,6 +389,7 @@ class TelegramBridge:
             reply_context=context,
             being_id=sender,
             channel="telegram_reaction",
+            delivery_current=self._delivery_current,
             wake_async=True,
             telegram_update_id=update_id,
             advance_telegram_offset=update_id + 1,
@@ -1341,6 +1346,7 @@ class TelegramBridge:
                 attachments=attachments or None,
                 telegram_update_id=uid,
                 telegram_context=telegram_context,
+                delivery_current=self._delivery_current,
                 advance_telegram_offset=uid + 1,
             )
             if res.get("command") or not res.get("ok"):

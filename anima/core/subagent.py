@@ -276,7 +276,8 @@ class SubagentRunner:
         self.world.publish("subagent_updated", {"id": int(task_id), "status": "cancelled"})
         return {"ok": True, "id": int(task_id), "status": "cancelled"}
 
-    def cancel_all(self) -> None:
+    def cancel_all(self, *, shutdown: bool = False) -> None:
+        """A service stop interrupts unfinished work. Explicit cancellation stays silent."""
         with self._guard:
             ids = list(self._cancel_events)
             threads = list(self._threads.values())
@@ -284,11 +285,15 @@ class SubagentRunner:
                 ev.set()
         if ids:
             with self.store.tx() as c:
-                c.executemany(
-                    "UPDATE background_tasks SET status='cancelled', ended_at=? "
-                    "WHERE id=? AND status IN ('queued','running')",
-                    [(utc_now(), tid) for tid in ids],
-                )
+                if shutdown:
+                    for tid in ids:
+                        self._interrupt(c, tid, "Interrupted by service shutdown")
+                else:
+                    c.executemany(
+                        "UPDATE background_tasks SET status='cancelled', ended_at=? "
+                        "WHERE id=? AND status IN ('queued','running')",
+                        [(utc_now(), tid) for tid in ids],
+                    )
         for th in threads:
             if th is not threading.current_thread():
                 th.join(timeout=1.0)

@@ -58,7 +58,23 @@ def _http_config(cfg: dict[str, Any], *, saved: bool = False) -> dict[str, Any]:
                 checked[key] = False
             else:
                 raise ValueError(f"HTTP monitor config.{key} must be a JSON boolean.")
+    status = checked.get("expected_status", 200)
+    if saved and isinstance(status, str) and status.strip().isdecimal():
+        status = int(status)
+    if type(status) is not int or not 100 <= status <= 599:
+        raise ValueError("HTTP monitor expected_status must be an integer from 100 to 599.")
     return checked
+
+
+def _metric_thresholds(cfg: dict[str, Any], *, saved: bool = False) -> tuple[float, float, float]:
+    def threshold(key: str, default: float) -> float:
+        value = cfg.get(key, default)
+        if saved and isinstance(value, str):
+            value = float(value)
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"Monitor {key} must be a non-negative finite number.")
+        return float(value)
+    return threshold("disk_pct_warn", 90), threshold("mem_pct_warn", 90), threshold("load_warn", 0)
 
 
 def _calendar_windows(cfg: dict[str, Any], *, saved: bool = False) -> tuple[int, int, int]:
@@ -513,6 +529,8 @@ class MonitorEngine:
         cfg_obj = dict(config or {})
         if k == "calendar":
             _calendar_windows(cfg_obj)
+        if k == "system_metric":
+            _metric_thresholds(cfg_obj)
         if k == "http":
             cfg_obj = _http_config(cfg_obj)
             if not self.world.config.web_enabled:
@@ -1173,9 +1191,7 @@ class MonitorEngine:
         cooldown: int,
         still_current: Callable[[], bool],
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        disk_warn = float(cfg.get("disk_pct_warn") or 90.0)
-        mem_warn = float(cfg.get("mem_pct_warn") or 90.0)
-        load_warn = float(cfg.get("load_warn") or 0.0)
+        disk_warn, mem_warn, load_warn = _metric_thresholds(cfg, saved=True)
         disk_path = str(cfg.get("path") or self.world.config.home)
         usage = shutil.disk_usage(disk_path)
         disk_pct = round((usage.used / max(1, usage.total)) * 100.0, 1)

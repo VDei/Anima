@@ -12,7 +12,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Callable
 
 from ..animals import AnimalHouse
 from ..config import Config
@@ -116,7 +116,7 @@ class World:
 
     def close(self) -> None:
         self.stop_background()
-        self.subagents.cancel_all()
+        self.subagents.cancel_all(shutdown=True)
         self.computer.close()
         self.browser.close()
         self.store.close()
@@ -261,6 +261,7 @@ class World:
         telegram_context: tuple[str, str] | None = None,
         skip_wake: bool = False,
         email_seen_keys: tuple[str, ...] = (),
+        delivery_current: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         # Eligibility belongs to the time of receipt, before a queued or
         # paused letter can reach the next heartbeat.
@@ -494,6 +495,10 @@ class World:
         now = utc_now()
         duplicate_id: int | None = None
         with self.store.tx() as c:
+            # A different process can change the active mailbox or pairing
+            # while we wait for SQLite's writer. Never acknowledge a stale route.
+            if delivery_current and not delivery_current():
+                return {"ok": False, "skipped": "configuration_changed"}
             if email_seen_keys and self.store.kv_get(email_seen_keys[0], False):
                 return {"ok": True, "duplicate": True, "being_id": bid}
             if telegram_update_id is not None:

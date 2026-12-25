@@ -4603,3 +4603,165 @@ def test_oversized_peer_response_never_rebinds_a_dialog(home, key):
     result = hub.send_to_peer(from_being_id="primary", peer_name="Friend", text="Hello")
     assert not result["ok"] and result["delivery_unknown"]
     assert not home.store.query("SELECT key FROM kv WHERE key LIKE 'fed_instance:%' OR key LIKE 'fed_reply:%'")
+
+
+@pytest.mark.parametrize("requested", [False, True])
+@pytest.mark.parametrize("stop", ["close", "cancel", "cancel_all"])
+def test_restart_tells_owner_only_about_unexpected_worker_interruption(home, requested, stop):
+    nora = companion(home)
+    home.config.save()
+    started, release = threading.Event(), threading.Event()
+
+    def hold(*args, **kwargs):
+        started.set()
+        assert release.wait(8)
+        return Reply(text="Late report"), "openai:bg"
+
+    worker = World(Config.load(home.config.home))
+    worker.start_daemon()
+    worker.router.complete_with_failover = Mock(side_effect=hold)
+    task = worker.subagents.start(being_id=nora, goal="Check the platform", notify_when_done=requested)
+    thread = worker.subagents._threads[task["id"]]
+    try:
+        assert started.wait(5)
+        if stop == "cancel":
+            assert worker.subagents.cancel(task["id"])["ok"]
+        elif stop == "cancel_all":
+            worker.subagents.cancel_all()
+    finally:
+        worker.close()
+        release.set()
+        thread.join(5)
+    assert not thread.is_alive()
+    home.start_daemon()
+    home.subagents.deliver_pending_notices()
+    assert home.subagents.get_task(task["id"])["status"] == ("interrupted" if stop == "close" else "cancelled")
+    assert not home.monitors.unconsumed_signals("primary")
+    expected = requested and stop == "close"
+    assert [a["category"] for a in home.monitors.unconsumed_signals(nora)] == (
+        ["subagent_interrupted"] if expected else []
+    )
+    assert bool(home.get_being(nora)["wake_requested_at"]) is expected
+    assert not home.store.query("SELECT * FROM pending_task_notices")
+
+
+@pytest.mark.parametrize("change", ["mailbox", "allowlist", "channel", "telegram_chat", "telegram_bot"])
+def test_delivery_rechecks_routing_after_waiting_for_sqlite(home, change):
+    telegram = change.startswith("telegram")
+    if telegram:
+        home.set_paused(True)
+        home.config.telegram_chat_id = "123"
+        home.config.telegram_bot_token = "111:first"
+        bridge = TelegramBridge(home)
+        msg = {"chat": {"type": "private", "id": 123}, "text": "Flight"}
+        bridge._call = Mock(return_value={"result": [{"update_id": 41, "message": msg}]})
+        poll = bridge.poll_once
+    else:
+        mailbox(home, "creator@example.org", "Flight")
+        poll = lambda: home.email_channel.poll_once(defer_wake=True)
+    home.config.save()
+    attr, value = {
+        "mailbox": ("email_maildir_path", str(home.config.home / "other")),
+        "allowlist": ("email_allowed_senders", []),
+        "channel": ("email_channel_enabled", False),
+        "telegram_chat": ("telegram_chat_id", "456"),
+        "telegram_bot": ("telegram_bot_token", "222:next"),
+    }[change]
+    original = getattr(home.config, attr)
+    entered, locking = threading.Event(), threading.Event()
+    real_input = home.handle_creator_input
+    real_tx = home.store.tx
+
+    def begin(*args, **kwargs):
+        entered.set()
+        return real_input(*args, **kwargs)
+
+    def tx():
+        if entered.is_set():
+            locking.set()
+        return real_tx()
+
+    with closing(World(Config.load(home.config.home))) as admin, ThreadPoolExecutor(max_workers=1) as pool:
+        with patch.object(home, "handle_creator_input", side_effect=begin), patch.object(home.store, "tx", side_effect=tx):
+            if telegram:
+                # The poller stores its batch before entering the message transaction.
+                ready, proceed = threading.Event(), threading.Event()
+
+                def wait_for_lock(*args, **kwargs):
+                    ready.set()
+                    assert proceed.wait(5)
+                    return begin(*args, **kwargs)
+
+                home.handle_creator_input.side_effect = wait_for_lock
+                future = pool.submit(poll)
+                assert ready.wait(5)
+            with admin.store.tx():
+                if telegram:
+                    proceed.set()
+                else:
+                    future = pool.submit(poll)
+                assert locking.wait(5)
+                setattr(admin.config, attr, value)
+                admin.config.save()
+            result = future.result(timeout=5)
+        assert not home.store.query("SELECT * FROM messages")
+        assert not home.get_being()["wake_requested_at"]
+        if telegram:
+            assert not result and not home.store.kv_get("telegram_offset", 0)
+        else:
+            assert not result["creator_delivered"] and result["skipped"] == "configuration_changed"
+            assert not home.store.query("SELECT * FROM kv WHERE key LIKE 'email%seen:%'")
+        setattr(admin.config, attr, original)
+        admin.config.save()
+    retried = poll()
+    assert (retried if telegram else retried["creator_delivered"]) == 1
+    assert len(home.conversation("primary")) == 1
+
+
+@pytest.mark.parametrize("key", ["disk_pct_warn", "mem_pct_warn", "load_warn", "expected_status"])
+def test_malformed_monitor_threshold_cannot_retire_a_working_alert(home, key):
+    http = key == "expected_status"
+    cfg = {"url": "http://127.0.0.1:1", "allow_private": True} if http else {}
+    item = dict(kind="http" if http else "system_metric", name="Service")
+    with patch("anima.core.monitors.shutil.disk_usage", return_value=Mock(used=95, total=100)), patch(
+            "anima.core.monitors.urllib.request.build_opener") as opener:
+        opener.return_value.open.side_effect = TimeoutError("offline")
+        mon = home.monitors.add_monitor(**item, config=cfg)
+        home.monitors.run_monitor(mon)
+    before = home.monitors.list_monitors()
+    alert, = home.monitors.unconsumed_signals("primary")
+    for value in ("200 OK" if http else "90%", [], None, True, float("nan"), float("inf"), -1):
+        assert post_json(home, "/api/monitors", dict(item, config=dict(cfg, **{key: value})))[0] == 400
+        assert home.monitors.list_monitors() == before
+        assert home.monitors.unconsumed_signals("primary") == [alert]
+        assert home.get_being()["wake_requested_at"]
+
+
+@pytest.mark.parametrize("punctuation", ["+", "/", "&", "🧭"])
+@pytest.mark.parametrize("discover", ["before", "after"])
+def test_display_punctuation_never_routes_replies_to_an_unrelated_alias(home, punctuation, discover):
+    cfg = home.config
+    cfg.federation_enabled = True
+    cfg.federation_token = "test"
+    cfg.federation_cooldown_seconds = 0
+    hub = home.federation
+    instance = f"North{punctuation}East"
+    hub.add_peer(name="North_East", url="http://127.0.0.1:1")
+    hub.add_peer(name="Other", url="http://127.0.0.1:2")
+    hub._signed_request = Mock(return_value={"ok": True, "instance": instance})
+    if discover == "before":
+        assert hub.ping_peer("Other")["ok"]
+    inbound = hub.receive_inbox(dict(from_instance=instance, from_being_name="Alex+Lee", from_being_id="alex",
+                                     thread_id="project", text="Hello"), wake_async=False)
+    assert inbound["ok"]
+    if discover == "after":
+        assert hub.ping_peer("Other")["ok"]
+    assert hub._thread_owners("primary", "project") == {"other"}
+    assert "North_East" not in home.store.query_one("SELECT sender_id FROM messages")["sender_id"]
+    hub._signed_request.reset_mock()
+    reply = dict(from_being_id="primary", text="Private", thread_id="project", to_being="Alex+Lee")
+    assert not hub.send_to_peer(peer_name="North_East", **reply)["ok"]
+    hub._signed_request.assert_not_called()
+    assert hub.send_to_peer(peer_name="Other", **reply)["turn"] == 2
+    assert hub._signed_request.call_args.args[0].startswith("http://127.0.0.1:2/")
+    assert hub._signed_request.call_args.kwargs["payload"]["to_being"] == "alex"

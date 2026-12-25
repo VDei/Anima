@@ -586,8 +586,10 @@ class EmailChannel:
             cfg.refresh()
             return self.enabled and source == self.mailbox_key()
 
+        route_changed = False
         for raw, fkey in entries:
             if not still_current():
+                route_changed = True
                 break
             parsed = _parse_entry(raw)
             if parsed is None:
@@ -632,7 +634,12 @@ class EmailChannel:
                     wake_async=wake_async,
                     skip_wake=defer_wake,
                     email_seen_keys=(seen_k, fkey) if fkey else (seen_k,),
+                    delivery_current=lambda: (still_current() and cfg.email_channel_enabled
+                                              and self.is_creator_address(sender_addr)),
                 )
+                if delivered.get("skipped") == "configuration_changed":
+                    route_changed = True
+                    break
                 if not delivered.get("ok"):
                     raise RuntimeError("Email was not stored, keeping inbox cursor for retry.")
                 if not delivered.get("duplicate"):
@@ -647,9 +654,11 @@ class EmailChannel:
                     if fkey:
                         self.world.store.kv_set(fkey, True)
                     continue
-                if not still_current() or is_creator_sender != bool(
-                        parsed.get("single_sender") and self.is_creator_address(sender_addr)):
-                    raise RuntimeError("Mailbox routing changed, keeping inbox cursor for retry.")
+                if (not still_current() or is_creator_sender != bool(
+                        parsed.get("single_sender") and self.is_creator_address(sender_addr))
+                        or (is_creator_sender and cfg.email_channel_enabled)):
+                    route_changed = True
+                    break
                 if cfg.email_triage_enabled and not is_creator_sender:
                     triage = classify_email_triage(parsed["subject"], parsed["from_raw"], parsed["body"])
                     if triage["severity"] in ("urgent", "normal"):
@@ -692,7 +701,7 @@ class EmailChannel:
                 if fkey:
                     self.world.store.kv_set(fkey, True)
 
-        if cursor_update and still_current():
+        if cursor_update and not route_changed and still_current():
             with self.world.store.tx():
                 previous = self.world.store.kv_get(cursor_update["key"], {})
                 # A concurrent reader may have advanced the mailbox or observed
@@ -707,7 +716,7 @@ class EmailChannel:
             "signals_created": signals_created,
             "urgent_wakes": urgent_wakes,
             **({"warnings": warnings} if warnings else {}),
-            **({"skipped": "configuration_changed"} if not still_current() else {}),
+            **({"skipped": "configuration_changed"} if route_changed or not still_current() else {}),
         }
 
     def _smtp_settings(self) -> tuple[str, int, str, str]:
