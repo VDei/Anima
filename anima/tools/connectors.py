@@ -619,6 +619,7 @@ class ConnectorManager:
         self.config = config
         self.store = store
         self.email_channel = email_channel
+        self.on_calendar_read: Callable[..., None] | None = None
 
     def status(self) -> dict[str, Any]:
         return {
@@ -870,14 +871,12 @@ class ConnectorManager:
             components, partial=bool(problems) or not loaded, order=order, snapshot=proof["digest"],
             still_current=still_current,
         )
-        changes = [] if cancellations is not None else None
+        changes = []
         if components is not None:
             all_events.extend(_expand_components(components, win_start, win_end, default_tz, problems, changes))
         if components is None or not self.calendar_read_current(proof) or self.calendar_sources() != sources:
             problems.append("Calendar unavailable. A newer scan or settings change superseded this result.")
             return []
-        if cancellations is not None:
-            cancellations.extend(changes or [])
         if not loaded:
             problems.insert(0, "Calendar unavailable. The schedule could not be verified.")
         elif problems:
@@ -886,9 +885,15 @@ class ConnectorManager:
         for event in all_events:
             if event["status"] != "CANCELLED":
                 events.append(event)
-            elif cancellations is not None:
-                cancellations.append(event)
+            else:
+                changes.append(event)
         events.sort(key=lambda e: e["start"])
+        if cancellations is not None:
+            cancellations.extend(changes)
+        # Monitors reconcile under their own generation check. A direct tool
+        # read or briefing can also disprove an alert before the next tick.
+        if loaded and self.on_calendar_read and still_current is None:
+            self.on_calendar_read(events, changes, problems, now, win_end, proof)
         return events
 
     def local_event_time(self, iso_str: str) -> str:

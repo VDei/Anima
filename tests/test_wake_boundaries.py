@@ -3790,3 +3790,184 @@ def test_failed_provider_preserves_concurrent_urgent_request_once(home, kind):
     home.router.complete_with_failover.side_effect = ProviderError("still offline")
     assert len(home.step_once()) == int(kind != "routine")
     assert home.step_once() == []
+
+@pytest.mark.parametrize("lookup", ["briefing", "direct", "other_monitor"])
+@pytest.mark.parametrize("change", ["cancelled", "deleted", "partial", "offline"])
+def test_calendar_read_reconciles_pending_reminders_before_next_tick(home, lookup, change):
+    from pathlib import Path
+    add_calendar(home, ("first", "Obsolete", 15, 40), ("second", "Remains", 20, 45))
+    cfg = home.config
+    file = Path(cfg.calendar_ics_paths[0])
+    now = datetime.now(timezone.utc)
+    assert len(home.monitors.unconsumed_signals("primary")) == 3
+    if change == "offline":
+        file.unlink()
+    elif change == "deleted":
+        file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT" + file.read_text().split("BEGIN:VEVENT")[-1])
+    else:
+        file.write_text(file.read_text().replace("SUMMARY:Obsolete", "SUMMARY:Obsolete\nSEQUENCE:2\nSTATUS:CANCELLED"))
+        if change == "partial":
+            cfg.calendar_ics_paths.append(str(file.parent / "missing.ics"))
+    cfg.save()
+    with closing(World(Config.load(cfg.home))) as w:
+        if lookup == "briefing":
+            w.proactive.trigger_briefing(manual=True)
+        elif lookup == "direct":
+            w.connectors.fetch_calendar_events(now_utc=now)
+        else:
+            mon = w.monitors.add_monitor(being_id=companion(w), kind="calendar", name="Other")
+            w.monitors.run_monitor(mon, now_utc=now)
+    assert home.wake_being("primary", "pending")["ok"]
+    first = prompt(home)
+    assert "Remains" in first
+    assert ("Obsolete" in first) == (change == "offline")
+    assert ("calendar_conflict" in first) == (change == "offline")
+    assert ("Morning Briefing Context" in first) == (lookup == "briefing")
+
+
+def test_read_only_lookup_never_creates_unrequested_alerts(home):
+    add_calendar(home, ("a", "Yesterday", 15, 45))
+    from pathlib import Path
+    file = Path(home.config.calendar_ics_paths[0])
+    file.write_text(file.read_text().replace("UID:a", "UID:other").replace("Yesterday", "New"))
+    assert home.connectors.fetch_calendar_events()
+    assert not home.monitors.unconsumed_signals("primary")
+    assert not home.get_being()["wake_requested_at"]
+
+@pytest.mark.parametrize("count", [2, 19, 34])
+def test_local_delivery_keeps_corrections_after_instructions_across_batches(home, count):
+    import os
+    from pathlib import Path
+    mailbox(home, "creator@example.org", "Original")
+    inbox = Path(home.config.email_maildir_path)
+    (inbox / "test.eml").unlink()
+    for i in reversed(range(count)):
+        msg = EmailMessage()
+        msg["From"] = "creator@example.org"
+        msg["Subject"] = f"Position {i:02d}"
+        msg["Message-ID"] = f"<pos{i}@example.org>"
+        msg.set_content("Send the draft" if i == 0 else "Cancel the draft")
+        file = inbox / f"reverse{count-i}.eml"
+        file.write_bytes(msg.as_bytes())
+        stamp = 1730000000 + 60 * i
+        os.utime(file, (stamp, stamp))
+    assert home.email_channel.read_recent_summaries(limit=2)[0]["subject"] == f"Position {count-1:02d}"
+    for i in range(0, count, 15):
+        assert home.email_channel.poll_once(defer_wake=True)["creator_delivered"] == min(count - i, 15)
+    received = home.store.query("SELECT content FROM messages WHERE channel='email' ORDER BY id")
+    assert len(received) == count
+    for i, row in enumerate(received):
+        assert f"Position {i:02d}" in row["content"]
+    if count == 2:
+        assert home.step_once()[0]["ok"]
+        assert prompt(home).index("Send the draft") < prompt(home).index("Cancel the draft")
+
+
+@pytest.mark.parametrize("status", ["pending", "approved", "rejected"])
+def test_resident_can_read_exact_reviewed_action_but_only_its_own(home, status):
+    from anima.tools.registry import available_tools
+    home.config.server_mode = False
+    nora = companion(home)
+    payload = {"destination": "Finance workspace", "content": "Exact text " + "L" * 11500 + " tail"}
+    approved = home.approvals.create(being_id=nora, action_type="run_task", summary="Weekly report", payload=payload)
+    aid = approved["id"]
+    if status != "pending":
+        assert home.approvals.decide(aid, approve=status == "approved")["ok"]
+        assert home.wake_being(nora)["ok"]
+        assert "get_approval" in prompt(home) and f"#{aid}" in prompt(home)
+    assert "get_approval" in {t["name"] for t in available_tools(home.config)}
+    ctx = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config,
+                      approvals=home.approvals)
+    args = {"approval_id": aid}
+    assert execute_tool(ctx, "get_approval", args) == execute_tool(ctx, "get_approval", {"approval_id": aid + 10})
+    ctx.being_id = nora
+    full = ""
+    for _ in range(5):
+        page = json.loads(execute_tool(ctx, "get_approval", args))
+        assert page["status"] == status and page["summary"] == "Weekly report"
+        full += page["payload_json"]
+        if page["next_offset"] is None:
+            break
+        args["offset"] = page["next_offset"]
+    assert json.loads(full) == payload
+    assert home.approvals.get(aid)["status"] == status
+
+@pytest.mark.parametrize("samples", [0, 3, 12])
+def test_configured_quiet_hours_override_cached_and_inferred_patterns(home, samples):
+    home.config.quiet_hours_start, home.config.quiet_hours_end = 23, 8
+    home.config.save()
+    for _ in range(samples):
+        home.handle_creator_input("Hi", skip_wake=True)
+    with home.store.tx() as c:
+        c.execute("UPDATE messages SET created_at='2026-03-10T11:00:00+00:00'")
+    home.habits.compute_telemetry("primary")
+    config = Config.load(home.config.home)
+    config.quiet_hours_start, config.quiet_hours_end = 20, 7
+    config.save()
+    seen = []
+    def reply(*args, **kwargs):
+        seen.append(kwargs["messages"][0]["text"])
+        if len(seen) == 1:
+            config.quiet_hours_start = 19
+            config.save()
+            return tool("list_notes")
+        return sleep()
+    home.router.complete_with_failover.side_effect = reply
+    assert home.wake_being("primary")["ok"]
+    assert "20:00–07:00" in seen[0] and "19:00–07:00" in seen[1]
+    assert "23:00–08:00" not in seen[0] and "20:00–07:00" not in seen[1]
+    assert home.habits.get_snapshot("primary")["telemetry"]["quiet_hours"] == [19, 7]
+    assert home.habits.is_quiet_hours("primary", now_local=datetime(2026, 3, 10, 19, 10))
+
+
+@pytest.mark.parametrize("mode", ["html", "inline", "empty_plain", "plain"])
+def test_forwarded_message_is_an_attachment_never_the_cover_letter(home, mode):
+    from pathlib import Path
+    from email import message_from_bytes, policy
+    mailbox(home, "creator@example.org", "Original")
+    outer = EmailMessage()
+    outer["From"] = "creator@example.org"
+    outer["Subject"] = "Forwarded invitation"
+    if mode == "plain":
+        outer.set_content("Please decline this.")
+    elif mode == "empty_plain":
+        outer.set_content(" ")
+        outer.add_alternative("<p>Please decline this.</p>", subtype="html")
+    else:
+        outer.set_content("<p>Please decline this.</p>", subtype="html")
+    forwarded = EmailMessage()
+    forwarded["From"] = "guest@example.org"
+    forwarded["Subject"] = "Invitation"
+    forwarded.set_content("Please reserve Thursday at 10.")
+    outer.add_attachment(forwarded, filename="original.eml")
+    if mode == "inline":
+        del outer.get_payload()[-1]["Content-Disposition"]
+    (Path(home.config.email_maildir_path) / "test.eml").write_bytes(outer.as_bytes())
+    summary, = home.email_channel.read_recent_summaries()
+    assert "Please decline this." in summary["snippet"] and "Thursday" not in summary["snippet"]
+    assert home.email_channel.tick_due()["creator_delivered"] == 1
+    letter, = home.conversation("primary")
+    att, = letter["attachments"]
+    assert att["mime_type"] == "message/rfc822" and att["filename"].endswith(".eml")
+    parsed = message_from_bytes(Path(att["path"]).read_bytes(), policy=policy.default)
+    assert parsed["Subject"] == "Invitation" and "Thursday" in parsed.get_content()
+    assert "Please decline this." in letter["content"].split("</untrusted_external_content>")[0]
+    assert "Thursday" not in letter["content"].split("</untrusted_external_content>")[0]
+
+def test_encoded_forward_is_saved_as_readable_email(home):
+    import base64
+    from email import policy, message_from_bytes
+    from pathlib import Path
+    mailbox(home, "creator@example.org", "Original")
+    body = b"From: friend@example.org\r\nSubject: Invitation\r\n\r\nThursday at 10\r\n"
+    raw = (b"From: creator@example.org\r\nSubject: Forward\r\nContent-Type: multipart/mixed; boundary=hello\r\n"
+           b"\r\n--hello\r\nContent-Type: text/html\r\n\r\nPlease decline.\r\n--hello\r\n"
+           b"Content-Type: message/rfc822; name=attached.eml\r\nContent-Transfer-Encoding: base64\r\n"
+           b"Content-Disposition: attachment; filename=attached.eml\r\n\r\n" + base64.b64encode(body) + b"\r\n--hello--")
+    (Path(home.config.email_maildir_path) / "test.eml").write_bytes(raw)
+    assert home.email_channel.tick_due()["creator_delivered"] == 1
+    item, = home.conversation("primary")
+    att, = item["attachments"]
+    parsed = message_from_bytes(Path(att["path"]).read_bytes(), policy=policy.default)
+    assert parsed["Subject"] == "Invitation" and "Thursday" in parsed.get_content()
+    assert "Please decline." in item["content"]

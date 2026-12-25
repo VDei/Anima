@@ -132,8 +132,11 @@ class ApprovalQueue:
             out.append(item)
         return out
 
-    def get(self, approval_id: int) -> dict[str, Any] | None:
-        row = self.store.query_one("SELECT * FROM pending_approvals WHERE id = ?", (int(approval_id),))
+    def get(self, approval_id: int, *, being_id: str | None = None) -> dict[str, Any] | None:
+        row = self.store.query_one(
+            "SELECT * FROM pending_approvals WHERE id=? AND (? IS NULL OR being_id=?)",
+            (int(approval_id), being_id, being_id),
+        )
         if not row:
             return None
         item = dict(row)
@@ -277,11 +280,17 @@ class ApprovalQueue:
                     return
                 status = item["status"]
                 notify = status != "rejected"
+                action = item["action_type"]
+                decision = f"Action type: {action}\nStatus: {status}"
+                if action != "send_email":
+                    decision += f"\nReview the original request with get_approval(approval_id={approval_id})."
+                    if status == "approved":
+                        decision += " Approval recorded. Execution remains pending. Stay within the reviewed scope."
                 self.world.monitors.record_signal(
                     being_id=item["being_id"], category="approval_decision",
                     severity="urgent" if notify else "normal",
                     title=f"Creator {status} approval #{approval_id}: {item['summary'][:100]}",
-                    summary=f"Action type: {item['action_type']}\nStatus: {status}\n{item['result']}".strip(),
+                    summary=f"{decision}\n{item['result']}".strip(),
                     detail={"approval_id": approval_id, "status": status, "action_type": item["action_type"]},
                     dedup_key=f"approval_dec:{approval_id}", wake_if_urgent=notify,
                 )

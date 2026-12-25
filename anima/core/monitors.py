@@ -773,7 +773,7 @@ class MonitorEngine:
         self, being_id: str, now: datetime, end: datetime,
         events: list[dict[str, Any]], conflicts: list[dict[str, Any]], *, scan_warnings: list[str],
         upcoming: list[dict[str, Any]], urgent_minutes: int, cancellations: list[dict[str, Any]],
-    ) -> None:
+    ) -> list[dict[str, Any]]:
         """Withdraw only stale, unreserved alerts inside a verified calendar window."""
         def slot(event: dict[str, Any]) -> tuple[str, str, str]:
             return (event.get("uid", ""), event["start"], event["title"])
@@ -866,6 +866,47 @@ class MonitorEngine:
                         or (complete and in_window and frozenset(map(conflict_slot, pair)) not in overlaps)):
                     stale.append(row)
         self._withdraw_alerts(being_id, stale)
+        return stale
+
+    def reconcile_calendar_read(
+        self, events: list[dict[str, Any]], cancellations: list[dict[str, Any]], warnings: list[str],
+        now: datetime, end: datetime, stamp: dict[str, str], *, except_being: str | None = None,
+    ) -> None:
+        """Correct existing notifications without subscribing anyone to new ones."""
+        def occurrence(event):
+            return (event.get("uid") or event["title"], event["start"])
+
+        def pair(conflict):
+            return frozenset(occurrence(conflict[k]) for k in ("event_a", "event_b"))
+
+        targets = self.store.query(
+            "SELECT DISTINCT being_id FROM life_signals WHERE consumed_at IS NULL AND being_id != ? AND "
+            "(dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%' OR category='briefing')",
+            (except_being or "",),
+        )
+        if not targets:
+            return
+        conflicts = detect_calendar_conflicts(events, now_utc=now)
+        upcoming = upcoming_meeting_prep(events, now_utc=now, within_minutes=int((end - now).total_seconds() / 60))
+        with self.store.tx():
+            if not self.world.connectors.calendar_read_current(stamp):
+                return
+            for target in targets:
+                bid = target["being_id"]
+                stale = self._retire_calendar_alerts(
+                    bid, now, end, events, conflicts, scan_warnings=warnings, upcoming=upcoming,
+                    urgent_minutes=-1, cancellations=cancellations,
+                )
+                # Only a replacement at a previously queued time inherits
+                # its priority. New time slots belong to the configured monitor.
+                prep = {occurrence(json.loads(r["detail"])): r["severity"] for r in stale
+                        if r["category"] == "meeting_prep"}
+                pairs = {pair(json.loads(r["detail"])) for r in stale if r["category"] == "calendar_conflict"}
+                if prep or pairs:
+                    refresh = [dict(ev, _retain_urgent=prep[occurrence(ev)] == "urgent")
+                               for ev in upcoming if occurrence(ev) in prep]
+                    overlaps = [dict(conf) for conf in conflicts if pair(conf) in pairs]
+                    self._calendar_signals(bid, overlaps, refresh, -1, 0, lambda: True)
 
     def apply_deferred_scans(self, being_id: str) -> None:
         """Reconcile first-turn reservations under the wake lock on failure or restart."""
@@ -998,6 +1039,10 @@ class MonitorEngine:
                     cancellations=cancellations,
                 )
 
+                self.reconcile_calendar_read(
+                    events, cancellations, warnings, now_dt, now_dt + timedelta(hours=max(1, hours_ahead)),
+                    stamp, except_being=being_id,
+                )
                 # Reconcile and publish one scan together. Another monitor can
                 # cover the same event with a different threshold.
                 emitted = self._calendar_signals(being_id, conflicts, upcoming, urgent_prep_mins, cooldown, still_current)

@@ -92,6 +92,7 @@ class World:
         self.habits = HabitTracker(self.store, config)
         self.connectors = ConnectorManager(config, store=self.store)
         self.monitors = MonitorEngine(self)
+        self.connectors.on_calendar_read = self.monitors.reconcile_calendar_read
         from ..channels.email_channel import EmailChannel
         from ..channels.federation import FederationHub
 

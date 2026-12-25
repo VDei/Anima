@@ -47,6 +47,9 @@ class HabitTracker:
         self.store = store
         self.config = config
 
+    def _quiet_hours(self) -> list[int]:
+        return [int(self.config.quiet_hours_start) % 24, int(self.config.quiet_hours_end) % 24]
+
     def compute_telemetry(self, being_id: str, *, sample_limit: int = 200) -> dict[str, Any]:
         if not self.config.life_partner_mode:
             return {}
@@ -60,7 +63,7 @@ class HabitTracker:
             return {
                 "sample_count": 0,
                 "active_hours": [],
-                "quiet_hours": [int(self.config.quiet_hours_start), int(self.config.quiet_hours_end)],
+                "quiet_hours": self._quiet_hours(),
                 "suggested_briefing_time": str(self.config.morning_briefing_time or "08:30"),
                 "preferred_channel": "telegram",
                 "style_hint": "balanced",
@@ -87,11 +90,10 @@ class HabitTracker:
         total = len(rows)
         active_hours = [h for h, cnt in enumerate(hour_counts) if cnt > 0]
         # Find longest contiguous silent stretch when we have enough signal (>= 12 messages)
-        q_start = int(self.config.quiet_hours_start) % 24
-        q_end = int(self.config.quiet_hours_end) % 24
+        observed_quiet = []
         if total >= 12:
             best_len = 0
-            best_start = q_start
+            best_start = 0
             cur_len = 0
             cur_start = 0
             # Scan 48 hours to handle midnight wrap cleanly
@@ -106,8 +108,7 @@ class HabitTracker:
                 else:
                     cur_len = 0
             if best_len >= 5:
-                q_start = best_start
-                q_end = (best_start + best_len) % 24
+                observed_quiet = [best_start, (best_start + best_len) % 24]
 
         # Pick earliest morning active hour between 06..11 if enough data, else config default
         suggested_briefing = str(self.config.morning_briefing_time or "08:30")
@@ -129,7 +130,8 @@ class HabitTracker:
         telemetry = {
             "sample_count": total,
             "active_hours": active_hours,
-            "quiet_hours": [q_start, q_end],
+            "quiet_hours": self._quiet_hours(),
+            "observed_quiet_hours": observed_quiet,
             "suggested_briefing_time": suggested_briefing,
             "preferred_channel": pref_channel,
             "style_hint": style_hint,
@@ -186,6 +188,8 @@ class HabitTracker:
             prof = json.loads(row["profile"] or "{}")
         except Exception:
             prof = {}
+        # Cached telemetry can predate an edit or contain older inferred hours.
+        tel["quiet_hours"] = self._quiet_hours()
         return {"telemetry": tel, "profile": prof, "updated_at": row["updated_at"]}
 
     def update_dialectical_profile(self, being_id: str, updates: dict[str, Any]) -> dict[str, Any]:
@@ -225,13 +229,15 @@ class HabitTracker:
         snap = self.get_snapshot(being_id)
         tel = snap.get("telemetry") or {}
         prof = snap.get("profile") or {}
-        lines: list[str] = []
+        if not self.config.life_partner_mode:
+            return ""
+        start, end = self._quiet_hours()
+        quiet = f"{start:02d}:00–{end:02d}:00" if start != end else "off"
+        lines = [f"- Configured quiet hours: {quiet}."]
         if int(tel.get("sample_count") or 0) >= 3:
-            qh = tel.get("quiet_hours") or [self.config.quiet_hours_start, self.config.quiet_hours_end]
             bits = [
                 f"preferred channel: {tel.get('preferred_channel', 'telegram')}",
                 f"typical message style: {tel.get('style_hint', 'balanced')}",
-                f"quiet hours: {int(qh[0]):02d}:00–{int(qh[1]):02d}:00",
             ]
             if float(tel.get("voice_ratio") or 0.0) >= 0.35:
                 bits.append("often uses voice notes")

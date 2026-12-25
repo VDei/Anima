@@ -484,6 +484,17 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         ),
     },
     {
+        "name": "get_approval",
+        "description": "Read one of your own requests and its current decision. Join payload_json slices using next_offset. This never approves or executes an action.",
+        "parameters": _schema(
+            {
+                "approval_id": {"type": "integer", "description": "Your request ID."},
+                "offset": {"type": "integer", "description": "Character offset into the original payload JSON."},
+            },
+            required=["approval_id"],
+        ),
+    },
+    {
         "name": "request_approval",
         "description": "Queue a sensitive external action (such as sending an email via SMTP or executing an external side-effect) for explicit creator human-in-the-loop approval via Telegram or Web UI.",
         "parameters": _schema(
@@ -1401,6 +1412,24 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if act == "cancel":
                 return json.dumps(ctx.subagents.cancel(int(args.get("task_id") or 0), being_id=ctx.being_id), ensure_ascii=False)
             return f"Unknown background_task action '{act}'."
+
+        if name == "get_approval":
+            if ctx.approvals is None:
+                return "Approval queue is not available."
+            item = ctx.approvals.get(int(args.get("approval_id") or 0), being_id=ctx.being_id)
+            if not item:
+                return "Approval not found."
+            payload = item["payload"]
+            if item["action_type"] == "send_email":
+                payload = {key: payload[key] for key in ("from", "to", "subject", "body") if key in payload}
+            raw = json.dumps(payload, ensure_ascii=False)
+            offset = max(0, int(args.get("offset") or 0))
+            end = offset + 4000
+            return json.dumps({
+                "id": item["id"], "status": item["status"], "action_type": item["action_type"],
+                "summary": item["summary"], "result": item["result"], "payload_json": raw[offset:end],
+                "next_offset": end if end < len(raw) else None,
+            }, ensure_ascii=False)
 
         if name == "request_approval":
             if ctx.approvals is None:

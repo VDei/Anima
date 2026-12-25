@@ -681,14 +681,6 @@ def run_episode(
     wrapup_notified = False
     nudge_step = resume.get("offer_step")
     ctx.messaged_creator = resume.get("messaged", False)
-    # Never bake a mutable preference profile into a resumable conversation.
-    habit_hint = ""
-    if habits is not None and config.life_partner_mode:
-        try:
-            habit_hint = habits.format_wake_hint(being_id).strip()
-        except Exception:
-            log.debug("Habit hint unavailable", exc_info=True)
-
     def checkpoint_tool(
         index: int, call_id: str, name: str, arguments: dict[str, Any], *, recovering: bool = False,
     ) -> None:
@@ -762,6 +754,14 @@ def run_episode(
             else:
                 system = system_prompt if config.life_partner_mode else system_prompt.replace(LIFE_PARTNER_GUIDANCE, "", 1)
             turns = messages
+            # Never bake a mutable preference profile into a resumable conversation.
+            habit_hint = ""
+            if habits is not None and config.life_partner_mode:
+                try:
+                    habit_hint = habits.format_wake_hint(being_id).strip()
+                except Exception:
+                    log.debug("Habit hint unavailable", exc_info=True)
+
             if config.life_partner_mode and habit_hint and messages:
                 wake = messages[0]["text"] + "\n\n## Creator Rhythm & Preferences\n" + habit_hint
                 turns = [dict(messages[0], text=wake), *messages[1:]]

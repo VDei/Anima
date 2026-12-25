@@ -8,6 +8,7 @@ non-allowlisted inbox mail (bills/account updates), and creator-approved outboun
 
 from __future__ import annotations
 
+import base64
 import email
 import email.errors
 import email.header
@@ -16,6 +17,7 @@ import email.utils
 import hashlib
 import imaplib
 import logging
+import quopri
 import re
 import smtplib
 import ssl
@@ -99,17 +101,42 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
     html_parts: list[str] = []
     raw_attachments: list[dict[str, Any]] = []
 
-    # walk() also yields the root when the whole letter is one attachment.
-    for part in msg.walk():
-        if part.is_multipart():
-            continue
+    # MIME walks descend into attached letters. Keep each forwarded message
+    # intact, without treating its text or files as part of the cover letter.
+    stack = [msg]
+    while stack:
+        part = stack.pop()
         disp = str(part.get_content_disposition() or "").lower()
         ctype = str(part.get_content_type() or "application/octet-stream").lower()
         fname = part.get_filename()
-        payload = part.get_payload(decode=True)
-        if payload is None:
-            continue
-        if disp == "attachment" or fname:
+        attached = disp == "attachment" or bool(fname)
+        if part.is_multipart():
+            if ctype in ("message/rfc822", "message/global"):
+                enclosed = part.get_payload(0)
+                payload = enclosed.as_bytes()
+                # Some clients transfer-encode the entire forwarded message.
+                # The stdlib exposes that encoded payload as a nested message.
+                encoding = str(part.get("Content-Transfer-Encoding") or "").strip().lower()
+                if encoding == "base64" and not enclosed.keys():
+                    try:
+                        payload = base64.b64decode(b"".join(payload.split()), validate=True)
+                    except ValueError:
+                        pass  # Keep the original data and the cover letter.
+                elif encoding == "quoted-printable":
+                    payload = quopri.decodestring(payload)
+                fname = fname or "forwarded.eml"
+                attached = True
+            elif attached:
+                payload = part.as_bytes()
+                fname = fname or "attachment.mime"
+            else:
+                stack.extend(reversed(part.get_payload()))
+                continue
+        else:
+            payload = part.get_payload(decode=True)
+            if payload is None:
+                continue
+        if attached:
             if len(payload) <= MAX_DOC_BYTES:
                 raw_attachments.append({
                     "filename": sanitize_filename(_decode_header_str(fname) or "attachment"),
@@ -123,7 +150,7 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
         elif ctype == "text/html":
             html_parts.append(_decode_text(payload, charset))
 
-    if plain_parts:
+    if any(p.strip() for p in plain_parts):
         body = "\n".join(plain_parts).strip()
     elif html_parts:
         stripped = _HTML_TAG_RE.sub(" ", "\n".join(html_parts))
@@ -251,8 +278,10 @@ class EmailChannel:
                             continue
                         seen_paths.add(rp)
                         candidates.append((st.st_mtime, fp.name, rp, st.st_size, st.st_mtime_ns))
-            # Process newest files first and skip already-processed maildir files so >max_fetch old files never starve new mail.
-            candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            # Deliver corrections after the instructions they amend, across
+            # batch boundaries too. Read-only previews show newest mail first.
+            incremental = only_unseen_imap and skip_seen
+            candidates.sort(key=lambda item: (item[4], item[1], str(item[2])), reverse=not incremental)
             for _, _, rp, st_size, st_mtime_ns in candidates:
                 fkey = self._file_seen_key(rp, st_size, st_mtime_ns)
                 if skip_seen and self.world.store.kv_get(fkey, False):
