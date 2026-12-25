@@ -1269,16 +1269,20 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     return "Email channel is not configured."
                 from .connectors import wrap_untrusted_external
 
-                items = em_chan.read_recent_summaries(limit=15)
+                warnings = []
+                try:
+                    items = em_chan.read_recent_summaries(limit=15, warnings=warnings)
+                except Exception:
+                    return "Inbox unavailable. Could not verify recent messages."
                 if act == "email_bills":
                     items = [x for x in items if (x.get("triage") or {}).get("category") in ("bill_invoice", "account_update")]
                 if not items:
-                    return "No matching emails found."
+                    return " ".join(warnings) if warnings else "No matching emails found in the latest 15 messages."
                 lines = [
                     f"- [{x['triage']['severity']}/{x['triage']['category']}] {x['subject']} | From: {x['from']} | {x['snippet'][:180]}"
                     for x in items[:12]
                 ]
-                return wrap_untrusted_external(act, "\n".join(lines))
+                return wrap_untrusted_external(act, "\n".join(warnings + lines))
             return f"Unknown connectors action '{act}'."
 
         if name == "monitor":

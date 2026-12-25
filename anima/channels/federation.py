@@ -399,8 +399,7 @@ class FederationHub:
                         self._remember_recipient(route, local, identifier, remote, name)
                 else:
                     new_key = self._thread_key(route, local, identifier)
-                    if self.store.kv_get(new_key, {}).get("updated_at", 0) <= value.get("updated_at", 0):
-                        self.store.kv_set(new_key, value)
+                    self._merge_dialog(new_key, value)
                     self._remember_recipient(route, local, value["thread_id"], identifier, identifier)
                 c.execute("DELETE FROM kv WHERE key=?", (row["key"],))
 
@@ -463,6 +462,25 @@ class FederationHub:
                    if not requested or name.casefold() == requested.casefold()]
         return matches[0] if len(matches) == 1 else ""
 
+    @staticmethod
+    def _topics(dialog: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+        if not dialog:
+            return {}
+        topics = dict(dialog.get("topics") or {})
+        # Include the single last-active pointer from older databases.
+        if dialog.get("thread_id"):
+            topics[dialog["thread_id"]] = {k: dialog[k] for k in ("turn", "updated_at")}
+        return topics
+
+    def _merge_dialog(self, key: str, incoming: dict[str, Any]) -> None:
+        current = self.store.kv_get(key, {})
+        topics = self._topics(current)
+        for tid, state in self._topics(incoming).items():
+            if topics.get(tid, {}).get("updated_at", 0) <= state["updated_at"]:
+                topics[tid] = state
+        latest = max(topics, key=lambda tid: topics[tid]["updated_at"])
+        self.store.kv_set(key, dict(thread_id=latest, topics=topics, **topics[latest]))
+
     def _advance_thread(
         self,
         kv_key: str,
@@ -470,29 +488,20 @@ class FederationHub:
         thread_id: str = "",
         topic: str = "",
     ) -> tuple[str, int]:
-        """Advance one pair's exchange inside the caller's rate-limit transaction."""
+        """Keep explicit topic counters separate and continue the last topic on implicit replies."""
         now = time.time()
         prev = self.store.kv_get(kv_key, {})
-        if not isinstance(prev, dict):
-            prev = {}
-        prev_tid = str(prev.get("thread_id") or "")
-        prev_turn = int(prev.get("turn") or 0)
-        prev_at = float(prev.get("updated_at") or 0.0)
-        is_fresh_window = (now - prev_at) <= _THREAD_IDLE_RESET_SECS
-
-        req_tid = _clean_single_line(thread_id, 60)
-        if req_tid:
-            if req_tid == prev_tid and is_fresh_window:
-                tid, turn = req_tid, prev_turn + 1
-            else:
-                tid, turn = req_tid, 1
-        elif prev_tid and is_fresh_window:
-            tid, turn = prev_tid, prev_turn + 1
-        else:
+        topics = {tid: state for tid, state in self._topics(prev).items()
+                  if now - state["updated_at"] <= _THREAD_IDLE_RESET_SECS}
+        tid = _clean_single_line(thread_id, 60)
+        if not tid and prev.get("thread_id") in topics:
+            tid = prev["thread_id"]
+        if not tid:
             slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(topic or "").strip().lower()).strip("-")[:24] or "chat"
-            tid, turn = f"{slug}-{uuid.uuid4().hex[:12]}", 1
-
-        self.store.kv_set(kv_key, {"thread_id": tid, "turn": turn, "updated_at": now})
+            tid = f"{slug}-{uuid.uuid4().hex[:12]}"
+        turn = int(topics.get(tid, {}).get("turn", 0)) + 1
+        topics[tid] = {"turn": turn, "updated_at": now}
+        self.store.kv_set(kv_key, dict(thread_id=tid, topics=topics, **topics[tid]))
         return tid, turn
 
     def _check_rate_limit(self, direction: str, peer_key: str, *, commit: bool = True) -> tuple[bool, str]:
@@ -699,11 +708,21 @@ class FederationHub:
                     current.remove(stamp)
                     self.store.kv_set(rate_key, current)
                 # A later exchange may already have used the next turn.
-                if self.store.kv_get(thread_key) == reserved:
+                dialog = self.store.kv_get(thread_key)
+                if dialog == reserved:
                     if previous is None:
                         c.execute("DELETE FROM kv WHERE key=?", (thread_key,))
                     else:
                         self.store.kv_set(thread_key, previous)
+                elif dialog and dialog["thread_id"] != tid:
+                    topics = self._topics(dialog)
+                    if topics.get(tid) == reserved["topics"][tid]:
+                        earlier = self._topics(previous).get(tid)
+                        if earlier:
+                            topics[tid] = earlier
+                        else:
+                            topics.pop(tid)
+                        self.store.kv_set(thread_key, dict(dialog, topics=topics))
 
         def unconfirmed() -> dict[str, Any]:
             # A timeout, broken response or dropped connection may follow
@@ -764,9 +783,7 @@ class FederationHub:
             self._remember_recipient(dialog_peer, from_being_id, tid, recipient, to_being)
             canonical = self._thread_key(dialog_peer, from_being_id, recipient)
             if canonical != thread_key and self.store.kv_get(thread_key) == reserved:
-                current = self.store.kv_get(canonical, {})
-                if current.get("updated_at", 0) <= reserved["updated_at"]:
-                    self.store.kv_set(canonical, reserved)
+                self._merge_dialog(canonical, reserved)
                 c.execute("DELETE FROM kv WHERE key=?", (thread_key,))
             if self._route(peer) == dialog_peer:
                 c.execute("UPDATE federation_peers SET last_seen_at = ? WHERE id = ?", (now, int(peer["id"])))

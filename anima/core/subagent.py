@@ -302,17 +302,6 @@ class SubagentRunner:
         if cancel_ev.is_set():
             return {"ok": False, "id": task_id, "status": "cancelled", "steps": 0, "result_summary": "", "report_path": "", "error": ""}
 
-        being = self.store.query_one("SELECT model, background_model, fallback_model FROM beings WHERE id = ?", (being_id,))
-        candidates = [
-            m for m in dict.fromkeys([
-                str((being or {}).get("background_model") or "").strip(),
-                str((being or {}).get("model") or self.world.config.default_model or "").strip(),
-                str((being or {}).get("fallback_model") or "").strip(),
-            ]) if m
-        ]
-        all_tools = available_tools(self.world.config)
-        tools = [t for t in all_tools if t["name"] in SUBAGENT_ALLOWED_TOOLS]
-
         with self.store.tx() as c:
             cur = c.execute("UPDATE background_tasks SET status = 'running' WHERE id = ? AND status = 'queued'", (task_id,))
             transitioned = cur.rowcount > 0
@@ -346,7 +335,7 @@ class SubagentRunner:
         hard_limit = max_steps + wrapup_bonus
         wrapup_notified = False
         steps = 0
-        used_model = candidates[0] if candidates else ""
+        used_model = ""
         final_text = ""
         err_text = ""
         status = "done"
@@ -362,6 +351,18 @@ class SubagentRunner:
                 if cancelled():
                     status = "cancelled"
                     break
+                # A creator can switch providers between any two tool calls.
+                self.world.config.refresh()
+                being = self.store.query_one("SELECT model, background_model, fallback_model FROM beings WHERE id = ?", (being_id,))
+                candidates = [
+                    m for m in dict.fromkeys([
+                        str((being or {}).get("background_model") or "").strip(),
+                        str((being or {}).get("model") or self.world.config.default_model or "").strip(),
+                        str((being or {}).get("fallback_model") or "").strip(),
+                    ]) if m
+                ]
+                all_tools = available_tools(self.world.config)
+                tools = [t for t in all_tools if t["name"] in SUBAGENT_ALLOWED_TOOLS]
                 # Reserve the final turn for the report, even in a one-step job.
                 is_final_forced_wrapup = steps == hard_limit - 1
                 step_tools = [] if is_final_forced_wrapup else tools

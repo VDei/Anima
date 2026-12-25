@@ -167,11 +167,14 @@ def consolidate_sleep(
         "Recent episodes to consolidate:\n\n" + "\n\n".join(digest_parts)
     )
 
+    roles = store.query_one(
+        "SELECT model, background_model, fallback_model FROM beings WHERE id=?", (being_id,),
+    ) or being_row
     candidates = [
         m for m in dict.fromkeys([
-            str(being_row.get("background_model") or "").strip(),
-            str(being_row.get("model") or "").strip(),
-            str(being_row.get("fallback_model") or "").strip(),
+            str(roles.get("background_model") or "").strip(),
+            str(roles.get("model") or "").strip(),
+            str(roles.get("fallback_model") or "").strip(),
         ]) if m
     ]
     reply, used_model = router.complete_with_failover(

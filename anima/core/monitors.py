@@ -646,17 +646,26 @@ class MonitorEngine:
         status = 0
         body_text = ""
         err_msg = ""
+        inspection_error = ""
+
+        def inspect_body(resp: Any) -> str:
+            nonlocal inspection_error
+            if status != expected or not (track_change or must_contain):
+                return ""
+            try:
+                return _read_bounded(resp, 250_000, timeout=15.0).decode("utf-8", errors="replace")
+            except Exception as exc:
+                inspection_error = f"Content check incomplete: {exc}"
+                return ""
+
         try:
             with opener.open(req, timeout=15) as resp:
                 status = int(resp.status)
-                body_text = _read_bounded(resp, 250_000, timeout=15.0).decode("utf-8", errors="replace")
+                body_text = inspect_body(resp)
         except urllib.error.HTTPError as exc:
             status = int(exc.code)
             try:
-                if status == expected and (must_contain or track_change):
-                    body_text = _read_bounded(exc, 250_000, timeout=15.0).decode("utf-8", errors="replace")
-            except Exception:
-                pass
+                body_text = inspect_body(exc)
             finally:
                 try:
                     exc.close()
@@ -671,7 +680,12 @@ class MonitorEngine:
         ms = int((time.monotonic() - t0) * 1000)
 
         emitted: list[dict[str, Any]] = []
-        content_hash = hashlib.sha256(body_text.encode("utf-8", errors="replace")).hexdigest()[:16] if body_text else ""
+        if inspection_error:
+            return [], {"status": status, "latency_ms": ms, "down": False, "error": inspection_error[:200],
+                        "content_hash": prev_state.get("content_hash", "")}
+        content_hash = prev_state.get("content_hash", "")
+        if status == expected and track_change:
+            content_hash = hashlib.sha256(body_text.encode("utf-8", errors="replace")).hexdigest()[:16]
         is_down = bool((status != expected) or err_msg or (must_contain and must_contain not in body_text))
         new_state = {
             "status": status,
@@ -730,11 +744,13 @@ class MonitorEngine:
         # of its occurrence can change the title, duration or availability.
         complete = not scan_warnings
         busy = [e for e in events if not e.get("transparent") and not e.get("all_day")]
-        observed = {identity(e) for e in cancellations + events}
+        revised = {e["uid"] for e in cancellations if e.get("master")}
+        observed = {identity(e) for e in cancellations + events if "start" in e}
         active = {conflict_slot(e) for e in busy}
 
         def superseded(event: dict[str, Any]) -> bool:
-            return identity(event) in observed and conflict_slot(event) not in active
+            known = event.get("uid") in revised or identity(event) in observed
+            return known and conflict_slot(event) not in active
 
         live = {slot(e) for e in busy}
         prep = {slot(e): e for e in upcoming}

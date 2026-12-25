@@ -2055,3 +2055,194 @@ def test_system_monitor_recreated_with_same_name_has_independent_alerts(home, in
     with patch("anima.core.monitors.shutil.disk_usage", return_value=Mock(total=100, used=80)):
         current = monitors.list_monitors()[0]
         assert monitors.run_monitor(current)["signals"][0]["created"]
+
+
+@pytest.mark.parametrize("offset", [25, 3000, None])
+@pytest.mark.parametrize("partial", [False, True])
+def test_revision_replaces_master_before_calendar_windowing(home, offset, partial):
+    from pathlib import Path
+    add_calendar(home, ("shared", "Old sync", 10, 40))
+    first = Path(home.config.calendar_ics_paths[0])
+    first.write_text(first.read_text().replace("SUMMARY:Old sync", "SEQUENCE:1\nSUMMARY:Old sync"))
+    second = first.with_name("revision.ics")
+    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    when = "STATUS:CANCELLED" if offset is None else (
+        f"DTSTART:{now + timedelta(minutes=offset):%Y%m%dT%H%M%SZ}\nDURATION:PT30M")
+    second.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:shared\nSEQUENCE:2\n"
+                      f"SUMMARY:New sync\n{when}\nEND:VEVENT\nEND:VCALENDAR\n")
+    home.config.calendar_ics_paths.append(str(second))
+    if partial:
+        home.config.calendar_ics_paths.append(str(first.parent / "missing.ics"))
+    home.monitors.run_monitor_by_id(home.monitors.list_monitors()[0]["id"])
+    left = home.monitors.unconsumed_signals("primary")
+    assert [s["detail"]["title"] for s in left if s["category"] == "meeting_prep"] == (
+        ["New sync"] if offset == 25 else []
+    )
+    assert len(left) == int(offset == 25)
+    assert bool(home.get_being()["wake_requested_at"]) == (offset == 25)
+
+
+def test_running_subagent_refreshes_models_before_sharing_tool_output(home):
+    home.set_model("openai:bg", role="background", being_id="primary")
+    home.set_model("openai:backup", role="fallback", being_id="primary")
+    calls = []
+
+    def reply(candidates, **kwargs):
+        calls.append(list(candidates))
+        if len(calls) == 1:
+            home.set_model("ollama:new-local", being_id="primary")
+            for role in ("background", "fallback"):
+                home.set_model("off", role=role, being_id="primary")
+            return tool("list_notes")
+        assert any(m["role"] == "tool" for m in kwargs["messages"])
+        return Reply(text="Done"), candidates[0]
+
+    home.router.complete_with_failover.side_effect = reply
+    result = home.subagents.start(being_id="primary", goal="Review notes", run_async=False)
+    assert result["ok"]
+    assert calls == [["openai:bg", "openai:main", "openai:backup"], ["ollama:new-local"]]
+
+
+def test_dream_refreshes_roles_after_summarizing_notes(home):
+    home.wake_being("primary")
+
+    def change(*args):
+        home.set_model("ollama:new-local", being_id="primary")
+        home.set_model("off", role="background", being_id="primary")
+        return {"issue_count": 0}
+
+    home.router.complete_with_failover.side_effect = [(Reply(text='{"insights":["Rested"]}'), "ollama:new-local")]
+    with patch("anima.memory.dreaming.lint_memory_graph", side_effect=change):
+        assert home.dream_being("primary")["consolidated"] == 1
+    assert home.router.complete_with_failover.call_args.args[0] == ["ollama:new-local"]
+
+
+@pytest.mark.parametrize("check", [{}, {"track_change": True}, {"must_contain": "ready"}])
+def test_large_healthy_http_response_does_not_trigger_outage(home, check):
+    import io
+    content = io.BytesIO(b"ready" + b"x" * 250_000)
+    content.status = 200
+    content.read = Mock(wraps=content.read)
+    with patch("anima.core.monitors.urllib.request.build_opener", return_value=Mock(open=Mock(return_value=content))):
+        emitted, state = home.monitors._check_http(
+            "primary", "Large page", dict(check, url="http://127.0.0.1:1", allow_private=True),
+            {"content_hash": "previous"}, 60,
+        )
+    assert not emitted and not state["down"] and not home.get_being()["wake_requested_at"]
+    if check:
+        assert state["error"] and state["content_hash"] == "previous"
+    else:
+        content.read.assert_not_called()
+        assert not state["error"]
+
+
+@pytest.mark.parametrize("condition", ["empty", "no_credentials", "maildir", "search", "select", "partial", "switched"])
+def test_email_preview_distinguishes_incomplete_scan_from_no_bills(home, condition):
+    cfg = home.config
+    cfg.connectors_enabled = cfg.email_channel_enabled = True
+    cfg.email_imap_host, cfg.email_username = "imap.example.org", "person"
+    if condition == "maildir":
+        cfg.email_maildir_path = str(cfg.home / "missing")
+    conn = Mock()
+    conn.response.return_value = ("UIDVALIDITY", [b"1"])
+    conn.select.return_value = ("NO" if condition == "select" else "OK", [b"2"])
+
+    def fetch(op, *args):
+        if op == "SEARCH":
+            if condition == "search":
+                return "NO", [b"SEARCH failed"]
+            return "OK", [b"1 2" if condition in ("partial", "switched") else b""]
+        if args[1] == "(RFC822.SIZE)":
+            return "OK", [b"RFC822.SIZE 82"]
+        if args[0] == "1":
+            return "NO", []
+        if condition == "switched":
+            cfg.email_username = "new-user"
+        return "OK", [(b"", b"From: sender@example.org\r\nSubject: Invoice 72\r\n\r\nDue today")]
+
+    conn.uid.side_effect = fetch
+    ctx = ToolContext(home.store, home.memory, "primary", None, cfg.rooms_dir, cfg,
+                      connectors=home.connectors, monitors=home.monitors)
+    with patch("anima.channels.email_channel.imaplib.IMAP4_SSL", return_value=conn), patch.object(
+        cfg, "get_email_password", return_value="" if condition == "no_credentials" else "dummy"
+    ):
+        result = execute_tool(ctx, "connectors", {"action": "email_bills"})
+    if condition == "empty":
+        assert "No matching" in result
+    elif condition == "partial":
+        assert "partial" in result.lower() and "Invoice 72" in result
+    else:
+        assert "unavailable" in result.lower() and "Invoice 72" not in result
+    assert not home.store.query("SELECT * FROM kv WHERE key LIKE 'email_imap_cursor:%'")
+
+
+@pytest.mark.parametrize("outbound", [True, False])
+def test_interleaved_federation_topics_preserve_per_topic_turns(home, outbound):
+    home.config.federation_enabled = True
+    home.config.federation_token = "test"
+    home.config.federation_cooldown_seconds = 0
+    hub = home.federation
+    hub.add_peer(name="Work", url="http://127.0.0.1:1")
+    hub._signed_request = Mock(return_value={"ok": True, "instance": "Work", "to_being": "primary"})
+
+    def exchange(tid, text):
+        if outbound:
+            return hub.send_to_peer(from_being_id="primary", peer_name="Work", text=text, thread_id=tid)
+        return hub.receive_inbox(dict(from_instance="Work", thread_id=tid, text=text), wake_async=False)
+
+    assert [exchange(tid, "Question")["turn"] for tid in ("alpha", "alpha", "beta")] == [1, 2, 1]
+    result = exchange("alpha", "Thanks!")
+    assert result["turn"] == 3
+    if not outbound:
+        assert result["inferred_closing"] and not result["woke"]
+    else:
+        assert exchange("", "One more")["turn"] == 4
+    assert exchange("beta", "Question")["turn"] == 2
+
+
+@pytest.mark.parametrize("sequence", [1, 3])
+def test_newer_exclusion_retires_moved_exception_but_keeps_other_dates(home, sequence):
+    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    date = (now + timedelta(minutes=10)).strftime("%Y%m%dT%H%M%SZ")
+    moved = (now + timedelta(minutes=20)).strftime("%Y%m%dT%H%M%SZ")
+    home.config.connectors_enabled = True
+    copy = home.config.home / "events.ics"
+    master = home.config.home / "master.ics"
+    block = ("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:team\nSUMMARY:Daily sync\n"
+             f"DTSTART:{date}\nDURATION:PT30M\nRRULE:FREQ=DAILY;COUNT=3\n")
+    copy.write_text(block + "SEQUENCE:1\nEND:VEVENT\nBEGIN:VEVENT\nUID:team\n"
+                    f"RECURRENCE-ID:{date}\nSEQUENCE:{sequence}\nDTSTART:{moved}\n"
+                    "SUMMARY:Moved\nDURATION:PT30M\nEND:VEVENT\nEND:VCALENDAR\n")
+    home.config.calendar_ics_paths = [str(copy)]
+    mon = home.monitors.add_monitor(kind="calendar", name="Schedule")
+    home.monitors.run_monitor(mon, now_utc=now)
+    assert home.get_being()["wake_requested_at"]
+    master.write_text(block + f"SEQUENCE:2\nEXDATE:{date}\nEND:VEVENT\nEND:VCALENDAR\n")
+    home.config.calendar_ics_paths += [str(master), str(master.parent / "missing.ics")]
+    home.monitors.run_monitor(mon, now_utc=now)
+    events = home.connectors.fetch_calendar_events(hours_ahead=72, now_utc=now)
+    assert [e["title"] for e in events] == (["Moved"] if sequence > 2 else []) + ["Daily sync"] * 2
+    assert bool(home.get_being()["wake_requested_at"]) == (sequence > 2)
+
+
+def test_peer_rejection_after_different_topic_preserves_both_turn_counts(home):
+    home.config.federation_enabled = True
+    home.config.federation_token = "test"
+    home.config.federation_cooldown_seconds = 0
+    hub = home.federation
+    hub.add_peer(name="Work", url="http://127.0.0.1:1")
+
+    def send(tid, text="Hello"):
+        return hub.send_to_peer(from_being_id="primary", peer_name="Work", text=text, thread_id=tid)
+
+    def remote(*args, payload, **kwargs):
+        if payload["text"] == "Reject":
+            assert send("beta")["turn"] == 2
+            return {"ok": False, "error": "Rejected"}
+        return {"ok": True, "instance": "Work", "to_being": "primary"}
+
+    hub._signed_request = remote
+    assert send("alpha")["turn"] == send("beta")["turn"] == 1
+    assert not send("alpha", "Reject")["ok"]
+    assert send("")["turn"] == 3
+    assert send("alpha")["turn"] == 2

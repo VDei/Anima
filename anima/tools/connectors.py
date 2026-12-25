@@ -204,9 +204,12 @@ def parse_ics_events(
     cancellations: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Parse RFC 5545 VEVENT blocks into normalized UTC event dicts (with DST-safe DAILY/WEEKLY RRULE expansion)."""
-    events: list[dict[str, Any]] = []
-    overrides: set[tuple[str, datetime]] = set()
-    replacements: list[dict[str, Any]] = []
+    components = _read_components(ics_text, source, default_tz, warnings)
+    return _expand_components(components, window_start, window_end, default_tz, warnings, cancellations)
+
+
+def _read_components(ics_text: str, source: str, default_tz: Any, warnings: list[str] | None) -> list[dict[str, Any]]:
+    components = []
     cur: dict[str, Any] | None = None
     in_valarm = 0
     for line in _unfold_ics_lines(ics_text):
@@ -225,82 +228,8 @@ def parse_ics_events(
             continue
         if u == "END:VEVENT":
             in_valarm = 0
-            if cur and cur.get("uid") and cur.get("recurrence_id"):
-                # An exception replaces its original slot even if cancelled,
-                # missing DTSTART, or moved outside the requested window.
-                overrides.add((cur["uid"], cur["recurrence_id"]))
-                if cancellations is not None:
-                    cancellations.append({"uid": cur["uid"], "start": cur["recurrence_id"].isoformat(timespec="seconds"),
-                                          "_sequence": cur.get("sequence", 0)})
-            if cur and cur.get("start_dt"):
-                start_dt: datetime = cur["start_dt"]
-                end_dt: datetime | None = cur.get("end_dt")
-                if end_dt is None and cur.get("duration_raw"):
-                    end_dt = start_dt + _parse_ics_duration(str(cur["duration_raw"]))
-                if end_dt is None:
-                    # A timed VEVENT without an end is an instant. DATE
-                    # values still occupy the full local day.
-                    end_dt = start_dt + (timedelta(days=1) if cur.get("all_day") else timedelta())
-                if end_dt < start_dt:
-                    if warnings is not None:
-                        warnings.append("Calendar entry ends before its start.")
-                    end_dt = start_dt
-                base_ev = {
-                    "uid": str(cur.get("uid") or ""),
-                    "_sequence": cur.get("sequence", 0),
-                    "title": str(cur.get("summary") or "(Untitled event)"),
-                    "description": str(cur.get("description") or "")[:600],
-                    "location": str(cur.get("location") or "")[:200],
-                    "status": str(cur.get("status") or "CONFIRMED").upper(),
-                    "attendees": list(cur.get("attendees") or [])[:12],
-                    "transparent": bool(cur.get("transparent")),
-                    "all_day": bool(cur.get("all_day")),
-                    "source": source,
-                }
-                dur = end_dt - start_dt
-                ev_tz = cur.get("tz") or default_tz or timezone.utc
-                # A DATE lasts calendar days, including 23/25-hour local days.
-                if cur.get("all_day") and cur.get("end_dt"):
-                    dur = end_dt.astimezone(ev_tz) - start_dt.astimezone(ev_tz)
-                rrule = str(cur.get("rrule") or "").upper()
-                starts = [start_dt]
-                if rrule and window_start and window_end:
-                    try:
-                        starts = _recurring_starts(start_dt, ev_tz, rrule, window_start - dur, window_end)
-                    except (ValueError, OverflowError):
-                        if warnings is not None:
-                            warnings.append("Unsupported calendar recurrence. Some dates may be missing.")
-                excluded = set()
-                for val, params in cur.get("exdates", []):
-                    ex_dt, _, _ = _parse_ics_dt(val, params, default_tz=ev_tz)
-                    if ex_dt is not None:
-                        excluded.add(ex_dt)
-                        if cancellations is not None and base_ev["uid"]:
-                            cancellations.append({"uid": base_ev["uid"], "start": ex_dt.isoformat(timespec="seconds"),
-                                                  "_sequence": base_ev["_sequence"]})
-                    elif warnings is not None:
-                        warnings.append("Invalid calendar exclusion date.")
-                for os_dt in starts:
-                    if os_dt in excluded:
-                        continue
-                    oe_dt = ((os_dt.astimezone(ev_tz) + dur).astimezone(timezone.utc)
-                             if cur.get("all_day") else os_dt + dur)
-                    if window_start and oe_dt <= window_start and os_dt < window_start:
-                        continue
-                    if window_end and os_dt >= window_end:
-                        continue
-                    ev = dict(base_ev)
-                    ev["start"] = os_dt.isoformat(timespec="seconds")
-                    ev["end"] = oe_dt.isoformat(timespec="seconds")
-                    ev["_start_dt"] = os_dt
-                    ev["_end_dt"] = oe_dt
-                    if cur.get("recurrence_id"):
-                        ev["_original_start"] = cur["recurrence_id"].isoformat(timespec="seconds")
-                        replacements.append(ev)
-                    else:
-                        events.append(ev)
-            elif cur and cur.get("status") != "CANCELLED" and warnings is not None:
-                warnings.append("Calendar entry has no valid start time.")
+            if cur:
+                components.append(cur)
             cur = None
             continue
         if cur is None or in_valarm > 0 or ":" not in line:
@@ -354,6 +283,138 @@ def parse_ics_events(
                 cur["end_dt"] = dt
         elif prop == "DURATION":
             cur["duration_raw"] = val.strip()
+
+    return components
+
+
+def _latest_components(
+    components: list[dict[str, Any]], default_tz: Any, cancellations: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Select a series master and its individual exceptions before applying the time window."""
+    revisions = {}
+    anonymous = []
+    for item in components:
+        uid = item.get("uid")
+        if not uid:
+            anonymous.append(item)
+            continue
+        key = (uid, item.get("recurrence_id"))
+        rank = (item.get("sequence", 0), item.get("status") == "CANCELLED")
+        if key not in revisions or rank > revisions[key][0]:
+            revisions[key] = (rank, item)
+        elif rank == revisions[key][0] and item.get("exdates"):
+            # Mirrored feeds can omit some of the excluded dates.
+            revisions[key][1].setdefault("exdates", []).extend(item["exdates"])
+    # Resolve exclusions in the master timezone. A stale detached copy
+    # must not reinstate a slot explicitly removed by a newer revision.
+    excluded = {}
+    for (uid, slot), (rank, item) in revisions.items():
+        if slot is not None:
+            continue
+        for raw, params in item.get("exdates", []):
+            date_utc, _, _ = _parse_ics_dt(raw, params, default_tz=item.get("tz") or default_tz)
+            if date_utc:
+                excluded[(uid, date_utc)] = rank[0]
+    selected = list(anonymous)
+    for (uid, slot), (rank, item) in revisions.items():
+        master = revisions.get((uid, None))
+        if slot and master and (master[0][1] or excluded.get((uid, slot), -1) > rank[0]):
+            if cancellations is not None and item.get("start_dt"):
+                cancellations.append({"uid": uid, "start": item["start_dt"].isoformat(timespec="seconds")})
+            continue
+        selected.append(item)
+    return selected
+
+
+def _expand_components(
+    components: list[dict[str, Any]], window_start: datetime | None, window_end: datetime | None,
+    default_tz: Any, warnings: list[str] | None, cancellations: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    overrides: set[tuple[str, datetime]] = set()
+    replacements: list[dict[str, Any]] = []
+    for cur in _latest_components(components, default_tz, cancellations):
+        if (cancellations is not None and cur.get("uid") and not cur.get("recurrence_id")
+                and (cur.get("status") == "CANCELLED" or (cur.get("start_dt") and not cur.get("rrule")))):
+            # An updated standalone meeting can move entirely outside this
+            # window. It still supersedes any pending alert for the old time.
+            cancellations.append({"uid": cur["uid"], "master": True})
+        try:
+            if cur and cur.get("uid") and cur.get("recurrence_id"):
+                # An exception replaces its original slot even if cancelled,
+                # missing DTSTART, or moved outside the requested window.
+                overrides.add((cur["uid"], cur["recurrence_id"]))
+                if cancellations is not None:
+                    cancellations.append({"uid": cur["uid"], "start": cur["recurrence_id"].isoformat(timespec="seconds")})
+            if cur and cur.get("start_dt"):
+                start_dt: datetime = cur["start_dt"]
+                end_dt: datetime | None = cur.get("end_dt")
+                if end_dt is None and cur.get("duration_raw"):
+                    end_dt = start_dt + _parse_ics_duration(str(cur["duration_raw"]))
+                if end_dt is None:
+                    # A timed VEVENT without an end is an instant. DATE
+                    # values still occupy the full local day.
+                    end_dt = start_dt + (timedelta(days=1) if cur.get("all_day") else timedelta())
+                if end_dt < start_dt:
+                    if warnings is not None:
+                        warnings.append("Calendar entry ends before its start.")
+                    end_dt = start_dt
+                base_ev = {
+                    "uid": str(cur.get("uid") or ""),
+                    "title": str(cur.get("summary") or "(Untitled event)"),
+                    "description": str(cur.get("description") or "")[:600],
+                    "location": str(cur.get("location") or "")[:200],
+                    "status": str(cur.get("status") or "CONFIRMED").upper(),
+                    "attendees": list(cur.get("attendees") or [])[:12],
+                    "transparent": bool(cur.get("transparent")),
+                    "all_day": bool(cur.get("all_day")),
+                    "source": cur["source"],
+                }
+                dur = end_dt - start_dt
+                ev_tz = cur.get("tz") or default_tz or timezone.utc
+                # A DATE lasts calendar days, including 23/25-hour local days.
+                if cur.get("all_day") and cur.get("end_dt"):
+                    dur = end_dt.astimezone(ev_tz) - start_dt.astimezone(ev_tz)
+                rrule = str(cur.get("rrule") or "").upper()
+                starts = [start_dt]
+                if rrule and window_start and window_end:
+                    try:
+                        starts = _recurring_starts(start_dt, ev_tz, rrule, window_start - dur, window_end)
+                    except (ValueError, OverflowError):
+                        if warnings is not None:
+                            warnings.append("Unsupported calendar recurrence. Some dates may be missing.")
+                excluded = set()
+                for val, params in cur.get("exdates", []):
+                    ex_dt, _, _ = _parse_ics_dt(val, params, default_tz=ev_tz)
+                    if ex_dt is not None:
+                        excluded.add(ex_dt)
+                        if cancellations is not None and base_ev["uid"]:
+                            cancellations.append({"uid": base_ev["uid"], "start": ex_dt.isoformat(timespec="seconds")})
+                    elif warnings is not None:
+                        warnings.append("Invalid calendar exclusion date.")
+                for os_dt in starts:
+                    if os_dt in excluded:
+                        continue
+                    oe_dt = ((os_dt.astimezone(ev_tz) + dur).astimezone(timezone.utc)
+                             if cur.get("all_day") else os_dt + dur)
+                    if window_start and oe_dt <= window_start and os_dt < window_start:
+                        continue
+                    if window_end and os_dt >= window_end:
+                        continue
+                    ev = dict(base_ev)
+                    ev["start"] = os_dt.isoformat(timespec="seconds")
+                    ev["end"] = oe_dt.isoformat(timespec="seconds")
+                    ev["_start_dt"] = os_dt
+                    ev["_end_dt"] = oe_dt
+                    if cur.get("recurrence_id"):
+                        replacements.append(ev)
+                    else:
+                        events.append(ev)
+            elif cur and cur.get("status") != "CANCELLED" and warnings is not None:
+                warnings.append("Calendar entry has no valid start time.")
+        except (OverflowError, ValueError):
+            if warnings is not None:
+                warnings.append("Calendar entry has an invalid time or duration.")
 
     if overrides:
         events = [e for e in events if (e["uid"], e["_start_dt"]) not in overrides]
@@ -510,7 +571,7 @@ class ConnectorManager:
             win_start = now - timedelta(hours=max(0, hours_behind))
             win_end = now + timedelta(hours=max(1, hours_ahead))
         all_events: list[dict[str, Any]] = []
-        exceptions: list[dict[str, Any]] = []
+        components: list[dict[str, Any]] = []
 
         problems = warnings if warnings is not None else []
         loaded = 0
@@ -523,10 +584,7 @@ class ConnectorManager:
                 or upper.count("BEGIN:VEVENT") != upper.count("END:VEVENT")
             ):
                 raise ValueError("Incomplete calendar")
-            all_events.extend(parse_ics_events(
-                raw, window_start=win_start, window_end=win_end, source=source,
-                default_tz=default_tz, warnings=problems, cancellations=exceptions,
-            ))
+            components.extend(_read_components(raw, source, default_tz, problems))
             loaded += 1
 
         for index, raw_p in enumerate(self.config.calendar_ics_paths or [], 1):
@@ -586,39 +644,13 @@ class ConnectorManager:
             except Exception:
                 problems.append("Calendar command unavailable.")
 
+        all_events.extend(_expand_components(components, win_start, win_end, default_tz, problems, cancellations))
         if not loaded:
             problems.insert(0, "Calendar unavailable. The schedule could not be verified.")
         elif problems:
             problems.insert(0, "Partial calendar. Some events may be missing.")
-        # Multiple calendars may publish the same invitation. Never merge
-        # unrelated events just because their titles or times match.
-        # Index a moved recurrence by its original slot. An excluded slot
-        # supersedes a matching master copy, and a replacement wins over
-        # its own exclusion marker. This holds regardless of source order.
-        revisions = {}
         events = []
-        for excluded in exceptions:
-            key = (excluded["uid"], excluded["start"])
-            rank = (excluded["_sequence"], 1, True)
-            if key not in revisions or rank > revisions[key][0]:
-                revisions[key] = (rank, None)
-        if cancellations is not None:
-            cancellations.extend(exceptions)
         for event in all_events:
-            if not event["uid"]:
-                if event["status"] != "CANCELLED":
-                    events.append(event)
-                continue
-            # A duration change edits an occurrence. On revision ties,
-            # prefer an explicit cancellation to a stale invitation.
-            original = event.pop("_original_start", None)
-            occurrence = (event["uid"], original or event["start"])
-            rank = (event.pop("_sequence", 0), 2 if original else 0, event["status"] == "CANCELLED")
-            if occurrence not in revisions or rank > revisions[occurrence][0]:
-                revisions[occurrence] = (rank, event)
-        for _, event in revisions.values():
-            if event is None:
-                continue
             if event["status"] != "CANCELLED":
                 events.append(event)
             elif cancellations is not None:

@@ -214,10 +214,15 @@ class EmailChannel:
         max_fetch: int = 15,
         only_unseen_imap: bool = True,
         skip_seen: bool = False,
+        warnings: list[str] | None = None,
     ) -> tuple[list[tuple[bytes, str]], dict[str, Any] | None]:
         cfg = self.world.config
         entries: list[tuple[bytes, str]] = []
         max_raw_bytes = MAX_DOC_BYTES + 2_000_000
+
+        def warn(reason: str) -> None:
+            if warnings is not None and reason not in warnings:
+                warnings.append(reason)
 
         # 1. Local maildir / .eml folder (works offline and with mbsync/getmail/postfix)
         mdir = str(cfg.email_maildir_path or "").strip()
@@ -225,23 +230,27 @@ class EmailChannel:
             root = Path(mdir).expanduser()
             candidates: list[tuple[float, str, Path, int, int]] = []
             seen_paths: set[Path] = set()
-            if root.exists() and root.is_dir():
-                for sub in (root / "new", root / "cur", root):
-                    if sub.exists() and sub.is_dir():
-                        for fp in sub.iterdir():
-                            if not fp.is_file() or fp.name.startswith("."):
+            if not root.is_dir():
+                warn("Mailbox folder unavailable.")
+                return [], None
+            for sub in (root / "new", root / "cur", root):
+                if sub.exists() and sub.is_dir():
+                    for fp in sub.iterdir():
+                        if not fp.is_file() or fp.name.startswith("."):
+                            continue
+                        try:
+                            rp = fp.resolve()
+                            if rp in seen_paths:
                                 continue
-                            try:
-                                rp = fp.resolve()
-                                if rp in seen_paths:
-                                    continue
-                                st = fp.stat()
-                            except OSError:
-                                continue
-                            if st.st_size > max_raw_bytes:
-                                continue
-                            seen_paths.add(rp)
-                            candidates.append((st.st_mtime, fp.name, rp, st.st_size, st.st_mtime_ns))
+                            st = fp.stat()
+                        except OSError:
+                            warn("Partial inbox. Some files could not be checked.")
+                            continue
+                        if st.st_size > max_raw_bytes:
+                            warn("Partial inbox. A message exceeded the size limit.")
+                            continue
+                        seen_paths.add(rp)
+                        candidates.append((st.st_mtime, fp.name, rp, st.st_size, st.st_mtime_ns))
             # Process newest files first and skip already-processed maildir files so >max_fetch old files never starve new mail.
             candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
             for _, _, rp, st_size, st_mtime_ns in candidates:
@@ -251,6 +260,7 @@ class EmailChannel:
                 try:
                     entries.append((rp.read_bytes(), fkey))
                 except OSError:
+                    warn("Partial inbox. Some files could not be read.")
                     continue
                 if len(entries) >= max_fetch:
                     break
@@ -261,6 +271,7 @@ class EmailChannel:
         user = str(cfg.email_username or cfg.email_address or "").strip()
         pwd = cfg.get_email_password()
         if not (host and user and pwd):
+            warn("Inbox unavailable. IMAP settings are incomplete.")
             return [], None
         port = int(cfg.email_imap_port or 993)
         ctx = ssl.create_default_context()
@@ -268,7 +279,10 @@ class EmailChannel:
         cursor_update: dict[str, Any] | None = None
         try:
             conn.login(user, pwd)
-            conn.select("INBOX", readonly=True)
+            selected = conn.select("INBOX", readonly=True)
+            if isinstance(selected, tuple) and selected[0] != "OK":
+                warn("Inbox unavailable. Could not select the mailbox.")
+                return [], None
             uv_code, uv_vals = conn.response("UIDVALIDITY")
             uidvalidity = ""
             if uv_vals and uv_vals[0]:
@@ -288,7 +302,8 @@ class EmailChannel:
             else:
                 criteria = "UNSEEN" if only_unseen_imap else "ALL"
                 status, data = conn.uid("SEARCH", None, criteria)
-            if status != "OK" or not data or not data[0]:
+            if status != "OK" or not data or data[0] is None:
+                warn("Inbox unavailable. IMAP search failed.")
                 return [], None
 
             uids_raw = data[0].split()
@@ -299,6 +314,7 @@ class EmailChannel:
                     if not (only_unseen_imap and skip_seen and uid_int <= last_uid):
                         parsed_uids.append(uid_int)
                 except ValueError:
+                    warn("Partial inbox. Invalid IMAP search result.")
                     continue
             if not parsed_uids:
                 return [], None
@@ -327,6 +343,7 @@ class EmailChannel:
                     max_seen_uid = max(max_seen_uid, uid_int)
                     continue
                 if msg_size is not None and msg_size > max_raw_bytes:
+                    warn("Partial inbox. A message exceeded the size limit.")
                     log.warning("Skipping oversized IMAP message UID %s (%s bytes)", uid_int, msg_size)
                     max_seen_uid = max(max_seen_uid, uid_int)
                     continue
@@ -336,6 +353,7 @@ class EmailChannel:
                     if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], (bytes, bytearray))
                 ), None)
                 if f_status != "OK" or not body:
+                    warn("Partial inbox. A message could not be retrieved.")
                     # Do not let a subsequent success move the UID cursor past a gap.
                     if only_unseen_imap and skip_seen:
                         log.warning("IMAP fetch incomplete at UID %s, retrying next poll", uid_int)
@@ -344,6 +362,7 @@ class EmailChannel:
                 if len(body) <= max_raw_bytes:
                     entries.append((bytes(body), ""))
                 else:
+                    warn("Partial inbox. A message exceeded the size limit.")
                     log.warning("Skipping oversized IMAP body UID %s", uid_int)
                 max_seen_uid = max(max_seen_uid, uid_int)
             if only_unseen_imap and skip_seen and max_seen_uid > last_uid:
@@ -363,13 +382,23 @@ class EmailChannel:
         entries, _ = self._fetch_entries(max_fetch=max_fetch, only_unseen_imap=only_unseen_imap, skip_seen=False)
         return [raw for raw, _ in entries]
 
-    def read_recent_summaries(self, *, limit: int = 12) -> list[dict[str, Any]]:
+    def read_recent_summaries(self, *, limit: int = 12, warnings: list[str] | None = None) -> list[dict[str, Any]]:
         """Read-only inbox inspection (for connectors tool / bills view) without consuming creator queue."""
-        raws = self._fetch_raw_messages(max_fetch=limit, only_unseen_imap=False)
+        source = self.mailbox_key()
+        cfg = self.world.config
+        enabled = cfg.email_channel_enabled
+        entries, _ = self._fetch_entries(max_fetch=limit, only_unseen_imap=False, warnings=warnings)
+        cfg.refresh()
+        if not cfg.connectors_enabled or self.mailbox_key() != source or (enabled and not cfg.email_channel_enabled):
+            if warnings is not None:
+                warnings.append("Inbox unavailable. Settings changed during the scan.")
+            return []
         out: list[dict[str, Any]] = []
-        for raw in raws:
+        for raw, _ in entries:
             parsed = _parse_entry(raw)
             if parsed is None:
+                if warnings is not None and "Partial inbox. Invalid message." not in warnings:
+                    warnings.append("Partial inbox. Invalid message.")
                 continue
             triage = classify_email_triage(parsed["subject"], parsed["from_raw"], parsed["body"])
             out.append({
