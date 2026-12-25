@@ -331,6 +331,7 @@ class ProactiveLifeEngine:
         wake_now: bool = True,
         manual: bool = False,
         schedule: list[str] | None = None,
+        _attempt: int = 0,
     ) -> dict[str, Any]:
         """Compile a grounded morning briefing bundle (calendar, conflicts, diary threads) and queue a wake."""
         being = self.world.get_being(being_id)
@@ -349,9 +350,12 @@ class ProactiveLifeEngine:
         cal_conflicts_count = 0
         with_calendar = self.world.config.connectors_enabled
         source_ids = self.world.connectors.calendar_source_ids() if with_calendar else []
-        if with_calendar:
+        stamp = {}
+        if with_calendar and _attempt >= 2:
+            sections.append("Calendar unavailable. Schedule changed during both scans.")
+        elif with_calendar:
             try:
-                cal = self.world.connectors.format_calendar_summary(hours_ahead=24, now_utc=now_utc)
+                cal = self.world.connectors.format_calendar_summary(hours_ahead=24, now_utc=now_utc, stamp=stamp)
                 cal_events_count = len(cal["events"])
                 cal_conflicts_count = len(cal["conflicts"])
                 sections.append(self.calendar_section(cal))
@@ -382,6 +386,7 @@ class ProactiveLifeEngine:
         sig = self.world.monitors.record_signal(
             being_id=bid,
             category="briefing",
+            still_current=lambda: self.world.connectors.calendar_read_current(stamp),
             severity="urgent" if wake_now else "normal",
             title=f"Morning Briefing ({today_str})",
             summary=bundle,
@@ -397,6 +402,9 @@ class ProactiveLifeEngine:
                 f"last_briefing_at:{bid}": now_utc.isoformat(timespec="seconds"),
             },
         )
+        if sig.get("skipped") == "configuration_changed" and _attempt < 2:
+            return self.trigger_briefing(bid, now_local=now_l, wake_now=wake_now, manual=manual,
+                                         schedule=schedule, _attempt=_attempt + 1)
         return {"ok": True, "being_id": bid, "day": today_str, "signal": sig, "calendar_events": cal_events_count, "calendar_conflicts": cal_conflicts_count}
 
     def tick_due(self, *, now_local: datetime | None = None) -> dict[str, Any]:

@@ -75,18 +75,30 @@ def wrap_untrusted_external(source: str, text: str) -> str:
 
 def connector_page(
     source: str, rows: list[str], warnings: list[str], offset: int | None, *, limit: int = 25,
-    urgent: int = 0, empty: str = "No matching items.",
+    urgent: list[bool] | None = None, empty: str = "No matching items.",
 ) -> str:
-    """Page fresh results without retaining private connector data in a separate buffer."""
-    start = offset or 0
-    end = start + limit if offset is not None else len(rows)
+    """Keep both the closing tag and pagination hint within the worker's 8000 characters."""
+    start = end = offset or 0
     lines = list(dict.fromkeys(warnings))[:5]
-    lines.extend(rows[start:end])
+    if offset is None:
+        lines.extend(rows)
+        end = len(rows)
+    else:
+        budget = 7400 - sum(len(line) + 1 for line in lines)
+        for row in rows[start:start + limit]:
+            if len(row) > budget:
+                if end > start:
+                    break
+                row = row[:max(0, budget - 20)] + " … (truncated)"
+            lines.append(row)
+            end += 1
+            budget -= len(row) + 1
     if not lines:
         lines.append("No more results." if start else empty)
     rendered = wrap_untrusted_external(source, "\n".join(lines))
     if end < len(rows):
-        extra = f" ({urgent} urgent)" if urgent else ""
+        count = sum(urgent[end:]) if urgent else 0
+        extra = f" ({count} urgent)" if count else ""
         rendered += f"\n{len(rows) - end} more results{extra}. Repeat this connector action with offset={end}."
     return rendered
 
@@ -408,6 +420,7 @@ def _expand_components(
                 start_dt: datetime = cur["start_dt"]
                 base_ev = {
                     "uid": str(cur.get("uid") or ""),
+                    "sequence": cur.get("sequence", 0),
                     "title": str(cur.get("summary") or "(Untitled event)"),
                     "description": str(cur.get("description") or "")[:600],
                     "location": str(cur.get("location") or "")[:200],
@@ -433,11 +446,13 @@ def _expand_components(
                     nominal, elapsed = cur["duration"]
                 rrule = str(cur.get("rrule") or "").upper()
                 starts = [start_dt]
+                valid_series = bool(rrule or cur.get("rdates"))
                 if rrule and window_start and window_end:
                     try:
                         lookback = nominal + elapsed + (timedelta(days=1) if nominal else timedelta())
                         starts = _recurring_starts(start_dt, ev_tz, rrule, window_start - lookback, window_end)
                     except (ValueError, OverflowError):
+                        valid_series = False
                         if warnings is not None:
                             warnings.append("Unsupported calendar recurrence. Some dates may be missing.")
                 excluded = set()
@@ -473,6 +488,9 @@ def _expand_components(
                         replacements.append(ev)
                     else:
                         events.append(ev)
+                if (valid_series and cancellations is not None and base_ev["uid"]
+                        and not cur.get("recurrence_id") and base_ev["status"] != "CANCELLED"):
+                    cancellations.append({"uid": base_ev["uid"], "series_sequence": base_ev["sequence"]})
             elif cur and cur.get("status") != "CANCELLED" and warnings is not None:
                 warnings.append("Calendar entry has no valid start time.")
         except (OverflowError, ValueError):
@@ -511,8 +529,8 @@ def detect_calendar_conflicts(
             overlap_mins = int((overlap_end - b_start).total_seconds() // 60)
             if overlap_mins > 0:
                 conflicts.append({
-                    "event_a": {k: a[k] for k in ("title", "start", "end", "uid", "recurrence_id") if k in a},
-                    "event_b": {k: b[k] for k in ("title", "start", "end", "uid", "recurrence_id") if k in b},
+                    "event_a": {k: a[k] for k in ("title", "start", "end", "uid", "recurrence_id", "sequence") if k in a},
+                    "event_b": {k: b[k] for k in ("title", "start", "end", "uid", "recurrence_id", "sequence") if k in b},
                     "overlap_minutes": overlap_mins,
                     "_sources": sorted({e["_source_id"] for e in (a, b) if e.get("_source_id")}),
                 })
@@ -541,6 +559,7 @@ def upcoming_meeting_prep(
                 "end": e["end"],
                 "minutes_until": mins_left,
                 "recurrence_id": e.get("recurrence_id"),
+                "sequence": e.get("sequence", 0),
                 "_sources": [e["_source_id"]] if e.get("_source_id") else [],
                 "location": e.get("location", ""),
                 "attendees": e.get("attendees") or [],
@@ -637,8 +656,13 @@ class ConnectorManager:
                 result.add(self._source_id("cli", command))
             return sorted(result)
 
+    def calendar_read_current(self, stamp: dict[str, str]) -> bool:
+        """Check again inside the transaction that publishes a reminder or briefing."""
+        return not stamp or self.store is None or self.store.kv_get("calendar_snapshot") == stamp["digest"]
+
     def _filter_stale_copies(
-        self, components: list[dict[str, Any]], *, partial: bool, order: int, still_current: Callable[[], bool] | None,
+        self, components: list[dict[str, Any]], *, partial: bool, order: int, snapshot: str,
+        still_current: Callable[[], bool] | None,
     ) -> list[dict[str, Any]] | None:
         """A missing source must not let an older mirror roll back a known revision."""
         if self.store is None:
@@ -721,11 +745,12 @@ class ConnectorManager:
             # All residents and direct reads share the same revision history.
             # Don't let an older read overwrite a newer completed scan.
             if order < previous.get("order", 0):
-                if not same_sources or ranks != known or exclusions != previous.get("exclusions", {}):
+                if not same_sources or snapshot != self.store.kv_get("calendar_snapshot"):
                     return None
             else:
                 current = {"sources": sources, "ranks": ranks, "exclusions": exclusions, "order": order}
                 self.store.kv_set("calendar_revisions", current)
+                self.store.kv_set("calendar_snapshot", snapshot)
         return components
 
     def fetch_calendar_events(
@@ -738,6 +763,7 @@ class ConnectorManager:
         warnings: list[str] | None = None,
         now_utc: datetime | None = None,
         still_current: Callable[[], bool] | None = None,
+        stamp: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         sources = self.calendar_sources()
         self._require_enabled()
@@ -760,6 +786,8 @@ class ConnectorManager:
 
         problems = warnings if warnings is not None else []
         loaded = 0
+        # The feed body can change even if the publisher reuses SEQUENCE.
+        fingerprints = []
 
         def add_ics(raw: str, source: str, source_id: str) -> None:
             nonlocal loaded
@@ -769,6 +797,7 @@ class ConnectorManager:
                 or upper.count("BEGIN:VEVENT") != upper.count("END:VEVENT")
             ):
                 raise ValueError("Incomplete calendar")
+            fingerprints.append((source_id, _revision_key(raw)))
             for component in _read_components(raw, source, default_tz, problems):
                 component["_source_id"] = source_id
                 components.append(component)
@@ -812,6 +841,7 @@ class ConnectorManager:
                         add_ics(res.stdout, "cli", self._source_id("cli", cli_cmd))
                     else:
                         loaded += 1
+                        fingerprints.append((self._source_id("cli", cli_cmd), _revision_key(res.stdout)))
                         if res.stdout.strip():
                             for ln in res.stdout.splitlines():
                                 ln = ln.strip()
@@ -834,13 +864,20 @@ class ConnectorManager:
         if self.calendar_sources() != sources:
             problems.append("Calendar unavailable. Settings changed during the scan.")
             return []
+        proof = stamp if stamp is not None else {}
+        proof["digest"] = _revision_key((sources, fingerprints, problems))
         components = self._filter_stale_copies(
-            components, partial=bool(problems) or not loaded, order=order, still_current=still_current,
+            components, partial=bool(problems) or not loaded, order=order, snapshot=proof["digest"],
+            still_current=still_current,
         )
-        if components is None:
-            problems.append("Calendar unavailable. A newer scan superseded this result.")
+        changes = [] if cancellations is not None else None
+        if components is not None:
+            all_events.extend(_expand_components(components, win_start, win_end, default_tz, problems, changes))
+        if components is None or not self.calendar_read_current(proof) or self.calendar_sources() != sources:
+            problems.append("Calendar unavailable. A newer scan or settings change superseded this result.")
             return []
-        all_events.extend(_expand_components(components, win_start, win_end, default_tz, problems, cancellations))
+        if cancellations is not None:
+            cancellations.extend(changes or [])
         if not loaded:
             problems.insert(0, "Calendar unavailable. The schedule could not be verified.")
         elif problems:
@@ -866,9 +903,11 @@ class ConnectorManager:
         now_utc: datetime | None = None,
         offset: int | None = None,
         conflicts_only: bool = False,
+        stamp: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         warnings: list[str] = []
-        events = self.fetch_calendar_events(hours_ahead=hours_ahead, today=today, now_utc=now_utc, warnings=warnings)
+        events = self.fetch_calendar_events(hours_ahead=hours_ahead, today=today, now_utc=now_utc,
+                                            warnings=warnings, stamp=stamp)
         return self.summarize_calendar_events(events, warnings, now_utc, offset=offset, conflicts_only=conflicts_only)
 
     def summarize_calendar_events(

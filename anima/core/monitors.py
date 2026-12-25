@@ -789,6 +789,7 @@ class MonitorEngine:
         complete = not scan_warnings
         busy = [e for e in events if not e.get("transparent") and not e.get("all_day")]
         revised = {e["uid"]: e["replacement_start"] for e in cancellations if e.get("master")}
+        series = {e["uid"]: e["series_sequence"] for e in cancellations if "series_sequence" in e}
         observed = {identity(e) for e in cancellations + events if "start" in e}
         # Detached occurrences keep their original slot even after multiple
         # moves. An unrelated feed outage cannot undo an explicit cancellation.
@@ -801,6 +802,12 @@ class MonitorEngine:
             uid = event.get("uid")
             moved = uid in revised and revised[uid] != event["start"]
             original = event.get("recurrence_id")
+            # A newer master replaces generated occurrences in the scanned
+            # window even during an unrelated outage. Detached exceptions
+            # have their own revisions and can be on the unavailable feed.
+            if (not original and series.get(uid, -1) > event.get("sequence", 0)
+                    and datetime.fromisoformat(event["start"]) < end):
+                moved = True
             if original and (uid, original) in replacements:
                 moved = replacements[uid, original] != event["start"]
             elif original and (uid, original, "") in observed:
@@ -950,51 +957,56 @@ class MonitorEngine:
         hours_ahead = int(cfg.get("hours_ahead") or 36)
         prep_mins = int(cfg.get("meeting_prep_minutes") or 60)
         urgent_prep_mins = int(cfg.get("urgent_prep_minutes") or 25)
-        warnings: list[str] = []
-        cancellations = []
-        events = self.world.connectors.fetch_calendar_events(
-            hours_ahead=hours_ahead, now_utc=now_dt, warnings=warnings, cancellations=cancellations,
-            still_current=still_current,
-        )
-        if not still_current():
-            return [], {}
-        conflicts = detect_calendar_conflicts(events, now_utc=now_dt)
-        upcoming = upcoming_meeting_prep(events, now_utc=now_dt, within_minutes=prep_mins)
-        configured_count = len(upcoming)
-        with self.store.tx():
+        for _ in range(2):
+            stamp = {}
+            warnings: list[str] = []
+            cancellations = []
+            events = self.world.connectors.fetch_calendar_events(
+                hours_ahead=hours_ahead, now_utc=now_dt, warnings=warnings, cancellations=cancellations,
+                still_current=still_current, stamp=stamp,
+            )
             if not still_current():
                 return [], {}
-            # A narrower scan may refresh an existing reminder's details
-            # without changing why or how urgently it was queued.
-            def occurrence(event):
-                return (event.get("uid") or event["title"], event["start"])
+            conflicts = detect_calendar_conflicts(events, now_utc=now_dt)
+            upcoming = upcoming_meeting_prep(events, now_utc=now_dt, within_minutes=prep_mins)
+            configured_count = len(upcoming)
+            with self.store.tx():
+                if not still_current():
+                    return [], {}
+                if not self.world.connectors.calendar_read_current(stamp):
+                    continue
+                # A narrower scan may refresh an existing reminder's details
+                # without changing why or how urgently it was queued.
+                def occurrence(event):
+                    return (event.get("uid") or event["title"], event["start"])
 
-            prior = {occurrence(json.loads(r["detail"])): r["severity"] for r in self.store.query(
-                "SELECT detail, severity FROM life_signals WHERE being_id=? AND category='meeting_prep' "
-                "AND consumed_at IS NULL AND dedup_key LIKE 'cal_prep:%'", (being_id,),
-            )}
-            if prior:
-                selected = {occurrence(ev) for ev in upcoming}
-                for ev in upcoming_meeting_prep(events, now_utc=now_dt, within_minutes=hours_ahead * 60):
-                    if occurrence(ev) in prior and occurrence(ev) not in selected:
-                        upcoming.append(ev)
-                for ev in upcoming:
-                    if prior.get(occurrence(ev)) == "urgent":
-                        ev["_retain_urgent"] = True
-            self._retire_calendar_alerts(
-                being_id, now_dt, now_dt + timedelta(hours=max(1, hours_ahead)),
-                events, conflicts, scan_warnings=warnings, upcoming=upcoming, urgent_minutes=urgent_prep_mins,
-                cancellations=cancellations,
-            )
+                prior = {occurrence(json.loads(r["detail"])): r["severity"] for r in self.store.query(
+                    "SELECT detail, severity FROM life_signals WHERE being_id=? AND category='meeting_prep' "
+                    "AND consumed_at IS NULL AND dedup_key LIKE 'cal_prep:%'", (being_id,),
+                )}
+                if prior:
+                    selected = {occurrence(ev) for ev in upcoming}
+                    for ev in upcoming_meeting_prep(events, now_utc=now_dt, within_minutes=hours_ahead * 60):
+                        if occurrence(ev) in prior and occurrence(ev) not in selected:
+                            upcoming.append(ev)
+                    for ev in upcoming:
+                        if prior.get(occurrence(ev)) == "urgent":
+                            ev["_retain_urgent"] = True
+                self._retire_calendar_alerts(
+                    being_id, now_dt, now_dt + timedelta(hours=max(1, hours_ahead)),
+                    events, conflicts, scan_warnings=warnings, upcoming=upcoming, urgent_minutes=urgent_prep_mins,
+                    cancellations=cancellations,
+                )
 
-            # Reconcile and publish one scan together. Another monitor can
-            # cover the same event with a different threshold.
-            emitted = self._calendar_signals(being_id, conflicts, upcoming, urgent_prep_mins, cooldown, still_current)
-        return emitted, {
-            "events_seen": len(events), "conflicts": len(conflicts), "upcoming": configured_count,
-            "calendar_sources": self.world.connectors.calendar_source_ids(),
-            "warnings": list(dict.fromkeys(warnings)),
-        }
+                # Reconcile and publish one scan together. Another monitor can
+                # cover the same event with a different threshold.
+                emitted = self._calendar_signals(being_id, conflicts, upcoming, urgent_prep_mins, cooldown, still_current)
+            return emitted, {
+                "events_seen": len(events), "conflicts": len(conflicts), "upcoming": configured_count,
+                "calendar_sources": self.world.connectors.calendar_source_ids(),
+                "warnings": list(dict.fromkeys(warnings)),
+            }
+        return [], {"warnings": ["Calendar changed during both scans. Check again."]}
 
     def _calendar_signals(
         self, being_id: str, conflicts: list[dict[str, Any]], upcoming: list[dict[str, Any]],

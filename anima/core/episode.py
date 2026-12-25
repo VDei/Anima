@@ -82,22 +82,21 @@ def _load_message_images(rows: list[dict[str, Any]], *, max_images: int = 4) -> 
 
 
 def _follow_up_wake(
-    c: sqlite3.Connection, being_id: str, now: str, *, backoff_after: int | None = None,
+    c: sqlite3.Connection, being_id: str, now: str, *, backoff_after: tuple[int, int] | None = None,
 ) -> str | None:
     """Preserve concurrent arrivals, but defer the alert backlog during provider backoff."""
+    message_id, signal_id = backoff_after or (0, 0)
     unread = c.execute(
         "SELECT 1 FROM messages WHERE recipient_type='being' AND recipient_id=? AND read_at IS NULL "
         "AND requests_wake=1 AND id>? LIMIT 1",
-        (being_id, backoff_after or 0),
+        (being_id, message_id),
     ).fetchone()
     if unread:
         return now
-    if backoff_after is not None:
-        return None
     urgent = c.execute(
         "SELECT 1 FROM life_signals WHERE being_id=? AND severity='urgent' "
-        "AND consumed_at IS NULL AND episode_id IS NULL LIMIT 1",
-        (being_id,),
+        "AND consumed_at IS NULL AND episode_id IS NULL AND id>? LIMIT 1",
+        (being_id, signal_id),
     ).fetchone()
     return now if urgent else None
 
@@ -396,9 +395,13 @@ def run_episode(
         (being_id,),
     )
 
-    # Only messages arriving after the snapshot can break a provider backoff.
-    # A full initial page must not cause the same 20 rows to retry in a loop.
-    inbox_at_start = store.query_one("SELECT COALESCE(MAX(id), 0) AS last_id FROM messages")["last_id"]
+    # A concurrent request deserves a fresh wake. Snapshot both queues at
+    # once so a backlog already present cannot cause an endless retry loop.
+    cutoff = store.query_one(
+        "SELECT (SELECT COALESCE(MAX(id), 0) FROM messages) AS message_id, "
+        "(SELECT COALESCE(MAX(id), 0) FROM life_signals) AS signal_id"
+    )
+    inbox_at_start = (cutoff["message_id"], cutoff["signal_id"])
     rn_being_key = f"release_note:{being_id}"
     rn_seen_key = f"release_note_seen:{being_id}"
     resume = json.loads(running["resume_state"]) if running else {}

@@ -1320,7 +1320,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     f"- [{x['triage']['severity']}/{x['triage']['category']}] {x['subject']} | From: {x['from']} | {x['snippet'][:180]}"
                     for x in items
                 ]
-                urgent = sum(x["triage"]["severity"] == "urgent" for x in items[offset + 12:])
+                urgent = [x["triage"]["severity"] == "urgent" for x in items]
                 return connector_page(act, lines, warnings, offset, limit=12, urgent=urgent)
             return f"Unknown connectors action '{act}'."
 

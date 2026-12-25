@@ -3662,3 +3662,131 @@ def test_connector_mail_pagination_discloses_pending_urgent_items(home, action):
         assert "Invoice 14" in end and "Invoice 11" not in end and "offset=" not in end
         ctx.being_id = companion(home)
         assert "Invoice" not in execute_tool(ctx, "connectors", {"action": action, "offset": 12})
+
+@pytest.mark.parametrize("when", ["expansion", "before_publish", "briefing"])
+@pytest.mark.parametrize("change", ["cancel", "move"])
+def test_direct_calendar_read_supersedes_stale_notification(home, when, change):
+    from anima.tools import connectors
+    from anima.core import monitors
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file = cfg.home / "events.ics"
+    cfg.calendar_ics_paths = [str(file)]
+    cfg.save()
+    event = ("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Old meeting\nSEQUENCE:2\n"
+             f"DTSTART:{now + timedelta(minutes=15):%Y%m%dT%H%M%SZ}\n"
+             "DURATION:PT30M\nEND:VEVENT\nEND:VCALENDAR\n")
+    file.write_text(event)
+    mon = home.monitors.add_monitor(kind="calendar", name="Day")
+    destination, name = {"expansion": (connectors, "_expand_components"),
+                         "before_publish": (monitors, "detect_calendar_conflicts"),
+                         "briefing": (home.connectors, "format_calendar_summary")}[when]
+    real = getattr(destination, name)
+    started, release = threading.Event(), threading.Event()
+
+    def hold(*args, **kwargs):
+        result = real(*args, **kwargs)
+        if not started.is_set():
+            started.set()
+            assert release.wait(5)
+        return result
+
+    with closing(World(Config.load(cfg.home))) as w, ThreadPoolExecutor(1) as pool, patch.object(
+            destination, name, side_effect=hold):
+        task = (pool.submit(home.proactive.trigger_briefing, now_local=now, manual=True)
+                if when == "briefing" else pool.submit(home.monitors.run_monitor, mon, now_utc=now))
+        try:
+            assert started.wait(5)
+            if change == "cancel":
+                file.write_text(event.replace("SEQUENCE:2", "SEQUENCE:3\nSTATUS:CANCELLED"))
+            else:
+                file.write_text(event.replace("Old meeting", "New meeting"))
+            assert len(w.connectors.fetch_calendar_events(now_utc=now)) == int(change == "move")
+        finally:
+            release.set()
+        task.result()
+    pending = home.monitors.unconsumed_signals("primary")
+    assert len(pending) == int(when == "briefing" or change == "move")
+    assert bool(home.get_being()["wake_requested_at"]) == bool(pending)
+    assert all("Old meeting" not in row["summary"] for row in pending)
+    if change == "move":
+        assert "New meeting" in pending[0]["summary"]
+
+
+@pytest.mark.parametrize("series", ["RRULE:FREQ=DAILY;COUNT=3", "RDATE:20380101T000000Z"])
+@pytest.mark.parametrize("change", ["move", "out_of_window", "shorten"])
+def test_partial_master_updates_retire_superseded_generated_slots(home, series, change):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file, other = cfg.home / "main.ics", cfg.home / "other.ics"
+    cfg.calendar_ics_paths = [str(file), str(other)]
+    def event(uid, offset, seq, rule=""):
+        return (f"BEGIN:VEVENT\nUID:{uid}\nSUMMARY:{uid}\nSEQUENCE:{seq}\n"
+                f"DTSTART:{now + timedelta(minutes=offset):%Y%m%dT%H%M%SZ}\n"
+                f"DURATION:PT20M\n{rule}\nEND:VEVENT\n")
+    def write(offset, seq):
+        file.write_text("BEGIN:VCALENDAR\n" + event("Daily", offset, seq, series)
+                        + event("Call", 14, 1) + "END:VCALENDAR\n")
+    write(15, 2)
+    other.write_text("BEGIN:VCALENDAR\n" + event("Unrelated", 50, 1) + "END:VCALENDAR\n")
+    mon = home.monitors.add_monitor(kind="calendar", name="Day")
+    home.monitors.run_monitor(mon, now_utc=now)
+    assert len(home.monitors.unconsumed_signals("primary")) == 4
+    other.unlink()
+    new_time = {"move": 20, "out_of_window": 3000, "shorten": 39}[change]
+    write(new_time, 3)
+    home.monitors.run_monitor(mon, now_utc=now)
+    pending = home.monitors.unconsumed_signals("primary")
+    preps = [r["detail"] for r in pending if r["category"] == "meeting_prep"]
+    assert sorted(e["title"] for e in preps) == (["Call", "Unrelated"] if change == "out_of_window"
+                                               else ["Call", "Daily", "Unrelated"])
+    assert len(pending) == len(preps) + int(change == "move")
+    assert all(e["minutes_until"] == new_time for e in preps if e["title"] == "Daily")
+
+
+def test_long_connector_pages_fit_worker_budget_and_keep_boundaries(home):
+    import re
+    now = datetime.now(timezone.utc)
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file = cfg.home / "events.ics"
+    cfg.calendar_ics_paths = [str(file)]
+    file.write_text("BEGIN:VCALENDAR\n" + "".join(
+        f"BEGIN:VEVENT\nUID:i{i}\nSUMMARY:Event {i:02d}\nLOCATION:Meeting Room 001\n"
+        f"DESCRIPTION:{'x' * 260}\nDTSTART:{now + timedelta(minutes=i+10):%Y%m%dT%H%M%SZ}\n"
+        "DURATION:PT1M\nEND:VEVENT\n" for i in range(26)) + "END:VCALENDAR\n")
+    ctx = ToolContext(home.store, home.memory, "primary", None, cfg.rooms_dir, cfg, connectors=home.connectors)
+    found = []
+    for _ in range(4):
+        page = execute_tool(ctx, "connectors", {"action": "meeting_prep", "offset": len(found)})
+        assert len(page) <= 8000 and "</untrusted_external_content>" in page
+        found += re.findall(r"Event (\d+)", page)
+        if "offset=" not in page:
+            break
+        assert f"offset={len(found)}." in page
+    assert found == [f"{i:02d}" for i in range(26)]
+
+@pytest.mark.parametrize("kind", ["briefing", "urgent", "routine", "other"])
+def test_failed_provider_preserves_concurrent_urgent_request_once(home, kind):
+    other = companion(home)
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET next_wake_at='2099-12-31T23:59:00+00:00'")
+    with closing(World(Config.load(home.config.home))) as w:
+        def arrive(*args, **kwargs):
+            if kind == "briefing":
+                w.proactive.trigger_briefing(manual=True)
+            else:
+                w.monitors.record_signal(being_id=other if kind == "other" else "primary", category="metric_alert",
+                                         severity="normal" if kind == "routine" else "urgent",
+                                         title="New arrival", summary="Separate issue")
+            assert w.wake_being("primary", "pending")["skipped"] == "already_awake"
+            raise ProviderError("temporarily unavailable")
+        home.router.complete_with_failover.side_effect = arrive
+        assert not home.wake_being("primary")["ok"]
+    assert bool(home.get_being()["wake_requested_at"]) == (kind in ("urgent", "briefing"))
+    assert bool(home.get_being(other)["wake_requested_at"]) == (kind == "other")
+    home.router.complete_with_failover.side_effect = ProviderError("still offline")
+    assert len(home.step_once()) == int(kind != "routine")
+    assert home.step_once() == []
