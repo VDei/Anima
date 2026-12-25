@@ -209,10 +209,9 @@ class AnimalHouse:
             row = self.store.query_one("SELECT * FROM animals WHERE id = ?", (int(cleaned),))
             if row:
                 return row
-        return self.store.query_one(
-            "SELECT * FROM animals WHERE lower(name) = lower(?) OR lower(species) = lower(?) ORDER BY id ASC LIMIT 1",
-            (cleaned, cleaned),
-        )
+        key = cleaned.casefold()  # SQLite's built-in lower() only handles ASCII
+        return next((row for row in self.store.query("SELECT * FROM animals ORDER BY id ASC")
+                     if key in (row["name"].casefold(), row["species"].casefold())), None)
 
     def adopt(self, being_id: str, *, species: str, name: str) -> dict[str, Any]:
         count = self.store.query_one("SELECT COUNT(*) AS n FROM animals")
@@ -340,7 +339,7 @@ class AnimalHouse:
         awake_ids = [b["id"] for b in awake_beings]
         being_names = {b["id"]: b["name"] for b in self.store.query("SELECT id, name FROM beings")}
         api_key = self.config.get_typesafe_key()
-        local_hour = datetime.now().hour
+        local_hour = datetime.now(self.config.get_timezone()).hour
         results: list[dict[str, Any]] = []
 
         for animal in due:
@@ -407,7 +406,7 @@ class AnimalHouse:
         if happening:
             recent_lines.append(happening)
         last_mood_id = int(animal.get("last_mood_event_id") or 0)
-        new_lines = [r["summary"] for r in recent_rows if int(r["id"]) > last_mood_id and r["kind"] in ("adopted", "fed", "played", "petted", "happening")]
+        new_lines = [r["summary"] for r in recent_rows if int(r["id"]) > last_mood_id and r["kind"] in ("adopted", "feed", "play", "petted", "happening")]
         if happening:
             new_lines.append(happening)
 
@@ -475,8 +474,6 @@ class AnimalHouse:
             energy = _clamp(energy - 0.5)
             if rng.random() < min(0.7, _rate(temps, "find", 0.25)):
                 extra_note = f" and found {rng.choice(FINDS)}"
-        elif action in SOCIAL_ACTIONS and target_being:
-            bonds[target_being] = _clamp(bonds.get(target_being, 0.0) + 0.2)
 
         who_name = being_names.get(target_being or "", "someone")
         summary = f"{nm} {ACTION_TEXT[action].format(who=who_name)}{extra_note}."
@@ -485,6 +482,11 @@ class AnimalHouse:
         newest_ev_id = int(recent_rows[-1]["id"]) if recent_rows else last_mood_id
 
         with self.store.tx() as c:
+            # Jev can take seconds to answer. Keep what a resident has done with the animal meanwhile.
+            current = c.execute("SELECT hunger, energy, mood FROM animals WHERE id = ?", (aid,)).fetchone()
+            hunger = _clamp(hunger + current["hunger"] - animal["hunger"])
+            energy = _clamp(energy + current["energy"] - animal["energy"])
+            mood = _clamp(mood + current["mood"] - animal["mood"])
             if feeder_note:
                 c.execute(
                     "INSERT INTO animal_events(animal_id, kind, by, summary, created_at) VALUES (?, 'feeder', 'home', ?, ?)",
@@ -503,9 +505,9 @@ class AnimalHouse:
             newest_ev_id = int(cur.lastrowid)
             if action in SOCIAL_ACTIONS and target_being:
                 c.execute(
-                    "INSERT INTO animal_bonds(animal_id, being_id, bond, updated_at) VALUES (?, ?, ?, ?) "
-                    "ON CONFLICT(animal_id, being_id) DO UPDATE SET bond = excluded.bond, updated_at = excluded.updated_at",
-                    (aid, target_being, bonds[target_being], now_iso),
+                    "INSERT INTO animal_bonds(animal_id, being_id, bond, updated_at) VALUES (?, ?, 0.2, ?) "
+                    "ON CONFLICT(animal_id, being_id) DO UPDATE SET bond = MIN(10.0, ROUND(bond + 0.2, 2)), updated_at = excluded.updated_at",
+                    (aid, target_being, now_iso),
                 )
             c.execute(
                 "UPDATE animals SET hunger = ?, energy = ?, mood = ?, doing = ?, last_by = ?, "

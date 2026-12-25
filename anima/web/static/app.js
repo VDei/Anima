@@ -19,6 +19,12 @@
       letter_first: "Send or clear your letter first.",
       letter_below: "A new letter is below.",
       email_password_missing: "Password missing: set ANIMA_EMAIL_PASSWORD in .env",
+      email_problem_folder: "The mail folder cannot be opened: check its path",
+      email_problem_server: "The mail server cannot be reached: check the IMAP host and the network",
+      email_problem_login: "The mail server refuses the address or the password. Gmail needs an app password",
+      email_problem_inbox: "The mail server does not show the inbox",
+      email_problem_letters: "A letter in the mailbox cannot be read",
+      email_problem_other: "The last look into the mailbox has failed. The log of Anima says why",
       not_added: "One entry is filled in but not added. Add it or clear its fields.",
       slash_commands: "/ Commands",
       chatgpt_title: "ChatGPT or Codex Subscription",
@@ -99,6 +105,7 @@
       lora_train_done: "LoRA adapter trained: ",
       cu_granted_toast: "Computer Use granted",
       cu_revoked_toast: "Computer Use revoked",
+      cu_denied_toast: "Computer Use denied",
       tab_letters: "Letters",
       tab_activity: "Activity",
       tab_mind: "Mind & Self",
@@ -184,6 +191,21 @@
       status_sleeping: "sleeping",
       status_awake: "awake",
       status_dreaming: "dreaming",
+      state_done: "done",
+      state_running: "running",
+      state_failed: "failed",
+      state_interrupted: "interrupted",
+      state_queued: "queued",
+      state_cancelled: "cancelled",
+      state_pending: "waiting",
+      state_approved: "approved",
+      state_rejected: "rejected",
+      state_sending: "sending",
+      state_executed: "executed",
+      state_delivery_unknown: "delivery unknown",
+      state_proposed: "proposed",
+      state_accepted: "accepted",
+      state_declined: "declined",
       status_paused: "paused",
       no_messages: "No letters yet. Start a conversation, pitch an idea to stress-test, or trigger a morning briefing.",
       no_notes: "No personal notes written yet.",
@@ -216,6 +238,7 @@
       lora_done: "Exported LoRA dataset: ",
       dream_done: "Sleep consolidated: ",
       approve: "Approve",
+      approve_command: "The approval covers this command. The files that it starts can be changed later.",
       reject: "Reject",
       cancel: "Cancel",
       check_now: "Check now",
@@ -328,6 +351,12 @@
       letter_first: "Спершу надішли або прибери свій лист.",
       letter_below: "Унизу новий лист.",
       email_password_missing: "Немає пароля: задай ANIMA_EMAIL_PASSWORD у .env",
+      email_problem_folder: "Не вдається відкрити папку з поштою: перевір шлях",
+      email_problem_server: "Поштовий сервер недоступний: перевір сервер IMAP і мережу",
+      email_problem_login: "Поштовий сервер не приймає адресу або пароль. Для Gmail потрібен пароль додатка",
+      email_problem_inbox: "Поштовий сервер не показує вхідні листи",
+      email_problem_letters: "Один із листів у скриньці не вдається прочитати",
+      email_problem_other: "Остання перевірка пошти не вдалася. Причина є в журналі Anima",
       not_added: "Один запис заповнено, але не додано. Додай його або очисти поля.",
       slash_commands: "/ Команди",
       chatgpt_title: "Підписка ChatGPT або Codex",
@@ -408,6 +437,7 @@
       lora_train_done: "LoRA адаптер навчено: ",
       cu_granted_toast: "Доступ до Computer Use надано",
       cu_revoked_toast: "Доступ до Computer Use скасовано",
+      cu_denied_toast: "Запит на Computer Use відхилено",
       tab_letters: "Листи",
       tab_activity: "Активність",
       tab_mind: "Розум і Я",
@@ -493,6 +523,21 @@
       status_sleeping: "спить",
       status_awake: "не спить",
       status_dreaming: "снить",
+      state_done: "завершено",
+      state_running: "триває",
+      state_failed: "не вдалося",
+      state_interrupted: "перервано",
+      state_queued: "у черзі",
+      state_cancelled: "скасовано",
+      state_pending: "чекає",
+      state_approved: "схвалено",
+      state_rejected: "відхилено",
+      state_sending: "надсилається",
+      state_executed: "виконано",
+      state_delivery_unknown: "доставку не підтверджено",
+      state_proposed: "запропоновано",
+      state_accepted: "прийнято",
+      state_declined: "відмовлено",
       status_paused: "на паузі",
       no_messages: "Листів ще немає. Напиши перше повідомлення, підкинь ідею на критичний розбір або запусти ранковий брифінг.",
       no_notes: "Особистих нотаток ще немає.",
@@ -525,6 +570,7 @@
       lora_done: "Експортовано LoRA датасет: ",
       dream_done: "Сон осмислено: ",
       approve: "Схвалити",
+      approve_command: "Дозвіл стосується лише цієї команди. Файли, які вона запускає, можна змінити й потім.",
       reject: "Відхилити",
       cancel: "Скасувати",
       check_now: "Перевірити",
@@ -654,6 +700,8 @@
   const $ = (id) => document.getElementById(id);
   const t = (key) => (I18N[lang] && I18N[lang][key]) || I18N.en[key] || key;
 
+  const stateWord = (state) => (I18N.en["state_" + state] ? t("state_" + state) : state);
+
   // On the clock of the one who reads it. The home stores UTC.
   function localTime(stamp) {
     const time = new Date(stamp || "");
@@ -717,8 +765,8 @@
 
   /* ---- Safe DOM-only Markdown renderer (pure DOM nodes) ---- */
   function appendInlineMarkdown(parent, text) {
-    // Asterisks before a space or a dot are multiplication or file patterns, not emphasis.
-    const tokenRe = /(`[^`]+`|\*\*(?!\s)[^*]*[^*\s]\*\*|\*(?![\s.])[^*\n]*[^*\s]\*|\[([^\]]+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)|<https?:\/\/[^\s<>]+>|https?:\/\/[^\s<>]+)/g;
+    // Asterisks before a space, a slash or an ending such as .py are multiplication or file patterns, not emphasis.
+    const tokenRe = /(`[^`]+`|\*\*(?!\s)[^*]*[^*\s]\*\*|\*(?!\s|\.\w|[/\\])[^*\n]*[^*\s]\*|\[([^\]]+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)|<https?:\/\/[^\s<>]+>|https?:\/\/[^\s<>]+)/g;
     const inWord = (ch) => /[\p{L}\p{N}]/u.test(ch || "");
     let last = 0;
     let m;
@@ -727,7 +775,8 @@
       const tok = m[0];
       if (tok.startsWith("`")) {
         parent.appendChild(el("code", { class: "md-inline-code", text: tok.slice(1, -1) }));
-      } else if (tok.startsWith("*") && (inWord(text[m.index - 1]) || "/\\".includes(text[m.index - 1] || " ")
+      } else if (tok.startsWith("*") && (inWord(text[m.index - 1])
+        || (!tok.startsWith("**") && "/\\".includes(text[m.index - 1] || " ") && text[m.index - 2] !== "*")
         || (tok.startsWith("**") ? /[([{]\*\*$/.test(tok) : inWord(text[m.index + tok.length])))) {
         parent.appendChild(document.createTextNode(tok));  // 2*3*4, 10**-3, logs/*old
       } else if (tok.startsWith("**")) {
@@ -756,13 +805,13 @@
   function renderMarkdown(rawText) {
     const root = el("div", { class: "md-body" });
     const src = String(rawText || "");
-    const fenceRe = /```([^\n`]*)\n([\s\S]*?)```/g;
+    const fenceRe = /(?:^[ \t]*```([^\n`]*)|```([\w-]*))\n([\s\S]*?)```/gm;  // a title only where the fence begins its line
     const segments = [];
     let pos = 0;
     let fm;
     while ((fm = fenceRe.exec(src)) !== null) {
       if (fm.index > pos) segments.push({ type: "text", content: src.slice(pos, fm.index) });
-      segments.push({ type: "code", lang: fm[1].trim().split(/\s/)[0] || "text", content: fm[2].replace(/\n$/, "") });
+      segments.push({ type: "code", lang: (fm[1] ?? fm[2]).trim().split(/\s/)[0] || "text", content: fm[3].replace(/\n$/, "") });
       pos = fm.index + fm[0].length;
     }
     if (pos < src.length) segments.push({ type: "text", content: src.slice(pos) });
@@ -941,13 +990,14 @@
     }
   }
 
+  const residentName = (id) => homeState?.beings?.find((one) => one.id === id)?.name || id;
   let accessEnds = null;
   async function allowComputer(ev) {
     const request = JSON.parse(ev.currentTarget.dataset.request);
     await runButtonAction(ev, async () => {
       try {
         await api("/api/computer/allow", { method: "POST", body: JSON.stringify({ minutes: request.minutes, request }) });
-        showToast(`${t("cu_granted_toast")} (${request.minutes} ${t("minutes")})`);
+        showToast(`${residentName(request.being_id)}: ${t("cu_granted_toast")} (${request.minutes} ${t("minutes")})`);
       } finally {
         await loadState();
       }
@@ -975,6 +1025,7 @@
       const request = JSON.stringify({ being_id: cu.pending.being_id, reason: cu.pending.reason, minutes: mins });
       if (allowBtn.dataset.request !== request) {
         const next = allowBtn.cloneNode(true);
+        next.disabled = false;
         next.dataset.request = request;
         next.addEventListener("click", allowComputer);
         allowBtn.replaceWith(next);
@@ -983,6 +1034,7 @@
       allowBtn.hidden = false;
       allowBtn.textContent = lang === "uk" ? `Дозволити ${mins} хв` : `Allow ${mins}m`;
       revokeBtn.textContent = t("cu_deny");
+      revokeBtn.dataset.request = request;
       return;
     }
     if (cu.active && cu.mode === "ask") {
@@ -992,6 +1044,7 @@
       textEl.textContent = `🖥️ ${[t("cu_active") + " " + until, (cu.granted_to || []).map(nameOf).join(", ")].filter(Boolean).join(" · ")}`;
       allowBtn.hidden = true;
       revokeBtn.textContent = t("cu_revoke");
+      revokeBtn.dataset.request = "";
       const left = Date.parse(cu.granted_until) - Date.now();
       accessEnds = setTimeout(() => loadState().catch(() => {}), Math.min(2 ** 31 - 1, Math.max(0, left) + 1500));  // nothing else tells when it is over
       return;
@@ -1180,10 +1233,21 @@
       atts.forEach((a, n) => {
         if (!a?.filename) return;
         const sent = `/api/messages/${m.id}/files/${n}`;
+        const refusal = async () => {  // she may have changed or removed the file since, and only the answer itself says so
+          const res = await fetch(sent);
+          if (!res.ok) return (await res.json()).error;
+          res.body?.cancel();
+          return "";
+        };
         if (a.kind === "image" || (a.kind === "room_file" && /^image\/(png|jpeg|webp)$/.test(a.mime_type))) {
-          imgBox.append(el("img", { class: "msg-img", src: a.kind === "image" ? `/api/media/${encodeURIComponent(a.filename)}` : sent, alt: a.filename }));
+          imgBox.append(el("img", { class: "msg-img", src: a.kind === "image" ? `/api/media/${encodeURIComponent(a.filename)}` : sent, alt: a.filename,
+            onerror: async (ev) => {
+              const why = a.kind === "image" ? "" : await refusal().catch(() => "");
+              ev.target.replaceWith(el("span", { class: "msg-file", text: `📎 ${a.filename}${why ? ": " + why : ""}` }));
+            } }));
         } else if (a.kind === "room_file") {
-          imgBox.append(el("a", { class: "msg-file", href: sent, download: a.filename, text: `📎 ${a.filename}` }));
+          imgBox.append(el("a", { class: "msg-file", href: sent, download: a.filename, text: `📎 ${a.filename}`,
+            onclick: () => refusal().then((why) => why && showToast(why)).catch(() => showToast(t("no_connection"))) }));
         } else {
           imgBox.append(el("span", { class: "msg-file", text: `📎 ${a.filename}` }));
         }
@@ -1217,11 +1281,17 @@
 
     // Rows that have not changed stay in place, with the selected text and the sound that plays in them.
     const newest = rows[msgs.length - 1];
-    const arrived = newest && !known.has(newest.dataset.key);
+    const newestId = String(msgs.at(-1)?.id ?? msgs.at(-1)?.created_at);
+    const arrived = newest && feed.dataset.newest !== newestId;  // not only drawn anew, in another language
     const other = feed.dataset.being !== activeBeingId;
     feed.dataset.being = activeBeingId;
+    feed.dataset.newest = newestId;
+    const top = feed.getBoundingClientRect().top;
+    const reading = followLetters || other ? null : rows.find((node) => node.isConnected && node.getBoundingClientRect().bottom > top);
+    const stood = reading?.getBoundingClientRect().top;
     for (const node of [...feed.children]) if (!rows.includes(node)) node.remove();
     rows.forEach((node, at) => { if (feed.children[at] !== node) feed.insertBefore(node, feed.children[at] || null); });
+    if (reading) feed.scrollTop += reading.getBoundingClientRect().top - stood;  // Safari does not do this by itself
     if (other || (arrived && !newest.classList.contains("being"))) toNewestLetter();
     else if (followLetters) keepNewestLetter();
     else if (arrived && activeTab === "letters") showToast(t("letter_below"));
@@ -1252,7 +1322,7 @@
 
     if (overview.relationships?.length) {
       const lines = overview.relationships.map(
-        (r) => `${r.from_name} → ${r.to_name}: ${r.proposed_kind} (${r.status})${r.note ? " — " + r.note : ""}`,
+        (r) => `${r.from_name} → ${r.to_name}: ${r.proposed_kind} (${stateWord(r.status)})${r.note ? " — " + r.note : ""}`,
       );
       addCard(t("self_relationships"), lines);
     }
@@ -1374,7 +1444,7 @@
           {},
           el("strong", { text: `#${ep.id} · ${ep.trigger}` }),
           " ",
-          el("span", { class: "badge", text: ep.status }),
+          el("span", { class: "badge", text: stateWord(ep.status) }),
           el("span", { class: "badge", text: ep.model }),
           el("span", { class: "muted", text: localTime(ep.started_at) }),
         ),
@@ -1548,10 +1618,11 @@
       const envs = (p.env_keys || []).join(", ") || "(none)";
       const priv = (p.allow_private ? " | allow_private=true" : "") + (p.replaces ? " | replaces the existing server of this name" : "");
       const headers = Object.entries(p.headers || {}).map(([name, key]) => `${name}<-$${key}`).join(", ");
-      return `MCP for all residents: ${p.name || "?"} (${p.transport || "stdio"}${priv})\nTarget: ${tgt}\nEnv keys: ${envs}${headers ? `\nHeaders: ${headers}` : ""}`;
+      return `MCP for all residents: ${p.name || "?"} (${p.transport || "stdio"}${priv})\nTarget: ${tgt}\nEnv keys: ${envs}${headers ? `\nHeaders: ${headers}` : ""}${p.transport === "http" ? "" : `\n${t("approve_command")}`}`;
     }
     if (item.action_type === "add_connector") {
-      return `Connector (${p.kind || "?"}): ${p.value || ""}${p.replaces ? `\nReplaces: ${p.replaces}` : ""}`;
+      const note = p.kind === "calendar_cli_cmd" ? `\n${t("approve_command")}` : "";
+      return `Connector (${p.kind || "?"}): ${p.value || ""}${p.replaces ? `\nReplaces: ${p.replaces}` : ""}${note}`;
     }
     try {
       return "Payload: " + JSON.stringify(p);
@@ -1578,7 +1649,7 @@
   async function approveAction(id) {
     try {
       const result = await api(`/api/approvals/${id}/approve`, { method: "POST", body: "{}" });
-      showToast("#" + id + " · " + (result.result || result.status));
+      showToast("#" + id + " · " + (result.result || stateWord(result.status)));
     } finally {
       await loadState();
     }
@@ -1675,7 +1746,7 @@
       el(
         "div",
         { class: "row" },
-        el("span", { class: "badge " + (isPaused ? "urgent" : "ok"), text: isPaused ? t("status_paused") : (act.being?.status || "sleeping") }),
+        el("span", { class: "badge " + (isPaused ? "urgent" : "ok"), text: t("status_" + (isPaused ? "paused" : act.being?.status || "sleeping")) }),
         el("strong", { text: act.being?.name || act.being_id }),
         el("span", { class: "muted", text: act.being?.next_wake_at ? `${t("next_wake")}: ${localTime(act.being.next_wake_at)}` : "" }),
       ),
@@ -1777,7 +1848,7 @@
     if (deliveries.length) {
       appCard.appendChild(el("h4", { class: "subhead", text: t("act_email_results") }));
       for (const a of deliveries) {
-        appCard.appendChild(el("p", { class: "act-item muted", text: `#${a.id} [${a.action_type}] · ${a.status} · ${a.result}` }));
+        appCard.appendChild(el("p", { class: "act-item muted", text: `#${a.id} [${a.action_type}] · ${stateWord(a.status)} · ${a.result}` }));
       }
     }
     grid.appendChild(appCard);
@@ -1793,7 +1864,7 @@
         const rowNode = el(
           "div",
           { class: "act-item", "data-key": `task${tk.id}` },
-          el("div", {}, el("span", { class: "badge " + badgeCls, text: `#${tk.id} ${tk.status} (${tk.steps}/${tk.max_steps})` }), " ", el("span", { text: tk.goal })),
+          el("div", {}, el("span", { class: "badge " + badgeCls, text: `#${tk.id} ${stateWord(tk.status)} (${tk.steps}/${tk.max_steps})` }), " ", el("span", { text: tk.goal })),
         );
         if (tk.result_summary) rowNode.appendChild(el("p", { class: "muted", text: tk.result_summary.slice(0, 220) }));
         if (tk.status === "running" || tk.status === "queued") {
@@ -2164,7 +2235,9 @@
 
     setStatusTag("badge-connectors", hs?.connectors_enabled, t("tag_enabled"), t("fed_off"));
     const mailbox = (hs?.email_imap_host || hs?.email_address) && !hs?.email_password_configured && !hs?.email_maildir_path;
-    setStatusTag("badge-email", hs?.connectors?.email_configured, t("tag_configured"), t(mailbox ? "email_password_missing" : "check_disabled"));
+    const { email_configured: mail, email_problem: trouble } = hs?.connectors || {};
+    setStatusTag("badge-email", mail && !trouble, t("tag_configured"),
+      mail ? `⚠ ${t(`email_problem_${trouble}`)}` : t(mailbox ? "email_password_missing" : "check_disabled"));
     setStatusTag("badge-github", hs?.github_configured, t("tag_token"), t("tag_keyless"));
     const listener = hs?.federation_listener || "off";
     setStatusTag("badge-federation", listener === "open", t("fed_open"),
@@ -2633,6 +2706,7 @@
     if (sending.has(recipient) || pendingImages.some(img => !img.data_b64)) return;
     const imgs = pendingImages.map((im) => ({ mime_type: im.mime_type, data_b64: im.data_b64 }));
     const typing = document.activeElement === input;
+    const after = overview.messages?.at(-1)?.id || 0;  // somebody else may be shown when the answer comes
     if ($("slash-menu")) $("slash-menu").hidden = true;
     sending.add(recipient);
     updateResidentControls();
@@ -2653,7 +2727,7 @@
         commandReplies.push({
           being_id: recipient,
           sender_type: "system",
-          after: overview.messages?.at(-1)?.id || 0,
+          after,
           content: res.reply,
           created_at: new Date().toISOString(),
         });
@@ -2947,14 +3021,17 @@
     }
   });
 
-  $("btn-cu-revoke").addEventListener("click", async () => {
-    try {
-      await api("/api/computer/revoke", { method: "POST", body: "{}" });
-      showToast(t("cu_revoked_toast"));
-      await loadState();
-    } catch (err) {
-      showToast(err.message);
-    }
+  // It denies the request beside it, and only without one it ends the access of everybody.
+  $("btn-cu-revoke").addEventListener("click", (ev) => {
+    const request = JSON.parse(ev.currentTarget.dataset.request || "null");
+    runButtonAction(ev, async () => {
+      try {
+        await api("/api/computer/revoke", { method: "POST", body: JSON.stringify(request ? { request } : {}) });
+        showToast(request ? `${residentName(request.being_id)}: ${t("cu_denied_toast")}` : t("cu_revoked_toast"));
+      } finally {
+        await loadState();
+      }
+    });
   });
 
   for (const dlg of [$("model-dialog"), $("settings-dialog")]) {

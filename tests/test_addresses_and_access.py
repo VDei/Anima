@@ -10,6 +10,7 @@ import time
 import urllib.request
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import Mock
 
 import pytest
 
@@ -91,6 +92,12 @@ def test_a_name_that_changes_after_the_check_does_not_lead_inside(home, private,
     else:
         assert "public address" in feeds.fetch_feed(url)["error"]
     assert len(changing_name) == 2 and private.seen == []
+
+
+def test_a_name_that_nobody_can_look_up_is_refused(monkeypatch):
+    monkeypatch.setattr(web.socket, "getaddrinfo", Mock(side_effect=UnicodeError("label empty or too long")))  # as Python does for this one
+    public, reason = web._is_public_url("http://a..b.example/")
+    assert not public and "DNS" in reason
 
 
 def test_a_feed_that_moves_is_followed_but_not_inside(private, monkeypatch):

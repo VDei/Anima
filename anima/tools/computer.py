@@ -111,9 +111,29 @@ class ComputerController:
         mode = str(self.config.computer_use_mode or "ask").lower()
         return mode == "always" or mode == "ask" and not {"", being_id}.isdisjoint(self._grants())
 
+    def _requests(self) -> list[dict[str, Any]]:
+        """What the creator has not decided yet, oldest first and one for each resident."""
+        first = self.store.kv_get(KV_PENDING)
+        if not isinstance(first, dict) or not first.get("reason"):
+            return []
+        return [{key: value for key, value in first.items() if key != "next"}, *first.get("next", [])]
+
+    def _save_requests(self, requests: list[dict[str, Any]]) -> None:
+        # Earlier builds knew a single request, and find the one that is shown where they look for it.
+        self.store.kv_set(KV_PENDING, {**requests[0], "next": requests[1:]} if requests else {})
+
+    def _take_request(self, shown: dict[str, Any] | None) -> dict[str, Any] | None:
+        """End the oldest request, or the very one that the creator has read. None if nobody has asked."""
+        requests = self._requests()
+        asked = next((r for r in requests if shown is None or all(r.get(key) == shown.get(key) for key in ("being_id", "reason"))), None)
+        if shown is not None and asked is None:
+            raise ValueError("This request is no longer waiting. Look at what is asked now.")
+        self._save_requests([r for r in requests if r is not asked])
+        return asked
+
     def status(self) -> dict[str, Any]:
         mode = str(self.config.computer_use_mode or "ask").lower()
-        pending = self.store.kv_get(KV_PENDING) or {}
+        requests = self._requests() if mode == "ask" else []
         grants = self._grants() if mode == "ask" else {}
         remote_url = str(getattr(self.config, "computer_use_remote_url", "") or "").strip()
         backend = "remote" if remote_url else self.active_local_backend()
@@ -122,7 +142,8 @@ class ComputerController:
             "active": mode == "always" or bool(grants),
             "granted_until": max(grants.values(), default=""),
             "granted_to": [] if "" in grants else sorted(grants),
-            "pending": pending if isinstance(pending, dict) and pending.get("reason") else None,
+            "pending": requests[0] if requests else None,  # the others are shown after it
+            "waiting": len(requests),
             "platform": platform.system(),
             "backend": backend,
             "deskdive_installed": bool(find_deskdive_binary()),
@@ -135,14 +156,17 @@ class ComputerController:
             "being_id": being_id,
             "reason": str(reason or "To help with a task on your desktop.").strip()[:400],
             "minutes": mins,
-            "requested_at": utc_now(),
+            "requested_at": datetime.now(timezone.utc).isoformat(),  # tells it from any other
         }
-        self.store.kv_set(KV_PENDING, req)
+        with self.store.tx():
+            requests = self._requests()
+            place = next((n for n, r in enumerate(requests) if r["being_id"] == being_id), len(requests))
+            self._save_requests([*requests[:place], req, *requests[place + 1:]])
         self.store.log_event("computer_use_requested", req, being_id=being_id)
         return req
 
     def grant_access(self, minutes: int | str = 30, *, granted_by: str = "creator", shown: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Let the resident who asked use the computer. `shown` is the request the creator has read, if there may be a newer one."""
+        """Let the resident who asked use the computer. `shown` is the request that the creator has read, otherwise it is the oldest."""
         # Only an omitted duration gets the default. Never extend a typo to 30 minutes.
         raw = str(minutes).strip()
         if len(raw) > 19 or not raw.isascii() or not raw.isdecimal() or not int(raw):
@@ -150,28 +174,39 @@ class ComputerController:
         mins = min(480, int(raw))
         until = (datetime.now(timezone.utc) + timedelta(minutes=mins)).isoformat(timespec="seconds")
         with self.store.tx():
-            pending = self.store.kv_get(KV_PENDING) or {}
-            if shown is not None and any(pending.get(key) != shown.get(key) for key in ("being_id", "reason")):
-                raise ValueError("This request is no longer waiting. Look at what is asked now.")
-            who = str(pending.get("being_id") or "")  # nobody has asked: it is for all of them
-            grant = {"until": until, "minutes": mins, "granted_by": granted_by, "granted_at": utc_now(), "beings": {**self._grants(), who: until}}
+            asked = self._take_request(shown)
+            who = str(asked["being_id"]) if asked else ""  # nobody has asked: it is for all of them
+            grant = {"until": until, "minutes": mins, "granted_by": granted_by, "granted_at": utc_now(), "granted_to": who,
+                     "beings": {**self._grants(), who: until}}
             self.store.kv_set(KV_GRANT, grant)
-            self.store.kv_set(KV_PENDING, {})
         self.store.log_event("computer_use_granted", grant)
         return grant
 
-    def revoke_access(self) -> None:
-        self.store.kv_set(KV_GRANT, {})
-        self.store.kv_set(KV_PENDING, {})
-        self.store.log_event("computer_use_revoked", {})
+    def deny_access(self, *, shown: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """Turn down one request, as `grant_access` would grant it. Access that somebody has already goes on."""
+        with self.store.tx():
+            asked = self._take_request(shown)
+            if asked:
+                self.store.log_event("computer_use_denied", asked)
+        return asked
+
+    def revoke_access(self) -> list[str]:
+        """The stop for everybody, also for those who still wait. Returns who had access."""
+        with self.store.tx():
+            had = sorted(self._grants())
+            self.store.kv_set(KV_GRANT, {})
+            self.store.kv_set(KV_PENDING, {})
+            self.store.log_event("computer_use_revoked", {})
+        return had
 
     def _check_allowed(self, being_id: str, action: str, reason: str = "") -> tuple[bool, str]:
         if self.status()["mode"] == "off":
             return False, "Computer Use is disabled (`computer_use_mode = off`)."
         if self._may_act(being_id):
             return True, ""
-        # Mode is 'ask' and no active grant -> file a polite pending request automatically
-        req = self.request_access(being_id, reason or f"Wants to perform Computer Use action: {action}", minutes=30)
+        # Mode is 'ask' and no active grant -> file a polite pending request automatically, unless she has already asked
+        req = next((r for r in self._requests() if r["being_id"] == being_id), None) or self.request_access(
+            being_id, reason or f"Wants to perform Computer Use action: {action}", minutes=30)
         return False, (
             f"Computer Use requires your creator's temporary approval first. "
             f"A request has been sent to the Web UI and Telegram (reason: '{req['reason']}'). "
@@ -269,11 +304,12 @@ class ComputerController:
                 cg = _mac_quartz()
                 screen = cg.CGMainDisplayID()
                 longest = max(struct.unpack(">II", raw_path.read_bytes()[16:24]))  # width and height in the head of a PNG
-                self._points_per_pixel = max(cg.CGDisplayPixelsWide(screen), cg.CGDisplayPixelsHigh(screen)) / min(1440, longest)
                 # Resize nicely to max 1440px JPEG so vision models read it fast and accurately
-                subprocess.run(["sips", "-Z", "1440", "-s", "format", "jpeg", "-s", "formatOptions", "75", str(raw_path), "--out", str(out_path)], capture_output=True, timeout=15)
+                shown = min(1440, longest)  # sips would also enlarge
+                subprocess.run(["sips", "-Z", str(shown), "-s", "format", "jpeg", "-s", "formatOptions", "75", str(raw_path), "--out", str(out_path)], capture_output=True, timeout=15)
                 img_path = out_path if out_path.exists() else raw_path
                 mime = "image/jpeg" if img_path == out_path else "image/png"
+                self._points_per_pixel = max(cg.CGDisplayPixelsWide(screen), cg.CGDisplayPixelsHigh(screen)) / (shown if img_path == out_path else longest)
             else:
                 tool = shutil.which("scrot") or shutil.which("gnome-screenshot")
                 if not tool:

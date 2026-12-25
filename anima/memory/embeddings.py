@@ -32,6 +32,11 @@ def dense_cosine(a: list[float], b: list[float]) -> float:
     return dot / (na * nb)
 
 
+def _signs(vector: list[float]) -> bytes:
+    """One bit for each float. Vectors of a similar meaning differ in few of them."""
+    return int("1" + "".join("1" if x > 0 else "0" for x in vector), 2).to_bytes(len(vector) // 8 + 1, "big")
+
+
 class EmbeddingClient:
     """Computes and stores semantic dense vectors for memories."""
 
@@ -102,16 +107,31 @@ class EmbeddingClient:
     def index_memory(self, memory_id: int, content: str) -> bool:
         if not self.enabled:
             return False
-        vec = self.embed(content)
-        if not vec:
+        model = self.model_spec
+        vec = self.load_vectors([memory_id]).get(memory_id) or self.embed(content)
+        if not vec or model != self.model_spec:  # the owner has chosen another one meanwhile
             return False
         with self.store.tx() as c:
             c.execute(
                 "INSERT INTO memory_embeddings(memory_id, model, vector, created_at) VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(memory_id) DO UPDATE SET model = excluded.model, vector = excluded.vector, created_at = excluded.created_at",
-                (memory_id, self.model_spec, json.dumps(vec), utc_now()),
+                (memory_id, model, json.dumps([round(x, 5) for x in vec]), utc_now()),
+            )
+            c.execute(
+                "INSERT INTO memory_signs(memory_id, model, signs) VALUES (?, ?, ?) "
+                "ON CONFLICT(memory_id) DO UPDATE SET model = excluded.model, signs = excluded.signs", (memory_id, model, _signs(vec)),
             )
         return True
+
+    def nearest(self, being_id: str, vector: list[float], limit: int = 100) -> list[int]:
+        """The memories that are probably closest in meaning. To compare thousands of vectors in full would take seconds."""
+        asked = int.from_bytes(_signs(vector), "big")
+        rows = self.store.query(
+            "SELECT s.memory_id, s.signs FROM memory_signs s JOIN memories m ON m.id = s.memory_id "
+            "WHERE s.model = ? AND m.being_id = ? AND m.archived = 0", (self.model_spec, being_id),
+        )
+        rows.sort(key=lambda row: (asked ^ int.from_bytes(row["signs"], "big")).bit_count())
+        return [row["memory_id"] for row in rows[:limit]]
 
     def load_vectors(self, memory_ids: list[int]) -> dict[int, list[float]]:
         if not self.enabled or not memory_ids:

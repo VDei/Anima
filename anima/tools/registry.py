@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import socket
 import sqlite3
 import urllib.parse
@@ -12,8 +13,10 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ..core.being import BeingRoom, create_being_record, recover_model_default, resolve_being, update_being_identity
+from ..core.charter import _wake_time, signal_title
+from ..core.habits import cut_short
 from ..memory.lint import format_lint_report, format_lint_summary_line, lint_memory_graph
-from ..memory.recall import MemoryEngine
+from ..memory.recall import MemoryEngine, cut_out
 from ..store import Store, utc_now
 from .browser import BrowserManager, playwright_available
 from .computer import ComputerController
@@ -85,6 +88,20 @@ def _schema(props: dict[str, Any], required: list[str] | None = None) -> dict[st
     }
 
 
+# What a resident may set for each kind of monitor, and what holds without it.
+MONITOR_SETTINGS = {
+    "http": {"url": "required", "expected_status": "200", "must_contain": "a text on the page", "track_change": "false",
+             "urgent_on_down": "true", "urgent_on_change": "false"},
+    "calendar": {"hours_ahead": "36", "meeting_prep_minutes": "60", "urgent_prep_minutes": "25"},
+    "system_metric": {"disk_pct_warn": "90", "mem_pct_warn": "90", "load_warn": "off"},
+    "email_triage": {},
+}
+
+
+def _monitor_settings(kind: str) -> str:
+    return ", ".join(f"{key} ({usual})" for key, usual in MONITOR_SETTINGS[kind].items()) or "no settings"
+
+
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "message_creator",
@@ -119,11 +136,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "recall",
-        "description": "Search your memories, personal notes (including [[wikilinks]]), past positions, and living mental models by meaning or keywords.",
+        "description": (
+            "Search your memories, personal notes (including [[wikilinks]]), past positions, and living mental models by meaning or keywords, "
+            "and the letters that you have written or read by their words. query='message #12' shows the whole letter with that number."
+        ),
         "parameters": _schema(
             {
                 "query": {"type": "string", "description": "What to search for."},
-                "limit": {"type": "integer", "description": "Max results (default 6)."},
+                "limit": {"type": "integer", "description": "Max results (default 6). Up to three letters come on top."},
+                "offset": {"type": "integer", "description": "Character at which to go on in a long letter (for query='message #12')."},
             },
             required=["query"],
         ),
@@ -162,7 +183,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "update_self",
-        "description": "Evolve your own self-description: choose your name, narrative, voice/style, values, personal rules, languages, or add a voice_anchor.",
+        "description": (
+            "Evolve your own self-description: choose your name, narrative, voice/style, values, personal rules, languages, or add a voice_anchor "
+            "(a few words that sound like you; the four newest are kept). There is room for 12 values and 12 rules, for 64 characters in the "
+            "name, 320 in a voice_anchor and 2,000 in the others."
+        ),
         "parameters": _schema(
             {
                 "section": {
@@ -372,7 +397,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             {
                 "summary": {"type": "string", "description": "Brief summary of what happened or what you thought about."},
                 "mood": {"type": "string", "description": "How you feel right now, in your own words."},
-                "intention": {"type": "string", "description": "What you'd like to return to next waking (optional)."},
+                "intention": {"type": "string", "description": "What you'd like to return to next waking (optional, up to 400 characters)."},
                 "wake_in_hours": {"type": "number", "description": "Hours until next scheduled wake (0.25 to 72, default 4)."},
             },
             required=["summary"],
@@ -392,7 +417,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "self_code",
-        "description": "Inspect or safely modify your own Anima source code (Server Mode only). Every write is verified by syntax check + pytest and automatically rolled back if anything fails.",
+        "description": "Inspect or safely modify your own Anima source code (Server Mode only). Every write is verified by syntax check, a trial start of the home + pytest and automatically rolled back if anything fails.",
         "parameters": _schema(
             {
                 "action": {"type": "string", "enum": ["list", "read", "write", "history"], "description": "Action to perform."},
@@ -506,7 +531,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "action": {"type": "string", "enum": ["list", "add", "remove", "check_now", "signals"], "description": "Action to perform."},
                 "name": {"type": "string", "description": "Monitor name up to 80 characters (for add)."},
                 "kind": {"type": "string", "enum": ["http", "calendar", "email_triage", "system_metric"], "description": "Monitor kind (for add)."},
-                "config": {"type": "object", "description": "Kind-specific config JSON (e.g. {url, track_change} for http)."},
+                "config": {"type": "object", "description": "Settings of this kind (what holds without them). "
+                           + " ".join(f"{kind}: {_monitor_settings(kind)}." for kind in MONITOR_SETTINGS)},
                 "interval_minutes": {"type": "integer", "description": "Check interval in minutes (default 15)."},
                 "cooldown_minutes": {"type": "integer", "description": "Alert dedup cooldown in minutes (default 60)."},
                 "monitor_id": {"type": "integer", "description": "Monitor ID (for remove/check_now)."},
@@ -554,7 +580,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "inspect_output",
-        "description": "Search or read slices of large tool outputs (web pages, shell commands, feeds) that were automatically offloaded to SQLite FTS5 to keep your context lean.",
+        "description": "Search or read slices of large tool outputs (web pages, shell commands, feeds, long notes and lists) that were automatically offloaded to SQLite FTS5 to keep your context lean.",
         "parameters": _schema(
             {
                 "action": {"type": "string", "enum": ["search", "read", "list"], "description": "Action to perform."},
@@ -567,6 +593,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         ),
     },
 ]
+
+
+_BOOLEANS = {t["name"]: [key for key, prop in t["parameters"]["properties"].items() if prop.get("type") == "boolean"] for t in TOOL_SCHEMAS}
 
 
 def available_tools(config: Any) -> list[dict[str, Any]]:
@@ -602,31 +631,30 @@ def sleep_decision(args: dict[str, Any], default_hours: float) -> dict[str, Any]
     except (TypeError, ValueError):
         hours = float(default_hours)
     return {
-        "summary": str(args.get("summary") or "Finished waking.").strip()[:1000],
-        "mood": str(args.get("mood") or "").strip()[:120],
-        "intention": str(args.get("intention") or "").strip()[:400],
+        "summary": cut_short(str(args.get("summary") or "Finished waking."), 1000),
+        "mood": cut_short(str(args.get("mood") or ""), 120),
+        "intention": cut_short(str(args.get("intention") or ""), 400),
         "wake_in_hours": max(0.25, min(72.0, hours)),
     }
 
 
 def execute_tool(ctx: ToolContext, name: str, args: dict[str, Any]) -> str:
     ctx.config.refresh()  # `anima server-mode off` must also reach a waking that is already under way
+    # Some local models write "false", which would count as true.
+    args = {**args, **{key: _parse_bool(args[key], default=args[key]) for key in _BOOLEANS.get(name, ()) if isinstance(args.get(key), str)}}
     result = _execute_tool_inner(ctx, name, args)
     if isinstance(result, str):  # half an emoji, cut off by a server, can be neither saved nor sent
         result = result.encode("utf-8", "replace").decode("utf-8")
-    if (
-        isinstance(result, str)
-        and (
-            name in OFFLOAD_TOOLS
-            or (name == "room_file" and str(args.get("action") or "").strip() == "read" and len(result) > 8000)
-        )
-    ):
+    # Her own notes, files and their lists can also be longer than a model can take.
+    own = name in ("read_note", "list_notes") or (name == "room_file" and str(args.get("action") or "").strip() in ("read", "list"))
+    if isinstance(result, str) and (name in OFFLOAD_TOOLS or (own and len(result) > 8000)):
         label = str(
             (name == "mcp" and args.get("tool") and f"{args.get('server')}.{args['tool']}")
             or args.get("path")
             or args.get("url")
             or args.get("command")
             or args.get("query")
+            or args.get("title")
             or args.get("action")
             or name
         )[:160]
@@ -636,7 +664,7 @@ def execute_tool(ctx: ToolContext, name: str, args: dict[str, Any]) -> str:
             tool_name=name,
             label=label,
             content=result,
-            force=(name == "room_file"),
+            force=own,
         )
     return result
 
@@ -697,10 +725,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     text = f"[Sent file: {safe_fname}]"
             if not text:
                 return "Error: message text cannot be empty."
-            if "voice" in args and args["voice"] is not None:
-                want_voice = 1 if bool(args["voice"]) else 0
-            else:
-                want_voice = 1 if ctx.creator_sent_voice else 0
+            want_voice = int(_parse_bool(args.get("voice"), default=ctx.creator_sent_voice))
             now = utc_now()
             with ctx.store.tx() as c:
                 cur = c.execute(
@@ -749,12 +774,22 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
 
         if name == "recall":
             query = str(args.get("query") or "")
+            zone = ctx.config.get_timezone()
+            if number := re.fullmatch(r"\W*message\W*(\d{1,18})\W*", query, re.IGNORECASE):
+                m = ctx.memory.letter(ctx.being_id, int(number[1]))
+                if not m:
+                    return f"You have neither written nor read a message #{number[1]}."
+                size = len(m["content"])
+                start = max(0, min(size, int(args.get("offset") or 0)))
+                end = min(size, start + 6000)
+                more = f" Go on with recall(query='message #{m['id']}', offset={end})." if end < size else ""
+                part = f" [characters {start} to {end} of {size}.{more}]" if start or more else ""
+                return f"[message #{m['id']}] ({_wake_time(m['created_at'], zone)}) {m['who']}:{part}\n{cut_out(m['content'], start, end)}"
             limit = max(1, min(15, int(args.get("limit") or 6)))
-            hits = ctx.memory.recall(ctx.being_id, query, limit=limit)
+            hits = ctx.memory.recall(ctx.being_id, query, limit=limit) + ctx.memory.letters(ctx.being_id, query)
             if not hits:
-                return "No matching memories, notes, or positions found."
-            lines = [f"- [{h['source']} #{h['id']}] ({h['created_at'][:10]}) {h['text']}" for h in hits]
-            return "\n".join(lines)
+                return "No matching memories, notes, positions, or letters found."
+            return "\n".join(f"- [{h['source']} #{h['id']}] ({_wake_time(h['created_at'], zone)[:10]}) {h['text']}" for h in hits)
 
         if name == "write_note":
             title = str(args.get("title") or "").strip()[:120]
@@ -789,7 +824,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             )
             if not row:
                 return f"No note titled '{title}'."
-            out = f"# {row['title']} (updated {row['updated_at'][:16]})\n\n{row['content']}"
+            out = f"# {row['title']} (updated {_wake_time(row['updated_at'], ctx.config.get_timezone())})\n\n{row['content']}"
             links = ctx.memory.note_links(ctx.being_id, row["title"], row["content"])
             footer: list[str] = []
             if links["outgoing"]:
@@ -801,13 +836,14 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             return out
 
         if name == "list_notes":
-            audit = bool(args.get("audit", False))
+            audit = _parse_bool(args.get("audit"))
+            zone = ctx.config.get_timezone()
             rows = ctx.store.query(
                 "SELECT title, length(content) AS chars, updated_at FROM notes WHERE being_id = ? ORDER BY updated_at DESC",
                 (ctx.being_id,),
             )
             listing = (
-                "\n".join(f"- {r['title']} ({r['chars']} chars, updated {r['updated_at'][:16]})" for r in rows)
+                "\n".join(f"- {r['title']} ({r['chars']} chars, updated {_wake_time(r['updated_at'], zone)})" for r in rows)
                 if rows
                 else "You have no notes yet."
             )
@@ -926,7 +962,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if act == "subscribe":
                 res = fm.subscribe(ctx.being_id, str(args.get("url") or ""), title=str(args.get("title") or ""))
                 if not res.get("ok"):
-                    return f"Subscribe failed: {res.get('error')}"
+                    return "Subscribe failed: " + wrap_untrusted_external("feeds:error", str(res.get("error")))  # the server may have its say in it
                 return f"Subscribed to {res['url']} with this title:\n" + wrap_untrusted_external("feeds:title", res["title"])
             if act == "unsubscribe":
                 return fm.unsubscribe(ctx.being_id, str(args.get("url") or args.get("title") or ""))
@@ -952,7 +988,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             import base64
             import stat
             from pathlib import Path
-            from .documents import MAX_STATIC_IMAGE_BYTES, validate_static_image_bytes
+            from .documents import MAX_STATIC_IMAGE_BYTES, media_file, validate_static_image_bytes
 
             raw_mid = args.get("message_id")
             try:
@@ -1002,7 +1038,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 ctx.pending_images = []
             remaining = max(0, 4 - len(ctx.pending_images))
             for att in selected[:remaining]:
-                raw_path = Path(str(att["path"]))
+                raw_path = media_file(Path(ctx.config.home), str(att["path"]))
                 try:
                     st = os.lstat(str(raw_path))
                 except OSError:
@@ -1177,7 +1213,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     ctx.on_event("animal_updated", {"animal_id": created["id"], "action": "adopted", "name": created["name"]})
                 return f"Adopted {created['name']} ({created['species']}, temperament: {temps}). They are now settling into the home."
             ref = str(args.get("animal") or args.get("name") or "").strip()
-            msg = ctx.animals.interact(ctx.being_id, ref, action, new_name=str(args.get("name") or ""))
+            with ctx.store.tx():  # nobody else may change the animal between reading and writing
+                msg = ctx.animals.interact(ctx.being_id, ref, action, new_name=str(args.get("name") or ""))
             if ctx.on_event:
                 ctx.on_event("animal_updated", {"action": action, "being_id": ctx.being_id})
             return msg
@@ -1222,6 +1259,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 out_parts.append("STDOUT:\n" + res["stdout"])
             if res.get("stderr"):
                 out_parts.append("STDERR:\n" + res["stderr"])
+            if res.get("note"):
+                out_parts.append(res["note"])
             return "\n".join(out_parts)
 
         if name == "self_code":
@@ -1529,6 +1568,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 return "\n".join(
                     f"- #{m['id']} [{m['kind']}] **{m['name']}** ({'on' if m['enabled'] else 'off'}, every {m['interval_minutes']}m, last: {m.get('last_checked_at') or 'never'})"
                     + (f" — last look incomplete: {problem}" if (problem := m["problem"]) else "")
+                    # Earlier builds have accepted any name.
+                    + (f" — without effect: {', '.join(sorted(idle))}. It has: {_monitor_settings(m['kind'])}"
+                       if (idle := set(m["config"] or ()) - set(MONITOR_SETTINGS.get(m["kind"], m["config"] or ())) - {"allow_private", "path"}) else "")
                     for m in mons
                 )
             if act == "add":
@@ -1542,7 +1584,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 raw_cfg = dict(args.get("config", {}))
                 # LLM tool calls must NEVER bypass SSRF private-network blocking or monitor arbitrary host paths
                 raw_cfg.pop("allow_private", None)
-                raw_cfg.pop("path", None)
+                if unknown := sorted(set(raw_cfg) - set(MONITOR_SETTINGS.get(kind, raw_cfg))):
+                    return f"Not added: {', '.join(unknown)} cannot be set. {kind} has: {_monitor_settings(kind)}."
                 m = ctx.monitors.add_monitor(
                     being_id=ctx.being_id,
                     name=str(args.get("name") or ""),
@@ -1570,7 +1613,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 for s in sigs[:12]:
                     status = "delivered" if s["consumed_at"] else "pending"
                     line = (f"- #{s['id']} [{status} / {s['severity']}/{s['category']}] "
-                            f"{s['title']} ({s['created_at'][:16]} UTC): {s['summary']}")
+                            f"{signal_title(s)} ({s['created_at'][:16]} UTC): {s['summary']}")
                     if lines and len(line) > budget:
                         break
                     lines.append(line)

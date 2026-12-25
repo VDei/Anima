@@ -6,8 +6,9 @@ import json
 import re
 from typing import Any
 
-from ..core.charter import delivered_creator_messages
-from ..core.habits import HabitTracker
+from ..config import Config
+from ..core.charter import _wake_time, delivered_creator_messages
+from ..core.habits import HabitTracker, cut_short
 from ..providers.router import ModelRouter
 from ..store import Store, utc_now
 from .lint import format_lint_report, lint_memory_graph
@@ -23,20 +24,22 @@ def should_dream(store: Store, being_id: str, *, threshold: int = 5) -> bool:
     return bool(row and int(row["n"]) >= max(1, threshold))
 
 
-def _extract_json_block(text: str) -> dict[str, Any] | None:
-    if not text:
-        return None
-    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
-    candidate = fenced.group(1) if fenced else text
-    start = candidate.find("{")
-    end = candidate.rfind("}")
-    if start == -1 or end <= start:
-        return None
-    try:
-        obj = json.loads(candidate[start:end + 1])
-        return obj if isinstance(obj, dict) else None
-    except json.JSONDecodeError:
-        return None
+_DREAM_KEYS = {"insights", "focus_threads", "mental_models", "creator_profile", "voice_anchor"}
+
+
+def _extract_dream(text: str) -> dict[str, Any] | None:
+    """The last JSON object with a dream in a reply. Thoughts and drafts can stand before it. None if it was cut off."""
+    found, at = None, 0
+    while (at := text.find("{", at)) >= 0:
+        try:
+            value, end = json.JSONDecoder(strict=False).raw_decode(text, at)
+        except (ValueError, RecursionError):
+            if (key := re.match(r'\{\s*"(\w+)"', text[at:at + 200])) and key[1] in _DREAM_KEYS:
+                found = None
+            at += 1
+            continue
+        found, at = (value, end) if value.keys() & _DREAM_KEYS else (found, at + 1)
+    return found
 
 
 def consolidate_sleep(
@@ -54,11 +57,16 @@ def consolidate_sleep(
     updates her active focus threads, and keeps future wake contexts lean.
     """
     being_id = being_row["id"]
+    cfg = getattr(router, "config", None)
+    zone = cfg.get_timezone() if isinstance(cfg, Config) else None
+    # So many wakings can only wait if dreams have failed for long, maybe because of one of them. Take a few at a time, and give
+    # up on those with which it fails again.
+    stuck = should_dream(store, being_id, threshold=2 * max(max_episodes, int(cfg.dream_every_episodes) if isinstance(cfg, Config) else 0))
     episodes = store.query(
         "SELECT id, trigger, started_at, ended_at, summary, mood, intention, messages, habit_eligible "
         "FROM episodes WHERE being_id = ? AND status = 'done' AND consolidated = 0 AND trigger != 'dream' "
         "ORDER BY id ASC LIMIT ?",
-        (being_id, max_episodes),
+        (being_id, 3 if stuck else max_episodes),
     )
     if not episodes:
         return {"consolidated": 0, "insights": [], "focus_threads": []}
@@ -95,7 +103,7 @@ def consolidate_sleep(
                 joined = joined[:597].rstrip() + "…"
             replies_line = f"\nCreator replies: {joined}"
         digest_parts.append(
-            f"Episode #{ep['id']} ({ep['trigger']}, {ep['started_at'][:16]}, mood={ep.get('mood') or '-'}):\n"
+            f"Episode #{ep['id']} ({ep['trigger']}, {_wake_time(ep['started_at'], zone)}, mood={ep.get('mood') or '-'}):\n"
             f"Summary: {excerpt or '(quiet waking)'}{replies_line}\n"
             f"Intention left: {ep.get('intention') or '-'}"
         )
@@ -121,7 +129,6 @@ def consolidate_sleep(
     except Exception:
         lint_block = ""
 
-    cfg = getattr(router, "config", None)
     if cfg is not None:
         cfg.refresh()
         life_partner_mode = life_partner_mode and cfg.life_partner_mode
@@ -160,7 +167,7 @@ def consolidate_sleep(
         else ""
     )
     user_msg = (
-        f"Who I am right now: {identity.get('name', being_row['name'])} — {identity.get('narrative', '')[:400]}\n"
+        f"Who I am right now: {identity.get('name', being_row['name'])} — {identity.get('narrative', '')}\n"
         f"Previous focus threads: {json.dumps(state.get('focus_threads') or [], ensure_ascii=False)}\n"
         f"Current mental models (refine if new episodes deepened or changed them; omit unchanged ones):\n{mm_lines}"
         f"{habit_section}"
@@ -184,10 +191,9 @@ def consolidate_sleep(
         messages=[{"role": "user", "text": user_msg}],
         tools=[],
         temperature=0.5,
-        max_tokens=3072,
     )
 
-    parsed = _extract_json_block(reply.text) or _extract_json_block(reply.thinking)
+    parsed = _extract_dream(reply.text if reply.text.strip() else reply.thinking or "")
     insights: list[str] = []
     focus_threads: list[str] = list(state.get("focus_threads") or [])
     mental_models_in: list[dict[str, Any]] = []
@@ -206,8 +212,8 @@ def consolidate_sleep(
             for item in raw_mm[:4]:
                 if isinstance(item, dict):
                     subj = str(item.get("subject") or "").strip()[:80]
-                    summ = str(item.get("summary") or "").strip()[:800]
-                    caveat = str(item.get("caveat") or "").strip()[:240]
+                    summ = cut_short(str(item.get("summary") or ""), 800)
+                    caveat = cut_short(str(item.get("caveat") or ""), 240)
                     if subj and summ:
                         try:
                             conf = max(0.0, min(1.0, float(item.get("confidence", 0.7))))
@@ -217,12 +223,13 @@ def consolidate_sleep(
         if isinstance(parsed.get("creator_profile"), dict):
             creator_profile_in = parsed["creator_profile"]
         if isinstance(parsed.get("voice_anchor"), str):
-            voice_anchor = parsed["voice_anchor"].strip()[:320]
-    elif reply.text.strip():
-        insights = [reply.text.strip()[:500]]
-
-    if not insights and not mental_models_in and not parsed:
-        return {"consolidated": 0, "insights": [], "focus_threads": focus_threads, "mental_models": [], "skipped": "empty_reply"}
+            voice_anchor = cut_short(parsed["voice_anchor"], 320)
+    else:  # cut off, refused, or only thoughts. A memory is for ever, so none of this may become one, and the wakings wait.
+        if stuck:
+            with store.tx() as c:
+                c.executemany("UPDATE episodes SET consolidated = 1 WHERE id = ?", [(ep_id,) for ep_id in ep_ids])
+        return {"consolidated": 0, "insights": [], "focus_threads": focus_threads, "mental_models": [],
+                "skipped": "unreadable_reply" if reply.text.strip() else "empty_reply"}
 
     now = utc_now()
     with store.tx() as c:

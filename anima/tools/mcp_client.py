@@ -346,7 +346,7 @@ class MCPManager:
             return self.config.get_federation_token()
         return self.config._lookup_env_or_dotenv(k)
 
-    def _build_scoped_env(self, env_keys: list[str]) -> tuple[dict[str, str], list[str]]:
+    def _build_scoped_env(self, env_keys: list[str], *, all_secret: bool = False) -> tuple[dict[str, str], list[str]]:
         env: dict[str, str] = {}
         for k in _SAFE_BASE_ENV_KEYS:
             if k in os.environ:
@@ -358,7 +358,7 @@ class MCPManager:
             val = self._resolve_secret(k)
             if val:
                 env[k] = val
-                if _is_secret(k, val):
+                if all_secret or _is_secret(k, val):
                     secrets.append(val)
         return env, secrets
 
@@ -646,7 +646,7 @@ class MCPManager:
             raise ValueError(f"MCP server '{ref}' not found.")
         if not allow_disabled and not srv.get("enabled"):
             return {"ok": False, "server": srv["name"], "error": f"MCP server '{srv['name']}' is currently disabled."}
-        _, secrets = self._build_scoped_env(srv.get("env_keys") or [])
+        _, secrets = self._build_scoped_env(srv.get("env_keys") or [], all_secret=srv["transport"] == "http")  # there it is sent as the key
         for env_name in (srv.get("headers") or {}).values():
             val = self._resolve_secret(str(env_name))
             if val:
@@ -698,7 +698,7 @@ class MCPManager:
         clean_tool = str(tool_name or "").strip()
         if not clean_tool:
             return "Provide a non-empty 'tool' name to call on the MCP server."
-        _, secrets = self._build_scoped_env(srv.get("env_keys") or [])
+        _, secrets = self._build_scoped_env(srv.get("env_keys") or [], all_secret=srv["transport"] == "http")  # there it is sent as the key
         for env_name in (srv.get("headers") or {}).values():
             val = self._resolve_secret(str(env_name))
             if val:

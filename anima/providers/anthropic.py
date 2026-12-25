@@ -2,10 +2,22 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Any
 
 from .base import ProviderError, Reply, ToolCall, Usage, http_json
+
+
+def _model_settings(model: str, temperature: float, effort: str) -> dict[str, Any]:
+    """The temperature for models that still take one (up to Claude 4.6), and the level of `@effort` for those that have levels."""
+    match = re.search(r"claude-([a-z]+)-(\d+)(?:[-.](\d{1,2})(?!\d))?", model.lower())
+    family, version = (match[1], (int(match[2]), int(match[3] or 0))) if match else ("", (0, 0))
+    settings: dict[str, Any] = {"temperature": temperature} if version < (4, 7) else {}
+    if effort and version >= ((4, 5) if family == "opus" else (4, 6)):
+        level = {"none": "low", "minimal": "low", "xhigh": "xhigh" if version >= (4, 7) else "high"}.get(effort, effort)
+        settings["output_config"] = {"effort": level}
+    return settings
 
 
 def complete_anthropic(
@@ -18,6 +30,7 @@ def complete_anthropic(
     api_key: str,
     max_tokens: int = 4096,
     temperature: float = 0.75,
+    reasoning_effort: str = "",
     timeout: float = 180.0,
 ) -> Reply:
     if not api_key:
@@ -81,8 +94,8 @@ def complete_anthropic(
     payload: dict[str, Any] = {
         "model": model,
         "max_tokens": max_tokens,
-        "temperature": temperature,
         "messages": conv,
+        **_model_settings(model, temperature, reasoning_effort),
     }
     if system:
         payload["system"] = system

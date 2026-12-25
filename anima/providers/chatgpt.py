@@ -918,6 +918,7 @@ class ChatGPTAuth:
                     )
                 return token
 
+            self._save(rec)  # the server takes a refresh token only once, so its successor must find room
             status, data = _form_post(self.token_url, {
                 "grant_type": "refresh_token",
                 "client_id": client_id,
@@ -937,14 +938,17 @@ class ChatGPTAuth:
                     status=status, unreachable=True,
                 )
 
-            if data.get("scope"):
-                refreshed_scopes = _extract_granted_scopes(data)
-                if PLAN_SCOPE not in refreshed_scopes:
-                    raise ProviderError(
-                        f"Refreshed ChatGPT token is missing required scope '{PLAN_SCOPE}'. Please reconnect ChatGPT subscription.",
-                        status=403,
-                    )
-                rec["scope"] = " ".join(sorted(refreshed_scopes))
+            scopes = _extract_granted_scopes(data) if data.get("scope") else None
+            if data.get("refresh_token"):
+                rec["refresh_token"] = str(data["refresh_token"])
+            if scopes is not None:
+                rec["scope"] = " ".join(sorted(scopes))
+            self._save(rec)  # before anything below can fail, or the next attempt would send the used token
+            if scopes is not None and PLAN_SCOPE not in scopes:
+                raise ProviderError(
+                    f"Refreshed ChatGPT token is missing required scope '{PLAN_SCOPE}'. Please reconnect ChatGPT subscription.",
+                    status=403,
+                )
             if data.get("id_token"):
                 claims = self._verify_id_token_with_jwks(
                     str(data["id_token"]),
@@ -957,8 +961,6 @@ class ChatGPTAuth:
                     rec["subject"] = str(claims["sub"])
 
             rec["access_token"] = str(data["access_token"])
-            if data.get("refresh_token"):
-                rec["refresh_token"] = str(data["refresh_token"])
             rec["expires_at"] = time.time() + min(float(data.get("expires_in") or 3600), 86400.0)
             self._save(rec)
             return rec["access_token"]

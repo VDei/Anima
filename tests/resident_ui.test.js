@@ -17,6 +17,7 @@ async function checkUI(page, base) {
   let rejectNext = false;
   let approvals = [mail], queue = [];
   const decisions = [];
+  let states = 0;
   let triageEnabled = false;
   const checks = [{ skipped: "web_disabled" }, { warnings: ["Partial calendar"] },
     { last_poll: { warnings: ["Inbox unavailable"] } }, { last_error: "Read failed" }, {}];
@@ -30,7 +31,10 @@ async function checkUI(page, base) {
     const request = route.request();
     const url = request.url().slice(base.length);
     let json = {};
-    if (url === "/api/state") json = { beings: people, pending_approvals: approvals, ...settings };
+    if (url === "/api/state") {
+      states += 1;
+      json = { beings: people, pending_approvals: approvals, ...settings };
+    }
     if (url === "/api/settings") {
       const fields = request.postDataJSON();
       saves.push(fields);
@@ -156,10 +160,16 @@ async function checkUI(page, base) {
   for (const part of ["http://127.0.0.1:9/mcp", "allow_private=true", "Env keys: NOTES_KEY", "X-Key<-$NOTES_KEY"]) {
     check((await banner.textContent()).includes(part), "approval hides " + part);
   }
+  approvals = [{ id: 48, being_id: "nora", action_type: "register_mcp", summary: "Notes", payload: { name: "notes", transport: "stdio", command: "sh", args: ["a"] } }];
+  await refreshBanner();
+  check((await banner.textContent()).includes("The files that it starts can be changed later"), "an approval seems to cover more than the command");
   approvals = [{ ...mail, id: 44 }];
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await page.waitForFunction(() => document.querySelector("#btn-app-reject").dataset.id === "44");
+  const asked = states;
   await page.click("#btn-app-reject");
+  await page.waitForFunction(() => document.querySelector("#toast").textContent.includes("Already decided"));
+  check(states > asked, "a decision that was refused does not refresh the page");
   await page.waitForFunction(() => document.querySelector("#approval-banner").hidden);
   check(decisions[1] === "/api/approvals/44/reject", "stale decision not refreshed");
   // The second half of a double click must not decide a request that has just taken the place of the first.
@@ -369,7 +379,7 @@ async function checkUI(page, base) {
     if (section) await page.click(`[data-section="${section}"]`);
   };
   Object.assign(settings, { connectors_enabled: false, telegram_chat_id: "42", quiet_hours_start: 22, provider_urls: { splash: "http://127.0.0.1:1/v1", unsloth: "http://127.0.0.1:2/v1" },
-    federation_enabled: true, federation_listener: "[Errno 49] Can't assign requested address" });
+    federation_enabled: true, federation_listener: "[Errno 49] Can't assign requested address", connectors: { email_configured: true, email_problem: "login" } });
   saves.length = 0;
   await openSettings("mcp");
   for (const [section, field, path] of [["mcp", "#mcp-name", "/api/mcp"], ["federation", "#peer-name", "/api/peers"],
@@ -380,9 +390,9 @@ async function checkUI(page, base) {
     await page.waitForFunction((id) => document.querySelector(id).value === "", field);
     check(added.at(-1).join() === `${path},new-${section}`, "Enter did not add " + section);
     if (section === "mcp") {
-      await page.waitForFunction(() => document.getElementById("toast").textContent.includes("new-mcp"), null, { timeout: 3000 }).catch(() => {});
-      check((await page.textContent("#toast")).includes("Connectors are off") && await page.isVisible("#mcp-connectors-off"),
-        "a server that nobody can use looks connected");
+      await page.waitForFunction(() => document.getElementById("toast").textContent.includes("Connectors are off"))
+        .catch(() => errors.push("a server that nobody can use looks connected"));
+      check(await page.isVisible("#mcp-connectors-off"), "the list of servers does not say that connectors are off");
     }
   }
   check(await page.evaluate(() => {
@@ -394,6 +404,7 @@ async function checkUI(page, base) {
   check((await page.textContent("#settings-triage-route")).includes("Nora (nora)"), "mail recipient not named");
   await page.click('[data-section="federation"]');
   check((await page.textContent("#badge-federation")).includes("Can't assign"), "closed port shown as active");
+  check((await page.textContent("#badge-email")).includes("refuses the address or the password"), "a mailbox that cannot be read looks ready");
   // While one server is still starting, the next one can be typed in and is not lost.
   await page.click('[data-section="mcp"]');
   await page.fill("#mcp-name", "slow");
@@ -466,12 +477,13 @@ async function checkUI(page, base) {
   await page.click("#close-settings-modal");
   await page.evaluate(() => document.querySelector('.lang-btn[data-lang="uk"]').click());
   await openSettings("monitors");
-  const english = await page.$$eval("#settings-dialog :is(label, strong, button, option, .settings-group-title, .status-tag, .status-note, .resource-meta span)",
-    (nodes) => nodes.filter((n) => !n.children.length && /[a-z]{3}/i.test(n.textContent) && !/[а-яіїєґ]/i.test(n.textContent))
-      .map((n) => n.textContent.trim()));
   const names = ["Anthropic", "Google Gemini", "OpenRouter / OpenAI", "http (Streamable HTTP JSON-RPC)", "Invoices [email_triage]",
-    "+ GitHub MCP", "+ Web Fetch MCP", "+ Filesystem MCP", "+ Custom HTTP MCP"];
-  check(!english.filter((text) => !names.includes(text)).length, "not translated: " + english.join(" | "));
+    "+ GitHub MCP", "+ Web Fetch MCP", "+ Filesystem MCP", "+ Custom HTTP MCP", "Anima", "Mica", "Nora", "openai:mica", "openai:updated", "primary"];
+  const english = (await page.$$eval("aside *, header *, .tabs *, .composer *, #panel-activity > :first-child *, "
+    + "#settings-dialog :is(label, strong, button, option, .settings-group-title, .status-tag, .status-note, .resource-meta span)",
+  (nodes) => nodes.filter((n) => !n.children.length && /[a-z]{3}/i.test(n.textContent) && !/[а-яіїєґ]/i.test(n.textContent))
+    .map((n) => n.textContent.trim()))).filter((text) => !names.includes(text));
+  check(!english.length, "not translated: " + english.join(" | "));
   check(!await cut(), "translated settings cut off on a phone");
   if (errors.length) throw Error(errors.join(", "));
   return "Recipient, models, drafts, activity, settings and approval state OK";
@@ -485,12 +497,16 @@ async function checkLivePage(page, base) {
   const minute = (n) => new Date(Date.UTC(2026, 2, 17, 21, 30 + n)).toISOString();
   const letter = (id, sender_type, content, more = {}) => ({ id, sender_type, content, created_at: minute(id), ...more });
   const mica = { id: "primary", name: "Mica", model: "openai:mica", status: "sleeping" };
-  const state = { beings: [mica], pending_approvals: [], tts: { configured: true }, computer_use: { mode: "ask", active: false } };
+  const nora = { id: "nora", name: "Nora", model: "openai:nora", status: "sleeping" };
+  const state = { beings: [mica, nora], pending_approvals: [], tts: { configured: true }, computer_use: { mode: "ask", active: false } };
   const life = { being: mica, notes: [1, 2].map((id) => ({ id, title: `Note ${id}`, content: "Text", versions: [{ content: "Before" }] })),
     messages: Array.from({ length: 60 }, (_, n) => letter(n + 1, n % 5 ? "being" : "creator", `Letter ${n + 1}. ` + "Some words. ".repeat(20))) };
   const monitor = { id: 5, name: "Calendar", kind: "calendar", enabled: true, interval_minutes: 15, problem: "Calendar file #1 unavailable." };
   const activity = { being_id: "primary", beings: [mica], monitors: [monitor], pending_approvals: [], life_signals: [] };
   let up = false;
+  let changed = false;
+  let refuse = false;
+  let dreamt;
   const asked = [];
   const picture = await page.screenshot();  // as wide as a screen
   const silence = Buffer.concat([Buffer.from("RIFF"), Buffer.from(Uint32Array.of(80036).buffer), Buffer.from("WAVEfmt "),
@@ -502,9 +518,15 @@ async function checkLivePage(page, base) {
     if (!up) return route.abort();
     if (url === "/api/tts/60") return route.fulfill({ status: 503, json: { error: "The voice service is off." } });
     if (url.startsWith("/api/tts/")) return route.fulfill({ contentType: "audio/wav", body: silence });
+    if (changed && url.includes("/files/")) return route.fulfill({ status: 410, json: { error: "The file has been changed since it was sent." } });
     if (url.endsWith("/files/0")) return route.fulfill({ contentType: "image/png", body: picture });
-    if (url === "/api/message") return route.fulfill({ json: { command: "/status", reply: "Two residents, all asleep." } });
-    const known = { "/api/state": state, "/api/beings/primary": life, "/api/activity?being=primary": activity };
+    if (url === "/api/message") {
+      if (route.request().postDataJSON().text === "/dream") await new Promise((done) => { dreamt = done; });
+      return route.fulfill({ json: { command: "/status", reply: route.request().postDataJSON().text === "/dream" ? "She has dreamt." : "Two residents, all asleep." } });
+    }
+    if (url === "/api/computer/allow" && refuse) return route.fulfill({ status: 400, json: { error: "This request is no longer waiting." } });
+    const known = { "/api/state": state, "/api/beings/primary": life, "/api/activity?being=primary": activity,
+      "/api/beings/nora": { being: nora, messages: [letter(900, "being", "I am Nora")] }, "/api/activity?being=nora": { ...activity, being_id: "nora" } };
     await route.fulfill({ json: known[url] || {} });
   });
   await page.addInitScript(() => {
@@ -549,11 +571,19 @@ async function checkLivePage(page, base) {
   await page.evaluate(() => new Promise(requestAnimationFrame));
   await page.evaluate(() => getSelection().selectAllChildren(document.querySelectorAll("#chat-feed .md-body")[12]));
   const [before, chosen] = [await place(), await page.evaluate(() => String(getSelection()))];
+  const top = () => page.evaluate(() => [...document.querySelectorAll("#chat-feed .msg-row")].find((row) => row.textContent.includes("Letter 13."))
+    .getBoundingClientRect().top);
+  await feed.evaluate((box) => { box.style.overflowAnchor = "none"; });  // Safari does not keep the place by itself
+  const stood = await top();
   life.messages = [...life.messages.slice(1), letter(62, "being", "Another letter")];
   await news();
+  check(Math.abs(await top() - stood) < 3, "the text moves away under the eyes of the reader");
   check(chosen.startsWith("Letter 13") && await page.evaluate(() => String(getSelection())) === chosen, "a refresh takes away the selected text");
   check((await page.textContent("#toast")).includes("below"), "a letter that is out of sight is not announced");
   check(Math.abs((await place())[1] - before[1]) < 400 && (await place())[1] > 1000, "a refresh moves the reader");
+  await page.evaluate(() => { document.getElementById("toast").textContent = ""; document.querySelector('.lang-btn[data-lang="uk"]').click(); });
+  await page.evaluate(() => document.querySelector('.lang-btn[data-lang="en"]').click());
+  check(!(await page.textContent("#toast")) && (await place())[1] > 1000, "another language counts as a new letter");
   life.messages.push(letter(63, "creator", "My own letter"));
   await news();
   check((await place())[1] < 2, "the letter just written is out of sight");
@@ -568,14 +598,30 @@ async function checkLivePage(page, base) {
   check(order.indexOf("My own letter") < order.indexOf("all asleep") && order.indexOf("all asleep") < order.indexOf("after the command"),
     "the answer to a command moves below newer letters");
 
+  // The answer to a slow command is found at the end, also if somebody else was shown meanwhile.
+  await page.fill("#chat-input", "/dream");
+  await page.click("#btn-send");
+  while (!dreamt) await page.waitForTimeout(20);
+  await page.click('.being-item:has-text("Nora")');
+  await page.waitForFunction(() => document.querySelector("#being-name").textContent === "Nora");
+  dreamt();
+  await page.waitForTimeout(150);
+  await page.click('.being-item:has-text("Mica")');
+  await page.waitForFunction(() => document.querySelector("#chat-feed").textContent.includes("has dreamt"));
+  check((await page.locator("#chat-feed .msg-row").last().textContent()).includes("has dreamt"), "the answer to a slow command is out of sight");
+
   // What letters can hold.
   const sent = (filename, mime_type) => ({ kind: "room_file", room_path: "out/" + filename, filename, mime_type });
   life.messages.push(letter(65, "being", ["```python title=a.py", "print(1)", "```", "<https://example.org/a> and **[site](https://example.org/b)**",
-    "logs/*old* and src\\*new*"].join("\n"), { attachments: [sent("chart.png", "image/png"), sent("report & plan.pdf", "application/pdf")] }));
+    "logs/*old* and src\\*new*", "glob **/*.py or src/**/*.ts", "**Monday**/**Tuesday**, *he*/*she*, yes/**no**", "*...and then we left.*",
+    "Run ```ls -la``` in the folder first.", "Then start this:", "```bash", "pip install anima", "```"].join("\n"), { attachments: [sent("chart.png", "image/png"), sent("report & plan.pdf", "application/pdf")] }));
   await news();
   const last = page.locator("#chat-feed .msg-row").last();
-  check(await last.locator(".md-code-head span").textContent() === "python" && await last.locator(".md-code-pre").textContent() === "print(1)",
-    "code with a title is not shown as code");
+  check((await last.locator(".md-code-head span").allTextContents()).join() === "python,bash"
+    && (await last.locator(".md-code-pre").allTextContents()).join() === "print(1),pip install anima", "code with a title is not shown as code");
+  const words = await last.locator(".md-body").evaluate((node) => node.innerText);
+  check(words.includes("glob **/*.py or src/**/*.ts") && words.includes("Monday/Tuesday, he/she, yes/no") && words.includes("\n...and then we left.")
+    && words.includes("in the folder first.\nThen start this:"), "asterisks or backticks are read wrongly: " + words);
   check(await last.locator(".md-body a").evaluateAll((links) => links.map((a) => a.href).join()) === "https://example.org/a,https://example.org/b"
     && await last.locator("strong a").count() === 1 && !(await last.textContent()).includes("<https"), "links in brackets or in bold do not work");
   check((await last.textContent()).includes("logs/*old* and src\\*new*"), "asterisks of a path are lost");
@@ -590,6 +636,15 @@ async function checkLivePage(page, base) {
     img.dispatchEvent(new Event("load"));
   });
   check((await place())[1] < 2, "a picture pushes the newest letter out of sight");
+
+  // She has written on in the files since.
+  changed = true;
+  await last.locator("a[download]").evaluate((a) => { a.addEventListener("click", (ev) => ev.preventDefault()); a.click(); });
+  await page.waitForFunction(() => document.getElementById("toast").textContent.includes("has been changed since"), null, { timeout: 3000 })
+    .catch(() => errors.push("a file that cannot be had does not say why"));
+  await last.locator("img").evaluate((img) => { img.src += "?again"; });
+  await page.waitForFunction(() => !document.querySelector("#chat-feed img") && document.querySelector("#chat-feed").textContent.includes("chart.png: The file has been changed"),
+    null, { timeout: 3000 }).catch(() => errors.push("a picture that cannot be had does not say why"));
 
   // One letter is read aloud at a time, and a voice that is missing says why.
   const listen = (text) => page.locator(".msg-row", { hasText: text }).getByRole("button");
@@ -648,6 +703,16 @@ async function checkLivePage(page, base) {
   await news();
   check(!await allow.evaluate((node) => node.isConnected) && (await page.textContent("#cu-banner")).includes("Read the mail"),
     "another request for the computer takes over the pressed button");
+  refuse = true;
+  ask("Read the mail again", 60);  // it has changed once more, and the page does not know yet
+  await page.focus("#btn-cu-allow");
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.getElementById("toast").textContent.includes("no longer waiting"));
+  await news();
+  refuse = false;
+  check(await page.isEnabled("#btn-cu-allow"), "after a refused click nothing can be allowed any more");
+  ask("Read the mail", 60);
+  await news();
   const allowed = page.waitForRequest(base + "/api/computer/allow");
   await page.click("#btn-cu-allow");
   check((await allowed).postData() === JSON.stringify({ minutes: 60, request: { being_id: "primary", reason: "Read the mail", minutes: 60 } }),
@@ -655,6 +720,17 @@ async function checkLivePage(page, base) {
   state.computer_use = { mode: "ask", active: true, granted_to: ["primary"], granted_until: new Date().toISOString() };
   await news();
   check(await page.isVisible("#btn-cu-revoke"), "access to the computer is not shown");
+  // One button denies a request that waits, and otherwise ends all access.
+  for (const pending of [{ being_id: "nora", reason: "Draw a plan", minutes: 10 }, undefined]) {
+    state.computer_use.pending = pending;
+    await news();
+    const sent = page.waitForRequest(base + "/api/computer/revoke");
+    await page.click("#btn-cu-revoke");
+    check((await sent).postData() === JSON.stringify({ request: pending }), "the button of a request does not say which one it denies");
+  }
+  await page.waitForTimeout(300);  // the click has refreshed the page, too
+  state.computer_use.granted_until = new Date().toISOString();
+  await news();
   state.computer_use = { mode: "ask", active: false };
   await page.waitForFunction(() => document.getElementById("cu-banner").hidden, null, { timeout: 4000 }).catch(() => errors.push("access that is over is still shown"));
 
@@ -671,8 +747,24 @@ async function checkLivePage(page, base) {
   await page.setViewportSize({ width: 360, height: 640 });
   await tab("letters");
   check(await page.$eval(".tabs", (tabs) => tabs.offsetHeight) < 50, "the tabs take several rows");
+  changed = false;
+  life.messages.push(letter(66, "being", "Once more", { attachments: [sent("chart.png", "image/png")] }));
+  await news();
+  await page.waitForFunction(() => document.querySelector("#chat-feed img")?.complete);
   check(await page.$eval("#chat-feed img", (img) => img.offsetWidth > 100 && img.getBoundingClientRect().right <= img.closest(".md-body, .msg").getBoundingClientRect().right),
     "a picture is wider than its letter");
+  ask("Open the banking page and fill in the form for the transfer that we have talked about. ".repeat(4), 10);
+  await news();
+  check(await page.$eval("#cu-banner-text", (box) => {
+    const line = parseFloat(getComputedStyle(box).lineHeight), shown = box.clientHeight / line % 1;
+    return box.scrollHeight > box.clientHeight && shown > 0.2 && shown < 0.8;
+  }), "nothing tells that a request goes on below");
+  state.computer_use = { mode: "ask", active: false };
+  life.room_files = [{ path: "letters/2026-12-25-from-the-landlord-about-the-heating.txt", size: 10 }];
+  await news();
+  await tab("room");
+  check(await page.$$eval("#panel-room .section-row .btn", (all) => all.length && all.every((btn) => btn.offsetHeight < 40)), "the word on a button is broken");
+  await tab("letters");
   await page.fill("#chat-input", "/");
   check(await page.$eval("#slash-menu", (menu) => menu.offsetHeight <= innerHeight * 0.25 && menu.scrollHeight >= menu.clientHeight), "the commands cover the letters");
   await page.fill("#chat-input", "");

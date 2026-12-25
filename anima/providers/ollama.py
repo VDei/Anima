@@ -18,6 +18,7 @@ def complete_ollama(
     max_tokens: int = 4096,
     num_ctx: int = 32768,
     temperature: float = 0.75,
+    reasoning_effort: str = "",
     timeout: float = 600.0,
 ) -> Reply:
     url = base_url.rstrip("/") + "/api/chat"
@@ -54,6 +55,10 @@ def complete_ollama(
             "temperature": temperature,
         },
     }
+    if reasoning_effort and "gpt-oss" in model.lower():  # the only one with levels, and it always thinks
+        payload["think"] = {"none": "low", "minimal": "low", "xhigh": "high"}.get(reasoning_effort, reasoning_effort)
+    elif reasoning_effort == "none":
+        payload["think"] = False
     if tools:
         payload["tools"] = [
             {

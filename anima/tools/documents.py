@@ -21,12 +21,13 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import uuid
-import xml.etree.ElementTree as ET
+import xml.parsers.expat
 import zipfile
 import zlib
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from .web import visible_text
@@ -35,7 +36,9 @@ MAX_DOC_BYTES = 20 * 1024 * 1024
 MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024
 MAX_UNCOMPRESSED_ZIP_BYTES = 20 * 1024 * 1024
 MAX_ZIP_ENTRIES = 500
+MAX_XML_DEPTH = 10_000
 MAX_PDF_STREAM_BYTES = 5 * 1024 * 1024
+MAX_PDF_UNPACKED_BYTES = 20 * 1024 * 1024  # of all streams together, without the pictures
 MAX_STATIC_IMAGE_BYTES = 8 * 1024 * 1024
 DEFAULT_MAX_EXTRACT_CHARS = 120_000
 
@@ -120,6 +123,12 @@ def write_private_bytes(path: Path, data: bytes, *, exclusive: bool = False) -> 
         os.chmod(path, 0o600)
     except OSError:
         pass
+
+
+def media_file(home: Path, saved: str) -> Path:
+    """A picture of a letter, by the path that the letter has. The folder of the home may have been moved since then."""
+    here = home / "media" / PureWindowsPath(saved).name  # which knows both kinds of slashes
+    return here if here.is_file() else Path(saved)
 
 
 def validate_static_image_bytes(raw: bytes, *, max_bytes: int = MAX_STATIC_IMAGE_BYTES) -> tuple[bool, str, str, str]:
@@ -439,8 +448,10 @@ def _decode_pdf_hex(hex_bytes: bytes) -> str:
 
 def _extract_pdf_text_from_content_stream(stream: bytes) -> list[str]:
     pieces: list[str] = []
-    # Match BT ... ET text blocks
-    for block in re.findall(rb"BT\b(.*?)\bET", stream, flags=re.DOTALL):
+    at = 0
+    # Match BT ... ET text blocks. Without an ET ahead there is no further one, so nothing is read twice.
+    while (begin := _PDF_BT_RE.search(stream, at)) and (finish := _PDF_ET_RE.search(stream, begin.end())):
+        block, at = stream[begin.end() : finish.start()], finish.end()
         # Extract literal strings (...) and hex strings <...> followed by Tj / TJ / ' / "
         i = 0
         n = len(block)
@@ -465,6 +476,7 @@ def _extract_pdf_text_from_content_stream(stream: bytes) -> list[str]:
                         line_parts.append(s)
                     i = j
                     continue
+                break  # a string without an end: the rest of the block belongs to it
             elif ch == ord("<") and i + 1 < n and block[i + 1] != ord("<"):
                 end = block.find(b">", i + 1)
                 if end != -1:
@@ -473,6 +485,7 @@ def _extract_pdf_text_from_content_stream(stream: bytes) -> list[str]:
                         line_parts.append(s)
                     i = end + 1
                     continue
+                break
             i += 1
         joined = "".join(line_parts).strip()
         if joined:
@@ -481,21 +494,25 @@ def _extract_pdf_text_from_content_stream(stream: bytes) -> list[str]:
 
 
 _PDF_STREAM_RE = re.compile(rb"stream\r?\n")
+_PDF_IMAGE_RE = re.compile(rb"/Subtype\s*/Image\b")
+_PDF_BT_RE, _PDF_ET_RE = re.compile(rb"BT\b"), re.compile(rb"\bET")
 
 
-def _extract_pdf_stdlib(raw: bytes, *, max_chars: int) -> tuple[str, int | None]:
-    """Best-effort pure-stdlib PDF text extractor (supports uncompressed & FlateDecode streams)."""
+def _extract_pdf_stdlib(raw: bytes, *, max_chars: int) -> tuple[str, int | None, bool]:
+    """Best-effort pure-stdlib PDF text extractor (supports uncompressed & FlateDecode streams). Says, too, if it gave up before the end."""
     page_count = len(re.findall(rb"/Type\s*/Page\b(?!s)", raw)) or None
     collected: list[str] = []
     total_len = 0
 
-    end = 0
-    while m := _PDF_STREAM_RE.search(raw, end):
+    end, left = 0, MAX_PDF_UNPACKED_BYTES
+    while left > 0 and (m := _PDF_STREAM_RE.search(raw, end)):
         start, stop = m.end(), raw.find(b"\nendstream", m.end())
         if stop < 0:
             break
         end = stop + len(b"\nendstream")
-        header_window = raw[max(0, m.start() - 320) : m.start()]
+        header_window = raw[max(0, m.start() - 320) : m.start()].rpartition(b"obj")[2]  # without the end of the object before
+        if _PDF_IMAGE_RE.search(header_window):
+            continue
         stream_data = raw[start:stop].removesuffix(b"\r")
         if b"/FlateDecode" in header_window:
             try:
@@ -503,6 +520,7 @@ def _extract_pdf_stdlib(raw: bytes, *, max_chars: int) -> tuple[str, int | None]
                 stream_data = decomp.decompress(stream_data, MAX_PDF_STREAM_BYTES)
             except Exception:
                 continue
+        left -= len(stream_data)
         if b"BT" not in stream_data:
             continue
         for piece in _extract_pdf_text_from_content_stream(stream_data):
@@ -516,8 +534,8 @@ def _extract_pdf_stdlib(raw: bytes, *, max_chars: int) -> tuple[str, int | None]
     text = _normalize_whitespace("\n".join(collected))
     # Reject gibberish binary noise (must contain readable letters/digits)
     if text and sum(1 for ch in text if ch.isalnum()) < max(4, len(text) // 20):
-        return "", page_count
-    return text, page_count
+        return "", page_count, left <= 0
+    return text, page_count, left <= 0
 
 
 def _extract_pdf(path: Path, *, max_chars: int) -> dict[str, Any]:
@@ -612,13 +630,16 @@ def _extract_pdf(path: Path, *, max_chars: int) -> dict[str, Any]:
     pdftotext = shutil.which("pdftotext")
     if pdftotext:
         try:
-            proc = subprocess.run(
-                [pdftotext, "-enc", "UTF-8", str(path), "-"],
-                capture_output=True,
-                timeout=20,
-            )
-            if proc.returncode == 0:
-                full = _normalize_whitespace(proc.stdout.decode("utf-8", errors="replace"))
+            with subprocess.Popen([pdftotext, "-enc", "UTF-8", str(path), "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+                too_late = threading.Timer(20, proc.kill)
+                too_late.start()
+                said, more = proc.stdout.read(8 * max_chars), proc.stdout.read(1)
+                if more:  # a small file can hold gigabytes of text
+                    proc.kill()
+                proc.wait()
+                too_late.cancel()
+            if proc.returncode == 0 or more:
+                full = _normalize_whitespace(said.decode("utf-8", errors="replace"))
                 if full:
                     truncated = len(full) > max_chars
                     return {
@@ -636,9 +657,9 @@ def _extract_pdf(path: Path, *, max_chars: int) -> dict[str, Any]:
     # 4. Pure-stdlib fallback
     try:
         raw = path.read_bytes()
-        full, pages_n = _extract_pdf_stdlib(raw, max_chars=max_chars)
+        full, pages_n, partial = _extract_pdf_stdlib(raw, max_chars=max_chars)
         if full:
-            truncated = len(full) > max_chars
+            truncated = partial or len(full) > max_chars
             return {
                 "ok": True,
                 "kind": "pdf",
@@ -672,6 +693,42 @@ def _extract_pdf(path: Path, *, max_chars: int) -> dict[str, Any]:
         }
 
 
+def _read_paragraphs(data: bytes) -> list[str]:
+    """The paragraphs of a document, each of them once, also one inside another, as in a text box or a footnote.
+
+    They are taken while the file is read: as a tree, 20 KB of a zip can need gigabytes.
+    """
+    lines: list[str] = []
+    begun: list[tuple[int, list[str]]] = []  # paragraphs that have not ended: their place in `lines` and their text so far
+    depth = 0
+
+    def begin(tag: str, _attributes: Any) -> None:
+        nonlocal depth
+        depth += 1
+        if depth > MAX_XML_DEPTH:
+            raise ValueError("too many elements inside each other")
+        if tag.rpartition(":")[2] in ("p", "h"):
+            begun.append((len(lines), []))
+            lines.append("")
+
+    def finish(tag: str) -> None:
+        nonlocal depth
+        depth -= 1
+        if tag.rpartition(":")[2] in ("p", "h"):
+            place, text = begun.pop()
+            lines[place] = "".join(text).strip()
+
+    def refuse(*_: Any) -> None:
+        raise ValueError("these documents define no entities")  # a short one can stand for gigabytes
+
+    parser = xml.parsers.expat.ParserCreate()
+    parser.buffer_text = True
+    parser.StartElementHandler, parser.EndElementHandler, parser.EntityDeclHandler = begin, finish, refuse
+    parser.CharacterDataHandler = lambda text: begun[-1][1].append(text) if begun else None
+    parser.Parse(data, True)
+    return [line for line in lines if line]
+
+
 def _extract_zip_xml_doc(path: Path, kind: str, member: str, *, max_chars: int) -> dict[str, Any]:
     try:
         with zipfile.ZipFile(str(path), "r") as zf:
@@ -683,16 +740,11 @@ def _extract_zip_xml_doc(path: Path, kind: str, member: str, *, max_chars: int) 
                 return {"ok": False, "kind": kind, "text": "", "pages": None, "truncated": False, "extractor": "stdlib-zip", "note": "Archive exceeds uncompressed size limit."}
             if member not in zf.namelist():
                 return {"ok": False, "kind": kind, "text": "", "pages": None, "truncated": False, "extractor": "stdlib-zip", "note": f"Missing {member} in {kind} archive."}
-            xml_bytes = zf.read(member)
-        root = ET.fromstring(xml_bytes)
-        paragraphs: list[str] = []
-        for elem in root.iter():
-            tag = elem.tag.rsplit("}", 1)[-1]
-            if tag in ("p", "h"):
-                line = "".join(t for t in elem.itertext()).strip()
-                if line:
-                    paragraphs.append(line)
-        full = _normalize_whitespace("\n".join(paragraphs))
+            if zf.getinfo(member).compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):  # the others are unpacked as a whole
+                return {"ok": False, "kind": kind, "text": "", "pages": None, "truncated": False, "extractor": "stdlib-zip", "note": f"{member} is packed in a way that a {kind} does not use."}
+            with zf.open(member) as stream:  # the sizes above are only what the file says of itself
+                data = stream.read(MAX_UNCOMPRESSED_ZIP_BYTES)
+        full = _normalize_whitespace("\n".join(_read_paragraphs(data)))
         if not full:
             return {"ok": False, "kind": kind, "text": "", "pages": None, "truncated": False, "extractor": "stdlib-zip", "note": "Document contained no extractable text."}
         return {

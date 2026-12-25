@@ -8,17 +8,24 @@ mixed-language conversations with zero external dependencies).
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
+import sqlite3
+import time
+import unicodedata
 from collections import Counter
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Any
 
 from ..store import Store, utc_now
 from .embeddings import EmbeddingClient, dense_cosine
 
+log = logging.getLogger("anima.memory")
+
 _WORD_RE = re.compile(r"[^\W_]{2,}", re.UNICODE)
-_WIKILINK_RE = re.compile(r"\[\[([^\]|]+?)(?:\|[^\]]+?)?\]\]")
+_WIKILINK_RE = re.compile(r"\[\[([^\[\]|]+)(?:\|[^\[\]]+)?\]\]")
 _FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 
@@ -99,19 +106,170 @@ def _cosine(a: Counter[str], b: Counter[str]) -> float:
     return dot / (norm_a * norm_b)
 
 
-def _fts_query(query: str) -> str:
-    words = _WORD_RE.findall(query.lower())
-    if not words:
-        return ""
-    # Prefix-match each token with OR so partial inflections still match in FTS5
-    unique = list(dict.fromkeys(words[:12]))
-    return " OR ".join(f'"{w}"*' for w in unique)
+# Words that say nothing about what a text is about: English, Ukrainian and Russian ones.
+FILLERS = frozenset("""
+a about after again all also always am an and another answer answered answers any anything are as asked at away be because been before being between but by
+came can come could did do does doing don done during each even ever every everything find first for from get give go goes going good got great had has have
+he hello her here hey hi him his how however if in into is it its just keep know last let like little long look made make many maybe me might more morning
+most much must my need never new next night no not nothing now of off often ok old on once one only or other our out over own perhaps please put read
+reads really remember right said same say see send sending sends sent she should since so some something soon still such take tell than thank thanks that the
+their them then there these they thing things think this those though through time to today together tomorrow too two under until up us use very want was way
+we well went were what when where whether which while who whose why will with without would write writes written wrote yes yesterday yet you your
+або але без би бо був буде будемо будеш буду будь була були було бути вам вас ваш ваша ваше ваші ввечері вже ви від відповідь відповім відповіси відповісти
+він вона вони воно все всі всього всю вся вчора га да давай де день дещо для до добре добрий доброго довгий дуже думаєш думаю дякую є ж жодного з за завжди
+завтра зараз звідки зі знаєш знаю знову із її їй їм їх й його йому йти каже кажи кого когось коли кому краще кращий ласка ледве лише мабуть мав має маємо маєш
+маю мене мені ми міг мій могла моє моєї може можемо можеш можна можу мої мою моя на навіть над надіслав надіслала надіслати надішли надішлю нам написав
+написала написати напиши нас наш наша наше наші не нема ні ніж ніколи ніч нічого нова нове новий новим нових нові новій нову о об один одна одне ось от пам
+перед під після по подивись поки потім потрібно почекай при привіт про просто прочитав прочитай прочитала прочитати раз разом ранку саме свій свого своє свої
+свою своя себе скажи сказав сказала скільки собі стара старе старий старі сьогодні сюди та так така таке такий також там твій твого твоє твої твоя те тебе
+тепер ти тим тих тільки то тобі того тоді тож той тому треба трохи тут у усе усі учора хай хіба хоч хочеш хочу хто хтось це цей цим цих ці цього цьому цю ця
+час чи чого чому ще що щоб щось я як яка яке який якийсь яким які якого якої якщо ятаєш
+без был была были было быть вас ваш вот время все всё вчера где даже для если есть еще ещё завтра здесь или их как какая какие какой когда которая которые
+который кто меня мне может можешь можно мой моя надо написал написала напиши нас наш него нет новая новое новую новые новый нужно она они оно ответ ответить
+ответь отправь очень пожалуйста помнишь после потом почему привет прислал прислала прочитай себя сегодня сейчас скажи снова спасибо старая старое старую
+старые старый так также там тебе тебя теперь тоже только тут хорошо хочу чего чем что чтобы эти это этого этой этом этот эту
+""".split())
+# Those of them that somebody may ask for in another form. The others only look like forms of something: not and notes, від and вода.
+_NOUNS = frozenset("answer answers morning night thing things time way відповідь день ніч раз ранку час ответ".split())
+_TOKEN_RE = re.compile(r"(?:[^\W_\u02bc][\u0300-\u036f]*){2,}")  # with stress marks, and not with the apostrophe that counts as a letter
+_MARKS_RE = re.compile(r"[\u0300-\u036f]")
+_LATIN = {n: unicodedata.normalize("NFD", chr(n))[0] for n in (*range(0xC0, 0x250), *range(0x1E00, 0x1F00))}
+# A Ukrainian or Russian ending: a vowel or two and what may follow them.
+_ENDING_RE = re.compile(r"(?:[оуюіїеє]в)?[ьаеєиіїоуюяыэё]{1,2}(?:[ймхвшлт]|ть|м[иоуа]|го|т[ие]|л[аио]|ві)?(?:с[ья])?|й")
+# English endings, with what the word may have in their place: cities and city, moving and move.
+_ENGLISH_ENDINGS = {"s": ("",), "es": ("",), "ies": ("y",), "ed": ("", "e"), "ied": ("y",), "ing": ("", "e"), "ings": ("", "e"),
+                    "en": ("", "e"), "ren": ("",), "ly": ("",)}
+_CYRILLIC_CONSONANTS = "бвгґджзйклмнпрстфхцчшщ"
+
+
+def _plain(text: str) -> str:
+    """The text as the FTS5 indexes see it: in lower case, Latin letters without accents. Every letter keeps its place."""
+    return text.translate(_LATIN).lower()
+
+
+@lru_cache(maxsize=8192)
+def word_stems(word: str) -> frozenset[str]:
+    """What is left of a word without each ending that it may have. Two words that share one of these are forms of the same word."""
+    stems = set()
+    for end in range(2 if len(word) < 5 and word[0] > "z" else 3, len(word) + 1):
+        stem, ending = word[:end], word[end:]
+        last_vowel = end > 4 and len(ending) == 1 and ending in "aeiouy"  # of a longer word: faktura and faktury
+        if ending and not last_vowel and ending not in _ENGLISH_ENDINGS and not _ENDING_RE.fullmatch(ending):
+            continue
+        instead = _ENGLISH_ENDINGS.get(ending, ("",))
+        if stem[-1] == stem[-2] and (stem[-1] in "bdgmnpt" + _CYRILLIC_CONSONANTS or end > 5 and stem[-1].isalpha()):
+            stem = stem[:-1]  # running, ніччю
+            instead = instead if ending == "en" else ("",)  # written, but not planning and plane
+        if len(stem) > 2 and stem[-1] in _CYRILLIC_CONSONANTS and stem[-2] in "іїоеє":
+            stem = stem[:-2] + stem[-1]  # кіт and кота, Київ and Києва, ранок and ранку
+        stems.update(stem + more for more in instead)
+    return frozenset(stems or {word})
+
+
+def question_words(text: str) -> list[str]:
+    """The different words of a text, as the indexes know them."""
+    return list(dict.fromkeys(_MARKS_RE.sub("", token) for token in _TOKEN_RE.findall(_plain(text))))
+
+
+class Question:
+    """What a text is about: its words without the fillers, to be found in any form in another text."""
+
+    def __init__(self, text: str) -> None:
+        words = question_words(text)[:40]
+        self.words: list[str] = []
+        self._word_of: dict[str, str] = {}
+        for word in sorted([w for w in words if w not in FILLERS] or words, key=len, reverse=True):
+            if len(self.words) < 12 and not self.word_for(word):
+                self.words.append(word)
+                self._word_of.update(dict.fromkeys(word_stems(word), word))
+
+    def word_for(self, token: str) -> str | None:
+        """The word of the question of which this is a form, or which it begins with."""
+        if token in FILLERS and token not in _NOUNS and token not in self.words:
+            return None
+        for stem in sorted(word_stems(token), key=len, reverse=True):
+            if stem in self._word_of:
+                return self._word_of[stem]
+        return next((word for word in self.words if len(word) > 3 and token.startswith(word)), None)
+
+    @staticmethod
+    def beginnings(word: str) -> set[str]:
+        """The letters with which the forms of a word begin."""
+        starts = set()
+        for stem in word_stems(word):
+            starts.add(stem[:-1] if len(stem) > 3 and stem[-1] in "ey" else stem)
+            if stem[-1] in _CYRILLIC_CONSONANTS:
+                starts.update(stem[:-1] + vowel + stem[-1] for vowel in "іїоеє")
+        return {start for start in starts if not any(start != other and start.startswith(other) for other in starts)}
+
+    def answer(self, text: str) -> tuple[float, int]:
+        """How much of the question a text covers, from 0 to 1, and the place where most of its words stand together."""
+        initials = {word[0] for word in self.words}
+        found = [(m.start(), word, 1.0 if token == word else 0.9) for m in _TOKEN_RE.finditer(_plain(text))
+                 if m.group()[0] in initials and (word := self.word_for(token := _MARKS_RE.sub("", m.group())))]
+
+        def share(places: list[tuple[int, str, float]]) -> float:
+            best: dict[str, float] = {}
+            for _, word, like in places:
+                best[word] = max(like, best.get(word, 0.0))
+            return sum(best.values()) / len(self.words)
+
+        near, at = 0.0, 0
+        for n, (first, _, _) in enumerate(found):
+            here = share([place for place in found[n:n + 30] if place[0] < first + 80])
+            if here >= near:  # the last of several, which is the newest in a diary
+                near, at = here, first
+        return (0.6 * share(found) + 0.4 * near, at) if found else (0.0, 0)
+
+
+def cut_out(text: str, start: int, end: int) -> str:
+    """A part of a text. If it lies within the words of somebody else, it keeps the marks around them."""
+    opened = ""
+    before = ""
+    for tag in re.finditer(r"<(/?)(untrusted_[a-z_]+)[^<>]*>", text[:end]):
+        opened = "" if tag[1] else tag[0]
+        if tag.start() < start:
+            before = opened
+    part = text[start:end].strip()
+    if before:
+        part = f"{before}\n{part}"
+    if opened:
+        part += f"\n</{opened[1:].split()[0].rstrip('>')}>"
+    return f"{'… ' if start else ''}{part}{' …' if end < len(text) else ''}"
+
+
+def excerpt(text: str, at: int, size: int) -> str:
+    """The part of a long text around a place."""
+    if len(text) <= size:
+        return text
+    start = max(0, min(at - size // 4, len(text) - size))
+    while 0 < start < at and not text[start - 1].isspace():
+        start += 1
+    return cut_out(text, start, min(len(text), start + size))
+
+
+WORDS_WEIGHT = 0.65  # the score of a text in which all words of a question stand
+_LETTER_COLUMNS = "m.id, m.sender_type, m.sender_id, m.recipient_type, m.recipient_id, m.content, m.created_at, b.name AS other"
+# What she has written, or has read. A peer can have the name of a resident, so the types count as well.
+_LETTER_OF_HERS = (
+    "LEFT JOIN beings b ON b.id = CASE WHEN m.sender_type = 'being' AND m.sender_id = ? THEN m.recipient_id ELSE m.sender_id END "
+    "WHERE ((m.sender_type = 'being' AND m.sender_id = ?) OR (m.recipient_type = 'being' AND m.recipient_id = ? AND m.read_at IS NOT NULL))"
+)
+
+
+def _who(letter: dict[str, Any], being_id: str) -> str:
+    hers = letter["sender_type"] == "being" and letter["sender_id"] == being_id
+    kind, name = (letter["recipient_type"], letter["recipient_id"]) if hers else (letter["sender_type"], letter["sender_id"])
+    other = {"creator": "your creator", "peer": f"{name} in another home"}.get(kind) or letter["other"] or name
+    return f"you to {other}" if hers else f"{other} to you"
 
 
 class MemoryEngine:
     def __init__(self, store: Store, embeddings: EmbeddingClient | None = None) -> None:
         self.store = store
         self.embeddings = embeddings
+        # The embedding model for which catch_up() gives older memories a vector, the last one that it has tried, and when it goes on.
+        self._vectors = ("", 0, 0.0)
 
     def add_memory(
         self,
@@ -214,6 +372,70 @@ class MemoryEngine:
             cur_id = int(nxt)
         return latest
 
+    def index_letters(self, count: int = 2000) -> bool:
+        """Add letters from before there was an index for them, the newest first. False if none is left."""
+        if not self.store.kv_get("letters_to_index"):
+            return False
+        with self.store.tx() as c:
+            last = int(self.store.kv_get("letters_to_index"))  # another process may have been faster
+            c.execute("INSERT INTO messages_fts(rowid, content) SELECT id, content FROM messages WHERE id > ? AND id <= ? ORDER BY id",
+                      (last - count, last))
+            self.store.kv_set("letters_to_index", max(0, last - count))
+        return last > count
+
+    def catch_up(self, *, seconds: float = 1.0) -> None:
+        """One small step for letters from before there was an index, and for memories from before the embedding model was chosen."""
+        self.index_letters()
+        if not (self.embeddings and self.embeddings.enabled):
+            return
+        model, last, not_before = self._vectors
+        if model != self.embeddings.model_spec:
+            model, last, not_before = self.embeddings.model_spec, 2**63 - 1, 0.0
+        until = time.monotonic() + seconds
+        while not_before <= time.monotonic() < until:
+            row = self.store.query_one(
+                "SELECT m.id, m.content FROM memories m LEFT JOIN memory_signs s ON s.memory_id = m.id AND s.model = ? "
+                "WHERE s.memory_id IS NULL AND m.id < ? ORDER BY m.id DESC LIMIT 1", (model, last),
+            )
+            if row is None:  # look again later, for those that failed and for new ones that the server has missed
+                last, not_before = 2**63 - 1, time.monotonic() + 3600
+            else:
+                last = row["id"]
+                if not self.embeddings.index_memory(last, row["content"]):  # the server is away, or it refuses this text
+                    not_before = time.monotonic() + 600
+        self._vectors = (model, last, not_before)
+
+    def _candidates(
+        self, index: str, question: Question, select: str, params: tuple[Any, ...], *, most: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Texts with all words of a question in any form, then those without its shortest ones, and the best with any of them.
+
+        The order of FTS5 alone would hide a long text behind many short ones that have one of the words.
+        """
+        rows: dict[int, dict[str, Any]] = {}
+
+        def search(match: str, count: int) -> None:
+            newest = f"ORDER BY rank, {index}_fts.rowid DESC LIMIT {count}"
+            for row in self.store.query(f"{select} AND {index}_fts MATCH ? {newest}", (*params, match)):
+                rows.setdefault(row["id"], row)
+
+        try:
+            words = []
+            for word in question.words:
+                forms = {row["term"] for start in question.beginnings(word) for row in self.store.query(
+                    f"SELECT term FROM {index}_words WHERE term >= ? AND term < ?", (start, start + "\U0010ffff"),
+                ) if question.word_for(row["term"]) == word}
+                if forms:  # the word itself is among the shortest
+                    words.append(" OR ".join(f'"{form}"' for form in sorted(forms, key=lambda form: (len(form), form))[:60]))
+            for n in range(len(words), 1, -1):
+                if len(rows) < most:
+                    search(" AND ".join(f"({forms})" for forms in words[:n]), most)
+            if words:
+                search(" OR ".join(words), min(most, 30))
+        except sqlite3.Error as exc:  # a damaged index must not end a waking
+            log.warning("Could not search the index of %s: %s", index, exc)
+        return list(rows.values())
+
     def recall(
         self,
         being_id: str,
@@ -231,31 +453,28 @@ class MemoryEngine:
                 for r in self.recent_memories(being_id, limit=limit)
             ]
 
-        q_vec = _tokenize_hybrid(q)
+        question = Question(q)
+        q_vec = _tokenize_hybrid(" ".join(w for w in _WORD_RE.findall(q.lower()) if w not in FILLERS) or q)
         fts_hits: dict[int, float] = {}
-        ftsq = _fts_query(q)
-        if ftsq:
-            try:
-                for row in self.store.query(
-                    "SELECT m.id, bm25(memories_fts) AS rank "
-                    "FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid "
-                    "WHERE memories_fts MATCH ? AND m.being_id = ? AND m.archived = 0 "
-                    "ORDER BY rank LIMIT 30",
-                    (ftsq, being_id),
-                ):
-                    # bm25 returns negative values (more negative = better)
-                    fts_hits[int(row["id"])] = 1.0 / (1.0 + max(0.0, 10.0 + float(row["rank"])))
-            except Exception:
-                pass
+        for row in self._candidates(
+            "memories", question,
+            "SELECT m.id, bm25(memories_fts) AS rank FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid "
+            "WHERE m.being_id = ? AND m.archived = 0", (being_id,),
+        ):
+            # bm25 returns negative values (more negative = better)
+            fts_hits[int(row["id"])] = 1.0 / (1.0 + max(0.0, 10.0 + float(row["rank"])))
 
-        # Pull candidate pool: recent 250 active memories + any FTS hits
+        q_dense = self.embeddings.embed(q) if (self.embeddings and self.embeddings.enabled) else None
+        near = self.embeddings.nearest(being_id, q_dense) if q_dense else []
+
+        # Pull candidate pool: recent 250 active memories + any FTS hits + those of a similar meaning
         pool = self.store.query(
             "SELECT id, kind, content, importance, tags, created_at, last_accessed, access_count, superseded_by "
             "FROM memories WHERE being_id = ? AND archived = 0 ORDER BY id DESC LIMIT 250",
             (being_id,),
         )
         seen_ids = {int(r["id"]) for r in pool}
-        missing = [mid for mid in fts_hits if mid not in seen_ids]
+        missing = [mid for mid in dict.fromkeys([*fts_hits, *near]) if mid not in seen_ids]
         if missing:
             placeholders = ",".join("?" for _ in missing)
             pool.extend(self.store.query(
@@ -264,7 +483,6 @@ class MemoryEngine:
                 (being_id, *missing),
             ))
 
-        q_dense = self.embeddings.embed(q) if (self.embeddings and self.embeddings.enabled) else None
         dense_map = self.embeddings.load_vectors([int(r["id"]) for r in pool]) if q_dense else {}
 
         results: list[dict[str, Any]] = []
@@ -288,6 +506,8 @@ class MemoryEngine:
                 row.get("created_at"), row.get("last_accessed"), acc_count, int(row["importance"]), now_utc=now_utc
             )
             score = base_score * decay
+            if fts_score:  # the words of the question count in a text of any length and age
+                score = max(score, WORDS_WEIGHT * question.answer(f"{row['content']} {row['tags']}")[0] + imp_boost * decay)
             if score > 0.06:
                 sup_by = row.get("superseded_by")
                 if sup_by:
@@ -344,35 +564,43 @@ class MemoryEngine:
                 mem_result_by_id[lid] = corr_entry
 
         # Also check notes + 1-hop [[wikilink]] graph expansion
-        all_notes = self.store.query(
+        with_words = {n["id"]: n for n in self._candidates(
+            "notes", question,
+            "SELECT n.id, n.title, n.content, n.updated_at FROM notes_fts JOIN notes n ON n.id = notes_fts.rowid WHERE n.being_id = ?",
+            (being_id,), most=40,
+        )}
+        latest = self.store.query(
             "SELECT id, title, content, updated_at FROM notes WHERE being_id = ? ORDER BY updated_at DESC LIMIT 80",
             (being_id,),
         )
-        notes_by_title = {str(n["title"]).strip().lower(): n for n in all_notes}
         note_result_ids: set[int] = set()
         strong_note_hits: list[tuple[dict[str, Any], float]] = []
-        for nrow in all_notes:
+        for nrow in {**with_words, **{n["id"]: n for n in latest}}.values():
             sim = _cosine(q_vec, _tokenize_hybrid(f"{nrow['title']} {nrow['content'][:2000]}"))
-            if sim > 0.08:
-                snippet = nrow["content"][:400] + ("..." if len(nrow["content"]) > 400 else "")
-                nscore = round(sim * 0.85, 4)
+            by_words, at = self._by_words(question, nrow["title"], nrow["content"]) if nrow["id"] in with_words else (0.0, 0)
+            nscore = max(sim * 0.85, by_words)
+            if nscore > 0.07:
                 results.append({
                     "source": "note",
                     "id": int(nrow["id"]),
                     "title": nrow["title"],
-                    "text": f"[{nrow['title']}] {snippet}",
+                    "text": f"[{nrow['title']}] {excerpt(nrow['content'], at, 400)}",
                     "created_at": nrow["updated_at"],
-                    "score": nscore,
+                    "score": round(nscore, 4),
                 })
                 note_result_ids.add(int(nrow["id"]))
-                if sim > 0.14:
+                if nscore > 0.12:
                     strong_note_hits.append((nrow, nscore))
 
+        strong_note_hits.sort(key=lambda hit: hit[1], reverse=True)
+        ids_by_title = {str(n["title"]).strip().lower(): n["id"] for n in self.store.query(
+            "SELECT id, title FROM notes WHERE being_id = ?", (being_id,))} if strong_note_hits else {}
         for parent_note, parent_score in strong_note_hits[:3]:
             for target in extract_wikilinks(str(parent_note.get("content") or ""))[:4]:
-                linked = notes_by_title.get(target.lower())
-                if linked is None or int(linked["id"]) in note_result_ids:
+                linked_id = ids_by_title.get(target.lower())
+                if linked_id is None or linked_id in note_result_ids:
                     continue
+                linked = self.store.query_one("SELECT id, title, content, updated_at FROM notes WHERE id = ?", (linked_id,))
                 snippet = linked["content"][:360] + ("..." if len(linked["content"]) > 360 else "")
                 results.append({
                     "source": "note",
@@ -386,18 +614,22 @@ class MemoryEngine:
 
         # Also check positions
         for prow in self.store.query(
-            "SELECT id, topic, stance, reasoning, confidence, updated_at FROM positions WHERE being_id = ?",
+            "SELECT id, topic, stance, reasoning, confidence, counterargument, updated_at FROM positions WHERE being_id = ?",
             (being_id,),
         ):
-            sim = _cosine(q_vec, _tokenize_hybrid(f"{prow['topic']} {prow['stance']} {prow['reasoning']}"))
-            if sim > 0.08:
+            body = f"{prow['stance']} — {prow['reasoning']}"
+            if prow["counterargument"]:
+                body += f" | Strongest counterargument: {prow['counterargument']}"
+            sim = _cosine(q_vec, _tokenize_hybrid(f"{prow['topic']} {body}"))
+            pscore = max(sim * 0.9, self._by_words(question, prow["topic"], body)[0])
+            if pscore > 0.07:
                 results.append({
                     "source": "position",
                     "id": int(prow["id"]),
                     "topic": prow["topic"],
-                    "text": f"Position on '{prow['topic']}' (confidence {prow['confidence']:.2f}): {prow['stance']} — {prow['reasoning']}",
+                    "text": f"Position on '{prow['topic']}' (confidence {prow['confidence']:.2f}): {body}",
                     "created_at": prow["updated_at"],
-                    "score": round(sim * 0.9, 4),
+                    "score": round(pscore, 4),
                 })
 
         # Also check Living Mental Models (full untruncated summary + caveat)
@@ -407,7 +639,8 @@ class MemoryEngine:
         ):
             caveat_txt = (mrow.get("caveat") or "").strip()
             sim = _cosine(q_vec, _tokenize_hybrid(f"{mrow['subject']} {mrow['summary']} {caveat_txt}"))
-            if sim > 0.08:
+            mscore = max(sim * 0.92, self._by_words(question, mrow["subject"], f"{mrow['summary']} {caveat_txt}")[0])
+            if mscore > 0.07:
                 full_txt = (
                     f"Mental model '{mrow['subject']}' (confidence {float(mrow['confidence']):.0%}, "
                     f"refined {mrow['evidence_count']}x): {mrow['summary']}"
@@ -420,7 +653,7 @@ class MemoryEngine:
                     "subject": mrow["subject"],
                     "text": full_txt,
                     "created_at": mrow["updated_at"],
-                    "score": round(sim * 0.92, 4),
+                    "score": round(mscore, 4),
                 })
 
         results.sort(key=lambda item: item["score"], reverse=True)
@@ -437,6 +670,42 @@ class MemoryEngine:
                         (now, mid),
                     )
         return top
+
+    @staticmethod
+    def _by_words(question: Question, title: str, text: str) -> tuple[float, int]:
+        """A score for a text of any length that has the words of a question, a better one if its title has them. And where they stand."""
+        whole, at = question.answer(f"{title} {text}")
+        return WORDS_WEIGHT * whole + 0.2 * question.answer(title)[0], max(0, at - len(title) - 1)
+
+    def letters(self, being_id: str, query: str, *, limit: int = 3) -> list[dict[str, Any]]:
+        """The letters that answer a question best, among all that she has written or read, whoever the other one is."""
+        while self.index_letters():
+            pass
+        question = Question(query)
+        hits = []
+        for m in self._candidates(
+            "messages", question,
+            f"SELECT {_LETTER_COLUMNS} FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid {_LETTER_OF_HERS}", (being_id,) * 3,
+        ):
+            worth, at = question.answer(m["content"])
+            ends = re.search(r"[.!?\n]", m["content"][at:])
+            asks = bool(ends) and ends[0] == "?"
+            if worth >= 0.3:
+                hits.append((round(worth, 1), not asks, m["id"], m, at))
+        different: dict[str, tuple[float, dict[str, Any], int]] = {}
+        # Among equals an answer helps more than a letter that asks the same, and the newest most.
+        for worth, _, _, m, at in sorted(hits, key=lambda hit: hit[:3], reverse=True):
+            different.setdefault(m["content"], (worth, m, at))
+        return [{
+            "source": "message", "id": m["id"], "created_at": m["created_at"], "score": round(WORDS_WEIGHT * worth, 4),
+            "text": f"{_who(m, being_id)}: {excerpt(m['content'], at, 1200)}"
+                    + (f" (`recall(query='message #{m['id']}')` shows all of it)" if len(m["content"]) > 1200 else ""),
+        } for worth, m, at in list(different.values())[:limit]]
+
+    def letter(self, being_id: str, message_id: int) -> dict[str, Any] | None:
+        """One of her own letters by its number."""
+        m = self.store.query_one(f"SELECT {_LETTER_COLUMNS} FROM messages m {_LETTER_OF_HERS} AND m.id = ?", (being_id, being_id, being_id, message_id))
+        return m and dict(m, who=_who(m, being_id))
 
     def associate(self, being_id: str, cues: list[str], *, limit: int = 3) -> list[dict[str, Any]]:
         """Silently surface a few active associative memories triggered by incoming messages or intentions."""

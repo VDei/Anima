@@ -12,6 +12,15 @@ from pathlib import Path
 from typing import Any
 
 from ..store import Store
+from ..tools.documents import write_private_bytes
+
+
+def only_for_the_owner(folder: Path) -> None:
+    """Close a folder with letters, or with what was learned from them, to other users of the computer."""
+    try:
+        folder.chmod(0o700)
+    except OSError:  # it does not exist, or belongs to somebody else
+        pass
 
 
 def export_lora_dataset(store: Store, being_id: str, exports_dir: Path) -> dict[str, Any]:
@@ -31,8 +40,8 @@ def export_lora_dataset(store: Store, being_id: str, exports_dir: Path) -> dict[
 
     # 1. Creator <-> Being dialogue pairs
     msgs = store.query(
-        "SELECT sender_type, sender_id, recipient_type, recipient_id, content, created_at "
-        "FROM messages WHERE (sender_id = ? OR recipient_id = ?) ORDER BY id ASC",
+        "SELECT sender_type, sender_id, recipient_type, recipient_id, content, created_at FROM messages "
+        "WHERE (sender_type = 'being' AND sender_id = ?) OR (recipient_type = 'being' AND recipient_id = ?) ORDER BY id ASC",
         (being_id, being_id),
     )
     waiting: dict[str, list[str]] = {}  # by the one who has written, as she may ask somebody else before she answers
@@ -91,7 +100,8 @@ def export_lora_dataset(store: Store, being_id: str, exports_dir: Path) -> dict[
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     out_dir = exports_dir / f"lora-{being_id}-{stamp}"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    only_for_the_owner(exports_dir)
 
     # Split 90/10 train/valid (keep at least 1 in train)
     split_idx = max(1, int(len(samples) * 0.9)) if len(samples) > 1 else len(samples)
@@ -101,14 +111,8 @@ def export_lora_dataset(store: Store, being_id: str, exports_dir: Path) -> dict[
     train_path = out_dir / "train.jsonl"
     valid_path = out_dir / "valid.jsonl"
 
-    train_path.write_text(
-        "\n".join(json.dumps(s, ensure_ascii=False) for s in train_samples) + ("\n" if train_samples else ""),
-        encoding="utf-8",
-    )
-    valid_path.write_text(
-        "\n".join(json.dumps(s, ensure_ascii=False) for s in valid_samples) + ("\n" if valid_samples else ""),
-        encoding="utf-8",
-    )
+    for path, part in ((train_path, train_samples), (valid_path, valid_samples)):
+        write_private_bytes(path, "".join(json.dumps(s, ensure_ascii=False) + "\n" for s in part).encode("utf-8"))
 
     readme = (
         f"# Personal LoRA Dataset for {name} ({being_id})\n\n"
@@ -163,6 +167,7 @@ def run_lora_training(
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     adapter_out = adapters_dir / being_id / stamp
     adapter_out.mkdir(parents=True, exist_ok=True)
+    only_for_the_owner(adapters_dir)
 
     cmd = [
         sys.executable, "-m", "mlx_lm", "lora",

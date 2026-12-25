@@ -78,7 +78,7 @@ Install the one matching your host:
     ```bash
     anima computer mode off
     ```
-- **Semantic Vector Embeddings (optional):** set `embedding_model` in Settings or `config.json` to `ollama:nomic-embed-text` (local, free) or `gemini:text-embedding-004` (cloud) to blend dense semantic recall with FTS5 + trigram matching.
+- **Semantic Vector Embeddings (optional):** set `embedding_model` in Settings or `config.json` to `ollama:nomic-embed-text` (local, free) or `gemini:text-embedding-004` (cloud) to blend dense semantic recall with FTS5 + trigram matching. Memories from before follow in the background, some at each heartbeat. A cloud model receives all of them.
 
 ---
 
@@ -98,6 +98,8 @@ On Linux this is a service of your own user, so `systemctl --user` needs a login
 ```bash
 sudo loginctl enable-linger anima   # the user that runs Anima
 ```
+
+Most servers run in UTC. The daily briefing, the quiet hours and the times that she reads follow the clock of the server until you set **Settings → Timezone (IANA)**, for example `Europe/Kyiv`.
 
 ---
 
@@ -375,7 +377,7 @@ launchctl load -w ~/Library/LaunchAgents/com.anima.home.plist
   export PATH="/home/anima/Anima/.venv/bin:$PATH"
   ```
 - **Server Mode:**
-  - On a **dedicated VPS / Mac mini**: leave `server_mode` **ON** (the default) so the being can manage dependencies (`run_shell`) and evolve her own code safely (`self_code` with automatic `py_compile` + `pytest` rollback).
+  - On a **dedicated VPS / Mac mini**: leave `server_mode` **ON** (the default) so the being can manage dependencies (`run_shell`) and evolve her own code safely (`self_code` with automatic `py_compile`, trial start + `pytest` rollback).
   - On a **personal workstation**: run `anima server-mode off`.
 - **No public Web UI port:** Anima binds strictly to `127.0.0.1:8420` and never needs inbound public ports (Telegram uses outbound long-polling).
 

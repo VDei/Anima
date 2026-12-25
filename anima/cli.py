@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import sqlite3
 import sys
 import time
 from typing import Sequence
@@ -13,12 +14,20 @@ from .channels.telegram import TelegramBridge
 from .config import Config
 from .core.world import World
 from .providers.base import ProviderError
+from .store import damage_in
 from .web.server import run_ui
 
 
 def _world(args: argparse.Namespace) -> World:
     cfg = Config.load(args.home)
     return World(cfg)
+
+
+def _resident_id(w: World, ref: str) -> str:
+    being = w.get_being(ref)
+    if not being:
+        raise ValueError("Unknown or ambiguous resident. Use the resident ID.")
+    return being["id"]
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -131,7 +140,7 @@ def cmd_model(args: argparse.Namespace) -> int:
                     f"  fallback:   {b.get('fallback_model') or '(none)'}"
                 )
             return 0
-        res = w.set_model(args.spec, being_id=None if args.all else args.being, role=args.role)
+        res = w.set_model(args.spec, being_id=None if args.all else _resident_id(w, args.being), role=args.role)
         label = res["model"] or "(cleared)"
         print(f"Set {res['role']} model to `{label}` for: {', '.join(res['updated_beings'])}")
         return 0
@@ -186,7 +195,7 @@ def cmd_wake(args: argparse.Namespace) -> int:
     w = _world(args)
     try:
         w.ensure_initialized()
-        res = w.wake_being(args.being, "manual")
+        res = w.wake_being(_resident_id(w, args.being), "manual")
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res.get("ok") else 1
     finally:
@@ -197,7 +206,7 @@ def cmd_dream(args: argparse.Namespace) -> int:
     w = _world(args)
     try:
         w.ensure_initialized()
-        res = w.dream_being(args.being)
+        res = w.dream_being(_resident_id(w, args.being))
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
     finally:
@@ -226,8 +235,11 @@ def cmd_lint(args: argparse.Namespace) -> int:
 def cmd_journal(args: argparse.Namespace) -> int:
     w = _world(args)
     try:
-        ov = w.being_overview(args.being)
-        for ep in ov["episodes"][:args.limit]:
+        episodes = w.store.query(
+            "SELECT id, trigger, status, started_at, model, steps, summary, mood FROM episodes WHERE being_id = ? ORDER BY id DESC LIMIT ?",
+            (_resident_id(w, args.being), args.limit),
+        )
+        for ep in episodes:
             print(f"#{ep['id']} [{ep['trigger']}] {ep['status']} ({ep['started_at'][:16]}, {ep['steps']} steps, {ep['model']})")
             if ep.get("summary"):
                 print(f"  Summary: {ep['summary']}")
@@ -257,7 +269,7 @@ def cmd_train_lora(args: argparse.Namespace) -> int:
         if not res.get("ok"):
             print(f"LoRA training did not run: {res.get('error')}", file=sys.stderr)
             return 1
-        print(f"LoRA adapter trained ({res.get('samples')} samples, {res.get('iters')} iters)")
+        print(f"LoRA adapter trained ({res.get('samples')} samples, {max(10, args.iters)} iters)")
         print(f"  Adapter path: {res.get('adapter_path')}")
         return 0
     finally:
@@ -303,11 +315,15 @@ def cmd_computer(args: argparse.Namespace) -> int:
             except ValueError as exc:
                 print(str(exc), file=sys.stderr)
                 return 2
-            print(f"Computer Use granted for {grant['minutes']} minutes (until {grant['until']} UTC).")
+            print(f"Computer Use granted for {grant['minutes']} minutes to {w.names_of([grant['granted_to']])} (until {grant['until']} UTC).")
+            return 0
+        if args.action == "deny":
+            denied = w.computer.deny_access()
+            print(f"Computer Use denied to {w.names_of([denied['being_id']])}." if denied else "Nobody is asking for Computer Use.")
             return 0
         if args.action == "revoke":
-            w.computer.revoke_access()
-            print("Computer Use access revoked.")
+            had = w.computer.revoke_access()
+            print("Computer Use access revoked." if had in ([], [""]) else f"Computer Use access revoked: {w.names_of(had)}.")
             return 0
         if args.action == "mode":
             if args.value not in ("ask", "always", "off"):
@@ -555,7 +571,7 @@ def cmd_release_note(args: argparse.Namespace) -> int:
     try:
         w.ensure_initialized()
         text = " ".join(args.message).strip()
-        key = "release_note:all" if args.being == "all" else f"release_note:{args.being}"
+        key = "release_note:" + ("all" if args.being == "all" else _resident_id(w, args.being))
         w.store.kv_set(key, text)
         if text:
             print(f"Queued release note for `{args.being}` (will appear on next natural wake).")
@@ -567,8 +583,21 @@ def cmd_release_note(args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    w = _world(args)
+    cfg, w = Config.load(args.home), None
     try:
+        try:
+            w = World(cfg)
+            said = w.store.query_one("PRAGMA quick_check(1)")["quick_check"]
+        except sqlite3.OperationalError as exc:  # for example locked, or no rights
+            print(f"[FAIL] Home database {cfg.db_path}: {exc}", file=sys.stderr)
+            return 1
+        except sqlite3.DatabaseError as exc:  # too damaged to be opened
+            said = str(exc)
+        if said != "ok":
+            print(f"[FAIL] Home database {cfg.db_path} is damaged: {' '.join(said.split())}", file=sys.stderr)
+            sound = next((copy for copy in sorted(cfg.backups_dir.glob("anima-*.db"), reverse=True) if not damage_in(copy)), None)
+            print(f"       Newest sound daily copy: {sound or f'none in {cfg.backups_dir}'}", file=sys.stderr)
+            return 1
         being = w.ensure_initialized()
         print(f"[OK] Home database: {w.config.db_path}")
         print(f"[OK] Primary being: {being['name']} ({being['model']})")
@@ -584,7 +613,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     system="Reply with one short sentence confirming you can hear this check.",
                     messages=[{"role": "user", "text": "Ping — are you reachable?"}],
                     tools=[],
-                    max_tokens=128,
+                    max_tokens=1024,  # some think before they answer
                 )
                 print(f"[OK] Live response: {reply.text[:200]}")
             except ProviderError as exc:
@@ -592,7 +621,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 return 1
         return 0
     finally:
-        w.close()
+        if w:
+            w.close()
 
 
 def cmd_skills(args: argparse.Namespace) -> int:
@@ -788,7 +818,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_model = sub.add_parser("model", help="Show or switch language model (primary / background / fallback)")
     s_model.add_argument("spec", nargs="?", help="Model spec (provider:model) or 'off' for background/fallback")
     s_model.add_argument("--role", choices=["primary", "background", "fallback"], default="primary", help="Which model circuit to set")
-    s_model.add_argument("--being", default="primary", help="Target being ID")
+    s_model.add_argument("--being", default="primary", help="Target being ID or name")
     s_model.add_argument("--all", action="store_true", help="Apply to all beings in the home")
     s_model.set_defaults(func=cmd_model)
 
@@ -799,11 +829,11 @@ def build_parser() -> argparse.ArgumentParser:
     s_status.set_defaults(func=cmd_status)
 
     s_wake = sub.add_parser("wake", help="Wake a being immediately")
-    s_wake.add_argument("--being", default="primary", help="Being ID")
+    s_wake.add_argument("--being", default="primary", help="Being ID or name")
     s_wake.set_defaults(func=cmd_wake)
 
     s_dream = sub.add_parser("dream", help="Run sleep consolidation (dreaming) now")
-    s_dream.add_argument("--being", default="primary", help="Being ID")
+    s_dream.add_argument("--being", default="primary", help="Being ID or name")
     s_dream.set_defaults(func=cmd_dream)
 
     s_lint = sub.add_parser("lint", help="Inspect memory & notes graph hygiene (broken links, orphans, duplicates, stale caveats)")
@@ -812,16 +842,16 @@ def build_parser() -> argparse.ArgumentParser:
     s_lint.set_defaults(func=cmd_lint)
 
     s_journal = sub.add_parser("journal", help="Show recent wake episodes")
-    s_journal.add_argument("--being", default="primary", help="Being ID")
+    s_journal.add_argument("--being", default="primary", help="Being ID or name")
     s_journal.add_argument("--limit", type=int, default=10, help="Number of episodes")
     s_journal.set_defaults(func=cmd_journal)
 
     s_lora = sub.add_parser("export-lora", help="Export lived history as a LoRA JSONL dataset (Unsloth / mlx-lm)")
-    s_lora.add_argument("--being", default="primary", help="Being ID")
+    s_lora.add_argument("--being", default="primary", help="Being ID or name")
     s_lora.set_defaults(func=cmd_export_lora)
 
     s_tlora = sub.add_parser("train-lora", help="Export & train a personal LoRA adapter via mlx-lm")
-    s_tlora.add_argument("--being", default="primary", help="Being ID")
+    s_tlora.add_argument("--being", default="primary", help="Being ID or name")
     s_tlora.add_argument("--base-model", help="Base MLX/HF model path (defaults to config.lora_base_model)")
     s_tlora.add_argument("--iters", type=int, default=120, help="Training iterations (default: 120)")
     s_tlora.set_defaults(func=cmd_train_lora)
@@ -833,7 +863,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_svc.set_defaults(func=cmd_service)
 
     s_cu = sub.add_parser("computer", help="Manage Computer Use (GUI screen & input control) permissions and backend")
-    s_cu.add_argument("action", choices=["status", "allow", "revoke", "mode", "backend", "remote"], help="Action")
+    s_cu.add_argument("action", choices=["status", "allow", "deny", "revoke", "mode", "backend", "remote"], help="Action")
     s_cu.add_argument("value", nargs="?", help="Minutes for 'allow', mode, backend ('auto'|'deskdive'|'native'), or remote URL/'off'")
     s_cu.set_defaults(func=cmd_computer)
 
@@ -875,7 +905,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_ws.set_defaults(func=cmd_wait_sleep)
 
     s_rn = sub.add_parser("release-note", help="Leave a factual update note seen once on the next natural waking")
-    s_rn.add_argument("--being", default="all", help="Target being ID or 'all' (default: all)")
+    s_rn.add_argument("--being", default="all", help="Target being ID, name or 'all' (default: all)")
     s_rn.add_argument("message", nargs="*", help="Update note text (omit to clear)")
     s_rn.set_defaults(func=cmd_release_note)
 
@@ -917,4 +947,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except ValueError as exc:
+        # One line is enough for an unknown resident or a model without a name. A damaged file (a kind of ValueError
+        # too) says more with the trace, and so does the log of a service.
+        if type(exc) is not ValueError or args.cmd in ("ui", "run"):
+            raise
+        print(f"anima {args.cmd}: {exc}", file=sys.stderr)
+        return 2

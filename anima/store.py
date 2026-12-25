@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -137,6 +138,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
 CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
     INSERT INTO memories_fts(rowid, content, tags) VALUES (NEW.id, NEW.content, NEW.tags);
 END;
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_words USING fts5vocab(memories_fts, row);
 
 CREATE TABLE IF NOT EXISTS notes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -176,6 +178,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
     content='notes', content_rowid='id',
     tokenize='unicode61 remove_diacritics 2'
 );
+CREATE VIRTUAL TABLE IF NOT EXISTS notes_words USING fts5vocab(notes_fts, row);
 CREATE TRIGGER IF NOT EXISTS notes_ai AFTER INSERT ON notes BEGIN
     INSERT INTO notes_fts(rowid, title, content) VALUES (NEW.id, NEW.title, NEW.content);
 END;
@@ -324,6 +327,11 @@ CREATE TABLE IF NOT EXISTS memory_embeddings (
     vector TEXT NOT NULL,                        -- JSON array of floats
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS memory_signs (
+    memory_id INTEGER PRIMARY KEY REFERENCES memories(id),
+    model TEXT NOT NULL,
+    signs BLOB NOT NULL                          -- one bit for each float of the vector, quick to compare
+);
 
 CREATE TABLE IF NOT EXISTS feeds (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -380,6 +388,7 @@ CREATE TABLE IF NOT EXISTS mental_model_history (
     being_id TEXT NOT NULL,
     subject TEXT NOT NULL,
     summary TEXT NOT NULL,
+    caveat TEXT NOT NULL DEFAULT '',
     confidence REAL NOT NULL,
     saved_at TEXT NOT NULL,
     episode_id INTEGER
@@ -394,10 +403,6 @@ CREATE TRIGGER IF NOT EXISTS mm_hist_no_delete BEFORE DELETE ON mental_model_his
 END;
 CREATE TRIGGER IF NOT EXISTS mm_hist_no_update BEFORE UPDATE ON mental_model_history BEGIN
     SELECT RAISE(ABORT, 'Mental model history is immutable');
-END;
-CREATE TRIGGER IF NOT EXISTS mental_models_au AFTER UPDATE OF summary ON mental_models BEGIN
-    INSERT INTO mental_model_history(model_id, being_id, subject, summary, confidence, saved_at, episode_id)
-    VALUES (OLD.id, OLD.being_id, OLD.subject, OLD.summary, OLD.confidence, OLD.updated_at, OLD.episode_id);
 END;
 
 CREATE TABLE IF NOT EXISTS events (
@@ -554,6 +559,38 @@ def _only_for_the_owner(path: Path) -> None:
                 pass
 
 
+def _remove_unfinished(backups_dir: Path) -> None:
+    """Delete what is left of copies that broke off. Earlier builds gave them the name of a finished one from the start."""
+    for path in sorted(backups_dir.glob("anima-????????-??????*")):  # a copy comes before its own journal
+        try:
+            if path.name.endswith("-journal"):
+                broken = not Path(str(path).removesuffix("-journal")).exists()
+            elif path.suffix == ".part":  # another process may be writing it just now
+                broken = time.time() - path.stat().st_mtime > 600
+            elif path.suffix == ".db":  # SQLite writes the first page last, and then deletes the journal
+                with path.open("rb") as copy:
+                    broken = copy.read(16) != b"SQLite format 3\0" or Path(f"{path}-journal").exists()
+            else:
+                broken = False
+            if broken:
+                path.unlink()
+        except OSError:  # gone meanwhile, or it belongs to somebody else
+            pass
+
+
+def damage_in(copy: Path) -> str:
+    """What SQLite finds wrong with a copy of the database, or "" for a sound one."""
+    try:
+        conn = sqlite3.connect(f"{copy.absolute().as_uri()}?mode=ro&immutable=1", uri=True)
+        try:
+            said = conn.execute("PRAGMA quick_check(1)").fetchone()[0]
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        said = str(exc)
+    return "" if said == "ok" else said
+
+
 class Store:
     """Thread-safe SQLite store with structural self-preservation guarantees."""
 
@@ -621,9 +658,29 @@ class Store:
             mmcols = {row["name"] for row in self.conn.execute("PRAGMA table_info(mental_models)").fetchall()}
             if "caveat" not in mmcols:
                 self.conn.execute("ALTER TABLE mental_models ADD COLUMN caveat TEXT NOT NULL DEFAULT ''")
+            if "caveat" not in {row["name"] for row in self.conn.execute("PRAGMA table_info(mental_model_history)")}:
+                self.conn.execute("ALTER TABLE mental_model_history ADD COLUMN caveat TEXT NOT NULL DEFAULT ''")
+                self.conn.execute("DROP TRIGGER IF EXISTS mental_models_au")  # that of earlier builds left the caveat out
+            self.conn.execute(
+                "CREATE TRIGGER IF NOT EXISTS mental_models_au AFTER UPDATE OF summary, caveat ON mental_models BEGIN "
+                "INSERT INTO mental_model_history(model_id, being_id, subject, summary, caveat, confidence, saved_at, episode_id) "
+                "VALUES (OLD.id, OLD.being_id, OLD.subject, OLD.summary, OLD.caveat, OLD.confidence, OLD.updated_at, OLD.episode_id); END"
+            )
             mem_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(memories)").fetchall()}
             if "superseded_by" not in mem_cols:
                 self.conn.execute("ALTER TABLE memories ADD COLUMN superseded_by INTEGER")
+            if not self.conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'messages_fts'").fetchone():
+                # Letters from before would hold up the start. MemoryEngine.index_letters() adds them in small steps.
+                self.conn.execute(
+                    "CREATE VIRTUAL TABLE messages_fts USING fts5(content, content='messages', content_rowid='id', "
+                    "tokenize=\"unicode61 remove_diacritics 2 separators '\u02bc'\")"  # an apostrophe that would count as a letter
+                )
+                self.conn.execute("CREATE VIRTUAL TABLE messages_words USING fts5vocab(messages_fts, row)")
+                self.conn.execute(
+                    "CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN "
+                    "INSERT INTO messages_fts(rowid, content) VALUES (NEW.id, NEW.content); END"
+                )
+                self.kv_set("letters_to_index", self.conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0])
 
     def close(self) -> None:
         with self._lock:
@@ -709,19 +766,32 @@ class Store:
             return int(cur.lastrowid)
 
     def backup(self, backups_dir: Path, keep: int = 14) -> Path:
+        """Copy the database and keep the newest copies.
+
+        A copy that breaks off, for example on a full disk, or one of a damaged database pushes out no sound one.
+        """
         backups_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        dest = backups_dir / f"anima-{stamp}.db"
-        for path in (dest, *backups_dir.glob("anima-*.db")):  # the older ones too
+        _remove_unfinished(backups_dir)
+        for path in backups_dir.glob("anima-*.db"):  # earlier builds have left them readable for everybody
             _only_for_the_owner(path)
-        with self._lock:
-            dst_conn = sqlite3.connect(str(dest))
-            try:
-                self.conn.backup(dst_conn)
-            finally:
-                dst_conn.close()
-        existing = sorted(backups_dir.glob("anima-*.db"))
-        for old in existing[:-keep]:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        fd, part = tempfile.mkstemp(prefix=f"anima-{stamp}-", suffix=".part", dir=backups_dir)  # 0600
+        os.close(fd)
+        try:
+            with self._lock:
+                dst_conn = sqlite3.connect(part)
+                try:
+                    self.conn.backup(dst_conn)
+                finally:
+                    dst_conn.close()
+            kind = "-damaged" if damage_in(Path(part)) else ""
+            dest = backups_dir / f"anima-{stamp}{kind}.db"
+            os.replace(part, dest)
+        except BaseException:
+            for path in (part, f"{part}-journal"):
+                Path(path).unlink(missing_ok=True)
+            raise
+        for old in sorted(backups_dir.glob(f"anima-????????-??????{kind}.db"))[:-keep]:
             try:
                 old.unlink()
             except OSError:

@@ -14,14 +14,14 @@ import sqlite3
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable
 
 from ..config import Config
 from ..memory.recall import MemoryEngine
 from ..providers.base import ProviderError
 from ..providers.router import ModelRouter
 from ..store import Store, utc_now
-from ..tools.documents import MAX_STATIC_IMAGE_BYTES, write_private_bytes
+from ..tools.documents import MAX_STATIC_IMAGE_BYTES, media_file, write_private_bytes
 from ..tools.registry import ToolContext, available_tools, execute_tool, sleep_decision
 from ..tools.web import contains_likely_secret, redact_all_secrets, scrub_url_credentials
 from .being import BeingRoom
@@ -43,7 +43,9 @@ log = logging.getLogger("anima.episode")
 
 VISUAL_OBSERVATION = "(Visual observation attached from your tool call.)"
 
-ANSWERED_TRIGGERS = ("creator", "birth", "briefing")  # wakings in which the creator expects to hear from her
+ANSWERED_TRIGGERS = ("creator", "birth", "briefing", "urgent_signal")  # wakings in which the creator expects to hear from her
+INBOX_HEADER = "(Home) New message(s) arrived while you are awake:"
+_CUT_OFF = frozenset({"length", "max_tokens", "max_output_tokens", "incomplete"})  # why a reply ended, in the words of the services
 LETTER_OFFER = (
     "(Home) Your previous text was recorded as private inner thought. "
     "If you want to speak to your creator, call `message_creator`. "
@@ -65,7 +67,7 @@ def _scrub_web_tool_args(tool_name: str, args: Any, *, secret: str = "") -> Any:
     return cleaned
 
 
-def _load_message_images(rows: list[dict[str, Any]], *, max_images: int = 4) -> list[dict[str, str]]:
+def _load_message_images(rows: list[dict[str, Any]], home: Path, *, max_images: int = 4) -> list[dict[str, str]]:
     images: list[dict[str, str]] = []
     for m in rows:
         try:
@@ -76,7 +78,7 @@ def _load_message_images(rows: list[dict[str, Any]], *, max_images: int = 4) -> 
             if len(images) >= max_images:
                 return images
             if isinstance(att, dict) and str(att.get("mime_type", "")).startswith("image/") and att.get("path"):
-                p = Path(att["path"])
+                p = media_file(home, str(att["path"]))
                 if p.exists() and p.is_file() and p.stat().st_size <= MAX_STATIC_IMAGE_BYTES:
                     images.append({
                         "mime_type": att["mime_type"],
@@ -136,7 +138,7 @@ def _drain_mid_episode_messages(
             c.execute("UPDATE episodes SET habit_eligible=0 WHERE id=?", (episode_id,))
         if not _follow_up_wake(c, being_id, now):
             c.execute("UPDATE beings SET wake_requested_at = NULL WHERE id = ?", (being_id,))
-    images = _load_message_images(rows, max_images=4)
+    images = _load_message_images(rows, store.db_path.parent, max_images=4)
     has_voice = any(r.get("sender_type") == "creator" and r.get("channel") == "telegram_voice" for r in rows)
     return rows, images, has_voice
 
@@ -144,7 +146,7 @@ def _drain_mid_episode_messages(
 def _format_mid_episode_inbox(
     rows: list[dict[str, Any]], zone: Any = None, *, include_image_hints: bool = True,
 ) -> str:
-    lines = ["(Home) New message(s) arrived while you are awake:"]
+    lines = [INBOX_HEADER]
     for m in rows:
         stype = str(m.get("sender_type") or "")
         if stype == "creator":
@@ -256,9 +258,8 @@ def _upgrade_turn(
     # identical texts can have the same legacy timestamp down to the minute.
     # User turns for visual observations and wrap-up are not inbox batches.
     last_reply = max((i for i, t in enumerate(turns) if t["role"] == "assistant"), default=0)
-    header = "(Home) New message(s) arrived while you are awake:"
-    batches = {i: t["text"][len(header):] for i, t in enumerate(turns)
-               if t["role"] == "user" and t.get("text", "").startswith(header + "\n")}
+    batches = {i: t["text"][len(INBOX_HEADER):] for i, t in enumerate(turns)
+               if t["role"] == "user" and t.get("text", "").startswith(INBOX_HEADER + "\n")}
     batches[0] = first.partition("## Unread Messages")[2]
     order = sorted(batches, reverse=True)
     initial = []
@@ -282,7 +283,7 @@ def _upgrade_turn(
                         aliases[sender_id].add(name)
             variants.extend(dict(row, sender_name=name) for name in aliases[sender_id] if name != row["sender_name"])
         entries = {
-            _format_mid_episode_inbox([variant], zone, include_image_hints=hints).removeprefix(header)
+            _format_mid_episode_inbox([variant], zone, include_image_hints=hints).removeprefix(INBOX_HEADER)
             for variant in variants for zone in zones for hints in (True, False)
         }
         matched = None
@@ -450,20 +451,17 @@ def _lighter(
     return lighter if lighter != messages else None
 
 
-def _without_new_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
-    """The conversation without what the tools have brought since the last reply, or None if they have brought nothing."""
-    last_reply = max((i for i, turn in enumerate(messages) if turn["role"] == "assistant"), default=-1)
-    hidden = [dict(turn, content="[Not shown: the model refused the conversation with this result.]") if turn["role"] == "tool" and i > last_reply else turn
-              for i, turn in enumerate(messages)]
-    return hidden if hidden != messages else None
+def _was_cut(reply: Any) -> bool:
+    return str(reply.stop_reason or "").strip().lower() in _CUT_OFF
 
 
 def _in_use(store: Store, model_spec: str) -> bool:
-    """A model of this provider has worked here lately. A backup can be entered and yet always be off."""
-    provider = model_spec.partition(":")[0] + ":"
+    """This model has worked here lately. A backup can be entered and yet always be off."""
+    provider, _, name = model_spec.partition("@")[0].partition(":")
+    key = f"{provider}:" if name == "auto" else f"{provider}:{name}@"  # `auto` is saved as the model that it stood for
     since = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat(timespec="seconds")
-    return bool(store.query_one("SELECT 1 FROM episodes WHERE steps > 0 AND substr(model, 1, ?) = ? AND started_at >= ? LIMIT 1",
-                                (len(provider), provider, since)))
+    return bool(store.query_one("SELECT 1 FROM episodes WHERE steps > 0 AND substr(model || '@', 1, ?) = ? AND started_at >= ? LIMIT 1",
+                                (len(key), key, since)))
 
 
 def _who_is_away(
@@ -717,7 +715,7 @@ def run_episode(
         if rn_all:
             release_note_parts.append(rn_all)
         release_note = "\n".join(release_note_parts)
-        resume = {"trigger": trigger, "voice": creator_sent_voice, "note": rn_being, "global_note": rn_all}
+        resume = {"trigger": trigger, "voice": creator_sent_voice, "note": rn_being, "global_note": rn_all, "at": now}
 
         unread_ids = {int(m["id"]) for m in unread}
         recent_rows = store.query(
@@ -737,17 +735,17 @@ def run_episode(
         first_trigger = trigger
 
         def compose(
-            letters: list[dict[str, Any]], signals: list[dict[str, Any]], shown: list[int], *, history: bool = True,
+            letters: list[dict[str, Any]], signals: list[dict[str, Any]], shown: list[int], *, history: bool = True, memories: bool = True,
         ) -> str:
             return build_wake_message(
-                being=being,
+                being=being if memories else dict(being, state=json.dumps({**state, "intention": ""})),
                 zone=config.get_timezone(),
                 trigger=first_trigger,
                 unread_messages=letters,
                 pending_relationships=pending_rels,
-                recent_memories=recent_mems,
+                recent_memories=recent_mems if memories else [],
                 associative_memories=assoc_mems if history else [],
-                last_episode=last_ep,
+                last_episode=last_ep if memories else None,
                 animals_glimpse=animals_glimpse,
                 birth_wish=identity.get("birth_wish") or "",
                 last_creator_msg=last_creator_msg,
@@ -759,7 +757,7 @@ def run_episode(
             )
 
         wake_text = compose(unread, pending_signals, included_signal_ids)
-        wake_images = _load_message_images(unread)
+        wake_images = _load_message_images(unread, config.home)
         first_msg: dict[str, Any] = {"role": "user", "text": wake_text}
         if wake_images:
             first_msg["images"] = wake_images
@@ -857,22 +855,58 @@ def run_episode(
     nudge_step = resume.get("offer_step")
     ctx.messaged_creator = resume.get("messaged", False)
 
-    def gentler(exc: ProviderError, system: str) -> Iterator[list[dict[str, Any]]]:
-        """Versions of the conversation that the model has refused, each without some of the texts of others.
+    def shown_now() -> bool:
+        """Letters or alerts are waiting that count as read with her next reply."""
+        return bool(store.query_one(
+            "SELECT 1 FROM messages WHERE read_episode_id = ? UNION ALL "
+            "SELECT 1 FROM life_signals WHERE episode_id = ? AND consumed_at IS NULL LIMIT 1", (episode_id, episode_id)))
+
+    def turned_down_before() -> bool:
+        """The same request has been turned down ten minutes ago."""
+        if steps:
+            return resume.get("broke_at") == steps
+        before = store.query_one("SELECT status, summary FROM episodes WHERE being_id = ? AND id < ? ORDER BY id DESC LIMIT 1", (being_id, episode_id))
+        return bool(before) and before["status"] == "failed" and "429" in before["summary"]
+
+    def gentler(
+        exc: ProviderError, ask: Callable[[list[dict[str, Any]]], tuple[Any, str]], system: str,
+    ) -> tuple[Any, str, list[dict[str, Any]]]:
+        """Ask again without some of the texts of others, after the model has refused the conversation.
 
         One text that it objects to must not lock her out: a letter would come back with every waking.
+        Returns the reply, the model and the conversation that it has taken, or raises the last refusal.
         """
+        refusal = exc
+
+        def attempt(turns: list[dict[str, Any]]) -> tuple[Any, str, list[dict[str, Any]]] | None:
+            nonlocal refusal
+            log.warning("Episode #%s: %s. Asking again with less.", episode_id, refusal)
+            try:
+                return *ask(turns), turns
+            except ProviderError as again:
+                if not again.refused:
+                    raise
+                refusal = again
+                return None
+
+        if exc.status == 429 and not turned_down_before():
+            raise exc  # a limit per minute is over in ten minutes, and then nothing has to be left out
         lighter = _lighter(store, config, being_id, episode_id, messages)
-        if lighter is not None:
-            yield lighter
-        if exc.status == 429 or _who_is_away(store, router, candidates, system, available_tools(config), exc) == "all":
-            return
+        if lighter is not None and (taken := attempt(lighter)):
+            return taken
+        away = "all" if exc.status == 429 else _who_is_away(store, router, candidates, system, available_tools(config), exc)
+        if away == "all" or not steps and compose is None:  # a prompt from before a restart is written anew after ten minutes
+            raise refusal
         if steps:
-            if (hidden := _without_new_results(messages)) is not None:
-                yield hidden
-            return
-        if compose is None:  # resumed before the first reply
-            return
+            signals, since = [], resume.get("broke_since") if turned_down_before() else None
+            fresh = store.query(  # what has come since her last reply
+                "SELECT m.*, b.name AS sender_name FROM messages m LEFT JOIN beings b ON b.id = m.sender_id WHERE m.read_episode_id = ? ORDER BY m.id",
+                (episode_id,))
+        else:
+            fresh, signals = unread, [s for s in pending_signals if s["id"] in included_signal_ids]
+            since = min((entry["created_at"] for entry in [*fresh, *signals]), default=None)
+        if away == "some" and datetime.now(timezone.utc) - datetime.fromisoformat((since or utc_now()).replace("Z", "+00:00")) < timedelta(hours=2):
+            raise refusal  # the other model may take it as it is
 
         def letter(m: dict[str, Any]) -> dict[str, Any]:
             names = ", ".join(f"`{name}`" for name in _keep_letter(config.rooms_dir / being_id, m["id"], m["content"]))
@@ -883,21 +917,49 @@ def run_episode(
         def signal(s: dict[str, Any]) -> dict[str, Any]:
             return dict(s, title="", summary="[Not shown: the model refused the request with it. `monitor(action='signals')` lists it.]")
 
-        def version(hide: set[tuple[str, int]]) -> list[dict[str, Any]]:
-            text = compose([letter(m) if ("letter", m["id"]) in hide else m for m in unread],
-                           [signal(s) if ("signal", s["id"]) in hide else s for s in pending_signals], [], history=False)
-            return [{"role": "user", "text": text}]
+        last_reply = max((i for i, turn in enumerate(messages) if turn["role"] == "assistant"), default=-1)
 
-        everything = {*(("letter", m["id"]) for m in unread), *(("signal", s["id"]) for s in pending_signals)}
-        if exc.status != 413 and len(everything) <= 6:  # find the one that it objects to
-            yield version(set())
-            for one in sorted(everything, reverse=True) if len(everything) > 1 else ():
-                yield version({one})
-        yield version(everything)
+        def version(hide: list[tuple[str, int]], *, memories: bool = True) -> list[dict[str, Any]]:
+            letters = [letter(m) if ("letter", m["id"]) in hide else m for m in fresh]
+            if steps:
+                turns = [dict(turn) for turn in messages]
+                for i, turn in enumerate(turns[last_reply + 1:], last_reply + 1):
+                    if ("result", i) in hide:
+                        turn["content"] = "[Not shown: the model refused the conversation with this result.]"
+                    elif turn["role"] == "user" and turn["text"].startswith(INBOX_HEADER):
+                        turn["text"] = _format_mid_episode_inbox(letters, config.get_timezone())
+            else:
+                turns = [{"role": "user", "text": compose(
+                    letters, [signal(s) if ("signal", s["id"]) in hide else s for s in signals], [], history=False, memories=memories)}]
+            return _lighter(store, config, being_id, episode_id, turns) or turns
 
-    def unsent_text() -> bool:
+        everything = [*(("letter", m["id"]) for m in reversed(fresh)), *(("signal", s["id"]) for s in signals),
+                      *(("result", i) for i, turn in enumerate(messages) if steps and i > last_reply and turn["role"] == "tool")]
+        if not steps and (taken := attempt(version([]))):  # often it is something in the earlier conversation
+            return taken
+        # Find the one that it objects to, and show her all the others: six groups at most, and then one by one.
+        size = max(1, -(-len(everything) // 6))
+        for group in (everything[i:i + size] for i in range(0, len(everything), size)):
+            if taken := attempt(version(group)):
+                return next(filter(None, (attempt(version([one])) for one in group)), None) or taken if size > 1 else taken
+        if len(everything) > size and (taken := attempt(version(everything))):
+            for one in everything[:6]:  # it objects to several of them: show at least the letters that it takes
+                fewer = [other for other in everything if other != one]
+                if better := attempt(version(fewer)):
+                    taken, everything = better, fewer
+            return taken
+        if not steps:  # or it is in what she remembers
+            resume["without_habits"] = True  # for this whole waking
+            for hide in ([], everything):
+                if taken := attempt(version(hide, memories=False)):
+                    return taken
+        raise refusal
+
+    def unsent_text(index: int) -> bool:
         """She has written something in answer to a letter, and is about to go to sleep without having sent anything."""
+        calls = next((turn.get("tool_calls") or [] for turn in reversed(messages) if turn["role"] == "assistant"), [])
         return (trigger in ANSWERED_TRIGGERS and not ctx.messaged_creator and nudge_step is None and steps < max_steps
+                and not any(call["name"] == "message_creator" for call in calls[index + 1:])
                 and any(turn["role"] == "assistant" and str(turn.get("text") or "").strip() for turn in messages))
 
     def checkpoint_tool(
@@ -910,19 +972,21 @@ def run_episode(
             # Let the resident verify it before retrying an interrupted letter.
             attachment = name == "message_creator" and str(arguments.get("file_path") or "").strip()
             if attachment and recovering:
-                ctx.attachment_pending = True
                 result = "File not sent. Verify the current file after restart before sending."
             elif name == "sleep" and resume.get("attachment_pending"):
+                resume["asleep"] = sleep_decision(arguments, config.default_sleep_hours)  # holds if she says no more
                 result = "Sleep deferred. Your letter was not sent: see the error above. Send it again, or call `sleep` if it no longer matters."
-            elif name == "sleep" and unsent_text() and not recovering:
+            elif name == "sleep" and not recovering and unsent_text(index):
                 nudge_step = resume["offer_step"] = steps  # once: she may stay silent, but should do so on purpose
+                resume["asleep"] = sleep_decision(arguments, config.default_sleep_hours)
                 result = ("Sleep deferred. What you have written in this waking is private, and your creator has got nothing from you. "
                           "Call `message_creator` if it was meant for them. Then call `sleep` again.")
             else:
                 result = execute_tool(ctx, name, arguments)
-            if name == "message_creator" and (ctx.attachment_pending or not result.startswith("Delivered to your creator")):
+            if (name == "message_creator" and not result.startswith("Delivered to your creator")
+                    and resume.get("unsent", 0) < 3):  # a model that repeats its mistake may sleep in the end
                 ctx.sleep_requested = None
-                resume.update(sleep=None, attachment_pending=True)
+                resume.update(sleep=None, attachment_pending=True, unsent=resume.get("unsent", 0) + 1)
                 resume.pop("wake_at", None)
             resume["messaged"] = ctx.messaged_creator
             if name == "sleep" and ctx.sleep_requested is not None:
@@ -958,14 +1022,17 @@ def run_episode(
         # New mail still unread after a crash will request its own waking.
         sent_last = (ctx.messaged_creator and messages and messages[-1].get("role") == "assistant"
                      and not messages[-1].get("tool_calls"))
-        broke_since = resume.get("broke_since") if resume.get("broke_at") == steps else None
-        if broke_since and datetime.now(timezone.utc) - datetime.fromisoformat(broke_since) > timedelta(minutes=30):
-            # Saved only together with the next reply, so that repeated attempts do not pile up notes.
-            messages.append({"role": "user", "text": (
-                f"(Home) You were interrupted here for {_format_elapsed(broke_since)}. "
-                f"It is {_wake_time(utc_now(), config.get_timezone())} now. Go on where you stopped.")})
+        if "at" not in resume:  # saved by an earlier build
+            resume["at"] = running["started_at"] if not steps else resume.get("broke_since") if resume.get("broke_at") == steps else None
+        unanswered = ""
         while steps < max_steps and ctx.sleep_requested is None and not sent_last:
             config.refresh()
+            if resume["at"] and datetime.now(timezone.utc) - datetime.fromisoformat(resume["at"].replace("Z", "+00:00")) > timedelta(minutes=30):
+                # The provider was away, the home was stopped, or the computer has slept: nothing else tells her.
+                # Saved only together with the next reply, so that repeated attempts do not pile up notes.
+                messages.append({"role": "user", "text": (
+                    f"(Home) You were interrupted here for {_format_elapsed(resume['at'])}. "
+                    f"It is {_wake_time(utc_now(), config.get_timezone())} now. Go on where you stopped.")})
             # Refresh current models in case user switched them live
             cur_being = store.query_one("SELECT model, background_model, fallback_model FROM beings WHERE id = ?", (being_id,))
             candidates = _model_candidates(cur_being or being, config, trigger)
@@ -980,6 +1047,7 @@ def run_episode(
                     server_mode=bool(config.server_mode), web_enabled=config.web_enabled,
                     life_partner_mode=config.life_partner_mode, federation_peers=peers,
                     has_housemates="\n## Other Beings in This Home" in snapshot, connectors_enabled=config.connectors_enabled,
+                    computer_use=str(config.computer_use_mode).lower() != "off",
                 ) + marker + snapshot
             else:
                 system = system_prompt if config.life_partner_mode else system_prompt.replace(FORMER_LIFE_PARTNER_GUIDANCE, "", 1)
@@ -991,12 +1059,12 @@ def run_episode(
                 except Exception:
                     log.debug("Habit hint unavailable", exc_info=True)
 
-            def ask(turns: list[dict[str, Any]]) -> tuple[Any, str]:
-                if config.life_partner_mode and habit_hint and turns:
+            def ask(turns: list[dict[str, Any]], *, max_tokens: int | None = None) -> tuple[Any, str]:
+                if config.life_partner_mode and habit_hint and turns and not resume.get("without_habits"):
                     wake = turns[0]["text"] + "\n\n## Creator Rhythm & Preferences\n" + habit_hint
                     turns = [dict(turns[0], text=wake), *turns[1:]]
                 return router.complete_with_failover(
-                    candidates, system=system, messages=turns, tools=available_tools(config),
+                    candidates, system=system, messages=turns, tools=available_tools(config), **({"max_tokens": max_tokens} if max_tokens else {}),
                 )
 
             try:
@@ -1004,20 +1072,32 @@ def run_episode(
             except ProviderError as exc:
                 if not exc.refused:
                     raise
-                refusal = exc
-                for lighter in gentler(exc, system):
-                    log.warning("Episode #%s: %s. Asking again with less.", episode_id, refusal)
-                    try:
-                        reply, used_model = ask(lighter)
-                    except ProviderError as again:
-                        if not again.refused:
-                            raise
-                        refusal = again
-                        continue
-                    messages[:] = lighter  # saved with the reply; checkpoint_tool shares this list
+                reply, used_model, taken = gentler(exc, ask, system)
+                messages[:] = taken  # saved with the reply; checkpoint_tool shares this list
+            # An empty reply is no decision to stay silent. Mostly a thought has used up all the tokens that a reply may have.
+            for more in (1, 2):
+                if reply.tool_calls or reply.text.strip() or not _was_cut(reply) and not shown_now():
                     break
-                else:
-                    raise refusal
+                cut = _was_cut(reply)
+                hint = ("(Home) Your last reply reached its limit of length while you were still thinking, so nothing was said or done. Think briefly, then act."
+                        if cut else "(Home) Your last reply was empty, so nothing was said or done. Call a tool, for example `sleep` if you want nothing more.")
+                room = more * int(config.provider_settings(used_model.partition(":")[0]).get("max_tokens") or 4096) if cut and more > 1 else None
+                try:
+                    reply, used_model = ask([*messages, {"role": "user", "text": hint}], max_tokens=room)
+                except ProviderError as exc:
+                    if not exc.refused:
+                        raise
+                    break  # the server does not allow that many
+            silent_key = f"silent:{being_id}"
+            if not reply.tool_calls and not reply.text.strip() and shown_now():
+                # What she was shown counts as read with this reply. So it goes back into the queue, but not for ever.
+                unanswered = (f"No answer: {used_model} returned nothing, also when asked again"
+                              + (" (it used up its tokens with thinking)." if _was_cut(reply) else "."))
+                if not steps and store.kv_get(silent_key, 0) < 2:
+                    store.kv_set(silent_key, store.kv_get(silent_key, 0) + 1)
+                    raise ProviderError(unanswered, retryable=True)
+            elif not steps and store.kv_get(silent_key, 0):
+                store.kv_set(silent_key, 0)
             if used_model != preferred and on_event:
                 on_event("model_failover", {
                     "being_id": being_id,
@@ -1041,6 +1121,7 @@ def run_episode(
                             tc.arguments,
                             secret=config.get_tavily_api_key() if hasattr(config, "get_tavily_api_key") else "",
                         ),
+                        **({"signature": tc.signature} if tc.signature else {}),
                     }
                     for tc in reply.tool_calls
                 ],
@@ -1052,6 +1133,7 @@ def run_episode(
             # Persist positions (IDs may repeat across turns). Never replay a
             # network tool, or infer non-delivery from a legacy missing result.
             resume.pop("attachment_pending", None)
+            resume["at"] = utc_now()
             ctx.unconfirmed_writes.clear()
             resume["local_calls"] = [i for i, tc in enumerate(reply.tool_calls)
                                      if tc.name in ("message_creator", "sleep")]
@@ -1081,7 +1163,13 @@ def run_episode(
                 if (not reply.tool_calls and nudge_step == steps - 1 and not ctx.messaged_creator
                         and trigger in ANSWERED_TRIGGERS and reply.text.startswith("/message_creator ")):
                     letter = reply.text.removeprefix("/message_creator ").strip()
-                    if letter:
+                    if _was_cut(reply) and resume.get("unsent", 0) < 2:  # its end is missing
+                        resume["unsent"] = resume.get("unsent", 0) + 1
+                        nudge_step = resume["offer_step"] = steps
+                        messages.append({"role": "user", "text": (
+                            "(Home) Your letter was not sent: it reached the limit of length, so its end is missing. "
+                            "Send a shorter one, again beginning with `/message_creator `.")})
+                    elif letter:
                         resume["pending_letter"] = letter
                 c.execute(
                     "UPDATE episodes SET messages=?, steps=?, model=?, resume_state=?, "
@@ -1136,6 +1224,7 @@ def run_episode(
                             trigger = "creator"
                             ctx.creator_sent_voice = ctx.creator_sent_voice or new_voice
                             resume.update(trigger=trigger, voice=ctx.creator_sent_voice, messaged=False, offer_step=None)
+                            resume.pop("asleep", None)  # her plan for the night did not know of this letter
                         c.execute(
                             "UPDATE episodes SET messages=?, resume_state=? WHERE id=?",
                             (json.dumps(messages, ensure_ascii=False), json.dumps(resume), episode_id),
@@ -1169,6 +1258,8 @@ def run_episode(
                         )
                 continue
 
+            if messages[-1]["role"] == "user" and steps < max_steps:
+                continue  # the home has just said something that she has not read yet
             if (trigger in ANSWERED_TRIGGERS and not ctx.messaged_creator
                     and nudge_step is None and steps < max_steps):
                 nudge_step = steps
@@ -1183,11 +1274,11 @@ def run_episode(
             break
 
         # Finalize episode
-        sleep_info = ctx.sleep_requested or {}
+        sleep_info = ctx.sleep_requested or resume.get("asleep") or {}
         sent_texts = delivered_creator_messages(store, being_id, episode_id)
         # Journal text stays available for DREAM and the journal view only.
         fallback_text = " / ".join(sent_texts[-2:])
-        summary = sleep_info.get("summary") or (fallback_text[:280] if fallback_text else "Quiet waking.")
+        summary = sleep_info.get("summary") or fallback_text[:280] or unanswered or "Quiet waking."
         mood = sleep_info.get("mood") or state.get("mood") or "calm"
         intention = sleep_info.get("intention") if "intention" in sleep_info else state.get("intention", "")
         wake_hours = float(sleep_info.get("wake_in_hours") or config.default_sleep_hours)
@@ -1253,8 +1344,9 @@ def run_episode(
             given_up = json.loads(c.execute("SELECT messages FROM episodes WHERE id = ?", (episode_id,)).fetchone()["messages"])
             for turn in given_up:
                 turn.pop("images", None)
-            c.execute(
-                "UPDATE episodes SET status = 'failed', ended_at = ?, summary = ?, messages = ? WHERE id = ?",
+            c.execute(  # and during an outage every resident would leave a copy of her system prompt every ten minutes
+                "UPDATE episodes SET status = 'failed', ended_at = ?, summary = ?, messages = ?, "
+                "system_prompt = CASE WHEN steps THEN system_prompt ELSE '' END WHERE id = ?",
                 (ended, summary, json.dumps(given_up, ensure_ascii=False), episode_id),
             )
             # Preserve arrivals that were not in the prompt without letting

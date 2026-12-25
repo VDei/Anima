@@ -12,7 +12,7 @@ from email.utils import getaddresses
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..store import Store, parse_row_id, utc_now
-from ..tools.connectors import ROOM_NEEDS_SERVER_MODE, names_a_room
+from ..tools.connectors import COMMAND_ONLY, ROOM_NEEDS_SERVER_MODE, names_a_room
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -63,11 +63,13 @@ class ApprovalQueue:
             priv += " | replaces the existing server of this name" if payload.get("replaces") else ""
             hdrs = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
             hdr_line = f"\nHeaders: {', '.join(f'{k}<-${v}' for k, v in hdrs.items())}" if hdrs else ""
-            return f"MCP Server for all residents: {name} ({trans}{priv})\nTarget: {target}\nEnv keys: {envs}{hdr_line}"
+            note = "" if trans == "http" else f"\n{COMMAND_ONLY}"
+            return f"MCP Server for all residents: {name} ({trans}{priv})\nTarget: {target}\nEnv keys: {envs}{hdr_line}{note}"
         if atype == "add_connector":
             kind = str(payload.get("kind") or "")
             val = str(payload.get("value") or "")
-            return f"Connector ({kind}): {val}" + (f"\nReplaces: {payload['replaces']}" if payload.get("replaces") else "")
+            return (f"Connector ({kind}): {val}" + (f"\nReplaces: {payload['replaces']}" if payload.get("replaces") else "")
+                    + (f"\n{COMMAND_ONLY}" if kind == "calendar_cli_cmd" else ""))
         raw_j = json.dumps(payload, ensure_ascii=False)
         if max_body is not None and len(raw_j) > max_body:
             raw_j = raw_j[:max_body].rstrip() + "…"
@@ -376,8 +378,11 @@ class ApprovalQueue:
                     result = f"MCP server '{srv['name']}' registered after an interruption. Its tools are read when they are first needed."
             else:
                 kind, value = str(payload.get("kind") or ""), str(payload.get("value") or "")
+                first = False
 
                 def add_source(cfg: Any) -> None:
+                    nonlocal first  # if it is repeated after an interruption, this one may be there already
+                    first = not {*cfg.calendar_ics_paths, *cfg.calendar_ics_urls, cfg.calendar_cli_cmd} - {"", value}
                     if kind == "calendar_cli_cmd":
                         cfg.calendar_cli_cmd = value
                     elif value not in (known := getattr(cfg, f"{kind}s")):
@@ -387,8 +392,8 @@ class ApprovalQueue:
                 if not saved["ok"]:
                     raise RuntimeError(saved["error"])
                 result = f"Connector added ({kind}: {value[:160]})."
-                if self.world.monitors.watch_first_calendar():
-                    result += " Its meetings and conflicts are watched from now on, see the monitor 'Calendar'."
+                if monitor := self.world.monitors.watch_first_calendar(first=first):
+                    result += f" Its meetings and conflicts are watched from now on, see the monitor '{monitor}'."
             if connect and found.get("replaces"):  # without its text, which may contain a password
                 result += " It replaced " + ("the server that had this name." if action == "register_mcp" else "the calendar command that was set before.")
             if not self.world.config.connectors_enabled:
@@ -519,9 +524,13 @@ class ProactiveLifeEngine:
         manual: bool = False,
         schedule: list[str] | None = None,
         check_command: Callable[[], None] | None = None,
+        may_wait: Callable[[], bool] | None = None,
         _attempt: int = 0,
     ) -> dict[str, Any]:
-        """Compile a grounded morning briefing bundle (calendar, conflicts, diary threads) and queue a wake."""
+        """Compile a grounded morning briefing bundle (calendar, conflicts, diary threads) and queue a wake.
+
+        If a calendar cannot be read, `may_wait` tells whether to do it later.
+        """
         being = self.world.get_being(being_id)
         if not being:
             raise ValueError(f"Unknown being '{being_id}'.")
@@ -553,6 +562,8 @@ class ProactiveLifeEngine:
                 cal = self.world.connectors.format_calendar_summary(
                     hours_ahead=24, hours_behind=0, now_utc=now_utc, stamp=stamp,
                 )
+                if may_wait and any("unavailable" in warning for warning in cal.get("warnings", ())) and may_wait():
+                    return {"ok": True, "being_id": bid, "day": today_str, "signal": {"created": False, "skipped": "calendar_unavailable"}}
                 cal_events_count = len(cal["events"])
                 cal_conflicts_count = len(cal["conflicts"])
                 sections.append(self.calendar_section(cal))
@@ -613,8 +624,8 @@ class ProactiveLifeEngine:
         if stamp and sig.get("created") and not self.world.is_paused() and not self.world.config.calendar_ics_paths:
             self.world.monitors.remember_briefing(sig["id"], pause_generation, stamp)
         if sig.get("skipped") == "configuration_changed" and _attempt < 2:
-            return self.trigger_briefing(bid, now_local=now_l, wake_now=wake_now, manual=manual,
-                                         schedule=schedule, check_command=check_command, _attempt=_attempt + 1)
+            return self.trigger_briefing(bid, now_local=now_l, wake_now=wake_now, manual=manual, schedule=schedule,
+                                         check_command=check_command, may_wait=may_wait, _attempt=_attempt + 1)
         return {"ok": True, "being_id": bid, "day": today_str, "signal": sig, "calendar_events": cal_events_count, "calendar_conflicts": cal_conflicts_count}
 
     def tick_due(self, *, now_local: datetime | None = None) -> dict[str, Any]:
@@ -645,10 +656,29 @@ class ProactiveLifeEngine:
                     delta_mins = (now_l - target_dt).total_seconds() / 60.0
                     if -240.0 <= delta_mins < 0.0:  # it will be here soon, a check-in now would be the second prompt
                         continue
-                    if 0.0 <= delta_mins <= 150.0:
-                        result = self.trigger_briefing(bid, now_local=now_l, wake_now=True, schedule=schedule)
+                    put_off = self.store.kv_get(f"briefing_put_off:{bid}", {})
+                    if put_off.get("briefing") != [today_str, *schedule]:
+                        put_off = {}
+                    if 0.0 <= delta_mins <= 150.0 or put_off:
+                        waited = (now_utc - datetime.fromisoformat(put_off["until"])).total_seconds() if put_off else 0
+                        if -240 <= waited < 0:
+                            continue
+                        looks = put_off["looks"] if put_off and 0 <= waited < 600 else 0  # the computer may have slept since
+
+                        def may_wait() -> bool:
+                            """Two more looks for a calendar that cannot be read, and more of them without a connection. But it comes today."""
+                            if (now_l + timedelta(minutes=10)).date() != now_l.date():
+                                return False
+                            found, answered = (self.world.monitors.connection() if looks >= 2 and delta_mins < 140 else None) or (0, True)
+                            return looks < 2 or not answered and (found != 1 or looks < 5)
+
+                        result = self.trigger_briefing(bid, now_local=now_l, wake_now=True, schedule=schedule, may_wait=may_wait)
                         if result["signal"].get("created"):
                             briefings_fired.append(bid)
+                        elif result["signal"].get("skipped") == "calendar_unavailable":
+                            self.store.kv_set(f"briefing_put_off:{bid}", {
+                                "briefing": [today_str, *schedule], "looks": looks + 1,
+                                "until": (now_utc + timedelta(minutes=2 ** min(looks, 2))).isoformat()})
                         continue
 
             # 2. Gentle Diary / Life Context Check-in (strictly respects quiet hours & cooldown)

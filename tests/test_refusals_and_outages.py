@@ -340,7 +340,7 @@ def test_a_long_interruption_is_mentioned_once_with_the_present_time(home):
     home.handle_creator_input("Good evening", wake_async=False)
     with home.store.tx() as c:
         saved = json.loads(c.execute("SELECT resume_state FROM episodes").fetchone()[0])
-        saved["broke_since"] = "2026-01-01T20:00:00+00:00"
+        saved["at"] = "2026-01-01T20:00:00+00:00"
         c.execute("UPDATE episodes SET resume_state=?", (json.dumps(saved),))
     home.router.complete_with_failover.side_effect = OFFLINE
     ten_minutes_later(home)
@@ -348,6 +348,29 @@ def test_a_long_interruption_is_mentioned_once_with_the_present_time(home):
     assert ten_minutes_later(home)[0]["ok"]
     notes = [m for m in conversation(home) if m["role"] == "user" and "interrupted" in m["text"]]
     assert len(notes) == 1 and time.strftime("%Y-", time.gmtime()) in notes[0]["text"]
+
+
+def test_after_a_night_with_the_home_switched_off_she_knows_the_time(home):
+    home.router.complete_with_failover.side_effect = [tool("list_notes"), KeyboardInterrupt]
+    with pytest.raises(KeyboardInterrupt):  # the home is stopped in the middle of the conversation
+        home.handle_creator_input("Wake me at seven", wake_async=False)
+    with home.store.tx() as c:
+        saved = json.loads(c.execute("SELECT resume_state FROM episodes").fetchone()[0])
+        c.execute("UPDATE episodes SET resume_state=?", (json.dumps({**saved, "at": "2026-01-01T22:00:00+00:00"}),))
+    home.router.complete_with_failover = Mock(side_effect=answer)
+    home.start_daemon()
+    ten_minutes_later(home)
+    assert "You were interrupted here for" in conversation(home)[-3]["text"] and letters_to_creator(home) == ["Here is my answer"]
+    assert json.loads(home.store.query_one("SELECT resume_state FROM episodes")["resume_state"])["at"] > "2026-01-02"
+
+
+def test_an_outage_leaves_no_copies_of_her_prompt(home):
+    home.router.complete_with_failover.side_effect = OFFLINE
+    home.handle_creator_input("Hello", wake_async=False)
+    for _ in range(3):
+        ten_minutes_later(home)
+    rows = home.store.query("SELECT system_prompt, messages FROM episodes")
+    assert len(rows) == 4 and not any(row["system_prompt"] for row in rows) and all("Hello" in row["messages"] for row in rows)
 
 
 # ---- An approved request ----
@@ -525,29 +548,20 @@ def test_a_long_waking_does_not_hold_up_the_reminders_of_others(home, tmp_path):
         order.append("Nora" if "Nora" in system.split("# Your Self (")[1][:200] else "Mica")
         if order[-1] == "Nora":
             working.set()
-            assert told.wait(15)  # she is still thinking when the meeting comes near
+            assert told.wait(15)  # she goes on working until Mica has heard of the meeting
         elif "Dentist" in messages[0]["text"]:
             order.append("told")
+            told.set()
         return tool("sleep", summary="Done", wake_in_hours=8)
 
     home.router.complete_with_failover.side_effect = model
     home.start_background(interval=0.05)
+    home._network_from = 0.0  # also on a computer that has just started
     assert working.wait(10)
     calendar.write_text(f"BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:1\nSUMMARY:Dentist\nDTSTART:{start:%Y%m%dT%H%M%SZ}\nEND:VEVENT\nEND:VCALENDAR\n")
     with home.store.tx() as c:
         c.execute("UPDATE monitors SET last_checked_at=NULL")
-    for _ in range(200):
-        if home.store.query("SELECT 1 FROM life_signals WHERE category='meeting_prep' AND severity='urgent'"):
-            break
-        time.sleep(0.05)
-    else:
-        pytest.fail("the calendar was not read while Nora was awake")
-    assert home._waker.is_alive()
-    told.set()
-    for _ in range(200):
-        if "told" in order:
-            break
-        time.sleep(0.05)
+    assert told.wait(10), "the reminder has waited for Nora"
     assert order == ["Nora", "Mica", "told"]
 
 
@@ -563,6 +577,7 @@ def test_a_home_that_stops_waits_for_a_waking_that_is_about_to_end(home):
 
     home.router.complete_with_failover.side_effect = model
     home.start_background(interval=0.05)
+    home._network_from = 0.0
     assert thinking.wait(10)
     home.stop_background()
     assert not home._waker.is_alive() and home.store.query_one("SELECT status FROM episodes")["status"] == "done"

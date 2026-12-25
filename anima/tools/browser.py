@@ -29,7 +29,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-from .web import _LOCAL_SUFFIXES, _REBINDING_SUFFIXES, _is_public_url, proxy_handlers
+from .web import _LOCAL_SUFFIXES, _REBINDING_SUFFIXES, _is_public_ip, _is_public_url, proxy_handlers
 
 log = logging.getLogger("anima.browser")
 
@@ -82,9 +82,33 @@ def playwright_available() -> bool:
         return False
 
 
-# Chromium itself opens none of these. A redirect is not shown to the check of the single requests.
-_CLOSED_TO_PAGES = ("localhost", *(f"*{name}" for name in (*_LOCAL_SUFFIXES, *_REBINDING_SUFFIXES, ".ts.net")), "0.*", "10.*", "100.*", "127.*",
-                    "169.254.*", *(f"172.{n}.*" for n in range(16, 32)), "192.168.*", "*:*")
+# Chromium itself opens none of these, whatever a page does. It holds a pattern against the host and then against "host:port", and `?` is one
+# character or none. So only an IPv6 address has two colons, and `10.???.???.???` is an address, but not the site 10.example.org.
+_CLOSED_TO_PAGES = (
+    *(name + dot for name in ("localhost", *(f"*{end}" for end in (*_LOCAL_SUFFIXES, *_REBINDING_SUFFIXES, ".ts.net"))) for dot in ("", ".")),
+    *(f"{net}.???.???" for net in ("0.???", "10.???", "127.???", "169.254", "192.168",
+                                   *(f"172.{n}" for n in range(16, 32)), *(f"100.{n}" for n in range(64, 128)))),
+    "*:*:*")
+
+
+def _proxies() -> list[tuple[str, int]]:
+    """Host and port of the configured proxies, which are often at an address inside."""
+    found = []
+    for name, url in urllib.request.getproxies().items():
+        try:
+            parts = urllib.parse.urlsplit(url if "://" in url else f"http://{url}")
+            if name != "no" and parts.hostname:
+                found.append((parts.hostname, parts.port or {"http": 80, "https": 443}.get(parts.scheme, 1080)))
+        except ValueError:  # no address at all
+            pass
+    return found
+
+
+def _resolver_rules() -> str:
+    """The first rule that fits counts. Chromium looks for its proxy by them, too, so that one comes first. Public IPv6 begins with 2 or 3."""
+    proxies = [f"[{host}]:{port}" if ":" in host else f"{host}:{port}" for host, port in _proxies()]
+    return ",".join(["EXCLUDE 2*:*:*", "EXCLUDE 3*:*:*", *(f"MAP {proxy} {proxy}" for proxy in proxies),
+                     *(f"MAP {name} ~NOTFOUND" for name in _CLOSED_TO_PAGES)])
 
 
 def _leads_inside(url: str, *, look_up: bool = False) -> str:
@@ -96,7 +120,7 @@ def _leads_inside(url: str, *, look_up: bool = False) -> str:
         return "Malformed URL."
     if parts.scheme in ("data", "blob", "about", "chrome-error"):
         return ""
-    if host.endswith(".ts.net") or host.startswith("100."):
+    if host.endswith(".ts.net"):
         return "Tailscale addresses cannot be opened."
     ok, reason = _is_public_url(f"{parts.scheme}://{parts.netloc}/", resolve_dns=look_up)
     return "" if ok else reason
@@ -105,6 +129,16 @@ def _leads_inside(url: str, *, look_up: bool = False) -> str:
 def _is_private_host_fast(url: str) -> bool:
     """For every request that a page makes, so names are not looked up."""
     return bool(_leads_inside(url))
+
+
+def _came_from_inside(response: Any) -> bool:
+    """Chromium looks a name up by itself, and a DNS server can give it another address than us. This is about the one that has answered."""
+    server = response.server_addr()
+    if not server or _is_public_ip(ipaddress.ip_address(server["ipAddress"].strip("[]"))):
+        return False
+    parts = urllib.parse.urlsplit(response.url)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    return server["port"] == port and port not in [port for _, port in _proxies()]  # a DNS server cannot change the port, so another one is a proxy's
 
 
 def _tcp_reachable(url: str, timeout: float = 1.5) -> bool:
@@ -184,11 +218,13 @@ class LocalPlaywrightController:
         pw = None
         browser = None
         sessions: dict[str, tuple[Any, Any, float]] = {}  # session_id -> (context, page, last_used)
+        landed: dict[Any, list[Any]] = {}  # page -> the answers that have led it on, until they are checked
 
         def _teardown_session(sid: str) -> None:
             entry = sessions.pop(sid, None)
             if entry is not None:
-                ctx, _page, _ts = entry
+                ctx, page, _ts = entry
+                landed.pop(page, None)
                 try:
                     ctx.close()
                 except Exception:
@@ -221,8 +257,8 @@ class LocalPlaywrightController:
                 pw = pw_cm.__enter__()
                 browser = pw.chromium.launch(
                     headless=True,
-                    args=["--disable-dev-shm-usage", "--no-sandbox",
-                          "--host-resolver-rules=" + ",".join(f"MAP {name} ~NOTFOUND" for name in _CLOSED_TO_PAGES)],
+                    args=["--disable-dev-shm-usage", "--no-sandbox", "--block-new-web-contents",  # nobody would see a second window
+                          f"--host-resolver-rules={_resolver_rules()}"],
                 )
             if sid in sessions:
                 ctx, page, _ = sessions[sid]
@@ -239,25 +275,47 @@ class LocalPlaywrightController:
 
             def _route_guard(route: Any) -> None:
                 req_url = str(route.request.url or "")
-                if _is_private_host_fast(req_url):
-                    route.abort("blockedbyclient")
-                else:
+                if not _is_private_host_fast(req_url):
                     route.continue_()
+                elif route.request.is_navigation_request():
+                    route.fulfill(status=200)  # an empty page under this address, so `_stay_outside` can tell her why
+                else:
+                    route.abort("blockedbyclient")
 
             ctx.route("**/*", _route_guard)
             page = ctx.new_page()
+            cdp = ctx.new_cdp_session(page)
+            main = cdp.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
+
+            def _document_guard(paused: dict[str, Any]) -> None:
+                """`_route_guard` is shown only the first address of a redirect. Chromium keeps frames and pictures outside by itself, but not the page."""
+                inside = _leads_inside(paused["request"]["url"], look_up=paused["frameId"] == main)
+                answer = {"requestId": paused["requestId"], **({"responseCode": 200} if inside else {})}
+                try:
+                    cdp.send("Fetch.fulfillRequest" if inside else "Fetch.continueRequest", answer)
+                except Exception:  # the page no longer waits for it
+                    pass
+
+            cdp.on("Fetch.requestPaused", _document_guard)
+            cdp.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "resourceType": "Document"}]})
+            answers = landed[page] = []
+            page.on("response", lambda answer: answers.append(answer)
+                    if answer.request.is_navigation_request() and answer.frame == page.main_frame else None)
             page.set_default_timeout(20_000)
             sessions[sid] = (ctx, page, time.monotonic())
             return page
 
         def _stay_outside(page: Any) -> None:
             reason = _leads_inside(page.url, look_up=True)
+            landed[page][:] = [answer for answer in landed[page] if _came_from_inside(answer)]  # what is left counts until she opens another one
+            if landed[page]:
+                reason = "It has come from this computer or a private network."
             if reason:
                 raise PermissionError(f"the page has led to an address that is not public. {reason} Open another one.")
 
         def _inspect(page: Any) -> dict[str, Any]:
-            _stay_outside(page)
             snap = page.evaluate(_DOM_INSPECT_JS)
+            _stay_outside(page)  # afterwards, as a page can go on at any moment
             return {
                 "ok": True,
                 "url": snap.get("url") or page.url,
@@ -315,6 +373,7 @@ class LocalPlaywrightController:
                             reply_q.put({"ok": False, "error": reason})
                             continue
                         page = _ensure_page(sid)
+                        landed[page].clear()
                         page.goto(url, wait_until="domcontentloaded", timeout=25_000)
                         try:
                             page.wait_for_load_state("networkidle", timeout=4_000)
@@ -340,6 +399,7 @@ class LocalPlaywrightController:
                     elif act == "screenshot":
                         full_page = bool(args.get("full_page", False))
                         raw = page.screenshot(type="jpeg", quality=78, full_page=full_page)
+                        _stay_outside(page)
                         b64 = base64.b64encode(raw).decode("ascii")
                         reply_q.put({
                             "ok": True,

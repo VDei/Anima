@@ -11,10 +11,17 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from textwrap import shorten
 from typing import Any
 
 from ..config import Config
 from ..store import Store, utc_now
+
+
+def cut_short(text: str, limit: int) -> str:
+    """A text that is too long ends after a word and with a mark, so that nobody takes it for the whole."""
+    text = text.strip()
+    return text if len(text) <= limit else shorten(text, limit, placeholder=" …")
 
 
 def _parse_local_hour(iso_ts: str, tz: Any = None) -> int | None:
@@ -230,7 +237,7 @@ class HabitTracker:
             raw = updates.get(key)
             if not isinstance(raw, list):
                 return
-            cleaned = [str(x).strip()[:200] for x in raw if str(x).strip()]
+            cleaned = [cut_short(str(x), 200) for x in raw if str(x).strip()]
             if cleaned or allow_clear:
                 prof[key] = list(dict.fromkeys(cleaned))[:cap]
 
@@ -269,12 +276,11 @@ class HabitTracker:
                 bits.append("often uses voice notes")
             lines.append("- Observed rhythm: " + "; ".join(bits) + ".")
         if prof.get("routines"):
-            lines.append("- Routines: " + "; ".join(prof["routines"][:4]))
+            lines.append("- Routines: " + "; ".join(prof["routines"]))
         if prof.get("life_priorities"):
-            lines.append("- Active life priorities: " + "; ".join(prof["life_priorities"][:4]))
+            lines.append("- Active life priorities: " + "; ".join(prof["life_priorities"]))
         if prof.get("preferences"):
-            lines.append("- Preferences: " + "; ".join(prof["preferences"][:4]))
+            lines.append("- Preferences: " + "; ".join(prof["preferences"]))
         if prof.get("open_hypotheses"):
-            lines.append("- Open hypotheses to verify gently: " + "; ".join(prof["open_hypotheses"][:2]))
-        out = "\n".join(lines).strip()
-        return out[:550] if len(out) > 550 else out
+            lines.append("- Open hypotheses to verify gently: " + "; ".join(prof["open_hypotheses"]))
+        return "\n".join(lines)

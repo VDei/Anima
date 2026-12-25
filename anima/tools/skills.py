@@ -16,10 +16,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ..memory.recall import FILLERS, Question, question_words, word_stems
 from ..store import utc_now
 
 _SLUG_RE = re.compile(r"[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?")
-_WORD_RE = re.compile(r"[a-zA-Z0-9\u0400-\u04ff]{2,}")
+# Why she has woken up. A waking adds it to the text for which it looks for skills, so only a trigger may count on it.
+WAKE_WORDS = {"creator", "schedule", "manual", "birth", "being", "peer", "briefing", "life", "checkin", "urgent", "signal"}
+_LETTER = r"[a-z0-9\u00df-\u024f\u0400-\u04ff]"  # of a script that has spaces between words
 MAX_SKILL_BYTES = 64_000
 
 
@@ -31,17 +34,6 @@ def _validate_slug(slug: str) -> str:
     if not _SLUG_RE.fullmatch(slug):
         raise ValueError("Use lowercase ASCII letters and digits, with optional internal '-' or '_'.")
     return slug
-
-
-def _tokenize(text: str) -> set[str]:
-    return {m.group(0).lower() for m in _WORD_RE.finditer(text or "")}
-
-
-def _trigrams(text: str) -> set[str]:
-    cleaned = re.sub(r"\s+", " ", (text or "").lower()).strip()
-    if len(cleaned) < 3:
-        return {cleaned} if cleaned else set()
-    return {cleaned[i:i + 3] for i in range(len(cleaned) - 2)}
 
 
 def _parse_frontmatter(raw: str) -> tuple[dict[str, Any], str]:
@@ -304,58 +296,35 @@ class SkillManager:
         }
 
     def find_relevant(self, query_text: str, *, limit: int = 3, min_score: float = 0.12) -> list[dict[str, Any]]:
-        """Return up to `limit` active skills genuinely relevant to `query_text`."""
-        q = str(query_text or "").strip()
-        if not q:
-            return []
-        skills = self.list_skills(include_archived=False)
-        if not skills:
-            return []
+        """Return up to `limit` active skills genuinely relevant to `query_text`.
 
-        q_lower = q.lower()
-        q_words = _tokenize(q)
-        q_tris = _trigrams(q)
+        One of the triggers is enough, in any form. Otherwise the text must share a telling word with the description. A long
+        text must share two, and so must one in a language whose fillers we do not know, where short words do not count.
+        """
+        text = str(query_text or "").lower()
+        words = question_words(text)
+        if not words:
+            return []
+        telling = [word for word in words if word not in FILLERS]
+        said = {stem for word in telling for stem in word_stems(word)}
+        known_language = len(words) < 4 or len(telling) < len(words) * 0.8
         scored: list[tuple[float, dict[str, Any]]] = []
-
-        for sk in skills:
+        for sk in self.list_skills(include_archived=False):
             score = 0.0
-            # Direct trigger substring/word matches get highest priority
-            for trig in sk.get("triggers") or []:
+            for trig in sk["triggers"]:
                 tl = trig.lower().strip()
-                if not tl:
-                    continue
-                if len(tl) <= 4:
-                    matched = bool(re.search(rf"(?<![a-zA-Z0-9\u0400-\u04ff]){re.escape(tl)}(?![a-zA-Z0-9\u0400-\u04ff])", q_lower))
-                else:
-                    matched = tl in q_lower
-                if matched:
+                parts = [word for word in question_words(tl) if word not in FILLERS]
+                # A word may go on after a long trigger, as in languages that write words together, but not after a short one.
+                as_it_is = rf"(?<!{_LETTER}){re.escape(tl)}" + (rf"(?!{_LETTER})" if len(tl) <= 4 else "")
+                if tl and re.search(as_it_is, text) or parts and all(word_stems(word) & said for word in parts):
                     score += 0.65
-                else:
-                    t_words = _tokenize(tl)
-                    if t_words and (t_words & q_words):
-                        score += 0.40 * (len(t_words & q_words) / len(t_words))
-
-            meta_text = " ".join([
-                sk.get("slug", ""),
-                sk.get("name", ""),
-                sk.get("summary", ""),
-                " ".join(sk.get("tags") or []),
-                " ".join(sk.get("triggers") or []),
-            ])
-            s_words = _tokenize(meta_text)
-            if q_words and s_words:
-                overlap = len(q_words & s_words)
-                if overlap:
-                    score += 0.35 * (overlap / max(1, min(len(q_words), len(s_words))))
-
-            # Trigram similarity catches Cyrillic/English inflections (e.g. сервер/сервера)
-            s_tris = _trigrams(meta_text)
-            if q_tris and s_tris:
-                tri_inter = len(q_tris & s_tris)
-                if tri_inter >= 3:
-                    jaccard = tri_inter / max(1, len(q_tris | s_tris))
-                    score += 0.45 * min(1.0, jaccard * 3.0)
-
+            about = Question(" ".join([sk["slug"], sk["name"], sk["summary"], *sk["tags"]]))
+            for word in about.words:
+                if word not in WAKE_WORDS and word_stems(word) & said:
+                    if known_language:
+                        score += 0.2 if len(word) > 3 and len(telling) < 60 else 0.1
+                    elif len(word) > 5:
+                        score += 0.1
             if score >= min_score:
                 item = dict(sk)
                 item["relevance"] = round(min(1.0, score), 3)

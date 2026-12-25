@@ -723,7 +723,14 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 return
 
             if path == "/api/computer/revoke":
-                world.computer.revoke_access()
+                if isinstance(data.get("request"), dict):  # the button "Deny" under this request
+                    try:
+                        world.computer.deny_access(shown=data["request"])
+                    except ValueError as exc:
+                        self._send_json({"ok": False, "error": str(exc)}, 400)
+                        return
+                else:
+                    world.computer.revoke_access()
                 st = world.computer.status()
                 world.publish("computer_use_updated", st)
                 self._send_json({"ok": True, "computer_use": st})
@@ -781,6 +788,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 with world.config.locked():
                     world.config.refresh()
                     _cfg_snapshot = world.config.mutation_snapshot()
+                    first_calendar = not world.connectors.calendar_source_ids()
                     if data.get("ui_language") in ("en", "uk"):
                         world.config.ui_language = data["ui_language"]
                         changed = True
@@ -988,7 +996,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         "connectors_enabled", "email_triage_enabled"} & data.keys():
                         world.monitors.dismiss_disabled_prompts()
                     if {"calendar_ics_paths", "calendar_ics_urls", "calendar_cli_cmd"} & data.keys():
-                        world.monitors.watch_first_calendar()
+                        world.monitors.watch_first_calendar(first=first_calendar)
                     if telegram and telegram.enabled:
                         telegram.start()
                     world.publish("settings_updated", {"ui_language": world.config.ui_language})

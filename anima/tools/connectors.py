@@ -21,7 +21,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -34,6 +34,7 @@ from .web import (
 )
 
 RDATE_GROUP_GAP = 12 * 3600
+MAX_BESIDE, MAX_OVERLAPS, MAX_COUNTED = 25, 100_000, 500_000  # whoever publishes a calendar must not be able to hold up the home with it
 STALE_REVISION = "Older calendar revisions were ignored."
 PARTIAL_CALENDAR = "Partial calendar. Some events may be missing."
 NO_CALENDAR = "No calendar is connected yet."
@@ -86,22 +87,55 @@ def wrap_untrusted_external(source: str, text: str) -> str:
 
 
 ROOM_NEEDS_SERVER_MODE = "This command names a file or folder in a resident's room, which she can change. It runs only with Server Mode on."
+COMMAND_ONLY = "The approval covers this command. The files that it starts can be changed later."
+
+
+def _shell_words(line: str) -> list[str]:
+    lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+    lexer.whitespace_split, lexer.commenters = True, ""
+    try:
+        return list(lexer)
+    except ValueError:  # a quotation mark without the second one
+        return line.split()
 
 
 def names_a_room(config: Config, cmd: list[str]) -> bool:
-    """The creator approves a command, not the file behind it, and a resident can change the files of her room."""
+    """The creator approves a command, not the file behind it, and a resident can change the files of her room.
+
+    It goes by the text: through quotes, `~`, variables, `cd`, `env -C`, relative paths and links. A path that is put together in another way
+    is not found.
+    """
     def bare(said: Any) -> str:
         return re.sub(r"[\\'\"]", "", str(said)).casefold()
 
-    names = {bare(name) for name in (config.rooms_dir, config.rooms_dir.resolve())}
-    for part in cmd:
-        text = os.path.expandvars(part).replace("~", os.path.expanduser("~"))  # a shell line may have it in the middle
-        try:
-            path = Path(text).resolve()
-        except (OSError, RuntimeError, ValueError):  # no path at all
-            path = Path()
-        if any(name in bare(said) for name in names for said in (text, path)):
-            return True
+    def folder(path: str) -> str:
+        return os.path.join(path, "").casefold()
+
+    rooms = os.path.realpath(config.rooms_dir)
+    # Each argument in two readings: a variable may be ours, or one of the line itself, which can hold any folder.
+    lines = [[re.sub(r"~[\w.-]*", lambda m: os.path.expanduser(m.group()), read(part)) for part in cmd]
+             for read in (os.path.expandvars, lambda part: re.sub(r"(\$(\w+|\{[^}]*\}|\([^()]*\)))+", ".", part))]
+    if any(bare(name) in bare(part) for name in (config.rooms_dir, rooms) for line in lines for part in line):
+        return True
+    paths: dict[str, None] = {}
+    for line in lines:  # the list grows, as a word can be a whole line for another shell
+        for before, word in zip(["", *line], line):
+            if (inner := _shell_words(word)) != [word]:
+                lines.append(inner)
+            for said in (word, word.rpartition("=")[2]):
+                if "\0" not in said and ("/" in said or before in ("cd", "pushd") or before.startswith("-")):
+                    paths[said] = None
+    try:
+        starts = [os.getcwd(), os.path.expanduser("~")]
+    except OSError:  # deleted since the home was started
+        starts = [os.path.expanduser("~")]
+    for start in starts:  # from each folder that is named on to the next
+        for path in list(paths)[:500]:
+            place = os.path.realpath(os.path.join(start, path))
+            if folder(place).startswith(folder(rooms)):
+                return True
+            if place not in starts and len(starts) < 40 and os.path.isdir(place):
+                starts.append(place)
     return False
 
 
@@ -140,13 +174,7 @@ def _is_public_url(url: str, *, raise_dns_error: bool = False) -> tuple[bool, st
 
 
 def _unfold_ics_lines(raw: str) -> list[str]:
-    unfolded: list[str] = []
-    for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        if (line.startswith(" ") or line.startswith("\t")) and unfolded:
-            unfolded[-1] += line[1:]
-        else:
-            unfolded.append(line)
-    return unfolded
+    return re.sub(r"\n[ \t]", "", raw.replace("\r\n", "\n").replace("\r", "\n")).split("\n")
 
 
 def _unescape_ics(val: str) -> str:
@@ -232,8 +260,9 @@ def _midnight(local: datetime) -> datetime:
 
 def _recurring_starts(
     start: datetime, tz: Any, rule: str, earliest: datetime, latest: datetime, all_day: bool = False,
+    counted: list[int] | None = None,
 ) -> list[datetime]:
-    """Expand daily/weekly recurrence in wall time. COUNT precedes EXDATE filtering."""
+    """Expand daily/weekly recurrence in wall time. COUNT precedes EXDATE filtering. `counted` sums up its steps for a calendar."""
     parts = dict(pair.split("=", 1) for pair in rule.split(";") if "=" in pair)
     freq = parts.get("FREQ")
     if freq not in ("DAILY", "WEEKLY") or set(parts) - {"FREQ", "BYDAY", "WKST", "INTERVAL", "COUNT", "UNTIL"}:
@@ -272,6 +301,10 @@ def _recurring_starts(
     # Only revisit earlier blocks when a timezone gap can affect the count.
     if (count is not None and not isinstance(tz, timezone)
             and count <= (last_day // period + 1) * len(offsets)):
+        counted = [0] if counted is None else counted
+        if counted[0] + count > MAX_COUNTED:
+            raise ValueError("Too many repetitions to count")
+        counted[0] += count
         first_block = 0
     generated = first_block * len(offsets)
     result = []
@@ -496,7 +529,7 @@ def _latest_components(
 
 def _range_instances(
     selected: list[dict[str, Any]], window_start: datetime | None, window_end: datetime | None,
-    default_tz: Any, warnings: list[str] | None,
+    default_tz: Any, warnings: list[str] | None, counted: dict[Any, list[int]],
 ) -> list[dict[str, Any]]:
     """Apply THISANDFUTURE to generated slots, leaving explicit exceptions independent."""
     masters = {c["uid"]: c for c in selected if c.get("uid") and not c.get("recurrence_id")}
@@ -517,7 +550,7 @@ def _range_instances(
             value, _, _ = _parse_ics_dt(raw, params, default_tz=tz)
             if value:
                 excluded.add(_revision_key(value))
-        dates = [_parse_ics_dt(raw, params, default_tz=tz)[0] for raw, params in master.get("rdates", [])]
+        dates = sorted(d for raw, params in master.get("rdates", []) if (d := _parse_ics_dt(raw, params, default_tz=tz)[0]))
         ordered = sorted(boundaries)
         for index, anchor in enumerate(ordered):
             change = ranges.get(uid, {}).get(anchor)
@@ -531,7 +564,7 @@ def _range_instances(
                 # to the previous override. Expand the inverse window so an
                 # occurrence moved into view from either side is not lost.
                 delta = change["start_dt"].astimezone(tz) - anchor.astimezone(tz)
-                slots = {d for d in dates if d is not None}
+                slots = set(dates[bisect_right(dates, anchor):bisect_left(dates, until) if until else None])
                 duration = change.get("end_dt", change["start_dt"]) - change["start_dt"]
                 if "duration" in change:
                     duration = sum(change["duration"], timedelta())
@@ -540,7 +573,8 @@ def _range_instances(
                     left = max(anchor, window_start - delta - duration - margin)
                     right = window_end - delta + margin
                     slots.update(_recurring_starts(master["start_dt"], tz, master["rrule"].upper(),
-                                                   left, min(right, until) if until else right, bool(master.get("all_day"))))
+                                                   left, min(right, until) if until else right, bool(master.get("all_day")),
+                                                   counted.setdefault(master.get("_source_id"), [0])))
                 for slot in slots:
                     if (slot <= anchor or (until and slot >= until) or (uid, slot) in detached
                             or _revision_key(slot) in excluded):
@@ -570,8 +604,9 @@ def _expand_components(
     events: list[dict[str, Any]] = []
     overrides: set[tuple[str, datetime]] = set()
     replacements: list[dict[str, Any]] = []
+    counted: dict[Any, list[int]] = {}
     selected = _latest_components(components, default_tz, cancellations)
-    for cur in _range_instances(selected, window_start, window_end, default_tz, warnings):
+    for cur in _range_instances(selected, window_start, window_end, default_tz, warnings, counted):
         if cancellations is not None and cur.get("future") and not cur.get("range_start") and cur.get("uid"):
             cancellations.append({"uid": cur["uid"], "observed_range": cur["recurrence_id"].isoformat()})
         if (cancellations is not None and cur.get("uid") and not cur.get("recurrence_id")
@@ -626,7 +661,8 @@ def _expand_components(
                 if rrule and window_start and window_end:
                     try:
                         lookback = nominal + elapsed + (timedelta(days=1) if nominal else timedelta())
-                        starts = _recurring_starts(start_dt, ev_tz, rrule, window_start - lookback, window_end, base_ev["all_day"])
+                        starts = _recurring_starts(start_dt, ev_tz, rrule, window_start - lookback, window_end, base_ev["all_day"],
+                                                   counted.setdefault(cur.get("_source_id"), [0]))
                     except (ValueError, OverflowError):
                         valid_series = False
                         if warnings is not None:
@@ -718,34 +754,37 @@ def _expand_components(
 def detect_calendar_conflicts(
     events: list[dict[str, Any]], *, now_utc: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Detect overlapping timed, non-cancelled events."""
-    timed = [
-        e for e in events
-        if not e.get("all_day") and not e.get("transparent") and str(e.get("status") or "").upper() != "CANCELLED"
-    ]
-    timed.sort(key=lambda e: e["start"])
-    conflicts: list[dict[str, Any]] = []
-    for i in range(len(timed)):
-        a = timed[i]
-        a_end = a.get("_end_dt") or datetime.fromisoformat(a["end"])
-        for j in range(i + 1, len(timed)):
-            b = timed[j]
-            b_start = b.get("_start_dt") or datetime.fromisoformat(b["start"])
-            if b_start >= a_end:
-                break
-            b_end = b.get("_end_dt") or datetime.fromisoformat(b["end"])
-            overlap_end = min(a_end, b_end)
-            if now_utc is not None and overlap_end <= now_utc:
-                continue
-            overlap_mins = int((overlap_end - b_start).total_seconds() // 60)
-            if overlap_mins > 0:
-                conflicts.append({
-                    "event_a": {k: a[k] for k in ("title", "start", "end", "uid", "recurrence_id", "range_start", "series_slot", "series_day", "extra_starts", "sequence", "revision_time") if k in a},
-                    "event_b": {k: b[k] for k in ("title", "start", "end", "uid", "recurrence_id", "range_start", "series_slot", "series_day", "extra_starts", "sequence", "revision_time") if k in b},
-                    "overlap_minutes": overlap_mins,
-                    "_sources": sorted({e["_source_id"] for e in (a, b) if e.get("_source_id")}),
-                })
-    return conflicts
+    """Detect overlapping timed, non-cancelled events.
+
+    Where many go on at once, as at a conference, each is paired with the first ones of those that have begun before it.
+    """
+    minute = timedelta(minutes=1)
+    fields = ("title", "start", "end", "uid", "recurrence_id", "range_start", "series_slot", "series_day", "extra_starts", "sequence", "revision_time")
+    timed = []
+    for e in events:
+        if e.get("all_day") or e.get("transparent") or str(e.get("status") or "").upper() == "CANCELLED":
+            continue
+        start = e.get("_start_dt") or datetime.fromisoformat(e["start"])
+        end = e.get("_end_dt") or datetime.fromisoformat(e["end"])
+        if end - start >= minute and (now_utc is None or end > now_utc):
+            timed.append((e["start"], start, end, e.get("_source_id"), {k: e[k] for k in fields if k in e}))
+    timed.sort(key=lambda entry: entry[0])
+    conflicts = []
+    going_on: list[int] = []
+    for n, (_, start, end, source, event) in enumerate(timed):
+        if len(conflicts) > MAX_OVERLAPS:
+            break
+        going_on = [m for m in going_on if timed[m][2] - start >= minute]
+        for m in going_on[:MAX_BESIDE]:
+            _, _, earlier_end, other, earlier = timed[m]
+            conflicts.append((m, n, {
+                "event_a": earlier,
+                "event_b": event,
+                "overlap_minutes": int((min(earlier_end, end) - start).total_seconds() // 60),
+                "_sources": sorted({one for one in (other, source) if one}),
+            }))
+        going_on.append(n)
+    return [conflict for _, _, conflict in sorted(conflicts, key=lambda found: found[:2])]
 
 
 def meeting_title(title: str) -> str:
@@ -865,6 +904,7 @@ class ConnectorManager:
             "calendar_ics_urls": len(self.config.calendar_ics_urls),
             "calendar_cli_configured": bool(str(self.config.calendar_cli_cmd or "").strip()),
             "email_configured": self.config.inbox_configured(),
+            "email_problem": self.email_channel.problem if self.email_channel else "",
             "github_configured": bool(self.config.get_github_token()),
             "telegram_configured": bool(self.config.get_telegram_token()),
         }
@@ -998,14 +1038,16 @@ class ConnectorManager:
         return not stamp or self.store is None or self.store.kv_get("calendar_snapshot") == stamp["digest"]
 
     def _queued_calendar_slots(self, shifted: dict[str, set[datetime]]) -> set[tuple[str, str]]:
-        """Only unacknowledged calendar alerts need durable removal evidence."""
+        """Only calendar alerts that are still valid need durable removal evidence."""
         slots = set()
         for row in self.store.query(
-            "SELECT category,detail FROM life_signals WHERE consumed_at IS NULL "
-            "AND (dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%')"
+            "SELECT category,detail FROM life_signals WHERE dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%'"
         ):
-            detail = json.loads(row["detail"])
-            events = (detail["event_a"], detail["event_b"]) if row["category"] == "calendar_conflict" else (detail,)
+            try:
+                detail = json.loads(row["detail"])
+                events = (detail["event_a"], detail["event_b"]) if row["category"] == "calendar_conflict" else (dict(detail),)
+            except (KeyError, TypeError, ValueError):  # damaged
+                continue
             for event in events:
                 if event.get("uid"):
                     original = event.get("recurrence_id")
@@ -1380,7 +1422,7 @@ class ConnectorManager:
                 if argv and not self.config.server_mode and names_a_room(self.config, argv):
                     problems.append(f"Calendar command: {ROOM_NEEDS_SERVER_MODE}")
                 elif argv:
-                    res = subprocess.run(argv, capture_output=True, text=True, timeout=15, shell=False)
+                    res = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, shell=False)
                     if res.returncode:
                         raise ValueError("Calendar command failed")
                     if "BEGIN:VCALENDAR" in res.stdout.upper():
@@ -1523,9 +1565,11 @@ class ConnectorManager:
                     f"'{c['event_a']['title']}' ({a_s} {a_tz}) vs "
                     f"'{c['event_b']['title']}' ({b_s} {b_tz})"
                 )
-        brief = [line[:200] for line in lines] + short
-        while len("\n".join(brief)) > 900:
-            brief.pop()
+        brief, room = [], 901
+        for line in [line[:200] for line in lines] + short:
+            if (room := room - len(line) - 1) < 0:
+                break
+            brief.append(line)
         if left := len(lines) + len(listed) - len(brief):
             brief.append(f"- and {left} more, see connectors(action='calendar_upcoming')")
         lines += listed

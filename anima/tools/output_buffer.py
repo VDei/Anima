@@ -41,6 +41,39 @@ def _safe_fts_query(raw: str) -> str:
     return " OR ".join(f'"{t}"' for t in tokens[:8])
 
 
+def _places(content: str, query: str, limit: int) -> list[str]:
+    """The places of an answer that hold words of a query, those with most of them first.
+
+    One line can be the whole answer, as in minified JSON, so a long one is shown only around the match.
+    """
+    terms = list(dict.fromkeys(t.lower() for t in re.findall(r"\S+", query) if len(t) >= 2))[:12] or [query.lower()]
+    pattern = re.compile("|".join(map(re.escape, terms)), re.IGNORECASE)
+    found, lines, start = [], [], 0
+    for n, raw in enumerate(content.splitlines(keepends=True)):
+        line, end = raw.rstrip("\r\n"), 0
+        for match in pattern.finditer(line):
+            if match.end() > end:
+                at = max(0, match.start() - 250) if len(line) > 600 else 0
+                end = at + 600
+                part = line[at:end].lower()
+                found.append((sum(t in part for t in terms) + (query.lower() in part), n, at, start + at))
+        lines.append(line)
+        start += len(raw)
+    places = []
+    for _, n, at, offset in sorted(found, key=lambda place: -place[0])[:limit]:
+        rows = []
+        for i in range(max(0, n - 1), min(len(lines), n + 2)):
+            line = lines[i]
+            if i != n:
+                rows.append(f"L{i + 1}: {line[:300]}{'…' * (len(line) > 300)}")
+            elif len(line) <= 600:
+                rows.append(f"L{i + 1}: {line}")
+            else:
+                rows.append(f"L{i + 1}, offset {offset}: {'…' * (at > 0)}{line[at:at + 600]}{'…' * (at + 600 < len(line))}")
+        places.append("\n".join(rows))
+    return places
+
+
 class OutputBuffer:
     """Stores bulky tool outputs in SQLite FTS5 and serves targeted search/slices."""
 
@@ -62,15 +95,20 @@ class OutputBuffer:
             return content
 
         now = utc_now()
-        clean_label = str(label or tool_name).strip()[:200]
+        # The label, often an address, stands inside the mark of the answer and must not close it.
+        clean_label = re.sub(r"<(?=[\s/]*untrusted_)", "&lt;", str(label or tool_name).strip()[:200])
         ep_id = None if not episode_id or int(episode_id) <= 0 else int(episode_id)
         with self.store.tx() as c:
-            cur = c.execute(
+            # Her own notes and files are read again and again, and nothing deletes their copies.
+            same = c.execute(
+                "SELECT id FROM tool_outputs WHERE being_id = ? AND tool_name = ? AND label = ? AND char_count = ? AND content = ? "
+                "ORDER BY id DESC LIMIT 1", (being_id, tool_name, clean_label, len(content), content),
+            ).fetchone() if force else None
+            out_id = same["id"] if same else int(c.execute(
                 "INSERT INTO tool_outputs(being_id, episode_id, tool_name, label, content, char_count, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (being_id, ep_id, tool_name, clean_label, content, len(content), now),
-            )
-            out_id = int(cur.lastrowid)
+            ).lastrowid)
 
         lines = content.count("\n") + 1
         head = content[:PREVIEW_HEAD].rstrip()
@@ -213,19 +251,7 @@ class OutputBuffer:
             )
             if not row:
                 return f"Output #{output_id} not found."
-            content = str(row["content"])
-            terms = [t.lower() for t in re.findall(r"\S+", q) if len(t) >= 2] or [q.lower()]
-            lines = content.splitlines()
-            hits: list[str] = []
-            for idx, line in enumerate(lines):
-                low = line.lower()
-                if any(t in low for t in terms):
-                    lo = max(0, idx - 1)
-                    hi = min(len(lines), idx + 2)
-                    snippet = "\n".join(f"L{j + 1}: {lines[j]}" for j in range(lo, hi))
-                    hits.append(snippet)
-                    if len(hits) >= max(1, min(12, int(limit or 5))):
-                        break
+            hits = _places(str(row["content"]), q, max(1, min(12, int(limit or 5))))
             if not hits:
                 return f"No matches for '{q}' in output #{output_id}."
             safe_label = redact_all_secrets(str(row["label"]), secret)
@@ -249,7 +275,11 @@ class OutputBuffer:
         out_lines = [f"Matches for '{q}' across offloaded outputs:"]
         for r in rows:
             safe_label = redact_all_secrets(str(r["label"]), secret)
-            safe_snip = redact_all_secrets(str(r["snip"]), secret)
+            snip = str(r["snip"])
+            if len(snip) > 600:  # a single word can be very long, for example encoded data
+                at = max(0, snip.find(">>") - 250)
+                snip = snip[at:at + 600]
+            safe_snip = redact_all_secrets(snip, secret)
             shown = _framed(r, safe_label, safe_snip, secret, kind="_fts")
             out_lines.append(f"- #{r['id']} [{r['tool_name']} · {safe_label} ({r['char_count']} chars)]:"
                              + (" " if shown == safe_snip else "\n") + shown)

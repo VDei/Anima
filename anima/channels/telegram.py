@@ -32,6 +32,7 @@ from typing import Any
 
 from ..core.being import BeingRoom
 from ..core.world import HOME_COMMANDS, ApprovalBusy, World, is_creator_command
+from ..tools.connectors import wrap_untrusted_external
 from ..tools.documents import (
     MAX_DOC_BYTES,
     extract_document_text,
@@ -843,9 +844,11 @@ class TelegramBridge:
                 self._sender.reset(sender_token)
 
         # Also alert the creator in Telegram if a being requested Computer Use access
-        cu_pending = (self.world.computer.status() or {}).get("pending")
-        if isinstance(cu_pending, dict) and cu_pending.get("requested_at"):
-            req_ts = f"{destination}:{cu_pending['requested_at']}"
+        cu = self.world.computer.status()
+        cu_pending, others = cu["pending"], cu["waiting"] - 1
+        if cu_pending and cu_pending.get("requested_at"):
+            # Asked one after another. But a request that he has left unanswered must not hide the next one.
+            req_ts = f"{destination}:{cu_pending['requested_at']}" + (f"|{others}" if others else "")
             last_sent = str(self.world.store.kv_get("telegram_last_cu_req", "") or "")
             if req_ts != last_sent:
                 who = cu_pending.get("being_id") or "primary"
@@ -858,7 +861,8 @@ class TelegramBridge:
                         chat_id,
                         f"🖥️ {bname} is asking for Computer Use access ({mins} min):\n"
                         f"\"{reason}\"\n\n"
-                        f"Reply /allow_computer {mins} to approve, or /revoke_computer to deny.",
+                        f"Reply /allow_computer {mins} to approve, or /deny_computer to deny."
+                        + (f"\n{others} more waiting after this." if others else ""),
                     )
                     self.world.store.kv_set("telegram_last_cu_req", req_ts)
                 except Exception as exc:
@@ -1111,7 +1115,7 @@ class TelegramBridge:
         if not kind:
             return ""
         text = str(msg.get("text") or msg.get("caption") or "").strip()
-        if not re.match(r"(@\s*\S+\s+)?/", text):  # nothing may be added to a command
+        if self._forwarded_author(msg) or not re.match(r"(@\s*\S+\s+)?/", text):  # nothing may be added to a command
             text = f"{text}\n\n[Creator sent a {kind}, but it could not be received: {error}]".strip()
         rest = {k: v for k, v in msg.items() if k not in _ATTACHMENTS}
         try:
@@ -1139,18 +1143,34 @@ class TelegramBridge:
         kind = next((label for key, label in _UNSEEN_KINDS.items() if msg.get(key)), "")
         return f"[Creator sent {kind}, which you cannot open. Tell them if it matters.]" if kind else ""
 
-    def _rest_of_a_long_letter(self, msg: dict[str, Any], chat_id: str, being_id: str, *, addressed: bool) -> str:
-        """The Telegram app cuts a letter of more than 4096 characters. Only the first part says to whom it goes."""
+    @staticmethod
+    def _forwarded_author(msg: dict[str, Any]) -> str:
+        """Who wrote the message, if the creator only forwards it."""
+        origin = msg.get("forward_origin") or {}
+        if not origin and not msg.get("forward_date"):
+            return ""
+        who = origin.get("sender_user") or origin.get("sender_chat") or origin.get("chat") or {}
+        name = " ".join(str(who[key]) for key in ("first_name", "last_name", "title") if who.get(key))
+        if who.get("username"):
+            name += f" (@{who['username']})"
+        return name or f"{origin.get('sender_user_name') or 'somebody'} (account hidden)"
+
+    def _rest_of_a_long_letter(self, msg: dict[str, Any], chat_id: str, being_id: str, *, addressed: bool, forwarded: bool) -> str:
+        """The Telegram app cuts a letter of more than 4096 characters, at a paragraph if there is one in the second half. Only the first part says
+        to whom it goes. The same is true of a comment, behind which the app sends what is forwarded with it."""
         store = self.world.store
         place = [self._current_token().rpartition(":")[0], chat_id]
         number, date = msg.get("message_id"), msg.get("date")
         if not isinstance(number, int) or not isinstance(date, int):
             return being_id
-        before = store.kv_get("telegram_long_letter")
-        if not addressed and before and before[:2] == place and before[2] + 1 == number and 0 <= date - before[3] <= 2:
+        before = store.kv_get("telegram_last_letter" if forwarded else "telegram_long_letter")
+        # Right behind it, or this very message once more, after a download that failed.
+        if not addressed and before and before[:2] == place and 0 <= number - before[2] <= 1 and 0 <= date - before[3] <= 2:
             being_id = before[4]
-        if being_id != "primary" and len(str(msg.get("text") or "")) >= 3500:
-            store.kv_set("telegram_long_letter", [*place, number, date, being_id])
+        if being_id != "primary":
+            store.kv_set("telegram_last_letter", [*place, number, date, being_id])
+            if not forwarded and len(str(msg.get("text") or "")) >= 2000:
+                store.kv_set("telegram_long_letter", [*place, number, date, being_id])
         return being_id
 
     def _album_recipient(
@@ -1176,6 +1196,8 @@ class TelegramBridge:
                 reply = message.get("reply_to_message")
                 if route in bindings:
                     owners.add(bindings[route])
+                elif self._forwarded_author(message):  # its caption is no address
+                    owners = owners or {self._rest_of_a_long_letter(message, chat_id, "primary", addressed=False, forwarded=True)}
                 elif caption.startswith("@"):
                     parts = caption[1:].split(None, 1)
                     found = self.world.get_being(parts[0]) if parts else None
@@ -1219,6 +1241,7 @@ class TelegramBridge:
 
             msg = upd.get("message") or {}
             text = str(msg.get("text") or msg.get("caption") or "").strip()
+            author = self._forwarded_author(msg)  # what somebody else wrote is neither a command nor an address
             voice_obj = msg.get("voice")
             photos = msg.get("photo")
             anim_obj = msg.get("animation")
@@ -1258,13 +1281,13 @@ class TelegramBridge:
                 reply_target, quoted = self._reply_target(chat_id, replied.get("message_id", 0), include_creator=True)
             # A temporary download or storage error may outlive a rename.
             # Bind retries and text-only fallbacks to the first recipient.
-            address = text.startswith("@")
+            address = text.startswith("@") and not author
             route = [self._current_token().rpartition(":")[0], chat_id, original or upd]
             route_id = hashlib.sha256(json.dumps(route, sort_keys=True).encode()).hexdigest()
             store = self.world.store
             pinned = store.kv_get("telegram_recipients", {}).get(route_id)
             album = msg.get("media_group_id")
-            home_command = bool(text) and text.split(maxsplit=1)[0].lower() in HOME_COMMANDS
+            home_command = bool(text) and not author and text.split(maxsplit=1)[0].lower() in HOME_COMMANDS
             if album and not home_command:
                 pinned = self._album_recipient(chat_id, album, batch or ([original] if original else updates))
                 if not pinned:
@@ -1292,7 +1315,7 @@ class TelegramBridge:
                     continue
 
             if not home_command and not album:
-                being_id = self._rest_of_a_long_letter(msg, chat_id, being_id, addressed=address or isinstance(replied, dict))
+                being_id = self._rest_of_a_long_letter(msg, chat_id, being_id, addressed=address or isinstance(replied, dict), forwarded=bool(author))
             if not home_command and (address or album or being_id != "primary" or isinstance(replied, dict)):
                 with store.tx():
                     bindings = store.kv_get("telegram_recipients", {})
@@ -1305,12 +1328,16 @@ class TelegramBridge:
             telegram_context = None
             if isinstance(msg.get("message_id"), int) and msg["message_id"] > 0:
                 bot_id = self._current_token().rpartition(":")[0]
-                telegram_context = (self._sent_key(chat_id, msg["message_id"], bot_id), text)
+                telegram_context = (self._sent_key(chat_id, msg["message_id"], bot_id), f"[Forwarded. Written by {author}] {text}" if author else text)
 
             # Keep commands separate from generated file notes and extracted content.
-            caption_command = text if is_creator_command(text) and (voice_obj or photos or has_doc or has_anim or described) else ""
+            caption_command = text if not author and is_creator_command(text) and (voice_obj or photos or has_doc or has_anim or described) else ""
             if described and not caption_command:
                 text = f"{text}\n\n{described}".strip()
+            caption = text
+            if author:
+                shown = wrap_untrusted_external("telegram:forwarded", f"Written by {author}\n\n{text}".strip())
+                text = f"[Creator forwarded this message to show it to you]\n{shown}"
 
             # Update numbers can repeat across bots and after idle periods.
             identity = [self._current_token().rpartition(":")[0], chat_id, being_id, upd]
@@ -1320,8 +1347,8 @@ class TelegramBridge:
             pending: dict[Path, bytes] = {}
             attachments: list[dict[str, Any]] = []
             if voice_obj and not caption_command:
-                caption = text
-                channel = "telegram_voice"
+                before_voice = text
+                channel = "telegram" if author else "telegram_voice"  # the creator's own voice she may answer with hers
                 self._last_stt_reason = "not_configured"
                 fsize = voice_obj.get("file_size")
                 raw_audio: bytes | None = None
@@ -1334,16 +1361,16 @@ class TelegramBridge:
                         self._last_stt_reason = "oversized_audio"
                 heard = self._transcribe_voice(raw_audio) if raw_audio else ""
                 if heard:
-                    text = f"[Voice message]: {heard}"
+                    text = f"[Voice message]: {wrap_untrusted_external('telegram:forwarded', heard) if author else heard}"
                 elif self._last_stt_reason in ("rate_limited", "http_error", "network_error", "redirect_blocked", "bad_response", "download_error"):
                     text = f"[Creator sent a voice message, but speech-to-text is temporarily unavailable ({self._last_stt_reason}).]"
                 elif self._last_stt_reason in ("oversized_audio", "empty_transcript"):
                     text = f"[Creator sent a voice message, but the audio could not be transcribed ({self._last_stt_reason}).]"
                 else:
                     text = "[Creator sent a voice message, but no speech-to-text backend (mlx_whisper / Groq / faster-whisper / Gemini / OpenAI key) is configured yet to transcribe it.]"
-                text = f"{caption}\n\n{text}".strip()
+                text = f"{before_voice}\n\n{text}".strip()
                 if heard and telegram_context:
-                    telegram_context = (telegram_context[0], text)
+                    telegram_context = (telegram_context[0], f"{telegram_context[1]}\n\n[Voice message]: {heard}".strip())
 
             if caption_command and (isinstance(replied, dict) or album):
                 # Global commands can reply to service notices. No resident
@@ -1356,7 +1383,7 @@ class TelegramBridge:
                 if raw_img:
                     img_ok, canon_mime, canon_ext, img_reason = validate_static_image_bytes(raw_img)
                     if img_ok:
-                        if self._legacy_media_replay(uid, being_id, raw_img, text):
+                        if self._legacy_media_replay(uid, being_id, raw_img, caption):
                             self._advance_offset(uid + 1)
                             continue
                         media_dir = self.world.config.home / "media"
@@ -1383,7 +1410,7 @@ class TelegramBridge:
                     img_ok, canon_mime, canon_ext, _ = validate_static_image_bytes(raw_thumb, max_bytes=MAX_THUMB_BYTES)
                     if img_ok:
                         note = "[GIF/Animation attached — showing static Telegram preview frame only; raw animation was not decoded locally for security]"
-                        if self._legacy_media_replay(uid, being_id, raw_thumb, f"{text}\n\n{note}".strip()):
+                        if self._legacy_media_replay(uid, being_id, raw_thumb, f"{caption}\n\n{note}".strip()):
                             self._advance_offset(uid + 1)
                             continue
                         media_dir = self.world.config.home / "media"
@@ -1400,7 +1427,7 @@ class TelegramBridge:
                 if raw_img:
                     img_ok, canon_mime, canon_ext, img_reason = validate_static_image_bytes(raw_img)
                     if img_ok:
-                        if self._legacy_media_replay(uid, being_id, raw_img, text):
+                        if self._legacy_media_replay(uid, being_id, raw_img, caption):
                             self._advance_offset(uid + 1)
                             continue
                         media_dir = self.world.config.home / "media"
@@ -1444,7 +1471,7 @@ class TelegramBridge:
                     text = f"{text}\n\n{note}".strip() if text else note
                 else:
                     media_dir = self.world.config.home / "media"
-                    if self._legacy_media_replay(uid, being_id, raw_doc, text, filename=safe_name):
+                    if self._legacy_media_replay(uid, being_id, raw_doc, caption, filename=safe_name):
                         self._advance_offset(uid + 1)
                         continue
                     media_name = storage_basename(f"{receipt}_{safe_name}")

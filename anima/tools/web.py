@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import codecs
 import html
 import http.client
 import ipaddress
@@ -58,7 +59,8 @@ _CRED_KEY_NAMES = frozenset({
 })
 _BEARER_RE = re.compile(  # but no ordinary word, as in "bearer authentication"
     r"(?i)\bbearer\s+(?:(?=[A-Za-z._~+/-]*\d)[A-Za-z0-9._~+/-]{8,}|[A-Za-z0-9._~+/-]{24,})=*")
-_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b")
+_JWT_RE = re.compile(  # after a dash only up to the next one: from each `eyJ` to the end, a text full of them would take minutes
+    r"(?:(?<![\w-])eyJ[A-Za-z0-9_-]{8,}|(?<=-)eyJ[A-Za-z0-9_]{8,})\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b")
 _KNOWN_KEY_RE = re.compile(
     r"\b(?:tvly-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}"
     r"|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[abeoprs]-[A-Za-z0-9-]{10,}"
@@ -73,8 +75,12 @@ _OPAQUE_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]{40})(?=[a-z0-9_-]*[A-Z])(?=[A-Z0-9_-]*[a-z])(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]+"
 )
 _UNTRUSTED_TAG_RE = re.compile(r"<([\s/]*)untrusted_web_content\b", re.IGNORECASE)
-_HIDDEN_MARKUP_RE = re.compile(r"<!--|-->|</?(?:script|style)\b", re.IGNORECASE)
+_HIDDEN_MARKUP_RE = re.compile(r"<!--(?!-?>)|--!?>|</?(?:script|style)(?=[\s/>])", re.IGNORECASE)  # "<!-->" only ends a comment
+_ENDLESS_NUMBER_RE = re.compile(r"&#\d{4301,};?")
 _LINE_END_RE = re.compile(r"<(?=(?:br|/p|/div|/tr|/li|/h[1-6])\b)", re.IGNORECASE)
+_SELF_DESCRIPTION_RE = re.compile(rb"<!--.*?(?:-->|\Z)|<script\b.*?(?:</script|\Z)|<(?:meta\b|\?xml\s)([^>]*)", re.IGNORECASE | re.DOTALL)
+_NAMED_CHARSET_RE = re.compile(rb"\b(?:charset|encoding)\s*=[\s\"']*([\w.:-]+)", re.IGNORECASE)
+_OTHER_META_RE = re.compile(rb"\b(?:name|property|itemprop)\s*=", re.IGNORECASE)
 
 
 def decode_text(raw: bytes, charset: str | None) -> str:
@@ -84,6 +90,24 @@ def decode_text(raw: bytes, charset: str | None) -> str:
     except (LookupError, ValueError):
         text = raw.decode("utf-8", errors="replace")
     return text.encode("utf-8", errors="replace").decode("utf-8")  # half an emoji, possible in utf-7, cannot be saved
+
+
+def page_charset(raw: bytes, header: str | None) -> str | None:
+    """The charset of a web page, found as browsers do. Many older servers name none and leave that to the page itself."""
+    if raw.startswith(codecs.BOM_UTF8):
+        return "utf-8"
+    if header or not raw[:1000].lstrip().startswith(b"<"):
+        return header
+    for part in _SELF_DESCRIPTION_RE.finditer(raw):
+        if part[1] and not _OTHER_META_RE.search(part[1]) and (named := _NAMED_CHARSET_RE.search(part[1])):
+            charset = named[1].decode("ascii")
+            return charset if decode_text(b"<meta", charset) == "<meta" else None  # in UTF-16 it would not have been found
+    return None
+
+
+def unescape(markup: str) -> str:
+    """As html.unescape(), which refuses the whole text because of one number with thousands of digits."""
+    return html.unescape(_ENDLESS_NUMBER_RE.sub("\ufffd", markup))
 
 
 def strip_tags(markup: str) -> str:
@@ -102,7 +126,7 @@ def visible_text(markup: str) -> str:
     """The lines that a reader of the page sees, without style sheets, scripts and comments."""
     out, at, hidden = [], 0, ""
     for m in _HIDDEN_MARKUP_RE.finditer(markup):
-        token = m.group().lower()
+        token = m.group().lower().replace("!>", ">")
         if hidden and token == hidden:
             hidden, at = "", m.end() if token == "-->" else m.start()
         elif not hidden and token in ("<!--", "<script", "<style"):
@@ -110,7 +134,8 @@ def visible_text(markup: str) -> str:
             hidden = "-->" if token == "<!--" else "</" + token[1:]
     if not hidden:
         out.append(markup[at:])
-    text = html.unescape(strip_tags(_LINE_END_RE.sub("\n<", " ".join(out))))
+    text = re.sub(r"<(?![a-zA-Z/!?])", "&lt;", _LINE_END_RE.sub("\n<", " ".join(out)))  # "5 < 7" is no tag
+    text = unescape(strip_tags(text))
     return "\n".join(line for line in (" ".join(part.split()) for part in text.splitlines()) if line)
 
 
@@ -193,7 +218,8 @@ def scrub_url_credentials(url: str, secret: str = "") -> str:
 def wrap_untrusted_web(tool_name: str, body: str, *, source_url: str = "", secret: str = "") -> str:
     """Wrap untrusted web output in explicit markers (defense-in-depth, not a complete prompt-injection barrier)."""
     safe_body = _UNTRUSTED_TAG_RE.sub(lambda m: f"&lt;{'/' * ('/' in m.group(1))}untrusted_web_content", redact_all_secrets(body, secret))
-    safe_src = scrub_url_credentials(source_url, secret).replace('"', "'") if source_url else ""
+    # An address may hold the end of this very mark, or a line break.
+    safe_src = re.sub(r"[<>]|[^\S ]", lambda m: urllib.parse.quote(m.group()), scrub_url_credentials(source_url, secret)).replace('"', "'")
     attr = f' tool="{tool_name}"' + (f' source="{safe_src[:300]}"' if safe_src else "")
     return f"{UNTRUSTED_WEB_BANNER}\n<untrusted_web_content{attr}>\n{safe_body}\n</untrusted_web_content>"
 
@@ -405,7 +431,7 @@ def _is_public_url(
         return True, ""
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:  # the latter for a name like "a..b.example"
         if _left_to_proxy(parsed):
             return True, ""
         reason = f"DNS resolution failed for {host}: {exc}"
@@ -586,10 +612,10 @@ def read_webpage(
             raw = _read_bounded(resp, MAX_PAGE_BYTES, timeout)
             charset = resp.headers.get_content_charset()
             final_url = scrub_url_credentials(resp.geturl(), tavily_api_key)
-        decoded = decode_text(raw, charset)
+        decoded = decode_text(raw, page_charset(raw, charset))
         if "html" in ctype or "<html" in decoded[:500].lower():
             parser = _HTMLTextExtractor()
-            parser.feed(decoded)
+            parser.feed(_ENDLESS_NUMBER_RE.sub("\ufffd", decoded))
             text = parser.get_text()
             title = re.sub(r"\s+", " ", parser.title).strip()
         else:
@@ -783,22 +809,22 @@ def _search_duckduckgo(query: str, limit: int = 5) -> list[dict[str, str]]:
     snippets = re.findall(r'class="result__snippet"[^>]*>(.*?)</(?:a|div|span)>', body, re.DOTALL)
 
     for idx, (href, raw_title) in enumerate(blocks[:limit]):
-        link = html.unescape(href)
+        link = unescape(href)
         if "uddg=" in link:
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(link).query)
             if qs.get("uddg"):
                 link = qs["uddg"][0]
-        title = re.sub(r"<[^>]+>", "", html.unescape(raw_title)).strip()
+        title = re.sub(r"<[^>]+>", "", unescape(raw_title)).strip()
         snippet = ""
         if idx < len(snippets):
-            snippet = re.sub(r"<[^>]+>", "", html.unescape(snippets[idx])).strip()
+            snippet = re.sub(r"<[^>]+>", "", unescape(snippets[idx])).strip()
         if title and _is_valid_http_url(link):
             results.append({"title": title, "url": link, "snippet": snippet[:350]})
     return results
 
 
 def _decode_bing_redirect(href: str) -> str:
-    href = html.unescape(href)
+    href = unescape(href)
     qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
     u = (qs.get("u") or [""])[0]
     if u.startswith("a1"):
@@ -830,9 +856,9 @@ def _search_bing(query: str, limit: int = 5) -> list[dict[str, str]]:
         if not m:
             continue
         link = _decode_bing_redirect(m.group(1))
-        title = re.sub(r"<[^>]+>", "", html.unescape(m.group(2))).strip()
+        title = re.sub(r"<[^>]+>", "", unescape(m.group(2))).strip()
         sn = re.search(r"<p[^>]*>(.*?)</p>", block, re.DOTALL)
-        snippet = re.sub(r"<[^>]+>", "", html.unescape(sn.group(1))).strip() if sn else ""
+        snippet = re.sub(r"<[^>]+>", "", unescape(sn.group(1))).strip() if sn else ""
         if title and _is_valid_http_url(link):
             results.append({"title": title, "url": link, "snippet": snippet[:350]})
         if len(results) >= limit:

@@ -11,10 +11,11 @@ from anima import cli
 from anima.config import Config
 from anima.core import world as world_module
 from anima.core.being import create_being_record
-from anima.core.episode import _keep_letter
+from anima.core.episode import _in_use, _keep_letter
 from anima.core.world import World
 from anima.providers.base import ProviderError, Reply, ToolCall, safe_json_loads
 from anima.providers.router import ModelRouter
+from anima.tools.registry import ToolContext, execute_tool
 
 from homes import SILENT
 from test_refusals_and_outages import answer, conversation, home, letters_to_creator, photo, ten_minutes_later, tool  # noqa: F401
@@ -87,6 +88,142 @@ def test_a_refused_tool_result_is_left_out_and_the_letter_is_answered(home):  # 
     (home.config.rooms_dir / "primary" / "page.txt").write_text("forbidden words")
     home.handle_creator_input("What does the page say?", wake_async=False)
     assert letters_to_creator(home) == ["Here is my answer"]
+
+
+@pytest.mark.parametrize("with_result", [False, True])
+def test_a_letter_that_is_refused_while_she_is_awake_is_left_out_too(home, with_result):  # noqa: F811
+    seen = []
+
+    def model(*args, messages, **kwargs):
+        if is_check(messages):
+            return Reply(text="OK"), MAIN
+        if "forbidden" in json.dumps(messages):
+            raise FLAGGED
+        if len(messages) == 1:
+            home.handle_creator_input("Some forbidden words", skip_wake=True)
+            return tool("list_notes") if with_result else (Reply(text="Let me see."), MAIN)
+        seen.append(json.loads(json.dumps(messages)))
+        return answer(messages=messages)
+
+    home.router.complete_with_failover.side_effect = model
+    home.handle_creator_input("When does the train leave?", wake_async=False)
+    assert letters_to_creator(home) == ["Here is my answer"]
+    assert "When does the train leave?" in seen[0][0]["text"] and "letters/received_2.txt" in seen[0][-1]["text"]
+    assert not with_result or "You have no notes yet" in json.dumps(seen[0])  # what she has looked up is still there
+
+
+def test_harmless_letters_are_shown_however_many_things_wait(home):  # noqa: F811
+    home.router.complete_with_failover.side_effect = objects_to("forbidden")
+    home.handle_creator_input("Some forbidden words", wake_async=False)
+    for n in range(9):
+        home.monitors.record_signal(being_id="primary", category="info", severity="normal", title=f"Bill {n}", summary="20 euros")
+    home.set_paused(True)
+    for text in ("When does the train leave?", "Other forbidden words", "And how are you?"):
+        home.handle_creator_input(text)
+    home.set_paused(False)
+    ten_minutes_later(home)
+    prompt = json.loads(home.store.query_one("SELECT messages FROM episodes ORDER BY id DESC")["messages"])[0]["text"]
+    assert "When does the train leave?" in prompt and "And how are you?" in prompt and prompt.count("[Not shown") == 1 and "Bill 8" in prompt
+
+
+def test_of_several_refused_texts_the_harmless_letter_is_shown(home):  # noqa: F811
+    home.router.complete_with_failover.side_effect = objects_to("forbidden")
+    home.set_paused(True)
+    for text in ("When does the train leave?", "Some forbidden words", "More forbidden words"):
+        home.handle_creator_input(text)
+    home.set_paused(False)
+    ten_minutes_later(home)
+    prompt = json.loads(home.store.query_one("SELECT messages FROM episodes ORDER BY id DESC")["messages"])[0]["text"]
+    assert "When does the train leave?" in prompt and prompt.count("[Not shown") == 2
+
+
+@pytest.mark.parametrize("where", ["memory", "summary", "intention"])
+def test_what_she_remembers_cannot_lock_her_out(home, where):  # noqa: F811
+    if where == "memory":
+        home.memory.add_memory("primary", "Some forbidden words", importance=5)
+    else:
+        home.router.complete_with_failover.side_effect = lambda *a, **k: tool("sleep", summary="Quiet", wake_in_hours=8) if where != "summary" else tool(
+            "sleep", summary="Some forbidden words", wake_in_hours=8)
+        ten_minutes_later(home)
+        with home.store.tx() as c:
+            state = json.loads(c.execute("SELECT state FROM beings").fetchone()["state"])
+            c.execute("UPDATE beings SET state=?", (json.dumps({**state, "intention": "Some forbidden words"}) if where == "intention" else json.dumps(state),))
+            if where == "intention":
+                c.execute("UPDATE episodes SET intention='Some forbidden words'")
+    home.router.complete_with_failover.side_effect = objects_to("forbidden")
+    home.handle_creator_input("When does the train leave?", wake_async=False)
+    assert letters_to_creator(home) == ["Here is my answer"]
+
+
+def test_a_habit_profile_that_the_model_refuses_cannot_lock_her_out(home):  # noqa: F811
+    home.config.mutate(lambda c: setattr(c, "life_partner_mode", True))
+    home.habits.update_dialectical_profile("primary", {"preferences": ["Some forbidden words"]})
+    refuse = objects_to("forbidden")
+    home.router.complete_with_failover.side_effect = lambda *a, messages, **k: (
+        refuse(*a, messages=messages, **k) if len(messages) > 1 or is_check(messages) else (refuse(*a, messages=messages, **k), tool("list_notes"))[1])
+    home.handle_creator_input("When does the train leave?", wake_async=False)
+    assert letters_to_creator(home) == ["Here is my answer"]
+
+
+def test_a_limit_per_minute_does_not_cost_a_picture(home):  # noqa: F811
+    limit = ProviderError("HTTP 429 from the provider: too many requests", status=429, retryable=True)
+    home.router.complete_with_failover.side_effect = limit
+    assert not home.handle_creator_input("What is this?", wake_async=False, attachments=photo(home))["episode"]["ok"]
+    assert home.router.complete_with_failover.call_count == 1
+    home.router.complete_with_failover.side_effect = answer
+    ten_minutes_later(home)
+    assert home.router.complete_with_failover.call_args_list[1].kwargs["messages"][0]["images"]
+
+
+def test_a_conversation_that_is_always_over_the_limit_is_shortened(home):  # noqa: F811
+    def model(*args, messages, **kwargs):
+        if messages[0].get("images"):
+            raise ProviderError("HTTP 429: request too large", status=429, retryable=True)
+        return answer(messages=messages)
+
+    home.router.complete_with_failover.side_effect = model
+    home.handle_creator_input("What is this?", wake_async=False, attachments=photo(home))
+    ten_minutes_later(home)
+    assert letters_to_creator(home) == ["Here is my answer"]
+
+
+@pytest.mark.parametrize("reason", ["refusal", "content_filter", "SAFETY"])
+def test_a_refusal_that_comes_as_an_empty_reply_is_one(home, reason):  # noqa: F811
+    """Anthropic, OpenAI and Gemini send it with a status of 200."""
+    del home.router.complete_with_failover
+
+    def complete(spec, *, messages, **kwargs):
+        if "forbidden" in json.dumps(messages):
+            return Reply(text="", stop_reason=reason)
+        return Reply(text="OK") if is_check(messages) else answer(messages=messages)[0]
+
+    home.router.complete = complete
+    home.set_paused(True)
+    for text in ("When does the train leave?", "Some forbidden words"):
+        home.handle_creator_input(text)
+    home.set_paused(False)
+    ten_minutes_later(home)
+    prompt = json.loads(home.store.query_one("SELECT messages FROM episodes")["messages"])[0]["text"]
+    assert letters_to_creator(home) == ["Here is my answer"] and "When does the train leave?" in prompt and prompt.count("[Not shown") == 1
+
+
+def test_a_model_that_objects_to_one_request_gets_the_next(tmp_path):
+    router = ModelRouter(Config(home=tmp_path))
+    asked = []
+
+    def complete(spec, *, messages, **kwargs):
+        asked.append(spec)
+        if spec == "a:1" and "long" in messages[0]["text"]:
+            raise ProviderError("too long", status=400)
+        if spec == "b:1":
+            raise ProviderError("away", unreachable=True)
+        return Reply(text="Yes")
+
+    router.complete = complete
+    with pytest.raises(ProviderError):
+        router.complete_with_failover(["a:1", "b:1"], system="", messages=[{"role": "user", "text": "long"}])
+    asked.clear()
+    assert router.complete_with_failover(["a:1", "b:1"], system="", messages=[{"role": "user", "text": "short"}])[0].text == "Yes" and asked == ["a:1"]
 
 
 def test_nothing_is_left_out_while_the_provider_turns_everybody_down(home):  # noqa: F811
@@ -198,6 +335,52 @@ def test_a_backup_that_objects_does_not_end_the_conversation_of_a_model_that_is_
         assert home.store.query_one("SELECT status FROM episodes WHERE trigger='creator'")["status"] == after_two_hours
 
 
+@pytest.mark.parametrize("hours, shown", [(0, True), (3, False)])
+def test_a_letter_waits_two_hours_for_the_model_that_may_take_it(home, hours, shown):  # noqa: F811
+    """The main model is overloaded, and the backup, which has worked today, objects to the letter."""
+    del home.router.complete_with_failover
+    away = [True]
+
+    def complete(spec, *, messages, **kwargs):
+        if spec == MAIN and away[0]:
+            raise ProviderError("overloaded", status=503)
+        if is_check(messages):
+            return Reply(text="OK")
+        if spec != MAIN and "strange" in json.dumps(messages):
+            raise FLAGGED
+        return answer(messages=messages)[0]
+
+    home.router.complete = complete
+    stamp = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec="seconds")
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET fallback_model='gemini:small'")
+        for model in (MAIN, "gemini:small"):
+            c.execute("INSERT INTO episodes(being_id, trigger, status, started_at, model, system_prompt, messages, steps) "
+                      "VALUES ('primary', 'schedule', 'done', ?, ?, '', '[]', 1)", (stamp, model))
+    home.set_paused(True)
+    home.handle_creator_input("Some strange words")
+    with home.store.tx() as c:
+        c.execute("UPDATE messages SET created_at=?", (stamp,))
+    home.set_paused(False)
+    ten_minutes_later(home)
+    assert letters_to_creator(home) == ([] if shown else ["Here is my answer"])
+    away[0] = False
+    home.router.clear_cooldown()
+    if shown:
+        ten_minutes_later(home)
+    prompt = json.loads(home.store.query_one("SELECT messages FROM episodes WHERE trigger='creator' AND status='done'")["messages"])[0]["text"]
+    assert ("Some strange words" in prompt) == shown and letters_to_creator(home) == ["Here is my answer"]
+
+
+@pytest.mark.parametrize("spec, used", [("openai:big", True), ("openai:big@high", True), ("openai:gone", False), ("splash:auto", True), ("gemini:auto", False)])
+def test_a_backup_counts_only_if_it_has_worked_itself(home, spec, used):  # noqa: F811
+    with home.store.tx() as c:
+        for model in ("openai:big@low", "splash:qwen"):
+            c.execute("INSERT INTO episodes(being_id, trigger, status, started_at, model, system_prompt, messages, steps) "
+                      "VALUES ('primary', 'schedule', 'done', ?, ?, '', '[]', 1)", (datetime.now(timezone.utc).isoformat(), model))
+    assert _in_use(home.store, spec) is used
+
+
 def test_the_router_tells_what_each_model_has_said(tmp_path):
     router = ModelRouter(Config(home=tmp_path))
     errors = {"a:1": ProviderError("away", status=503), "b:1": ProviderError("too long", status=400)}
@@ -205,10 +388,11 @@ def test_the_router_tells_what_each_model_has_said(tmp_path):
     with pytest.raises(ProviderError) as caught:
         router.complete_with_failover(["a:1", "b:1"], system="", messages=[])
     assert caught.value is errors["b:1"] and caught.value.failures == [("a:1", errors["a:1"]), ("b:1", errors["b:1"])]
-    router.clear_cooldown("b:1")
-    with pytest.raises(ProviderError) as caught:
-        router.complete_with_failover(["a:1", "b:1"], system="", messages=[])
-    assert caught.value.failures == [("b:1", errors["b:1"]), ("a:1", None)]  # still resting
+    for resting in (errors["a:1"], None):  # it is asked once more, but last, and then not again so soon
+        router.clear_cooldown("b:1")
+        with pytest.raises(ProviderError) as caught:
+            router.complete_with_failover(["a:1", "b:1"], system="", messages=[])
+        assert caught.value is errors["b:1"] and caught.value.failures == [("b:1", errors["b:1"]), ("a:1", resting)]
     with pytest.raises(ProviderError) as caught:
         router.complete_with_failover(["a:1"], system="", messages=[], timeout=5.0)
     assert caught.value.failures == [("a:1", errors["a:1"])] and router.complete.call_args.kwargs["timeout"] == 5.0
@@ -229,6 +413,111 @@ def test_an_answer_that_could_not_be_sent_keeps_her_awake(home):  # noqa: F811
     home.handle_creator_input("When does the train leave?", wake_async=False)
     assert letters_to_creator(home) == ["It leaves at nine"]
     assert "was not sent" in conversation(home)[2]["content"] or any("was not sent" in str(m.get("content")) for m in conversation(home))
+
+
+@pytest.mark.parametrize("reason, words", [("length", "Think briefly"), ("stop", "was empty")])
+@pytest.mark.parametrize("what", ["letter", "bill", "housemate"])
+def test_an_empty_reply_is_no_decision_to_stay_silent(home, what, reason, words):  # noqa: F811
+    asked = []
+
+    def model(*args, messages, **kwargs):
+        asked.append(messages[-1].get("text", ""))
+        return (Reply(text="", stop_reason=reason), MAIN) if len(asked) == 1 else answer(messages=messages)
+
+    home.router.complete_with_failover.side_effect = model
+    home.set_paused(True)
+    if what == "letter":
+        home.handle_creator_input("When does the train leave?")
+    elif what == "bill":
+        home.monitors.record_signal(being_id="primary", category="email", severity="normal", title="Bill", summary="Pay 20 euros")
+    else:
+        nora = create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model=MAIN)["id"]
+        execute_tool(ToolContext(home.store, home.memory, nora, None, home.config.rooms_dir, home.config), "message_being", {"to": "primary", "text": "Hello"})
+    home.set_paused(False)
+    home.wake_being("primary", "manual")
+    assert letters_to_creator(home) == ["Here is my answer"] and words in asked[1]
+    assert words not in home.store.query_one("SELECT messages FROM episodes WHERE being_id='primary'")["messages"]
+
+
+def test_a_model_that_says_nothing_keeps_the_letter_waiting_but_not_for_ever(home):  # noqa: F811
+    home.router.complete_with_failover.side_effect = lambda *a, **k: (Reply(text="", stop_reason="length"), MAIN)
+    home.handle_creator_input("A hard question", wake_async=False)
+    unread = "SELECT id FROM messages WHERE recipient_type='being' AND read_at IS NULL"
+    assert home.store.query(unread) and home.router.complete_with_failover.call_count == 3
+    assert home.router.complete_with_failover.call_args.kwargs["max_tokens"] > 4096  # the last time with more room
+    for _ in range(4):
+        ten_minutes_later(home)
+    assert not home.store.query(unread)
+    rows = home.store.query("SELECT status, summary FROM episodes ORDER BY id LIMIT 3")
+    assert [row["status"] for row in rows] == ["failed", "failed", "done"] and all("returned nothing" in row["summary"] for row in rows)
+
+
+def test_an_empty_reply_at_the_end_of_a_waking_ends_it(home):  # noqa: F811
+    replies = iter([tool("message_creator", text="At nine"), (Reply(text="", stop_reason="stop"), MAIN)])
+    home.router.complete_with_failover.side_effect = lambda *a, **k: next(replies)
+    assert home.handle_creator_input("When?", wake_async=False)["episode"]["ok"] and letters_to_creator(home) == ["At nine"]
+
+
+def test_a_plain_text_after_an_urgent_reminder_is_offered_as_a_letter(home):  # noqa: F811
+    home.router.complete_with_failover.side_effect = lambda *a, messages, **k: (
+        (Reply(text="Your dentist is at 09:40!"), MAIN) if len(messages) == 1 else answer(messages=messages))
+    home.monitors.record_signal(being_id="primary", category="metric_alert", severity="urgent", title="Dentist", summary="in 10 minutes")
+    home.step_once()
+    assert letters_to_creator(home) == ["Here is my answer"]
+
+
+# ---- letters that she sends
+
+def test_a_letter_without_its_file_is_sent_once(home):  # noqa: F811
+    batches = iter([[("message_creator", {"text": "Your report", "file_path": "report.pdf"}), ("sleep", {"summary": "Sent"})],
+                    *[[("message_creator", {"text": "I could not find the report"}), ("sleep", {"summary": "Told him"})]] * 9])
+    home.router.complete_with_failover.side_effect = lambda *a, **k: (
+        Reply(tool_calls=[ToolCall(id=f"{n}", name=name, arguments=args) for n, (name, args) in enumerate(next(batches))]), MAIN)
+    home.handle_creator_input("Send me the report", wake_async=False)
+    assert letters_to_creator(home) == ["I could not find the report"]
+    assert home.store.query_one("SELECT steps, summary FROM episodes") == {"steps": 2, "summary": "Told him"}
+
+
+def test_a_letter_whose_end_is_missing_is_not_sent(home):  # noqa: F811
+    """A model without tool calls writes its letter as plain text."""
+    replies = iter([Reply(text="A thought"), Reply(text="/message_creator Three things: first", stop_reason="length"), Reply(text="/message_creator Pay the bill.")])
+    home.router.complete_with_failover.side_effect = lambda *a, **k: (next(replies), MAIN)
+    home.handle_creator_input("What do I have to do?", wake_async=False)
+    assert letters_to_creator(home) == ["Pay the bill."]
+
+
+def test_a_model_that_repeats_its_mistake_may_sleep_in_the_end(home):  # noqa: F811
+    home.router.complete_with_failover.side_effect = lambda *a, **k: (
+        Reply(tool_calls=[ToolCall(id="m", name="message_creator", arguments={"wrong": "x"}), ToolCall(id="s", name="sleep", arguments={"summary": "Told"})]), MAIN)
+    home.handle_creator_input("Hello?", wake_async=False)
+    assert home.store.query_one("SELECT steps, status FROM episodes") == {"steps": 4, "status": "done"}
+
+
+def test_a_letter_that_follows_sleep_in_one_reply_is_not_asked_for(home):  # noqa: F811
+    calls = [ToolCall(id="s", name="sleep", arguments={"summary": "Done"}), ToolCall(id="m", name="message_creator", arguments={"text": "At nine"})]
+    home.router.complete_with_failover.side_effect = lambda *a, **k: (Reply(text="He asks about the train.", tool_calls=calls), MAIN)
+    home.handle_creator_input("When does the train leave?", wake_async=False)
+    assert letters_to_creator(home) == ["At nine"] and home.router.complete_with_failover.call_count == 1
+
+
+@pytest.mark.parametrize("news", [False, True])
+def test_her_plan_for_the_night_survives_the_question(home, news):  # noqa: F811
+    def model(*args, messages, **kwargs):
+        if len(messages) == 1:
+            plan = {"summary": "He said good night", "intention": "Ask about the exam", "wake_in_hours": 12}
+            return Reply(text="A private thought.", tool_calls=[ToolCall(id="s", name="sleep", arguments=plan)]), MAIN
+        if news and "Wake me" not in json.dumps(messages):
+            home.handle_creator_input("Wake me at seven", skip_wake=True)
+        return Reply(text="It was meant for myself."), MAIN
+
+    home.router.complete_with_failover.side_effect = model
+    home.handle_creator_input("Good night!", wake_async=False)
+    row = home.store.query_one("SELECT summary, intention FROM episodes")
+    hours = (datetime.fromisoformat(home.get_being()["next_wake_at"]) - datetime.now(timezone.utc)) / timedelta(hours=1)
+    if news:  # the plan did not know of this letter
+        assert row["summary"] == "Quiet waking." and hours < 5
+    else:
+        assert row == {"summary": "He said good night", "intention": "Ask about the exam"} and hours > 11
 
 
 @pytest.mark.parametrize("sends", [True, False])
@@ -329,21 +618,34 @@ def test_a_clock_that_was_ahead_does_not_let_her_oversleep(home, monkeypatch):  
     clock = Clock(monkeypatch)
     home._clock = clock.wall, clock.ticks
     monkeypatch.setattr(home, "step_once", Mock(return_value=[]))
-    with home.store.tx() as c:
-        c.execute("UPDATE beings SET next_wake_at='2030-01-01T10:10:00+00:00'")
-    home.store.kv_set("signal_retry:primary", {"scheduled": None, "retry_at": "2030-01-01T10:10:00+00:00"})
+    now = datetime.now(timezone.utc)
+
+    def at(hours):
+        return (now + timedelta(hours=hours)).isoformat(timespec="seconds")
+
+    before, awake = (create_being_record(home.store, name=name, kind="companion", parent_id="primary", model=MAIN)["id"] for name in ("Nora", "Tess"))
+    with home.store.tx() as c:  # the clock is three hours ahead
+        c.execute("UPDATE beings SET last_wake_at=?, next_wake_at=? WHERE id='primary'", (at(2.9), at(11)))
+        c.execute("UPDATE beings SET last_wake_at=?, next_wake_at=? WHERE id=?", (at(-5), at(4), before))
+        c.execute("UPDATE beings SET last_wake_at=?, next_wake_at=? WHERE id=?", (at(-0.1), at(11), awake))  # it jumped while she was awake
+        c.execute("INSERT INTO episodes(being_id, trigger, status, started_at, ended_at, model, system_prompt, messages, steps) "
+                  "VALUES (?, 'schedule', 'done', ?, ?, 'x', '', '[]', 1)", (awake, at(-0.1), at(2.95)))
+    home.store.kv_set("signal_retry:primary", {"scheduled": None, "retry_at": at(11)})
     clock.wall += 4 - 3 * 3600
     clock.ticks += 4
     home.pulse()
-    assert home.get_being()["next_wake_at"] == "2030-01-01T07:10:00+00:00"
-    assert home.store.kv_get("signal_retry:primary") == {"scheduled": None, "retry_at": "2030-01-01T07:10:00+00:00"}
+    planned = {row["id"]: row["next_wake_at"] for row in home.store.query("SELECT id, next_wake_at FROM beings")}
+    assert planned == {"primary": at(8), before: at(4), awake: at(8)}
+    assert home.store.kv_get("signal_retry:primary") == {"scheduled": None, "retry_at": at(8)}
 
 
 def test_nobody_sleeps_for_a_month(home):  # noqa: F811
-    for hours, due in ((72, []), (720, ["primary"])):  # also if the clock was set right while the home was off
+    for hours, wakings in ((72, 0), (720, 1)):  # the clock was set right while the home was off
         with home.store.tx() as c:
             c.execute("UPDATE beings SET next_wake_at=?", ((datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat(timespec="seconds"),))
-        assert home._due() == due
+        for _ in range(3):
+            home.pulse()
+        assert len(home.store.query("SELECT id FROM episodes")) == wakings
 
 
 # ---- the command line

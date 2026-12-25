@@ -9,6 +9,7 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 import pytest
 
@@ -917,6 +918,7 @@ def test_schedule_change_during_calendar_read_does_not_consume_new_slot(home):
     home.config.morning_briefing_enabled = True
     home.config.connectors_enabled = True
     home.config.calendar_ics_paths = [str(home.config.home / "events.ics")]
+    (home.config.home / "events.ics").write_text("BEGIN:VCALENDAR\nEND:VCALENDAR\n")
     home.config.morning_briefing_time = "08:00"
     now = datetime.now(timezone.utc).replace(hour=8, minute=0)
 
@@ -1925,7 +1927,7 @@ def test_monitor_cooldown_does_not_follow_replaced_url(home, consumed):
         return monitors.add_monitor(kind="http", name="Status: UK", config={"url": url})
 
     with patch("anima.core.monitors._is_public_url", return_value=(True, "")), patch(
-        "anima.core.monitors.urllib.request.build_opener", return_value=Mock(open=Mock(side_effect=TimeoutError()))
+        "anima.core.monitors.urllib.request.build_opener", return_value=Mock(open=Mock(side_effect=HTTPError("", 503, "down", None, None)))
     ):
         old = add("https://first.example/")
         monitors.run_monitor(old)
@@ -4328,7 +4330,7 @@ def test_saved_http_flags_never_infer_urgency_from_truthy_strings(home, value):
         with home.store.tx() as c:
             c.execute("UPDATE monitors SET config=?", (json.dumps(dict(url=url, urgent_on_down=value,
                                                                        allow_private="false")),))
-        opener.return_value.open.side_effect = TimeoutError("offline")
+        opener.return_value.open.side_effect = HTTPError(url, 503, "down", None, None)
         result = home.monitors.run_monitor_by_id(mon["id"])
         if value in ("invalid", None):
             assert not result["signals"] and "urgent_on_down" in result["state"]["last_error"]
@@ -5439,13 +5441,13 @@ def test_unreachable_http_monitor_preserves_baseline_through_dns_outage(home, fa
     blocked = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
     cfg = {"url": "https://example.org/status", "track_change": True, "urgent_on_down": urgent}
     with patch("anima.tools.web.socket.getaddrinfo", return_value=public) as resolve, patch(
-            "anima.core.monitors.urllib.request.build_opener", return_value=op):
+            "anima.core.monitors.urllib.request.build_opener", return_value=op), patch.object(home.monitors, "connection", return_value=(1, True)):
         monitor = home.monitors.add_monitor(kind="http", name="Service", config=cfg)
         original = home.monitors.run_monitor(monitor)["state"]["content_hash"]
         resolve.return_value = blocked if failure == "blocked" else []
         if failure == "error":
             resolve.side_effect = socket.gaierror(-2, "Name or service not known")
-        for _ in range(2):
+        for _ in range(3):
             outage = home.monitors.run_monitor(monitor)
             assert outage["state"]["error"] and outage["state"]["content_hash"] == original
             assert op.open.call_count == 1

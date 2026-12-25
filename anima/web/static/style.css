@@ -1352,6 +1352,7 @@ input:focus, select:focus, .settings-group textarea:focus {
 }
 
 .section-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.section-row > .btn { flex: none; }
 .stack { display: flex; flex-direction: column; gap: 10px; }
 .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: end; }
@@ -1508,7 +1509,7 @@ details summary {
   .tabs { flex-wrap: nowrap; }
   .tab { white-space: nowrap; }
   .cu-banner { padding: 6px 14px; }
-  .cu-banner-text { max-height: 64px; }
+  .cu-banner-text { max-height: 74px; }  /* half a line shows that there is more */
   .panel { padding: 14px; }
   .composer-dock { padding: 8px 12px 12px; }
   .composer-hint { display: none; }

@@ -54,6 +54,13 @@ def is_model_refusal(reply: Reply) -> bool:
     return any(phrase in txt for phrase in _REFUSAL_PHRASES)
 
 
+def _accepted(reply: Reply, spec: str) -> Reply:
+    """Many services turn a request down with status 200, an empty reply, and only a word at its end that says so."""
+    if str(reply.stop_reason or "").strip().lower() in _REFUSAL_FINISH_REASONS and not reply.tool_calls:
+        raise ProviderError(f"{spec} refused the request ({reply.stop_reason})", status=400)
+    return reply
+
+
 def _tcp_reachable(url: str, timeout: float = 1.5) -> bool:
     try:
         p = urllib.parse.urlparse(url)
@@ -78,6 +85,7 @@ class ModelRouter:
         self._resolved_urls: dict[str, str] = {}
         self._resolved_for: dict[str, tuple[Any, ...]] = {}  # configured URLs the resolved one was picked from
         self._cooldowns: dict[str, float] = {}   # model_spec -> monotonic timestamp until retry
+        self._in_vain: dict[str, float] = {}     # the same for a model that was asked in its cooldown, and had not recovered
 
     @property
     def _last_resolved_spec(self) -> str:
@@ -91,13 +99,23 @@ class ModelRouter:
         with self._state_lock:
             if model_spec is None:
                 self._cooldowns.clear()
+                self._in_vain.clear()
             else:
                 self._cooldowns.pop(model_spec, None)
+                self._in_vain.pop(model_spec, None)
 
     def _in_cooldown(self, model_spec: str) -> bool:
         with self._state_lock:
             until = self._cooldowns.get(model_spec, 0.0)
         return time.monotonic() < until
+
+    def _asked_in_vain(self, model_spec: str) -> bool:
+        with self._state_lock:
+            return time.monotonic() < self._in_vain.get(model_spec, 0.0)
+
+    def _mark_in_vain(self, model_spec: str, seconds: float = 60.0) -> None:
+        with self._state_lock:
+            self._in_vain[model_spec] = time.monotonic() + seconds
 
     def _mark_cooldown(self, model_spec: str, exc: ProviderError) -> None:
         # 429 / quota -> 30 min cooldown; no loaded local model -> 60s; offline -> 3 min cooldown
@@ -109,6 +127,8 @@ class ModelRouter:
             seconds = 180.0
         with self._state_lock:
             self._cooldowns[model_spec] = time.monotonic() + seconds
+            if exc.status == 408:  # the next one would wait as long for it
+                self._in_vain[model_spec] = self._cooldowns[model_spec]
 
     def complete_with_failover(
         self,
@@ -129,36 +149,46 @@ class ModelRouter:
         if not ordered:
             raise ProviderError("No model configured")
         if len(ordered) == 1:
+            spec = ordered[0]
+            request = {"system": system, "messages": messages, "tools": tools, "temperature": temperature, "max_tokens": max_tokens}
             try:
-                reply = self.complete(
-                    ordered[0], system=system, messages=messages, tools=tools,
-                    temperature=temperature, max_tokens=max_tokens, **({"timeout": timeout, "retries": 0} if timeout else {}),
-                )
+                try:
+                    reply = self.complete(spec, **request, **({"timeout": timeout, "retries": 0} if timeout else {}))
+                except ProviderError as exc:
+                    if (exc.status != 429 or timeout or exc.retry_after > 60
+                            or self._in_cooldown(spec) or self._asked_in_vain(spec)):  # it has said so before
+                        raise
+                    # A limit per minute is soon over. Otherwise the letter would wait ten minutes, or lose its pictures.
+                    time.sleep(exc.retry_after or 20.0)
+                    self._mark_in_vain(spec, 600.0)
+                    reply = self.complete(spec, **request, retries=0)
+                    self.clear_cooldown(spec)
+                reply = _accepted(reply, spec)
             except ProviderError as exc:
-                exc.failures = [(ordered[0], exc)]
+                exc.failures = [(spec, exc)]
                 raise
-            return reply, (self._last_resolved_spec or ordered[0])
+            return reply, (self._last_resolved_spec or spec)
 
-        # Prefer models not currently in cooldown; if all are in cooldown, try in original order anyway
+        # Those in cooldown come last, but before the caller cuts a letter short for the others. If all are, the usual order holds.
         active = [m for m in ordered if not self._in_cooldown(m)]
-        plan = active if active else ordered
+        plan = [*active, *(m for m in ordered if m not in active and not self._asked_in_vain(m))] or ordered
+        regular = active or plan
         errors: list[tuple[str, ProviderError]] = []
         refused_fallback: tuple[Reply, str] | None = None
         for idx, spec in enumerate(plan):
             is_last = idx == len(plan) - 1
             try:
-                reply = self.complete(
+                reply = _accepted(self.complete(
                     spec,
                     system=system,
                     messages=messages,
                     tools=tools,
                     temperature=temperature,
                     max_tokens=max_tokens,
-                    retries=0 if not is_last else 1,
-                )
+                    retries=1 if spec == regular[-1] else 0,
+                ), spec)
                 used_spec = self._last_resolved_spec or spec
-                with self._state_lock:
-                    self._cooldowns.pop(spec, None)
+                self.clear_cooldown(spec)
                 if not is_last and is_model_refusal(reply):
                     # Keep this healthy model out of cooldown, but try next (e.g. uncensored local) model for this turn
                     if refused_fallback is None:
@@ -167,11 +197,17 @@ class ModelRouter:
                 return reply, used_spec
             except ProviderError as exc:
                 errors.append((spec, exc))
-                self._mark_cooldown(spec, exc)
+                if exc.status in (400, 413, 422):  # what it does not like is this request, and it may take the next one
+                    self.clear_cooldown(spec)
+                elif spec in active:
+                    self._mark_cooldown(spec, exc)
+                else:  # its rest gets no longer, but it is not asked again so soon
+                    self._mark_in_vain(spec)
         if refused_fallback is not None:
             return refused_fallback
-        # An objection to the request says more than another model that is away.
-        objection = max((exc for _, exc in reversed(errors)), key=lambda exc: (exc.refused, not exc.unreachable))
+        # An objection to the request says more than another model that is away, or that is still over its limit.
+        said = [exc for spec, exc in errors if spec in regular or (exc.refused and exc.status != 429)]
+        objection = max(reversed(said), key=lambda exc: (exc.refused, not exc.unreachable))
         objection.failures = [*errors, *((spec, None) for spec in ordered if spec not in plan)]
         raise objection
 
@@ -324,6 +360,7 @@ class ModelRouter:
                         max_tokens=tokens,
                         num_ctx=int(settings.get("num_ctx") or 32768),
                         temperature=temperature,
+                        reasoning_effort=spec.effort,
                         timeout=timeout,
                     )
                 if kind == "anthropic":
@@ -336,6 +373,7 @@ class ModelRouter:
                         api_key=api_key,
                         max_tokens=tokens,
                         temperature=temperature,
+                        reasoning_effort=spec.effort,
                         timeout=timeout,
                     )
                 if kind == "gemini":
@@ -348,6 +386,7 @@ class ModelRouter:
                         api_key=api_key,
                         max_tokens=tokens,
                         temperature=temperature,
+                        reasoning_effort=spec.effort,
                         timeout=timeout,
                     )
                 return complete_openai_compat(
@@ -459,7 +498,7 @@ class ModelRouter:
             {
                 "provider": "anthropic",
                 "configured": bool(self.config.get_api_key("anthropic")),
-                "examples": ["anthropic:claude-sonnet-4-5", "anthropic:claude-opus-4-5"],
+                "examples": ["anthropic:claude-sonnet-5-6", "anthropic:claude-opus-5-6"],
             },
             {
                 "provider": "gemini",

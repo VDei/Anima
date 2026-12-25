@@ -18,7 +18,7 @@ from ..animals import AnimalHouse
 from ..config import Config
 from ..memory.dreaming import consolidate_sleep, should_dream
 from ..memory.embeddings import EmbeddingClient
-from ..memory.lora import export_lora_dataset, run_lora_training
+from ..memory.lora import export_lora_dataset, only_for_the_owner, run_lora_training
 from ..memory.recall import MemoryEngine
 from ..providers.base import ProviderError, parse_model_spec
 from ..providers.router import ModelRouter
@@ -134,6 +134,7 @@ class World:
         self._stop_event = threading.Event()
         self._clock = time.time(), time.monotonic()  # at the end of the last heartbeat
         self._network_from = 0.0  # monotonic time from which the network is probably there, see _look_at_the_clock()
+        self._backup_from = 0.0  # monotonic time of the next attempt after a daily backup that failed
         self._bg_thread: threading.Thread | None = None
         self._waker: threading.Thread | None = None  # wakes those who are due, beside the heartbeat
         self._unsettled: dict[str, tuple[str, str]] = {}  # being_id -> (failed at, wake again at), see _rest()
@@ -143,6 +144,8 @@ class World:
         self.monitors.upgrade_calendar_subscriptions()
         self._keep_shared_models()
         self._leave_letters_on_the_page()
+        for folder in (config.exports_dir, config.home / "adapters"):  # earlier builds left them open
+            only_for_the_owner(folder)
 
     def close(self) -> None:
         self.stop_background()
@@ -251,6 +254,10 @@ class World:
         item["state"] = json.loads(row["state"])
         return item
 
+    def names_of(self, being_ids: list[str]) -> str:
+        """The residents who have access to the computer. An empty ID stands for all of them."""
+        return ", ".join((self.get_being(one) or {}).get("name", one) if one else "all residents" for one in being_ids)
+
     def is_paused(self) -> bool:
         return bool(self.store.kv_get("paused", False))
 
@@ -277,7 +284,10 @@ class World:
 
         col = {"primary": "model", "background": "background_model", "fallback": "fallback_model"}[role]
         cleaned = model_spec.strip()
-        if role in ("background", "fallback") and cleaned.lower() in ("", "off", "none", "-"):
+        off = cleaned.lower() in ("", "off", "none", "-")
+        if off and role == "primary":
+            raise ValueError("Nobody can wake without a primary model, so it cannot be switched off.")
+        if off:
             full = ""
             prov, mname = "", ""
         else:
@@ -419,7 +429,9 @@ class World:
                     "ok": True,
                     "command": "/dream",
                     "dream": res,
-                    "reply": f"Consolidated {res['consolidated']} episodes into {len(res['insights'])} insights.",
+                    "reply": ("Nothing was consolidated: the model's answer was not a readable dream."
+                              if res.get("skipped") in ("unreadable_reply", "empty_reply")
+                              else f"Consolidated {res['consolidated']} episodes into {len(res['insights'])} insights."),
                 }
 
             if cmd == "/status":
@@ -505,26 +517,40 @@ class World:
                     ),
                 }
 
-            if cmd in ("/allow_computer", "/approve_computer"):
+            if cmd in ("/allow_computer", "/approve_computer", "/deny_computer", "/revoke_computer"):
+                allow = cmd in ("/allow_computer", "/approve_computer")
                 with self.store.tx():
                     check_command()
+                    asked = self.computer.status()["pending"]
+                    if claim_telegram_command and cmd != "/revoke_computer":
+                        # There he answers the request that was announced last. It may have been decided on the page since.
+                        announced = str(self.store.kv_get("telegram_last_cu_req") or "").partition("|")[0]
+                        if asked and not announced.endswith(asked["requested_at"]):
+                            return {"ok": False, "command": cmd, "reply": "This request is no longer waiting. Look at what is asked now."}
+                        if allow and announced and not asked:
+                            self.store.kv_set("telegram_last_cu_req", "")
+                            return {"ok": False, "command": cmd, "reply": "Nobody is waiting for Computer Use any more. "
+                                                                          "Send the command again to give it to all residents."}
                     try:
-                        grant = self.computer.grant_access(arg or 30, granted_by=channel)
+                        if allow:
+                            grant = self.computer.grant_access(arg or 30, granted_by=channel)
+                            reply = (f"Computer Use granted for {grant['minutes']} minutes to {self.names_of([grant['granted_to']])} "
+                                     f"(until {grant['until'][:16]} UTC).")
+                        elif cmd == "/deny_computer":
+                            denied = self.computer.deny_access()
+                            reply = (f"Computer Use denied to {self.names_of([denied['being_id']])}." if denied else "Nobody is asking for Computer Use.")
+                        else:
+                            had = self.computer.revoke_access()
+                            reply = "Computer Use access revoked." if had in ([], [""]) else f"Computer Use access revoked: {self.names_of(had)}."
                     except ValueError as exc:
                         return {"ok": False, "command": cmd, "reply": str(exc)}
-                self.publish("computer_use_updated", self.computer.status())
-                return {
-                    "ok": True,
-                    "command": cmd,
-                    "reply": f"Computer Use granted for {grant['minutes']} minutes (until {grant['until'][:16]} UTC).",
-                }
-
-            if cmd in ("/revoke_computer", "/deny_computer"):
-                with self.store.tx():
-                    check_command()
-                    self.computer.revoke_access()
-                self.publish("computer_use_updated", self.computer.status())
-                return {"ok": True, "command": cmd, "reply": "Computer Use access revoked."}
+                    if claim_telegram_command:
+                        self.store.kv_set("telegram_last_cu_req", "")
+                state = self.computer.status()
+                if cmd == "/deny_computer" and state["active"] and state["mode"] == "ask":
+                    reply += f" {self.names_of(state['granted_to'] or [''])} may go on until {state['granted_until'][:16]} UTC, /revoke_computer ends it."
+                self.publish("computer_use_updated", state)
+                return {"ok": True, "command": cmd, "reply": reply}
 
             if cmd in ("/approval", "/approve", "/reject") and arg and parse_row_id(arg) is None:
                 return {"ok": False, "command": cmd, "reply": "Invalid approval ID."}
@@ -1198,6 +1224,11 @@ class World:
         except Exception as exc:
             log.warning("Animal tick failed: %s", exc)
 
+        try:
+            self.memory.catch_up()
+        except Exception as exc:
+            log.warning("Indexing older letters and memories failed: %s", exc)
+
         # Daily web output TTL prune (runs BEFORE automatic backup; independent of web_enabled)
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         if self.store.kv_get("last_web_output_prune_day") != today:
@@ -1225,11 +1256,12 @@ class World:
                 log.warning("Daily proactive housekeeping failed: %s", exc)
 
         # Daily automatic backup
-        if self.store.kv_get("last_backup_day") != today:
+        if self.store.kv_get("last_backup_day") != today and time.monotonic() >= self._backup_from:
             try:
                 self.store.backup(self.config.backups_dir)
                 self.store.kv_set("last_backup_day", today)
             except Exception as exc:
+                self._backup_from = time.monotonic() + 3600  # each attempt fills a disk that is too small
                 log.warning("Daily backup failed: %s", exc)
 
         # Daily automatic TTS cache retention sweep (preserves pending messages & active syntheses)
@@ -1273,11 +1305,9 @@ class World:
         """Everybody whose waking is due, first those who were asked for."""
         rows = self.store.query(
             "SELECT id FROM beings "
-            "WHERE status IN ('awake','dreaming') OR (status = 'sleeping' AND ("
-            "  wake_requested_at IS NOT NULL "
-            "  OR next_wake_at <= ? OR next_wake_at > ?"  # nobody sleeps that long: the clock has been wrong
-            ")) ORDER BY CASE WHEN wake_requested_at IS NOT NULL THEN 0 ELSE 1 END, next_wake_at ASC",
-            (utc_now(), (datetime.now(timezone.utc) + timedelta(hours=max(73, self.config.default_sleep_hours + 1))).isoformat(timespec="seconds")),
+            "WHERE status IN ('awake','dreaming') OR (status = 'sleeping' AND (wake_requested_at IS NOT NULL OR next_wake_at <= ?)) "
+            "ORDER BY CASE WHEN wake_requested_at IS NOT NULL THEN 0 ELSE 1 END, next_wake_at ASC",
+            (utc_now(),),
         )
         return [row["id"] for row in rows if self._resting.get(row["id"], 0) <= time.monotonic()]
 
@@ -1367,18 +1397,26 @@ class World:
                 return (datetime.fromisoformat(stamp.replace("Z", "+00:00")) + timedelta(seconds=ahead)).isoformat(timespec="seconds")
 
             with self.store.tx() as c:
-                for row in self.store.query("SELECT id, next_wake_at FROM beings WHERE next_wake_at IS NOT NULL"):
+                for row in self.store.query(  # only those who went to sleep by the wrong clock
+                    "SELECT id, next_wake_at FROM beings WHERE next_wake_at IS NOT NULL AND (last_wake_at > ? OR EXISTS "
+                    "(SELECT 1 FROM episodes e WHERE e.being_id = beings.id AND e.ended_at > ?))", (utc_now(), utc_now()),
+                ):
                     c.execute("UPDATE beings SET next_wake_at = ? WHERE id = ?", (earlier(row["next_wake_at"]), row["id"]))
                     if retry := self.store.kv_get(f"signal_retry:{row['id']}"):
                         self.store.kv_set(f"signal_retry:{row['id']}", {key: stamp and earlier(stamp) for key, stamp in retry.items()})
         self._clock = wall, ticks
+        # Nobody sleeps longer than three days. So the clock was wrong when the home was closed, and has been set right since.
+        too_late = (datetime.now(timezone.utc) + timedelta(hours=max(73, self.config.default_sleep_hours + 1))).isoformat(timespec="seconds")
+        if self.store.query_one("SELECT 1 FROM beings WHERE next_wake_at > ? LIMIT 1", (too_late,)):
+            with self.store.tx() as c:
+                c.execute("UPDATE beings SET next_wake_at = ? WHERE next_wake_at > ?", (utc_now(), too_late))
         return ticks >= self._network_from
 
     def pulse(self, *, wait: bool = True) -> None:
         """One heartbeat: apply settings another process saved, then `step_once`. Logs errors instead of raising.
 
-        Without `wait`, wakings run in a thread of their own, still one after the other. A resident can work for half an
-        hour, and the calendars, the mail and the reminders of everybody else must not stand still meanwhile.
+        Without `wait`, wakings run in a thread of their own, those by the timer one after the other. A resident can work
+        for half an hour, and the calendars, the mail and the reminders of everybody else must not stand still meanwhile.
         """
         try:
             self.config.refresh()
@@ -1386,7 +1424,13 @@ class World:
                 self.follow_federation_settings()
             if self._look_at_the_clock() and self._settle():
                 self.step_once(wake=wait)
-                if not wait and not (self._waker and self._waker.is_alive()) and not self.is_paused() and self._due():
+                due = [] if wait or self.is_paused() else self._due()
+                if due and self._waker and self._waker.is_alive():
+                    # A letter or an urgent reminder must not wait until somebody else has finished her waking.
+                    for being_id in due:
+                        if self.store.query_one("SELECT 1 FROM beings WHERE id = ? AND status = 'sleeping' AND wake_requested_at IS NOT NULL", (being_id,)):
+                            self.wake_being_async(being_id, "pending")
+                elif due:
                     self._waker = threading.Thread(target=self._wake_due_aside, name="anima-waker", daemon=True)
                     self._waker.start()
         except Exception as exc:

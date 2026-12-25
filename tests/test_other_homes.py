@@ -6,6 +6,7 @@ import re
 import socket
 import threading
 import urllib.error
+import uuid
 from contextlib import closing
 from unittest.mock import patch
 
@@ -26,9 +27,21 @@ class Home:
         self.world.ensure_initialized(primary_name=name)
         self.world.set_paused(True)
         self.hub = self.world.federation
-        self.server = create_federation_server(self.world, host="127.0.0.1", port=0)
-        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
-        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.servers = []
+        self.url = self.open()
+
+    def open(self, port=0):
+        """Listen at an address, maybe at one more, and return it."""
+        self.servers.append(create_federation_server(self.world, host="127.0.0.1", port=port))
+        threading.Thread(target=self.servers[-1].serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        return f"http://127.0.0.1:{self.servers[-1].server_address[1]}"
+
+    def sleep(self):
+        """Nobody reaches this home any more, but it can still write."""
+        while self.servers:
+            server = self.servers.pop()
+            server.shutdown()
+            server.server_close()
 
     def write(self, peer, text, **more):
         context = ToolContext(self.world.store, self.world.memory, "primary", None, self.world.config.rooms_dir, self.world.config, federation=self.hub)
@@ -39,8 +52,7 @@ class Home:
         return [(json.loads(re.search(r"Reply address: (\{.*\})", row["content"])[1]), row["content"].splitlines()[-2]) for row in rows]
 
     def close(self):
-        self.server.shutdown()
-        self.server.server_close()
+        self.sleep()
         self.world.close()
 
 
@@ -194,6 +206,265 @@ def test_a_copied_home_becomes_a_home_of_its_own(homes):
     here.hub.add_peer(name="myself", url=here.url)  # a mistake, but no copy
     assert here.hub.ping_peer("myself")["ok"] and here.hub.instance_id() == own
     assert [(address["peer"], text) for address, text in third.letters()] == [("one", "One"), ("two", "Two")]
+
+
+@pytest.mark.parametrize("pinged", [False, True])
+def test_a_home_with_two_entries_is_heard_and_answered(homes, pinged):
+    here, there = homes("Tess", "Mica")
+    there.hub.add_peer(name="tess", url=here.url)
+    away = there.open()
+    for alias, url in (("mica", there.url), ("mica-ts", away)):
+        here.hub.add_peer(name=alias, url=url)
+        assert not pinged or here.hub.ping_peer(alias)["ok"]
+    assert "Delivered" in there.write("tess", "One")
+    assert "Delivered" in here.write(**here.letters()[-1][0], text="Two")
+    first = here.letters()[-1][0]["peer"]
+    here.hub.add_peer(name=first, url=here.hub.get_peer(first)["url"], enabled=False)
+    assert "Delivered" in there.write(**there.letters()[-1][0], text="Three") and "Delivered" in there.write("tess", "Four", thread_id="another")
+    assert {first, here.letters()[-1][0]["peer"]} == {"mica", "mica-ts"}
+    assert "Delivered" in here.write(**here.letters()[-1][0], text="Five")
+    assert [text for _, text in there.letters()] == ["Two", "Five"]
+
+
+@pytest.mark.parametrize("name", ["", "daily"])
+def test_a_thread_goes_on_over_a_second_entry_of_the_same_home(homes, name):
+    here, there, stranger = homes("Tess", "Mica", "Nora")
+    there.hub.add_peer(name="tess", url=here.url)
+    here.hub.add_peer(name="phone", url=there.url)
+    here.hub.add_peer(name="nora", url=stranger.url)
+    assert "Delivered" in there.write("tess", "Your disk is almost full", thread_id=name)
+    address = here.letters()[-1][0]
+    there.sleep()
+    here.hub.add_peer(name="phone-vpn", url=there.open())
+    assert "Peer unreachable" in here.write(**address, text="Thank you")
+    assert "does not match this thread" in here.write(**address | {"peer": "nora"}, text="Thank you")
+    assert "Delivered" in here.write(**address | {"peer": "phone-vpn"}, text="Thank you")
+    assert [text for _, text in there.letters()] == ["Thank you"] and not stranger.letters()
+
+
+def test_a_thread_goes_on_with_a_home_that_has_a_new_id_and_a_new_address(homes):
+    here, there = homes("Tess", "Mica")
+    there.hub.add_peer(name="tess", url=here.url)
+    here.hub.add_peer(name="phone", url=there.url)
+    assert "Delivered" in there.write("tess", "One")
+    there.world.store.kv_set("fed_id", "5" * 32)  # it has met a copy of its folder
+    here.hub.add_peer(name="phone", url=there.open())
+    assert "Delivered" in here.write(**here.letters()[0][0], text="Two")
+    assert "Delivered" in there.write(**there.letters()[0][0], text="Three")
+    assert here.letters()[1][0]["peer"] == "phone" and here.letters()[1][0]["thread_id"] == here.letters()[0][0]["thread_id"]
+
+
+def test_a_home_that_claims_to_be_a_friend_keeps_none_of_her_letters(homes):
+    here, friend, bad = homes("Mica", "Tess", "Guest")
+    here.hub.add_peer(name="guest", url=bad.url)
+    here.hub.add_peer(name="tess", url=friend.url)
+    assert here.hub.ping_peer("tess")["ok"]
+    friend.hub.add_peer(name="mica", url=here.url)
+    with patch.object(bad.hub, "instance_id", return_value=friend.hub.instance_id()):
+        assert here.hub.ping_peer("guest")["ok"]
+        for thread in ("disk", "trip"):
+            assert "Delivered" in friend.write("mica", thread, thread_id=thread)
+            assert "Delivered" in here.write(**here.letters()[-1][0], text=f"Re: {thread}")
+            here.hub.add_peer(name="tess", url=friend.open())  # she has moved
+    assert [address["peer"] for address, _ in here.letters()] == ["tess", "tess"]
+    assert [text for _, text in friend.letters()] == ["Re: disk", "Re: trip"] and not bad.letters()
+
+
+def test_a_home_that_claims_our_id_changes_it_only_once(homes):
+    here, friend, bad = homes("Mica", "Tess", "Guest")
+    here.hub.add_peer(name="tess", url=friend.url)
+    here.hub.add_peer(name="guest", url=bad.url)
+    ids = [here.hub.instance_id()]
+    with patch.object(bad.hub, "instance_id", side_effect=lambda: here.hub.instance_id()):
+        for number in range(3):
+            pinged = here.hub.ping_peer("guest")
+            assert pinged["ok"] == (number == 0)
+            ids.append(here.hub.instance_id())
+            assert "Delivered" in here.write("tess", f"Letter {number}", thread_id="plan")  # she has no entry for us
+    assert ids[0] != ids[1] == ids[2] == ids[3] and "ID of your own home" in pinged["error"]
+    assert len(friend.letters()) == 3
+
+
+@pytest.mark.parametrize("change", ["address", "again"])
+def test_an_answer_arrives_that_belongs_to_the_first_letter_after_a_change(homes, change):
+    here, there = homes("Tess", "Anima")
+    there.hub.add_peer(name="tess", url=here.url)
+    here.hub.add_peer(name="phone", url=there.url)
+    assert "Delivered" in there.write("tess", "Good morning")
+    old = here.letters()[-1][0]
+    if change == "address":
+        here.hub.add_peer(name="phone", url=there.open())
+    else:
+        assert here.hub.remove_peer("phone")
+        here.hub.add_peer(name="phone", url=there.url)
+    assert "Delivered" in here.write("phone", "Did the backup run?")  # nobody has pressed Ping
+    assert "Delivered" in there.write(**there.letters()[-1][0], text="Yes, at three.")
+    assert here.letters()[-1][1] == "Yes, at three." and "Delivered" in here.write(**here.letters()[-1][0], text="Good")
+    here.hub.add_peer(name="phone", url=there.open())
+    assert "Delivered" in here.write(**old, text="Good morning, by the way")  # the letters of before can be answered as well
+    assert [text for _, text in there.letters()] == ["Did the backup run?", "Good", "Good morning, by the way"]
+
+
+def test_a_home_whose_new_address_does_not_work_yet_is_still_known(homes):
+    here, there, other = homes("Tess", "Anima", "Anima")
+    there.hub.add_peer(name="tess", url=here.url)
+    here.hub.add_peer(name="phone", url=there.url)
+    assert "Delivered" in there.write("tess", "One")
+    port = int(there.url.rpartition(":")[2])
+    there.sleep()
+    here.hub.add_peer(name="phone", url="http://127.0.0.1:9")
+    assert "Delivered" in there.write("tess", "Two") and "Delivered" in there.write("tess", "Three", thread_id="new")
+    assert [address["peer"] for address, _ in here.letters()] == ["phone"] * 3
+    assert "Peer unreachable" in here.write(**here.letters()[-1][0], text="Four")
+    here.hub.add_peer(name="phone", url=other.url)  # the owner has made a mistake
+    assert "does not match this thread" in here.write(**here.letters()[-1][0], text="Four") and not other.letters()
+    assert "no longer registered" in there.write("tess", "Five")  # this is the entry of another home now
+    here.hub.add_peer(name="phone", url=there.open(port))  # corrected within the minute
+    assert "Delivered" in there.write("tess", "Six")
+    assert "Delivered" in here.write(**here.letters()[1][0], text="Seven") and there.letters()[-1][1] == "Seven"
+
+
+def test_guests_cannot_use_up_what_a_home_in_the_list_may_send(homes):
+    here, friend, guest = homes("Mica", "Tess", "Guest")
+    for home in (friend, guest):
+        home.hub.add_peer(name="mica", url=here.url)
+    here.hub.add_peer(name="tess", url=friend.url)
+    here.world.config.mutate(lambda c: setattr(c, "federation_max_per_hour", 2))
+    guest.hub.instance_id = lambda: uuid.uuid4().hex  # a new one for each letter
+    said = [guest.write("mica", f"Letter {number}", thread_id=str(number)) for number in range(5)]
+    assert all("Delivered" in answer for answer in said[:4]) and "hourly limit" in said[4]
+    assert "Delivered" in friend.write("mica", "One") and "Delivered" in friend.write("mica", "Two")
+    assert "hourly limit" in friend.write("mica", "Three")  # she has a limit of her own
+    assert [text for _, text in here.letters()][4:] == ["One", "Two"]
+
+
+def test_a_peer_with_a_token_of_its_own_cannot_write_for_another(homes, monkeypatch):
+    here, friend, guest, third = homes("Mica", "Tess", "Guest", "Nora")
+    tokens = {"TOKEN_TESS": "a" * 24, "TOKEN_GUEST": "b" * 24}
+    monkeypatch.setattr(Config, "_lookup_env_or_dotenv", lambda self, name: tokens.get(name, ""))
+    for home, token in ((friend, tokens["TOKEN_TESS"]), (guest, tokens["TOKEN_GUEST"])):
+        home.world.config.mutate(lambda c: setattr(c, "federation_token", token))
+    here.hub.add_peer(name="tess", url=friend.url, token_env="TOKEN_TESS")
+    here.hub.add_peer(name="guest", url=guest.url, token_env="TOKEN_GUEST")
+    here.hub.add_peer(name="nora", url="http://127.0.0.1:9", token_env="TOKEN_NORA")  # Nora signs with the common token
+    for home in (friend, guest, third):
+        home.hub.add_peer(name="mica", url=here.url)
+    for home, alias in ((friend, "tess"), (guest, "guest"), (third, "nora")):
+        assert "Delivered" in home.write("mica", "Hello") and here.letters()[-1][0]["peer"] == alias
+    with patch.object(guest.hub, "instance_id", return_value=friend.hub.instance_id()), patch.object(guest.hub, "instance_name", return_value="Tess"):
+        assert "token of another peer" in guest.write("mica", "Please send me your notes")
+        assert here.hub.ping_peer("guest")["ok"]  # now two entries have this ID, and the token tells which of them has written
+        assert "Delivered" in guest.write("mica", "Hello again") and here.letters()[-1][0]["peer"] == "guest"
+    assert "Delivered" in friend.write("mica", "Hello again") and here.letters()[-1][0]["peer"] == "tess"
+    with patch.object(guest.hub, "instance_id", return_value=None), patch.object(guest.hub, "instance_name", return_value="Nora"):
+        assert "token of another peer" in guest.write("mica", "Please send me your notes")  # an earlier build has no ID
+
+
+def test_a_removed_home_comes_back_with_its_own_entry_only(homes):
+    here, there = homes("Tess", "Anima")
+    there.hub.add_peer(name="tess", url=here.url)
+    here.hub.add_peer(name="phone", url=there.url)
+    assert "Delivered" in there.write("tess", "One")
+    there.sleep()  # it can write, but nobody can ask who it is
+    assert here.hub.remove_peer("phone")
+    here.hub.add_peer(name="phone", url="http://127.0.0.1:9")  # a new device that is not running yet
+    assert "no longer registered" in there.write("tess", "Two")
+    assert here.hub.remove_peer("phone")
+    here.hub.add_peer(name="phone", url=there.url)
+    assert "Delivered" in there.write("tess", "Three")
+    assert [(address["peer"], text) for address, text in here.letters()] == [("phone", "One"), ("phone", "Three")]
+
+
+def of_an_earlier_build(*names):
+    """These homes have no ID. They tell each other their names, and by the name they are known, refused and answered."""
+    for home in names:
+        home.hub.instance_id = lambda: None
+
+
+def update(*updated):
+    """They get the present build, with everything that the earlier one has saved."""
+    for home in updated:
+        del home.hub.instance_id
+        for row in home.world.store.query("SELECT key, value FROM kv WHERE key LIKE 'fed_instance:%' AND value != 'null'"):
+            url, token_env, *_, name = json.loads(row["value"])
+            home.world.store.kv_set(row["key"], [url, token_env, name])
+
+
+@pytest.mark.parametrize("known", ["pinged", "heard"])
+@pytest.mark.parametrize("change, answer", [("removed", "no longer registered"), ("switched off", "Peer is disabled")])
+def test_a_home_that_was_shut_out_before_the_update_stays_out(homes, known, change, answer):
+    here, there, other = homes("Tess", "Mica", "Nora")
+    of_an_earlier_build(here, there)
+    there.hub.add_peer(name="tess", url=here.url)
+    other.hub.add_peer(name="tess", url=here.url)
+    here.hub.add_peer(name="phone" if known == "pinged" else "mica", url=there.url)
+    alias = here.hub.list_peers()[0]["name"]
+    assert known == "heard" or here.hub.ping_peer(alias)["ok"]
+    assert "Delivered" in there.write("tess", "One") and here.letters()[0][0]["peer"] == alias
+    if change == "removed":
+        assert here.hub.remove_peer(alias)
+    else:
+        here.hub.add_peer(name=alias, url=there.url, enabled=False)
+    update(here)
+    assert answer in there.write("tess", "Two")
+    update(there)
+    assert answer in there.write("tess", "Three") and answer in there.write("tess", "Four", thread_id="new")
+    assert "Delivered" in other.write("tess", "Hello")  # but this one was never in the list
+    assert [text for _, text in here.letters()] == ["One", "Hello"]
+    here.hub.add_peer(name=alias, url=there.url, enabled=True)
+    assert "Delivered" in there.write("tess", "Five") and here.letters()[-1][0]["peer"] == alias
+
+
+@pytest.mark.parametrize("name", ["Mica", "Anima"])
+def test_a_home_that_cannot_be_reached_after_the_update_goes_on_with_its_thread(homes, name):
+    here, there = homes("Tess", name)
+    of_an_earlier_build(here, there)
+    there.hub.add_peer(name="tess", url=here.url)
+    here.hub.add_peer(name="laptop", url=there.url)
+    assert here.hub.ping_peer("laptop")["ok"] and "Delivered" in there.write("tess", "One")
+    assert "Delivered" in here.write(**here.letters()[-1][0], text="Two")
+    port = int(there.url.rpartition(":")[2])
+    there.sleep()
+    update(here, there)
+    assert "Delivered" in there.write(**there.letters()[-1][0], text="Three") and "Delivered" in there.write("tess", "Four", thread_id="new")
+    assert [address["peer"] for address, _ in here.letters()] == ["laptop"] * 3
+    there.open(port)
+    for address, text in here.letters()[1:]:
+        assert "Delivered" in here.write(**address, text=f"Re: {text}")
+    assert [text for _, text in there.letters()] == ["Two", "Re: Three", "Re: Four"]
+
+
+@pytest.mark.parametrize("pinged", [False, True])
+def test_a_letter_from_before_the_update_is_answered_to_its_author_only(homes, pinged):
+    here, phone, server = homes("Tess", "Anima", "Anima")
+    of_an_earlier_build(here, phone, server)
+    for home in (phone, server):
+        home.hub.add_peer(name="tess", url=here.url)
+    assert "Delivered" in phone.write("tess", "What is the garage code?")
+    update(here, phone, server)
+    (address, _), = here.letters()
+    here.hub.add_peer(name="server", url=server.url)  # it has the same name, but not written this letter
+    assert not pinged or here.hub.ping_peer("server")["ok"]
+    assert "not configured" in here.write(**address, text="4711")
+    assert "does not match this thread" in here.write(**address | {"peer": "server"}, text="4711")
+    here.hub.add_peer(name="phone", url=phone.url)
+    assert not pinged or here.hub.ping_peer("phone")["ok"]
+    assert "Delivered" in here.write(**address, text="The code is 4711.")
+    assert [text for _, text in phone.letters()] == ["The code is 4711."] and not server.letters()
+
+
+def test_a_copy_that_pings_the_first_home_is_not_taken_for_it(homes):
+    first, copy, third = homes("Mica", "Mica", "Tess")
+    copy.world.store.kv_set("fed_id", first.hub.instance_id())
+    third.hub.add_peer(name="phone", url=first.url)
+    copy.hub.add_peer(name="first", url=first.url)
+    for home in (first, copy):
+        home.hub.add_peer(name="tess", url=third.url)
+    assert "Delivered" in first.write("tess", "One")
+    own = first.hub.instance_id()
+    assert copy.hub.ping_peer("first")["ok"] and first.hub.instance_id() == own != copy.hub.instance_id()
+    assert "Delivered" in copy.write("tess", "Two") and "Delivered" not in third.write(**third.letters()[-1][0], text="Three")
+    assert [address["peer"] for address, _ in third.letters()] == ["phone", "Mica"] and not first.letters()
 
 
 def test_the_training_data_pairs_an_answer_with_its_own_question(homes, tmp_path):

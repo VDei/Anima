@@ -6,6 +6,7 @@ Works with Splash, Unsloth Studio, LM Studio, llama.cpp server, vLLM, OpenRouter
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from typing import Any
 
@@ -102,6 +103,9 @@ def complete_openai_compat(
         "max_tokens": max_tokens,
         "temperature": temperature,
     }
+    if not local and re.match(r"o\d|gpt-[5-9]", model.lower()):  # OpenAI's reasoning models take neither of the two
+        payload["max_completion_tokens"] = payload.pop("max_tokens")
+        del payload["temperature"]
     if reasoning_effort:
         payload["reasoning_effort"] = reasoning_effort
     if tools:

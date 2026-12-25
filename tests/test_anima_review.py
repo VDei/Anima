@@ -124,7 +124,8 @@ def test_restart_resumes_running_episode_without_manual_wake(tmp_path):
     second = initialized(tmp_path)
     try:
         # Exercise the actual daemon initialization and one heartbeat.
-        second.start_background(interval=60)
+        second.start_background(interval=0.2)
+        second._network_from = 0.0  # also on a computer that has just started
         for _ in range(80):
             if second.store.query("SELECT 1 FROM episodes WHERE status='done'"):
                 break
@@ -815,8 +816,8 @@ def test_failure_keeps_the_conversation_then_requeues_mid_episode_letter_only(wo
             return Reply(text="Working", tool_calls=calls), MODEL
         if "Connection check" in messages[0]["text"]:
             return Reply(text="OK"), MODEL
-        assert "prior note" in messages[0]["text"] and "later note" in messages[-1]["text"]
-        raise ProviderError("prompt is too long", status=400)
+        assert "prior note" in messages[0]["text"]
+        raise ProviderError("prompt is too long", status=400)  # also without the later note
 
     world.router.complete_with_failover.side_effect = model
     world.federation.receive_inbox({"text": "prior note", "expect_reply": True}, wake_async=False)

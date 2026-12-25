@@ -1,9 +1,12 @@
 """Calendars and monitors over days: networks that fail for a moment, full days, odd time zones, and monitors that see nothing."""
 
+import hashlib
 import http.server
 import json
+import socket
 import sys
 import threading
+import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
@@ -13,6 +16,7 @@ import pytest
 
 from anima.config import Config
 from anima.core.world import World
+from anima.tools import web
 from anima.tools.registry import ToolContext, execute_tool
 from anima.web.server import create_server
 
@@ -44,6 +48,16 @@ def calendar(home, *events, name="a.ics"):
 
 def signals(home, category=""):
     return home.store.query("SELECT category, severity, title, consumed_at FROM life_signals WHERE category LIKE ? ORDER BY id", (category or "%",))
+
+
+def an_hour_later(home, *, read=True):
+    """She has woken up and read what there was, or nobody was there to read it."""
+    with home.store.tx() as c:
+        if read:
+            c.execute("UPDATE life_signals SET consumed_at=created_at, episode_id=1 WHERE consumed_at IS NULL")
+        for row in home.store.query("SELECT id, created_at, consumed_at FROM life_signals"):
+            created, consumed = [at and (datetime.fromisoformat(at) - timedelta(hours=1)).isoformat(timespec="seconds") for at in (row["created_at"], row["consumed_at"])]
+            c.execute("UPDATE life_signals SET created_at=?, consumed_at=? WHERE id=?", (created, consumed, row["id"]))
 
 
 def tools_of(home):
@@ -100,6 +114,86 @@ def test_the_same_overlap_is_told_once(home):
                 earlier = (datetime.fromisoformat(row["created_at"]) - timedelta(hours=1)).isoformat(timespec="seconds")
                 c.execute("UPDATE life_signals SET created_at=?, consumed_at=?, episode_id=1 WHERE id=?", (earlier, earlier, row["id"]))
     assert len(signals(home, "calendar_conflict")) == 1
+
+
+@pytest.mark.parametrize("meanwhile", ["moved", "deleted", "free", "deleted beside an entry that cannot be read"])
+def test_an_overlap_that_was_solved_and_comes_back_is_told_again(home, meanwhile):
+    interview, half_past = event("Interview", NOON), NOON + timedelta(minutes=30)
+    odd = [event("Old", NOON + timedelta(days=9), zone="W. Europe Standard Time")] if "beside" in meanwhile else []
+    solved = {"moved": [event("Dentist", NOON + timedelta(hours=6), SEQUENCE=1)], "free": [event("Dentist", half_past, SEQUENCE=1, TRANSP="TRANSPARENT")]}
+    home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 0})
+    told = []
+    for hours in range(24, 3, -1):
+        dentist = solved.get(meanwhile, []) if 20 >= hours > 15 else [event("Dentist", half_past, SEQUENCE=2 if hours <= 15 else 0)]
+        calendar(home, interview, *dentist, *odd)
+        told += [hours for look in home.monitors.tick_due(now_utc=NOON - timedelta(hours=hours)) for s in look["signals"] if s["created"]]
+        an_hour_later(home)
+    assert told == [24, 15]
+
+
+@pytest.mark.parametrize("cancelled, told_at", [(range(16, 21), [24, 15]), ([23], [24])])  # after an hour she does not need it again
+def test_a_meeting_that_is_cancelled_and_takes_place_after_all_is_told_again(home, cancelled, told_at):
+    home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 1440, "urgent_prep_minutes": 1440})
+    told = []
+    for hours in range(24, 3, -1):
+        calendar(home, *([] if hours in cancelled else [event("Interview", NOON)]))
+        told += [hours for look in home.monitors.tick_due(now_utc=NOON - timedelta(hours=hours)) for s in look["signals"] if s["created"]]
+        an_hour_later(home)
+    assert told == told_at
+
+
+def test_the_program_of_a_conference_does_not_wake_her_for_every_pair(home):
+    slots = [event(f"Track {n}: talk {slot}", NOON + timedelta(hours=slot), 50) for slot in range(8) for n in range(25)]
+    evening = [event("Interview", NOON + timedelta(hours=9)), event("Dentist", NOON + timedelta(hours=9, minutes=30))]
+    calendar(home, *slots, *evening)
+    home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 0})
+    for hours in range(20, 0, -1):
+        home.monitors.tick_due(now_utc=NOON - timedelta(hours=hours))
+        if hours == 20:
+            told = home.store.query("SELECT title, summary FROM life_signals")
+            assert len(told) == 10 and "Dentist" in told[0]["summary"] and "one of 2400" in told[1]["title"]  # what stands alone comes first
+        an_hour_later(home)
+    assert len(signals(home)) == 11  # the overlap in the evening, and ten of the program
+    conflicts = home.connectors.format_calendar_summary(now_utc=NOON - timedelta(hours=1), hours_ahead=12)["conflicts"]
+    assert len(conflicts) == 8 * 300 + 1  # she can ask for all of them
+
+
+def test_a_pile_of_alerts_from_an_earlier_build_is_reduced(home):
+    calendar(home, *(event(f"Track {n}", NOON) for n in range(25)))
+    home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 0})
+    with patch.object(home.monitors, "_next_conflicts", side_effect=lambda being_id, conflicts: conflicts):
+        home.monitors.tick_due(now_utc=NOON - timedelta(hours=5))  # it made one for each pair
+    assert len(signals(home)) == 300
+    for hours in (4, 3):
+        home.monitors.tick_due(now_utc=NOON - timedelta(hours=hours))
+        assert len([s for s in signals(home) if not s["consumed_at"]]) == 10
+
+
+def test_a_meeting_is_not_lost_among_many_that_begin_together(home):
+    calendar(home, *(event(f"Track {n}", NOON) for n in range(25)), event("Dentist", NOON + timedelta(minutes=5)))
+    home.monitors.add_monitor(kind="calendar", name="Calendar")
+    home.monitors.tick_due(now_utc=NOON - timedelta(minutes=15))
+    told = home.store.query("SELECT summary FROM life_signals WHERE category='meeting_prep' AND severity='urgent'")
+    assert len(told) == 10 and "Dentist" in told[0]["summary"]
+
+
+def test_an_overlap_is_found_behind_a_large_conference(home):
+    talks = [event(f"Talk {slot}-{n}", NOON + timedelta(hours=slot), 50) for slot in range(8) for n in range(300)]
+    calendar(home, event("Trip", NOON - timedelta(hours=1), 700), *talks, event("Dentist", NOON + timedelta(hours=9)))
+    conflicts = home.connectors.format_calendar_summary(now_utc=NOON - timedelta(hours=2))["conflicts"]
+    assert ["Trip", "Dentist"] in [[conflict[side]["title"] for side in ("event_a", "event_b")] for conflict in conflicts]
+
+
+@pytest.mark.parametrize("entries", [
+    [event(f"n{n}", NOON) for n in range(20_000)],
+    ["\n".join(["BEGIN:VEVENT", f"UID:n{n}", "DTSTART;TZID=Europe/Kyiv:00010103T100000", "RRULE:FREQ=DAILY;COUNT=738000", "END:VEVENT"]) for n in range(60)],
+    [event("n", NOON).replace("SUMMARY:n", "SUMMARY:n" + "\n n" * 1_000_000)],
+])
+def test_a_calendar_of_somebody_else_cannot_hold_up_the_home(home, entries):
+    calendar(home, *entries)
+    monitor, start = home.monitors.add_monitor(kind="calendar", name="Calendar"), time.monotonic()
+    home.monitors.run_monitor(monitor, now_utc=NOON - timedelta(hours=1))
+    assert time.monotonic() - start < 6 and len(signals(home)) <= 20
 
 
 def test_an_entry_in_an_unknown_time_zone_does_not_hide_the_others(home):
@@ -189,20 +283,25 @@ def test_a_monitor_that_sees_nothing_says_so_in_every_list(home, capsys):
 @pytest.fixture
 def site():
     class Page(http.server.BaseHTTPRequestHandler):
-        body, kind = b"", "text/html"
+        body, kind, status = b"", "text/html", 200
 
         def log_message(self, *args): pass
 
+        def handle(self):
+            if self.status:  # zero stands for a server that says nothing
+                super().handle()
+
         def do_GET(self):
-            self.send_response(200)
+            self.send_response(self.status)
             self.send_header("Content-Type", self.kind)
             self.send_header("Content-Length", str(len(self.body)))
             self.end_headers()
             self.wfile.write(self.body)
 
     server = http.server.HTTPServer(("127.0.0.1", 0), Page)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    Page.url = f"http://127.0.0.1:{server.server_port}"
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    Page.port = server.server_port
+    Page.url = f"http://127.0.0.1:{Page.port}"
     yield Page
     server.shutdown()
     server.server_close()
@@ -221,8 +320,139 @@ def test_a_large_page_is_watched_and_other_encodings_are_read(home, site):
     assert not home.monitors.run_monitor(stock)["signals"] and [m["problem"] for m in home.monitors.list_monitors()] == ["", ""]
 
 
+@pytest.mark.parametrize("head", ['<meta charset="windows-1251">', "<META http-equiv='Content-Type' content='text/html; charset=windows-1251'>",
+                                  "<style>" + "p {} " * 5000 + '</style><!-- <meta charset="utf-8"> --><meta charset=windows-1251>',
+                                  "<script>'<meta charset=\"utf-8\">'</script><meta charset=windows-1251>"])
+def test_a_page_that_names_its_own_encoding_is_read(home, site, head):
+    site.body = f"<html><head>{head}</head><p>Є в наявності</p>".encode("windows-1251")  # the server says nothing about it
+    stock = home.monitors.add_monitor(kind="http", name="Stock", config={"url": site.url, "allow_private": True, "must_contain": "наявності"})
+    assert not home.monitors.run_monitor(stock)["signals"]
+    site.body = site.body.replace("наявності".encode("windows-1251"), "дорозі".encode("windows-1251"))
+    assert home.monitors.run_monitor(stock)["signals"]
+
+
+@pytest.mark.parametrize("kind", ["text/html; charset=windows-1251", "text/html"])
+@pytest.mark.parametrize("read_as", ["utf-8", "header", "beginning"])
+def test_a_page_that_an_earlier_build_has_read_otherwise_has_not_changed(home, site, kind, read_as):
+    page = '<meta charset="windows-1251"><p>Ціна: 1200 грн</p>' + "x" * 300_000
+    site.kind, site.body = kind, page.encode("windows-1251")
+    price = home.monitors.add_monitor(kind="http", name="Price", config={"url": site.url, "allow_private": True, "track_change": True})
+    text = site.body[:250_000 if read_as == "beginning" else None].decode("windows-1251" if read_as == "header" and "charset" in kind else "utf-8", "replace")
+    with home.store.tx() as c:
+        c.execute("UPDATE monitors SET last_state=?", (json.dumps({"status": 200, "content_hash": hashlib.sha256(text.encode()).hexdigest()[:16]}),))
+    assert not home.monitors.run_monitor(price)["signals"] and not home.monitors.run_monitor(price)["signals"]
+    site.body = page.replace("грн", "UAH").encode("windows-1251")
+    assert home.monitors.run_monitor(price)["signals"][0]["created"]
+
+
+# ---- outages of a site, and of the own network
+
+def alerts(home):
+    return home.store.query("SELECT severity, title, summary, consumed_at FROM life_signals WHERE category='metric_alert' ORDER BY id")
+
+
+@pytest.mark.parametrize("kind", ["http", "system_metric"])
+def test_one_outage_is_one_alert_until_she_can_read_it(home, site, kind):
+    monitor = home.monitors.add_monitor(kind=kind, name="Watch", config={"url": site.url + "/", "allow_private": True, "must_contain": "fine"} if kind == "http" else {})
+
+    def hours(count, *, down):
+        site.body = b"maintenance" if down else b"fine"
+        with patch("anima.core.monitors.shutil.disk_usage", return_value=Mock(used=95 if down else 50, total=100)):
+            for _ in range(count):
+                home.monitors.run_monitor(monitor)
+                an_hour_later(home, read=False)
+
+    hours(48, down=True)
+    assert [a["severity"] for a in alerts(home)] == ["urgent"] and "in order again" not in alerts(home)[0]["summary"]
+    hours(3, down=False)
+    assert len(alerts(home)) == 1 and alerts(home)[0]["summary"].count("in order again") == 1
+    hours(5, down=True)
+    assert ["in order again" in a["summary"] for a in alerts(home)] == [True, False]  # the second outage is told as well
+    for _ in range(20):
+        hours(1, down=False)
+        hours(1, down=True)
+    assert len([a for a in alerts(home) if not a["consumed_at"]]) == 3  # and she is not woken for days about it
+
+
+def test_an_outage_that_she_knows_of_is_told_again_as_before(home, site):
+    monitor = home.monitors.add_monitor(kind="http", name="Watch", config={"url": site.url, "allow_private": True, "must_contain": "fine"})
+    told = []
+    for hour in range(6):
+        site.body = b"fine" if hour == 3 else b"maintenance"
+        told += [hour for s in home.monitors.run_monitor(monitor)["signals"] if s["created"]]
+        an_hour_later(home)
+        an_hour_later(home)
+    assert told == [0, 1, 2, 4, 5]
+
+
+@pytest.fixture
+def network(monkeypatch, site):
+    """The names that can be found at the moment. All of them lead to `site`."""
+    names, look_up = {"shop.example", "calendar.example", "agenda.example"}, socket.getaddrinfo
+
+    def getaddrinfo(host, port, *args, **kwargs):
+        if host not in names | {"127.0.0.1"}:
+            raise socket.gaierror(socket.EAI_NONAME, "unknown name")
+        return look_up("127.0.0.1", port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(web, "_is_public_ip", lambda ip: True)
+    return names
+
+
+@pytest.mark.parametrize("calendars, found, answer, reported", [
+    (["calendar.example"], [], 0, []),  # nothing can be found, so it is the network of the home
+    (["calendar.example"], ["calendar.example"], 200, [18]),  # the site alone is gone
+    (["calendar.example", "agenda.example"], ["calendar.example", "agenda.example", "shop.example"], 0, []),  # names are found, but nobody answers
+    (["calendar.example"], ["calendar.example", "shop.example"], 0, [22]),  # the same with a single one, which may be down as well
+    ([], [], 0, [18]),  # nobody knows, because this home uses no other server
+])
+def test_a_silent_site_is_looked_at_again_before_it_is_reported(home, site, network, calendars, found, answer, reported):
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET model='ollama:local'")
+    home.config.calendar_ics_urls = [f"http://{name}:{site.port}/a.ics" for name in calendars]
+    home.monitors.add_monitor(kind="http", name="Shop", config={"url": f"http://shop.example:{site.port}/"})
+    told, usual = [], set(network)
+    for minute in range(120):
+        if minute in (10, 90):
+            network.clear()
+            network.update(found if minute == 10 else usual)
+            site.status = answer if minute == 10 else 200
+        told += [minute for look in home.monitors.tick_due(now_utc=NOON + timedelta(minutes=minute)) for s in look["signals"] if s["created"]]
+        assert minute != 40 or bool(home.monitors.list_monitors()[0]["problem"]) != bool(reported)
+    assert told == reported
+
+
+@pytest.mark.parametrize("back, answer, came, with_calendar", [(0, 200, 0, True), (3, 200, 3, True), (90, 200, 91, True), (999, 200, 143, False), (0, 404, 3, False)])
+def test_the_briefing_waits_for_a_calendar_that_cannot_be_read_yet(home, site, network, back, answer, came, with_calendar):
+    site.body, site.status = "\n".join(["BEGIN:VCALENDAR", event("Interview", NOON), "END:VCALENDAR"]).encode(), answer
+    home.config.calendar_ics_urls, home.config.morning_briefing_enabled = [f"http://calendar.example:{site.port}/a.ics"], True
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET state='{\"birth_done\": true}'")
+    usual, briefings = set(network), []
+    network.clear()
+    for minute in range(150):
+        if minute == back:
+            network.update(usual)
+        if home.proactive.tick_due(now_local=NOON - timedelta(hours=3, minutes=30 - minute))["briefings"]:
+            briefings.append(minute)
+    assert briefings == [came]
+    assert ("Interview" in home.store.query_one("SELECT summary FROM life_signals WHERE category='briefing'")["summary"]) is with_calendar
+
+
+def test_a_home_whose_proxy_alone_finds_names_has_a_connection(home, site, network, monkeypatch):
+    """A calendar cannot be read there, but the briefing must not wait for that for hours every day."""
+    network.clear()
+    home.config.calendar_ics_urls = ["http://calendar.example/a.ics"]
+    assert home.monitors.connection() == (0, False)
+    monkeypatch.setenv("http_proxy", site.url)
+    assert home.monitors.connection()[1]
+
+
 def test_a_command_that_prints_text_is_no_calendar(home):
-    home.config.calendar_cli_cmd = f"{sys.executable} -c \"print('Interview at 09:30')\""
+    script = home.config.home / "agenda.py"
+    script.write_text("import sys; sys.stdout.buffer.write(b'Interview at 09:30 in the caf\\xe9')")  # an old program, with an odd letter
+    home.config.calendar_cli_cmd = f"{sys.executable} {script}"
     monitor = home.monitors.add_monitor(kind="calendar", name="Calendar")
     assert "need iCalendar data" in home.monitors.run_monitor(monitor)["state"]["warnings"][0]
     assert "Interview at 09:30" in tools_of(home)("connectors", action="calendar_today")
@@ -237,6 +467,7 @@ def test_who_can_connect_a_calendar_is_told_how(home):
 @pytest.mark.parametrize("way", ["page", "approval"])
 def test_the_first_calendar_is_watched_without_being_asked(home, way):
     path = calendar(home, event("Interview", NOON))
+    home.monitors.add_monitor(name="Calendar", kind="system_metric")  # some other monitor has this name already
     home.config.calendar_ics_paths = []
     home.config.save()
     server = create_server(home, host="127.0.0.1", port=0)
@@ -254,10 +485,16 @@ def test_the_first_calendar_is_watched_without_being_asked(home, way):
 
     try:
         said = connect(str(path))
-        assert [m["name"] for m in home.monitors.list_monitors()] == ["Calendar"] and (way == "page" or "watched from now on" in said)
-        home.monitors.remove_monitor(home.monitors.list_monitors()[0]["id"], being_id="primary")
+        other, own = home.monitors.list_monitors()
+        assert (other["name"], other["kind"], own["name"], own["kind"]) == ("Calendar", "system_metric", "Calendar 2", "calendar")
+        assert way == "page" or "watched from now on, see the monitor 'Calendar 2'" in said
+        home.monitors.remove_monitor(own["id"], being_id="primary")
         connect("/other.ics")
-        assert not home.monitors.list_monitors()  # he has removed it, so it stays away
+        assert len(home.monitors.list_monitors()) == 1  # he has removed it, so it stays away
+        with home.store.tx() as c:
+            c.execute("DELETE FROM kv WHERE key='calendar_watched'")  # a home of an earlier build, or with a calendar written into config.json
+        connect("/third.ics")
+        assert len(home.monitors.list_monitors()) == 1  # this is not its first calendar
     finally:
         server.shutdown()
         server.server_close()

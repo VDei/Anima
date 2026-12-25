@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import itertools
 import json
 import os
 import re
@@ -159,26 +160,33 @@ def update_being_identity(
     if section not in valid_sections:
         raise ValueError(f"Unknown self section '{section}'. Allowed: {', '.join(sorted(valid_sections))}")
 
-    if section == "name":
-        cleaned = str(value).strip()[:64]
+    cleaned = str(value).strip()
+    room = {"name": 64, "voice_anchor": 320}.get(section, 2000)
+    if section in ("values", "rules"):
+        items = value if isinstance(value, list) else [ln.strip(" -•\t") for ln in cleaned.splitlines()]
+        items = [str(x).strip() for x in items if str(x).strip()]
+        if len(items) > 12:
+            raise ValueError(f"These are {len(items)} {section}, and there is room for 12. Nothing was changed.")
+        identity[section] = items
+    elif len(cleaned) > room:
+        raise ValueError(f"Your text has {len(cleaned):,} characters, and '{section}' has room for {room:,}. Nothing was changed.")
+    elif section == "name":
         if not cleaned:
             raise ValueError("Name cannot be empty")
         identity["name"] = cleaned
         new_name = cleaned
-    elif section in ("values", "rules"):
-        if isinstance(value, list):
-            identity[section] = [str(x).strip() for x in value if str(x).strip()][:12]
-        else:
-            lines = [ln.strip(" -•\t") for ln in str(value).splitlines() if ln.strip()]
-            identity[section] = lines[:12]
     elif section == "voice_anchor":
-        excerpt = str(value).strip()[:320]
-        if excerpt:
-            anchors = list(identity.get("voice_anchors") or [])
-            anchors.append(excerpt)
-            identity["voice_anchors"] = anchors[-4:]
+        if not cleaned:
+            raise ValueError("A voice anchor cannot be empty")
+        identity["voice_anchors"] = [*(identity.get("voice_anchors") or []), cleaned][-4:]
+    elif section == "tts_voice" and cleaned:  # empty: the voice of the home
+        from ..tts import CHIRP3_VOICES, normalize_voice_name
+
+        identity[section] = normalize_voice_name(cleaned, default="")
+        if not identity[section]:
+            raise ValueError(f"There is no voice '{cleaned}'. Nothing was changed. The voices are {', '.join(CHIRP3_VOICES)}.")
     else:
-        identity[section] = str(value).strip()[:2000]
+        identity[section] = cleaned
 
     snap = json.dumps(identity, ensure_ascii=False)
     now = utc_now()
@@ -191,6 +199,19 @@ def update_being_identity(
         )
     store.log_event("identity_updated", {"section": section, "name": new_name}, being_id=being_id)
     return identity
+
+
+def keep_version(folder: Path, name: str, data: bytes) -> None:
+    """Keep what a file holds before it changes. A second change within the same second gets a number."""
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = utc_now().replace(":", "").replace("-", "")
+    for n in itertools.count():
+        try:
+            with (folder / f"{stamp}_{name}{f'.{n}' if n else ''}").open("xb") as out:
+                out.write(data)
+            return
+        except FileExistsError:
+            pass
 
 
 class BeingRoom:
@@ -273,11 +294,7 @@ class BeingRoom:
         target.parent.mkdir(parents=True, exist_ok=True)
         # Preserve previous version before modifying (honoring "do not harm yourself")
         if target.exists() and target.is_file():
-            self.history_dir.mkdir(parents=True, exist_ok=True)
-            stamp = utc_now().replace(":", "").replace("-", "")
-            safe_rel = rel_path.replace("/", "__")
-            backup = self.history_dir / f"{stamp}_{safe_rel}"
-            backup.write_bytes(target.read_bytes())
+            keep_version(self.history_dir, rel_path.replace("/", "__"), target.read_bytes())
         if mode == "append" and target.exists():
             prev = target.read_text(encoding="utf-8", errors="replace")
             sep = "\n" if prev and not prev.endswith("\n") else ""

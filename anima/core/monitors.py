@@ -14,16 +14,22 @@ Triage policy:
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import logging
 import math
 import os
+import queue
 import re
 import shutil
+import socket
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -41,7 +47,7 @@ from ..tools.connectors import (
     upcoming_meeting_prep,
     wrap_untrusted_external,
 )
-from ..tools.web import NotPublicError, _NoRedirectHandler, _read_bounded, deadline_handlers, decode_text, proxy_handlers
+from ..tools.web import NotPublicError, _NoRedirectHandler, _read_bounded, deadline_handlers, decode_text, page_charset, proxy_handlers
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -226,6 +232,38 @@ def _calendar_windows(cfg: dict[str, Any], *, saved: bool = False) -> tuple[int,
 
     return (number("hours_ahead", 36, 1), number("meeting_prep_minutes", 60),
             number("urgent_prep_minutes", 25))
+
+
+def _text_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _site(url: str) -> str:
+    """The last two parts of the name in a URL. Servers that share them mostly come and go together."""
+    return ".".join(url.partition("://")[2].partition("/")[0].rpartition("@")[2].partition(":")[0].lower().rstrip(".").split(".")[-2:])
+
+
+def _ask_server(url: str) -> int | None:
+    """2 if any answer comes, 1 if only the name is found, 0 if not even that. None for a server in the own network."""
+    found = 1
+    try:
+        if not _is_public_url(url, raise_dns_error=True)[0]:
+            return None
+    except ConnectionError:
+        if not urllib.request.getproxies():
+            return 0
+        found = 0  # but the proxy may know the name
+    except ValueError:  # that cannot be a name
+        return None
+    parts = urllib.parse.urlsplit(url)
+    root = urllib.request.Request(f"{parts.scheme}://{parts.netloc}/", method="HEAD", headers={"User-Agent": "Anima/1.0 Monitor"})
+    try:  # over https, the sign-in page of a hotel cannot answer for others
+        urllib.request.build_opener(_NoRedirectHandler(), *deadline_handlers(5.0, public_only=True)).open(root, timeout=5.0).close()
+    except urllib.error.HTTPError as exc:
+        exc.close()
+    except Exception:
+        return found
+    return 2
 
 
 def _parse_iso(ts: str | None) -> datetime | None:
@@ -619,10 +657,11 @@ class MonitorEngine:
                 cutoff = (now_dt - timedelta(minutes=max(1, int(cooldown_minutes)))).isoformat(timespec="seconds")
                 dup = self.store.query_one(
                     # The cooldown can expire while a resident is still asleep.
-                    # Keep one pending reminder for a given occurrence and priority.
-                    "SELECT id FROM life_signals WHERE being_id = ? AND dedup_key = ? "
-                    "AND (created_at >= ? OR (? AND (consumed_at IS NULL OR consumed_at >= ?)) OR (? AND episode_id IS NOT NULL)) LIMIT 1",
-                    (being_id, dedup_key[:160], cutoff, category in ("meeting_prep", "calendar_conflict", "life_checkin"),
+                    # Keep one pending reminder for a given occurrence and priority, and one alert for a given outage.
+                    "SELECT id FROM life_signals WHERE being_id = ? AND dedup_key = ? AND (created_at >= ? OR (? AND consumed_at IS NULL) "
+                    "OR (? AND (consumed_at IS NULL OR consumed_at >= ?)) OR (? AND episode_id IS NOT NULL)) LIMIT 1",
+                    (being_id, dedup_key[:160], cutoff, dedup_key.startswith(("http_down:", "sys_metric:")),
+                     category in ("meeting_prep", "calendar_conflict", "life_checkin"),
                      cutoff, category in ("meeting_prep", "calendar_conflict")),  # its key changes with the meeting
                 )
                 if dup:
@@ -642,6 +681,8 @@ class MonitorEngine:
                 ),
             )
             sig_id = int(cur.lastrowid)
+            if category == "metric_alert" and ":" in dedup_key:
+                self._unread_alerts(being_id, dedup_key.rpartition(":")[0])
             # Checkpoints must never become visible before their signal.
             for key, value in (checkpoint or {}).items():
                 self.store.kv_set(key, value)
@@ -661,6 +702,51 @@ class MonitorEngine:
                  "title": title, "woke_being": woke}
         self.store.after_commit(lambda: self.world.publish("life_signal", event))
         return {"created": True, "deduped": False, "id": sig_id, "severity": sev, "woke_being": woke}
+
+    def _unread_alerts(self, being_id: str, kind: str) -> list[dict[str, Any]]:
+        """What a monitor has seen while nobody could read it, of which the last three are enough. `kind` is the key without its end."""
+        rows = [row for row in self.store.query(
+            "SELECT id, dedup_key FROM life_signals WHERE being_id=? AND category='metric_alert' AND consumed_at IS NULL "
+            "AND episode_id IS NULL ORDER BY id DESC", (being_id,)) if row["dedup_key"].rpartition(":")[0] == kind]
+        if len(rows) > 3:
+            with self.store.tx() as c:
+                c.executemany("UPDATE life_signals SET consumed_at=?, dedup_key='' WHERE id=? AND consumed_at IS NULL AND episode_id IS NULL",
+                              [(utc_now(), row["id"]) for row in rows[3:]])
+        return rows[:3]
+
+    def _is_over(self, being_id: str, kind: str) -> None:
+        """The trouble has ended before she could read of it. Its alert says so, and the next trouble gets one of its own."""
+        for row in self._unread_alerts(being_id, kind):
+            if row["dedup_key"] != (key := f"{kind}:over-{row['id']}"):
+                with self.store.tx() as c:
+                    c.execute("UPDATE life_signals SET dedup_key=?, summary=summary || ? WHERE id=? AND consumed_at IS NULL AND episode_id IS NULL",
+                              (key, f"\nAt {self._event_time(utc_now())} it was in order again.", row["id"]))
+
+    def connection(self, url: str = "") -> tuple[int, bool] | None:
+        """How many of the servers that the home uses anyway can be found, and whether one of them answers. None if there are none.
+
+        Servers of the same site as `url`, and those that are known to be down, tell nothing about the own connection.
+        """
+        cfg = self.world.config
+        used = ["https://api.telegram.org"] if cfg.get_telegram_token() else []
+        used += [cfg.provider_settings(row["model"].partition(":")[0]).get("base_url") for row in self.store.query("SELECT DISTINCT model FROM beings")]
+        used += cfg.calendar_ics_urls or []
+        used += [monitor["config"].get("url") for monitor in self.list_monitors()
+                 if monitor["kind"] == "http" and monitor["enabled"] and not monitor["last_state"].get("down")]
+        others = {_site(str(one)): str(one) for one in used if one and _site(str(one)) != _site(url)}
+        answers: queue.Queue[int | None] = queue.Queue()
+        for one in others.values():
+            threading.Thread(target=lambda one=one: answers.put(_ask_server(one)), daemon=True).start()
+        found, told, until = 0, False, time.monotonic() + 8
+        for _ in others:
+            try:
+                answer = answers.get(timeout=max(0.0, until - time.monotonic()))
+            except queue.Empty:  # without a network, a name can be looked up in vain for half a minute
+                return found, False
+            if answer == 2:
+                return found + 1, True
+            found, told = found + (answer or 0), told or answer is not None
+        return (found, False) if told else None
 
     def unconsumed_signals(
         self, being_id: str, *, limit: int = 15, priority_id: int | None = None,
@@ -969,16 +1055,19 @@ class MonitorEngine:
         warnings = state.get("warnings") or (state.get("last_poll") or {}).get("warnings") or []
         return "" if state.get("down") else str(state.get("last_error") or state.get("error") or "; ".join(warnings))[:200]
 
-    def watch_first_calendar(self) -> bool:
-        """Once: a home that gets a calendar reminds of its meetings and reports conflicts without being asked."""
+    def watch_first_calendar(self, *, first: bool = True) -> str:
+        """Once: a home that gets its first calendar reminds of its meetings and reports conflicts without being asked. Returns the name of the new monitor."""
         with self.store.tx():
-            if not self.world.connectors.calendar_source_ids() or self.store.kv_get("calendar_watched"):
-                return False
+            if first and not self.world.connectors.calendar_source_ids() or self.store.kv_get("calendar_watched"):
+                return ""
             self.store.kv_set("calendar_watched", True)
-            if self.store.query_one("SELECT 1 FROM monitors WHERE kind = 'calendar' LIMIT 1"):
-                return False
-            self.add_monitor(being_id="primary", name="Calendar", kind="calendar")
-            return True
+            # A home that has had one before may do without a monitor on purpose.
+            if not first or self.store.query_one("SELECT 1 FROM monitors WHERE kind = 'calendar' LIMIT 1"):
+                return ""
+            taken = {row["name"] for row in self.store.query("SELECT name FROM monitors WHERE being_id = 'primary'")}  # it would replace that one
+            name = next(name for n in itertools.count(1) if (name := "Calendar" if n == 1 else f"Calendar {n}") not in taken)
+            self.add_monitor(being_id="primary", name=name, kind="calendar")
+            return name
 
     def _decode_monitor(self, row: dict[str, Any]) -> dict[str, Any]:
         out = dict(row)
@@ -1140,19 +1229,29 @@ class MonitorEngine:
                 and not prev_state.get("validated_baseline")):
             prev_state = dict(prev_state, content_hash="")
 
+        # No answer at all is mostly the fault of the own network. So such a site is looked at again after one and after two
+        # minutes before it is reported, and other servers are tried. That comes first, as the network may come back meanwhile.
+        silent = prev_state.get("failed_reads", 0)
+        told = bool(prev_state.get("down") and not prev_state.get("status"))
+        found, answered = (self.connection(url) if silent >= 2 and not told else None) or (0, True)
+
         t0 = asked = time.monotonic()
         status = 0
         body_text = ""
+        body, charset = b"", None
         err_msg = ""
+        unknown_name = False
         inspection_error = ""
 
         def inspect_body(resp: Any) -> str:
-            nonlocal inspection_error
+            nonlocal inspection_error, body, charset
             if status != expected or not (track_change or must_contain):
                 return ""
             try:
                 headers = getattr(resp, "headers", None)
-                text = decode_text(_read_bounded(resp, MAX_WATCHED_BYTES, timeout=PAGE_SECONDS), headers.get_content_charset() if headers else None)
+                charset = headers.get_content_charset() if headers else None
+                body = _read_bounded(resp, MAX_WATCHED_BYTES, timeout=PAGE_SECONDS)
+                text = decode_text(body, page_charset(body, charset))
                 if time.monotonic() - asked >= PAGE_SECONDS:  # we have hung up, which looks like the end of the page
                     raise TimeoutError(f"the page took longer than {PAGE_SECONDS:.0f} seconds")
                 return text
@@ -1168,7 +1267,7 @@ class MonitorEngine:
                 if not ok:
                     return [], {"error": reason, "content_hash": prev_state.get("content_hash", "")}
             except ConnectionError as exc:
-                err_msg = str(exc)
+                err_msg, unknown_name = str(exc), True
         if still_current and not still_current():
             return [], {}
         if not err_msg:
@@ -1198,7 +1297,7 @@ class MonitorEngine:
             except Exception as exc:
                 if isinstance(getattr(exc, "reason", None), NotPublicError):  # a blocked address, not an outage
                     return [], {"error": str(exc.reason), "content_hash": prev_state.get("content_hash", "")}
-                err_msg = str(exc)
+                err_msg, unknown_name = str(exc), isinstance(getattr(exc, "reason", None), socket.gaierror)
                 if time.monotonic() - asked >= PAGE_SECONDS:
                     err_msg = f"No complete answer within {PAGE_SECONDS:.0f} seconds"
         if still_current and not still_current():
@@ -1210,11 +1309,19 @@ class MonitorEngine:
             return [], {"status": status, "latency_ms": ms, "down": False, "error": inspection_error[:200],
                         "content_hash": prev_state.get("content_hash", "")}
         is_down = bool((status != expected) or err_msg or (must_contain and must_contain not in body_text))
+        here = cfg.get("allow_private") and urllib.parse.urlsplit(url).hostname in ("localhost", "127.0.0.1", "::1")
+        if is_down and not status and not told and not here:
+            # The home has no connection if it finds no other name, or if none of several servers answers. A single one may be down, too.
+            cut_off = not answered and (not found or found > 1 and not unknown_name)
+            if cut_off or silent < (2 if answered or unknown_name else 3):
+                return [], {"status": prev_state.get("status", 0), "latency_ms": ms, "content_hash": prev_state.get("content_hash", ""),
+                            "validated_baseline": prev_state.get("validated_baseline", False), "down": bool(prev_state.get("down")),
+                            "error": err_msg[:200], "failed_reads": silent + 1}
         # A maintenance page may return 200. Only validated content is a
         # baseline for change detection after the site recovers.
         content_hash = prev_state.get("content_hash", "")
         if not is_down and track_change:
-            content_hash = hashlib.sha256(body_text.encode("utf-8", errors="replace")).hexdigest()[:16]
+            content_hash = _text_hash(body_text)
         new_state = {
             "status": status,
             "latency_ms": ms,
@@ -1223,6 +1330,8 @@ class MonitorEngine:
             "down": is_down,
             "error": err_msg[:200],
         }
+        if not is_down:
+            self._is_over(being_id, f"http_down:{name}")
         if is_down:
             detail_msg = err_msg or (f"HTTP {status} (expected {expected})" if status != expected else f"Missing expected text '{must_contain}'")
             sig = self.record_signal(
@@ -1238,7 +1347,10 @@ class MonitorEngine:
                 wake_if_urgent=True,
             )
             emitted.append(sig)
-        elif track_change and prev_state.get("content_hash") and content_hash and prev_state["content_hash"] != content_hash:
+        elif (track_change and prev_state.get("content_hash") and content_hash and prev_state["content_hash"] != content_hash
+                # Earlier builds have read every page as UTF-8, only its beginning, or as the header alone says.
+                and prev_state["content_hash"] not in [_text_hash(decode_text(*read)) for read in (
+                    (body, None), (body[:250_000], None), (body, charset))]):
             sig = self.record_signal(
                 still_current=still_current,
                 being_id=being_id,
@@ -1376,6 +1488,17 @@ class MonitorEngine:
         # Otherwise a date that stayed put could absorb a different move.
         for item, version in _calendar_versions(pending):
             item["_before_scan"] = version
+
+        def gone(detail: dict[str, Any]) -> bool:
+            pair = (detail["event_a"], detail["event_b"])
+            return bool(min(datetime.fromisoformat(e["end"]) for e in pair) <= now or any(superseded(e) for e in pair)
+                        or (max(datetime.fromisoformat(e["start"]) for e in pair) < end and all(map(verified, pair))
+                            and frozenset(map(conflict_slot, pair)) not in overlaps))
+
+        def not_expected(meeting: dict[str, Any]) -> bool:
+            start = datetime.fromisoformat(meeting["start"])
+            return bool(start < now or superseded(meeting) or (verified(meeting) and start < end and slot(meeting) not in live))
+
         stale = []
         calendar = None
         deferred_key = f"deferred_scan:{being_id}"
@@ -1411,27 +1534,21 @@ class MonitorEngine:
             elif row["category"] != "briefing" and self._calendar_revoked(detail):
                 stale.append(row)
             elif row["category"] == "meeting_prep":
-                start = datetime.fromisoformat(detail["start"])
                 current = prep.get(slot(detail))
                 changed = current and any(
                     current.get(field) != detail.get(field) for field in ("end", "location", "attendees", "description")
                 )
                 promoted = (current and current["minutes_until"] <= urgent_minutes and row["severity"] != "urgent"
                             and self._prep_key(current, "urgent") in promote)
-                if (changed or promoted or start < now or superseded(detail)
-                        or (verified(detail) and start < end and slot(detail) not in live)):
+                if changed or promoted or not_expected(detail):
                     stale.append(row)
                 else:
                     retained = (detail,)
             elif row["category"] == "calendar_conflict":
-                pair = (detail["event_a"], detail["event_b"])
-                expired = min(datetime.fromisoformat(e["end"]) for e in pair) <= now
-                in_window = max(datetime.fromisoformat(e["start"]) for e in pair) < end
-                if (expired or any(superseded(e) for e in pair)
-                        or (in_window and all(map(verified, pair)) and frozenset(map(conflict_slot, pair)) not in overlaps)):
+                if gone(detail):
                     stale.append(row)
                 else:
-                    retained = pair
+                    retained = (detail["event_a"], detail["event_b"])
             # A revision-only edit preserves the alert and its wake. Carry
             # the observed rank forward even when just one half of a conflict
             # is visible, so an older EXDATE cannot withdraw it on a later outage.
@@ -1457,6 +1574,25 @@ class MonitorEngine:
         if restored:
             self.store.kv_set(deferred_key, deferred)
         self._withdraw_alerts(being_id, stale)
+        # What she has heard of is not told again. But once it is off altogether, and not only moved, it is news if it comes back.
+        # A reminder keeps its cooldown, as she may not have noticed that the meeting was off for a while.
+        cooldown = (datetime.now(timezone.utc) - timedelta(minutes=90)).isoformat(timespec="seconds")
+        with self.store.tx() as c:
+            for row in self.store.query(
+                "SELECT id, category, detail, consumed_at FROM life_signals WHERE being_id=? AND consumed_at IS NOT NULL "
+                "AND (dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%')", (being_id,),
+            ):
+                try:
+                    told = json.loads(row["detail"])
+                    if row["category"] == "meeting_prep":
+                        off = (row["consumed_at"] < cooldown and not_expected(told)
+                               and not any(self._same_occurrence(told, ev) for ev in upcoming))
+                    else:
+                        off = gone(told) and not any(self._same_conflict(told, conf) for conf in conflicts)
+                except (KeyError, TypeError, ValueError):  # a damaged record must not stop the calendar
+                    continue
+                if off:
+                    c.execute("UPDATE life_signals SET dedup_key='cal_history:' || id WHERE id=?", (row["id"],))
         return stale
 
     def reconcile_calendar_read(
@@ -1474,8 +1610,8 @@ class MonitorEngine:
             return frozenset(occurrence(conflict[k]) for k in ("event_a", "event_b"))
 
         targets = self.store.query(
-            "SELECT DISTINCT being_id FROM life_signals WHERE consumed_at IS NULL AND "
-            "(dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%' OR category='briefing')",
+            "SELECT DISTINCT being_id FROM life_signals WHERE (consumed_at IS NULL AND category='briefing') "
+            "OR dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%'",
         )
         if not targets:
             return
@@ -1644,6 +1780,40 @@ class MonitorEngine:
                 self.store.kv_set(key, changes)
         self._dismiss_pending(stale)
 
+    def _next_conflicts(self, being_id: str, conflicts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Of very many overlaps, tell ten new ones at a time, as many as one waking shows.
+
+        Where four or more entries run side by side, as at a conference, every two of them overlap. Ten of these in a day are
+        enough, and they come after the others.
+        """
+        if len(conflicts) <= 30:
+            return conflicts
+
+        def entries(conflict: dict[str, Any]) -> list[tuple[str, str, str]]:
+            return [(conflict[key]["title"], conflict[key]["start"], conflict[key]["end"]) for key in ("event_a", "event_b")]
+
+        beside = Counter(entry for conflict in conflicts for entry in entries(conflict))
+        alone, crowd = {}, {}
+        for conflict in sorted(conflicts, key=lambda conflict: conflict["event_b"]["start"]):
+            (crowd if min(beside[entry] for entry in entries(conflict)) > 2 else alone)[self._conflict_key(conflict)] = conflict
+        self._upgrade_calendar_keys(being_id)
+        rows = self.store.query("SELECT id, dedup_key, title, created_at, consumed_at, episode_id FROM life_signals "
+                                "WHERE being_id=? AND category='calendar_conflict' ORDER BY id", (being_id,))
+        unread = [row["id"] for row in rows if row["dedup_key"] in crowd and row["consumed_at"] is None and row["episode_id"] is None]
+        surplus = set(unread[10:])  # earlier builds have made an alert for every pair
+        with self.store.tx() as c:
+            c.executemany("UPDATE life_signals SET consumed_at=?, dedup_key='' WHERE id=? AND consumed_at IS NULL AND episode_id IS NULL",
+                          [(utc_now(), one) for one in surplus])
+        known = {row["dedup_key"] for row in rows if row["id"] not in surplus}
+        yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
+        today = len(unread) + sum(bool(row["consumed_at"] or row["episode_id"]) and ", one of " in row["title"] and row["created_at"] >= yesterday
+                                  for row in rows)
+        # An entry of another calendar among them may be one of the creator's own.
+        others = sorted((key for key in crowd if key not in known), key=lambda key: len(crowd[key]["_sources"]) < 2)
+        new = [conflict for key, conflict in alone.items() if key not in known]
+        new += [dict(crowd[key], _crowd=len(crowd)) for key in others[:max(0, 10 - today)]]
+        return [conflict for key, conflict in {**alone, **crowd}.items() if key in known] + new[:10]
+
     @staticmethod
     def _conflict_key(conflict: dict[str, Any]) -> str:
         pair = sorted((ev.get("uid", ""), ev["start"], ev["end"], ev["title"])
@@ -1723,8 +1893,12 @@ class MonitorEngine:
             if not still_current():
                 return [], {}
             conflicts = detect_calendar_conflicts(events, now_utc=now_dt)
+            next_conflicts = self._next_conflicts(being_id, conflicts)
             upcoming = upcoming_meeting_prep(events, now_utc=now_dt, within_minutes=prep_mins)
             configured_count = len(upcoming)
+            if configured_count > 10:  # not more than one waking shows, first those that do not begin together with many others
+                begin = Counter((*ev["_sources"], ev["start"]) for ev in upcoming)
+                upcoming = sorted(upcoming, key=lambda ev: begin[(*ev["_sources"], ev["start"])])[:10]
             with self.store.tx():
                 if not still_current():
                     return [], {}
@@ -1733,11 +1907,11 @@ class MonitorEngine:
                 self.reconcile_calendar_read(
                     verified_events, cancellations, warnings, now_dt, now_dt + timedelta(hours=max(24, hours_ahead)),
                     stamp, monitor_being=being_id, urgent_minutes=urgent_prep_mins,
-                    selected_meetings=upcoming, selected_conflicts=conflicts,
+                    selected_meetings=upcoming, selected_conflicts=next_conflicts,
                 )
                 # Reconcile and publish one scan together. Another monitor can
                 # cover the same event with a different threshold.
-                emitted = self._calendar_signals(being_id, conflicts, upcoming, urgent_prep_mins, cooldown, still_current)
+                emitted = self._calendar_signals(being_id, next_conflicts, upcoming, urgent_prep_mins, cooldown, still_current)
             if any(event.get("source") == "cli" and not event.get("uid") for event in events):
                 warnings.append(TEXT_ONLY_COMMAND)
             return emitted, {
@@ -1824,12 +1998,13 @@ class MonitorEngine:
             a, b = conf["event_a"], conf["event_b"]
             dkey = self._conflict_key(conf)
             conf["calendar_sources"] = conf.pop("_sources", [])
+            others = f", one of {crowd}" if (crowd := conf.pop("_crowd", 0)) else ""
             sig = self.record_signal(
                 still_current=still_current,
                 being_id=being_id,
                 category="calendar_conflict",
                 severity="urgent",
-                title=f"Calendar conflict ({conf['overlap_minutes']}m overlap)",
+                title=f"Calendar conflict ({conf['overlap_minutes']}m overlap{others})",
                 summary=wrap_untrusted_external(
                     "calendar",
                     f"'{a['title']}' ({self._event_time(a['start'])}) overlaps with "
@@ -1918,4 +2093,6 @@ class MonitorEngine:
                 wake_if_urgent=True,
             )
             emitted.append(sig)
+        else:
+            self._is_over(being_id, f"sys_metric:{name}")
         return emitted, state

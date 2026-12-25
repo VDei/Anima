@@ -2,20 +2,19 @@
 
 from __future__ import annotations
 
-import html
 import re
 import urllib.request
 import xml.etree.ElementTree as ET
 from typing import Any
 
 from ..store import Store, utc_now
-from .web import USER_AGENT, _is_public_url, _read_bounded, deadline_handlers, strip_tags
+from .web import USER_AGENT, _is_public_url, _read_bounded, deadline_handlers, strip_tags, unescape
 
 MAX_FEED_BYTES = 1_000_000
 
 
 def _strip_tags(text: str) -> str:
-    return " ".join(strip_tags(html.unescape(text or "")).split())
+    return " ".join(strip_tags(unescape(text or "")).split())
 
 
 def _local(tag: str) -> str:
@@ -132,11 +131,11 @@ class FeedManager:
     def unsubscribe(self, being_id: str, ref: str) -> str:
         cleaned = ref.strip()
         with self.store.tx() as c:
-            cur = c.execute(
-                "DELETE FROM feeds WHERE being_id = ? AND (url = ? OR lower(title) = lower(?) OR CAST(id AS TEXT) = ?)",
-                (being_id, cleaned, cleaned, cleaned),
-            )
-        return f"Unsubscribed from '{cleaned}'." if cur.rowcount else f"No subscription found matching '{cleaned}'."
+            # SQLite's built-in lower() only handles ASCII.
+            found = [row["id"] for row in c.execute("SELECT id, url, title FROM feeds WHERE being_id = ?", (being_id,)).fetchall()
+                     if cleaned in (row["url"], str(row["id"])) or cleaned and cleaned.casefold() == row["title"].casefold()]
+            c.executemany("DELETE FROM feeds WHERE id = ?", [(one,) for one in found])
+        return f"Unsubscribed from '{cleaned}'." if found else f"No subscription found matching '{cleaned}'."
 
     def read_feeds(self, being_id: str, *, url: str = "", limit_per_feed: int = 5) -> str:
         if url.strip():

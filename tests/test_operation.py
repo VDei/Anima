@@ -11,14 +11,18 @@ import threading
 import urllib.request
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from anima import cli, deploy
 from anima.config import Config
 from anima.core.world import World
+from anima.providers.base import Reply, ToolCall
 from anima.store import Store
 from anima.web.server import create_server
+
+from homes import SILENT
 
 
 def write_config(home: Path, **settings) -> None:
@@ -50,9 +54,22 @@ def test_a_slip_in_config_json_is_named_and_nothing_is_lost(tmp_path, name, valu
 def test_numbers_as_text_and_empty_values_are_understood(tmp_path):
     write_config(tmp_path, quiet_hours_start="22", tts_speaking_rate="1.1", federation_listen_port="", calendar_ics_paths="", max_beings=None)
     cfg = Config.load(tmp_path)
+    assert (cfg.quiet_hours_start, cfg.tts_speaking_rate) == (22, 1.1)  # and not their text
     saved = cfg.to_dict()
     assert (saved["quiet_hours_start"], saved["tts_speaking_rate"], saved["federation_listen_port"], saved["calendar_ics_paths"],
             saved["max_beings"]) == (22, 1.1, 8427, [], Config(home=tmp_path).max_beings)
+
+
+@pytest.mark.parametrize("name", ["default_sleep_hours", "dream_every_episodes", "max_steps_per_wake"])
+def test_a_number_in_quotes_does_not_stop_the_heartbeat(tmp_path, caplog, name):
+    write_config(tmp_path, **{name: "6", "default_model": "openai:main", **SILENT})
+    with closing(World(Config.load(tmp_path))) as home:
+        home.ensure_initialized()
+        home.router.complete_with_failover = Mock(return_value=(Reply(tool_calls=[ToolCall(id="s", name="sleep", arguments={"summary": "Quiet"})]), "openai:main"))
+        with home.store.tx() as c:
+            c.execute("UPDATE beings SET next_wake_at='2001-01-01T00:00:00+00:00'")
+        home.pulse()
+        assert home.store.query("SELECT status FROM episodes") == [{"status": "done"}] and "error" not in caplog.text.lower()
 
 
 @pytest.mark.parametrize("system, fails, said", [
@@ -137,7 +154,7 @@ def test_only_the_owner_reads_the_database_and_its_backups(tmp_path):
             assert set(rights(path.parent).values()) == {0o600}
             old = tmp_path / "backups" / "anima-20260101-000000.db"
             old.parent.mkdir()
-            old.write_bytes(b"")
+            old.write_bytes(path.read_bytes())
             store.backup(old.parent)
             assert len(rights(old.parent)) == 2 and set(rights(old.parent).values()) == {0o600}
         os.chmod(path, 0o644)  # of an earlier build

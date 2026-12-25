@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import smtplib
 import threading
@@ -48,7 +49,7 @@ def outgoing(home):
 @pytest.mark.parametrize("final", ["", "Private journal entry", "A different private thought"])
 def test_peer_thought_never_becomes_a_creator_letter(home, final):
     home.federation.receive_inbox({"text": "Peer letter", "expect_reply": True}, wake_async=False)
-    answers = iter(["Private journal entry", "", final])
+    answers = itertools.chain(["Private journal entry", ""], itertools.repeat(final))
 
     def respond(*args, messages, **kw):
         if len(messages) == 1:

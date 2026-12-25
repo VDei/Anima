@@ -16,11 +16,12 @@ class ProviderError(RuntimeError):
     """Raised when a model provider call fails."""
 
     def __init__(
-        self, message: str, *, retryable: bool = False, status: int | None = None, unreachable: bool = False,
+        self, message: str, *, retryable: bool = False, status: int | None = None, unreachable: bool = False, retry_after: float = 0.0,
     ) -> None:
         super().__init__(message)
         self.retryable = retryable
         self.status = status
+        self.retry_after = retry_after  # seconds, if the provider has named a time
         self.unreachable = unreachable  # nobody has read the request
         self.failures: list[tuple[str, ProviderError | None]] = []  # of each model that was asked. None: it still rests from an earlier one
 
@@ -49,6 +50,7 @@ class ToolCall:
     id: str
     name: str
     arguments: dict[str, Any]
+    signature: str = ""  # Gemini's record of the thought behind the call, to be sent back with it
 
     def __post_init__(self) -> None:
         self.name, self.arguments = _storable(self.name), _storable(self.arguments)
@@ -217,10 +219,12 @@ def http_json(
         except Exception:
             pass
         retryable = exc.code in {408, 409, 425, 429, 500, 502, 503, 504, 529}
+        after = str((exc.headers or {}).get("Retry-After") or "").strip()
         raise ProviderError(
             f"HTTP {exc.code} from {url}: {err_body or exc.reason}",
             retryable=retryable,
             status=exc.code,
+            retry_after=float(after) if after.isdecimal() else 0.0,
         ) from None
     except urllib.error.URLError as exc:
         # A server that hangs up while we are still sending usually finds the request too large (413).

@@ -705,7 +705,9 @@ class Config:
                         raise ValueError(f'{key} must be a JSON list, for example ["..."]')
                     if isinstance(usual, (int, float)) and raw.get(key) not in (None, ""):
                         try:
-                            type(usual)(raw[key])
+                            number = float(raw[key])
+                            if isinstance(raw[key], str):  # written in quotes
+                                raw[key] = int(number) if isinstance(usual, int) and number == int(number) else number
                         except (TypeError, ValueError, OverflowError):
                             raise ValueError(f"{key} must be a number") from None
                     if raw.get(key) is not None and (raw[key] != "" or isinstance(usual, str)):

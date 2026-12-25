@@ -39,6 +39,9 @@ SUBAGENT_ALLOWED_TOOLS = frozenset({
 })
 
 
+EMPTY_ANSWER = "(Subagent) Your last answer was empty. Go on, or write your complete final report now."
+
+
 def _filter_subagent_tool_call(name: str, args: dict[str, Any]) -> tuple[bool, str]:
     if name not in SUBAGENT_ALLOWED_TOOLS:
         return False, f"Tool '{name}' is not permitted in read-only background subagents."
@@ -416,7 +419,7 @@ class SubagentRunner:
                     messages.append({
                         "role": "assistant",
                         "text": reply.text,
-                        "tool_calls": [{"id": tc.id, "name": tc.name, "arguments": tc.arguments} for tc in reply.tool_calls],
+                        "tool_calls": [{"id": tc.id, "name": tc.name, "arguments": tc.arguments, "signature": tc.signature} for tc in reply.tool_calls],
                     })
                     for tc in reply.tool_calls:
                         if cancelled():
@@ -451,6 +454,10 @@ class SubagentRunner:
                         })
                     continue
                 final_text = reply.text.strip()
+                if not final_text and steps < hard_limit and messages[-1].get("text") != EMPTY_ANSWER:
+                    # Some models now and then spend everything on thinking, or spoil a call.
+                    messages += [{"role": "assistant", "text": "(empty)"}, {"role": "user", "text": EMPTY_ANSWER}]
+                    continue
                 if not final_text:
                     raise ValueError("No final report received from the model.")
                 break
