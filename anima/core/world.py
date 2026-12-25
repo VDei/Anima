@@ -29,7 +29,7 @@ from ..tools.connectors import ConnectorManager
 from ..tools.feeds import FeedManager
 from ..tools.skills import SkillManager
 from ..tts import CHIRP3_VOICES, TTSEngine, clamp_speaking_rate, normalize_voice_name
-from .being import BeingRoom, create_being_record, resolve_being
+from .being import BeingRoom, create_being_record, recover_model_default, resolve_being, save_model_default
 from .episode import run_episode
 from .habits import HabitTracker
 from .monitors import MonitorEngine
@@ -80,6 +80,7 @@ class World:
         self.config = config
         self.config.home.mkdir(parents=True, exist_ok=True)
         self.store = Store(config.db_path)
+        recover_model_default(self.store, config)
         self.embeddings = EmbeddingClient(self.store, config)
         self.memory = MemoryEngine(self.store, embeddings=self.embeddings)
         self.router = ModelRouter(config)
@@ -222,22 +223,23 @@ class World:
 
         if set_default is None:
             set_default = being_id is None
-        if set_default:  # first, because it can fail; then nothing has changed yet
-            setting = {"primary": "default_model", "background": "background_model", "fallback": "fallback_model"}[role]
-            saved = self.config.mutate(lambda c: setattr(c, setting, full))
-            if not saved["ok"]:
-                raise OSError(saved["error"])
         updated: list[str] = []
-        with self.store.tx() as c:
-            if being_id is not None:
-                if not c.execute(f"UPDATE beings SET {col} = ? WHERE id = ?", (full, being_id)).rowcount:
-                    raise ValueError("Target being not found.")
-                updated.append(being_id)
-            else:
-                rows = c.execute("SELECT id FROM beings").fetchall()
-                for r in rows:
-                    c.execute(f"UPDATE beings SET {col} = ? WHERE id = ?", (full, r["id"]))
-                    updated.append(r["id"])
+        try:
+            with self.store.tx() as c:
+                recover_model_default(self.store, self.config)
+                if being_id is not None:
+                    if not c.execute(f"UPDATE beings SET {col} = ? WHERE id = ?", (full, being_id)).rowcount:
+                        raise ValueError("Target being not found.")
+                    updated.append(being_id)
+                else:
+                    updated.extend(r["id"] for r in c.execute("SELECT id FROM beings ORDER BY rowid"))
+                    c.execute(f"UPDATE beings SET {col} = ?", (full,))
+                if set_default:
+                    setting = "default_model" if role == "primary" else col
+                    save_model_default(self.store, self.config, setting, full)
+        finally:
+            if set_default:
+                recover_model_default(self.store, self.config)
         self.store.log_event("model_changed", {"role": role, "model": full, "beings": updated}, being_id=being_id)
         self.publish("model_changed", {"role": role, "model": full, "being_id": being_id, "beings": updated})
         return {"role": role, "model": full, "provider": prov, "model_name": mname, "updated_beings": updated}
@@ -970,6 +972,7 @@ class World:
 
     def step_once(self) -> list[dict[str, Any]]:
         """Run sleep-active monitors/email/proactive checks and wake any due beings."""
+        recover_model_default(self.store, self.config)
         self.config.refresh()
         self.monitors.dismiss_disabled_prompts()
         if self._daemon_started and self.store.query_one(

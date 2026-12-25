@@ -558,7 +558,8 @@ class MonitorEngine:
         sources = self.world.connectors.calendar_sources() if kind == "calendar" else None
         # A manual check and a daemon tick can overlap across processes.
         # Reserve a generation without holding SQLite over network IO.
-        scan_key = f"monitor_scan:{mid}"
+        # All calendar monitors for one resident reconcile the same queue.
+        scan_key = f"calendar_scan:{bid}" if kind == "calendar" else f"monitor_scan:{mid}"
         generation = uuid.uuid4().hex
         with self.store.tx():
             raw = self.store.query_one("SELECT * FROM monitors WHERE id=?", (mid,))
@@ -959,9 +960,27 @@ class MonitorEngine:
             return [], {}
         conflicts = detect_calendar_conflicts(events, now_utc=now_dt)
         upcoming = upcoming_meeting_prep(events, now_utc=now_dt, within_minutes=prep_mins)
+        configured_count = len(upcoming)
         with self.store.tx():
             if not still_current():
                 return [], {}
+            # A narrower scan may refresh an existing reminder's details
+            # without changing why or how urgently it was queued.
+            def occurrence(event):
+                return (event.get("uid") or event["title"], event["start"])
+
+            prior = {occurrence(json.loads(r["detail"])): r["severity"] for r in self.store.query(
+                "SELECT detail, severity FROM life_signals WHERE being_id=? AND category='meeting_prep' "
+                "AND consumed_at IS NULL AND dedup_key LIKE 'cal_prep:%'", (being_id,),
+            )}
+            if prior:
+                selected = {occurrence(ev) for ev in upcoming}
+                for ev in upcoming_meeting_prep(events, now_utc=now_dt, within_minutes=hours_ahead * 60):
+                    if occurrence(ev) in prior and occurrence(ev) not in selected:
+                        upcoming.append(ev)
+                for ev in upcoming:
+                    if prior.get(occurrence(ev)) == "urgent":
+                        ev["_retain_urgent"] = True
             self._retire_calendar_alerts(
                 being_id, now_dt, now_dt + timedelta(hours=max(1, hours_ahead)),
                 events, conflicts, scan_warnings=warnings, upcoming=upcoming, urgent_minutes=urgent_prep_mins,
@@ -972,7 +991,7 @@ class MonitorEngine:
             # cover the same event with a different threshold.
             emitted = self._calendar_signals(being_id, conflicts, upcoming, urgent_prep_mins, cooldown, still_current)
         return emitted, {
-            "events_seen": len(events), "conflicts": len(conflicts), "upcoming": len(upcoming),
+            "events_seen": len(events), "conflicts": len(conflicts), "upcoming": configured_count,
             "calendar_sources": self.world.connectors.calendar_source_ids(),
             "warnings": list(dict.fromkeys(warnings)),
         }
@@ -1016,7 +1035,8 @@ class MonitorEngine:
             emitted.append(sig)
 
         for ev in upcoming:
-            sev = "urgent" if int(ev["minutes_until"]) <= urgent_prep_mins else "normal"
+            urgent = ev.pop("_retain_urgent", False) or int(ev["minutes_until"]) <= urgent_prep_mins
+            sev = "urgent" if urgent else "normal"
             dkey = self._prep_key(ev, sev)
             if sev == "normal" and self.store.query_one(
                 "SELECT 1 FROM life_signals WHERE being_id=? AND dedup_key=? LIMIT 1",

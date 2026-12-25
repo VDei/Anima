@@ -10,6 +10,7 @@ Safely handles incoming files (e.g. Telegram documents or room files) with stric
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import html
 import mimetypes
@@ -185,6 +186,58 @@ def storage_basename(name: str) -> str:
     suffix = Path(name).suffix[:16]
     stem = Path(name).stem.encode("utf-8")[:120].decode("utf-8", errors="ignore")
     return f"{stem}_{hashlib.sha256(raw).hexdigest()[:16]}{suffix}"
+
+
+def _publish_download(path: Path, data: bytes) -> None:
+    """Publish a complete file exclusively, even when two mail pollers race."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".delivery-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        try:
+            os.link(tmp, path)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTSUP, errno.EPERM, errno.ENOSYS):
+                raise
+            write_private_bytes(path, data, exclusive=True)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def same_download(path: Path, data: bytes) -> bool:
+    try:
+        return (not path.is_symlink() and path.is_file() and path.stat().st_size == len(data)
+                and path.read_bytes() == data)
+    except OSError:
+        return False
+
+
+def save_download(folder: Path, name: str, data: bytes, *, receipt: str = "", retry: bool = False) -> Path:
+    """Reuse a delivery's own files on retry. Never replace a resident's edits."""
+    plain = storage_basename(name)
+    if receipt and not retry:
+        # Keep a friendly name on first delivery, even with no previous history.
+        try:
+            _publish_download(folder / plain, data)
+            return folder / plain
+        except FileExistsError:
+            pass
+    base = f"{receipt}_{plain}" if receipt else plain
+    candidate = folder / storage_basename(base)
+    if receipt and retry and not candidate.exists():
+        if same_download(folder / plain, data):
+            return folder / plain
+    index = 0
+    while True:
+        try:
+            _publish_download(candidate, data)
+            return candidate
+        except FileExistsError:
+            if same_download(candidate, data):
+                return candidate
+            index += 1
+            candidate = folder / storage_basename(f"{index}_{base}")
 
 
 def _normalize_whitespace(text: str) -> str:

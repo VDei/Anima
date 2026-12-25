@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
 
+from ..config import Config
 from ..store import Store, utc_now
 from .charter import DEFAULT_VOICE_SEED, draw_inclinations
 
@@ -27,6 +30,53 @@ def resolve_being(store: Store, ref: str) -> dict[str, Any] | None:
     key = str(ref or "").casefold()
     matches = [row for row in store.query("SELECT * FROM beings") if row["name"].casefold() == key]
     return matches[0] if len(matches) == 1 else None
+
+
+def recover_model_default(store: Store, config: Config) -> None:
+    """Resolve a crash between replacing config.json and committing the residents."""
+    marker = config.home / ".model-change.json"
+    if not marker.exists():
+        return
+    with store.tx():
+        config.refresh()
+        if not marker.exists():  # the writer finished while we waited
+            return
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        key = data["setting"]
+        if key not in ("default_model", "background_model", "fallback_model"):
+            raise ValueError("Invalid pending model setting")
+        if store.kv_get("model_change") != data["id"] and getattr(config, key) == data["target"]:
+            def undo(cfg: Config) -> None:
+                if getattr(cfg, key) == data["target"]:
+                    setattr(cfg, key, data["previous"])
+
+            result = config.mutate(undo)
+            if not result["ok"]:
+                raise OSError(result["error"])
+        marker.unlink(missing_ok=True)
+
+
+def save_model_default(store: Store, config: Config, setting: str, target: str) -> None:
+    """Called under the same SQLite write lock as the resident updates."""
+    nonce = uuid.uuid4().hex
+    store.kv_set("model_change", nonce)
+
+    def save(cfg: Config) -> None:
+        change = {"id": nonce, "setting": setting, "previous": getattr(cfg, setting), "target": target}
+        fd, tmp = tempfile.mkstemp(prefix=".model-", dir=cfg.home)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                json.dump(change, out)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp, cfg.home / ".model-change.json")
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+        setattr(cfg, setting, target)
+
+    result = config.mutate(save)
+    if not result["ok"]:
+        raise OSError(result["error"])
 
 
 def create_being_record(

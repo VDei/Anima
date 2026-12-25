@@ -31,10 +31,9 @@ from ..tools.documents import (
     find_pdf_visual_pages,
     render_pdf_pages,
     sanitize_filename,
-    storage_basename,
+    save_download,
     validate_static_image_bytes,
     wrap_untrusted_document,
-    write_private_bytes,
 )
 
 if TYPE_CHECKING:
@@ -442,8 +441,7 @@ class EmailChannel:
                 if not ok_img:
                     doc_notes.append(f"[Email image '{fname}' rejected by security policy: {reason}]")
                     continue
-                out_path = media_dir / f"email_{uid_hash}_{idx}{canon_ext}"
-                write_private_bytes(out_path, raw_bytes)
+                out_path = save_download(media_dir, f"email_{uid_hash}_{idx}{canon_ext}", raw_bytes)
                 saved_atts.append({
                     "kind": "image",
                     "mime_type": canon_mime,
@@ -453,8 +451,7 @@ class EmailChannel:
                 continue
 
             # Safe document ingestion into room/inbox/
-            doc_path = inbox_dir / storage_basename(f"email_{uid_hash}_{idx}_{fname}")
-            write_private_bytes(doc_path, raw_bytes)
+            doc_path = save_download(inbox_dir, f"email_{uid_hash}_{idx}_{fname}", raw_bytes)
             extracted = extract_document_text(doc_path, mime_type=mime)
             saved_atts.append({
                 "kind": "document",
@@ -476,8 +473,7 @@ class EmailChannel:
                 rendered = render_pdf_pages(doc_path, sel) if sel else []
                 for rp in rendered:
                     pno = int(rp["page"])
-                    img_out = media_dir / f"email_{uid_hash}_{idx}_p{pno}{rp['ext']}"
-                    write_private_bytes(img_out, rp["bytes"])
+                    img_out = save_download(media_dir, f"email_{uid_hash}_{idx}_p{pno}{rp['ext']}", rp["bytes"])
                     saved_atts.append({
                         "kind": "image",
                         "mime_type": rp["mime_type"],

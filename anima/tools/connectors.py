@@ -313,6 +313,10 @@ def _read_components(ics_text: str, source: str, default_tz: Any, warnings: list
     return components
 
 
+def _revision_key(value: Any) -> str:
+    return hashlib.sha256(str(value).encode()).hexdigest()
+
+
 def _latest_components(
     components: list[dict[str, Any]], default_tz: Any, cancellations: list[dict[str, Any]] | None,
 ) -> list[dict[str, Any]]:
@@ -346,7 +350,10 @@ def _latest_components(
     selected = list(anonymous)
     for (uid, slot), (rank, item) in revisions.items():
         master = revisions.get((uid, None))
-        if slot and master and (master[0][1] or excluded.get((uid, slot), -1) > rank[0]):
+        if slot and master and (
+            master[0][1] or excluded.get((uid, slot), -1) > rank[0]
+            or master[1].get("_excluded_slots", {}).get(_revision_key(slot), -1) > rank[0]
+        ):
             if cancellations is not None and item.get("start_dt"):
                 cancellations.append({"uid": uid, "start": item["start_dt"].isoformat(timespec="seconds")})
             continue
@@ -429,6 +436,8 @@ def _expand_components(
                     if extra is not None:
                         starts.append(extra)
                 for os_dt in sorted(set(starts) - excluded):
+                    if cur.get("_excluded_slots") and _revision_key(os_dt) in cur["_excluded_slots"]:
+                        continue
                     end_base = ((os_dt.astimezone(ev_tz) + nominal).astimezone(timezone.utc)
                                 if nominal else os_dt)
                     oe_dt = end_base + elapsed
@@ -617,9 +626,7 @@ class ConnectorManager:
         if self.store is None:
             return components
         # Store only opaque IDs and revision ranks, never calendar text.
-        def digest(value: Any) -> str:
-            return hashlib.sha256(str(value).encode()).hexdigest()
-
+        digest = _revision_key
         paths, urls, command, zone, _ = self.calendar_sources()
         sources = digest((sorted(map(str, paths)), sorted(map(str, urls)), command, zone))
         ranks = {}
@@ -630,6 +637,21 @@ class ConnectorManager:
             slot = digest(item["recurrence_id"]) if item.get("recurrence_id") else ""
             rank = 2 * item.get("sequence", 0) + int(item.get("status") == "CANCELLED")
             series[slot] = max(rank, series.get(slot, 0))
+
+        # Mirrors of the same revision may each omit some EXDATEs. Remember
+        # only those slots, so a failed mirror does not hide the rest of the week.
+        exclusions: dict[str, dict[str, int]] = {}
+        for item in components:
+            if not item.get("uid") or item.get("recurrence_id") or not item.get("exdates"):
+                continue
+            uid = digest(item["uid"])
+            sequence = item.get("sequence", 0)
+            if ranks[uid][""] != 2 * sequence:
+                continue
+            for raw, params in item["exdates"]:
+                date, _, _ = _parse_ics_dt(raw, params, default_tz=item.get("tz") or self.config.get_timezone())
+                if date is not None:
+                    exclusions.setdefault(uid, {})[digest(date)] = sequence
 
         blocked = set()
         with self.store.tx():
@@ -645,7 +667,17 @@ class ConnectorManager:
                     if any(series.get(slot, -1) < value for slot, value in older.items()):
                         blocked.add(uid)
                 ranks = {**known, **{uid: rev for uid, rev in ranks.items() if uid not in blocked}}
-            current = {"sources": sources, "ranks": ranks}
+                if previous.get("sources") == sources:
+                    for uid, slots in previous.get("exclusions", {}).items():
+                        if uid in blocked:
+                            exclusions[uid] = slots
+                        elif ranks.get(uid, {}).get("", -1) == known.get(uid, {}).get("", -1):
+                            exclusions.setdefault(uid, {}).update(slots)
+                if exclusions:
+                    for item in components:
+                        if item.get("uid") and not item.get("recurrence_id"):
+                            item["_excluded_slots"] = exclusions.get(digest(item["uid"]))
+            current = {"sources": sources, "ranks": ranks, "exclusions": exclusions}
             if current != previous:
                 self.store.kv_set("calendar_revisions", current)
         if not blocked:

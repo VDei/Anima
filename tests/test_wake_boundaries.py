@@ -3274,3 +3274,243 @@ def test_web_image_accepted_at_limit_reaches_initial_and_later_views(home):
     ctx = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config)
     execute_tool(ctx, "view_message_image", {"message_id": result["message_id"]})
     assert ctx.pending_images and ctx.pending_images[0]["data_b64"] == encoded
+
+
+@pytest.mark.parametrize("when", ["before_parse", "after_parse"])
+def test_distinct_calendar_monitors_cannot_erase_newer_scan(home, when):
+    from pathlib import Path
+    from threading import Event
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    file = home.config.home / "events.ics"
+    file.write_text("BEGIN:VCALENDAR\nEND:VCALENDAR\n")
+    home.config.calendar_ics_paths = [str(file)]
+    home.config.connectors_enabled = True
+    home.config.save()
+    old = home.monitors.add_monitor(kind="calendar", name="Slow")
+    new = home.monitors.add_monitor(kind="calendar", name="New")
+    started, release = Event(), Event()
+    read, fetch = Path.read_text, home.connectors.fetch_calendar_events
+
+    def hold():
+        started.set()
+        assert release.wait(8)
+
+    def slow(path, *args, **kwargs):
+        data = read(path, *args, **kwargs)
+        if path == file and when == "before_parse" and not started.is_set():
+            hold()
+        return data
+
+    def delayed(**kwargs):
+        events = fetch(**kwargs)
+        if when == "after_parse":
+            hold()
+        return events
+
+    with closing(World(Config.load(home.config.home))) as second, ThreadPoolExecutor(1) as pool, patch.object(
+            Path, "read_text", slow), patch.object(home.connectors, "fetch_calendar_events", side_effect=delayed):
+        future = pool.submit(home.monitors.run_monitor, old, now_utc=now)
+        try:
+            assert started.wait(5)
+            file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Sync\nSEQUENCE:2\n"
+                            f"DTSTART:{now + timedelta(minutes=15):%Y%m%dT%H%M%SZ}\n"
+                            "DURATION:PT30M\nEND:VEVENT\nEND:VCALENDAR\n")
+            second.monitors.run_monitor(new, now_utc=now)
+            revisions = home.store.kv_get("calendar_revisions")
+        finally:
+            release.set()
+        future.result()
+    assert home.store.kv_get("calendar_revisions") == revisions
+    assert len(home.monitors.unconsumed_signals("primary")) == 1
+    assert home.get_being()["wake_requested_at"]
+
+
+@pytest.mark.parametrize("window", [5, 60])
+def test_less_sensitive_monitor_updates_details_without_downgrading_pending_meeting(home, window):
+    from pathlib import Path
+    add_calendar(home, ("a", "Standup", 15, 40))
+    file = Path(home.config.calendar_ics_paths[0])
+    file.write_text(file.read_text().replace("END:VEVENT", "LOCATION:New room\nEND:VEVENT"))
+    other = home.monitors.add_monitor(kind="calendar", name="Other",
+                                      config={"meeting_prep_minutes": window, "urgent_prep_minutes": 5})
+    home.monitors.run_monitor(other)
+    pending = home.monitors.unconsumed_signals("primary")
+    assert len(pending) == 1 and pending[0]["severity"] == "urgent"
+    assert "New room" in pending[0]["summary"] and home.get_being()["wake_requested_at"]
+
+
+@pytest.mark.parametrize("edited", [True, False])
+def test_maildir_retry_keeps_room_edits_and_reuses_original_copy(home, edited):
+    from pathlib import Path
+    import sqlite3
+    mailbox(home, "creator@example.org", "Original")
+    msg = EmailMessage()
+    msg["From"] = "creator@example.org"
+    msg["Subject"] = "Attached"
+    msg["Message-ID"] = "<one@example.org>"
+    msg.set_content("My document")
+    msg.add_attachment(b"first", maintype="text", subtype="plain", filename="notes.txt")
+    (Path(home.config.email_maildir_path) / "test.eml").write_bytes(msg.as_bytes())
+    with patch.object(home, "handle_creator_input", side_effect=sqlite3.OperationalError("locked")):
+        with pytest.raises(sqlite3.OperationalError):
+            home.email_channel.poll_once(wake_async=False, defer_wake=True)
+    inbox = home.config.rooms_dir / "primary" / "inbox"
+    file, = inbox.iterdir()
+    if edited:
+        file.write_bytes(b"private edit")
+    home.email_channel.poll_once(wake_async=False, defer_wake=True)
+    assert file.read_bytes() == (b"private edit" if edited else b"first")
+    att = home.conversation("primary")[0]["attachments"][0]
+    assert Path(att["path"]).read_bytes() == b"first"
+    assert len(list(inbox.iterdir())) == (2 if edited else 1)
+
+
+@pytest.mark.parametrize("restore", ["partial", "newer", "complete"])
+def test_partial_mirror_preserves_excluded_slot_without_hiding_next_day(home, restore):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    first = (now - timedelta(days=1) + timedelta(minutes=15)).strftime("%Y%m%dT%H%M%SZ")
+    date = (now + timedelta(minutes=15)).strftime("%Y%m%dT%H%M%SZ")
+    main, copy = home.config.home / "events.ics", home.config.home / "mirror.ics"
+    block = ("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Call\nSEQUENCE:2\n"
+             f"DTSTART:{first}\nDURATION:PT30M\nRRULE:FREQ=DAILY;COUNT=4\n")
+    tail = "END:VEVENT\nEND:VCALENDAR\n"
+    main.write_text(block + f"EXDATE:{date}\n" + tail)
+    copy.write_text(block + tail)
+    home.config.calendar_ics_paths = [str(main), str(copy)]
+    home.config.connectors_enabled = True
+    home.config.save()
+    mon = home.monitors.add_monitor(kind="calendar", name="Day")
+    home.monitors.run_monitor(mon, now_utc=now)
+    assert not home.monitors.unconsumed_signals("primary")
+    main.unlink()
+    if restore == "newer":
+        copy.write_text(block.replace("SEQUENCE:2", "SEQUENCE:3") + tail)
+    if restore == "complete":
+        main.write_text(block + tail)
+    with closing(World(Config.load(home.config.home))) as again:
+        state = again.monitors.run_monitor(mon, now_utc=now)["state"]
+        assert state["events_seen"] == (1 if restore == "partial" else 2)
+        assert bool(again.get_being()["wake_requested_at"]) == (restore != "partial")
+
+
+def test_telegram_locked_message_write_is_never_charged_as_bad_input(home):
+    import sqlite3
+    home.set_paused(True)
+    home.config.telegram_chat_id = "123"
+    home.config.telegram_bot_token = "111:token"
+    bridge = TelegramBridge(home)
+    msg = {"chat": {"type": "private", "id": 123}, "text": "@primary Locked"}
+    def fetch(method, payload, **kw):
+        if method != "getUpdates" or payload.get("offset", 0) > 211:
+            return {"result": []}
+        return {"result": [{"update_id": 211, "message": msg}]}
+    bridge._call = fetch
+    with patch.object(home, "handle_creator_input", side_effect=sqlite3.OperationalError("locked")):
+        for _ in range(5):
+            with pytest.raises(sqlite3.OperationalError):
+                bridge.poll_once()
+    assert bridge.poll_once() == 1
+    assert home.conversation("primary")[0]["content"] == "Locked"
+    assert bridge.poll_once() == 0
+
+
+@pytest.mark.parametrize("role,field", [("primary", "default_model"), ("background", "background_model"),
+                                        ("fallback", "fallback_model")])
+def test_global_model_switch_rejects_partial_database_write(home, role, field):
+    import sqlite3
+    companion(home)
+    home.config.save()
+    before = getattr(Config.load(home.config.home), field)
+    col = "model" if role == "primary" else field
+    residents = home.list_beings()
+    with home.store.tx() as c:
+        c.execute(f"CREATE TRIGGER reject_model BEFORE UPDATE OF {col} ON beings WHEN NEW.id!='primary' "
+                  "BEGIN SELECT RAISE(ABORT,'no space'); END")
+    with pytest.raises(sqlite3.DatabaseError):
+        home.set_model("openai:other", role=role)
+    assert getattr(Config.load(home.config.home), field) == getattr(home.config, field) == before
+    assert home.list_beings() == residents
+
+
+def test_overlapping_global_model_changes_agree_with_new_resident_defaults(home):
+    from threading import Event
+    companion(home)
+    home.config.save()
+    entered, release, started = Event(), Event(), Event()
+    save = home.config.mutate
+
+    def slow(fn):
+        result = save(fn)
+        entered.set()
+        assert release.wait(5)
+        return result
+
+    with closing(World(Config.load(home.config.home))) as second, ThreadPoolExecutor(2) as pool, patch.object(
+            home.config, "mutate", side_effect=slow):
+        first = pool.submit(home.set_model, "openai:a")
+        assert entered.wait(5)
+        def switch():
+            started.set()
+            return second.set_model("openai:b")
+        other = pool.submit(switch)
+        try:
+            assert started.wait(5)
+            from concurrent.futures import wait
+            wait([other], timeout=0.15)
+        finally:
+            release.set()
+        first.result()
+        other.result()
+    assert {b["model"] for b in home.list_beings()} == {Config.load(home.config.home).default_model} == {"openai:b"}
+
+def test_model_change_rolls_back_after_failed_commit(home):
+    before = home.config.default_model
+
+    def reject_once(action, arg, *args):
+        if action == sqlite3.SQLITE_TRANSACTION and arg == "COMMIT" and home.config.default_model != before:
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    home.store.conn.set_authorizer(reject_once)
+    try:
+        with pytest.raises(sqlite3.DatabaseError):
+            home.set_model("openai:other")
+    finally:
+        home.store.conn.set_authorizer(None)
+    assert home.get_being()["model"] == home.config.default_model == before
+    assert Config.load(home.config.home).default_model == before
+
+
+@pytest.mark.parametrize("crash", ["before_commit", "after_commit", "manual_edit"])
+def test_restart_after_model_change_keeps_committed_defaults(home, crash):
+    import subprocess
+    import sys
+    companion(home)
+    before = home.config.default_model
+    result = subprocess.run([sys.executable, "-c", """
+import os, sys
+from anima.config import Config
+from anima.core.world import World
+world = World(Config.load(sys.argv[1]))
+mutate = world.config.mutate
+def interrupt(fn):
+    assert mutate(fn)["ok"]
+    if sys.argv[2] == "after_commit":
+        world.store.after_commit(lambda: os._exit(51))
+        return {"ok": True}
+    os._exit(51)
+world.config.mutate = interrupt
+world.set_model("openai:new")
+""", str(home.config.home), crash], timeout=15)
+    assert result.returncode == 51
+    config = Config.load(home.config.home)
+    assert config.default_model == "openai:new"
+    if crash == "manual_edit":
+        config.default_model = "openai:later"
+        config.save()
+    with closing(World(Config.load(home.config.home))) as again:
+        expected = {"before_commit": before, "after_commit": "openai:new", "manual_edit": "openai:later"}
+        assert again.config.default_model == Config.load(home.config.home).default_model == expected[crash]
+        assert {b["model"] for b in again.list_beings()} == (
+            {"openai:new"} if crash == "after_commit" else {before, "openai:nora"}
+        )

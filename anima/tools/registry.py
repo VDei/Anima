@@ -10,7 +10,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from ..core.being import BeingRoom, create_being_record, resolve_being, update_being_identity
+from ..core.being import BeingRoom, create_being_record, recover_model_default, resolve_being, update_being_identity
 from ..memory.lint import format_lint_report, format_lint_summary_line, lint_memory_graph
 from ..memory.recall import MemoryEngine
 from ..store import Store, utc_now
@@ -1047,28 +1047,30 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             return f"Sent message to {target['name']} (`{target['id']}`){closing_note}."
 
         if name == "create_being":
-            count_row = ctx.store.query_one("SELECT COUNT(*) AS n FROM beings")
-            if count_row and int(count_row["n"]) >= int(ctx.config.max_beings):
-                return f"Home limit reached ({ctx.config.max_beings} beings)."
-            proposed_name = str(args.get("proposed_name") or "").strip()[:64] or "Newcomer"
-            kind = str(args.get("kind") or "companion")
-            if kind not in ("companion", "partner", "tutor", "pet", "other"):
-                kind = "companion"
-            wish = str(args.get("wish") or "").strip()[:1000]
-            model = str(args.get("model") or "").strip() or ctx.config.default_model
-            new_b = create_being_record(
-                ctx.store,
-                name=proposed_name,
-                model=model,
-                background_model=ctx.config.background_model,
-                fallback_model=ctx.config.fallback_model,
-                kind=kind,
-                parent_id=ctx.being_id,
-                birth_wish=wish,
-            )
-            now = utc_now()
-            rel_kind = {"companion": "friend", "partner": "partner", "tutor": "tutor", "pet": "pet"}.get(kind, "peer")
             with ctx.store.tx() as c:
+                recover_model_default(ctx.store, ctx.config)
+                ctx.config.refresh()
+                count_row = ctx.store.query_one("SELECT COUNT(*) AS n FROM beings")
+                if count_row and int(count_row["n"]) >= int(ctx.config.max_beings):
+                    return f"Home limit reached ({ctx.config.max_beings} beings)."
+                proposed_name = str(args.get("proposed_name") or "").strip()[:64] or "Newcomer"
+                kind = str(args.get("kind") or "companion")
+                if kind not in ("companion", "partner", "tutor", "pet", "other"):
+                    kind = "companion"
+                wish = str(args.get("wish") or "").strip()[:1000]
+                model = str(args.get("model") or "").strip() or ctx.config.default_model
+                new_b = create_being_record(
+                    ctx.store,
+                    name=proposed_name,
+                    model=model,
+                    background_model=ctx.config.background_model,
+                    fallback_model=ctx.config.fallback_model,
+                    kind=kind,
+                    parent_id=ctx.being_id,
+                    birth_wish=wish,
+                )
+                now = utc_now()
+                rel_kind = {"companion": "friend", "partner": "partner", "tutor": "tutor", "pet": "pet"}.get(kind, "peer")
                 c.execute(
                     "INSERT INTO relationships(from_being_id, to_being_id, proposed_kind, status, note, created_at, updated_at) "
                     "VALUES (?, ?, ?, 'proposed', ?, ?, ?)",
