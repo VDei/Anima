@@ -275,8 +275,9 @@ class FederationHub:
                 if existing["url"] != clean_url or existing["token_env"] != clean_env:
                     self._retire_endpoint(existing)
                 c.execute(
-                    "UPDATE federation_peers SET name = ?, url = ?, token_env = ?, enabled = ? WHERE id = ?",
-                    (clean_name, clean_url, clean_env, 1 if enabled else 0, int(existing["id"])),
+                    "UPDATE federation_peers SET last_seen_at=CASE WHEN url=? AND token_env=? THEN last_seen_at END, "
+                    "name = ?, url = ?, token_env = ?, enabled = ? WHERE id = ?",
+                    (clean_url, clean_env, clean_name, clean_url, clean_env, 1 if enabled else 0, int(existing["id"])),
                 )
                 row = c.execute("SELECT * FROM federation_peers WHERE id = ?", (int(existing["id"]),)).fetchone()
             else:
@@ -610,11 +611,17 @@ class FederationHub:
         tok = self.world.config.get_federation_token(peer.get("token_env") or "FEDERATION_TOKEN")
         if not tok:
             return {"ok": False, "error": "Federation token is not configured."}
+        route = self._route(peer)
         try:
             data = self._signed_request(f"{peer['url']}/api/federation/ping", tok, payload=None, method="GET")
             if not isinstance(data, dict) or data.get("ok") is not True:
                 return {"ok": False, "peer": peer["name"], "error": "Peer did not confirm the ping."}
             with self.store.tx() as c:
+                current = self.get_peer(peer_name)
+                if (not current or self._route(current) != route
+                        or any(peer[k] != current[k] for k in ("id", "url", "token_env"))):
+                    return {"ok": False, "peer": peer["name"], "error": "Peer changed during ping."}
+                self._learn_instance(current, data)
                 c.execute("UPDATE federation_peers SET last_seen_at = ? WHERE id = ?", (utc_now(), int(peer["id"])))
             return {"ok": True, "peer": peer["name"], "remote": data}
         except urllib.error.HTTPError as exc:
@@ -761,7 +768,8 @@ class FederationHub:
                 if current.get("updated_at", 0) <= reserved["updated_at"]:
                     self.store.kv_set(canonical, reserved)
                 c.execute("DELETE FROM kv WHERE key=?", (thread_key,))
-            c.execute("UPDATE federation_peers SET last_seen_at = ? WHERE id = ?", (now, int(peer["id"])))
+            if self._route(peer) == dialog_peer:
+                c.execute("UPDATE federation_peers SET last_seen_at = ? WHERE id = ?", (now, int(peer["id"])))
             c.execute(
                 "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at) "
                 "VALUES ('being', ?, 'peer', ?, ?, 'federation', ?)",

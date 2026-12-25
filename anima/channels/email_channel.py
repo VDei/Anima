@@ -310,7 +310,7 @@ class EmailChannel:
                 uid_str = str(uid_int)
                 # Guard against huge attachments before downloading full message body
                 sz_status, sz_data = conn.uid("FETCH", uid_str, "(RFC822.SIZE)")
-                msg_size = 0
+                msg_size: int | None = None
                 if sz_status == "OK" and sz_data:
                     sz_blob = b" ".join(
                         item if isinstance(item, bytes) else (item[0] if isinstance(item, tuple) and isinstance(item[0], bytes) else b"")
@@ -319,10 +319,14 @@ class EmailChannel:
                     m_sz = re.search(rb"RFC822\.SIZE\s+(\d+)", sz_blob)
                     if m_sz:
                         msg_size = int(m_sz.group(1))
-                if only_unseen_imap and skip_seen and (sz_status != "OK" or not msg_size):
+                if only_unseen_imap and skip_seen and (sz_status != "OK" or msg_size is None):
                     log.warning("IMAP size unavailable at UID %s, retrying next poll", uid_int)
                     break
-                if msg_size > max_raw_bytes:
+                if msg_size == 0:
+                    # An explicitly empty message has no body to retry.
+                    max_seen_uid = max(max_seen_uid, uid_int)
+                    continue
+                if msg_size is not None and msg_size > max_raw_bytes:
                     log.warning("Skipping oversized IMAP message UID %s (%s bytes)", uid_int, msg_size)
                     max_seen_uid = max(max_seen_uid, uid_int)
                     continue

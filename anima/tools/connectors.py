@@ -230,7 +230,8 @@ def parse_ics_events(
                 # missing DTSTART, or moved outside the requested window.
                 overrides.add((cur["uid"], cur["recurrence_id"]))
                 if cancellations is not None:
-                    cancellations.append({"uid": cur["uid"], "start": cur["recurrence_id"].isoformat(timespec="seconds")})
+                    cancellations.append({"uid": cur["uid"], "start": cur["recurrence_id"].isoformat(timespec="seconds"),
+                                          "_sequence": cur.get("sequence", 0)})
             if cur and cur.get("start_dt"):
                 start_dt: datetime = cur["start_dt"]
                 end_dt: datetime | None = cur.get("end_dt")
@@ -246,6 +247,7 @@ def parse_ics_events(
                     end_dt = start_dt
                 base_ev = {
                     "uid": str(cur.get("uid") or ""),
+                    "_sequence": cur.get("sequence", 0),
                     "title": str(cur.get("summary") or "(Untitled event)"),
                     "description": str(cur.get("description") or "")[:600],
                     "location": str(cur.get("location") or "")[:200],
@@ -274,7 +276,8 @@ def parse_ics_events(
                     if ex_dt is not None:
                         excluded.add(ex_dt)
                         if cancellations is not None and base_ev["uid"]:
-                            cancellations.append({"uid": base_ev["uid"], "start": ex_dt.isoformat(timespec="seconds")})
+                            cancellations.append({"uid": base_ev["uid"], "start": ex_dt.isoformat(timespec="seconds"),
+                                                  "_sequence": base_ev["_sequence"]})
                     elif warnings is not None:
                         warnings.append("Invalid calendar exclusion date.")
                 for os_dt in starts:
@@ -292,6 +295,7 @@ def parse_ics_events(
                     ev["_start_dt"] = os_dt
                     ev["_end_dt"] = oe_dt
                     if cur.get("recurrence_id"):
+                        ev["_original_start"] = cur["recurrence_id"].isoformat(timespec="seconds")
                         replacements.append(ev)
                     else:
                         events.append(ev)
@@ -309,6 +313,9 @@ def parse_ics_events(
         prop = prop.strip().upper()
         if prop == "UID":
             cur["uid"] = val.strip()
+        elif prop == "SEQUENCE":
+            if re.fullmatch(r"[0-9]{1,10}", val.strip()):
+                cur["sequence"] = int(val)
         elif prop == "SUMMARY":
             cur["summary"] = _unescape_ics(val)
         elif prop == "DESCRIPTION":
@@ -503,6 +510,7 @@ class ConnectorManager:
             win_start = now - timedelta(hours=max(0, hours_behind))
             win_end = now + timedelta(hours=max(1, hours_ahead))
         all_events: list[dict[str, Any]] = []
+        exceptions: list[dict[str, Any]] = []
 
         problems = warnings if warnings is not None else []
         loaded = 0
@@ -517,7 +525,7 @@ class ConnectorManager:
                 raise ValueError("Incomplete calendar")
             all_events.extend(parse_ics_events(
                 raw, window_start=win_start, window_end=win_end, source=source,
-                default_tz=default_tz, warnings=problems, cancellations=cancellations,
+                default_tz=default_tz, warnings=problems, cancellations=exceptions,
             ))
             loaded += 1
 
@@ -584,18 +592,37 @@ class ConnectorManager:
             problems.insert(0, "Partial calendar. Some events may be missing.")
         # Multiple calendars may publish the same invitation. Never merge
         # unrelated events just because their titles or times match.
-        seen = set()
+        # Index a moved recurrence by its original slot. An excluded slot
+        # supersedes a matching master copy, and a replacement wins over
+        # its own exclusion marker. This holds regardless of source order.
+        revisions = {}
         events = []
+        for excluded in exceptions:
+            key = (excluded["uid"], excluded["start"])
+            rank = (excluded["_sequence"], 1, True)
+            if key not in revisions or rank > revisions[key][0]:
+                revisions[key] = (rank, None)
+        if cancellations is not None:
+            cancellations.extend(exceptions)
         for event in all_events:
-            occurrence = (event["uid"], event["start"], event["end"])
-            if event["status"] == "CANCELLED":
-                if cancellations is not None:
-                    cancellations.append(event)
+            if not event["uid"]:
+                if event["status"] != "CANCELLED":
+                    events.append(event)
                 continue
-            if event["uid"] and occurrence in seen:
+            # A duration change edits an occurrence. On revision ties,
+            # prefer an explicit cancellation to a stale invitation.
+            original = event.pop("_original_start", None)
+            occurrence = (event["uid"], original or event["start"])
+            rank = (event.pop("_sequence", 0), 2 if original else 0, event["status"] == "CANCELLED")
+            if occurrence not in revisions or rank > revisions[occurrence][0]:
+                revisions[occurrence] = (rank, event)
+        for _, event in revisions.values():
+            if event is None:
                 continue
-            seen.add(occurrence)
-            events.append(event)
+            if event["status"] != "CANCELLED":
+                events.append(event)
+            elif cancellations is not None:
+                cancellations.append(event)
         events.sort(key=lambda e: e["start"])
         return events
 

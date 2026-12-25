@@ -1754,7 +1754,8 @@ def test_invalid_config_flag_never_enables_permissions_via_unrelated_save(home, 
 
 
 @pytest.mark.parametrize("change", ["cancel", "move", "exclude"])
-def test_partial_recurrence_exception_retires_original_alert(home, change):
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_partial_recurrence_exception_retires_original_alert(home, change, duplicate):
     now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
     start = now + timedelta(minutes=18)
     date = start.strftime("%Y%m%dT%H%M%SZ")
@@ -1767,6 +1768,10 @@ def test_partial_recurrence_exception_retires_original_alert(home, change):
     mon = home.monitors.add_monitor(kind="calendar", name="Schedule")
     home.monitors.run_monitor(mon, now_utc=now)
     assert home.get_being()["wake_requested_at"]
+    if duplicate:
+        other = file.with_name("copy.ics")
+        other.write_text(file.read_text())
+        home.config.calendar_ics_paths.append(str(other))
     if change == "exclude":
         block += f"EXDATE:{date}\n"
     else:
@@ -1786,7 +1791,7 @@ def test_slow_first_monitor_does_not_dispatch_stale_second_check(home, change):
     second = monitors.add_monitor(kind="system_metric", name="Two", config={"disk_pct_warn": 0.001})
     check = monitors._check_system_metric
 
-    def slow(bid, name, cfg, cooldown):
+    def slow(bid, name, cfg, cooldown, still_current):
         if name == "One":
             if change == "disable":
                 monitors.toggle_monitor(second["id"], False)
@@ -1795,7 +1800,7 @@ def test_slow_first_monitor_does_not_dispatch_stale_second_check(home, change):
             else:
                 monitors.add_monitor(kind="system_metric", name="Two", config={"disk_pct_warn": 101})
             return [], {}
-        return check(bid, name, cfg, cooldown)
+        return check(bid, name, cfg, cooldown, still_current)
 
     with patch.object(monitors, "_check_system_metric", side_effect=slow) as calls:
         monitors.tick_due()
@@ -1882,3 +1887,171 @@ def test_overlapping_model_requests_cannot_mix_endpoint_and_credentials(home, st
         slow.result()
         assert complete().text == "ok"
     assert dispatched == ([(first, "old")] if stage == "retry" else []) + [(second, "new")] * 2
+
+
+@pytest.mark.parametrize("consumed", [False, True])
+def test_monitor_cooldown_does_not_follow_replaced_url(home, consumed):
+    monitors = home.monitors
+    def add(url):
+        return monitors.add_monitor(kind="http", name="Status: UK", config={"url": url})
+
+    with patch("anima.core.monitors._is_public_url", return_value=(True, "")), patch(
+        "anima.core.monitors.urllib.request.build_opener", return_value=Mock(open=Mock(side_effect=TimeoutError()))
+    ):
+        old = add("https://first.example/")
+        monitors.run_monitor(old)
+        if consumed:
+            assert home.step_once()[0]["ok"]
+        new = add("https://second.example/")
+        assert not new["last_alert_at"] and not new["last_checked_at"]
+        result = monitors.run_monitor(new)
+        assert result["signals"][0]["created"]
+        repeated = monitors.run_monitor_by_id(new["id"])
+        assert repeated["signals"][0]["deduped"]
+    assert [s["detail"]["url"] for s in monitors.unconsumed_signals("primary")] == ["https://second.example/"]
+
+
+@pytest.mark.parametrize("rename", [True, False])
+def test_partial_scan_replaces_known_changed_occurrence_and_its_conflict(home, rename):
+    from pathlib import Path
+    add_calendar(home, ("a", "One", 10, 40), ("b", "Two", 25, 50))
+    file = Path(home.config.calendar_ics_paths[0])
+    original = file.read_text()
+    ends = [line for line in original.splitlines() if line.startswith("DTEND:")]
+    previous = datetime.strptime(ends[0], "DTEND:%Y%m%dT%H%M%SZ")
+    new = original.replace(ends[0], f"DTEND:{previous - timedelta(minutes=5):%Y%m%dT%H%M%SZ}")
+    file.write_text(new.replace("SUMMARY:One", "SUMMARY:Renamed") if rename else new)
+    home.config.calendar_ics_paths.append(str(file.parent / "missing.ics"))
+    home.monitors.run_monitor_by_id(home.monitors.list_monitors()[0]["id"])
+    left = home.monitors.unconsumed_signals("primary")
+    assert len(left) == 3
+    assert [s["detail"]["overlap_minutes"] for s in left if s["category"] == "calendar_conflict"] == [10]
+    if rename:
+        assert all("One" not in s["summary"] for s in left)
+
+
+@pytest.mark.parametrize("size", [b"RFC822.SIZE 0", b"unavailable"])
+def test_empty_imap_entry_versus_missing_size(home, size):
+    cfg = home.config
+    cfg.email_channel_enabled = True
+    cfg.email_imap_host, cfg.email_username = "imap.example.org", "person"
+    cfg.email_allowed_senders = ["sender@example.org"]
+    conn = Mock()
+    conn.response.return_value = ("UIDVALIDITY", [b"1"])
+
+    def fetch(op, *args):
+        if op == "SEARCH":
+            return "OK", [b"1 2"]
+        if args[1] == "(RFC822.SIZE)":
+            return "OK", [size if args[0] == "1" else b"RFC822.SIZE 82"]
+        assert args[0] == "2"
+        return "OK", [(b"", b"From: sender@example.org\r\nSubject: New mail\r\n\r\nHello")]
+
+    conn.uid.side_effect = fetch
+    with patch("anima.channels.email_channel.imaplib.IMAP4_SSL", return_value=conn), patch.object(
+        cfg, "get_email_password", return_value="dummy"
+    ):
+        delivered = home.email_channel.poll_once(defer_wake=True)["creator_delivered"]
+        assert delivered == int(size != b"unavailable")
+        assert not home.email_channel.poll_once(defer_wake=True)["creator_delivered"]
+    rows = home.store.query("SELECT value FROM kv WHERE key LIKE 'email_imap_cursor:%'")
+    assert [json.loads(r["value"])["last_uid"] for r in rows] == ([2] if delivered else [])
+
+
+@pytest.mark.parametrize("redirect", [False, True])
+def test_report_preserves_resident_files_and_stays_inside_room(home, redirect):
+    room = home.config.rooms_dir / "primary"
+    room.mkdir(exist_ok=True, parents=True)
+    reports = room / "reports"
+    if redirect:
+        reports.symlink_to(home.config.home, target_is_directory=True)
+    else:
+        reports.mkdir(exist_ok=True)
+    note = reports / "task_1.md"
+    note.write_text("Personal notebook")
+    report = "a" * 2300 + " conclusion"
+    home.router.complete_with_failover.side_effect = [(Reply(text=report), "openai:bg")]
+    result = home.subagents.start(being_id="primary", goal="Review notes", run_async=False)
+    assert note.read_text() == "Personal notebook"
+    if redirect:
+        assert not result["report_path"] and home.subagents.get_task(result["id"])["result_summary"] == report
+    else:
+        assert report in (room / result["report_path"]).read_text()
+
+
+@pytest.mark.parametrize("action", ["disable", "remove", "replace_in_flight"])
+def test_ping_binds_current_peer_instance(home, action):
+    home.config.federation_enabled = True
+    home.config.federation_token = "test"
+    hub = home.federation
+    peer = dict(name="Work", url="http://127.0.0.1:1")
+    hub.add_peer(**peer)
+    def ping(*args, **kwargs):
+        if action == "replace_in_flight":
+            hub.add_peer(name="Work", url="http://127.0.0.1:2")
+        return {"ok": True, "instance": "Work Station"}
+
+    hub._signed_request = ping
+    result = hub.ping_peer("Work")
+    if action == "replace_in_flight":
+        assert not result["ok"] and not hub.get_peer("Work")["last_seen_at"]
+        return
+    assert result["ok"]
+    if action == "disable":
+        hub.add_peer(**peer, enabled=False)
+    else:
+        hub.remove_peer("Work")
+    blocked = hub.receive_inbox(dict(from_instance="Work Station", text="Hello"), wake_async=False)
+    assert blocked["status_code"] == (403 if action == "disable" else 409)
+    assert not home.get_being()["wake_requested_at"]
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_calendar_prefers_latest_revision_of_shared_occurrence(home, reverse, cancelled):
+    from pathlib import Path
+    add_calendar(home, ("same", "Sync", 15, 30))
+    first = Path(home.config.calendar_ics_paths[0])
+    second = first.with_name("second.ics")
+    raw = first.read_text()
+    end = next(line for line in raw.splitlines() if line.startswith("DTEND:"))
+    extended = datetime.strptime(end, "DTEND:%Y%m%dT%H%M%SZ") + timedelta(minutes=15)
+    first.write_text(raw.replace("SUMMARY:Sync", "SUMMARY:Sync\nSEQUENCE:1"))
+    status = "\nSTATUS:CANCELLED" if cancelled else ""
+    second.write_text(raw.replace("SUMMARY:Sync", f"SUMMARY:Sync\nSEQUENCE:2{status}").replace(
+        end, f"DTEND:{extended:%Y%m%dT%H%M%SZ}"))
+    home.config.calendar_ics_paths.append(str(second))
+    if reverse:
+        home.config.calendar_ics_paths.reverse()
+    home.monitors.run_monitor_by_id(home.monitors.list_monitors()[0]["id"])
+    left = home.monitors.unconsumed_signals("primary")
+    assert [s["category"] for s in left] == ([] if cancelled else ["meeting_prep"])
+    if not cancelled:
+        assert datetime.fromisoformat(left[0]["detail"]["end"]).replace(tzinfo=None) == extended
+
+
+@pytest.mark.parametrize("in_flight", [False, True])
+def test_system_monitor_recreated_with_same_name_has_independent_alerts(home, in_flight):
+    monitors = home.monitors
+    opts = dict(kind="system_metric", name="Disk: home", config={"disk_pct_warn": 10})
+    original = monitors.add_monitor(**opts)
+
+    def replace():
+        assert monitors.remove_monitor(original["id"])
+        return monitors.add_monitor(**opts)
+
+    def check(_):
+        if in_flight:
+            replace()
+        return Mock(total=100, used=80)
+
+    with patch("anima.core.monitors.shutil.disk_usage", side_effect=check):
+        monitors.run_monitor(original)
+    if not in_flight:
+        assert len(monitors.unconsumed_signals("primary")) == 1
+        replace()
+    assert not monitors.unconsumed_signals("primary")
+    assert not home.get_being()["wake_requested_at"]
+    with patch("anima.core.monitors.shutil.disk_usage", return_value=Mock(total=100, used=80)):
+        current = monitors.list_monitors()[0]
+        assert monitors.run_monitor(current)["signals"][0]["created"]

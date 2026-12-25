@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import uuid
 from typing import TYPE_CHECKING, Any
 
 from ..store import Store, utc_now
@@ -447,9 +448,17 @@ class SubagentRunner:
                             from ..tools.documents import write_private_bytes
 
                             report_rel = f"reports/task_{task_id}.md"
-                            report_path = self.world.config.rooms_dir / being_id / report_rel
+                            rooms = self.world.config.rooms_dir.resolve()
+                            room = rooms / being_id
+                            if room.parent != rooms or room.is_symlink() or (room / "reports").is_symlink():
+                                raise ValueError("Invalid report directory")
                             header = f"# Background Task #{task_id}\nGoal: {goal}\nModel: {used_model} | Steps: {steps}\nCompleted: {ended}\n\n"
-                            write_private_bytes(report_path, (header + final_text + "\n").encode("utf-8"))
+                            data = (header + final_text + "\n").encode("utf-8")
+                            try:
+                                write_private_bytes(room / report_rel, data, exclusive=True)
+                            except FileExistsError:
+                                report_rel = f"reports/task_{task_id}_{uuid.uuid4().hex}.md"
+                                write_private_bytes(room / report_rel, data, exclusive=True)
                         except Exception as wexc:
                             log.warning("Could not write full subagent report #%s: %s", task_id, wexc)
                             report_rel = ""

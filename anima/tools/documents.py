@@ -101,9 +101,13 @@ def guess_mime_type(path: Path) -> str:
     return ctype or "application/octet-stream"
 
 
-def write_private_bytes(path: Path, data: bytes) -> None:
+def write_private_bytes(path: Path, data: bytes, *, exclusive: bool = False) -> None:
     """Write bytes to disk with strict owner-only non-executable permissions (0600)."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    if exclusive:
+        with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
+            stream.write(data)
+        return
     path.write_bytes(data)
     try:
         os.chmod(path, 0o600)
