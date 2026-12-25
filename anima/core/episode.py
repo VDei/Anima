@@ -162,11 +162,30 @@ def _legacy_letters(store: Store, episode_id: int, turns: list[dict[str, Any]]) 
     results = {t["tool_call_id"] for t in turns[pos + 1:] if t["role"] == "tool"}
     pending = [i for i, tc in enumerate(turns[pos].get("tool_calls") or [])
                if tc["name"] == "message_creator" and tc["id"] not in results]
-    if pending and not store.query_one(
-        "SELECT id FROM messages WHERE episode_id=? AND recipient_type='creator' LIMIT 1", (episode_id,),
-    ):
-        return pending
-    return []
+    if not pending:
+        return []
+    accounted = set()
+    for turn in turns:
+        if turn.get("role") == "tool" and turn.get("tool_name") == "message_creator":
+            match = re.search(r"\(message #(\d+)\)\.$", str(turn.get("content", "")))
+            if match:
+                accounted.add(int(match[1]))
+    unclaimed = [r["content"] for r in store.query(
+        "SELECT id, content FROM messages WHERE episode_id=? AND recipient_type='creator' ORDER BY id", (episode_id,),
+    ) if r["id"] not in accounted]
+    retry = []
+    calls = turns[pos]["tool_calls"]
+    for index in pending:
+        args = calls[index]["arguments"]
+        text = str(args.get("text") or "").strip()
+        if text in unclaimed:
+            unclaimed.remove(text)
+        elif not text and args.get("file_path") and unclaimed:
+            # Older attachment-only letters have a generated display label.
+            unclaimed.pop(0)
+        else:
+            retry.append(index)
+    return retry
 
 
 def _mark_interrupted_tools(messages: list[dict[str, Any]], pending: list[int]) -> list[dict[str, Any]]:
@@ -227,6 +246,7 @@ def _upgrade_turn(
     first = turns[0].get("text", "") if turns else ""
     batches = [t.get("text", "") for t in turns[1:] if t["role"] == "user"]
     initial = []
+    reservations = []
     for row in rows:
         # The old runner cleared read_episode_id on acknowledgement. Match
         # stored letters, never a channel name quoted by a peer.
@@ -236,12 +256,17 @@ def _upgrade_turn(
         in_prompt = any(entry in first for entry in entries) or (reserved and not running["steps"])
         if in_prompt:
             initial.append(row)
+        final_batch = mid_turn and turns[-1]["role"] == "user" and any(
+            entry in turns[-1].get("text", "") for entry in entries
+        )
+        if (in_prompt and not running["steps"]) or final_batch:
+            reservations.append(row["id"])
         if row["sender_type"] == "creator":
             if mid_turn or (reserved and running["steps"]):
                 trigger = "creator"
             if reserved or mid_turn or in_prompt:
                 voice |= row["channel"] == "telegram_voice"
-    resume = {"trigger": trigger, "voice": voice}
+    resume = {"trigger": trigger, "voice": voice, "legacy_reservations": reservations}
     if turns and turns[-1] == {"role": "user", "text": LETTER_OFFER}:
         resume["offer_step"] = running["steps"]
 
@@ -402,6 +427,10 @@ def run_episode(
         with store.tx() as c:
             if respect_pause and store.kv_get("paused", False):
                 return {"ok": True, "skipped": "paused", "being_id": being_id}
+            # Main used read_at alone. Restore only input still awaiting a
+            # model response so a provider error can return it to the inbox.
+            c.executemany("UPDATE messages SET read_episode_id=? WHERE id=? AND read_episode_id IS NULL",
+                          [(episode_id, mid) for mid in resume.pop("legacy_reservations", [])])
             c.execute("UPDATE episodes SET messages=?, resume_state=? WHERE id=?",
                       (json.dumps(messages, ensure_ascii=False), json.dumps(resume), episode_id))
             c.execute(

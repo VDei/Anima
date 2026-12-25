@@ -956,6 +956,10 @@ class World:
         """Run sleep-active monitors/email/proactive checks and wake any due beings."""
         self.config.refresh()
         self.monitors.dismiss_disabled_prompts()
+        if self._daemon_started and self.store.query_one(
+            "SELECT id FROM background_tasks WHERE status IN ('queued', 'running') LIMIT 1"
+        ):
+            self.subagents.recover_orphaned_tasks()
         if self.is_paused():
             return []
 

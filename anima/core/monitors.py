@@ -95,7 +95,9 @@ class MonitorEngine:
     def _can_receive_mail(self, being_id: str, detail: dict[str, Any]) -> bool:
         return being_id == "primary" or (
             being_id == self.triage_owner()
-            and not self.world.email_channel.is_creator_address(detail.get("sender_address", ""))
+            and bool(detail.get("sender_address"))
+            and detail.get("mailbox") == self.world.email_channel.mailbox_key()
+            and not self.world.email_channel.is_creator_address(detail["sender_address"])
         )
 
     def _prompt_disabled(self, category: str, detail: dict[str, Any]) -> bool:

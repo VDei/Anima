@@ -976,3 +976,143 @@ def test_migrate_uncertain_mail_without_resending(home, old_status):
             assert again.approvals.get(item["id"])["status"] == "delivery_unknown"
             assert len(again.monitors.unconsumed_signals("primary")) == 1
             again.email_channel.send_approved_email.assert_not_called()
+
+
+def test_mailbox_switch_during_poll_leaves_original_batch_unseen(home):
+    mailbox(home, "creator@example.org", "Invoice due today")
+    home.monitors.add_monitor(being_id=companion(home), kind="email_triage", name="Bills")
+    home.config.save()
+    old = home.config.email_maildir_path
+    original = home.email_channel._fetch_entries
+
+    def switch(**kwargs):
+        entries = original(**kwargs)
+        cfg = Config.load(home.config.home)
+        cfg.email_maildir_path = str(cfg.home / "other-mailbox")
+        cfg.email_allowed_senders = []
+        cfg.save()
+        return entries
+
+    with patch.object(home.email_channel, "_fetch_entries", side_effect=switch):
+        home.email_channel.poll_once(defer_wake=True)
+    assert not home.store.query("SELECT * FROM life_signals")
+    assert not home.store.query("SELECT * FROM messages")
+    home.config.email_maildir_path = old
+    home.config.email_allowed_senders = ["creator@example.org"]
+    home.config.save()
+    assert home.email_channel.poll_once(defer_wake=True)["creator_delivered"] == 1
+
+
+@pytest.mark.parametrize("mid_turn", [True, False])
+def test_old_inbox_reservation_survives_first_provider_failure(home, mid_turn):
+    def interrupted(*a, **k):
+        home.handle_creator_input("Newest", channel="telegram_voice", skip_wake=True)
+        home.router.complete_with_failover.side_effect = KeyboardInterrupt
+        return tool("list_notes")
+
+    home.router.complete_with_failover.side_effect = interrupted if mid_turn else KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        home.handle_creator_input("Old" if mid_turn else "Newest", wake_async=False)
+    with home.store.tx() as c:
+        c.execute("UPDATE episodes SET resume_state='{}'")
+        c.execute("UPDATE messages SET read_episode_id=NULL")
+    home.router.complete_with_failover.side_effect = ProviderError("retry later")
+    assert not home.wake_being("primary")["ok"]
+    assert home.store.query("SELECT content FROM messages WHERE read_at IS NULL") == [{"content": "Newest"}]
+    home.router.complete_with_failover.side_effect = sleep
+    assert home.wake_being("primary")["ok"]
+    assert home.router.complete_with_failover.call_args.args[0][0] == "openai:main"
+    assert "Newest" in prompt(home).split("## Unread Messages")[1]
+
+
+@pytest.mark.parametrize("already_sent", [False, True])
+def test_interrupted_legacy_batch_reconciles_letters_individually(home, already_sent):
+    calls = [ToolCall(id=str(i), name="message_creator", arguments={"text": "Same"}) for i in range(2)]
+    home.router.complete_with_failover.side_effect = [(Reply(tool_calls=calls), "openai:main"), sleep()]
+
+    def interrupt(kind, data):
+        if kind == "tool_used" and data["tool"] == "message_creator":
+            raise KeyboardInterrupt
+
+    with patch.object(home, "publish", side_effect=interrupt), pytest.raises(KeyboardInterrupt):
+        home.handle_creator_input("Hello", wake_async=False)
+    with home.store.tx() as c:
+        c.execute("UPDATE episodes SET resume_state='{}'")
+        if already_sent:
+            c.execute("INSERT INTO messages(sender_type,sender_id,recipient_type,recipient_id,content,channel,created_at,episode_id) "
+                      "SELECT sender_type,sender_id,recipient_type,recipient_id,content,channel,created_at,episode_id "
+                      "FROM messages WHERE recipient_type='creator'")
+    assert home.wake_being("primary")["ok"]
+    assert len(home.store.query("SELECT id FROM messages WHERE recipient_type='creator'")) == 2
+
+
+def test_legacy_mail_with_unverified_sender_is_not_delegated(home):
+    nora = companion(home)
+    mailbox(home, "creator@example.org", "Invoice due today")
+    home.monitors.add_monitor(being_id=nora, kind="email_triage", name="Bills")
+    home.monitors.record_signal(being_id=nora, category="bill_invoice", title="Invoice", summary="Private",
+                                detail={"from": "creator@example.org"}, severity="urgent", dedup_key="email:legacy")
+    assert not home.monitors.model_signals(nora)
+    home.monitors.dismiss_disabled_prompts()
+    assert home.monitors.unconsumed_signals("primary")[0]["summary"] == "Private"
+
+
+def test_single_part_attachment_is_not_pasted_into_creator_text(home):
+    from pathlib import Path
+    mailbox(home, "creator@example.org", "Invoice")
+    message = EmailMessage()
+    message["From"] = "creator@example.org"
+    message.set_content(b"raw attachment bytes", maintype="application", subtype="octet-stream",
+                        filename="receipt.bin", disposition="attachment")
+    (Path(home.config.email_maildir_path) / "test.eml").write_bytes(message.as_bytes())
+    assert home.email_channel.poll_once(defer_wake=True)["creator_delivered"] == 1
+    row = home.conversation("primary")[-1]
+    assert "raw attachment bytes" not in row["content"]
+    assert Path(row["attachments"][0]["path"]).read_bytes() == b"raw attachment bytes"
+
+
+@pytest.mark.parametrize("steps", [1, 2])
+def test_task_requires_a_final_report(home, steps):
+    home.config.subagent_wrapup_steps = 0
+    reply, model = tool("list_notes")
+    reply.text = "I'll check the notes."
+    home.router.complete_with_failover.side_effect = [(reply, model), (Reply(text=" "), model)]
+    result = home.subagents.start(being_id="primary", goal="Review notes", max_steps=steps,
+                                   notify_when_done=True, run_async=False)
+    assert not home.router.complete_with_failover.call_args.kwargs["tools"]
+    assert result["status"] == "failed" and "report" in result["error"]
+    assert reply.text not in result["result_summary"]
+    assert not home.monitors.unconsumed_signals("primary")
+
+
+def test_running_daemon_recovers_only_unowned_cli_tasks(home):
+    home.start_daemon()
+    with closing(World(Config.load(home.config.home))) as cli_home:
+        with cli_home.store.tx() as c:
+            tid = c.execute("INSERT INTO background_tasks(being_id, goal, mode, status, started_at) "
+                            "VALUES ('primary', 'CLI job', 'research', 'running', ?)",
+                            (datetime.now(timezone.utc).isoformat(),)).lastrowid
+            lock = cli_home.task_lock(tid)
+            assert lock.acquire()
+        try:
+            home.step_once()
+            assert home.subagents.get_task(tid)["status"] == "running"
+        finally:
+            lock.release()
+    home.step_once()
+    assert home.subagents.get_task(tid)["status"] == "interrupted"
+
+
+@pytest.mark.parametrize("concurrent", [{"uidvalidity": "new", "last_uid": 2}, {"uidvalidity": "old", "last_uid": 30}])
+def test_slow_mail_poll_never_rewinds_another_cursor(home, concurrent):
+    mailbox(home, "creator@example.org", "Invoice")
+    cursor = {"key": "email_imap_cursor:example", "uidvalidity": "old", "last_uid": 20,
+              "previous": {"uidvalidity": "old", "last_uid": 10}}
+
+    def raced(**kwargs):
+        home.store.kv_set(cursor["key"], concurrent)
+        return [], cursor
+
+    with patch.object(home.email_channel, "_fetch_entries", side_effect=raced):
+        home.email_channel.poll_once(defer_wake=True)
+    assert home.store.kv_get(cursor["key"]) == concurrent

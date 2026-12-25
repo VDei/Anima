@@ -68,7 +68,7 @@ class SubagentRunner:
     def recover_orphaned_tasks(self) -> int:
         """Mark any tasks still in queued/running from a previous crashed daemon as interrupted.
 
-        Must only be called by World.start_daemon(), never by short-lived CLI commands.
+        The daemon runs this on startup and during heartbeats. CLI worlds do not.
         """
         with self.store.tx() as c:
             rows = c.execute("SELECT id FROM background_tasks WHERE status IN ('queued','running')").fetchall()
@@ -361,8 +361,8 @@ class SubagentRunner:
                 if cancelled():
                     status = "cancelled"
                     break
-                # Force a written final report on the very last step (only if we already ran at least 1 step)
-                is_final_forced_wrapup = (hard_limit > 1) and (steps == hard_limit - 1)
+                # Reserve the final turn for the report, even in a one-step job.
+                is_final_forced_wrapup = steps == hard_limit - 1
                 step_tools = [] if is_final_forced_wrapup else tools
                 if is_final_forced_wrapup and messages and messages[-1].get("role") == "tool":
                     messages.append({
@@ -381,9 +381,9 @@ class SubagentRunner:
                     status = "cancelled"
                     break
                 steps += 1
-                if reply.text.strip():
-                    final_text = reply.text.strip()
-                if reply.tool_calls and not is_final_forced_wrapup:
+                if reply.tool_calls and is_final_forced_wrapup:
+                    raise ValueError("No final report: the model requested tools on its last step.")
+                if reply.tool_calls:
                     messages.append({
                         "role": "assistant",
                         "text": reply.text,
@@ -416,6 +416,9 @@ class SubagentRunner:
                             ),
                         })
                     continue
+                final_text = reply.text.strip()
+                if not final_text:
+                    raise ValueError("No final report received from the model.")
                 break
         except Exception as exc:
             status = "failed"

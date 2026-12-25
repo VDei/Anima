@@ -99,38 +99,29 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
     html_parts: list[str] = []
     raw_attachments: list[dict[str, Any]] = []
 
-    if msg.is_multipart():
-        for part in msg.walk():
-            if part.is_multipart():
-                continue
-            disp = str(part.get_content_disposition() or "").lower()
-            ctype = str(part.get_content_type() or "application/octet-stream").lower()
-            fname = part.get_filename()
-            payload = part.get_payload(decode=True)
-            if payload is None:
-                continue
-            if disp == "attachment" or fname:
-                if len(payload) <= MAX_DOC_BYTES:
-                    raw_attachments.append({
-                        "filename": sanitize_filename(_decode_header_str(fname) or "attachment"),
-                        "mime_type": ctype,
-                        "bytes": payload,
-                    })
-                continue
-            charset = part.get_content_charset() or "utf-8"
-            if ctype == "text/plain":
-                plain_parts.append(_decode_text(payload, charset))
-            elif ctype == "text/html":
-                html_parts.append(_decode_text(payload, charset))
-    else:
-        payload = msg.get_payload(decode=True) or b""
-        ctype = str(msg.get_content_type() or "text/plain").lower()
-        charset = msg.get_content_charset() or "utf-8"
-        txt = _decode_text(payload, charset)
-        if ctype == "text/html":
-            html_parts.append(txt)
-        else:
-            plain_parts.append(txt)
+    # walk() also yields the root when the whole letter is one attachment.
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        disp = str(part.get_content_disposition() or "").lower()
+        ctype = str(part.get_content_type() or "application/octet-stream").lower()
+        fname = part.get_filename()
+        payload = part.get_payload(decode=True)
+        if payload is None:
+            continue
+        if disp == "attachment" or fname:
+            if len(payload) <= MAX_DOC_BYTES:
+                raw_attachments.append({
+                    "filename": sanitize_filename(_decode_header_str(fname) or "attachment"),
+                    "mime_type": ctype,
+                    "bytes": payload,
+                })
+            continue
+        charset = part.get_content_charset() or "utf-8"
+        if ctype == "text/plain":
+            plain_parts.append(_decode_text(payload, charset))
+        elif ctype == "text/html":
+            html_parts.append(_decode_text(payload, charset))
 
     if plain_parts:
         body = "\n".join(plain_parts).strip()
@@ -352,7 +343,8 @@ class EmailChannel:
                     log.warning("Skipping oversized IMAP body UID %s", uid_int)
                 max_seen_uid = max(max_seen_uid, uid_int)
             if only_unseen_imap and skip_seen and max_seen_uid > last_uid:
-                cursor_update = {"key": cursor_key, "uidvalidity": uidvalidity, "last_uid": max_seen_uid}
+                cursor_update = {"key": cursor_key, "uidvalidity": uidvalidity, "last_uid": max_seen_uid,
+                                 "previous": saved_cursor}
         finally:
             try:
                 conn.logout()
@@ -459,6 +451,16 @@ class EmailChannel:
 
         return saved_atts, doc_notes
 
+    def mailbox_key(self) -> str:
+        cfg = self.world.config
+        folder = str(cfg.email_maildir_path or "").strip()
+        if folder:
+            source = ("maildir", str(Path(folder).expanduser().resolve()))
+        else:
+            source = ("imap", str(cfg.email_imap_host or "").strip().lower(), int(cfg.email_imap_port or 993),
+                      str(cfg.email_username or cfg.email_address or "").strip())
+        return hashlib.sha256(repr(source).encode()).hexdigest()
+
     def is_creator_address(self, address: str) -> bool:
         return bool(address) and address.lower() in {
             str(a).strip().lower() for a in (self.world.config.email_allowed_senders or [])
@@ -466,17 +468,25 @@ class EmailChannel:
 
     def poll_once(self, *, being_id: str = "primary", wake_async: bool = True, defer_wake: bool = False) -> dict[str, Any]:
         """Poll inbox once: deliver creator-allowlisted forwards as messages, triage others into life_signals."""
+        cfg = self.world.config
+        cfg.refresh()
         if not self.enabled:
             return {"creator_delivered": 0, "signals_created": 0, "urgent_wakes": 0}
 
-        cfg = self.world.config
+        source = self.mailbox_key()
         entries, cursor_update = self._fetch_entries(max_fetch=15, only_unseen_imap=True, skip_seen=True)
 
         creator_delivered = 0
         signals_created = 0
         urgent_wakes = 0
 
+        def still_current() -> bool:
+            cfg.refresh()
+            return self.enabled and source == self.mailbox_key()
+
         for raw, fkey in entries:
+            if not still_current():
+                break
             parsed = _parse_entry(raw)
             if parsed is None:
                 if fkey:
@@ -493,10 +503,6 @@ class EmailChannel:
             sender_addr = parsed["sender_addr"]
             # Mailbox I/O may outlive edits made by the UI or another process.
             # Classify each entry using the settings current at delivery.
-            cfg.refresh()
-            if not self.enabled:
-                return {"creator_delivered": creator_delivered, "signals_created": signals_created,
-                        "urgent_wakes": urgent_wakes}
             is_creator_sender = bool(parsed.get("single_sender") and self.is_creator_address(sender_addr))
 
             if cfg.email_channel_enabled and is_creator_sender:
@@ -504,8 +510,7 @@ class EmailChannel:
                 # selects the recipient of non-creator triage signals.
                 recipient = "primary"
                 saved_atts, doc_notes = self._ingest_attachments(recipient, uid_hash, parsed["attachments"])
-                cfg.refresh()
-                if not cfg.email_channel_enabled or not self.is_creator_address(sender_addr):
+                if not still_current() or not cfg.email_channel_enabled or not self.is_creator_address(sender_addr):
                     raise RuntimeError("Mailbox settings changed during attachment processing. Retry on next poll.")
                 header_line = f"[Email from {parsed['from_raw']}] Subject: {parsed['subject']}"
                 body_wrapped = wrap_untrusted_external(f"email:{sender_addr}", parsed["body"][:8000])
@@ -536,8 +541,7 @@ class EmailChannel:
                     if fkey:
                         self.world.store.kv_set(fkey, True)
                     continue
-                cfg.refresh()
-                if not self.enabled or is_creator_sender != bool(
+                if not still_current() or is_creator_sender != bool(
                         parsed.get("single_sender") and self.is_creator_address(sender_addr)):
                     raise RuntimeError("Mailbox routing changed, keeping inbox cursor for retry.")
                 if cfg.email_triage_enabled and not is_creator_sender:
@@ -560,7 +564,7 @@ class EmailChannel:
                             effective_severity = "normal"
                         # The shared mailbox has one triage destination, independent
                         # of which poller wins. The oldest enabled monitor owns it.
-                        owner = self.world.monitors.triage_owner()
+                        owner = self.world.monitors.triage_owner() if parsed.get("single_sender") else "primary"
                         sig = self.world.monitors.record_signal(
                             being_id=owner,
                             category=triage["category"],
@@ -568,7 +572,8 @@ class EmailChannel:
                             title=f"Email ({triage['category']}): {parsed['subject'][:120]}",
                             summary=wrapped_summary,
                             detail={"message_id": msg_id, "from": parsed["from_raw"], "triage": triage,
-                                    "sender_address": sender_addr if parsed.get("single_sender") else ""},
+                                    "sender_address": sender_addr if parsed.get("single_sender") else "",
+                                    "mailbox": source},
                             dedup_key=f"email:{uid_hash}",
                             wake_if_urgent=allow_urgent_wake,
                         )
@@ -581,11 +586,15 @@ class EmailChannel:
                 if fkey:
                     self.world.store.kv_set(fkey, True)
 
-        if cursor_update:
-            self.world.store.kv_set(
-                cursor_update["key"],
-                {"uidvalidity": cursor_update["uidvalidity"], "last_uid": cursor_update["last_uid"]},
-            )
+        if cursor_update and still_current():
+            with self.world.store.tx():
+                previous = self.world.store.kv_get(cursor_update["key"], {})
+                # A concurrent reader may have advanced the mailbox or observed
+                # a new UIDVALIDITY. Only move the cursor we actually read.
+                if previous == cursor_update["previous"]:
+                    self.world.store.kv_set(cursor_update["key"], {
+                        "uidvalidity": cursor_update["uidvalidity"], "last_uid": cursor_update["last_uid"],
+                    })
 
         return {
             "creator_delivered": creator_delivered,
