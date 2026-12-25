@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from ..core.being import BeingRoom
-from ..core.world import HOME_COMMANDS, World, is_creator_command
+from ..core.world import HOME_COMMANDS, ApprovalBusy, World, is_creator_command
 from ..tools.documents import (
     MAX_DOC_BYTES,
     extract_document_text,
@@ -299,6 +299,13 @@ class TelegramBridge:
         finally:
             self._sender.reset(token)
 
+    @staticmethod
+    def _quote(text: Any) -> str:
+        if not isinstance(text, str) or not text.strip():
+            return "(original message has no text or caption)"
+        text = text.strip()
+        return json.dumps(text[:1600] + ("…" if len(text) > 1600 else ""), ensure_ascii=False)
+
     def _reply_target(self, chat_id: str, message_id: int, *, include_creator: bool = False) -> tuple[str | None, str]:
         recent = self.world.store.kv_get("telegram_sent_context", {})
         key = self._sent_key(chat_id, message_id)
@@ -393,9 +400,12 @@ class TelegramBridge:
         if not sender:
             return False
         context = json.dumps(quoted, ensure_ascii=False) if quoted else None
+        previous = self.world.store.kv_get("telegram_sent_context", {}).get(f"{chat_id}:{message_id}")
+        legacy_quote = json.dumps(previous, ensure_ascii=False) if isinstance(previous, str) and previous else None
         res = self.world.handle_creator_input(
             f"[Creator changed their Telegram reaction on message #{message_id}: {old_label} → {new_label}]",
             reply_context=context,
+            legacy_reply_context=legacy_quote,
             being_id=sender,
             channel="telegram_reaction",
             delivery_current=self._delivery_current,
@@ -933,7 +943,9 @@ class TelegramBridge:
                     handled += self._handle_updates([upd], batch=updates)
                 else:
                     handled += self._handle_updates([upd])
-            except _PairingChanged:
+            except (_PairingChanged, ApprovalBusy):
+                # Another poller can hold the approval lock before claiming
+                # this update. Do not advance past its uncommitted command.
                 break
             except sqlite3.OperationalError:
                 # A short retry-counter write may succeed while the actual
@@ -1229,6 +1241,8 @@ class TelegramBridge:
                 heard = self._transcribe_voice(raw_audio) if raw_audio else ""
                 if heard:
                     text = f"[Voice message]: {heard}"
+                    if telegram_context:
+                        telegram_context = (telegram_context[0], text)
                 elif self._last_stt_reason in ("rate_limited", "http_error", "network_error", "redirect_blocked", "bad_response", "download_error"):
                     text = f"[Creator sent a voice message, but speech-to-text is temporarily unavailable ({self._last_stt_reason}).]"
                 elif self._last_stt_reason in ("oversized_audio", "empty_transcript"):
@@ -1429,19 +1443,13 @@ class TelegramBridge:
                     doc_block = "\n".join(doc_lines)
                     text = f"{text}\n\n{doc_block}".strip() if text else doc_block
 
-            reply_context = None
-            if isinstance(replied, dict) and reply_target == being_id:
-                # The local record is authoritative. Older replies without an
-                # ID are accepted only in single-resident homes.
-                if not replied.get("message_id"):
-                    quoted = replied.get("text") or replied.get("caption")
-                if isinstance(quoted, str) and quoted.strip():
-                    quoted = quoted.strip()
-                    if len(quoted) > 1600:
-                        quoted = quoted[:1600] + "…"
-                    reply_context = json.dumps(quoted, ensure_ascii=False)
-                else:
-                    reply_context = "(original message has no text or caption)"
+            reply_context = legacy_quote = None
+            if isinstance(replied, dict):
+                # Before bot-scoped caches, a reply was always rendered from
+                # Telegram's quote, even when it included a message ID.
+                legacy_quote = self._quote(replied.get("text") or replied.get("caption"))
+                if reply_target == being_id:
+                    reply_context = self._quote(quoted) if replied.get("message_id") else legacy_quote
 
             bot = self._current_token().rpartition(":")[0]
 
@@ -1463,6 +1471,7 @@ class TelegramBridge:
                 res = self.world.handle_creator_input(
                     caption_command or text,
                     reply_context=reply_context,
+                    legacy_reply_context=legacy_quote,
                     being_id=being_id,
                     channel=channel,
                     wake_async=True,

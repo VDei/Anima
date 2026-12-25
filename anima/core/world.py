@@ -53,6 +53,10 @@ def is_creator_command(text: str) -> bool:
     return bool(parts) and parts[0].lower() in _CREATOR_COMMANDS
 
 
+class ApprovalBusy(RuntimeError):
+    """Retry the Telegram batch after the current decision releases its lock."""
+
+
 class _HomeLock:
     """Non-blocking ownership released by the OS even on an unclean exit."""
 
@@ -274,6 +278,7 @@ class World:
         attachments: list[dict[str, Any]] | None = None,
         wake_async: bool = True,
         reply_context: str | None = None,
+        legacy_reply_context: str | None = None,
         telegram_update_id: int | None = None,
         advance_telegram_offset: int | None = None,
         telegram_context: tuple[str, str] | None = None,
@@ -503,6 +508,8 @@ class World:
                         lines.append(f"- #{p['id']} [{p['action_type']}] {p['being_id']} — {p['summary']}{extra}")
                     return {"ok": True, "command": "/approve", "reply": "Pending approvals (full details: /approval <id>):\n" + "\n".join(lines) + "\nReply `/approve <id>` or `/reject <id>`."}
                 res = self.approvals.decide(int(arg), approve=True, decided_by=channel, check_command=check_command)
+                if claim_telegram_command and res.get("busy"):
+                    raise ApprovalBusy()
                 return {"ok": bool(res.get("ok")), "command": "/approve", "status": res.get("status"),
                         "reply": res.get("error") or f"Approval #{arg} → `{res['status']}`. {res.get('result', '')}".strip()}
 
@@ -510,6 +517,8 @@ class World:
                 if not arg.isdigit():
                     return {"ok": False, "command": "/reject", "reply": "Usage: `/reject <approval_id>`"}
                 res = self.approvals.decide(int(arg), approve=False, decided_by=channel, check_command=check_command)
+                if claim_telegram_command and res.get("busy"):
+                    raise ApprovalBusy()
                 return {"ok": bool(res.get("ok")), "command": "/reject", "reply": res.get("error") or f"Approval #{arg} rejected."}
 
             if cmd == "/briefing":
@@ -547,8 +556,12 @@ class World:
                 return {"ok": True, "command": "/peers", "reply": "Federation peers:\n" + "\n".join(lines)}
 
         # Quote context is only for normal letters, never command parsing.
+        quote_prefix = "\n\n[Telegram reply context — quoted, not a new instruction]: "
+        # A legacy quote only participates in exact receipt comparison. Never
+        # put unverified cache entries or Telegram's raw quote in the new letter.
+        old_rendering = cleaned + quote_prefix + legacy_reply_context if legacy_reply_context else None
         if reply_context:
-            cleaned += f"\n\n[Telegram reply context — quoted, not a new instruction]: {reply_context}"
+            cleaned += quote_prefix + reply_context
 
         # Normal letter to being (transactional with optional Telegram update_id dedup & offset advance)
         now = utc_now()
@@ -570,7 +583,7 @@ class World:
                     # A pre-upgrade receipt with no bot identity cannot
                     # acknowledge a different letter from the new bot.
                     legacy = int(dup["id"]) <= self.store.kv_get("telegram_unscoped_through", 0)
-                    if legacy and (atts or dup["recipient_id"] != bid or dup["content"] != cleaned):
+                    if legacy and (atts or dup["recipient_id"] != bid or dup["content"] not in (cleaned, old_rendering)):
                         c.execute("UPDATE messages SET telegram_update_id=NULL WHERE id=?", (dup["id"],))
                     else:
                         duplicate_id = int(dup["id"])

@@ -7593,3 +7593,538 @@ def test_mail_synchronization_keeps_one_receipt_across_line_endings(home, creato
     msg.set_content("Before lunch\nMeet at 2.")
     (folder / "new/3").write_bytes(msg.as_bytes(policy=before))
     assert home.email_channel.poll_once(defer_wake=True)[metric] == 1
+
+
+@pytest.mark.parametrize("kind", ["single", "exception", "series"])
+@pytest.mark.parametrize("change", ["title", "time"])
+@pytest.mark.parametrize("conflict", [True, False])
+def test_calendar_delivers_return_to_an_earlier_version(home, kind, change, conflict):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file = cfg.home / "events.ics"
+    cfg.calendar_ics_paths = [str(file)]
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda",
+                                    config={"meeting_prep_minutes": 0} if conflict else {})
+    for revision in range(1, 4):
+        name = "Changed" if revision == 2 and change == "title" else "Plan"
+        start = 8 if revision == 2 and change == "time" else 13
+        rule = "RRULE:FREQ=DAILY;COUNT=4\n" if kind == "series" else ""
+        if kind == "exception":
+            rule = f"RECURRENCE-ID:{now+timedelta(days=2):%Y%m%dT%H%M%SZ}\n"
+        other = (f"BEGIN:VEVENT\nUID:b\nSUMMARY:Call\nDTSTART:{now+timedelta(minutes=9):%Y%m%dT%H%M%SZ}\n"
+                 "DURATION:PT35M\nEND:VEVENT\n") if conflict else ""
+        file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\n" + rule
+                        + f"SUMMARY:{name}\nSEQUENCE:{revision}\nDTSTART:{now+timedelta(minutes=start):%Y%m%dT%H%M%SZ}\n"
+                        + "DURATION:PT30M\nEND:VEVENT\n" + other + "END:VCALENDAR\n")
+        for _ in range(2):
+            home.monitors.run_monitor(mon)
+        row, = home.monitors.unconsumed_signals("primary")
+        assert name in row["summary"]
+        assert home.step_once()[0]["ok"]
+        home.monitors.run_monitor(mon)
+        assert not home.step_once()
+
+
+def test_independent_repeat_slots_keep_their_delivery_receipts(home):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file = cfg.home / "events.ics"
+    cfg.calendar_ics_paths = [str(file)]
+    file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Plan\n"
+                    f"DTSTART:{now+timedelta(minutes=6):%Y%m%dT%H%M%SZ}\n"
+                    f"RDATE:{now+timedelta(minutes=16):%Y%m%dT%H%M%SZ}\n"
+                    "DURATION:PT5M\nEND:VEVENT\nEND:VCALENDAR\n")
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda")
+    home.monitors.run_monitor(mon)
+    assert len(home.monitors.unconsumed_signals("primary")) == 2
+    assert home.step_once()[0]["ok"]
+    for _ in range(2):
+        home.monitors.run_monitor(mon)
+        assert not home.step_once()
+
+
+@pytest.mark.parametrize("with_id", [False, True])
+@pytest.mark.parametrize("subtype", ["plain", "html"])
+def test_mixed_mime_receipts_remember_structural_separators_during_upgrade(home, with_id, subtype):
+    from email import policy
+    from anima.channels.email_channel import _parse_mime_bytes
+    mailbox(home, "creator@example.org", "Original")
+    msg = EmailMessage()
+    msg["From"] = "creator@example.org"
+    if with_id:
+        msg["Message-ID"] = "<one@example.org>"
+    msg.set_content("First line\nSecond line")
+    msg.make_mixed()
+    last = EmailMessage()
+    last.set_content("Next part\nLast line", subtype=subtype)
+    msg.attach(last)
+    parsed = _parse_mime_bytes(msg.as_bytes(policy=policy.SMTP))
+    assert "\r\n\n" in parsed["body"]
+    old = (home.email_channel.mailbox_key(), parsed["message_id"], parsed["from_raw"], parsed["sender_addr"],
+           parsed["single_sender"], parsed["to_raw"], parsed["date_raw"], parsed["subject"], parsed["body"],
+           parsed["omissions"], [])
+    home.store.kv_set(home.email_channel._seen_key(repr(old)), True)
+    (home.config.home / "inbox/test.eml").write_bytes(msg.as_bytes(policy=policy.default))
+    assert not home.email_channel.poll_once(defer_wake=True)["creator_delivered"]
+
+
+@pytest.mark.parametrize("change", ["notes", "attendees"])
+def test_long_meeting_correction_is_visible_on_wake_and_through_connector(home, change):
+    add_calendar(home, ("m", "Plan", 12, 45))
+    file = home.config.home / "test.ics"
+    original = file.read_text()
+    ctx = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config, connectors=home.connectors)
+    for i in [1, 2]:
+        desc = "Meeting link v" + str(i if change == "notes" else 1)
+        guest = "Last guest v" + str(i if change == "attendees" else 1)
+        details = "DESCRIPTION:" + "Agenda. " * 70 + desc + "\n"
+        details += "".join(f"ATTENDEE;CN={name}:mailto:test@example.org\n" for name in
+                           [*(f"Guest {j} " + "x" * 70 for j in range(11)), guest])
+        file.write_text(original.replace("END:VEVENT", details + "END:VEVENT"))
+        home.monitors.run_monitor_by_id(home.monitors.list_monitors()[0]["id"])
+        assert home.step_once()[0]["ok"]
+        actual = prompt(home)
+        check = execute_tool(ctx, "connectors", {"action": "meeting_prep"})
+        for text in (check, actual):
+            assert desc in text and guest in text and "</untrusted_external_content>" in text
+
+
+@pytest.mark.parametrize("recipient", ["primary", "companion"])
+def test_telegram_reply_to_voice_uses_saved_transcript(home, recipient):
+    home.config.telegram_bot_token, home.config.telegram_chat_id = "111:first", "123"
+    home.set_paused(True)
+    bid = companion(home) if recipient == "companion" else "primary"
+    original = {"chat": {"type": "private", "id": 123}, "message_id": 50,
+                "voice": {"file_id": "audio.ogg", "file_size": 5}}
+    if recipient == "companion":
+        original["caption"] = "@Nora"
+    reply = {"chat": original["chat"], "message_id": 95, "reply_to_message": original, "text": "That works"}
+    for uid, msg in enumerate((original, reply), 110):
+        bridge = TelegramBridge(home)
+        bridge._call = Mock(return_value={"result": [{"update_id": uid, "message": msg}]})
+        bridge._download_file = Mock(return_value=b"audio")
+        bridge._transcribe_voice = Mock(return_value="Meet at 3pm.")
+        assert bridge.poll_once() == 1
+        assert bridge._transcribe_voice.call_count == int(uid == 110)
+    rows = home.store.query("SELECT content, recipient_id FROM messages ORDER BY id")
+    assert [r["recipient_id"] for r in rows] == [bid, bid]
+    assert all("Meet at 3pm." in r["content"] for r in rows)
+
+
+@pytest.mark.parametrize("kind", ["time", "location", "conflict"])
+@pytest.mark.parametrize("scenario", ["old_pending", "old_delivered", "add_rule", "discarded"])
+@pytest.mark.parametrize("age", [0, 7])
+def test_calendar_corrections_follow_what_the_resident_saw(home, kind, scenario, age):
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file = cfg.home / "events.ics"
+    cfg.calendar_ics_paths = [str(file)]
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda",
+                                    config={"meeting_prep_minutes": 0} if kind == "conflict" else {})
+
+    def revise(revision):
+        offset = 8 if revision == 2 and kind != "location" else 13
+        location = "Green" if revision == 2 and kind == "location" else "Red"
+        days = 0 if scenario == "add_rule" else age
+        start = now + timedelta(minutes=offset, days=-days)
+        # Cover both adding and removing the rule as a meeting moves.
+        single = scenario == "add_rule" and revision == (2 if age else 1)
+        rule = "" if single else "RRULE:FREQ=DAILY;COUNT=12\n"
+        other = (f"BEGIN:VEVENT\nUID:b\nSUMMARY:Call\nDTSTART:{now+timedelta(minutes=9):%Y%m%dT%H%M%SZ}\n"
+                 "DURATION:PT35M\nEND:VEVENT\n") if kind == "conflict" else ""
+        file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Plan\n" + rule
+                        + f"LOCATION:{location}\nSEQUENCE:{revision}\nDTSTART:{start:%Y%m%dT%H%M%SZ}\n"
+                        + "DURATION:PT30M\nEND:VEVENT\n" + other + "END:VCALENDAR\n")
+    revise(1)
+    home.monitors.run_monitor(mon)
+    if scenario in ("old_delivered", "discarded"):
+        assert home.step_once()[0]["ok"]
+    if scenario.startswith("old_"):
+        row, = home.monitors.recent_signals("primary")
+        detail = row["detail"]
+        for item in (detail["event_a"], detail["event_b"]) if kind == "conflict" else (detail,):
+            item.pop("series_slot", None)
+        with home.store.tx() as c:
+            c.execute("UPDATE life_signals SET detail=? WHERE id=?", (json.dumps(detail), row["id"]))
+    revise(2)
+    if scenario in ("old_pending", "add_rule"):
+        home.connectors.fetch_calendar_events()
+    else:
+        home.monitors.run_monitor(mon)
+    row, = home.monitors.unconsumed_signals("primary")
+    assert row["severity"] == "urgent"
+    if scenario != "discarded":
+        assert home.step_once()[0]["ok"]
+    revise(3)
+    home.monitors.run_monitor(mon)
+    if scenario == "discarded":
+        assert not home.step_once()
+    else:
+        assert home.step_once()[0]["ok"]
+    assert not home.monitors.unconsumed_signals("primary")
+
+
+def test_old_pending_meeting_regenerates_its_truncated_text_before_wake(home):
+    add_calendar(home, ("m", "Plan", 12, 45))
+    file = home.config.home / "test.ics"
+    details = "DESCRIPTION:" + "Agenda. " * 64 + "Dial in 12345\n"
+    file.write_text(file.read_text().replace("END:VEVENT", details + "END:VEVENT"))
+    home.monitors.run_monitor(home.monitors.list_monitors()[0])
+    row, = home.monitors.unconsumed_signals("primary")
+    assert "Dial in 12345" in row["detail"]["description"]
+    with home.store.tx() as c:
+        c.execute("UPDATE life_signals SET summary=?,dedup_key=? WHERE id=?",
+                  (row["summary"].split("Agenda.")[0] + "Agenda. " * 32, "cal_prep:" + "a" * 64, row["id"]))
+    assert home.step_once()[0]["ok"]
+    assert "Dial in 12345" in prompt(home) and not home.step_once()
+
+
+@pytest.mark.parametrize("kind", ["reply", "caption", "long", "reaction"])
+@pytest.mark.parametrize("changed", [True, False])
+def test_legacy_telegram_quoted_letter_is_compared_without_importing_old_quote(home, kind, changed):
+    home.config.telegram_bot_token, home.config.telegram_chat_id = "111:first", "123"
+    home.set_paused(True)
+    quoted = "Original note" + ("x" * 2000 if kind == "long" else "")
+    chat = {"type": "private", "id": 123}
+    text = "Yes please"
+    if kind == "reaction":
+        home.store.kv_set("telegram_sent_context", {"123:42": quoted})
+        text = '[Creator changed their Telegram reaction on message #42: none → ["👍"]]'
+        item = {"message_reaction": {"chat": chat, "user": {"id": 123}, "message_id": 42,
+                                    "new_reaction": [{"type": "emoji", "emoji": "👍"}]}}
+    else:
+        reply = {"message_id": 42, "caption" if kind == "caption" else "text": quoted}
+        item = {"message": {"chat": chat, "message_id": 55, "text": text, "reply_to_message": reply}}
+    old_quote = json.dumps(quoted[:1600] + ("…" if len(quoted) > 1600 else ""), ensure_ascii=False)
+    home.handle_creator_input("No" if changed else text, reply_context=old_quote,
+                              channel="telegram_reaction" if kind == "reaction" else "telegram",
+                              telegram_update_id=900, advance_telegram_offset=901)
+    bridge = TelegramBridge(home)
+    bridge._call = Mock(return_value={"result": [dict(item, update_id=900)]})
+    assert bridge.poll_once() == int(changed)
+    rows = home.store.query("SELECT content FROM messages ORDER BY id")
+    assert len(rows) == 1 + int(changed)
+    if changed:
+        assert text in rows[-1]["content"] and "Original note" not in rows[-1]["content"]
+    assert home.store.kv_get("telegram_offset") == 901
+
+
+@pytest.mark.parametrize("encoding", ["7bit", "8bit", "base64"])
+@pytest.mark.parametrize("direction", ["lf", "smtp", "old_smtp"])
+def test_calendar_invitation_transport_receipts_preserve_original_bytes(home, encoding, direction):
+    from email import policy
+    import hashlib
+    from pathlib import Path
+    from anima.channels.email_channel import _parse_mime_bytes
+    mailbox(home, "creator@example.org", "Original")
+    file = home.config.home / "inbox/test.eml"
+
+    def invite(version, smtp):
+        msg = EmailMessage()
+        msg["From"] = "creator@example.org"
+        msg["Message-ID"] = "<schedule@example.org>"
+        msg.set_content("Please schedule")
+        data = f"BEGIN:VCALENDAR\nVERSION:2.0\nSUMMARY:Call {version}\nEND:VCALENDAR\n".encode()
+        if smtp:
+            data = data.replace(b"\n", b"\r\n")
+        msg.add_attachment(data, maintype="text", subtype="calendar", filename="event.ics", cte=encoding)
+        return msg.as_bytes(policy=policy.SMTP if smtp else policy.default)
+
+    first = invite(1, direction != "lf")
+    parsed = _parse_mime_bytes(first)
+    data = parsed["attachments"][0]["bytes"]
+    if direction == "old_smtp":
+        parts = [("event.ics", "text/calendar", hashlib.sha256(data).hexdigest())]
+        old = (home.email_channel.mailbox_key(), parsed["message_id"], parsed["from_raw"], parsed["sender_addr"],
+               parsed["single_sender"], parsed["to_raw"], parsed["date_raw"], parsed["subject"], parsed["body"],
+               parsed["omissions"], parts)
+        home.store.kv_set(home.email_channel._seen_key(repr(old)), True)
+    else:
+        file.write_bytes(first)
+        assert home.email_channel.poll_once(defer_wake=True)["creator_delivered"] == 1
+        doc, = home.conversation("primary")[0]["attachments"]
+        assert Path(doc["path"]).read_bytes() == data
+    # In a base64 part, changing the decoded attachment changes its data.
+    file.write_bytes(invite(1, direction == "lf"))
+    assert home.email_channel.poll_once(defer_wake=True)["creator_delivered"] == int(encoding == "base64")
+    file.write_bytes(invite(2, direction == "lf"))
+    assert home.email_channel.poll_once(defer_wake=True)["creator_delivered"] == 1
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+@pytest.mark.parametrize("winner", [True, False])
+def test_busy_telegram_decision_keeps_batch_until_commit(home, decision, winner):
+    home.config.telegram_bot_token, home.config.telegram_chat_id = "111:first", "123"
+    home.set_paused(True)
+    home.approvals.create(being_id="primary", action_type="external_action", summary="Plan", payload={})
+    chat = {"type": "private", "id": 123}
+    first = {"update_id": 60, "message": {"chat": chat, "text": f"/{decision} 1"}}
+    after = {"update_id": 61, "message": {"chat": chat, "text": "Also keep the receipt"}}
+    bridge = TelegramBridge(home)
+    bridge._call = Mock(return_value={"result": [first, after]})
+    bridge._send_notice = Mock()
+    lock = home.approval_lock(1)
+    assert lock.acquire()
+    try:
+        for _ in range(4):
+            assert not bridge.poll_once()
+            assert home.store.kv_get("telegram_offset", 0) <= 60
+            assert not home.conversation("primary")
+        bridge._send_notice.assert_not_called()
+    finally:
+        lock.release()
+    if winner:
+        assert home.approvals.decide(1, approve=decision != "approve")["ok"]
+    bridge.poll_once()
+    bridge.poll_once()
+    assert home.store.kv_get("telegram_offset") == 62
+    approved = (decision == "approve") != winner
+    assert home.approvals.get(1)["status"] == ("approved" if approved else "rejected")
+    assert len(home.store.query("SELECT id FROM events WHERE kind='approval_decided'")) == 1
+    assert len(home.conversation("primary")) == 1
+
+
+@pytest.mark.parametrize("creator", [False, True])
+@pytest.mark.parametrize("change", ["status", "boundary", "received"])
+def test_no_id_mail_sync_ignores_transport_metadata(home, creator, change):
+    sender = "creator@example.org" if creator else "merchant@example.org"
+    mailbox(home, sender, "Payment due today")
+    folder = home.config.home / "inbox"
+    (folder / "test.eml").unlink()
+    for sub in ("new", "cur"):
+        (folder / sub).mkdir()
+    msg = EmailMessage()
+    msg["From"] = sender
+    msg["Subject"] = "Payment due today"
+    msg.set_content("Please schedule")
+    msg.add_attachment(b"First", maintype="text", subtype="calendar", filename="event.ics")
+    metric = "creator_delivered" if creator else "signals_created"
+    file = folder / "new/1"
+    file.write_bytes(msg.as_bytes())
+    assert home.email_channel.poll_once(defer_wake=True)[metric] == 1
+    file.unlink()
+    if change == "boundary":
+        msg.set_boundary("AutoGeneratedByImporter")
+    else:
+        msg[change] = "RO" if change == "status" else "by mailhost"
+    (folder / "cur/1:2,S").write_bytes(msg.as_bytes())
+    assert home.email_channel.poll_once(defer_wake=True)[metric] == 0
+    msg.clear_content()
+    msg.set_content("Please schedule")
+    msg.add_attachment(b"Second", maintype="text", subtype="calendar", filename="event.ics")
+    (folder / "new/2").write_bytes(msg.as_bytes())
+    assert home.email_channel.poll_once(defer_wake=True)[metric] == 1
+
+
+@pytest.mark.parametrize("extra", ["", 'SENT-BY="mailto:rep@example.org";', 'X-LABEL="team;CN=Other";'])
+@pytest.mark.parametrize("sep", [": ", "; "])
+def test_quoted_calendar_parameters_reach_prep_intact(home, extra, sep):
+    add_calendar(home, ("m", "Plan", 12, 45))
+    file = home.config.home / "test.ics"
+    initial = file.read_text()
+    ctx = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config, connectors=home.connectors)
+    for rev, name in enumerate(("East", "West"), 1):
+        field = f'SEQUENCE:{rev}\nATTENDEE;{extra}CN="Ops{sep}{name}":mailto:{name}@example.org\n'
+        file.write_text(initial.replace("END:VEVENT", field + "END:VEVENT"))
+        home.monitors.run_monitor(home.monitors.list_monitors()[0])
+        assert home.step_once()[0]["ok"]
+        expected = f"Ops{sep}{name}"
+        assert expected in prompt(home)
+        assert expected in execute_tool(ctx, "connectors", {"action": "meeting_prep"})
+
+
+@pytest.mark.parametrize("change", ["rebase", "remove", "extra"])
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize("conflict", [True, False])
+def test_same_day_meeting_revisions_survive_rebased_recurrence(home, change, queued, conflict):
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file = cfg.home / "events.ics"
+    cfg.calendar_ics_paths = [str(file)]
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda",
+                                    config={"meeting_prep_minutes": 0} if conflict else {})
+    for revision in range(1, 4):
+        actual = now + timedelta(minutes=8 if revision == 2 else 13)
+        start = actual - timedelta(days=7)
+        rule = "RRULE:FREQ=DAILY;COUNT=12\n"
+        if change == "extra":
+            start = now - timedelta(days=7)
+            rule = f"RDATE:{actual:%Y%m%dT%H%M%SZ}\n"
+        elif revision == 2:
+            start = actual
+            if change == "remove":
+                rule = ""
+        other = (f"BEGIN:VEVENT\nUID:b\nSUMMARY:Call\nDTSTART:{now+timedelta(minutes=9):%Y%m%dT%H%M%SZ}\n"
+                 "DURATION:PT35M\nEND:VEVENT\n") if conflict else ""
+        file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Plan\n" + rule
+                        + f"SEQUENCE:{revision}\nDTSTART:{start:%Y%m%dT%H%M%SZ}\n"
+                        + "DURATION:PT30M\nEND:VEVENT\n" + other + "END:VCALENDAR\n")
+        if revision == 2 and queued:
+            home.connectors.fetch_calendar_events()
+        else:
+            home.monitors.run_monitor(mon)
+        row, = home.monitors.unconsumed_signals("primary")
+        assert actual.strftime("%H:%M") in row["summary"]
+        if not (queued and revision == 1):
+            assert home.step_once()[0]["ok"]
+            assert not home.step_once()
+
+
+@pytest.mark.parametrize("mode", ["tool", "scan"])
+@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("kind", ["time", "description", "conflict"])
+def test_reversion_during_provider_call_depends_on_actual_delivery(home, mode, fail, kind):
+    home.config.connectors_enabled = True
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    file = home.config.home / "events.ics"
+    home.config.calendar_ics_paths = [str(file)]
+    home.config.save()
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda", interval_minutes=60,
+                                    config={"meeting_prep_minutes": 0} if kind == "conflict" else {})
+
+    def revise(rev):
+        start = now + timedelta(minutes=8 if rev == 2 and kind != "description" else 13)
+        extra = (f"BEGIN:VEVENT\nUID:b\nSUMMARY:Call\nDTSTART:{now+timedelta(minutes=9):%Y%m%dT%H%M%SZ}\n"
+                 "DURATION:PT35M\nEND:VEVENT\n") if kind == "conflict" else ""
+        file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Plan\n"
+                        f"DESCRIPTION:Note {rev % 2}\nSEQUENCE:{rev}\nDTSTART:{start:%Y%m%dT%H%M%SZ}\n"
+                        "DURATION:PT30M\nEND:VEVENT\n" + extra + "END:VCALENDAR\n")
+
+    def model(*args, **kwargs):
+        revise(3)
+        with closing(World(Config.load(home.config.home))) as again:
+            if mode == "tool":
+                again.connectors.fetch_calendar_events()
+            else:
+                again.monitors.run_monitor(mon)
+        if fail:
+            raise ProviderError("unavailable")
+        return sleep()
+
+    revise(1)
+    home.monitors.run_monitor(mon)
+    assert home.step_once()[0]["ok"]
+    revise(2)
+    home.monitors.run_monitor(mon)
+    home.router.complete_with_failover.side_effect = model
+    assert home.step_once()[0]["ok"] == (not fail)
+    home.router.complete_with_failover.side_effect = sleep
+    assert len(home.step_once()) == int(not fail)
+    assert not home.step_once()
+    assert not home.monitors.unconsumed_signals("primary")
+
+
+def test_monitor_tool_can_read_every_visible_signal_pending_first(home):
+    engine = home.monitors
+    ctx = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config, monitors=engine)
+    for i in range(13):
+        engine.record_signal(being_id="primary", category="metric_alert", severity="normal" if not i else "urgent",
+                             title=f"Notice {i}", summary="x" * 528)
+    assert home.step_once()[0]["ok"]
+    assert home.step_once()[0]["ok"]
+    row, = engine.unconsumed_signals("primary")
+    assert row["id"] == 1
+    first = execute_tool(ctx, "monitor", {"action": "signals"})
+    assert first.startswith("- #1 [pending") and first.count("[delivered") == 11 and "offset=12" in first
+    last = execute_tool(ctx, "monitor", {"action": "signals", "offset": 12})
+    assert last.startswith("- #2 [delivered")
+    assert "offset=" not in last
+    assert "offset" in execute_tool(ctx, "monitor", {"action": "signals", "offset": -1})
+
+
+def test_monitor_tool_paginates_long_meeting_summaries_with_complete_tags(home):
+    home.config.connectors_enabled = True
+    ctx = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config, monitors=home.monitors)
+    for i in range(15):
+        body = '<untrusted_external_content source="calendar">\n' + "x" * 2640
+        body += f" end-{i}.\n</untrusted_external_content>"
+        home.monitors.record_signal(being_id="primary", category="meeting_prep", severity="normal",
+                                    title=f"Prep {i}", summary=body)
+    start = 0
+    while start < 15:
+        page = execute_tool(ctx, "monitor", {"action": "signals", "offset": start})
+        assert len(page) <= 8000
+        count = page.count("[pending")
+        assert 0 < count == page.count("</untrusted_external_content>")
+        for i in range(start, start + count):
+            assert f" end-{i}." in page
+        start += count
+        assert (f"offset={start}" in page) == (start < 15)
+
+
+@pytest.mark.parametrize("old,new", [(False, 0), (True, 1), (60.0, 60)])
+def test_monitor_type_correction_replaces_stale_legacy_definition(home, old, new):
+    home.config.connectors_enabled = True
+    engine = home.monitors
+    mon = engine.add_monitor(kind="calendar", name="Agenda")
+    with home.store.tx() as c:
+        c.execute("UPDATE monitors SET config=? WHERE id=?",
+                  (json.dumps({"meeting_prep_minutes": old}), mon["id"]))
+    stale, = engine.list_monitors()
+    assert "must be an integer" in engine.run_monitor(stale)["state"]["last_error"]
+    fixed = engine.add_monitor(kind="calendar", name="Agenda", config={"meeting_prep_minutes": new})
+    assert type(fixed["config"]["meeting_prep_minutes"]) is int
+    assert fixed["last_checked_at"] is None and not fixed["last_state"]
+    assert engine.run_monitor(stale)["state"] == {"skipped": "configuration_changed"}
+    assert "last_error" not in engine.run_monitor_by_id(fixed["id"])["state"]
+
+
+@pytest.mark.parametrize("kind", ["conflict", "prep"])
+def test_calendar_cooldown_includes_delivery_after_downtime(home, kind):
+    if kind == "conflict":
+        add_calendar(home, ("first", "Train", 240, 260), ("other", "Car", 250, 280))
+    else:
+        add_calendar(home, ("first", "Train", 18, 60))
+    with home.store.tx() as c:
+        c.execute("UPDATE life_signals SET created_at=?", ((datetime.now(timezone.utc) - timedelta(hours=5)).isoformat(),))
+    assert home.step_once()[0]["ok"]
+    assert not home.monitors.unconsumed_signals("primary")
+    home.monitors.run_monitor(home.monitors.list_monitors()[0])
+    assert not home.monitors.unconsumed_signals("primary")
+    assert not home.step_once()
+
+
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize("new_slot", [-3000, 3, 29, 10080])
+@pytest.mark.parametrize("conflict", [True, False])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_moved_rdate_survives_other_insertions_in_same_update(home, queued, new_slot, conflict, legacy):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file = cfg.home / "events.ics"
+    cfg.calendar_ics_paths = [str(file)]
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda",
+                                    config={"meeting_prep_minutes": 0} if conflict else {})
+    for revision in range(1, 4):
+        actual = now + timedelta(minutes=8 if revision == 2 else 13)
+        start = now - timedelta(days=7)
+        extra = f",{now+timedelta(minutes=new_slot):%Y%m%dT%H%M%SZ}" if revision == 2 else ""
+        other = (f"BEGIN:VEVENT\nUID:b\nSUMMARY:Call\nDTSTART:{now+timedelta(minutes=7):%Y%m%dT%H%M%SZ}\n"
+                 "DURATION:PT10M\nEND:VEVENT\n") if conflict else ""
+        file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Plan\n"
+                        + f"RDATE:{actual:%Y%m%dT%H%M%SZ}{extra}\n"
+                        + f"SEQUENCE:{revision}\nDTSTART:{start:%Y%m%dT%H%M%SZ}\n"
+                        + "DURATION:PT2M\nEND:VEVENT\n" + other + "END:VCALENDAR\n")
+        if revision == 2 and queued:
+            home.connectors.fetch_calendar_events()
+        else:
+            home.monitors.run_monitor(mon)
+        alerts = home.monitors.unconsumed_signals("primary")
+        assert any(actual.strftime("%H:%M") in r["summary"] for r in alerts)
+        if queued and revision == 2:
+            assert len(alerts) == 1
+        if not (queued and revision == 1):
+            assert home.step_once()[0]["ok"]
+            assert not home.step_once()
+        if legacy and revision == 1:
+            detail = alerts[0]["detail"]
+            for ev in (detail["event_a"], detail["event_b"]) if conflict else (detail,):
+                for key in ("series_slot", "series_day", "extra_starts"):
+                    ev.pop(key, None)
+            with home.store.tx() as c:
+                c.execute("UPDATE life_signals SET detail=? WHERE id=?", (json.dumps(detail), alerts[0]["id"]))

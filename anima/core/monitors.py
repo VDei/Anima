@@ -36,6 +36,7 @@ from ..tools.connectors import (
     _is_public_url,
     _revision_key,
     detect_calendar_conflicts,
+    meeting_title,
     upcoming_meeting_prep,
     wrap_untrusted_external,
 )
@@ -75,6 +76,17 @@ def _metric_thresholds(cfg: dict[str, Any], *, saved: bool = False) -> tuple[flo
             raise ValueError(f"Monitor {key} must be a non-negative finite number.")
         return float(value)
     return threshold("disk_pct_warn", 90), threshold("mem_pct_warn", 90), threshold("load_warn", 0)
+
+
+def _same_config(left: Any, right: Any) -> bool:
+    # Python equates False with 0 and 60.0 with 60. Their validation and
+    # behavior as monitor settings differ, while JSON key order never matters.
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+def _same_monitor(current: dict[str, Any], requested: dict[str, Any]) -> bool:
+    return (all(current[k] == requested[k] for k in ("being_id", "name", "kind", "enabled"))
+            and _same_config(current["config"], requested["config"]))
 
 
 def _calendar_windows(cfg: dict[str, Any], *, saved: bool = False) -> tuple[int, int, int]:
@@ -186,6 +198,7 @@ class MonitorEngine:
         cfg = self.world.config
         if not cfg.connectors_enabled:
             return
+        self._upgrade_calendar_keys(being_id)
         rows = self.store.query(
             "SELECT id, category, summary, detail FROM life_signals WHERE being_id=? AND consumed_at IS NULL "
             "AND (category='briefing' OR dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%')",
@@ -449,8 +462,7 @@ class MonitorEngine:
                     # The cooldown can expire while a resident is still asleep.
                     # Keep one pending reminder for a given occurrence and priority.
                     "SELECT id FROM life_signals WHERE being_id = ? AND dedup_key = ? "
-                    "AND (created_at >= ? OR (? AND consumed_at IS NULL) "
-                    "OR (category='life_checkin' AND consumed_at >= ?)) LIMIT 1",
+                    "AND (created_at >= ? OR (? AND (consumed_at IS NULL OR consumed_at >= ?))) LIMIT 1",
                     (being_id, dedup_key[:160], cutoff, category in ("meeting_prep", "calendar_conflict", "life_checkin"),
                      cutoff),
                 )
@@ -464,7 +476,7 @@ class MonitorEngine:
                     str(category or "info")[:40],
                     sev,
                     clean_title,
-                    str(summary or "")[:2000],
+                    str(summary or "")[:2800 if category == "meeting_prep" else 2000],
                     json.dumps(detail or {}, ensure_ascii=False),
                     str(dedup_key or "")[:160],
                     now,
@@ -528,24 +540,31 @@ class MonitorEngine:
                 r["detail"] = {}
         return rows
 
-    def model_signals(self, being_id: str, *, limit: int = 12) -> list[dict[str, Any]]:
-        """The creator's activity history also contains withdrawn, never delivered records."""
+    def model_signals(self, being_id: str, *, limit: int = 12, offset: int = 0) -> list[dict[str, Any]]:
+        """Show pending signals before history, paginating after visibility checks."""
         visible = []
-        before = 2**63 - 1
+        # Withdrawn signals have a timestamp but no receiving episode.
+        scanned = 0
         while len(visible) < limit:
             rows = self.store.query(
-                "SELECT * FROM life_signals WHERE being_id=? AND id<? AND (consumed_at IS NULL OR episode_id IS NOT NULL) "
-                "ORDER BY id DESC LIMIT ?", (being_id, before, limit),
+                "SELECT * FROM life_signals WHERE being_id=? AND (consumed_at IS NULL OR episode_id IS NOT NULL) "
+                "ORDER BY CASE WHEN consumed_at IS NOT NULL THEN 3 WHEN severity='urgent' THEN 0 "
+                "WHEN severity='normal' THEN 1 ELSE 2 END, CASE WHEN consumed_at IS NULL THEN id ELSE -id END "
+                "LIMIT ? OFFSET ?", (being_id, max(32, limit), scanned),
             )
             if not rows:
                 break
-            before = rows[-1]["id"]
+            scanned += len(rows)
             for signal in rows:
                 signal["detail"] = json.loads(signal["detail"] or "{}")
-                if self._model_visible(being_id, signal):
-                    visible.append(signal)
-                    if len(visible) == limit:
-                        break
+                if not self._model_visible(being_id, signal):
+                    continue
+                if offset:
+                    offset -= 1
+                    continue
+                visible.append(signal)
+                if len(visible) == limit:
+                    break
         return visible
 
     def _model_visible(self, being_id: str, signal: dict[str, Any]) -> bool:
@@ -574,6 +593,8 @@ class MonitorEngine:
                 f"UPDATE life_signals SET consumed_at = ?, episode_id = ? WHERE id IN ({placeholders}) AND consumed_at IS NULL",
                 (now, int(episode_id), *signal_ids),
             )
+            for row in self.store.query("SELECT DISTINCT being_id FROM life_signals WHERE episode_id=?", (episode_id,)):
+                self.acknowledge_calendar(row["being_id"], episode_id)
 
     def prune_old_signals(self, *, ttl_days: int = 30) -> int:
         """Delete consumed life_signals older than `ttl_days` to keep SQLite bounded."""
@@ -656,7 +677,7 @@ class MonitorEngine:
                                  (being_id, clean_name)).fetchone()
             encoded = json.dumps(cfg_obj, ensure_ascii=False)
             if previous:
-                if previous["kind"] == k and self._decode_monitor(previous)["config"] == cfg_obj:
+                if previous["kind"] == k and _same_config(self._decode_monitor(previous)["config"], cfg_obj):
                     encoded = previous["config"]  # Object key order is immaterial.
                 else:
                     self._retire_monitor_receipts(previous)
@@ -734,7 +755,7 @@ class MonitorEngine:
         with self.store.tx():
             raw = self.store.query_one("SELECT * FROM monitors WHERE id=?", (mid,))
             current = self._decode_monitor(raw) if raw else None
-            if not current or any(current[k] != monitor[k] for k in ("being_id", "name", "kind", "config", "enabled")):
+            if not current or not _same_monitor(current, monitor):
                 return {"monitor_id": mid, "name": monitor["name"], "kind": kind, "signals": [],
                         "state": {"skipped": "configuration_changed"}}
             self.store.kv_set(scan_key, generation)
@@ -755,7 +776,7 @@ class MonitorEngine:
             if not row:
                 return False
             current = self._decode_monitor(row)
-            return all(current[k] == monitor[k] for k in ("being_id", "name", "kind", "config", "enabled"))
+            return _same_monitor(current, monitor)
 
         try:
             self.world.config.refresh()
@@ -1076,6 +1097,9 @@ class MonitorEngine:
         )
         stale = []
         calendar = None
+        deferred_key = f"deferred_scan:{being_id}"
+        deferred = self.store.kv_get(deferred_key, {})
+        restored = False
         for row in pending:
             detail = json.loads(row["detail"])
             retained = ()
@@ -1093,8 +1117,8 @@ class MonitorEngine:
                 if len(replacement) > 1900:
                     replacement = replacement[:1880].rstrip() + "\n… (truncated)"
                 source_ids = self.world.connectors.calendar_source_ids()
-                deferred = row["episode_id"] and str(row["id"]) in self.store.kv_get(f"deferred_scan:{being_id}", {})
-                if deferred or row["summary"] != replacement or detail.get("calendar_sources") != source_ids:
+                reserved = row["episode_id"] and str(row["id"]) in deferred
+                if reserved or row["summary"] != replacement or detail.get("calendar_sources") != source_ids:
                     row["replacement"] = replacement
                     row["calendar_detail"] = dict(calendar_sources=source_ids, calendar_events=len(calendar["events"]),
                                                   calendar_conflicts=len(calendar["conflicts"]), without_calendar=base)
@@ -1126,12 +1150,18 @@ class MonitorEngine:
             # A revision-only edit preserves the alert and its wake. Carry
             # the observed rank forward even when just one half of a conflict
             # is visible, so an older EXDATE cannot withdraw it on a later outage.
+            if (retained and str(row["id"]) in deferred
+                    and all(conflict_slot(ev) in active for ev in retained)):
+                # The calendar returned to the version in the live prompt.
+                # On failure the original reservation should be retried.
+                del deferred[str(row["id"])]
+                restored = True
             updated = False
             for event in retained:
                 observed_event = active.get(conflict_slot(event))
                 if observed_event is None:
                     continue
-                for key in ("sequence", "revision_time", "recurrence_id", "range_start"):
+                for key in ("sequence", "revision_time", "recurrence_id", "range_start", "series_slot", "series_day", "extra_starts"):
                     if observed_event.get(key) != event.get(key):
                         event[key] = observed_event.get(key)
                         updated = True
@@ -1139,6 +1169,8 @@ class MonitorEngine:
                 with self.store.tx() as c:
                     c.execute("UPDATE life_signals SET detail=? WHERE id=? AND consumed_at IS NULL",
                               (json.dumps(detail, ensure_ascii=False), row["id"]))
+        if restored:
+            self.store.kv_set(deferred_key, deferred)
         self._withdraw_alerts(being_id, stale)
         return stale
 
@@ -1196,6 +1228,53 @@ class MonitorEngine:
                     overlaps = [dict(conf) for conf in conflicts if pair(conf) in pairs]
                     self._calendar_signals(bid, overlaps, refresh, -1, 0, lambda: True)
 
+    @staticmethod
+    def _same_occurrence(before, after):
+        if not before.get("uid"):
+            return not after.get("uid") and (before["title"], before["start"]) == (after["title"], after["start"])
+        if before["uid"] != after.get("uid"):
+            return False
+        # Detached changes and reversions retain the original recurrence ID.
+        if before.get("recurrence_id") or after.get("recurrence_id"):
+            return (before.get("recurrence_id") or before["start"]) == (after.get("recurrence_id") or after["start"])
+        if before["start"] == after["start"]:
+            return True
+        # Legacy receipts have only the UID and original time. For an
+        # explicit date, still require the nearest replacement below.
+        current = after.get("series_slot") or "day:0"
+        previous = before.get("series_slot", current) or "day:0"
+        if previous.startswith("date:") or current.startswith("date:"):
+            if not (previous.startswith("date:") and current.startswith("date:")):
+                return False
+            # RDATE has no stable ID for an individual edit. Keep all
+            # unchanged timestamps, then match the nearest unmatched
+            # starts in both directions. An unrelated insertion must not
+            # take the place of the moved alert.
+            old = int(datetime.fromisoformat(before["start"]).timestamp())
+            new = int(datetime.fromisoformat(after["start"]).timestamp())
+            first = set(before.get("extra_starts") or [old])
+            second = set(after.get("extra_starts") or [new])
+            if old in second or new in first:
+                return False
+
+            def nearest(choices, target):
+                return min(choices, key=lambda dt: (abs(dt - target), dt), default=None)
+
+            return nearest(first - second, new) == old and nearest(second - first, old) == new
+        # A series may be rebased to today or converted to a standalone
+        # meeting. Daily/weekly rules generate at most one start per local
+        # day. Also recognize a nearby edit that crossed local midnight.
+        if previous == current or (before.get("series_day") and before["series_day"] == after.get("series_day")):
+            return True
+        return abs(datetime.fromisoformat(before["start"]) - datetime.fromisoformat(after["start"])) < timedelta(hours=12)
+
+    @classmethod
+    def _same_conflict(cls, before, after):
+        a, b = before["event_a"], before["event_b"]
+        x, y = after["event_a"], after["event_b"]
+        same = cls._same_occurrence
+        return (same(a, x) and same(b, y)) or (same(a, y) and same(b, x))
+
     def _refresh_calendar_moves(
         self, bid, now, stale, upcoming, conflicts, occurrence, pair, selected, selected_pairs,
     ) -> None:
@@ -1211,22 +1290,8 @@ class MonitorEngine:
         if not windows:
             return
 
-        def moved(before, after):
-            if not before.get("uid") or before["uid"] != after.get("uid"):
-                return False
-            if before.get("recurrence_id") or after.get("recurrence_id"):
-                # Detached moves keep the original slot, including reversion
-                # from an exception to its original generated occurrence.
-                return (before.get("recurrence_id") or before["start"]) == (after.get("recurrence_id") or after["start"])
-            return True
-
-        def matches(old, new):
-            return occurrence(old) == occurrence(new) or moved(old, new)
-
-        def same_pair(before, after):
-            a, b = before["event_a"], before["event_b"]
-            x, y = after["event_a"], after["event_b"]
-            return (matches(a, x) and matches(b, y)) or (matches(a, y) and matches(b, x))
+        moved = self._same_occurrence
+        same_pair = self._same_conflict
 
         old = [json.loads(row["detail"]) for row in stale if row["category"] == "meeting_prep"]
         old_pairs = [json.loads(row["detail"]) for row in stale if row["category"] == "calendar_conflict"]
@@ -1294,16 +1359,15 @@ class MonitorEngine:
                 return
             # The live prompt is immutable. Checkpoint scan changes in the
             # same transaction as the scan, without changing its ownership.
+            # The full meeting version is part of the key. Retain the live
+            # reservation until we know if it was delivered.
             key = f"deferred_scan:{being_id}"
-            with self.store.tx() as c:
+            with self.store.tx():
                 changes = self.store.kv_get(key, {})
                 for row in stale:
                     if row["episode_id"] is None:
                         continue
                     changes[str(row["id"])] = {k: row[k] for k in ("episode_id", "replacement", "calendar_detail") if k in row}
-                    if "replacement" not in row:
-                        # Allow a revised alert with the same deduplication key.
-                        c.execute("UPDATE life_signals SET dedup_key='' WHERE id=?", (row["id"],))
                 self.store.kv_set(key, changes)
         self._dismiss_pending(stale)
 
@@ -1316,16 +1380,36 @@ class MonitorEngine:
     @staticmethod
     def _prep_key(ev: dict[str, Any], severity: str) -> str:
         # A long UID or a common title prefix must not collapse distinct meetings.
-        identity = (severity, ev.get("uid", ""), ev["start"], ev["title"])
-        return "cal_prep:" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        identity = (severity, ev.get("uid", ""), ev["start"], ev["title"], ev.get("end"),
+                    ev.get("location", ""), ev.get("attendees", []), ev.get("description", ""))
+        return "cal_prep:v2-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+    def _event_time(self, iso_str: str) -> str:
+        dt = _parse_iso(iso_str)
+        if not dt:
+            return iso_str[:16]
+        loc = dt.astimezone(self.world.config.get_timezone())
+        return f"{loc.strftime('%Y-%m-%d %H:%M')} {loc.tzname() or 'UTC'}"
+
+    def _meeting_summary(self, ev: dict[str, Any]) -> str:
+        att_str = f"\nAttendees: {', '.join(ev['attendees'])}" if ev.get("attendees") else ""
+        loc_str = f"\nLocation: {ev['location']}" if ev.get("location") else ""
+        desc_str = f"\nNotes: {ev['description']}" if ev.get("description") else ""
+        return wrap_untrusted_external(
+            "calendar",
+            f"Event: {meeting_title(ev['title'])}\nStarts at {self._event_time(ev['start'])}. Ends at {self._event_time(ev['end'])}."
+            f"{loc_str}{att_str}{desc_str}",
+        )
 
     def _upgrade_calendar_keys(self, being_id: str) -> None:
-        # Legacy human-readable keys had a second colon, new hashes do not.
-        # Keep both pending and consumed receipts and their original timestamp.
+        # Earlier meeting hashes omitted notes, attendees and location.
+        # Retain the delivery timestamp and rebuild truncated pending notes.
         rows = self.store.query(
-            "SELECT id, detail, dedup_key, severity, category FROM life_signals WHERE being_id=? AND "
+            "SELECT id, detail, dedup_key, severity, category, consumed_at, episode_id FROM life_signals "
+            "WHERE being_id=? AND "
             "((category='calendar_conflict' AND dedup_key LIKE 'cal_conflict:%:%') OR "
-            "(category='meeting_prep' AND dedup_key LIKE 'cal_prep:%:%'))", (being_id,),
+            "(category='meeting_prep' AND dedup_key LIKE 'cal_prep:%' AND dedup_key NOT LIKE 'cal_prep:v2-%'))",
+            (being_id,),
         )
         if rows:
             with self.store.tx() as c:
@@ -1333,6 +1417,11 @@ class MonitorEngine:
                     detail = json.loads(row["detail"])
                     key = (self._conflict_key(detail) if row["category"] == "calendar_conflict"
                            else self._prep_key(detail, row["severity"]))
+                    if (row["category"] == "meeting_prep" and row["consumed_at"] is None
+                            and row["episode_id"] is None and detail.get("end")):
+                        c.execute("UPDATE life_signals SET summary=? WHERE id=? AND dedup_key=? "
+                                  "AND consumed_at IS NULL AND episode_id IS NULL",
+                                  (self._meeting_summary(detail), row["id"], row["dedup_key"]))
                     c.execute("UPDATE life_signals SET dedup_key=? WHERE id=? AND dedup_key=?",
                               (key, row["id"], row["dedup_key"]))
 
@@ -1383,19 +1472,63 @@ class MonitorEngine:
             }
         return [], {"warnings": ["Calendar changed during both scans. Check again."]}
 
+    def acknowledge_calendar(self, being_id: str, episode_id: int) -> None:
+        """Only delivered revisions supersede earlier cooldowns.
+
+        Run inside the first response checkpoint. An intermediate change
+        withdrawn while the resident slept must not trigger another wake.
+        """
+        delivered = self.store.query(
+            "SELECT category, detail FROM life_signals WHERE being_id=? AND episode_id=? AND consumed_at IS NOT NULL "
+            "AND (dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%')",
+            (being_id, episode_id),
+        )
+        if not delivered:
+            return
+        if self.store.kv_get(f"deferred_scan:{being_id}"):
+            # A change made during the model call may have been suppressed
+            # by the previous delivery's cooldown. Repeat the check on the
+            # next heartbeat, even if a concurrent scan is just finishing.
+            with self.store.tx() as c:
+                self.store.kv_set(f"calendar_scan:{being_id}", uuid.uuid4().hex)
+                c.execute("UPDATE monitors SET last_checked_at=NULL WHERE being_id=? AND kind='calendar' AND enabled=1",
+                          (being_id,))
+
+        def pair_key(conflict):
+            return tuple(sorted(conflict[key].get("uid", "") for key in ("event_a", "event_b")))
+
+        meetings = {}
+        pairs = {}
+        for row in delivered:
+            data = json.loads(row["detail"])
+            if row["category"] == "meeting_prep":
+                meetings.setdefault(data.get("uid", ""), []).append(data)
+            else:
+                pairs.setdefault(pair_key(data), []).append(data)
+        receipts = self.store.query(
+            "SELECT id, category, detail FROM life_signals WHERE being_id=? AND consumed_at IS NOT NULL "
+            "AND episode_id != ? AND (dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%')",
+            (being_id, episode_id),
+        )
+        obsolete = []
+        for receipt in receipts:
+            old = json.loads(receipt["detail"])
+            if receipt["category"] == "meeting_prep":
+                versions = [ev for ev in meetings.get(old.get("uid", ""), ()) if self._same_occurrence(old, ev)]
+                changed = versions and all(self._prep_key(ev, "") != self._prep_key(old, "") for ev in versions)
+            else:
+                versions = [c for c in pairs.get(pair_key(old), ()) if self._same_conflict(old, c)]
+                changed = versions and all(self._conflict_key(c) != self._conflict_key(old) for c in versions)
+            if changed:
+                obsolete.append((receipt["id"],))
+        if obsolete:
+            with self.store.tx() as c:
+                c.executemany("UPDATE life_signals SET dedup_key='cal_history:' || id WHERE id=?", obsolete)
+
     def _calendar_signals(
         self, being_id: str, conflicts: list[dict[str, Any]], upcoming: list[dict[str, Any]],
         urgent_prep_mins: int, cooldown: int, still_current: Callable[[], bool],
     ) -> list[dict[str, Any]]:
-        display_tz = self.world.config.get_timezone()
-
-        def _fmt_ev_time(iso_str: str) -> str:
-            dt = _parse_iso(iso_str)
-            if not dt:
-                return iso_str[:16]
-            loc = dt.astimezone(display_tz)
-            return f"{loc.strftime('%Y-%m-%d %H:%M')} {loc.tzname() or 'UTC'}"
-
         emitted: list[dict[str, Any]] = []
         if conflicts or upcoming:
             self._upgrade_calendar_keys(being_id)
@@ -1411,8 +1544,8 @@ class MonitorEngine:
                 title=f"Calendar conflict ({conf['overlap_minutes']}m overlap)",
                 summary=wrap_untrusted_external(
                     "calendar",
-                    f"'{a['title']}' ({_fmt_ev_time(a['start'])}) overlaps with "
-                    f"'{b['title']}' ({_fmt_ev_time(b['start'])}) by {conf['overlap_minutes']} minutes.",
+                    f"'{a['title']}' ({self._event_time(a['start'])}) overlaps with "
+                    f"'{b['title']}' ({self._event_time(b['start'])}) by {conf['overlap_minutes']} minutes.",
                 ),
                 detail=conf,
                 dedup_key=dkey,
@@ -1425,38 +1558,19 @@ class MonitorEngine:
             urgent = ev.pop("_retain_urgent", False) or int(ev["minutes_until"]) <= urgent_prep_mins
             sev = "urgent" if urgent else "normal"
             dkey = self._prep_key(ev, sev)
-            # A room, time or instruction change is a correction, even if a
-            # previous version has already reached the resident. Keep its
-            # history but retire its cooldown so reversions work as well.
-            for receipt in self.store.query(
-                "SELECT id, detail FROM life_signals WHERE being_id=? AND dedup_key IN (?, ?) "
-                "AND consumed_at IS NOT NULL AND episode_id IS NOT NULL",
-                (being_id, self._prep_key(ev, "urgent"), self._prep_key(ev, "normal")),
-            ):
-                old = json.loads(receipt["detail"])
-                if any(key in old and old[key] != ev.get(key) for key in ("end", "location", "attendees", "description")):
-                    with self.store.tx() as c:
-                        c.execute("UPDATE life_signals SET dedup_key='cal_history:' || id WHERE id=?", (receipt["id"],))
             if sev == "normal" and self.store.query_one(
                 "SELECT 1 FROM life_signals WHERE being_id=? AND dedup_key=? LIMIT 1",
                 (being_id, self._prep_key(ev, "urgent")),
             ):
                 continue
             ev["calendar_sources"] = ev.pop("_sources", [])
-            att_str = f"\nAttendees: {', '.join(ev['attendees'][:6])}" if ev.get("attendees") else ""
-            loc_str = f"\nLocation: {ev['location']}" if ev.get("location") else ""
-            desc_str = f"\nNotes: {ev['description'][:260]}" if ev.get("description") else ""
             sig = self.record_signal(
                 still_current=still_current,
                 being_id=being_id,
                 category="meeting_prep",
                 severity=sev,
                 title="Meeting preparation",
-                summary=wrap_untrusted_external(
-                    "calendar",
-                    f"Event: {ev['title']}\nStarts at {_fmt_ev_time(ev['start'])}. Ends at {_fmt_ev_time(ev['end'])}."
-                    f"{loc_str}{att_str}{desc_str}",
-                ),
+                summary=self._meeting_summary(ev),
                 detail=ev,
                 dedup_key=dkey,
                 cooldown_minutes=max(cooldown, 90),

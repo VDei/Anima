@@ -107,7 +107,7 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
 
     # MIME walks descend into attached letters. Keep each forwarded message
     # intact, without treating its text or files as part of the cover letter.
-    def read_part(part) -> tuple[str, bool]:
+    def read_part(part) -> tuple[str, bool, str]:
         nonlocal oversized, excess
         disp = str(part.get_content_disposition() or "").lower()
         ctype = str(part.get_content_type() or "application/octet-stream").lower()
@@ -148,14 +148,17 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
                 # Only alternatives are duplicate representations. A mixed
                 # container can include a correction in a different format.
                 parts = [read_part(child) for child in part.get_payload()]
-                bodies = [(text, plain) for text, plain in parts if text.strip()]
+                bodies = [entry for entry in parts if entry[0].strip()]
                 if ctype == "multipart/alternative":
-                    return next((entry for entry in bodies if entry[1]), bodies[0] if bodies else ("", False))
-                return "\n".join(text for text, _ in bodies), any(plain for _, plain in bodies)
+                    return next((entry for entry in bodies if entry[1]), bodies[0] if bodies else ("", False, ""))
+                # Historical receipts used LF *between* parts even in
+                # SMTP messages whose individual parts used CRLF.
+                return ("\n".join(entry[0] for entry in bodies), any(entry[1] for entry in bodies),
+                        "\n".join(entry[2] for entry in bodies))
         else:
             payload = part.get_payload(decode=True)
             if payload is None:
-                return "", False
+                return "", False, ""
         if attached:
             if len(payload) > MAX_DOC_BYTES:
                 oversized += 1
@@ -166,17 +169,22 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
                     "filename": sanitize_filename(_decode_header_str(fname) or "attachment"),
                     "mime_type": ctype,
                     "bytes": payload,
+                    "transport_text": (ctype.startswith("text/") and
+                                       str(part.get("Content-Transfer-Encoding") or "7bit").strip().lower()
+                                       in ("7bit", "8bit", "quoted-printable")),
                 })
-            return "", False
+            return "", False, ""
         charset = part.get_content_charset() or "utf-8"
-        if ctype == "text/plain":
-            return _decode_text(payload, charset), True
+        if ctype not in ("text/plain", "text/html"):
+            return "", False, ""
+        text = _decode_text(payload, charset)
         if ctype == "text/html":
-            stripped = _HTML_TAG_RE.sub(" ", _decode_text(payload, charset))
-            return re.sub(r"[ \t]{2,}", " ", html.unescape(stripped)), False
-        return "", False
+            text = re.sub(r"[ \t]{2,}", " ", html.unescape(_HTML_TAG_RE.sub(" ", text)))
+        encoding = str(part.get("Content-Transfer-Encoding") or "").strip().lower()
+        smtp_text = text if encoding == "base64" else text.replace("\r\n", "\n").replace("\n", "\r\n")
+        return text, ctype == "text/plain", smtp_text
 
-    body = read_part(msg)[0].strip()
+    body, _, smtp_body = read_part(msg)
 
     omissions = []
     if oversized:
@@ -192,7 +200,8 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
         "single_sender": single_sender,
         "to_raw": to_raw[:200],
         "date_raw": date_raw[:100],
-        "body": body,
+        "body": body.strip(),
+        "smtp_body": smtp_body.strip(),
         "attachments": raw_attachments,
         "omissions": omissions,
     }
@@ -648,29 +657,46 @@ class EmailChannel:
             # Compare the decoded message, not mutable transport headers or
             # random MIME boundaries. Moving the same mail from new/ to cur/
             # should not trigger another wake.
-            parts = [(a["filename"], a["mime_type"], hashlib.sha256(a["bytes"]).hexdigest())
-                     for a in parsed["attachments"]]
-            # Maildir importers can rewrite SMTP line endings. Use one
-            # canonical receipt across workers, and recognize both historical
-            # forms on upgrade. Attachment bytes remain significant.
+            # Maildir importers can rewrite line endings of unencoded
+            # text, including calendar invitations. Only normalize receipt
+            # comparisons. Preserve the file data and compare binary and
+            # base64 payloads byte for byte.
+            parts, originals, smtp_parts = [], [], []
+            for attachment in parsed["attachments"]:
+                data = attachment["bytes"]
+                lf_data = smtp_data = data
+                if attachment.get("transport_text"):
+                    lf_data = data.replace(b"\r\n", b"\n")
+                    smtp_data = lf_data.replace(b"\n", b"\r\n")
+                digests = {blob: hashlib.sha256(blob).hexdigest() for blob in {data, lf_data, smtp_data}}
+                for group, blob in ((parts, lf_data), (originals, data), (smtp_parts, smtp_data)):
+                    group.append((attachment["filename"], attachment["mime_type"], digests[blob]))
             body_lf = parsed["body"].replace("\r\n", "\n")
             ids = [msg_id]
             if parsed.get("synthetic_id"):
                 lf = raw.replace(b"\r\n", b"\n")
-                ids = ["sha256:" + hashlib.sha256(data).hexdigest()[:24]
-                       for data in (lf, lf.replace(b"\n", b"\r\n"))] + [msg_id]
+                # No stable Message-ID. Use decoded message fields, including
+                # attachment hashes, rather than mutable headers and MIME
+                # boundaries. Still recognize the old raw-message receipts.
+                ids = ["", msg_id] + ["sha256:" + hashlib.sha256(data).hexdigest()[:24]
+                                      for data in (lf, lf.replace(b"\n", b"\r\n"))]
 
-            def receipt(mid: str, text: str) -> str:
+            def receipt(mid: str, text: str, files: list) -> str:
                 identity = (source, mid, parsed["from_raw"], parsed["sender_addr"], parsed["single_sender"],
                             parsed["to_raw"], parsed["date_raw"], parsed["subject"], text,
-                            parsed["omissions"], parts)
+                            parsed["omissions"], files)
                 return self._seen_key(repr(identity))
 
-            seen_k = receipt(ids[0], body_lf)
-            variants = {body_lf, parsed["body"], body_lf.replace("\n", "\r\n")}
-            legacy = (receipt(mid, text) for mid in set(ids) for text in variants
-                      if mid != ids[0] or text != body_lf)
-            if self.world.store.kv_get(seen_k, False) or any(self.world.store.kv_get(key, False) for key in legacy):
+            seen_k = receipt(ids[0], body_lf, parts)
+            variants = {body_lf, parsed["body"], parsed.get("smtp_body", body_lf), body_lf.replace("\n", "\r\n")}
+            canonical = tuple(parts)
+            file_variants = {canonical, tuple(originals), tuple(smtp_parts)}
+            legacy = (receipt(mid, text, list(files)) for mid in set(ids) for text in variants
+                      for files in file_variants if mid != ids[0] or text != body_lf or files != canonical)
+            known = self.world.store.kv_get(seen_k, False)
+            if known or any(self.world.store.kv_get(key, False) for key in legacy):
+                if not known:
+                    self.world.store.kv_set(seen_k, True)
                 if fkey:
                     self.world.store.kv_set(fkey, True)
                 continue

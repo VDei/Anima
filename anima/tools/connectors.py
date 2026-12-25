@@ -132,14 +132,33 @@ def _unescape_ics(val: str) -> str:
     ).strip()
 
 
+def _content_line(line: str) -> tuple[str, str, str]:
+    """Split property, parameters and value only at unquoted delimiters."""
+    quoted = False
+    for i, char in enumerate(line):
+        if char == '"':
+            quoted = not quoted
+        elif not quoted and char == ":":
+            prop, _, params = line[:i].partition(";")
+            return prop.strip().upper(), params, line[i + 1:]
+    return "", "", ""
+
+
+def _parameter(params: str, name: str) -> str:
+    for match in re.finditer(r'(?:[^;"]|"[^"]*")+', params):
+        key, _, value = match[0].partition("=")
+        if key.strip().upper() == name:
+            return value.strip().strip('"')
+    return ""
+
+
 def _parse_ics_dt(raw_val: str, params: str = "", default_tz: Any = None) -> tuple[datetime | None, bool, Any]:
     """Return (aware_utc_datetime, is_all_day, event_tz), honoring TZID=... via stdlib zoneinfo."""
     v = raw_val.strip()
-    is_date = any(p.strip().upper() == "VALUE=DATE" for p in params.split(";")) or (len(v) == 8 and v.isdigit())
+    is_date = _parameter(params, "VALUE").upper() == "DATE" or (len(v) == 8 and v.isdigit())
     tz = default_tz or datetime.now().astimezone().tzinfo or timezone.utc
-    tz_m = re.search(r"TZID=([^;:]+)", params, re.IGNORECASE)
-    if tz_m:
-        tz_name = tz_m.group(1).strip().strip('"')
+    tz_name = _parameter(params, "TZID")
+    if tz_name:
         try:
             tz = ZoneInfo(tz_name)
         except (KeyError, ValueError):
@@ -295,12 +314,7 @@ def _read_components(ics_text: str, source: str, default_tz: Any, warnings: list
             continue
         if cur is None or in_valarm > 0 or ":" not in line:
             continue
-        left, val = line.split(":", 1)
-        if ";" in left:
-            prop, params = left.split(";", 1)
-        else:
-            prop, params = left, ""
-        prop = prop.strip().upper()
+        prop, params, val = _content_line(line)
         if prop in ("DTSTART", "DTEND", "RECURRENCE-ID", "EXDATE", "RDATE"):
             # Never guess local time for an unsupported explicit timezone.
             values = val.split(",") if prop in ("EXDATE", "RDATE") else [val]
@@ -332,7 +346,7 @@ def _read_components(ics_text: str, source: str, default_tz: Any, warnings: list
             original, _, _ = _parse_ics_dt(val, params, default_tz=default_tz)
             if original:
                 cur["recurrence_id"] = original
-                if re.search(r'(?:^|;)RANGE="?THISANDFUTURE"?(?:;|$)', params, re.I):
+                if _parameter(params, "RANGE").upper() == "THISANDFUTURE":
                     cur["future"] = True
             else:
                 cur["invalid_time"] = True
@@ -343,9 +357,8 @@ def _read_components(ics_text: str, source: str, default_tz: Any, warnings: list
         elif prop == "RRULE":
             cur["rrule"] = val.strip()
         elif prop == "ATTENDEE":
-            cn_m = re.search(r"CN=([^;:]+)", params, re.IGNORECASE)
             addr = re.sub(r"^mailto:", "", val.strip(), flags=re.IGNORECASE)
-            label = cn_m.group(1).strip('"') if cn_m else addr
+            label = _parameter(params, "CN") or addr
             if label:
                 cur["attendees"].append(label[:80])
         elif prop == "DTSTART":
@@ -585,11 +598,17 @@ def _expand_components(
                                                   "excluded_revision": _revision_rank(cur)[:2]})
                     elif warnings is not None:
                         warnings.append("Invalid calendar exclusion date.")
+                generated = set(starts)
+                extra_dates = set()
                 for val, params in cur.get("rdates", []):
                     extra, _, _ = _parse_ics_dt(val, params, default_tz=ev_tz)
                     if extra is not None:
-                        starts.append(extra)
-                for os_dt in sorted(set(starts) - excluded):
+                        extra_dates.add(extra)
+                # Use nearby explicit starts to match edits across insertions
+                # and removals. Bound per-event metadata even for long lists.
+                positions = {dt: i for i, dt in enumerate(sorted(extra_dates))}
+                timestamps = [int(dt.timestamp()) for dt in positions]
+                for os_dt in sorted((generated | extra_dates) - excluded):
                     if cur.get("_range_cutoff") and os_dt >= cur["_range_cutoff"]:
                         continue
                     if cur.get("_excluded_slots") and _revision_key(os_dt) in cur["_excluded_slots"]:
@@ -612,6 +631,19 @@ def _expand_components(
                             ev["range_start"] = cur["range_start"]
                         replacements.append(ev)
                     else:
+                        ev["series_day"] = os_dt.astimezone(ev_tz).date().isoformat()
+                        ev["series_slot"] = None
+                        if valid_series:
+                            # A shift of the whole rule changes UTC instants.
+                            # The local day offset identifies each generated
+                            # slot. Extra RDATEs may share a day with the rule.
+                            offset = (os_dt.astimezone(ev_tz).date() - start_dt.astimezone(ev_tz).date()).days
+                            if os_dt in generated:
+                                ev["series_slot"] = f"day:{offset}"
+                            else:
+                                ev["series_slot"] = "date:" + ev["start"]
+                                i = positions[os_dt]
+                                ev["extra_starts"] = timestamps[max(0, i - 16):i + 17]
                         events.append(ev)
                 if (valid_series and cancellations is not None and base_ev["uid"]
                         and not cur.get("recurrence_id") and base_ev["status"] != "CANCELLED"):
@@ -655,12 +687,17 @@ def detect_calendar_conflicts(
             overlap_mins = int((overlap_end - b_start).total_seconds() // 60)
             if overlap_mins > 0:
                 conflicts.append({
-                    "event_a": {k: a[k] for k in ("title", "start", "end", "uid", "recurrence_id", "range_start", "sequence", "revision_time") if k in a},
-                    "event_b": {k: b[k] for k in ("title", "start", "end", "uid", "recurrence_id", "range_start", "sequence", "revision_time") if k in b},
+                    "event_a": {k: a[k] for k in ("title", "start", "end", "uid", "recurrence_id", "range_start", "series_slot", "series_day", "extra_starts", "sequence", "revision_time") if k in a},
+                    "event_b": {k: b[k] for k in ("title", "start", "end", "uid", "recurrence_id", "range_start", "series_slot", "series_day", "extra_starts", "sequence", "revision_time") if k in b},
                     "overlap_minutes": overlap_mins,
                     "_sources": sorted({e["_source_id"] for e in (a, b) if e.get("_source_id")}),
                 })
     return conflicts
+
+
+def meeting_title(title: str) -> str:
+    """Reserve room for all parsed attendees and notes in a meeting reminder."""
+    return title if len(title) <= 600 else title[:390] + " … " + title[-200:]
 
 
 def upcoming_meeting_prep(
@@ -688,6 +725,9 @@ def upcoming_meeting_prep(
                 "minutes_until": mins_left,
                 "recurrence_id": e.get("recurrence_id"),
                 "range_start": e.get("range_start"),
+                "series_slot": e.get("series_slot"),
+                "series_day": e.get("series_day"),
+                "extra_starts": e.get("extra_starts"),
                 "sequence": e.get("sequence", 0),
                 "revision_time": e.get("revision_time", ""),
                 "_sources": [e["_source_id"]] if e.get("_source_id") else [],

@@ -196,7 +196,7 @@ class ApprovalQueue:
             return {"ok": False, "error": "Invalid approval ID."}
         lock = self.world.approval_lock(approval_id)
         if not lock.acquire():
-            return {"ok": False, "error": f"Approval #{approval_id} is already being decided."}
+            return {"ok": False, "busy": True, "error": f"Approval #{approval_id} is already being decided."}
         try:
             return self._decide_locked(approval_id, approve, decided_by, note, check_command)
         finally:

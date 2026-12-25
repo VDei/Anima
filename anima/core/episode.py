@@ -845,7 +845,6 @@ def run_episode(
                 c.execute("UPDATE messages SET read_episode_id=NULL WHERE read_episode_id=?", (episode_id,))
                 if steps == 1:
                     # The saved reply acknowledges the original live prompt.
-                    c.execute("DELETE FROM kv WHERE key=?", (f"deferred_scan:{being_id}",))
                     # Only acknowledge notes actually shown, preserving concurrent edits.
                     note = resume.pop("note", "")
                     global_note = resume.pop("global_note", "")
@@ -857,6 +856,9 @@ def run_episode(
                         "UPDATE life_signals SET consumed_at = ? WHERE being_id = ? AND episode_id = ? AND consumed_at IS NULL",
                         (utc_now(), being_id, episode_id),
                     )
+                    if monitors is not None:
+                        monitors.acknowledge_calendar(being_id, episode_id)
+                    c.execute("DELETE FROM kv WHERE key=?", (f"deferred_scan:{being_id}",))
 
                 # Save the exact opt-in before trying delivery. A failed
                 # write must not force another model call to recreate it.

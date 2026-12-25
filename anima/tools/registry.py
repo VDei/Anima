@@ -466,6 +466,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "interval_minutes": {"type": "integer", "description": "Check interval in minutes (default 15)."},
                 "cooldown_minutes": {"type": "integer", "description": "Alert dedup cooldown in minutes (default 60)."},
                 "monitor_id": {"type": "integer", "description": "Monitor ID (for remove/check_now)."},
+                "offset": {"type": "integer", "description": "Continue signals at the returned result offset."},
             },
             required=["action"],
         ),
@@ -1275,7 +1276,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 return "Invalid result offset."
             if act in ("calendar_today", "calendar_upcoming", "calendar_conflicts", "meeting_prep"):
                 if act == "meeting_prep":
-                    from .connectors import _UNTRUSTED_NOTICE, upcoming_meeting_prep
+                    from .connectors import _UNTRUSTED_NOTICE, meeting_title, upcoming_meeting_prep
 
                     w_mins = args.get("within_minutes", 120)
                     if type(w_mins) is not int or not 1 <= w_mins <= 1440:
@@ -1286,10 +1287,10 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     if not preps and not warnings:
                         return f"No upcoming meetings within the next {w_mins} minutes."
                     lines = [
-                        f"- In {p['minutes_until']}m ({ctx.connectors.local_event_time(p['start'])}): {p['title']}"
+                        f"- In {p['minutes_until']}m ({ctx.connectors.local_event_time(p['start'])}): {meeting_title(p['title'])}"
                         + (f" @ {p['location']}" if p.get("location") else "")
-                        + (f" | Attendees: {', '.join(p['attendees'][:6])}" if p.get("attendees") else "")
-                        + (f"\n  Notes: {p['description'][:260]}" if p.get("description") else "")
+                        + (f" | Attendees: {', '.join(p['attendees'])}" if p.get("attendees") else "")
+                        + (f"\n  Notes: {p['description']}" if p.get("description") else "")
                         for p in preps
                     ]
                     return _UNTRUSTED_NOTICE + "\n" + connector_page("meeting_prep", lines, warnings, offset)
@@ -1374,13 +1375,25 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 res = ctx.monitors.run_monitor_by_id(int(args.get("monitor_id") or 0), being_id=ctx.being_id)
                 return json.dumps(res, ensure_ascii=False, indent=2)
             if act == "signals":
-                sigs = ctx.monitors.model_signals(ctx.being_id, limit=12)
+                offset = args.get("offset", 0)
+                if type(offset) is not int or offset < 0:
+                    return "A non-negative integer offset is required."
+                sigs = ctx.monitors.model_signals(ctx.being_id, limit=13, offset=offset)
                 if not sigs:
-                    return "No life signals recorded yet."
-                return "\n".join(
-                    f"- #{s['id']} [{s['severity']}/{s['category']}] {s['title']} ({s['created_at'][:16]}): {s['summary'][:500]}"
-                    for s in sigs
-                )
+                    return "No more signals." if offset else "No life signals recorded yet."
+                lines = []
+                budget = 7800
+                for s in sigs[:12]:
+                    status = "delivered" if s["consumed_at"] else "pending"
+                    line = (f"- #{s['id']} [{status} / {s['severity']}/{s['category']}] "
+                            f"{s['title']} ({s['created_at'][:16]} UTC): {s['summary']}")
+                    if lines and len(line) > budget:
+                        break
+                    lines.append(line)
+                    budget -= len(line) + 1
+                if len(sigs) > len(lines):
+                    lines.append(f"More signals available. Repeat monitor(action='signals', offset={offset + len(lines)}).")
+                return "\n".join(lines)
             return f"Unknown monitor action '{act}'."
 
         if name == "background_task":
