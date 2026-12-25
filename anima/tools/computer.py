@@ -133,8 +133,12 @@ class ComputerController:
         self.store.log_event("computer_use_requested", req, being_id=being_id)
         return req
 
-    def grant_access(self, minutes: int = 30, *, granted_by: str = "creator") -> dict[str, Any]:
-        mins = max(1, min(480, int(minutes or 30)))
+    def grant_access(self, minutes: int | str = 30, *, granted_by: str = "creator") -> dict[str, Any]:
+        # Only an omitted duration gets the default. Never extend a typo to 30 minutes.
+        raw = str(minutes).strip()
+        if len(raw) > 19 or not raw.isascii() or not raw.isdecimal() or not int(raw):
+            raise ValueError("Supply a positive whole number of minutes for Computer Use.")
+        mins = min(480, int(raw))
         until = (datetime.now(timezone.utc) + timedelta(minutes=mins)).isoformat(timespec="seconds")
         grant = {"until": until, "minutes": mins, "granted_by": granted_by, "granted_at": utc_now()}
         self.store.kv_set(KV_GRANT, grant)

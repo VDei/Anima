@@ -55,7 +55,7 @@ class HabitTracker:
         if not self.config.life_partner_mode:
             return {}
         rows = self.store.query(
-            "SELECT content, channel, created_at FROM messages "
+            "SELECT id, content, channel, created_at FROM messages "
             "WHERE sender_type = 'creator' AND recipient_type = 'being' AND recipient_id = ? AND habit_eligible = 1 "
             "ORDER BY id DESC LIMIT ?",
             (being_id, sample_limit),
@@ -139,7 +139,13 @@ class HabitTracker:
             "voice_ratio": round(voice_count / max(1, total), 2),
             "last_creator_at": str(rows[0].get("created_at") or ""),
         }
-        self._save_part(being_id, telemetry=telemetry)
+        saved = self._save_part(being_id, telemetry=telemetry, through_id=rows[0]["id"])
+        if not saved:
+            # Another writer may already have published a newer sample.
+            row = self.store.query_one("SELECT telemetry FROM creator_habits WHERE being_id=?", (being_id,))
+            if self.config.life_partner_mode and row:
+                return json.loads(row["telemetry"] or "{}")
+            return {}
         return telemetry
 
     def _save_part(
@@ -148,14 +154,22 @@ class HabitTracker:
         *,
         telemetry: dict[str, Any] | None = None,
         profile: dict[str, Any] | None = None,
-    ) -> None:
-        if not self.config.life_partner_mode or (telemetry is None and profile is None):
-            return
-        now = utc_now()
+        through_id: int | None = None,
+    ) -> bool:
+        if telemetry is None and profile is None:
+            return False
         with self.store.tx() as c:
             self.config.refresh()
             if not self.config.life_partner_mode:
-                return
+                return False
+            # Compute outside the write lock. Once the sliding sample fills
+            # up, neither its size nor a seconds-resolution time orders it.
+            if through_id is not None and c.execute(
+                "SELECT 1 FROM messages WHERE id>? AND recipient_id=? AND recipient_type='being' "
+                "AND sender_type='creator' AND habit_eligible=1 LIMIT 1", (through_id, being_id),
+            ).fetchone():
+                return False
+            now = utc_now()
             if telemetry is not None and profile is not None:
                 c.execute(
                     "INSERT INTO creator_habits(being_id, telemetry, profile, updated_at) VALUES (?, ?, ?, ?) "
@@ -174,6 +188,8 @@ class HabitTracker:
                     "ON CONFLICT(being_id) DO UPDATE SET profile = excluded.profile, updated_at = excluded.updated_at",
                     (being_id, json.dumps(profile, ensure_ascii=False), now),
                 )
+
+        return True
 
     def get_snapshot(self, being_id: str, *, refresh_telemetry: bool = False) -> dict[str, Any]:
         self.config.refresh()

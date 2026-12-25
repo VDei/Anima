@@ -16,7 +16,7 @@ from typing import Any
 
 from ..channels.telegram import TelegramBridge
 from ..core.being import BeingRoom
-from ..core.world import World
+from ..core.world import World, is_creator_command
 from ..store import parse_row_id
 
 STATIC_DIR = Path(__file__).with_name("static")
@@ -413,6 +413,11 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 attachments: list[dict[str, Any]] = []
                 raw_imgs = data.get("images")
                 if isinstance(raw_imgs, list) and raw_imgs:
+                    if is_creator_command(text):
+                        error = ("Надішли команду й зображення окремо." if world.config.ui_language == "uk"
+                                 else "Send the command and images separately.")
+                        self._send_json({"ok": False, "error": error}, 400)
+                        return
                     from ..tools.documents import validate_static_image_bytes, write_private_bytes
 
                     media_dir = world.config.home / "media"
@@ -509,8 +514,11 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 return
 
             if path == "/api/computer/allow":
-                mins = int(data.get("minutes") or 30)
-                grant = world.computer.grant_access(mins, granted_by="web")
+                try:
+                    grant = world.computer.grant_access(data.get("minutes", 30), granted_by="web")
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 400)
+                    return
                 st = world.computer.status()
                 world.publish("computer_use_updated", st)
                 self._send_json({"ok": True, "grant": grant, "computer_use": st})

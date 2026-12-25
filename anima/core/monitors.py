@@ -868,12 +868,14 @@ class MonitorEngine:
         series = {e["uid"]: tuple(e["series_revision"]) for e in cancellations if "series_revision" in e}
         exclusions = {(e["uid"], e["start"]): tuple(e["excluded_revision"]) for e in cancellations
                       if "excluded_revision" in e}
-        observed = {identity(e) for e in cancellations + events if "start" in e}
+        # An EXDATE concerns the original slot, not necessarily the
+        # detached event currently shown at that time.
+        observed = {identity(e) for e in cancellations + events if "start" in e and "excluded_revision" not in e}
         # Detached occurrences keep their original slot even after multiple
         # moves. An unrelated feed outage cannot undo an explicit cancellation.
         replacements = {(e["uid"], e["start"]): e["replacement_start"] for e in cancellations
                         if "start" in e and "replacement_start" in e}
-        active = {conflict_slot(e) for e in busy}
+        active = {conflict_slot(e): e for e in busy}
 
         def superseded(event: dict[str, Any]) -> bool:
             # A shorter monitor window can omit an unchanged later slot.
@@ -886,6 +888,8 @@ class MonitorEngine:
             revision = (event.get("sequence", 0), event.get("revision_time", ""))
             if (not original and series.get(uid, (-1, "")) > revision
                     and datetime.fromisoformat(event["start"]) < end):
+                moved = True
+            if not original and (uid, event["start"]) in exclusions:
                 moved = True
             if original and (uid, original) in replacements:
                 moved = replacements[uid, original] != event["start"]
@@ -908,6 +912,7 @@ class MonitorEngine:
         calendar = None
         for row in pending:
             detail = json.loads(row["detail"])
+            retained = ()
             if row["category"] == "briefing" and self._includes_calendar(row["summary"], detail):
                 if calendar is None:
                     horizon = now + timedelta(hours=24)
@@ -941,6 +946,8 @@ class MonitorEngine:
                 if (changed or promoted or start < now or superseded(detail)
                         or (verified(detail) and start < end and slot(detail) not in live)):
                     stale.append(row)
+                else:
+                    retained = (detail,)
             elif row["category"] == "calendar_conflict":
                 pair = (detail["event_a"], detail["event_b"])
                 expired = min(datetime.fromisoformat(e["end"]) for e in pair) <= now
@@ -948,6 +955,24 @@ class MonitorEngine:
                 if (expired or any(superseded(e) for e in pair)
                         or (in_window and all(map(verified, pair)) and frozenset(map(conflict_slot, pair)) not in overlaps)):
                     stale.append(row)
+                else:
+                    retained = pair
+            # A revision-only edit preserves the alert and its wake. Carry
+            # the observed rank forward even when just one half of a conflict
+            # is visible, so an older EXDATE cannot withdraw it on a later outage.
+            updated = False
+            for event in retained:
+                observed_event = active.get(conflict_slot(event))
+                if observed_event is None:
+                    continue
+                for key in ("sequence", "revision_time", "recurrence_id"):
+                    if observed_event.get(key) != event.get(key):
+                        event[key] = observed_event.get(key)
+                        updated = True
+            if updated:
+                with self.store.tx() as c:
+                    c.execute("UPDATE life_signals SET detail=? WHERE id=? AND consumed_at IS NULL",
+                              (json.dumps(detail, ensure_ascii=False), row["id"]))
         self._withdraw_alerts(being_id, stale)
         return stale
 

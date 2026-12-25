@@ -40,6 +40,16 @@ from .subagent import SubagentRunner
 log = logging.getLogger("anima.world")
 
 
+def is_creator_command(text: str) -> bool:
+    """Identify a command before any attachment annotation is appended."""
+    parts = text.split(None, 1)
+    return bool(parts) and parts[0].lower() in {
+        "/model", "/pause", "/resume", "/dream", "/status", "/voice", "/allow_computer",
+        "/approve_computer", "/revoke_computer", "/deny_computer", "/approval", "/approve",
+        "/reject", "/briefing", "/monitors", "/tasks", "/skills", "/peers",
+    }
+
+
 class _HomeLock:
     """Non-blocking ownership released by the OS even on an unclean exit."""
 
@@ -287,7 +297,7 @@ class World:
         bid = being["id"]
 
         # Slash commands work identically in Web UI, CLI, and Telegram
-        if cleaned.startswith("/"):
+        if is_creator_command(cleaned):
             parts = cleaned.split(None, 1)
             cmd = parts[0].lower()
             arg = parts[1].strip() if len(parts) > 1 else ""
@@ -444,10 +454,12 @@ class World:
                 }
 
             if cmd in ("/allow_computer", "/approve_computer"):
-                mins = int(arg) if arg.isdigit() else 30
                 with self.store.tx():
                     check_command()
-                    grant = self.computer.grant_access(mins, granted_by=channel)
+                    try:
+                        grant = self.computer.grant_access(arg or 30, granted_by=channel)
+                    except ValueError as exc:
+                        return {"ok": False, "command": cmd, "reply": str(exc)}
                 self.publish("computer_use_updated", self.computer.status())
                 return {
                     "ok": True,
@@ -841,6 +853,10 @@ class World:
             with self.store.tx() as c:
                 if check_command:
                     check_command()
+                if acquire_lock:
+                    # An interrupted worker can leave the only pending
+                    # letter reserved in an awake episode. Keep its retry.
+                    self._recover_abandoned_wake(being_id)
                 c.execute("UPDATE beings SET status = 'dreaming' WHERE id = ?", (being_id,))
             self.publish("dream_started", {"being_id": being_id})
             try:

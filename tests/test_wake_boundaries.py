@@ -5644,3 +5644,164 @@ def test_skill_identifiers_do_not_redirect_to_other_room_files(home, alias):
     assert manager.read_skill("travel-plan")["content"] == "Use the train"
     assert manager.read_skill("travel-plan")["status"] == "active"
     assert other.read_text() == "Use the bus"
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+@pytest.mark.parametrize("reader", ["monitor", "connector"])
+@pytest.mark.parametrize("increment", ["time", "sequence"])
+@pytest.mark.parametrize("moved_minutes", [10, 20])
+def test_detached_revision_refreshes_pending_metadata_before_partial_scan(home, conflict, reader, increment, moved_minutes):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    date = (now + timedelta(minutes=10)).strftime("%Y%m%dT%H%M%SZ")
+    moved = (now + timedelta(minutes=moved_minutes)).strftime("%Y%m%dT%H%M%SZ")
+    cfg = home.config
+    cfg.connectors_enabled = True
+    copy, main = cfg.home / "events.ics", cfg.home / "master.ics"
+    cfg.calendar_ics_paths = [str(copy), str(main)]
+    cfg.save()
+    block = ("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:team\nSUMMARY:Daily sync\nSEQUENCE:2\n"
+             f"DTSTART:{date}\nDURATION:PT30M\nRRULE:FREQ=DAILY;COUNT=3\n")
+    other = f"BEGIN:VEVENT\nUID:other\nSUMMARY:Focus\nDTSTART:{moved}\nDURATION:PT30M\nEND:VEVENT\n" if conflict else ""
+    ending = "END:VEVENT\n" + other + "END:VCALENDAR\n"
+    main.write_text(block + "LAST-MODIFIED:20261010T010000Z\n" + ending)
+    def write_move(rev, time):
+        copy.write_text(f"BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:team\nRECURRENCE-ID:{date}\nSEQUENCE:{rev}\n"
+                        f"LAST-MODIFIED:20261010T0{time}0000Z\nDTSTART:{moved}\nSUMMARY:Moved\nDURATION:PT30M\n"
+                        "END:VEVENT\nEND:VCALENDAR\n")
+    write_move(2, 1)
+    mon = home.monitors.add_monitor(kind="calendar", name="Schedule",
+                                    config={"meeting_prep_minutes": 0} if conflict else {})
+    home.monitors.run_monitor(mon, now_utc=now)
+    alert, = home.monitors.unconsumed_signals("primary")
+    write_move(3 if increment == "sequence" else 2, 3)
+    if reader == "monitor":
+        home.monitors.run_monitor(mon, now_utc=now)
+    else:
+        home.connectors.fetch_calendar_events(hours_ahead=23, now_utc=now)
+    updated, = home.monitors.unconsumed_signals("primary")
+    assert updated["id"] == alert["id"] and updated["summary"] == alert["summary"]
+    copy.unlink()
+    with closing(World(Config.load(cfg.home))) as again:
+        for hour in (2, 4):
+            seq = 3 if increment == "sequence" and hour == 4 else 2
+            main.write_text(block.replace("SEQUENCE:2", f"SEQUENCE:{seq}") +
+                            f"LAST-MODIFIED:20261010T0{hour}0000Z\nEXDATE:{date}\n" + ending)
+            again.monitors.run_monitor(mon, now_utc=now)
+            rows = again.monitors.unconsumed_signals("primary")
+            assert [r["id"] for r in rows] == ([alert["id"]] if hour == 2 else [])
+            assert bool(again.get_being()["wake_requested_at"]) == (hour == 2)
+
+
+@pytest.mark.parametrize("cmd", ["/allow_computer 5", "/approve 1", "/model openai:other", "/files"])
+@pytest.mark.parametrize("kind", ["document", "photo"])
+def test_media_caption_never_extends_command_arguments(home, cmd, kind):
+    home.config.telegram_chat_id = "123"
+    home.config.telegram_bot_token = "111:first"
+    home.set_paused(True)
+    home.approvals.create(being_id="primary", action_type="external_action", summary="Choice", payload={})
+    bridge = TelegramBridge(home)
+    msg = {"chat": {"type": "private", "id": 123}, "caption": "@Mica " + cmd}
+    msg[kind] = ({"file_id": "d", "file_name": "note.txt", "mime_type": "text/plain"}
+                 if kind == "document" else [{"file_id": "p"}])
+    bridge._call = Mock(return_value={"result": [{"update_id": 45, "message": msg}]})
+    bridge._download_file = Mock(return_value=b"demo" if kind == "document" else b"\x89PNG\r\n\x1a\nabc")
+    bridge._send_notice = Mock()
+    assert bridge.poll_once() == 1
+    assert home.store.kv_get("telegram_offset") == 46
+    if cmd == "/files":
+        letter, = home.conversation("primary")
+        assert letter["content"].startswith(cmd) and letter["attachments"][0]["kind"] == ("document" if kind == "document" else "image")
+        return
+    reply = bridge._send_notice.call_args.args[1]
+    if cmd.startswith("/model"):
+        assert home.get_being()["model"] == "openai:other"
+    elif cmd.startswith("/approve"):
+        assert home.approvals.get(1)["status"] == "approved"
+    else:
+        assert "granted for 5 minutes" in reply
+    assert "attachment" in reply.lower() and not home.conversation("primary")
+
+
+@pytest.mark.parametrize("cmd", ["/approve 1", "/pause", "/allow_computer 5", "/example"])
+def test_web_blocks_mixed_command_and_upload_before_side_effects(home, cmd):
+    import base64
+    home.approvals.create(being_id="primary", action_type="external_action", summary="Choice", payload={})
+    img = {"data_b64": base64.b64encode(b"\x89PNG\r\n\x1a\nabc").decode()}
+    status, data = post_json(home, "/api/message", {"text": cmd, "images": [img], "async": False})
+    if cmd == "/example":
+        assert status == 200 and home.conversation("primary")[0]["attachments"]
+        return
+    assert status == 400 and "separately" in data["error"]
+    assert not list((home.config.home / "media").glob("*"))
+    assert not home.is_paused() and not home.computer.status()["active"]
+    assert home.approvals.get(1)["status"] == "pending"
+
+
+@pytest.mark.parametrize("prior", [0, 199, 205])
+def test_slower_telemetry_writer_cannot_undo_newer_observations(home, prior):
+    home.config.save()
+    with home.store.tx() as c:
+        c.executemany("INSERT INTO messages(sender_type,sender_id,recipient_type,recipient_id,content,channel,created_at,"
+                      "habit_eligible) VALUES ('creator','creator','being','primary','hi',?,'2026-10-10T12:00:00+00:00',1)",
+                      [("web" if i % 2 == 0 else "telegram_voice",) for i in range(prior)])
+    save = home.habits._save_part
+    with closing(World(Config.load(home.config.home))) as again:
+        def delayed(*args, **kwargs):
+            for _ in range(2):
+                again.handle_creator_input("Voice", channel="telegram_voice", skip_wake=True)
+            again.habits.update_dialectical_profile("primary", {"routines": ["Exercise"]})
+            save(*args, **kwargs)
+        with patch.object(home.habits, "_save_part", side_effect=delayed):
+            home.handle_creator_input("First", skip_wake=True)
+        expected = again.habits.get_snapshot("primary")["telemetry"]
+        assert expected["sample_count"] == min(prior + 3, 200)
+        assert "Observed rhythm" in home.habits.format_wake_hint("primary")
+        assert expected == again.habits.compute_telemetry("primary")
+        assert home.habits.get_snapshot("primary")["profile"] == {"routines": ["Exercise"]}
+
+
+@pytest.mark.parametrize("paused", [True, False])
+@pytest.mark.parametrize("interrupt", ["first", "sleep"])
+def test_manual_dream_does_not_bury_abandoned_letter(home, paused, interrupt):
+    home.config.save()
+    original_publish = home.publish
+    def crash(kind, data):
+        if kind == "tool_used":
+            raise KeyboardInterrupt
+        original_publish(kind, data)
+    if interrupt == "first":
+        home.router.complete_with_failover.side_effect = KeyboardInterrupt
+    with patch.object(home, "publish", side_effect=crash), pytest.raises(KeyboardInterrupt):
+        home.handle_creator_input("Reserve my letter", wake_async=False)
+    assert home.get_being()["status"] == "awake"
+    home.set_paused(paused)
+    with closing(World(Config.load(home.config.home))) as again:
+        again.router.complete_with_failover = Mock(side_effect=sleep)
+        assert again.handle_creator_input("/dream", wake_async=False)["ok"]
+        assert again.get_being()["wake_requested_at"]
+        again.start_daemon()
+        if paused:
+            assert not again.step_once()
+            again.router.complete_with_failover.assert_not_called()
+            again.set_paused(False)
+        assert again.step_once()[0]["ok"]
+        assert again.router.complete_with_failover.call_count == int(interrupt == "first")
+        assert not again.store.query("SELECT id FROM episodes WHERE status='running'")
+        assert not again.get_being()["wake_requested_at"]
+        assert not again.step_once()
+
+
+@pytest.mark.parametrize("value", ["5 minutes", "0", "-1", "²", "3.5"])
+@pytest.mark.parametrize("channel", ["cli", "api", "slash"])
+def test_malformed_grant_cannot_silently_extend_access(home, channel, value):
+    home.config.save()
+    home.computer.grant_access(2)
+    original = home.store.kv_get("computer_use_grant")
+    if channel == "cli":
+        assert cli.main(["--home", str(home.config.home), "computer", "allow", value]) == 2
+    elif channel == "api":
+        assert post_json(home, "/api/computer/allow", {"minutes": value})[0] == 400
+    else:
+        response = home.handle_creator_input("/allow_computer " + value)
+        assert not response["ok"] and "minutes" in response["reply"]
+    assert home.store.kv_get("computer_use_grant") == original

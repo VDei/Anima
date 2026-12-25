@@ -290,8 +290,11 @@ def cmd_computer(args: argparse.Namespace) -> int:
             print(json.dumps(st, indent=2, ensure_ascii=False))
             return 0
         if args.action == "allow":
-            mins = int(args.value) if args.value and args.value.isdigit() else 30
-            grant = w.computer.grant_access(mins, granted_by="cli")
+            try:
+                grant = w.computer.grant_access(args.value if args.value is not None else 30, granted_by="cli")
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
             print(f"Computer Use granted for {grant['minutes']} minutes (until {grant['until']} UTC).")
             return 0
         if args.action == "revoke":

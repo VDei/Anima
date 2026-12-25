@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from ..core.being import BeingRoom
-from ..core.world import World
+from ..core.world import World, is_creator_command
 from ..tools.documents import (
     MAX_DOC_BYTES,
     extract_document_text,
@@ -1144,6 +1144,9 @@ class TelegramBridge:
                 bot_id = self._current_token().rpartition(":")[0]
                 telegram_context = (self._sent_key(chat_id, msg["message_id"], bot_id), text)
 
+            # Keep commands separate from generated file notes and extracted content.
+            caption_command = text if is_creator_command(text) and (voice_obj or photos or has_doc or has_anim) else ""
+
             # Update numbers can repeat across bots and after idle periods.
             identity = [self._current_token().rpartition(":")[0], chat_id, being_id, upd]
             digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
@@ -1391,7 +1394,7 @@ class TelegramBridge:
 
             try:
                 res = self.world.handle_creator_input(
-                    text,
+                    caption_command or text,
                     reply_context=reply_context,
                     being_id=being_id,
                     channel=channel,
@@ -1412,7 +1415,8 @@ class TelegramBridge:
             if (res.get("command") or not res.get("ok")) and int(store.kv_get("telegram_offset", 0) or 0) <= uid:
                 self._advance_offset(uid + 1)
             if res.get("reply"):
-                self._send_notice(chat_id, res["reply"])
+                note = "\nAttachment not delivered. Send it separately." if caption_command else ""
+                self._send_notice(chat_id, res["reply"] + note)
             if not res.get("duplicate"):
                 handled += 1
         return handled
