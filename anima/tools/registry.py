@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import socket
+import sqlite3
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -416,7 +417,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "topic": {"type": "string", "description": "Optional short topic label."},
                 "thread_id": {"type": "string", "description": "Optional thread ID to continue an ongoing peer exchange."},
                 "expect_reply": {"type": "boolean", "description": "Optional: false for closing/FYI notes that need no reply (default true)."},
-                "to_being": {"type": "string", "description": "Target being on the remote instance (default 'primary')."},
+                "to_being": {"type": "string", "description": "Remote resident ID. Omit for a same-thread reply. New conversations default to primary."},
             },
             required=["peer", "text"],
         ),
@@ -1208,7 +1209,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 peer_name=str(args.get("peer") or ""),
                 text=str(args.get("text") or ""),
                 topic=str(args.get("topic") or ""),
-                to_being=str(args.get("to_being", "primary")),
+                to_being=str(args.get("to_being") or ""),
                 thread_id=str(args.get("thread_id") or ""),
                 expect_reply=_parse_bool(args.get("expect_reply"), default=True),
             )
@@ -1293,6 +1294,11 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     for m in mons
                 )
             if act == "add":
+                kind = str(args.get("kind") or "").strip().lower()
+                if kind == "http" and not ctx.config.web_enabled:
+                    return "Web access is disabled. HTTP monitors require web access."
+                if kind == "email_triage" and ctx.being_id != "primary":
+                    return "Only the creator can delegate shared email alerts to a companion in monitor settings."
                 raw_cfg = dict(args.get("config")) if isinstance(args.get("config"), dict) else {}
                 # LLM tool calls must NEVER bypass SSRF private-network blocking or monitor arbitrary host paths
                 raw_cfg.pop("allow_private", None)
@@ -1375,4 +1381,6 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
 
         return f"Unknown tool '{name}'."
     except Exception as exc:
+        if name == "message_creator" and isinstance(exc, sqlite3.Error):
+            raise  # Leave the durable letter pending for the recovery transaction.
         return f"Tool '{name}' error: {exc}"

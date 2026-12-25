@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import re
 import sqlite3
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
@@ -26,6 +27,7 @@ from .charter import (
     LIFE_PARTNER_GUIDANCE,
     RECENT_CONVERSATION_LIMIT,
     _image_attachment_hints,
+    _wake_time,
     build_system_prompt,
     build_wake_message,
     delivered_creator_messages,
@@ -135,7 +137,7 @@ def _drain_mid_episode_messages(
     return rows, images, has_voice
 
 
-def _format_mid_episode_inbox(rows: list[dict[str, Any]]) -> str:
+def _format_mid_episode_inbox(rows: list[dict[str, Any]], zone: Any = None) -> str:
     lines = ["(Home) New message(s) arrived while you are awake:"]
     for m in rows:
         stype = str(m.get("sender_type") or "")
@@ -147,11 +149,27 @@ def _format_mid_episode_inbox(rows: list[dict[str, Any]]) -> str:
             sender = f"Being ({m.get('sender_name') or m.get('sender_id')})"
         hints = _image_attachment_hints(m.get("attachments"), m.get("id"), sender_type=stype)
         id_bit = f", message #{m['id']}" if (hints and m.get("id") is not None) else ""
-        lines.append(f"- From **{sender}** ({str(m.get('created_at') or '')[:16]}, via {m.get('channel') or 'web'}{id_bit}):\n  {m.get('content') or ''}")
+        lines.append(f"- From **{sender}** ({_wake_time(str(m.get('created_at') or ''), zone)}, via {m.get('channel') or 'web'}{id_bit}):\n  {m.get('content') or ''}")
     return "\n".join(lines)
 
 
-def _mark_interrupted_tools(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _legacy_letters(store: Store, episode_id: int, turns: list[dict[str, Any]]) -> list[int]:
+    if not turns or turns[-1]["role"] not in ("assistant", "tool"):
+        return []
+    pos = next((i for i in reversed(range(len(turns))) if turns[i]["role"] == "assistant"), None)
+    if pos is None:
+        return []
+    results = {t["tool_call_id"] for t in turns[pos + 1:] if t["role"] == "tool"}
+    pending = [i for i, tc in enumerate(turns[pos].get("tool_calls") or [])
+               if tc["name"] == "message_creator" and tc["id"] not in results]
+    if pending and not store.query_one(
+        "SELECT id FROM messages WHERE episode_id=? AND recipient_type='creator' LIMIT 1", (episode_id,),
+    ):
+        return pending
+    return []
+
+
+def _mark_interrupted_tools(messages: list[dict[str, Any]], pending: list[int]) -> list[dict[str, Any]]:
     """If a previous run crashed after saving assistant tool_calls, mark missing results."""
     if not messages:
         return messages
@@ -170,8 +188,8 @@ def _mark_interrupted_tools(messages: list[dict[str, Any]]) -> list[dict[str, An
         for m in messages[last_assistant_idx + 1:]
         if m.get("role") == "tool"
     }
-    for tc in tcalls:
-        if tc["id"] not in answered:
+    for index, tc in enumerate(tcalls):
+        if index not in pending and tc["id"] not in answered:
             messages.append({
                 "role": "tool",
                 "tool_call_id": tc["id"],
@@ -195,7 +213,7 @@ def _model_candidates(being: dict[str, Any], config: Config, trigger: str) -> li
 
 
 def _upgrade_turn(
-    store: Store, memory: MemoryEngine, being: dict[str, Any], running: dict[str, Any], turns: list[dict[str, Any]],
+    store: Store, memory: MemoryEngine, config: Config, being: dict[str, Any], running: dict[str, Any], turns: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Recover pre-resume_state prompts, including acknowledged inbox batches."""
     bid = being["id"]
@@ -212,10 +230,10 @@ def _upgrade_turn(
     for row in rows:
         # The old runner cleared read_episode_id on acknowledgement. Match
         # stored letters, never a channel name quoted by a peer.
-        entry = _format_mid_episode_inbox([row]).split("\n", 1)[1]
-        mid_turn = any(entry in batch for batch in batches)
+        entries = [_format_mid_episode_inbox([row], zone).split("\n", 1)[1] for zone in (None, config.get_timezone())]
+        mid_turn = any(entry in batch for batch in batches for entry in entries)
         reserved = row["read_episode_id"] == running["id"]
-        in_prompt = entry in first or (reserved and not running["steps"])
+        in_prompt = any(entry in first for entry in entries) or (reserved and not running["steps"])
         if in_prompt:
             initial.append(row)
         if row["sender_type"] == "creator":
@@ -236,27 +254,48 @@ def _upgrade_turn(
             "ORDER BY CASE severity WHEN 'urgent' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, id",
             (bid, running["id"]),
         )
+        # The old runner acknowledged notices before its first provider call.
+        # Only the generated preamble can contain them. Never scan free-form
+        # letters or a saved profile for a heading that might be quoted there.
+        note = ""
+        preamble = re.match(r"^It is [^\n]+\n(?:Time sense: [^\n]+\n)?\n## Updated While You Slept\n", first)
+        if preamble:
+            note = re.split(r"\n(?:\n## |Last waking \(#|Intention you left yourself: |This is your very first waking\.)",
+                            first[preamble.end():], maxsplit=1)[0].strip()
+        cutoff = min((m["id"] for m in initial), default=2**63 - 1)
+        recent = store.query(
+            "SELECT * FROM messages WHERE id < ? AND created_at <= ? AND (episode_id IS NULL OR episode_id != ?) "
+            "AND ((sender_type='creator' AND recipient_id=? AND read_at IS NOT NULL) "
+            "OR (sender_id=? AND recipient_type='creator')) ORDER BY id DESC LIMIT ?",
+            (cutoff, running["started_at"], running["id"], bid, bid, RECENT_CONVERSATION_LIMIT),
+        )
+        last = store.query_one(
+            "SELECT * FROM episodes WHERE being_id=? AND id<? AND status='done' AND trigger!='dream' "
+            "ORDER BY id DESC LIMIT 1", (bid, running["id"]),
+        )
         turns[0]["text"] = build_wake_message(
-            being=being, trigger=running["trigger"], unread_messages=initial, life_signals=signals,
+            being=being, zone=config.get_timezone(), trigger=running["trigger"], unread_messages=initial, life_signals=signals,
             recent_memories=memory.recent_memories(bid, limit=6), associative_memories=[],
-            pending_relationships=[], last_episode=None, birth_wish=json.loads(being["identity"]).get("birth_wish", ""),
+            pending_relationships=[], last_episode=last, release_note=note, recent_conversation=recent[::-1],
+            birth_wish=json.loads(being["identity"]).get("birth_wish", ""),
         )
     return resume
 
 
 def _recorded_sleep(turns: list[dict[str, Any]], default_hours: float) -> dict[str, Any] | None:
     """Old snapshots kept tool results but did not checkpoint sleep decisions."""
-    completed = set()
+    completed = {}
     for turn in reversed(turns):
         if turn.get("role") == "user" and turn.get("text") == VISUAL_OBSERVATION and turn.get("images"):
             continue
         if turn.get("role") == "tool":
             if turn.get("tool_name") == "sleep" and str(turn.get("content", "")).startswith("Going to sleep now."):
-                completed.add(turn["tool_call_id"])
+                match = re.search(r"Next scheduled waking in ([0-9.]+) hours\.", turn["content"])
+                completed[turn["tool_call_id"]] = float(match[1]) if match else default_hours
         elif turn.get("role") == "assistant":
             for call in reversed(turn.get("tool_calls") or []):
                 if call["name"] == "sleep" and call["id"] in completed:
-                    return sleep_decision(call["arguments"], default_hours)
+                    return sleep_decision(call["arguments"], completed[call["id"]])
             break
         else:
             break
@@ -282,7 +321,7 @@ def _goes_on_later(store: Store, episode_id: int, resume: dict[str, Any]) -> boo
     with store.tx() as c:
         saved = c.execute("SELECT steps, resume_state FROM episodes WHERE id = ?", (episode_id,)).fetchone()
         resume = json.loads(saved["resume_state"]) or resume
-        if resume.get("pending_letter") or resume.get("sleep"):
+        if resume.get("pending_letter") or resume.get("sleep") or resume.get("local_calls"):
             # Finishing a committed letter or sleep never repeats a provider step.
             return True
         if not saved["steps"] or resume.get("broke_at") == saved["steps"]:
@@ -339,12 +378,17 @@ def run_episode(
     if running:
         episode_id = int(running["id"])
         system_prompt = running["system_prompt"]
-        messages = _mark_interrupted_tools(json.loads(running["messages"] or "[]"))
+        messages = json.loads(running["messages"] or "[]")
         steps = int(running["steps"] or 0)
         # Keep the original episode trigger for the journal. Routing can change
         # when a creator letter arrives during an autonomous waking.
         if not resume:
-            resume = _upgrade_turn(store, memory, being, running, messages)
+            resume = _upgrade_turn(store, memory, config, being, running, messages)
+        if "local_calls" not in resume:
+            # Older runners could commit an outbound row separately. Recover
+            # only if there is no evidence of delivery for that episode.
+            resume["local_calls"] = _legacy_letters(store, episode_id, messages)
+        messages = _mark_interrupted_tools(messages, resume["local_calls"])
         if "sleep" not in resume:
             decision = _recorded_sleep(messages, config.default_sleep_hours)
             if decision:
@@ -474,6 +518,7 @@ def run_episode(
         included_signal_ids: list[int] = []
         wake_text = build_wake_message(
             being=being,
+            zone=config.get_timezone(),
             trigger=trigger,
             unread_messages=unread,
             pending_relationships=pending_rels,
@@ -527,8 +572,9 @@ def run_episode(
                     monitors.dismiss_disabled_prompts()
                 marks = ",".join("?" for _ in included_signal_ids)
                 current = dict(c.execute(
-                    f"SELECT id, summary FROM life_signals WHERE id IN ({marks}) AND consumed_at IS NULL",
-                    included_signal_ids,
+                    f"SELECT id, summary FROM life_signals WHERE id IN ({marks}) AND consumed_at IS NULL "
+                    "AND being_id=? AND episode_id IS NULL",
+                    (*included_signal_ids, being_id),
                 ))
                 if any(current.get(s["id"]) != s["summary"] for s in pending_signals if s["id"] in included_signal_ids):
                     return {"ok": True, "skipped": "prompt_changed", "being_id": being_id}
@@ -595,11 +641,39 @@ def run_episode(
         except Exception:
             log.debug("Habit hint unavailable", exc_info=True)
 
+    def checkpoint_tool(index: int, call_id: str, name: str, arguments: dict[str, Any]) -> None:
+        # Only a local delivery holds the transaction across execution.
+        with store.tx() if name == "message_creator" else nullcontext():
+            result = execute_tool(ctx, name, arguments)
+            resume["messaged"] = ctx.messaged_creator
+            if name == "sleep" and ctx.sleep_requested is not None:
+                resume["sleep"] = ctx.sleep_requested
+                resume["wake_at"] = (datetime.now(timezone.utc) + timedelta(
+                    hours=ctx.sleep_requested["wake_in_hours"])).isoformat(timespec="seconds")
+            if index in resume.get("local_calls", []):
+                resume["local_calls"].remove(index)
+            messages.append({"role": "tool", "tool_call_id": call_id, "tool_name": name, "content": result})
+            with store.tx() as c:
+                c.execute(
+                    "UPDATE episodes SET messages=?, resume_state=? WHERE id=?",
+                    (json.dumps(messages, ensure_ascii=False), json.dumps(resume), episode_id),
+                )
+        if on_event:
+            on_event("tool_used", {"being_id": being_id, "episode_id": episode_id,
+                                   "tool": name, "result_preview": result[:240]})
+
     try:
         soft_limit = max(2, int(config.max_steps_per_wake))
         wrapup_bonus = max(0, int(getattr(config, "wrapup_steps_per_wake", 10)))
         max_steps = soft_limit + wrapup_bonus
         ctx.sleep_requested = resume.get("sleep")
+        if resume.get("local_calls"):
+            batch = next(m["tool_calls"] for m in reversed(messages) if m["role"] == "assistant")
+            for index in list(resume["local_calls"]):
+                call = batch[index]
+                if call["name"] not in ("message_creator", "sleep"):
+                    raise ValueError("Unexpected pending local tool")
+                checkpoint_tool(index, call["id"], call["name"], call["arguments"])
         if resume.get("pending_letter"):
             _deliver_letter(ctx, resume)
         # New mail still unread after a crash will request its own waking.
@@ -655,6 +729,11 @@ def run_episode(
             }
             messages.append(assistant_msg)
 
+            # These local operations commit atomically with the checkpoint.
+            # Persist positions (IDs may repeat across turns). Never replay a
+            # network tool, or infer non-delivery from a legacy missing result.
+            resume["local_calls"] = [i for i, tc in enumerate(reply.tool_calls)
+                                     if tc.name in ("message_creator", "sleep")]
             # Persist immediately after model response (crash safety)
             with store.tx() as c:
                 # Acknowledge only the inputs the provider has now seen.
@@ -698,34 +777,8 @@ def run_episode(
                 })
 
             if reply.tool_calls:
-                for tc in reply.tool_calls:
-                    # A native letter and its tool checkpoint must be visible
-                    # together. Never hold a write lock over network tools.
-                    with store.tx() if tc.name == "message_creator" else nullcontext():
-                        result = execute_tool(ctx, tc.name, tc.arguments)
-                        resume["messaged"] = ctx.messaged_creator
-                        if ctx.sleep_requested is not None:
-                            resume["sleep"] = ctx.sleep_requested
-                            resume["wake_at"] = (datetime.now(timezone.utc) + timedelta(
-                                hours=ctx.sleep_requested["wake_in_hours"])).isoformat(timespec="seconds")
-                        messages.append({
-                            "role": "tool",
-                            "tool_call_id": tc.id,
-                            "tool_name": tc.name,
-                            "content": result,
-                        })
-                        with store.tx() as c:
-                            c.execute(
-                                "UPDATE episodes SET messages=?, resume_state=? WHERE id=?",
-                                (json.dumps(messages, ensure_ascii=False), json.dumps(resume), episode_id),
-                            )
-                    if on_event:
-                        on_event("tool_used", {
-                            "being_id": being_id,
-                            "episode_id": episode_id,
-                            "tool": tc.name,
-                            "result_preview": result[:240],
-                        })
+                for index, tc in enumerate(reply.tool_calls):
+                    checkpoint_tool(index, tc.id, tc.name, tc.arguments)
                 if ctx.pending_images:
                     messages.append({
                         "role": "user",
@@ -748,7 +801,7 @@ def run_episode(
                 with store.tx() as c:
                     new_rows, new_imgs, new_voice = _drain_mid_episode_messages(store, being_id, episode_id)
                     if new_rows:
-                        inj_msg: dict[str, Any] = {"role": "user", "text": _format_mid_episode_inbox(new_rows)}
+                        inj_msg: dict[str, Any] = {"role": "user", "text": _format_mid_episode_inbox(new_rows, config.get_timezone())}
                         if new_imgs:
                             inj_msg["images"] = new_imgs
                         messages.append(inj_msg)

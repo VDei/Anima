@@ -17,6 +17,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import ssl
 import time
@@ -84,6 +85,19 @@ class MonitorEngine:
 
     # ---- Life Signals ----
 
+    def triage_owner(self) -> str:
+        row = self.store.query_one(
+            "SELECT being_id FROM monitors WHERE enabled=1 AND kind='email_triage' "
+            "AND (being_id='primary' OR triage_authorized=1) ORDER BY id LIMIT 1"
+        )
+        return row["being_id"] if row else "primary"
+
+    def _can_receive_mail(self, being_id: str, detail: dict[str, Any]) -> bool:
+        return being_id == "primary" or (
+            being_id == self.triage_owner()
+            and not self.world.email_channel.is_creator_address(detail.get("sender_address", ""))
+        )
+
     def _prompt_disabled(self, category: str, detail: dict[str, Any]) -> bool:
         cfg = self.world.config
         if category == "life_checkin":
@@ -96,6 +110,12 @@ class MonitorEngine:
     def _includes_calendar(summary: str, detail: dict[str, Any]) -> bool:
         # Legacy briefings lack a separate version without connector content.
         return bool(detail.get("without_calendar") or detail.get("calendar_events") or "\n\nCalendar" in summary)
+
+    @staticmethod
+    def _briefing_base(detail: dict[str, Any]) -> str:
+        base = detail.get("without_calendar") or f"Morning Briefing Context ({detail.get('day', '')})"
+        # Earlier snapshots also embedded a stale count of pending alerts.
+        return re.sub(r"\n\nQueued Life Signals & Alerts: [^\n]*", "", base, count=1)
 
     def dismiss_disabled_prompts(self, *, locked_being: str | None = None) -> None:
         """Retire automatic work only. Never interrupt a live wake."""
@@ -123,10 +143,18 @@ class MonitorEngine:
                 if last:
                     prior = detail.get("last_message_id")
                     retire |= last["id"] > prior if prior is not None else last["created_at"] >= row["created_at"]
+                    threshold = max(4.0, float(cfg.life_checkin_min_hours or 18.0))
+                    sent = _parse_iso(last["created_at"])
+                    if sent and detail.get("min_hours") != threshold:
+                        retire |= (now - sent).total_seconds() < threshold * 3600
                 retire |= self.world.habits.is_quiet_hours(bid)
-            elif category == "briefing" and not retire and not cfg.connectors_enabled:
-                if self._includes_calendar(row["summary"], detail):
-                    row["replacement"] = detail.get("without_calendar") or f"Morning Briefing Context ({detail.get('day', '')})"
+            elif category == "briefing" and not retire:
+                schedule = [cfg.morning_briefing_time, cfg.user_timezone]
+                if not detail.get("manual") and detail.get("schedule", schedule) != schedule:
+                    row["reschedule"] = detail["queued_at"]
+                    retire = True
+                elif not cfg.connectors_enabled and self._includes_calendar(row["summary"], detail):
+                    row["replacement"] = self._briefing_base(detail)
                     retire = True
             elif row["dedup_key"].startswith(("cal_prep:", "cal_conflict:")):
                 events = [detail] if category == "meeting_prep" else [detail["event_a"], detail["event_b"]]
@@ -135,6 +163,9 @@ class MonitorEngine:
                 )
             elif row["dedup_key"].startswith("email:"):
                 retire = not cfg.email_triage_enabled
+                if not retire and not self._can_receive_mail(row["being_id"], detail):
+                    row["return_mail"] = True
+                    retire = True
             if retire:
                 pending.append(row)
         self._dismiss_pending(pending, locked_being=locked_being)
@@ -166,9 +197,22 @@ class MonitorEngine:
                 )
             affected = set()
             for row in pending:
+                if row.get("return_mail"):
+                    # Revoke an undelivered delegation without losing the bill.
+                    changed = c.execute(
+                        "UPDATE life_signals SET being_id='primary' WHERE id=? AND being_id=? "
+                        "AND consumed_at IS NULL AND episode_id IS NULL RETURNING severity",
+                        (row["id"], row["being_id"]),
+                    ).fetchone()
+                    if changed:
+                        affected.add(row["being_id"])
+                        if changed["severity"] == "urgent":
+                            c.execute("UPDATE beings SET wake_requested_at=COALESCE(wake_requested_at, ?) "
+                                      "WHERE id='primary'", (now,))
+                    continue
                 if "replacement" in row:
                     detail = json.loads(row["detail"])
-                    detail.update(calendar_events=0, calendar_conflicts=0, without_calendar="")
+                    detail.update(row.get("calendar_detail", dict(calendar_events=0, calendar_conflicts=0, without_calendar="")))
                     c.execute(
                         "UPDATE life_signals SET summary=?, detail=? WHERE id=? AND consumed_at IS NULL AND episode_id IS NULL",
                         (row["replacement"], json.dumps(detail), row["id"]),
@@ -179,7 +223,11 @@ class MonitorEngine:
                     (now, row["id"]),
                 )
                 if changed.rowcount:
-                    affected.add(row["being_id"])
+                    bid = row["being_id"]
+                    affected.add(bid)
+                    if row.get("reschedule") and self.store.kv_get(f"last_briefing_at:{bid}") == row["reschedule"]:
+                        self.store.kv_set(f"last_briefing_at:{bid}", "")
+                        self.store.kv_set(f"last_briefing_day:{bid}", "")
             for bid in affected:
                 c.execute(
                     "UPDATE beings SET wake_requested_at=NULL WHERE id=? "
@@ -292,24 +340,39 @@ class MonitorEngine:
 
     def model_signals(self, being_id: str, *, limit: int = 12) -> list[dict[str, Any]]:
         """The creator's activity history also contains withdrawn, never delivered records."""
-        cfg = self.world.config
         visible = []
-        for signal in self.recent_signals(being_id, limit=limit):
-            if signal["consumed_at"] and signal["episode_id"] is None:
-                continue
-            category = signal["category"]
-            detail = signal["detail"]
-            if self._prompt_disabled(category, detail):
-                continue
-            if not cfg.email_triage_enabled and signal["dedup_key"].startswith("email:"):
-                continue
-            if not cfg.connectors_enabled:
-                if category in ("calendar_conflict", "meeting_prep"):
-                    continue
-                if category == "briefing" and self._includes_calendar(signal["summary"], detail):
-                    continue
-            visible.append(signal)
+        before = 2**63 - 1
+        while len(visible) < limit:
+            rows = self.store.query(
+                "SELECT * FROM life_signals WHERE being_id=? AND id<? AND (consumed_at IS NULL OR episode_id IS NOT NULL) "
+                "ORDER BY id DESC LIMIT ?", (being_id, before, limit),
+            )
+            if not rows:
+                break
+            before = rows[-1]["id"]
+            for signal in rows:
+                signal["detail"] = json.loads(signal["detail"] or "{}")
+                if self._model_visible(being_id, signal):
+                    visible.append(signal)
+                    if len(visible) == limit:
+                        break
         return visible
+
+    def _model_visible(self, being_id: str, signal: dict[str, Any]) -> bool:
+        cfg = self.world.config
+        category = signal["category"]
+        detail = signal["detail"]
+        if self._prompt_disabled(category, detail):
+            return False
+        if signal["dedup_key"].startswith("email:"):
+            if not cfg.email_triage_enabled or not self._can_receive_mail(being_id, detail):
+                return False
+        if not cfg.connectors_enabled:
+            if category in ("calendar_conflict", "meeting_prep"):
+                return False
+            if category == "briefing" and self._includes_calendar(signal["summary"], detail):
+                return False
+        return True
 
     def mark_consumed(self, signal_ids: list[int], episode_id: int) -> None:
         if not signal_ids:
@@ -354,6 +417,8 @@ class MonitorEngine:
             raise ValueError("Monitor name is required.")
         cfg_obj = dict(config or {})
         if k == "http":
+            if not self.world.config.web_enabled:
+                raise ValueError("HTTP monitors require web access.")
             url = str(cfg_obj.get("url") or "").strip()
             if not url:
                 raise ValueError("HTTP monitor requires config.url.")
@@ -366,12 +431,12 @@ class MonitorEngine:
         now = utc_now()
         with self.store.tx() as c:
             c.execute(
-                "INSERT INTO monitors(being_id, name, kind, config, interval_minutes, cooldown_minutes, enabled, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "INSERT INTO monitors(being_id, name, kind, config, interval_minutes, cooldown_minutes, enabled, created_at, triage_authorized) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1) "
                 "ON CONFLICT(being_id, name) DO UPDATE SET "
                 "  last_state = CASE WHEN monitors.kind != excluded.kind OR monitors.config != excluded.config THEN '{}' ELSE monitors.last_state END, "
                 "  kind = excluded.kind, config = excluded.config, interval_minutes = excluded.interval_minutes, "
-                "  cooldown_minutes = excluded.cooldown_minutes, enabled = excluded.enabled",
+                "  cooldown_minutes = excluded.cooldown_minutes, enabled = excluded.enabled, triage_authorized = 1",
                 (being_id, clean_name, k, json.dumps(cfg_obj, ensure_ascii=False), interval, cooldown, 1 if enabled else 0, now),
             )
             row = c.execute("SELECT * FROM monitors WHERE being_id = ? AND name = ?", (being_id, clean_name)).fetchone()
@@ -386,7 +451,7 @@ class MonitorEngine:
 
     def toggle_monitor(self, monitor_id: int, enabled: bool) -> dict[str, Any] | None:
         with self.store.tx() as c:
-            c.execute("UPDATE monitors SET enabled = ? WHERE id = ?", (1 if enabled else 0, int(monitor_id)))
+            c.execute("UPDATE monitors SET enabled = ?, triage_authorized = 1 WHERE id = ?", (1 if enabled else 0, int(monitor_id)))
             row = c.execute("SELECT * FROM monitors WHERE id = ?", (int(monitor_id),)).fetchone()
         return self._decode_monitor(dict(row)) if row else None
 
@@ -423,6 +488,10 @@ class MonitorEngine:
         emitted: list[dict[str, Any]] = []
 
         try:
+            self.world.config.refresh()
+            if kind == "http" and not self.world.config.web_enabled:
+                return {"monitor_id": mid, "name": monitor["name"], "kind": kind, "signals": [],
+                        "state": {"skipped": "web_disabled"}}
             if kind == "http":
                 emitted, new_state = self._check_http(bid, monitor["name"], cfg, prev_state, cooldown)
             elif kind == "calendar":
@@ -575,14 +644,31 @@ class MonitorEngine:
         prep = {slot(e): e for e in upcoming}
         overlaps = {frozenset((conflict_slot(c["event_a"]), conflict_slot(c["event_b"]))) for c in conflicts}
         pending = self.store.query(
-            "SELECT id, being_id, category, detail, episode_id, severity FROM life_signals "
+            "SELECT id, being_id, category, detail, episode_id, severity, summary FROM life_signals "
             "WHERE being_id=? AND consumed_at IS NULL "
-            "AND (dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%')", (being_id,),
+            "AND (dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%' OR category='briefing')", (being_id,),
         )
         stale = []
+        calendar = None
         for row in pending:
             detail = json.loads(row["detail"])
-            if row["category"] == "meeting_prep":
+            if row["category"] == "briefing" and complete and self._includes_calendar(row["summary"], detail):
+                if calendar is None:
+                    horizon = min(end, now + timedelta(hours=24))
+                    scoped = [e for e in events if datetime.fromisoformat(e["start"]) < horizon]
+                    warnings = ["Only the scanned part of the day is shown."] if horizon < now + timedelta(hours=24) else []
+                    calendar = self.world.connectors.summarize_calendar_events(scoped, warnings, now)
+                base = self._briefing_base(detail)
+                heading, _, notes = base.partition("\n\n")
+                replacement = "\n\n".join(filter(None, (heading, self.world.proactive.calendar_section(calendar), notes)))
+                if len(replacement) > 1900:
+                    replacement = replacement[:1880].rstrip() + "\n… (truncated)"
+                if row["summary"] != replacement:
+                    row["replacement"] = replacement
+                    row["calendar_detail"] = dict(calendar_events=len(calendar["events"]),
+                                                  calendar_conflicts=len(calendar["conflicts"]), without_calendar=base)
+                    stale.append(row)
+            elif row["category"] == "meeting_prep":
                 start = datetime.fromisoformat(detail["start"])
                 current = prep.get(slot(detail))
                 changed = current and any(
@@ -608,6 +694,26 @@ class MonitorEngine:
                     lock.release()
                 return
         self._dismiss_pending(stale)
+
+    @staticmethod
+    def _conflict_key(conflict: dict[str, Any]) -> str:
+        pair = sorted((ev.get("uid", ""), ev["start"], ev["end"], ev["title"])
+                      for ev in (conflict["event_a"], conflict["event_b"]))
+        return "cal_conflict:" + hashlib.sha256(json.dumps(pair).encode()).hexdigest()
+
+    def _upgrade_conflict_keys(self, being_id: str) -> None:
+        # Legacy human-readable keys had a second colon, new hashes do not.
+        # Keep both pending and consumed receipts and their original timestamp.
+        rows = self.store.query(
+            "SELECT id, detail, dedup_key FROM life_signals WHERE being_id=? AND category='calendar_conflict' "
+            "AND dedup_key LIKE 'cal_conflict:%:%'", (being_id,),
+        )
+        if rows:
+            with self.store.tx() as c:
+                for row in rows:
+                    key = self._conflict_key(json.loads(row["detail"]))
+                    c.execute("UPDATE life_signals SET dedup_key=? WHERE id=? AND dedup_key=?",
+                              (key, row["id"], row["dedup_key"]))
 
     def _check_calendar(
         self,
@@ -640,10 +746,11 @@ class MonitorEngine:
             return f"{loc.strftime('%Y-%m-%d %H:%M')} {loc.tzname() or 'UTC'}"
 
         emitted: list[dict[str, Any]] = []
+        if conflicts:
+            self._upgrade_conflict_keys(being_id)
         for conf in conflicts:
             a, b = conf["event_a"], conf["event_b"]
-            pair = sorted((ev.get("uid", ""), ev["start"], ev["end"], ev["title"]) for ev in (a, b))
-            dkey = "cal_conflict:" + hashlib.sha256(json.dumps(pair).encode()).hexdigest()
+            dkey = self._conflict_key(conf)
             sig = self.record_signal(
                 being_id=being_id,
                 category="calendar_conflict",

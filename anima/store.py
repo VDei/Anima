@@ -411,6 +411,7 @@ CREATE TABLE IF NOT EXISTS monitors (
     being_id TEXT NOT NULL REFERENCES beings(id),
     name TEXT NOT NULL,
     kind TEXT NOT NULL,                          -- http | calendar | email_triage | system_metric
+    triage_authorized INTEGER NOT NULL DEFAULT 0,
     config TEXT NOT NULL DEFAULT '{}',           -- JSON config per monitor kind
     interval_minutes INTEGER NOT NULL DEFAULT 15,
     cooldown_minutes INTEGER NOT NULL DEFAULT 60,
@@ -551,6 +552,11 @@ class Store:
             self.conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_read_episode ON messages(read_episode_id)")
             if "habit_eligible" not in mcols:
                 self.conn.execute("ALTER TABLE messages ADD COLUMN habit_eligible INTEGER NOT NULL DEFAULT 1")
+            monitor_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(monitors)")}
+            if "triage_authorized" not in monitor_cols:
+                # Earlier builds did not distinguish creator from model grants.
+                self.conn.execute("ALTER TABLE monitors ADD COLUMN triage_authorized INTEGER NOT NULL DEFAULT 0")
+                self.conn.execute("UPDATE monitors SET enabled=0 WHERE kind='email_triage' AND being_id!='primary'")
             ecols = {row["name"] for row in self.conn.execute("PRAGMA table_info(episodes)")}
             if "resume_state" not in ecols:
                 self.conn.execute("ALTER TABLE episodes ADD COLUMN resume_state TEXT NOT NULL DEFAULT '{}'")

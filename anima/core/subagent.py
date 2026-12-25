@@ -149,6 +149,7 @@ class SubagentRunner:
         if not clean_goal:
             raise ValueError("Background task goal cannot be empty.")
         clean_mode = "check" if str(mode or "").strip().lower() == "check" else "research"
+        self.world.config.refresh()
         cap_conc = max(1, int(self.world.config.subagent_max_concurrent or 3))
         cfg_steps = int(self.world.config.subagent_max_steps or 25)
         step_limit = max(1, min(int(max_steps or cfg_steps), cfg_steps))

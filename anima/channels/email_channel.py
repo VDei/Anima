@@ -459,13 +459,17 @@ class EmailChannel:
 
         return saved_atts, doc_notes
 
+    def is_creator_address(self, address: str) -> bool:
+        return bool(address) and address.lower() in {
+            str(a).strip().lower() for a in (self.world.config.email_allowed_senders or [])
+        }
+
     def poll_once(self, *, being_id: str = "primary", wake_async: bool = True, defer_wake: bool = False) -> dict[str, Any]:
         """Poll inbox once: deliver creator-allowlisted forwards as messages, triage others into life_signals."""
         if not self.enabled:
             return {"creator_delivered": 0, "signals_created": 0, "urgent_wakes": 0}
 
         cfg = self.world.config
-        allowlist = {str(a).strip().lower() for a in (cfg.email_allowed_senders or []) if str(a).strip()}
         entries, cursor_update = self._fetch_entries(max_fetch=15, only_unseen_imap=True, skip_seen=True)
 
         creator_delivered = 0
@@ -487,13 +491,22 @@ class EmailChannel:
 
             uid_hash = hashlib.sha256(msg_id.encode("utf-8", errors="replace")).hexdigest()[:12]
             sender_addr = parsed["sender_addr"]
-            is_creator_sender = bool(allowlist and parsed.get("single_sender") and sender_addr in allowlist)
+            # Mailbox I/O may outlive edits made by the UI or another process.
+            # Classify each entry using the settings current at delivery.
+            cfg.refresh()
+            if not self.enabled:
+                return {"creator_delivered": creator_delivered, "signals_created": signals_created,
+                        "urgent_wakes": urgent_wakes}
+            is_creator_sender = bool(parsed.get("single_sender") and self.is_creator_address(sender_addr))
 
             if cfg.email_channel_enabled and is_creator_sender:
                 # There is one shared creator inbox. A monitor's owner only
                 # selects the recipient of non-creator triage signals.
                 recipient = "primary"
                 saved_atts, doc_notes = self._ingest_attachments(recipient, uid_hash, parsed["attachments"])
+                cfg.refresh()
+                if not cfg.email_channel_enabled or not self.is_creator_address(sender_addr):
+                    raise RuntimeError("Mailbox settings changed during attachment processing. Retry on next poll.")
                 header_line = f"[Email from {parsed['from_raw']}] Subject: {parsed['subject']}"
                 body_wrapped = wrap_untrusted_external(f"email:{sender_addr}", parsed["body"][:8000])
                 full_text = header_line + "\n" + body_wrapped
@@ -523,6 +536,10 @@ class EmailChannel:
                     if fkey:
                         self.world.store.kv_set(fkey, True)
                     continue
+                cfg.refresh()
+                if not self.enabled or is_creator_sender != bool(
+                        parsed.get("single_sender") and self.is_creator_address(sender_addr)):
+                    raise RuntimeError("Mailbox routing changed, keeping inbox cursor for retry.")
                 if cfg.email_triage_enabled and not is_creator_sender:
                     triage = classify_email_triage(parsed["subject"], parsed["from_raw"], parsed["body"])
                     if triage["severity"] in ("urgent", "normal"):
@@ -543,16 +560,15 @@ class EmailChannel:
                             effective_severity = "normal"
                         # The shared mailbox has one triage destination, independent
                         # of which poller wins. The oldest enabled monitor owns it.
-                        owner = self.world.store.query_one(
-                            "SELECT being_id FROM monitors WHERE enabled=1 AND kind='email_triage' ORDER BY id LIMIT 1"
-                        )
+                        owner = self.world.monitors.triage_owner()
                         sig = self.world.monitors.record_signal(
-                            being_id=owner["being_id"] if owner else "primary",
+                            being_id=owner,
                             category=triage["category"],
                             severity=effective_severity,
                             title=f"Email ({triage['category']}): {parsed['subject'][:120]}",
                             summary=wrapped_summary,
-                            detail={"message_id": msg_id, "from": parsed["from_raw"], "triage": triage},
+                            detail={"message_id": msg_id, "from": parsed["from_raw"], "triage": triage,
+                                    "sender_address": sender_addr if parsed.get("single_sender") else ""},
                             dedup_key=f"email:{uid_hash}",
                             wake_if_urgent=allow_urgent_wake,
                         )

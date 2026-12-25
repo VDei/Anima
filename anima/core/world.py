@@ -561,11 +561,26 @@ class World:
     def reserve_task_slot(self, limit: int) -> _HomeLock | None:
         # Keep these stable files even after release. Unlinking could allow
         # two processes to lock different inodes for the same slot.
-        for index in range(limit):
-            slot = _HomeLock(self.config.home / f".worker-slot-{index}.lock")
-            if slot.acquire():
-                return slot
+        # Serialize admission, including slots above a newly lowered limit.
+        # Old slot files remain on disk even when no task owns them.
+        with self.store.tx():
+            occupied = 0
+            for path in self.config.home.glob(".worker-slot-*.lock"):
+                probe = _HomeLock(path)
+                if probe.acquire():
+                    probe.release()
+                else:
+                    occupied += 1
+                    if occupied >= limit:
+                        return None
+            for index in range(limit):
+                slot = _HomeLock(self.config.home / f".worker-slot-{index}.lock")
+                if slot.acquire():
+                    return slot
         return None
+
+    def approval_lock(self, approval_id: int) -> _HomeLock:
+        return _HomeLock(self.config.home / f".approval-{int(approval_id)}.lock")
 
     def task_lock(self, task_id: int) -> _HomeLock:
         return _HomeLock(self.config.home / f".task-{task_id}.lock")
@@ -807,8 +822,11 @@ class World:
             elif isinstance(raw_att, list):
                 parsed = raw_att
             for item in parsed:
-                if isinstance(item, dict) and item.get("path") and not item.get("filename"):
-                    item["filename"] = Path(str(item["path"])).name
+                if isinstance(item, dict) and item.get("path"):
+                    if item.get("kind") == "image" or not item.get("filename"):
+                        # Media is served by its stored basename. Old email
+                        # rows contain the original MIME label instead.
+                        item["filename"] = Path(str(item["path"])).name
             r["attachments"] = parsed
         return rows
 
@@ -936,6 +954,7 @@ class World:
 
     def step_once(self) -> list[dict[str, Any]]:
         """Run sleep-active monitors/email/proactive checks and wake any due beings."""
+        self.config.refresh()
         self.monitors.dismiss_disabled_prompts()
         if self.is_paused():
             return []
@@ -1068,15 +1087,8 @@ class World:
         try:
             self.subagents.recover_orphaned_tasks()
             self.subagents.deliver_pending_notices()
+            self.approvals.recover_legacy_notices()
             self.approvals.deliver_pending_notices()
-            # Older versions left the claim in "approved" on an SMTP crash.
-            # Do not silently retry a send whose outcome cannot be proven.
-            with self.store.tx() as c:
-                c.execute(
-                    "UPDATE pending_approvals SET status='delivery_unknown', result=? "
-                    "WHERE action_type='send_email' AND status='approved'",
-                    ("Delivery unconfirmed. Verify the sent mailbox before retrying.",),
-                )
             # A separate CLI process can still own a live wake. Only recover
             # abandoned work, and let step_once respect the home pause flag.
             for row in self.store.query("SELECT id FROM beings WHERE status IN ('awake', 'dreaming')"):

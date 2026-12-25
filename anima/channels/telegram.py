@@ -176,7 +176,7 @@ class TelegramBridge:
         )
         with _secure_opener(url).open(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        self._remember_sent(chat_id, data, caption or f"(file: {safe_fn})")
+        self._remember_sent(chat_id, data, caption or f"(file: {safe_fn})", token.rpartition(":")[0])
         return data
 
     def send_document(
@@ -232,7 +232,7 @@ class TelegramBridge:
         )
         with _secure_opener(url).open(req, timeout=30.0) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        self._remember_sent(chat_id, data, "(voice message)")
+        self._remember_sent(chat_id, data, "(voice message)", token.rpartition(":")[0])
         return data
 
     def verify_bot(self) -> dict[str, Any]:
@@ -242,14 +242,16 @@ class TelegramBridge:
         # Telegram limit is 4096 chars per message
         for i in range(0, len(text), 4000):
             chunk = text[i:i + 4000]
+            bot_id = self.world.config.get_telegram_token().rpartition(":")[0]
             data = self._call("sendMessage", {"chat_id": chat_id, "text": chunk}, timeout=15.0)
-            self._remember_sent(chat_id, data, chunk)
+            self._remember_sent(chat_id, data, chunk, bot_id)
 
-    @staticmethod
-    def _sent_key(chat_id: str, message_id: int) -> str:
-        return f"{chat_id}:{message_id}"
+    def _sent_key(self, chat_id: str, message_id: int, bot_id: str | None = None) -> str:
+        if bot_id is None:
+            bot_id = self.world.config.get_telegram_token().rpartition(":")[0]
+        return f"{bot_id}:{chat_id}:{message_id}"
 
-    def _remember_sent(self, chat_id: str, data: dict[str, Any], text: str) -> None:
+    def _remember_sent(self, chat_id: str, data: dict[str, Any], text: str, bot_id: str | None = None) -> None:
         message_id = (data.get("result") or {}).get("message_id")
         if not isinstance(message_id, int) or message_id <= 0:
             return
@@ -257,7 +259,7 @@ class TelegramBridge:
         entry = {"sender": sender, "text": (text[:1600] + ("…" if len(text) > 1600 else "")) if sender else ""}
         with self.world.store.tx():
             recent = self.world.store.kv_get("telegram_sent_context", {})
-            recent[self._sent_key(chat_id, message_id)] = entry
+            recent[self._sent_key(chat_id, message_id, bot_id)] = entry
             self.world.store.kv_set("telegram_sent_context", dict(list(recent.items())[-256:]))
 
     def _send_notice(self, chat_id: str, text: str) -> None:
@@ -747,11 +749,15 @@ class TelegramBridge:
     def poll_once(self) -> int:
         if not self.enabled:
             return 0
+        bot = self.world.config.get_telegram_token().rpartition(":")[0]
         offset, done = self._update_offset()
         data = self._call(
             "getUpdates", {"offset": offset, "timeout": 10, "allowed_updates": ["message", "message_reaction"]},
             timeout=20.0,
         )
+        self.world.config.refresh()
+        if self.world.config.get_telegram_token().rpartition(":")[0] != bot:
+            return 0  # The old bot still owns this unacknowledged batch.
         updates = data.get("result") or []
         if updates and int(updates[-1]["update_id"]) < offset - 10:  # Telegram has ignored it, see _update_offset
             self.world.store.kv_set("telegram_offset", 0)
@@ -763,6 +769,8 @@ class TelegramBridge:
                 continue
             try:
                 self.world.config.refresh()  # e.g. `anima telegram --chat-id` while this poll was waiting
+                if self.world.config.get_telegram_token().rpartition(":")[0] != bot:
+                    break
                 handled += self._handle_updates([upd])
             except Exception as exc:
                 self._give_up_on_update(upd, exc)

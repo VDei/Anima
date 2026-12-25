@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import random
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 from typing import Any
 
 INCLINATIONS = [
@@ -318,6 +318,18 @@ def _image_attachment_hints(raw_attachments: Any, message_id: Any, *, sender_typ
     return hints
 
 
+def _wake_time(value: str, zone: tzinfo | None) -> str:
+    if zone is not None and value:
+        try:
+            date = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+            return date.astimezone(zone).strftime("%Y-%m-%d %H:%M %Z")
+        except ValueError:
+            pass
+    return value[:16]
+
+
 def build_wake_message(
     *,
     being: dict[str, Any],
@@ -336,8 +348,9 @@ def build_wake_message(
     life_signals: list[dict[str, Any]] | None = None,
     included_signal_ids: list[int] | None = None,
     habit_hint: str = "",
+    zone: tzinfo | None = None,
 ) -> str:
-    now_local = datetime.now().strftime("%Y-%m-%d %H:%M")
+    now_local = datetime.now(zone).strftime("%Y-%m-%d %H:%M %Z").strip()
     state = json.loads(being["state"])
     parts: list[str] = [f"It is {now_local}. You just woke up (trigger: {trigger})."]
 
@@ -370,7 +383,7 @@ def build_wake_message(
             parts.append(f"Note left for your arrival (a wish, not an order): {birth_wish}")
     elif last_episode:
         parts.append(
-            f"Last waking (#{last_episode['id']}, {last_episode['started_at'][:16]}): "
+            f"Last waking (#{last_episode['id']}, {_wake_time(last_episode['started_at'], zone)}): "
             f"{last_episode.get('summary') or '(quiet)'}"
         )
         if last_episode.get("intention"):
@@ -390,7 +403,7 @@ def build_wake_message(
                 break
             mid = m.get("id")
             who = "Creator" if m.get("sender_type") == "creator" else "You"
-            ts = str(m.get("created_at") or "")[:16]
+            ts = _wake_time(str(m.get("created_at") or ""), zone)
             ch = str(m.get("channel") or "").strip()
             meta_parts = [p for p in (ts, f"via {ch}" if ch else "", f"message #{mid}" if mid is not None else "") if p]
             body = _fit_text(str(m.get("content") or ""), RECENT_MESSAGE_MAX_CHARS)
@@ -434,7 +447,7 @@ def build_wake_message(
                 sender = f"Being ({m.get('sender_name') or m['sender_id']})"
             hints = _image_attachment_hints(m.get("attachments"), m.get("id"), sender_type=stype)
             id_bit = f", message #{m['id']}" if (hints and m.get("id") is not None) else ""
-            parts.append(f"- From **{sender}** ({m['created_at'][:16]}, via {m['channel']}{id_bit}):\n  {m['content']}")
+            parts.append(f"- From **{sender}** ({_wake_time(m['created_at'], zone)}, via {m['channel']}{id_bit}):\n  {m['content']}")
 
     if life_signals:
         parts.append("\n## Pending Life Signals & Monitors")
@@ -448,7 +461,7 @@ def build_wake_message(
             fitted = _fit_text(raw_sum, per_cap)
             if "<untrusted_external_content" in fitted and "</untrusted_external_content>" not in fitted:
                 fitted = fitted.rstrip() + "\n</untrusted_external_content>"
-            entry = f"- [{sev} / {cat}] **{s.get('title', '')}** ({str(s.get('created_at') or '')[:16]}):\n  {fitted}"
+            entry = f"- [{sev} / {cat}] **{s.get('title', '')}** ({_wake_time(str(s.get('created_at') or ''), zone)}):\n  {fitted}"
             if sig_used > 0 and sig_used + len(entry) > sig_budget:
                 break
             parts.append(entry)

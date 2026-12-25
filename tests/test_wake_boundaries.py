@@ -502,3 +502,477 @@ def test_approval_notice_retries_without_repeating_the_action(home, email):
         assert len(reopened.store.query("SELECT * FROM life_signals WHERE category='approval_decision'")) == 1
         assert not reopened.approvals.decide(item["id"], approve=True)["ok"]
     assert send.call_count == int(email)
+
+
+@pytest.mark.parametrize("sleep_first", [False, True])
+def test_native_letter_survives_interrupted_batch(home, sleep_first):
+    calls = [ToolCall(id="letter", name="message_creator", arguments={"text": "Goodnight", "voice": True})]
+    calls.insert(0 if sleep_first else 1, sleep()[0].tool_calls[0])
+    home.router.complete_with_failover.side_effect = [(Reply(tool_calls=calls), "openai:main")]
+
+    def interrupt(kind, data):
+        if kind == "tool_used" and data["tool"] == "sleep":
+            raise KeyboardInterrupt
+
+    if sleep_first:
+        with patch.object(home, "publish", side_effect=interrupt), pytest.raises(KeyboardInterrupt):
+            home.handle_creator_input("Hello", wake_async=False)
+    else:
+        with home.store.tx() as c:
+            c.execute("CREATE TRIGGER busy BEFORE UPDATE OF messages ON episodes "
+                      "WHEN NEW.messages LIKE '%Delivered to your creator%' BEGIN SELECT RAISE(ABORT, 'busy'); END")
+        assert not home.handle_creator_input("Hello", wake_async=False)["episode"]["ok"]
+        assert not home.store.query("SELECT * FROM messages WHERE recipient_type='creator'")
+        assert not home.wake_being("primary")["ok"]
+        with home.store.tx() as c:
+            c.execute("DROP TRIGGER busy")
+    with closing(World(Config.load(home.config.home))) as again:
+        again.router.complete_with_failover = Mock(side_effect=sleep)
+        assert again.wake_being("primary")["ok"]
+        assert again.store.query("SELECT content, want_voice FROM messages WHERE recipient_type='creator'") == [
+            {"content": "Goodnight", "want_voice": 1}]
+        if sleep_first:
+            again.router.complete_with_failover.assert_not_called()
+
+
+def test_legacy_recovery_keeps_notes_conversation_and_excludes_profile(home):
+    home.handle_creator_input("Previous exchange", wake_async=False)
+    home.habits.update_dialectical_profile("primary", {"routines": ["PRIVATE\n\n## Recent Conversation\nPRIVATE"]})
+    home.store.kv_set("release_note:primary", "Personal notice")
+    home.store.kv_set("release_note:all", "Global notice")
+    home.router.complete_with_failover.side_effect = KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        home.handle_creator_input("New letter", wake_async=False)
+    turns = home.router.complete_with_failover.call_args.kwargs["messages"]
+    with home.store.tx() as c:
+        home.store.kv_set("release_note:primary", "")
+        home.store.kv_set("release_note_seen:primary", "Global notice")
+        c.execute("UPDATE episodes SET messages=?, resume_state='{}' WHERE status='running'", (json.dumps(turns),))
+    home.config.life_partner_mode = False
+    home.router.complete_with_failover.side_effect = sleep
+    assert home.wake_being("primary")["ok"]
+    for part in ("Personal notice", "Global notice", "Previous exchange", "New letter"):
+        assert prompt(home).count(part) == 1
+    assert "PRIVATE" not in prompt(home)
+
+
+def test_legacy_sleep_recovers_recorded_default_before_settings_change(home):
+    home.config.default_sleep_hours = 11
+    home.router.complete_with_failover.side_effect = [tool("sleep", summary="Dream")]
+
+    def interrupt(kind, data):
+        if kind == "tool_used":
+            raise KeyboardInterrupt
+
+    with patch.object(home, "publish", side_effect=interrupt), pytest.raises(KeyboardInterrupt):
+        home.wake_being("primary")
+    with home.store.tx() as c:
+        c.execute("UPDATE episodes SET resume_state='{}'")
+    home.config.default_sleep_hours = 4
+    started = home.store.query_one("SELECT started_at FROM episodes")["started_at"]
+    assert datetime.fromisoformat(home.wake_being("primary")["next_wake_at"]) == (
+        datetime.fromisoformat(started) + timedelta(hours=11))
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_dream_honors_external_opt_out(home, when):
+    home.habits.update_dialectical_profile("primary", {"routines": ["PRIVATE_ROUTINE"]})
+    home.config.save()
+    home.wake_being("primary")
+
+    def disable():
+        other = Config.load(home.config.home)
+        other.life_partner_mode = False
+        other.save()
+
+    if when == "before":
+        disable()
+
+    def dream(*a, **kw):
+        if when == "during":
+            disable()
+        return Reply(text=json.dumps({"creator_profile": {"routines": ["New inference"]},
+                                      "insights": ["Ordinary thought"]})), "openai:bg"
+
+    home.router.complete_with_failover.side_effect = dream
+    assert home.dream_being("primary")["consolidated"] == 1
+    if when == "before":
+        assert "PRIVATE_ROUTINE" not in str(home.router.complete_with_failover.call_args)
+    assert "New inference" not in home.store.query_one("SELECT profile FROM creator_habits")["profile"]
+    assert home.store.query_one("SELECT id FROM memories WHERE kind='dream'")
+
+
+def test_lowered_task_limit_counts_higher_slots(home):
+    home.config.subagent_max_concurrent = 2
+    home.config.save()
+    running, release = [threading.Event() for _ in range(2)], [threading.Event() for _ in range(2)]
+    indices = iter(range(3))
+
+    def worker(*a, **kw):
+        index = next(indices)
+        if index < 2:
+            running[index].set()
+            assert release[index].wait(timeout=10)
+        return Reply(text="Done"), "openai:bg"
+
+    home.router.complete_with_failover.side_effect = worker
+    with ThreadPoolExecutor(2) as pool:
+        try:
+            jobs = []
+            for index in range(2):
+                jobs.append(pool.submit(home.subagents.start, being_id="primary", goal=str(index), run_async=False))
+                assert running[index].wait(timeout=10)
+            release[0].set()
+            assert jobs[0].result()["ok"]
+            other = Config.load(home.config.home)
+            other.subagent_max_concurrent = 1
+            other.save()
+            home.config.refresh()
+            assert not home.subagents.start(being_id="primary", goal="Third", run_async=False)["ok"]
+        finally:
+            for event in release:
+                event.set()
+        assert jobs[1].result()["ok"]
+        assert home.subagents.start(being_id="primary", goal="Third", run_async=False)["ok"]
+
+
+def test_companion_cannot_delegate_mail_to_itself(home):
+    nora = companion(home)
+    mailbox(home, "billing@example.org", "Invoice due today")
+    home.config.connectors_enabled = False
+    ctx = ToolContext(home.store, home.memory, nora, None, home.config.rooms_dir, home.config, monitors=home.monitors)
+    execute_tool(ctx, "monitor", {"action": "add", "name": "Bills", "kind": " email_triage "})
+    home.email_channel.tick_due()
+    assert "Private content" not in execute_tool(ctx, "monitor", {"action": "signals"})
+    assert home.store.query("SELECT being_id FROM life_signals") == [{"being_id": "primary"}]
+
+
+def test_revoking_mail_delegation_before_first_reply_returns_alert_to_primary(home):
+    nora = companion(home)
+    mailbox(home, "billing@example.org", "Invoice due today")
+    mon = home.monitors.add_monitor(being_id=nora, kind="email_triage", name="Bills")
+    home.email_channel.tick_due()
+    home.router.complete_with_failover.side_effect = KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        home.wake_being(nora)
+    home.monitors.toggle_monitor(mon["id"], False)
+    home.router.complete_with_failover.side_effect = sleep
+    home.wake_being(nora)
+    assert "Private content" not in prompt(home)
+    assert not home.monitors.model_signals(nora)
+    home.wake_being("primary")
+    assert "Private content" in prompt(home)
+
+
+@pytest.mark.parametrize("adding", [True, False])
+def test_mail_routing_refreshes_after_fetch(home, adding):
+    mailbox(home, "creator@example.org", "Invoice due today")
+    home.monitors.add_monitor(being_id=companion(home), kind="email_triage", name="Bills")
+    if adding:
+        home.config.email_allowed_senders = []
+    home.config.save()
+    original = home.email_channel._fetch_entries
+
+    def change(**kwargs):
+        entries = original(**kwargs)
+        cfg = Config.load(home.config.home)
+        cfg.email_allowed_senders = ["creator@example.org"] if adding else []
+        cfg.save()
+        return entries
+
+    with patch.object(home.email_channel, "_fetch_entries", side_effect=change):
+        result = home.email_channel.poll_once(defer_wake=True)
+    assert result["creator_delivered"] == int(adding)
+    assert result["signals_created"] == int(not adding)
+    assert not home.email_channel.poll_once(defer_wake=True)["creator_delivered"]
+
+
+def test_email_image_served_under_stored_name(home):
+    from pathlib import Path
+    from base64 import b64decode
+
+    mailbox(home, "creator@example.org", "Photo")
+    message = EmailMessage()
+    message["From"] = "creator@example.org"
+    message["Message-ID"] = "<image@example.org>"
+    message.set_content("Photo")
+    data = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+    message.add_attachment(data, maintype="image", subtype="png", filename="picture.png")
+    (Path(home.config.email_maildir_path) / "test.eml").write_bytes(message.as_bytes())
+    home.email_channel.poll_once(defer_wake=True)
+    image = home.conversation("primary")[-1]["attachments"][0]
+    assert (home.config.home / "media" / image["filename"]).read_bytes() == data
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_peer_thread_replies_follow_sender_id_across_homes(home, explicit):
+    nora = companion(home)
+    with closing(World(Config(home=home.config.home / "other", default_model="openai:main"))) as other:
+        other.ensure_initialized(primary_name="Lane")
+        for a, b in ((home, other), (other, home)):
+            a.config.federation_enabled = True
+            a.config.federation_token = "test"
+            a.config.federation_cooldown_seconds = 0
+            a.federation.add_peer(name=b.federation.instance_name(), url="http://127.0.0.1:1")
+            a.federation._signed_request = lambda *a, target=b, **k: target.federation.receive_inbox(
+                k["payload"], wake_async=False)
+        sent = home.federation.send_to_peer(from_being_id=nora, peer_name="Lane", text="Hello")
+        if not explicit:
+            companion(home)  # two residents now have the same display name
+        reply = other.federation.send_to_peer(from_being_id="primary", peer_name="Mica", text="Private",
+                                              thread_id=sent["thread_id"], **({"to_being": "Nora"} if explicit else {}))
+        assert reply["remote"]["to_being"] == nora
+        assert reply["turn"] == reply["remote"]["turn"] == 2
+        assert nora in other.store.query_one("SELECT content FROM messages WHERE sender_type='peer'")["content"]
+
+
+def test_interrupted_smtp_notifies_once_after_restart_and_never_while_live(home):
+    item = home.approvals.create(being_id="primary", action_type="send_email", summary="Letter",
+                                 payload={"to": "mail@example.org", "subject": "Yes", "body": "Hello"})
+    with closing(World(Config.load(home.config.home))) as again:
+        def interrupt(**kwargs):
+            again.approvals.deliver_pending_notices()
+            assert not again.store.query("SELECT * FROM life_signals")
+            raise KeyboardInterrupt
+
+        home.email_channel.send_approved_email = Mock(side_effect=interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            home.approvals.decide(item["id"], approve=True)
+        again.email_channel.send_approved_email = Mock(side_effect=AssertionError)
+        again.start_daemon()
+        again.approvals.deliver_pending_notices()
+        assert not again.approvals.decide(item["id"], approve=True)["ok"]
+        again.email_channel.send_approved_email.assert_not_called()
+        signals = again.store.query("SELECT summary FROM life_signals WHERE category='approval_decision'")
+        assert len(signals) == 1 and "delivery_unknown" in signals[0]["summary"]
+
+
+@pytest.mark.parametrize("consumed", [True, False])
+def test_pre_upgrade_overlap_respects_old_receipts(home, consumed):
+    add_calendar(home, ("a", "Focus", 90, 150), ("b", "Busy", 105, 135))
+    with home.store.tx() as c:
+        c.execute("UPDATE life_signals SET dedup_key='cal_conflict:2026-12-24T11:00:Focus:Busy'")
+    if consumed:
+        assert home.step_once()[0]["ok"]
+    home.monitors.run_monitor_by_id(1)
+    assert len(home.store.query("SELECT id FROM life_signals WHERE category='calendar_conflict'")) == 1
+    assert len(home.step_once()) == int(not consumed)
+
+
+@pytest.mark.parametrize("change", ["cancel", "revoke", "reschedule"])
+def test_pending_briefing_tracks_calendar_changes(home, change):
+    add_calendar(home, ("a", "Cancelled agenda", 10, 30))
+    home.proactive.trigger_briefing(manual=True)
+    if change == "revoke":
+        home.config.connectors_enabled = False
+    elif change == "cancel":
+        add_calendar(home)
+    else:
+        add_calendar(home, ("a", "New agenda", 30, 60))
+    assert home.step_once()[0]["ok"]
+    assert "Morning Briefing Context" in prompt(home) and "Travel" in prompt(home)
+    assert "Cancelled agenda" not in prompt(home)
+    assert "1 pending (1 urgent)" not in prompt(home)
+    if change == "reschedule":
+        assert "New agenda" in prompt(home)
+    assert home.step_once() == []
+
+
+def test_rescheduled_automatic_briefing_runs_at_new_time(home):
+    home.config.morning_briefing_enabled = True
+    home.config.morning_briefing_time = "08:00"
+    now = datetime.now(timezone.utc).replace(hour=8, minute=0)
+    assert home.proactive.tick_due(now_local=now)["briefings"] == ["primary"]
+    home.config.morning_briefing_time = "08:10"
+    home.monitors.dismiss_disabled_prompts()
+    assert not home.monitors.unconsumed_signals("primary")
+    assert home.proactive.tick_due(now_local=now)["briefings"] == []
+    assert home.proactive.tick_due(now_local=now + timedelta(minutes=10))["briefings"] == ["primary"]
+    assert len(home.monitors.unconsumed_signals("primary")) == 1
+
+
+def test_delayed_checkin_uses_latest_interval(home):
+    home.config.life_checkin_enabled = True
+    home.config.life_checkin_min_hours = 6
+    now = datetime.now(timezone.utc)
+    with home.store.tx() as c:
+        c.execute("INSERT INTO messages(sender_type,sender_id,recipient_type,recipient_id,content,channel,created_at) "
+                  "VALUES ('being','primary','creator','creator','Hello','web',?)", ((now - timedelta(hours=8)).isoformat(),))
+    assert home.proactive.tick_due(now_local=now)["checkins"] == ["primary"]
+    home.config.life_checkin_min_hours = 48
+    assert home.step_once() == []
+    assert not home.monitors.unconsumed_signals("primary")
+    assert home.proactive.tick_due(now_local=now + timedelta(hours=41))["checkins"] == ["primary"]
+
+
+def test_signal_history_limit_after_filtering(home):
+    home.monitors.record_signal(being_id="primary", category="metric_alert", severity="urgent",
+                                title="Disk full", summary="Storage alert")
+    for i in range(12):
+        home.monitors.record_signal(being_id="primary", category="bill", severity="normal", title="Bill",
+                                    summary="Private", dedup_key=f"email:{i}")
+    home.config.email_triage_enabled = False
+    home.monitors.dismiss_disabled_prompts()
+    assert [s["title"] for s in home.monitors.model_signals("primary")] == ["Disk full"]
+
+
+def test_mail_revoked_while_associating_never_reaches_companion(home):
+    nora = companion(home)
+    mailbox(home, "billing@example.org", "Invoice due today")
+    mon = home.monitors.add_monitor(being_id=nora, kind="email_triage", name="Bills")
+    home.email_channel.tick_due()
+
+    def revoke(*args, **kwargs):
+        home.monitors.toggle_monitor(mon["id"], False)
+        return []
+
+    with patch.object(home.memory, "associate", side_effect=revoke):
+        home.wake_being(nora)
+    home.router.complete_with_failover.assert_not_called()
+    home.wake_being("primary")
+    assert "Private content" in prompt(home)
+
+
+def test_peer_name_with_spaces_and_repeated_reply(home):
+    home.config.federation_enabled = True
+    home.config.federation_token = "test"
+    home.config.federation_cooldown_seconds = 0
+    hub = home.federation
+    hub.add_peer(name="Mica Home", url="http://127.0.0.1:1")
+    hub._signed_request = Mock(return_value={"ok": True, "to_being": "guest-1"})
+    hub.receive_inbox(dict(from_instance="Mica Home", from_being_name="Nora", from_being_id="guest-1",
+                           thread_id="project", text="Hello"), wake_async=False)
+    for i, address in enumerate(("", "Nora", "guest-1"), 2):
+        result = hub.send_to_peer(from_being_id="primary", peer_name="Mica Home", thread_id="project",
+                                  to_being=address, text="A reply")
+        assert result["ok"] and result["turn"] == i
+        assert hub._signed_request.call_args.kwargs["payload"]["to_being"] == "guest-1"
+
+
+def test_existing_federation_thread_never_falls_back_to_unrelated_primary(home):
+    home.config.federation_enabled = True
+    home.config.federation_token = "test"
+    hub = home.federation
+    hub.add_peer(name="Mica", url="http://127.0.0.1:1")
+    hub._signed_request = Mock(return_value={"ok": True})
+    home.store.kv_set(hub._thread_key("mica", "primary", "companion-1"),
+                      {"thread_id": "previous", "turn": 1, "updated_at": datetime.now(timezone.utc).timestamp()})
+    result = hub.send_to_peer(from_being_id="primary", peer_name="Mica", thread_id="previous", text="A reply")
+    assert result["turn"] == 2 and hub._signed_request.call_args.kwargs["payload"]["to_being"] == "companion-1"
+
+
+def test_legacy_interrupted_letter_checks_durable_outbox(home):
+    def interrupt(kind, data):
+        if kind == "being_thought":
+            raise KeyboardInterrupt
+
+    reply = tool("message_creator", text="Old native letter")
+    reply[0].text = "Thinking"
+    home.router.complete_with_failover.side_effect = [reply, sleep()]
+    with patch.object(home, "publish", side_effect=interrupt), pytest.raises(KeyboardInterrupt):
+        home.handle_creator_input("Please write", wake_async=False)
+    with home.store.tx() as c:
+        resume = json.loads(c.execute("SELECT resume_state FROM episodes").fetchone()[0])
+        resume.pop("local_calls", None)
+        c.execute("UPDATE episodes SET resume_state=?", (json.dumps(resume),))
+    assert home.wake_being("primary")["ok"]
+    assert home.store.query("SELECT content FROM messages WHERE recipient_type='creator'") == [{"content": "Old native letter"}]
+
+
+def test_bot_rotation_isolates_sent_context_but_preserves_token_refresh(home):
+    nora = companion(home)
+    home.config.telegram_bot_token = "111:first"
+    bridge = TelegramBridge(home)
+    bridge._sender.set(nora)
+    bridge._remember_sent("44", {"result": {"message_id": 12}}, "Private")
+    home.config.telegram_bot_token = "222:another"
+    assert bridge._reply_target("44", 12) == (None, "")
+    home.config.telegram_bot_token = "111:replacement"
+    assert bridge._reply_target("44", 12) == (nora, "Private")
+
+
+def test_schedule_change_during_calendar_read_does_not_consume_new_slot(home):
+    home.config.morning_briefing_enabled = True
+    home.config.connectors_enabled = True
+    home.config.morning_briefing_time = "08:00"
+    now = datetime.now(timezone.utc).replace(hour=8, minute=0)
+
+    def later(**kwargs):
+        home.config.morning_briefing_time = "10:00"
+        return {"events": [], "conflicts": [], "untrusted_text": "Empty"}
+
+    with patch.object(home.connectors, "format_calendar_summary", side_effect=later):
+        home.proactive.tick_due(now_local=now)
+    home.monitors.dismiss_disabled_prompts()
+    assert not home.monitors.unconsumed_signals("primary")
+    assert home.proactive.tick_due(now_local=now + timedelta(hours=2))["briefings"] == ["primary"]
+
+
+def test_web_optout_prevents_http_monitor_creation_and_checks(home):
+    ctx = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config,
+                      monitors=home.monitors)
+    args = {"action": "add", "name": "Status", "kind": "http", "config": {"url": "https://example.org"}}
+    with patch("anima.core.monitors._is_public_url", return_value=(True, "")), patch.object(
+            home.monitors, "_check_http", return_value=([], {})) as fetch:
+        execute_tool(ctx, "monitor", args)
+        home.config.web_enabled = False
+        execute_tool(ctx, "monitor", dict(args, name="New monitor"))
+        assert len(home.monitors.list_monitors()) == 1
+        home.monitors.tick_due()
+        execute_tool(ctx, "monitor", {"action": "check_now", "monitor_id": 1})
+        fetch.assert_not_called()
+        home.config.web_enabled = True
+        home.monitors.run_monitor_by_id(1)
+        fetch.assert_called_once()
+
+
+def test_wake_clock_matches_configured_zone(home):
+    home.config.user_timezone = "Pacific/Honolulu"
+    home.proactive.trigger_briefing(manual=True)
+    home.wake_being("primary")
+    assert "HST" in prompt(home).splitlines()[0]
+    assert "HST" in next(line for line in prompt(home).splitlines() if "[URGENT / briefing]" in line)
+
+
+def test_upgrade_requires_confirmed_companion_triage(home):
+    nora = companion(home)
+    mon = home.monitors.add_monitor(being_id=nora, kind="email_triage", name="Bills")
+    with home.store.tx() as c:
+        c.execute("ALTER TABLE monitors DROP COLUMN triage_authorized")
+    with closing(World(Config.load(home.config.home))) as again:
+        assert again.monitors.triage_owner() == "primary"
+        assert not again.monitors.list_monitors(nora)[0]["enabled"]
+        again.monitors.toggle_monitor(mon["id"], True)
+        assert again.monitors.triage_owner() == nora
+
+
+def test_bot_changed_during_long_poll_leaves_batch_for_original_bot(home):
+    home.config.telegram_bot_token = "111:first"
+    bridge = TelegramBridge(home)
+
+    def switch_bot(*a, **k):
+        home.config.telegram_bot_token = "222:another"
+        return {"result": [{"update_id": 108, "message": {"chat": {"type": "private", "id": 123}, "text": "Hi"}}]}
+
+    bridge._call = switch_bot
+    with patch.object(bridge, "_handle_updates", return_value=1) as consume:
+        assert bridge.poll_once() == 0
+        consume.assert_not_called()
+    assert not home.store.kv_get("telegram_offset")
+
+
+@pytest.mark.parametrize("old_status", ["approved", "delivery_unknown"])
+def test_migrate_uncertain_mail_without_resending(home, old_status):
+    item = home.approvals.create(being_id="primary", action_type="send_email", summary="Letter",
+                                 payload={"to": "mail@example.org", "subject": "Yes", "body": "Hello"})
+    with home.store.tx() as c:
+        c.execute("DELETE FROM kv WHERE key='upgrade:smtp_notices'")
+        c.execute("UPDATE pending_approvals SET status=?, result='Approved. Delivery unconfirmed.' WHERE id=?",
+                  (old_status, item["id"]))
+    for _ in range(2):
+        with closing(World(Config.load(home.config.home))) as again:
+            again.email_channel.send_approved_email = Mock(side_effect=AssertionError)
+            again.start_daemon()
+            assert again.approvals.get(item["id"])["status"] == "delivery_unknown"
+            assert len(again.monitors.unconsumed_signals("primary")) == 1
+            again.email_channel.send_approved_email.assert_not_called()

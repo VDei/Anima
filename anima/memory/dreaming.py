@@ -120,6 +120,12 @@ def consolidate_sleep(
     except Exception:
         lint_block = ""
 
+    cfg = getattr(router, "config", None)
+    if cfg is not None:
+        cfg.refresh()
+        life_partner_mode = life_partner_mode and cfg.life_partner_mode
+        if not life_partner_mode:
+            existing_habit_profile = {}
     system = (
         "You are consolidating your own recent wake episodes during quiet sleep. "
         "Write in your own authentic voice and preferred language. "
@@ -270,7 +276,9 @@ def consolidate_sleep(
         memory.add_memory(being_id, ins, kind="dream", importance=4, tags=["dream", "consolidation"], episode_id=dream_ep_id)
 
     # Settings can change while the provider is consolidating a dream.
-    if life_partner_mode and creator_profile_in and router.config.life_partner_mode:
+    if cfg is not None:
+        cfg.refresh()
+    if life_partner_mode and creator_profile_in and cfg is not None and cfg.life_partner_mode:
         try:
             merged_prof = dict(existing_habit_profile)
             for k, cap in (("routines", 6), ("preferences", 6), ("life_priorities", 6), ("open_hypotheses", 4)):

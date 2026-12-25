@@ -586,6 +586,12 @@ class ConnectorManager:
     ) -> dict[str, Any]:
         warnings: list[str] = []
         events = self.fetch_calendar_events(hours_ahead=hours_ahead, today=today, now_utc=now_utc, warnings=warnings)
+        return self.summarize_calendar_events(events, warnings, now_utc)
+
+    def summarize_calendar_events(
+        self, events: list[dict[str, Any]], warnings: list[str], now_utc: datetime | None,
+    ) -> dict[str, Any]:
+        """Render a verified scan without fetching the same calendar twice."""
         conflicts = detect_calendar_conflicts(events, now_utc=now_utc or datetime.now(timezone.utc))
         prep = upcoming_meeting_prep(events, now_utc=now_utc, within_minutes=120)
         display_tz = self.config.get_timezone()

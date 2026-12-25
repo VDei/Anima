@@ -150,6 +150,15 @@ class ApprovalQueue:
         note: str = "",
     ) -> dict[str, Any]:
         """Atomically approve or reject a pending request (prevents double-execution)."""
+        lock = self.world.approval_lock(approval_id)
+        if not lock.acquire():
+            return {"ok": False, "error": f"Approval #{approval_id} is already being decided."}
+        try:
+            return self._decide_locked(approval_id, approve, decided_by, note)
+        finally:
+            lock.release()
+
+    def _decide_locked(self, approval_id: int, approve: bool, decided_by: str, note: str) -> dict[str, Any]:
         now = utc_now()
         target_status = "approved" if approve else "rejected"
         with self.store.tx() as c:
@@ -174,7 +183,9 @@ class ApprovalQueue:
                 )
             else:
                 c.execute("UPDATE pending_approvals SET result=? WHERE id=?", (note.strip()[:600], approval_id))
-                c.execute("INSERT INTO pending_approval_notices VALUES (?)", (approval_id,))
+            # A crash during SMTP leaves a durable unknown-outcome notice.
+            # The OS lock keeps another process from announcing it prematurely.
+            c.execute("INSERT INTO pending_approval_notices VALUES (?)", (approval_id,))
 
         item = dict(row)
         try:
@@ -207,7 +218,6 @@ class ApprovalQueue:
                     "UPDATE pending_approvals SET status = ?, result = ? WHERE id = ?",
                     (final_status, result_text[:600], int(approval_id)),
                 )
-                c.execute("INSERT INTO pending_approval_notices VALUES (?)", (approval_id,))
 
         self.store.log_event(
             "approval_decided",
@@ -224,9 +234,33 @@ class ApprovalQueue:
             return {"ok": False, "error": result_text, **outcome}
         return {"ok": True, **outcome}
 
+    def recover_legacy_notices(self) -> None:
+        # A previous build left the pre-SMTP claim without a notification.
+        # Backfill once. An expired signal must never reappear after pruning.
+        with self.store.tx() as c:
+            if self.store.kv_get("upgrade:smtp_notices"):
+                return
+            c.execute(
+                "UPDATE pending_approvals SET status='delivery_unknown', result=? "
+                "WHERE action_type='send_email' AND status='approved'",
+                ("Delivery unconfirmed. Verify the sent mailbox before retrying.",),
+            )
+            c.execute(
+                "INSERT OR IGNORE INTO pending_approval_notices(approval_id) "
+                "SELECT a.id FROM pending_approvals a WHERE a.action_type='send_email' AND a.status='delivery_unknown' "
+                "AND NOT EXISTS (SELECT 1 FROM life_signals s WHERE s.being_id=a.being_id "
+                "AND s.dedup_key='approval_dec:' || a.id)"
+            )
+            self.store.kv_set("upgrade:smtp_notices", True)
+
     def deliver_pending_notices(self) -> None:
         for row in self.store.query("SELECT approval_id FROM pending_approval_notices ORDER BY approval_id"):
-            self._deliver_notice(row["approval_id"])
+            lock = self.world.approval_lock(row["approval_id"])
+            if lock.acquire():
+                try:
+                    self._deliver_notice(row["approval_id"])
+                finally:
+                    lock.release()
 
     def _deliver_notice(self, approval_id: int) -> None:
         # Only the notification is retryable. Never invoke SMTP in recovery.
@@ -278,6 +312,14 @@ class ProactiveLifeEngine:
             now_l = now_local
         return now_l, now_l.astimezone(timezone.utc)
 
+    @staticmethod
+    def calendar_section(cal: dict[str, Any]) -> str:
+        text = str(cal["untrusted_text"] or "")
+        if len(text) > 1150:
+            end = "</untrusted_external_content>"
+            text = text[:1100].rstrip() + "\n... (truncated)\n" + end if end in text else text[:1150]
+        return "Calendar (next 24h):\n" + text
+
     def trigger_briefing(
         self,
         being_id: str = "primary",
@@ -285,12 +327,14 @@ class ProactiveLifeEngine:
         now_local: datetime | None = None,
         wake_now: bool = True,
         manual: bool = False,
+        schedule: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Compile a grounded morning briefing bundle (calendar, conflicts, signals count, diary threads) and queue a wake."""
+        """Compile a grounded morning briefing bundle (calendar, conflicts, diary threads) and queue a wake."""
         being = self.world.get_being(being_id)
         if not being:
             raise ValueError(f"Unknown being '{being_id}'.")
         bid = str(being["id"])
+        schedule = schedule or [self.world.config.morning_briefing_time, self.world.config.user_timezone]
         now_l, now_utc = self._resolve_local_and_utc(now_local)
         today_str = now_l.strftime("%Y-%m-%d")
         tz_lbl = now_l.tzname() or "local"
@@ -306,29 +350,12 @@ class ProactiveLifeEngine:
                 cal = self.world.connectors.format_calendar_summary(hours_ahead=24, now_utc=now_utc)
                 cal_events_count = len(cal["events"])
                 cal_conflicts_count = len(cal["conflicts"])
-                cal_txt = str(cal["untrusted_text"] or "")
-                if len(cal_txt) > 1150:
-                    # Trim inner lines cleanly without ever severing </untrusted_external_content>
-                    close_tag = "</untrusted_external_content>"
-                    if close_tag in cal_txt:
-                        head = cal_txt[:1100].rstrip()
-                        cal_txt = f"{head}\n... (truncated)\n{close_tag}"
-                    else:
-                        cal_txt = cal_txt[:1150]
-                sections.append("Calendar (next 24h):\n" + cal_txt)
+                sections.append(self.calendar_section(cal))
             except Exception as exc:
                 sections.append(f"Calendar: unavailable ({exc})")
 
-        # 2. Note pending life signals (they are delivered intact in the wake prompt right alongside this briefing)
-        pending_sigs = [s for s in self.world.monitors.unconsumed_signals(bid, limit=12) if s.get("category") != "briefing"]
-        if pending_sigs:
-            urgent_n = sum(1 for s in pending_sigs if s.get("severity") == "urgent")
-            sections.append(
-                f"Queued Life Signals & Alerts: {len(pending_sigs)} pending ({urgent_n} urgent) — "
-                "review the individual signal items shown below."
-            )
-
-        # 3. Active focus threads & recent personal diary notes
+        # Pending signals are included individually when waking. Freezing
+        # their count here would misreport cancellations and late arrivals.
         threads = list((being.get("state") or {}).get("focus_threads") or [])
         if threads:
             sections.append("Active Focus Threads:\n" + "\n".join(f"- {t}" for t in threads[:5]))
@@ -355,7 +382,9 @@ class ProactiveLifeEngine:
             title=f"Morning Briefing ({today_str})",
             summary=bundle,
             detail={"day": today_str, "calendar_events": cal_events_count, "calendar_conflicts": cal_conflicts_count,
-                    "manual": bool(manual), "without_calendar": no_calendar},
+                    "manual": bool(manual), "without_calendar": no_calendar,
+                    "schedule": schedule,
+                    "queued_at": now_utc.isoformat(timespec="seconds")},
             dedup_key="" if manual else f"briefing:{today_str}",
             cooldown_minutes=0 if manual else 720,
             wake_if_urgent=wake_now,
@@ -381,11 +410,12 @@ class ProactiveLifeEngine:
             # 1. Morning Briefing
             if self.world.config.morning_briefing_enabled:
                 if self.store.kv_get(f"last_briefing_day:{bid}", "") != today_str:
-                    bh, bm = _parse_hhmm(self.world.config.morning_briefing_time)
+                    schedule = [self.world.config.morning_briefing_time, self.world.config.user_timezone]
+                    bh, bm = _parse_hhmm(schedule[0])
                     target_dt = now_l.replace(hour=bh, minute=bm, second=0, microsecond=0)
                     delta_mins = (now_l - target_dt).total_seconds() / 60.0
                     if 0.0 <= delta_mins <= 150.0:
-                        self.trigger_briefing(bid, now_local=now_l, wake_now=True)
+                        self.trigger_briefing(bid, now_local=now_l, wake_now=True, schedule=schedule)
                         briefings_fired.append(bid)
                         continue
 
@@ -448,7 +478,8 @@ class ProactiveLifeEngine:
                         "Check your diary/notes and decide naturally whether a warm, brief check-in feels helpful.\n"
                         + "\n".join(context_bits)
                     ),
-                    detail={"hours_idle": round(hours_idle, 1), "threads": threads[:3], "last_message_id": last_msg["id"]},
+                    detail={"hours_idle": round(hours_idle, 1), "threads": threads[:3], "last_message_id": last_msg["id"],
+                            "min_hours": min_hours},
                     dedup_key="life_checkin",
                     cooldown_minutes=int(min_hours * 60),
                     wake_if_urgent=True,

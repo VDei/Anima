@@ -13,6 +13,8 @@ async function checkUI(page, base) {
     payload: { to: "test@example.org", subject: "Hello", body: "Test email" } };
   const sent = [];
   let approvals = [mail];
+  const decisions = [];
+  let triageEnabled = false;
   let release;
   const delayed = new Promise((resolve) => { release = resolve; });
   let first = true;
@@ -26,7 +28,11 @@ async function checkUI(page, base) {
       saves.push(fields);
       Object.assign(settings, fields);
     }
-    if (url === "/api/approvals/42/reject") approvals = [];
+    if (url.startsWith("/api/approvals/")) {
+      decisions.push(url);
+      approvals = [];
+    }
+    if (url === "/api/monitors/5/toggle") triageEnabled = request.postDataJSON().enabled;
     if (url === "/api/message") sent.push(request.postDataJSON());
     if (url === "/api/models") json = { local: [], cloud: [], chatgpt: {} };
     if (url === "/api/model") {
@@ -37,7 +43,9 @@ async function checkUI(page, base) {
     }
     if (url.startsWith("/api/activity?being=")) {
       const id = url.split("=")[1];
-      json = { being_id: id, recent_episodes: [{ id: 1, summary: "activity-" + id }] };
+      json = { being_id: id, monitors: id === "nora" ? [
+        { id: 5, name: "Invoices", kind: "email_triage", enabled: triageEnabled, interval_minutes: 15 },
+      ] : [], recent_episodes: [{ id: 1, summary: "activity-" + id }] };
     }
     if (url.startsWith("/api/beings/")) {
       const being = people.find(b => url.endsWith("/" + b.id));
@@ -57,9 +65,24 @@ async function checkUI(page, base) {
   await page.waitForFunction(() => document.querySelector("#being-name").textContent === "Mica");
   const banner = page.locator("#approval-banner");
   check((await banner.textContent()).includes("Nora"), "requester missing");
+  async function refreshBanner() {
+    const loaded = page.waitForResponse(base + "/api/beings/primary");
+    await page.evaluate(() => document.getElementById("btn-pause").click());
+    await (await loaded).finished();
+  }
+  const firstButton = await page.waitForSelector("#btn-app-approve");
+  await firstButton.focus();
+  approvals = [{ ...mail, id: 43 }, mail];
+  await refreshBanner();
+  check(await firstButton.getAttribute("data-id") === "42", "approval changed during focus");
+  approvals = [{ ...mail, id: 43 }];
+  await refreshBanner();
+  check(!(await firstButton.evaluate(b => b.isConnected)), "approval button reused for a different action");
+  await page.keyboard.press("Space");
   await page.click("#btn-app-reject");
   await page.waitForFunction(() => document.querySelector("#approval-banner").hidden);
   check(!await banner.isVisible(), "stale approval visible");
+  check(decisions.length === 1 && decisions[0] === "/api/approvals/43/reject", "wrong approval executed");
   check(!await page.locator("#cu-banner").isVisible(), "stale computer access visible");
   check(!(await banner.textContent()).includes("Test email"), "stale approval body");
   check(!await page.getAttribute("#btn-app-approve", "data-id"), "stale approval ID");
@@ -88,6 +111,11 @@ async function checkUI(page, base) {
   await select("Nora");
   await page.waitForFunction(() => document.querySelector("#being-name").textContent === "Nora");
   check(await input.inputValue() === "", "draft crossed chats");
+  const toggled = page.waitForResponse(base + "/api/monitors/5/toggle");
+  await page.evaluate(() => document.querySelector("[data-triage-id='5']").click());
+  await toggled;
+  await page.waitForFunction(() => document.querySelector("[data-triage-id='5']")?.dataset.enabled === "true");
+  check(triageEnabled, "creator cannot reauthorize mail routing");
   await page.click("#open-model-modal");
   check(await page.inputValue("#custom-model-input") === "openai:nora", "wrong model displayed");
   await page.fill("#custom-model-input", "openai:updated");

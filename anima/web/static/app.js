@@ -117,6 +117,8 @@
       reject: "Reject",
       cancel: "Cancel",
       check_now: "Check now",
+      triage_on: "Allow email alerts for",
+      triage_off: "Stop email alerts for",
       trigger_briefing: "Morning Briefing Now",
       act_focus: "Active Focus Threads",
       act_approvals: "Pending Approvals",
@@ -252,6 +254,8 @@
       reject: "Відхилити",
       cancel: "Скасувати",
       check_now: "Перевірити",
+      triage_on: "Дозволити поштові сповіщення для",
+      triage_off: "Припинити поштові сповіщення для",
       trigger_briefing: "Ранковий брифінг зараз",
       act_focus: "Активні нитки уваги (Focus Threads)",
       act_approvals: "Черга підтверджень",
@@ -832,15 +836,30 @@
       delete $("btn-app-reject").dataset.id;
       return;
     }
-    const top = pending[0];
+    // A refresh must never retarget a held pointer or focused button.
+    const current = $("btn-app-approve").dataset.id;
+    const top = pending.find(item => String(item.id) === current) || pending[0];
     const owner = homeState.beings.find(b => b.id === top.being_id);
     const requester = owner ? owner.name + " (" + owner.id + ")" : top.being_id;
     const detail = formatApprovalPayload(top);
     $("approval-banner-text").textContent = detail
       ? `🛡️ ${requester} #${top.id} [${top.action_type}] ${top.summary} — ${detail}`
       : `🛡️ ${requester} #${top.id} [${top.action_type}] ${top.summary}`;
-    $("btn-app-approve").dataset.id = String(top.id);
-    $("btn-app-reject").dataset.id = String(top.id);
+    if (current !== String(top.id)) {
+      for (const action of ["approve", "reject"]) {
+        const button = $("btn-app-" + action);
+        const next = button.cloneNode(true);
+        next.disabled = false;
+        next.dataset.id = String(top.id);
+        next.addEventListener("click", ev => runButtonAction(ev, async () => {
+          if (!next.isConnected || banner.hidden || next.dataset.id !== String(top.id)) return;
+          if (action === "approve") return approveAction(top.id);
+          await api('/api/approvals/' + top.id + '/reject', { method: "POST", body: "{}" });
+          await loadState();
+        }));
+        button.replaceWith(next);
+      }
+    }
     banner.hidden = false;
   }
 
@@ -1013,6 +1032,19 @@
             "div",
             { class: "act-item" },
             el("div", {}, el("span", { class: "badge " + (m.enabled ? "ok" : ""), text: m.kind }), " ", el("strong", { text: m.name }), el("span", { class: "muted", text: ` · ${m.interval_minutes}m` })),
+            m.kind === "email_triage" ? el("button", {
+              type: "button",
+              class: "btn small ghost",
+              "data-triage-id": m.id,
+              "data-enabled": !!m.enabled,
+              text: t(m.enabled ? "triage_off" : "triage_on") + " " + act.being_id,
+              onclick: ev => runButtonAction(ev, async () => {
+                await api('/api/monitors/' + m.id + '/toggle', {
+                  method: "POST", body: JSON.stringify({ enabled: !m.enabled }),
+                });
+                await loadState();
+              }),
+            }) : null,
             el("button", {
               type: "button",
               class: "btn small ghost",
@@ -1614,25 +1646,6 @@
       showToast(err.message);
     }
   });
-
-  if ($("btn-app-approve")) {
-    $("btn-app-approve").addEventListener("click", (ev) => {
-      const id = ev.currentTarget.dataset.id;
-      if (id) runButtonAction(ev, () => approveAction(id));
-    });
-  }
-  if ($("btn-app-reject")) {
-    $("btn-app-reject").addEventListener("click", async () => {
-      const id = $("btn-app-reject").dataset.id;
-      if (!id) return;
-      try {
-        await api(`/api/approvals/${id}/reject`, { method: "POST", body: "{}" });
-        await loadState();
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
-  }
 
   // Light-dismiss dialogs when clicking backdrop
   for (const dlg of [$("model-dialog"), $("settings-dialog")]) {

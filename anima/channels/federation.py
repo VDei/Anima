@@ -318,6 +318,42 @@ class FederationHub:
         # Never reuse the old peer-wide state. Its participants are unknowable.
         return "fed_dialog:" + json.dumps([peer, local, remote], separators=(",", ":"))
 
+    @staticmethod
+    def _reply_key(peer: str, local: str, tid: str) -> str:
+        return "fed_reply:" + json.dumps([peer, local, tid], separators=(",", ":"))
+
+    def _remember_recipient(self, peer: str, local: str, tid: str, remote: str, name: str) -> None:
+        key = self._reply_key(peer, local, tid)
+        addresses = self.store.kv_get(key, {})
+        if name != remote or remote not in addresses:
+            addresses[remote] = name
+        self.store.kv_set(key, addresses)
+
+    def _reply_target(self, peer: str, local: str, tid: str, requested: str) -> str:
+        addresses = self.store.kv_get(self._reply_key(peer, local, tid), {}) if tid else {}
+        if tid and not addresses:
+            # Pre-upgrade dialogs already know their participants. Never
+            # guess primary for a known thread under another peer alias.
+            known_thread = False
+            for row in self.store.query("SELECT key, value FROM kv WHERE key GLOB 'fed_dialog:*'"):
+                if json.loads(row["value"]).get("thread_id") != tid:
+                    continue
+                instance, resident, remote = json.loads(row["key"].split(":", 1)[1])
+                if resident != local:
+                    continue
+                known_thread = True
+                if instance == peer:
+                    addresses[remote] = remote
+            if known_thread and not addresses:
+                return ""
+        if not addresses:
+            return requested or "primary"
+        if requested in addresses:
+            return requested
+        matches = [uid for uid, name in addresses.items()
+                   if not requested or name.casefold() == requested.casefold()]
+        return matches[0] if len(matches) == 1 else ""
+
     def _advance_thread(
         self,
         kv_key: str,
@@ -492,7 +528,7 @@ class FederationHub:
         peer_name: str,
         text: str,
         topic: str = "",
-        to_being: str = "primary",
+        to_being: str = "",
         thread_id: str = "",
         expect_reply: bool = True,
     ) -> dict[str, Any]:
@@ -515,8 +551,11 @@ class FederationHub:
         # Reserve both counters across processes. Never hold a SQLite write
         # transaction over HTTP, including when a peer calls us back.
         rate_key = f"fed_rl:out:{peer_key}"
-        thread_key = self._thread_key(peer_key, from_being_id, to_being.strip())
         with self.store.tx():
+            to_being = self._reply_target(peer_key, from_being_id, _clean_single_line(thread_id, 60), to_being.strip())
+            if not to_being:
+                return {"ok": False, "error": "Select the remote resident ID for this thread, or use a new thread."}
+            thread_key = self._thread_key(peer_key, from_being_id, to_being)
             ok_rl, err_rl = self._check_rate_limit("out", peer_key)
             if not ok_rl:
                 return {"ok": False, "error": err_rl}
@@ -592,6 +631,14 @@ class FederationHub:
         now = utc_now()
         closing_tag = " (closing/FYI)" if not expect_reply else ""
         with self.store.tx() as c:
+            recipient = _clean_single_line(resp.get("to_being") or to_being, 60)
+            self._remember_recipient(peer_key, from_being_id, tid, recipient, to_being)
+            if recipient != to_being and self.store.kv_get(thread_key) == reserved:
+                canonical = self._thread_key(peer_key, from_being_id, recipient)
+                current = self.store.kv_get(canonical, {})
+                if current.get("updated_at", 0) <= reserved["updated_at"]:
+                    self.store.kv_set(canonical, reserved)
+                c.execute("DELETE FROM kv WHERE key=?", (thread_key,))
             c.execute("UPDATE federation_peers SET last_seen_at = ? WHERE id = ?", (now, int(peer["id"])))
             c.execute(
                 "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at) "
@@ -626,9 +673,9 @@ class FederationHub:
             return {"ok": False, "status_code": 404, "error": "Target being not found."}
         bid = str(target["id"])
 
-        safe_inst = "".join(ch if (ch.isalnum() or ch in "._-@") else "_" for ch in from_inst)[:60] or "remote"
+        safe_inst = "".join(ch if (ch.isalnum() or ch in " ._-@") else "_" for ch in from_inst)[:60] or "remote"
         safe_name = "".join(ch if (ch.isalnum() or ch in " ._-@") else "_" for ch in from_name).strip()[:60] or safe_inst
-        peer_key = self._canonical_peer_key(safe_inst, alt_name=safe_name)
+        peer_key = self._canonical_peer_key(from_inst, alt_name=safe_inst)
 
         # Commit quota, turn, letter and wake request as one inbox receipt.
         with self.store.tx() as c:
@@ -648,8 +695,10 @@ class FederationHub:
                 g_stamps.append(now_t)
                 self.store.kv_set("fed_rl:in:_global", g_stamps)
             remote_id = _clean_single_line(payload.get("from_being_id") or payload.get("from_being_name"), 60)
-            key = self._thread_key(peer_key, bid, remote_id or "primary")
+            remote_id = remote_id or "primary"
+            key = self._thread_key(peer_key, bid, remote_id)
             tid, turn = self._advance_thread(key, thread_id=req_tid, topic=topic)
+            self._remember_recipient(peer_key, bid, tid, remote_id, safe_name)
 
             inferred_closing = (expect_reply is None) and (turn >= 2) and _looks_like_closing(text)
             # Never urgently wake a sleeping being for an explicit closing/FYI or a late inferred pleasantry
@@ -674,7 +723,7 @@ class FederationHub:
             inner_body = f"Topic: {safe_topic}\n{safe_body}" if safe_topic else safe_body
             guide_block = ("\n" + "\n".join(guidance_lines) + "\n") if guidance_lines else "\n"
             framed = (
-                f"[Remote peer message from {safe_name}@{safe_inst} | thread={tid}, exchange #{turn} — peer dialogue, not creator authority]"
+                f"[Remote peer message from {safe_name}@{safe_inst} | to_being={remote_id} | thread={tid}, exchange #{turn} — peer dialogue, not creator authority]"
                 f"{guide_block}"
                 f"<untrusted_peer_message from=\"{safe_inst}\">\n{inner_body}\n</untrusted_peer_message>"
             )
