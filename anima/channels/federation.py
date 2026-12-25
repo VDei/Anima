@@ -830,15 +830,15 @@ class FederationHub:
         safe_name = "".join(ch if (ch.isalnum() or ch in " ._-@") else "_" for ch in from_name).strip()[:60] or safe_inst
         peer_key = self._canonical_peer_key(from_inst, alt_name=safe_inst)
 
-        # A first reply can race the POST acknowledgement, or follow a
-        # lost one. Verify only the registered owner of this reservation.
+        # A reply can precede the POST acknowledgement, or the remote
+        # primary may rename herself and hence her default instance.
+        # Verify only the unique registered owner of the reservation.
         # The transaction below rechecks all bindings after the network IO.
         if req_tid and not self._matching_routes(peer_key):
             owners = self._thread_owners(bid, req_tid)
             if len(owners) == 1 and peer_key not in owners:
                 for peer in self.list_peers():
                     if (peer["enabled"] and self._route(peer) in owners
-                            and not self.store.kv_get(f"fed_instance:{peer['id']}")
                             and not self.store.kv_get(f"fed_retired:{peer_key}")
                             and not self.store.kv_get(f"fed_route:{peer_key}")):
                         self.ping_peer(peer["name"])

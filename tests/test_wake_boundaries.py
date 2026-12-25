@@ -3514,3 +3514,151 @@ world.set_model("openai:new")
         assert {b["model"] for b in again.list_beings()} == (
             {"openai:new"} if crash == "after_commit" else {before, "openai:nora"}
         )
+
+@pytest.mark.parametrize("exception", ["cancel", "move", "new", "stale"])
+@pytest.mark.parametrize("master_seq", [2, 3])
+def test_missing_detached_mirror_only_suppresses_its_own_slot(home, exception, master_seq):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    def stamp(minutes):
+        return (now + timedelta(minutes=minutes)).strftime("%Y%m%dT%H%M%SZ")
+    cfg = home.config
+    cfg.connectors_enabled = True
+    main, other = cfg.home / "events.ics", cfg.home / "exceptions.ics"
+    cfg.calendar_ics_paths = [str(main), str(other)]
+    cfg.save()
+    master = ("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Daily\nSEQUENCE:2\n"
+              f"DTSTART:{stamp(10)}\nDURATION:PT30M\nRRULE:FREQ=DAILY;COUNT=4\nEND:VEVENT\n")
+    tail = "END:VCALENDAR\n"
+    main.write_text(master + tail)
+    detached = f"BEGIN:VEVENT\nUID:a\nRECURRENCE-ID:{stamp(1450)}\n"
+    old = "STATUS:CANCELLED\n" if exception == "cancel" else f"DTSTART:{stamp(1460)}\nSUMMARY:Moved\n"
+    other.write_text("BEGIN:VCALENDAR\n" + detached + "SEQUENCE:4\n" + old + "END:VEVENT\n" + tail)
+    mon = home.monitors.add_monitor(kind="calendar", name="Day")
+    home.monitors.run_monitor(mon, now_utc=now)
+    assert home.get_being()["wake_requested_at"]
+    other.unlink()
+    more = detached.replace(stamp(1450), stamp(10)) + "STATUS:CANCELLED\nSEQUENCE:3\nEND:VEVENT\n"
+    if exception in ("new", "stale"):
+        seq = 5 if exception == "new" else 3
+        more += detached + f"SEQUENCE:{seq}\nDTSTART:{stamp(1470)}\nSUMMARY:Other\nEND:VEVENT\n"
+    main.write_text(master.replace("SEQUENCE:2", f"SEQUENCE:{master_seq}") + more + tail)
+    with closing(World(Config.load(cfg.home))) as again:
+        again.monitors.run_monitor(mon, now_utc=now)
+        assert not again.get_being()["wake_requested_at"]
+        assert not again.monitors.unconsumed_signals("primary")
+        events = again.connectors.fetch_calendar_events(hours_ahead=96, now_utc=now)
+        assert [e["title"] for e in events] == (["Other"] if exception == "new" else []) + ["Daily"] * 2
+
+
+def test_slow_briefing_read_cannot_reset_calendar_revision_cache(home):
+    from pathlib import Path
+    from threading import Event
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    dt = (now + timedelta(minutes=15)).strftime("%Y%m%dT%H%M%SZ")
+    cfg = home.config
+    cfg.connectors_enabled = True
+    main, copy = cfg.home / "events.ics", cfg.home / "mirror.ics"
+    cfg.calendar_ics_paths = [str(copy), str(main)]
+    cfg.save()
+    event = (f"BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Call\nSEQUENCE:2\nDTSTART:{dt}\n"
+             "DURATION:PT30M\nEND:VEVENT\nEND:VCALENDAR\n")
+    main.write_text(event)
+    copy.write_text(event)
+    started, release = Event(), Event()
+    read = Path.read_text
+    def delayed(path, *args, **kwargs):
+        data = read(path, *args, **kwargs)
+        if path == main and not started.is_set():
+            started.set()
+            assert release.wait(5)
+        return data
+    with closing(World(Config.load(cfg.home))) as other, ThreadPoolExecutor(1) as pool, patch.object(
+            Path, "read_text", delayed):
+        task = pool.submit(other.connectors.fetch_calendar_events, now_utc=now)
+        try:
+            assert started.wait(5)
+            main.write_text(event.replace("SEQUENCE:2", "SEQUENCE:3\nSTATUS:CANCELLED"))
+            assert not home.connectors.fetch_calendar_events(now_utc=now)
+        finally:
+            release.set()
+        task.result()
+    main.unlink()
+    mon = home.monitors.add_monitor(kind="calendar", name="Schedule")
+    home.monitors.run_monitor(mon, now_utc=now)
+    assert not home.get_being()["wake_requested_at"]
+    assert not home.connectors.fetch_calendar_events(now_utc=now)
+
+@pytest.mark.parametrize("confirm", [True, False])
+def test_renamed_primary_can_continue_peer_thread_only_after_verification(home, confirm):
+    from anima.core.being import update_being_identity
+    with closing(World(Config(home=home.config.home / "other", default_model="openai:main"))) as other:
+        other.ensure_initialized(primary_name="Lane")
+        seen = []
+        for local, remote, alias in ((home, other, "Lane"), (other, home, "Mica")):
+            local.config.federation_enabled = True
+            local.config.federation_token = "test"
+            local.config.federation_cooldown_seconds = 0
+            local.set_paused(True)
+            local.federation.add_peer(name=alias, url="http://127.0.0.1:1")
+
+            def transport(*args, target=remote, payload, method):
+                if method == "GET":
+                    seen.append(target.federation.instance_name())
+                    return {"ok": True, "instance": seen[-1] if confirm else "Unexpected"}
+                return target.federation.receive_inbox(payload, wake_async=False)
+
+            local.federation._signed_request = transport
+
+        def send(world, name):
+            return world.federation.send_to_peer(from_being_id="primary", peer_name=name, text="Hello", thread_id="one")
+        assert send(home, "Lane")["remote"]["turn"] == 1
+        assert send(other, "Mica")["remote"]["turn"] == 2
+        update_being_identity(home.store, "primary", section="name", value="Mila")
+        response = send(home, "Lane")
+        assert seen == ["Mila"]
+        assert response["ok"] == confirm
+        if confirm:
+            assert response["remote"]["turn"] == 3
+            assert send(other, "Mica")["remote"]["turn"] == 4
+        else:
+            assert len(other.store.query("SELECT id FROM messages WHERE sender_type='peer'")) == 1
+
+@pytest.mark.parametrize("action", ["calendar_upcoming", "meeting_prep", "calendar_conflicts"])
+def test_connector_calendar_pagination_reaches_every_event(home, action):
+    now = datetime.now(timezone.utc)
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file = cfg.home / "events.ics"
+    cfg.calendar_ics_paths = [str(file)]
+    items = []
+    for index in range(26):
+        count = 2 if action == "calendar_conflicts" else 1
+        for sub in range(count):
+            dt = (now + timedelta(minutes=3 + index * 3)).strftime("%Y%m%dT%H%M%SZ")
+            items.append(f"BEGIN:VEVENT\nUID:a{index}-{sub}\nSUMMARY:Event {index:02d}-{sub}\n"
+                         f"DTSTART:{dt}\nDURATION:PT2M\nEND:VEVENT\n")
+    file.write_text("BEGIN:VCALENDAR\n" + "".join(items) + "END:VCALENDAR\n")
+    ctx = ToolContext(home.store, home.memory, "primary", None, cfg.rooms_dir, cfg, connectors=home.connectors)
+    first = execute_tool(ctx, "connectors", {"action": action})
+    assert "offset=25" in first and "Event 24-0" in first
+    last = execute_tool(ctx, "connectors", {"action": action, "offset": 25})
+    assert "Event 25-0" in last and "Event 24-0" not in last and "offset=" not in last
+    assert "<untrusted_external_content" in last and "</untrusted_external_content>" in last
+    cfg.connectors_enabled = False
+    assert "Event 25-0" not in execute_tool(ctx, "connectors", {"action": action, "offset": 25})
+
+
+@pytest.mark.parametrize("action", ["email_inbox", "email_bills"])
+def test_connector_mail_pagination_discloses_pending_urgent_items(home, action):
+    cfg = home.config
+    cfg.connectors_enabled = True
+    ctx = ToolContext(home.store, home.memory, "primary", None, cfg.rooms_dir, cfg, connectors=home.connectors)
+    items = [{"triage": {"category": "bill_invoice", "severity": "urgent" if i == 14 else "normal"},
+              "subject": f"Invoice {i:02d}", "from": "a@example.org", "snippet": "Bill"} for i in range(15)]
+    with patch.object(home.email_channel, "read_recent_summaries", return_value=items):
+        first = execute_tool(ctx, "connectors", {"action": action})
+        assert "offset=12" in first and "1 urgent" in first and "Invoice 11" in first
+        end = execute_tool(ctx, "connectors", {"action": action, "offset": 12})
+        assert "Invoice 14" in end and "Invoice 11" not in end and "offset=" not in end
+        ctx.being_id = companion(home)
+        assert "Invoice" not in execute_tool(ctx, "connectors", {"action": action, "offset": 12})

@@ -73,6 +73,24 @@ def wrap_untrusted_external(source: str, text: str) -> str:
     return f'<untrusted_external_content source="{safe_src}">\n{cleaned}\n</untrusted_external_content>'
 
 
+def connector_page(
+    source: str, rows: list[str], warnings: list[str], offset: int | None, *, limit: int = 25,
+    urgent: int = 0, empty: str = "No matching items.",
+) -> str:
+    """Page fresh results without retaining private connector data in a separate buffer."""
+    start = offset or 0
+    end = start + limit if offset is not None else len(rows)
+    lines = list(dict.fromkeys(warnings))[:5]
+    lines.extend(rows[start:end])
+    if not lines:
+        lines.append("No more results." if start else empty)
+    rendered = wrap_untrusted_external(source, "\n".join(lines))
+    if end < len(rows):
+        extra = f" ({urgent} urgent)" if urgent else ""
+        rendered += f"\n{len(rows) - end} more results{extra}. Repeat this connector action with offset={end}."
+    return rendered
+
+
 def _is_public_url(url: str) -> tuple[bool, str]:
     return _web_is_public_url(url, resolve_dns=True, check_query_secrets=False)
 
@@ -352,7 +370,7 @@ def _latest_components(
         master = revisions.get((uid, None))
         if slot and master and (
             master[0][1] or excluded.get((uid, slot), -1) > rank[0]
-            or master[1].get("_excluded_slots", {}).get(_revision_key(slot), -1) > rank[0]
+            or master[1].get("_cached_exdates", {}).get(_revision_key(slot), -1) > rank[0]
         ):
             if cancellations is not None and item.get("start_dt"):
                 cancellations.append({"uid": uid, "start": item["start_dt"].isoformat(timespec="seconds")})
@@ -620,8 +638,8 @@ class ConnectorManager:
             return sorted(result)
 
     def _filter_stale_copies(
-        self, components: list[dict[str, Any]], *, partial: bool, still_current: Callable[[], bool] | None,
-    ) -> list[dict[str, Any]]:
+        self, components: list[dict[str, Any]], *, partial: bool, order: int, still_current: Callable[[], bool] | None,
+    ) -> list[dict[str, Any]] | None:
         """A missing source must not let an older mirror roll back a known revision."""
         if self.store is None:
             return components
@@ -653,36 +671,62 @@ class ConnectorManager:
                 if date is not None:
                     exclusions.setdefault(uid, {})[digest(date)] = sequence
 
-        blocked = set()
         with self.store.tx():
             if still_current and not still_current():
                 return []
             previous = self.store.kv_get("calendar_revisions", {})
-            known = previous.get("ranks", {}) if previous.get("sources") == sources else {}
-            if partial:
-                for uid, series in ranks.items():
-                    older = known.get(uid, {})
-                    if series.get("", -1) > older.get("", -1):
+            same_sources = previous.get("sources") == sources
+            known = previous.get("ranks", {}) if same_sources else {}
+            if partial and known:
+                # Compare each detached occurrence with its own last revision.
+                # A missing exception must suppress the corresponding generated
+                # slot, not the entire series or newly observed cancellations.
+                missing: dict[str, set[str]] = {}
+                for uid, older in known.items():
+                    series = ranks.setdefault(uid, {})
+                    master = series.get("", -1)
+                    advanced = master > older.get("", -1)
+                    for slot, value in older.items():
+                        if advanced and master // 2 > value // 2:
+                            continue
+                        if series.get(slot, -1) < value:
+                            missing.setdefault(uid, set()).add(slot)
+                            series[slot] = value
+                    cached = previous.get("exclusions", {}).get(uid)
+                    if cached and not advanced:
+                        if "" in missing.get(uid, ()):
+                            exclusions[uid] = cached
+                        else:
+                            exclusions.setdefault(uid, {}).update(cached)
+                retained = []
+                for item in components:
+                    if not item.get("uid"):
+                        retained.append(item)
                         continue
-                    if any(series.get(slot, -1) < value for slot, value in older.items()):
-                        blocked.add(uid)
-                ranks = {**known, **{uid: rev for uid, rev in ranks.items() if uid not in blocked}}
-                if previous.get("sources") == sources:
-                    for uid, slots in previous.get("exclusions", {}).items():
-                        if uid in blocked:
-                            exclusions[uid] = slots
-                        elif ranks.get(uid, {}).get("", -1) == known.get(uid, {}).get("", -1):
-                            exclusions.setdefault(uid, {}).update(slots)
-                if exclusions:
-                    for item in components:
-                        if item.get("uid") and not item.get("recurrence_id"):
-                            item["_excluded_slots"] = exclusions.get(digest(item["uid"]))
-            current = {"sources": sources, "ranks": ranks, "exclusions": exclusions}
-            if current != previous:
+                    uid = digest(item["uid"])
+                    slot = digest(item["recurrence_id"]) if item.get("recurrence_id") else ""
+                    absent = missing.get(uid, ())
+                    master_cancelled = ranks[uid].get("", 0) % 2 == 1
+                    if slot in absent or (master_cancelled and "" in absent):
+                        continue
+                    excluded = exclusions.get(uid, {})
+                    if slot:
+                        if "" in absent and excluded.get(slot, -1) > item.get("sequence", 0):
+                            continue
+                    else:
+                        item["_cached_exdates"] = excluded
+                        item["_excluded_slots"] = excluded.keys() | set(absent)
+                    retained.append(item)
+                components = retained
+            # All residents and direct reads share the same revision history.
+            # Don't let an older read overwrite a newer completed scan.
+            if order < previous.get("order", 0):
+                if not same_sources or ranks != known or exclusions != previous.get("exclusions", {}):
+                    return None
+            else:
+                current = {"sources": sources, "ranks": ranks, "exclusions": exclusions, "order": order}
                 self.store.kv_set("calendar_revisions", current)
-        if not blocked:
-            return components
-        return [item for item in components if not item.get("uid") or digest(item["uid"]) not in blocked]
+        return components
 
     def fetch_calendar_events(
         self,
@@ -697,6 +741,11 @@ class ConnectorManager:
     ) -> list[dict[str, Any]]:
         sources = self.calendar_sources()
         self._require_enabled()
+        order = 0
+        if self.store is not None:
+            with self.store.tx():
+                order = self.store.kv_get("calendar_fetch_order", 0) + 1
+                self.store.kv_set("calendar_fetch_order", order)
         now = now_utc or datetime.now(timezone.utc)
         default_tz = self.config.get_timezone()
         if today:
@@ -764,7 +813,7 @@ class ConnectorManager:
                     else:
                         loaded += 1
                         if res.stdout.strip():
-                            for ln in res.stdout.splitlines()[:40]:
+                            for ln in res.stdout.splitlines():
                                 ln = ln.strip()
                                 if ln:
                                     all_events.append({
@@ -786,8 +835,11 @@ class ConnectorManager:
             problems.append("Calendar unavailable. Settings changed during the scan.")
             return []
         components = self._filter_stale_copies(
-            components, partial=bool(problems) or not loaded, still_current=still_current,
+            components, partial=bool(problems) or not loaded, order=order, still_current=still_current,
         )
+        if components is None:
+            problems.append("Calendar unavailable. A newer scan superseded this result.")
+            return []
         all_events.extend(_expand_components(components, win_start, win_end, default_tz, problems, cancellations))
         if not loaded:
             problems.insert(0, "Calendar unavailable. The schedule could not be verified.")
@@ -812,13 +864,16 @@ class ConnectorManager:
         hours_ahead: int = 24,
         today: bool = False,
         now_utc: datetime | None = None,
+        offset: int | None = None,
+        conflicts_only: bool = False,
     ) -> dict[str, Any]:
         warnings: list[str] = []
         events = self.fetch_calendar_events(hours_ahead=hours_ahead, today=today, now_utc=now_utc, warnings=warnings)
-        return self.summarize_calendar_events(events, warnings, now_utc)
+        return self.summarize_calendar_events(events, warnings, now_utc, offset=offset, conflicts_only=conflicts_only)
 
     def summarize_calendar_events(
         self, events: list[dict[str, Any]], warnings: list[str], now_utc: datetime | None,
+        *, offset: int | None = None, conflicts_only: bool = False,
     ) -> dict[str, Any]:
         """Render a verified scan without fetching the same calendar twice."""
         conflicts = detect_calendar_conflicts(events, now_utc=now_utc or datetime.now(timezone.utc))
@@ -832,8 +887,8 @@ class ConnectorManager:
             loc = dt.astimezone(display_tz)
             return loc.strftime("%Y-%m-%d %H:%M"), (loc.tzname() or "UTC")
 
-        lines = list(dict.fromkeys(warnings))[:5]
-        for e in events[:25]:
+        lines = []
+        for e in ([] if conflicts_only else events):
             s_str, tz_lbl = _fmt_dt(e["start"], e.get("_start_dt"))
             e_str, end_tz = _fmt_dt(e["end"], e.get("_end_dt"))
             if e.get("all_day"):
@@ -852,7 +907,6 @@ class ConnectorManager:
             att = f" [with {', '.join(e['attendees'][:4])}]" if e.get("attendees") else ""
             lines.append(f"- {time_part}: {e['title']}{loc}{att}")
         if conflicts:
-            lines.append("\nDETECTED SCHEDULE CONFLICTS:")
             for c in conflicts:
                 a_s, a_tz = _fmt_dt(c["event_a"]["start"])
                 b_s, b_tz = _fmt_dt(c["event_b"]["start"])
@@ -861,12 +915,12 @@ class ConnectorManager:
                     f"'{c['event_a']['title']}' ({a_s} {a_tz}) vs "
                     f"'{c['event_b']['title']}' ({b_s} {b_tz})"
                 )
-        body = "\n".join(lines) if lines else "(No scheduled events in this window.)"
         return {
             "warnings": list(dict.fromkeys(warnings)),
             "events": _strip_private_keys(events),
             "conflicts": _strip_private_keys(conflicts),
             "meeting_prep": _strip_private_keys(prep),
-            "untrusted_text": wrap_untrusted_external("calendar", body),
+            "untrusted_text": connector_page("calendar", lines, warnings, offset,
+                                              empty="(No scheduled events in this window.)"),
             "notice": _UNTRUSTED_NOTICE,
         }

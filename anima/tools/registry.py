@@ -447,6 +447,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "description": "Read-only connector query.",
                 },
                 "hours_ahead": {"type": "integer", "description": "Hours ahead for calendar_upcoming (default 48)."},
+                "offset": {"type": "integer", "description": "Continue a connector query at the returned result offset."},
                 "within_minutes": {"type": "integer", "description": "Window in minutes for meeting_prep (default 120)."},
             },
             required=["action"],
@@ -1255,9 +1256,14 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             act = str(args.get("action") or "status").strip().lower()
             if act == "status":
                 return json.dumps(ctx.connectors.status(), ensure_ascii=False, indent=2)
+            from .connectors import connector_page
+            try:
+                offset = max(0, int(args.get("offset") or 0))
+            except (TypeError, ValueError, OverflowError):
+                return "Invalid result offset."
             if act in ("calendar_today", "calendar_upcoming", "calendar_conflicts", "meeting_prep"):
                 if act == "meeting_prep":
-                    from .connectors import _UNTRUSTED_NOTICE, upcoming_meeting_prep, wrap_untrusted_external
+                    from .connectors import _UNTRUSTED_NOTICE, upcoming_meeting_prep
 
                     try:
                         w_mins = max(5, min(1440, int(args.get("within_minutes") or 120)))
@@ -1275,12 +1281,15 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                         + (f"\n  Notes: {p['description'][:260]}" if p.get("description") else "")
                         for p in preps
                     ]
-                    return _UNTRUSTED_NOTICE + "\n" + wrap_untrusted_external("meeting_prep", "\n".join(warnings[:5] + lines))
+                    return _UNTRUSTED_NOTICE + "\n" + connector_page("meeting_prep", lines, warnings, offset)
                 try:
                     hours = max(1, min(336, int(args.get("hours_ahead") or 48)))
                 except (TypeError, ValueError):
                     hours = 48
-                cal = ctx.connectors.format_calendar_summary(hours_ahead=hours, today=act == "calendar_today")
+                cal = ctx.connectors.format_calendar_summary(
+                    hours_ahead=hours, today=act == "calendar_today", offset=offset,
+                    conflicts_only=act == "calendar_conflicts",
+                )
                 if act == "calendar_conflicts":
                     if not cal["conflicts"] and not cal.get("warnings"):
                         return "No overlapping calendar conflicts detected."
@@ -1298,8 +1307,6 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     em_chan = getattr(world_email, "email_channel", None) if world_email is not None else None
                 if em_chan is None:
                     return "Email channel is not configured."
-                from .connectors import wrap_untrusted_external
-
                 warnings = []
                 try:
                     items = em_chan.read_recent_summaries(limit=15, warnings=warnings)
@@ -1311,9 +1318,10 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     return " ".join(warnings) if warnings else "No matching emails found in the latest 15 messages."
                 lines = [
                     f"- [{x['triage']['severity']}/{x['triage']['category']}] {x['subject']} | From: {x['from']} | {x['snippet'][:180]}"
-                    for x in items[:12]
+                    for x in items
                 ]
-                return wrap_untrusted_external(act, "\n".join(warnings + lines))
+                urgent = sum(x["triage"]["severity"] == "urgent" for x in items[offset + 12:])
+                return connector_page(act, lines, warnings, offset, limit=12, urgent=urgent)
             return f"Unknown connectors action '{act}'."
 
         if name == "monitor":
