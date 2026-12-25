@@ -5953,3 +5953,222 @@ def test_single_resident_album_default_is_not_inherited_by_other_telegram_pairin
         home.config.telegram_chat_id = "456"
     assert poll(3) == 0
     assert len(home.conversation("primary")) == 1
+
+
+@pytest.mark.parametrize("stage", ["queued", "backoff", "reserved"])
+@pytest.mark.parametrize("manual", [True, False])
+def test_briefing_rechecks_cooldown_before_checkin_delivery(home, stage, manual):
+    now = datetime.now(timezone.utc)
+    cfg = home.config
+    cfg.life_checkin_enabled = True
+    cfg.morning_briefing_enabled = False
+    with home.store.tx() as c:
+        c.execute("INSERT INTO messages(sender_type,sender_id,recipient_type,recipient_id,content,channel,created_at) "
+                  "VALUES ('being','primary','creator','creator','Hello','web',?)", ((now - timedelta(hours=48)).isoformat(),))
+    assert home.proactive.tick_due(now_local=now)["checkins"] == ["primary"]
+    if stage == "backoff":
+        home.router.complete_with_failover.side_effect = ProviderError("offline")
+        assert not home.step_once()[0]["ok"]
+    if stage == "reserved":
+        home.router.complete_with_failover.side_effect = KeyboardInterrupt
+        with pytest.raises(KeyboardInterrupt):
+            home.step_once()
+    cfg.morning_briefing_enabled = not manual
+    cfg.morning_briefing_time = now.strftime("%H:%M")
+    cfg.save()
+    assert home.proactive.trigger_briefing(now_local=now, manual=manual)["signal"]["created"]
+    with closing(World(Config.load(cfg.home))) as again:
+        again.router.complete_with_failover = Mock(side_effect=sleep)
+        again.start_daemon()
+        assert again.step_once()[0]["ok"]
+        assert "[URGENT / briefing]" in prompt(again)
+        assert "[URGENT / life_checkin]" not in prompt(again)
+        assert not again.monitors.unconsumed_signals("primary")
+        assert not again.proactive.tick_due(now_local=now + timedelta(hours=3))["checkins"]
+        assert again.proactive.tick_due(now_local=now + timedelta(hours=5))["checkins"] == ["primary"]
+
+
+@pytest.mark.parametrize("setting", ["life_partner_mode", "morning_briefing_enabled"])
+@pytest.mark.parametrize("delivered", [False, True])
+def test_reenabled_schedule_only_replaces_an_undelivered_briefing(home, setting, delivered):
+    cfg = home.config
+    cfg.morning_briefing_enabled = True
+    cfg.morning_briefing_time = "06:00"
+    now = datetime.now(timezone.utc).replace(hour=6, minute=0)
+    assert home.proactive.tick_due(now_local=now)["briefings"] == ["primary"]
+    if delivered:
+        assert home.wake_being("primary", "pending")["ok"]
+    setattr(cfg, setting, False)
+    home.monitors.dismiss_disabled_prompts()
+    assert not home.monitors.unconsumed_signals("primary")
+    setattr(cfg, setting, True)
+    cfg.morning_briefing_time = "08:30"
+    cfg.save()
+    with closing(World(Config.load(cfg.home))) as again:
+        today = again.proactive.tick_due(now_local=now.replace(hour=8, minute=31))
+        assert today["briefings"] == ([] if delivered else ["primary"])
+        assert not again.proactive.tick_due(now_local=now.replace(hour=8, minute=32))["briefings"]
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+@pytest.mark.parametrize("older", [False, True])
+def test_legacy_manual_checkpoint_cannot_mask_undelivered_daily_briefing(home, automatic, older):
+    cfg = home.config
+    cfg.morning_briefing_enabled = True
+    cfg.morning_briefing_time = "08:30"
+    cfg.save()
+    morning = datetime.now(timezone.utc).replace(hour=7, minute=0, second=0, microsecond=0)
+    if automatic:
+        home.proactive.trigger_briefing(now_local=morning - timedelta(minutes=30))
+    home.proactive.trigger_briefing(now_local=morning, manual=True)
+    assert home.wake_being("primary", "pending")["ok"]
+    with home.store.tx() as c:
+        c.execute("DELETE FROM kv WHERE key LIKE 'last_manual_briefing_at:%'")
+        home.store.kv_set("last_briefing_at:primary", morning.isoformat(timespec="seconds"))
+        home.store.kv_set("last_briefing_day:primary", morning.date().isoformat())
+        if older:
+            for row in home.store.query("SELECT id,detail FROM life_signals"):
+                detail = json.loads(row["detail"])
+                detail.pop("queued_at", None)
+                c.execute("UPDATE life_signals SET detail=? WHERE id=?", (json.dumps(detail), row["id"]))
+    with closing(World(Config.load(cfg.home))) as again:
+        result = again.proactive.tick_due(now_local=morning.replace(hour=8, minute=31))
+        assert result["briefings"] == ([] if automatic else ["primary"])
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_checkin_does_not_repeat_or_retain_an_old_countdown_after_downtime(home, restart):
+    now = datetime.now(timezone.utc)
+    home.config.life_checkin_enabled = True
+    home.config.save()
+    with home.store.tx() as c:
+        c.execute("INSERT INTO messages(sender_type,sender_id,recipient_type,recipient_id,content,channel,created_at) "
+                  "VALUES ('being','primary','creator','creator','Hello','web',?)", ((now - timedelta(hours=64)).isoformat(),))
+    old = now - timedelta(hours=24)
+    assert home.proactive.tick_due(now_local=old)["checkins"] == ["primary"]
+    with home.store.tx() as c:
+        c.execute("UPDATE life_signals SET created_at=?", (old.isoformat(timespec="seconds"),))
+    if restart:
+        home.router.complete_with_failover.side_effect = KeyboardInterrupt
+        with pytest.raises(KeyboardInterrupt):
+            home.wake_being("primary", "pending")
+    with closing(World(Config.load(home.config.home))) as again:
+        again.router.complete_with_failover = Mock(side_effect=sleep)
+        again.start_daemon()
+        assert again.step_once()[0]["ok"]
+        assert prompt(again).count("[URGENT / life_checkin]") == 1
+        assert "64h since last exchange" in prompt(again)
+        assert not again.step_once()
+        assert not again.monitors.unconsumed_signals("primary")
+
+
+@pytest.mark.parametrize("kind", ["cancelled", "moved", "exdate"])
+@pytest.mark.parametrize("change", ["add", "remove_unrelated", "remove_source"])
+def test_calendar_ranks_survive_unrelated_feed_changes_only(home, kind, change):
+    start = datetime.now(timezone.utc) + timedelta(minutes=10)
+    date = start.strftime("%Y%m%dT%H%M%SZ")
+    cfg = home.config
+    cfg.connectors_enabled = True
+    old, new, other = (cfg.home / name for name in ("old.ics", "new.ics", "other.ics"))
+    cfg.calendar_ics_paths = [str(old), str(new)]
+    if change == "remove_unrelated":
+        cfg.calendar_ics_paths.append(str(other))
+    prefix = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:tour\nSUMMARY:Tour\n"
+    suffix = "DURATION:PT30M\nEND:VEVENT\nEND:VCALENDAR\n"
+    old.write_text(prefix + f"SEQUENCE:1\nDTSTART:{date}\n" + suffix)
+    other.write_text(prefix.replace("UID:tour", "UID:other") + "DTSTART:20990101T000000Z\n" + suffix)
+    fields = {"cancelled": f"DTSTART:{date}\nSTATUS:CANCELLED\n",
+              "moved": "DTSTART:20990101T010000Z\n",
+              "exdate": f"DTSTART:{date}\nRRULE:FREQ=DAILY;COUNT=2\nEXDATE:{date}\n"}
+    new.write_text(prefix + "SEQUENCE:2\n" + fields[kind] + suffix)
+    cfg.save()
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda")
+    home.monitors.run_monitor(mon)
+    assert not home.monitors.unconsumed_signals("primary")
+    new.unlink()
+    assert not home.connectors.fetch_calendar_events(hours_ahead=4)
+    if change == "remove_source":
+        cfg.calendar_ics_paths = [str(old)]
+    elif change == "remove_unrelated":
+        cfg.calendar_ics_paths = [str(old), str(new)]
+    else:
+        cfg.calendar_ics_paths = [str(other), str(old), str(new)]
+    cfg.save()
+    with closing(World(Config.load(cfg.home))) as again:
+        again.monitors.run_monitor(mon)
+        assert bool(again.get_being()["wake_requested_at"]) == (change == "remove_source")
+        assert bool(again.monitors.unconsumed_signals("primary")) == (change == "remove_source")
+
+
+@pytest.mark.parametrize("stale", [False, True])
+@pytest.mark.parametrize("available", [False, True])
+def test_newer_master_never_reinstates_a_stale_detached_move(home, stale, available):
+    start = datetime.now(timezone.utc) + timedelta(minutes=10)
+    date = start.strftime("%Y%m%dT%H%M%SZ")
+    moved = (start + timedelta(minutes=10)).strftime("%Y%m%dT%H%M%SZ")
+    cfg = home.config
+    cfg.connectors_enabled = True
+    main, copy = cfg.home / "events.ics", cfg.home / "mirror.ics"
+    cfg.calendar_ics_paths = [str(main), str(copy)]
+    cfg.save()
+    block = ("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:team\nSUMMARY:Daily sync\nSEQUENCE:2\n"
+             f"DTSTART:{date}\nDURATION:PT30M\nRRULE:FREQ=DAILY;COUNT=3\nEND:VEVENT\n")
+    exception = f"BEGIN:VEVENT\nUID:team\nRECURRENCE-ID:{date}\n"
+    old = exception + f"SEQUENCE:1\nDTSTART:{moved}\nSUMMARY:Moved\nDURATION:PT30M\nEND:VEVENT\n"
+    ending = "END:VCALENDAR\n"
+    main.write_text(block + old + ending)
+    cancellation = "BEGIN:VCALENDAR\n" + exception + "SEQUENCE:3\nSTATUS:CANCELLED\nEND:VEVENT\n" + ending
+    copy.write_text(cancellation)
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda")
+    home.monitors.run_monitor(mon)
+    assert not home.monitors.unconsumed_signals("primary")
+    if available:
+        copy.write_text("BEGIN:VCALENDAR\n" + ending)
+    else:
+        copy.unlink()
+    main.write_text(block.replace("SEQUENCE:2", "SEQUENCE:4") + (old if stale else "") + ending)
+    home.monitors.run_monitor(mon)
+    expected = ["Daily sync"] if available and not stale else []
+    assert [r["detail"]["title"] for r in home.monitors.unconsumed_signals("primary")] == expected
+    assert bool(home.get_being()["wake_requested_at"]) == bool(expected)
+    if not available:
+        copy.write_text(cancellation)
+        home.monitors.run_monitor(mon)
+        assert not home.monitors.unconsumed_signals("primary")
+
+
+@pytest.mark.parametrize("remove", ["active", "other", "neither"])
+def test_same_revision_mirror_only_retains_exdates_from_still_configured_sources(home, remove):
+    now = datetime.now(timezone.utc)
+    first, mirror, extra = (home.config.home / filename for filename in ("1.ics", "2.ics", "3.ics"))
+    dt = (now + timedelta(minutes=10)).strftime("%Y%m%dT%H%M%SZ")
+    event = ("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:daily\nSUMMARY:Run\nSEQUENCE:2\n"
+             f"DTSTART:{dt}\nDURATION:PT10M\nRRULE:FREQ=DAILY;COUNT=3\n")
+    suffix = "END:VEVENT\nEND:VCALENDAR\n"
+    first.write_text(event + suffix)
+    mirror.write_text(event + f"EXDATE:{dt}\n" + suffix)
+    extra.write_text("BEGIN:VCALENDAR\nEND:VCALENDAR\n")
+    home.config.calendar_ics_paths = list(map(str, (first, mirror, extra)))
+    home.config.connectors_enabled = True
+    assert not home.connectors.fetch_calendar_events(hours_ahead=4)
+    for path in (mirror, extra):
+        path.unlink()
+    if remove != "neither":
+        home.config.calendar_ics_paths.remove(str(mirror if remove == "active" else extra))
+    events = home.connectors.fetch_calendar_events(hours_ahead=4)
+    assert bool(events) == (remove == "active")
+
+
+def test_two_old_checkins_for_same_exchange_are_combined_on_upgrade(home):
+    home.config.life_checkin_enabled = True
+    now = datetime.now(timezone.utc)
+    with home.store.tx() as c:
+        c.execute("INSERT INTO messages(sender_type,sender_id,recipient_type,recipient_id,content,channel,created_at) "
+                  "VALUES ('being','primary','creator','creator','Hello','web',?)", ((now - timedelta(hours=64)).isoformat(),))
+    home.proactive.tick_due(now_local=now)
+    with home.store.tx() as c:
+        c.execute("INSERT INTO life_signals(being_id,category,severity,title,summary,detail,dedup_key,created_at) "
+                  "SELECT being_id,category,severity,title,summary,detail,dedup_key,created_at FROM life_signals")
+    assert home.step_once()[0]["ok"]
+    assert prompt(home).count("[URGENT / life_checkin]") == 1
+    assert not home.step_once()

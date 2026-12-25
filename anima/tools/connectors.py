@@ -720,18 +720,30 @@ class ConnectorManager:
         digest = _revision_key
         paths, urls, command, zone, _ = self.calendar_sources()
         sources = digest((sorted(map(str, paths)), sorted(map(str, urls)), command, zone))
+        authorized = set(self.calendar_source_ids())
         ranks = {}
+        # Remember only the opaque source IDs that attest each winning
+        # revision. Adding or removing another calendar cannot revoke it.
+        origins: dict[str, dict[str, set[str]]] = {}
         unseen = (-1, "", False)
         for item in components:
             if not item.get("uid"):
                 continue
-            series = ranks.setdefault(digest(item["uid"]), {})
+            uid = digest(item["uid"])
+            series = ranks.setdefault(uid, {})
             slot = digest(item["recurrence_id"]) if item.get("recurrence_id") else ""
-            series[slot] = max(_revision_rank(item), series.get(slot, unseen))
+            observed = _revision_rank(item)
+            witnesses = origins.setdefault(uid, {}).setdefault(slot, set())
+            if observed > series.get(slot, unseen):
+                witnesses.clear()
+                series[slot] = observed
+            if observed == series[slot] and item.get("_source_id"):
+                witnesses.add(item["_source_id"])
 
         # Mirrors of the same revision may each omit some EXDATEs. Remember
         # only those slots, so a failed mirror does not hide the rest of the week.
         exclusions: dict[str, dict[str, tuple[int, str]]] = {}
+        exclusion_origins: dict[str, dict[str, set[str]]] = {}
         for item in components:
             if not item.get("uid") or item.get("recurrence_id") or not item.get("exdates"):
                 continue
@@ -742,14 +754,18 @@ class ConnectorManager:
             for raw, params in item["exdates"]:
                 date, _, _ = _parse_ics_dt(raw, params, default_tz=item.get("tz") or self.config.get_timezone())
                 if date is not None:
-                    exclusions.setdefault(uid, {})[digest(date)] = rank[:2]
+                    slot = digest(date)
+                    exclusions.setdefault(uid, {})[slot] = rank[:2]
+                    if item.get("_source_id"):
+                        exclusion_origins.setdefault(uid, {}).setdefault(slot, set()).add(item["_source_id"])
 
         with self.store.tx():
             if still_current and not still_current():
                 return []
             previous = self.store.kv_get("calendar_revisions", {})
             same_sources = previous.get("sources") == sources
-            known = previous.get("ranks", {}) if same_sources else {}
+            known = previous.get("ranks", {})
+            previous_origins = previous.get("origins", {})
             if known:
                 # Compare each detached occurrence with its own last revision.
                 # A missing exception must suppress the corresponding generated
@@ -760,13 +776,20 @@ class ConnectorManager:
                         continue  # verified deletion
                     series = ranks.setdefault(uid, {})
                     master = series.get("", unseen)
+                    owners = previous_origins.get(uid, {})
+                    if not same_sources:
+                        # Old caches without per-slot attribution are only
+                        # usable while their exact source set is unchanged.
+                        older = {slot: rank for slot, rank in older.items()
+                                 if authorized.intersection(owners.get(slot, ()))}
                     prior_master = _saved_rank(older[""]) if "" in older else unseen
                     advanced = master > prior_master
                     outdated_master = unseen < master < prior_master
                     for slot, raw in older.items():
                         value = _saved_rank(raw)
-                        if advanced and master[0] > value[0]:
-                            continue
+                        # A newer master does not update an independent
+                        # detached revision. Only a complete scan can prove
+                        # that an omitted exception has been removed.
                         if not partial:
                             # A stale master cannot attest that an omitted
                             # detached cancellation was actually removed.
@@ -780,13 +803,22 @@ class ConnectorManager:
                         if series.get(slot, unseen) < value:
                             missing.setdefault(uid, set()).add(slot)
                             series[slot] = value
-                    cached = {slot: _exclusion_rank(value) for slot, value in
-                              previous.get("exclusions", {}).get(uid, {}).items()}
-                    if cached and not advanced:
+                            origins.setdefault(uid, {})[slot] = authorized.intersection(owners.get(slot, ()))
+                        elif partial and series[slot] == value:
+                            origins.setdefault(uid, {}).setdefault(slot, set()).update(
+                                authorized.intersection(owners.get(slot, ())))
+                    # Equal-rank mirrors need not contain the same EXDATEs.
+                    # Never inherit an exclusion solely from a removed feed.
+                    if "" in older and not advanced and (partial or outdated_master):
                         if "" in missing.get(uid, ()):
-                            exclusions[uid] = cached
-                        elif partial:
-                            exclusions.setdefault(uid, {}).update(cached)
+                            exclusions.pop(uid, None)
+                            exclusion_origins.pop(uid, None)
+                        recorded = previous.get("exclusion_origins", {}).get(uid, {})
+                        for slot, value in previous.get("exclusions", {}).get(uid, {}).items():
+                            owners_left = authorized.intersection(recorded.get(slot, ()))
+                            if owners_left or same_sources:
+                                exclusions.setdefault(uid, {})[slot] = _exclusion_rank(value)
+                                exclusion_origins.setdefault(uid, {}).setdefault(slot, set()).update(owners_left)
                 retained = []
                 for item in components:
                     if not item.get("uid"):
@@ -813,7 +845,13 @@ class ConnectorManager:
                 if not same_sources or snapshot != self.store.kv_get("calendar_snapshot"):
                     return None
             else:
-                current = {"sources": sources, "ranks": ranks, "exclusions": exclusions, "order": order}
+                current = {
+                    "sources": sources, "ranks": ranks, "exclusions": exclusions, "order": order,
+                    "origins": {uid: {slot: sorted(ids) for slot, ids in series.items()}
+                                for uid, series in origins.items()},
+                    "exclusion_origins": {uid: {slot: sorted(ids) for slot, ids in series.items()}
+                                          for uid, series in exclusion_origins.items()},
+                }
                 self.store.kv_set("calendar_revisions", current)
                 self.store.kv_set("calendar_snapshot", snapshot)
         return components

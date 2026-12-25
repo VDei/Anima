@@ -175,6 +175,13 @@ class MonitorEngine:
             return not current
         return not set(detail["calendar_sources"]).issubset(current)
 
+    def briefing_cooldown(self, being_id: str, now: datetime) -> bool:
+        for key in ("last_briefing_at", "last_manual_briefing_at"):
+            queued = _parse_iso(self.store.kv_get(f"{key}:{being_id}"))
+            if queued and now - queued < timedelta(hours=4):
+                return True
+        return False
+
     def dismiss_disabled_prompts(self, *, locked_being: str | None = None) -> None:
         """Retire automatic work only. Never interrupt a live wake."""
         if locked_being:
@@ -183,11 +190,12 @@ class MonitorEngine:
             "SELECT id, being_id, category, detail, episode_id, dedup_key, created_at, summary FROM life_signals "
             "WHERE consumed_at IS NULL AND (episode_id IS NULL OR being_id=?) "
             "AND (category IN ('briefing','life_checkin','meeting_prep','calendar_conflict') "
-            "OR dedup_key LIKE 'email:%')", (locked_being,),
+            "OR dedup_key LIKE 'email:%') ORDER BY id DESC", (locked_being,),
         )
         now = datetime.now(timezone.utc)
         cfg = self.world.config
         pending = []
+        checkins = set()
         for row in rows:
             category = row["category"]
             detail = json.loads(row["detail"])
@@ -200,6 +208,7 @@ class MonitorEngine:
                 )
                 # IDs cover messages arriving within the same second. Older
                 # queues have only their creation timestamp.
+                sent = None
                 if last:
                     prior = detail.get("last_message_id")
                     retire |= last["id"] > prior if prior is not None else last["created_at"] >= row["created_at"]
@@ -207,14 +216,30 @@ class MonitorEngine:
                     sent = _parse_iso(last["created_at"])
                     if sent and detail.get("min_hours") != threshold:
                         retire |= (now - sent).total_seconds() < threshold * 3600
-                retire |= self.world.habits.is_quiet_hours(bid)
+                retire |= self.world.habits.is_quiet_hours(bid) or self.briefing_cooldown(bid, now)
+                if not retire and last and row["dedup_key"] == "life_checkin":
+                    # Older releases could queue a duplicate after downtime.
+                    retire = bid in checkins
+                    checkins.add(bid)
+                # Keep the existing wake/backoff, but refresh elapsed hours
+                # after downtime before the first turn can consume the prompt.
+                if (not retire and last and sent and "hours_idle" in detail
+                        and row["dedup_key"] == "life_checkin"):
+                    idle = max(0, (now - sent).total_seconds() / 3600)
+                    if int(idle) != int(detail["hours_idle"]):
+                        detail["hours_idle"] = math.floor(idle * 10) / 10
+                        row["refresh_checkin"] = (
+                            f"Gentle life check-in ({int(idle)}h since last exchange)",
+                            re.sub(r"^It has been ~\d+ hours", f"It has been ~{int(idle)} hours", row["summary"]),
+                            json.dumps(detail),
+                        )
+                        pending.append(row)
             elif category == "briefing" and not retire:
                 schedule = [cfg.morning_briefing_time, cfg.user_timezone]
                 today = now.astimezone(cfg.get_timezone()).date().isoformat()
                 if not detail.get("manual") and str(detail.get("day") or today) < today:
                     retire = True
                 elif not detail.get("manual") and detail.get("schedule", schedule) != schedule:
-                    row["reschedule"] = detail.get("queued_at")
                     retire = True
                 elif self._includes_calendar(row["summary"], detail) and self._calendar_revoked(detail):
                     row["replacement"] = self._briefing_base(detail)
@@ -235,6 +260,8 @@ class MonitorEngine:
                     row["return_mail"] = True
                     retire = True
             if retire:
+                if category == "briefing" and not detail.get("manual"):
+                    row["reschedule"] = detail.get("queued_at")
                 pending.append(row)
         self._dismiss_pending(pending, locked_being=locked_being)
 
@@ -265,6 +292,13 @@ class MonitorEngine:
                 )
             affected = set()
             for row in pending:
+                if "refresh_checkin" in row:
+                    c.execute(
+                        "UPDATE life_signals SET title=?, summary=?, detail=? "
+                        "WHERE id=? AND consumed_at IS NULL AND episode_id IS NULL",
+                        (*row["refresh_checkin"], row["id"]),
+                    )
+                    continue
                 if row.get("return_mail"):
                     # Revoke an undelivered delegation without losing the bill.
                     changed = c.execute(
@@ -351,8 +385,10 @@ class MonitorEngine:
                     # The cooldown can expire while a resident is still asleep.
                     # Keep one pending reminder for a given occurrence and priority.
                     "SELECT id FROM life_signals WHERE being_id = ? AND dedup_key = ? "
-                    "AND (created_at >= ? OR (? AND consumed_at IS NULL)) LIMIT 1",
-                    (being_id, dedup_key[:160], cutoff, category in ("meeting_prep", "calendar_conflict")),
+                    "AND (created_at >= ? OR (? AND consumed_at IS NULL) "
+                    "OR (category='life_checkin' AND consumed_at >= ?)) LIMIT 1",
+                    (being_id, dedup_key[:160], cutoff, category in ("meeting_prep", "calendar_conflict", "life_checkin"),
+                     cutoff),
                 )
                 if dup:
                     return {"created": False, "deduped": True, "id": int(dup["id"]), "woke_being": False}

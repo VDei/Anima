@@ -454,31 +454,28 @@ class ProactiveLifeEngine:
             bid = str(row["id"])
             # 1. Morning Briefing
             if self.world.config.morning_briefing_enabled:
-                if self.store.kv_get(f"last_briefing_day:{bid}", "") != today_str:
+                # Old builds also wrote last_briefing_day on manual requests.
+                # Only a queued or delivered automatic receipt owns the day.
+                if not self.store.query_one(
+                    "SELECT 1 FROM life_signals WHERE being_id=? AND dedup_key=? LIMIT 1",
+                    (bid, f"briefing:{today_str}"),
+                ):
                     schedule = [self.world.config.morning_briefing_time, self.world.config.user_timezone]
                     bh, bm = _parse_hhmm(schedule[0])
                     target_dt = now_l.replace(hour=bh, minute=bm, second=0, microsecond=0)
                     delta_mins = (now_l - target_dt).total_seconds() / 60.0
                     if 0.0 <= delta_mins <= 150.0:
-                        self.trigger_briefing(bid, now_local=now_l, wake_now=True, schedule=schedule)
-                        briefings_fired.append(bid)
+                        result = self.trigger_briefing(bid, now_local=now_l, wake_now=True, schedule=schedule)
+                        if result["signal"].get("created"):
+                            briefings_fired.append(bid)
                         continue
 
             # 2. Gentle Diary / Life Context Check-in (strictly respects quiet hours & cooldown)
             if self.world.config.life_checkin_enabled:
                 if self.world.habits.is_quiet_hours(bid, now_local=now_l):
                     continue
-                last_br_at = max(str(self.store.kv_get(f"{key}:{bid}", "") or "")
-                                 for key in ("last_briefing_at", "last_manual_briefing_at"))
-                if last_br_at:
-                    try:
-                        br_dt = datetime.fromisoformat(last_br_at.replace("Z", "+00:00"))
-                        if br_dt.tzinfo is None:
-                            br_dt = br_dt.replace(tzinfo=timezone.utc)
-                        if (now_utc - br_dt).total_seconds() < 4 * 3600:
-                            continue
-                    except Exception:
-                        pass
+                if self.world.monitors.briefing_cooldown(bid, now_utc):
+                    continue
                 min_hours = max(4.0, float(self.world.config.life_checkin_min_hours or 18.0))
                 last_msg = self.store.query_one(
                     "SELECT id, created_at FROM messages "
