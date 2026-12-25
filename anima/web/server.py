@@ -339,11 +339,13 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
 
             if path == "/api/monitors":
                 try:
+                    if not isinstance(data.get("config", {}), dict):
+                        raise ValueError("Monitor config must be a JSON object.")
                     mon = world.monitors.add_monitor(
                         being_id=str(data.get("being_id") or "primary"),
                         name=str(data.get("name") or ""),
                         kind=str(data.get("kind") or ""),
-                        config=data.get("config") if isinstance(data.get("config"), dict) else {},
+                        config=data.get("config", {}),
                         interval_minutes=int(data.get("interval_minutes") or 15),
                         cooldown_minutes=int(data.get("cooldown_minutes") or 60),
                         enabled=data.get("enabled"),

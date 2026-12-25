@@ -94,6 +94,15 @@ def _looks_like_closing(text: str) -> bool:
     return len(residual_words) <= 2
 
 
+def _message_limit_error(text: Any, topic: Any, thread_id: Any, to_being: Any) -> str:
+    """Reject before charging a turn or silently changing the message or address."""
+    for key, value, limit in (("text", text, 4000), ("topic", topic, 120),
+                              ("thread_id", thread_id, 60), ("to_being", to_being, 60)):
+        if len(str(value or "").strip()) > limit:
+            return f"Peer {key} exceeds {limit} characters."
+    return ""
+
+
 def _clean_single_line(val: Any, limit: int = 120) -> str:
     return re.sub(r"[\r\n\t\x00-\x1f]+", " ", str(val or "")).strip()[:limit]
 
@@ -669,7 +678,9 @@ class FederationHub:
         peer = self.get_peer(peer_name)
         if not peer or not peer.get("enabled"):
             return {"ok": False, "error": f"Peer '{peer_name}' is not configured or disabled."}
-        clean_text = str(text or "").strip()[:4000]
+        if error := _message_limit_error(text, topic, thread_id, to_being):
+            return {"ok": False, "error": error}
+        clean_text = str(text or "").strip()
         if not clean_text:
             return {"ok": False, "error": "Message text cannot be empty."}
         peer_key = self._canonical_peer_key(peer["name"])
@@ -811,13 +822,15 @@ class FederationHub:
         from_inst = _clean_single_line(payload.get("from_instance") or "remote", 60) or "remote"
         from_name = _clean_single_line(payload.get("from_being_name") or payload.get("from_being_id") or from_inst, 60) or from_inst
         to_ref = payload.get("to_being", "primary")
-        if not isinstance(to_ref, str) or not to_ref.strip() or len(to_ref.strip()) > 60:
+        if error := _message_limit_error(payload.get("text"), payload.get("topic"), payload.get("thread_id"), to_ref):
+            return {"ok": False, "status_code": 400, "error": error}
+        if not isinstance(to_ref, str) or not to_ref.strip():
             return {"ok": False, "status_code": 400, "error": "Invalid target being."}
         topic = _clean_single_line(payload.get("topic") or "", 120)
         req_tid = _clean_single_line(payload.get("thread_id") or "", 60)
         raw_expect = payload.get("expect_reply")
         expect_reply: bool | None = bool(raw_expect) if isinstance(raw_expect, bool) else None
-        text = str(payload.get("text") or "").strip()[:4000]
+        text = str(payload.get("text") or "").strip()
         if not text:
             return {"ok": False, "status_code": 400, "error": "Empty peer message text."}
 

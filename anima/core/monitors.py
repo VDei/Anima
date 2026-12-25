@@ -48,6 +48,18 @@ log = logging.getLogger("anima.monitors")
 VALID_MONITOR_KINDS = ("http", "calendar", "email_triage", "system_metric")
 
 
+def _http_config(cfg: dict[str, Any], *, saved: bool = False) -> dict[str, Any]:
+    """Accept only explicit booleans. Recover legacy false without enabling anything."""
+    checked = dict(cfg)
+    for key in ("allow_private", "track_change", "urgent_on_down", "urgent_on_change"):
+        if key in checked and not isinstance(checked[key], bool):
+            if saved and isinstance(checked[key], str) and checked[key].strip().lower() == "false":
+                checked[key] = False
+            else:
+                raise ValueError(f"HTTP monitor config.{key} must be a JSON boolean.")
+    return checked
+
+
 def _parse_iso(ts: str | None) -> datetime | None:
     if not ts:
         return None
@@ -474,8 +486,11 @@ class MonitorEngine:
         clean_name = str(name or "").strip()[:80]
         if not clean_name:
             raise ValueError("Monitor name is required.")
+        if config is not None and not isinstance(config, dict):
+            raise ValueError("Monitor config must be a JSON object.")
         cfg_obj = dict(config or {})
         if k == "http":
+            cfg_obj = _http_config(cfg_obj)
             if not self.world.config.web_enabled:
                 raise ValueError("HTTP monitors require web access.")
             url = str(cfg_obj.get("url") or "").strip()
@@ -670,6 +685,7 @@ class MonitorEngine:
         cooldown: int,
         still_current: Callable[[], bool] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        cfg = _http_config(cfg, saved=True)
         url = str(cfg.get("url") or "").strip()
         if not cfg.get("allow_private"):
             ok, reason = _is_public_url(url)
@@ -679,9 +695,9 @@ class MonitorEngine:
             return [], {}
         expected = int(cfg.get("expected_status") or 200)
         must_contain = str(cfg.get("must_contain") or "")
-        track_change = bool(cfg.get("track_change", False))
-        urgent_on_down = bool(cfg.get("urgent_on_down", True))
-        urgent_on_change = bool(cfg.get("urgent_on_change", False))
+        track_change = cfg.get("track_change", False)
+        urgent_on_down = cfg.get("urgent_on_down", True)
+        urgent_on_change = cfg.get("urgent_on_change", False)
 
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
@@ -775,8 +791,7 @@ class MonitorEngine:
     def _retire_calendar_alerts(
         self, being_id: str, now: datetime, end: datetime,
         events: list[dict[str, Any]], conflicts: list[dict[str, Any]], *, scan_warnings: list[str],
-        upcoming: list[dict[str, Any]], urgent_minutes: int, cancellations: list[dict[str, Any]],
-        briefing_events: list[dict[str, Any]],
+        upcoming: list[dict[str, Any]], urgent_minutes: int, cancellations: list[dict[str, Any]], promote: set[str],
     ) -> list[dict[str, Any]]:
         """Withdraw only stale, unreserved alerts inside a verified calendar window."""
         def slot(event: dict[str, Any]) -> tuple[str, str, str]:
@@ -842,7 +857,10 @@ class MonitorEngine:
             if row["category"] == "briefing" and self._includes_calendar(row["summary"], detail):
                 if calendar is None:
                     horizon = now + timedelta(hours=24)
-                    scoped = [e for e in briefing_events if datetime.fromisoformat(e["start"]) < horizon]
+                    scoped = [
+                        e for e in events if datetime.fromisoformat(e["start"]) < horizon
+                        and (datetime.fromisoformat(e["end"]) > now or datetime.fromisoformat(e["start"]) >= now)
+                    ]
                     calendar = self.world.connectors.summarize_calendar_events(scoped, scan_warnings, now)
                 base = self._briefing_base(detail)
                 heading, _, notes = base.partition("\n\n")
@@ -864,7 +882,8 @@ class MonitorEngine:
                 changed = current and any(
                     current.get(field) != detail.get(field) for field in ("end", "location", "attendees", "description")
                 )
-                promoted = current and current["minutes_until"] <= urgent_minutes and row["severity"] != "urgent"
+                promoted = (current and current["minutes_until"] <= urgent_minutes and row["severity"] != "urgent"
+                            and self._prep_key(current, "urgent") in promote)
                 if (changed or promoted or start < now or superseded(detail)
                         or (verified(detail) and start < end and slot(detail) not in live)):
                     stale.append(row)
@@ -881,7 +900,9 @@ class MonitorEngine:
     def reconcile_calendar_read(
         self, events: list[dict[str, Any]], cancellations: list[dict[str, Any]], warnings: list[str],
         now: datetime, end: datetime, stamp: dict[str, str], *,
-        briefing_events: list[dict[str, Any]], except_being: str | None = None,
+        monitor_being: str | None = None, urgent_minutes: int = -1,
+        selected_meetings: list[dict[str, Any]] | None = None,
+        selected_conflicts: list[dict[str, Any]] | None = None,
     ) -> None:
         """Correct existing notifications without subscribing anyone to new ones."""
         def occurrence(event):
@@ -891,9 +912,8 @@ class MonitorEngine:
             return frozenset(occurrence(conflict[k]) for k in ("event_a", "event_b"))
 
         targets = self.store.query(
-            "SELECT DISTINCT being_id FROM life_signals WHERE consumed_at IS NULL AND being_id != ? AND "
+            "SELECT DISTINCT being_id FROM life_signals WHERE consumed_at IS NULL AND "
             "(dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%' OR category='briefing')",
-            (except_being or "",),
         )
         if not targets:
             return
@@ -904,15 +924,23 @@ class MonitorEngine:
                 return
             for target in targets:
                 bid = target["being_id"]
+                # Selected items will be published by the requesting monitor.
+                # Refresh all other already-queued items without changing their priority.
+                selected = {occurrence(ev): ev for ev in selected_meetings or []} if bid == monitor_being else {}
+                selected_pairs = {pair(c) for c in selected_conflicts or []} if bid == monitor_being else set()
                 stale = self._retire_calendar_alerts(
                     bid, now, end, events, conflicts, scan_warnings=warnings, upcoming=upcoming,
-                    urgent_minutes=-1, cancellations=cancellations, briefing_events=briefing_events,
+                    urgent_minutes=urgent_minutes, cancellations=cancellations,
+                    promote={self._prep_key(ev, "urgent") for ev in selected.values()},
                 )
                 # Only a replacement at a previously queued time inherits
                 # its priority. New time slots belong to the configured monitor.
                 prep = {occurrence(json.loads(r["detail"])): r["severity"] for r in stale
                         if r["category"] == "meeting_prep"}
                 pairs = {pair(json.loads(r["detail"])) for r in stale if r["category"] == "calendar_conflict"}
+                for key in selected.keys() & prep.keys():
+                    selected[key]["_retain_urgent"] = prep.pop(key) == "urgent"
+                pairs -= selected_pairs
                 if prep or pairs:
                     refresh = [dict(ev, _retain_urgent=prep[occurrence(ev)] == "urgent")
                                for ev in upcoming if occurrence(ev) in prep]
@@ -1013,10 +1041,10 @@ class MonitorEngine:
             stamp = {}
             warnings: list[str] = []
             cancellations = []
-            briefing_events = []
+            verified_events = []
             events = self.world.connectors.fetch_calendar_events(
                 hours_ahead=hours_ahead, now_utc=now_dt, warnings=warnings, cancellations=cancellations,
-                still_current=still_current, stamp=stamp, briefing_events=briefing_events,
+                still_current=still_current, stamp=stamp, verified_events=verified_events,
             )
             if not still_current():
                 return [], {}
@@ -1028,32 +1056,10 @@ class MonitorEngine:
                     return [], {}
                 if not self.world.connectors.calendar_read_current(stamp):
                     continue
-                # A narrower scan may refresh an existing reminder's details
-                # without changing why or how urgently it was queued.
-                def occurrence(event):
-                    return (event.get("uid") or event["title"], event["start"])
-
-                prior = {occurrence(json.loads(r["detail"])): r["severity"] for r in self.store.query(
-                    "SELECT detail, severity FROM life_signals WHERE being_id=? AND category='meeting_prep' "
-                    "AND consumed_at IS NULL AND dedup_key LIKE 'cal_prep:%'", (being_id,),
-                )}
-                if prior:
-                    selected = {occurrence(ev) for ev in upcoming}
-                    for ev in upcoming_meeting_prep(events, now_utc=now_dt, within_minutes=hours_ahead * 60):
-                        if occurrence(ev) in prior and occurrence(ev) not in selected:
-                            upcoming.append(ev)
-                    for ev in upcoming:
-                        if prior.get(occurrence(ev)) == "urgent":
-                            ev["_retain_urgent"] = True
-                self._retire_calendar_alerts(
-                    being_id, now_dt, now_dt + timedelta(hours=max(1, hours_ahead)),
-                    events, conflicts, scan_warnings=warnings, upcoming=upcoming, urgent_minutes=urgent_prep_mins,
-                    cancellations=cancellations, briefing_events=briefing_events,
-                )
-
                 self.reconcile_calendar_read(
-                    events, cancellations, warnings, now_dt, now_dt + timedelta(hours=max(1, hours_ahead)),
-                    stamp, briefing_events=briefing_events, except_being=being_id,
+                    verified_events, cancellations, warnings, now_dt, now_dt + timedelta(hours=max(24, hours_ahead)),
+                    stamp, monitor_being=being_id, urgent_minutes=urgent_prep_mins,
+                    selected_meetings=upcoming, selected_conflicts=conflicts,
                 )
                 # Reconcile and publish one scan together. Another monitor can
                 # cover the same event with a different threshold.

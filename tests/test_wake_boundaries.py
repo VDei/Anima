@@ -4101,3 +4101,186 @@ def test_urgent_bill_reassigned_during_failed_request_wakes_new_recipient(home):
     assert home.wake_being("primary", "pending")["ok"]
     assert "Invoice due today" in prompt(home)
     assert not home.monitors.unconsumed_signals("primary")
+
+@pytest.mark.parametrize("lookup", ["tool", "monitor", "other_monitor"])
+@pytest.mark.parametrize("change", ["rename", "removed", "location"])
+def test_short_read_does_not_contradict_verified_day_or_subscribe_to_new_meetings(home, lookup, change):
+    from pathlib import Path
+    add_calendar(home, ("flight", "Gate A", 240, 300), ("drive", "Drive", 230, 250))
+    file = Path(home.config.calendar_ics_paths[0])
+    wide = home.monitors.add_monitor(kind="calendar", name="Wide", config={"meeting_prep_minutes": 320})
+    nora = companion(home)
+    home.monitors.run_monitor(wide)
+    home.proactive.trigger_briefing(manual=True)
+    assert len(home.monitors.unconsumed_signals("primary")) == 4
+    raw = file.read_text()
+    if change == "removed":
+        raw = "BEGIN:VCALENDAR\nBEGIN:VEVENT" + raw.split("BEGIN:VEVENT")[-1]
+    elif change == "location":
+        raw = raw.replace("SUMMARY:Gate A", "SUMMARY:Gate A\nLOCATION:Terminal C")
+    else:
+        raw = raw.replace("SUMMARY:Gate A", "SUMMARY:Gate B")
+    tomorrow = datetime.now(timezone.utc) + timedelta(hours=12)
+    raw = raw.replace("END:VCALENDAR", f"BEGIN:VEVENT\nUID:new\nSUMMARY:Evening\nDTSTART:{tomorrow:%Y%m%dT%H%M%SZ}\n"
+                       "DURATION:PT15M\nEND:VEVENT\nEND:VCALENDAR")
+    file.write_text(raw)
+    if lookup == "tool":
+        summary = home.connectors.format_calendar_summary(hours_ahead=1)
+        assert not summary["events"]
+    else:
+        mon = home.monitors.add_monitor(kind="calendar", name="Quick",
+                                        being_id=nora if lookup == "other_monitor" else "primary",
+                                        config={"hours_ahead": 1})
+        assert home.monitors.run_monitor(mon)["state"]["events_seen"] == 0
+    queue = home.monitors.unconsumed_signals("primary")
+    assert len(queue) == (2 if change == "removed" else 4)
+    assert not home.monitors.unconsumed_signals(nora)
+    assert sum("Evening" in s["summary"] for s in queue) == 1
+    assert home.wake_being("primary", "pending")["ok"]
+    first = prompt(home)
+    if change == "location":
+        assert first.count("Terminal C") == 2
+    else:
+        assert "Gate A" not in first
+        assert first.count("Gate B") == (4 if change == "rename" else 0)
+
+@pytest.mark.parametrize("lookup", ["initial", "today", "upcoming", "monitor"])
+def test_briefing_window_excludes_finished_events_on_every_refresh(home, lookup):
+    now = datetime.now(timezone.utc).replace(hour=18, minute=0, second=0, microsecond=0)
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file = cfg.home / "events.ics"
+    cfg.calendar_ics_paths = [str(file)]
+    def event(title, minutes, length):
+        dt = now + timedelta(minutes=minutes)
+        return (f"BEGIN:VEVENT\nUID:{title}\nSUMMARY:{title}\nDTSTART:{dt:%Y%m%dT%H%M%SZ}\n"
+                f"DURATION:PT{length}M\nEND:VEVENT\n")
+    old = "".join(event("Finished" + str(i) + "x" * 60, i * 18 - 580, 10) for i in range(13))
+    file.write_text("BEGIN:VCALENDAR\n" + old + event("Recent", -40, 20) + event("Ended", -10, 10)
+                    + event("Ongoing", -5, 15) + event("Point", 0, 0) + event("Dinner", 120, 45)
+                    + event("Next day", 1440, 20) + "END:VCALENDAR\n")
+    home.proactive.trigger_briefing(manual=True, now_local=now)
+    if lookup == "monitor":
+        mon = home.monitors.add_monitor(kind="calendar", name="Day")
+        home.monitors.run_monitor(mon, now_utc=now)
+    elif lookup != "initial":
+        read = home.connectors.format_calendar_summary(now_utc=now, today=lookup == "today")
+        if lookup == "today":
+            assert "Finished" in read["untrusted_text"]
+    row, = home.store.query("SELECT * FROM life_signals WHERE category='briefing' AND consumed_at IS NULL")
+    assert json.loads(row["detail"])["calendar_events"] == 3
+    assert all(t in row["summary"] for t in ("Dinner", "Point", "Ongoing"))
+    assert not any(t in row["summary"] for t in ("Finished", "Recent", "Ended", "Next day"))
+
+@pytest.mark.parametrize("key,limit", [("text", 4000), ("topic", 120), ("thread_id", 60), ("to_being", 60)])
+@pytest.mark.parametrize("inbound", [True, False])
+def test_oversized_peer_fields_are_rejected_before_delivery_and_quota(home, key, limit, inbound):
+    cfg = home.config
+    cfg.federation_enabled = True
+    cfg.federation_cooldown_seconds = 0
+    cfg.federation_token = "test"
+    hub = home.federation
+    hub.add_peer(name="Lane", url="http://127.0.0.1:1")
+    hub._signed_request = Mock(return_value={"ok": True, "instance": "Lane", "to_being": "primary"})
+    data = {"text": "Question", "thread_id": "project", key: "я" * limit + "!"}
+    if inbound:
+        result = hub.receive_inbox(dict(from_instance="Lane", **data), wake_async=False)
+        assert not result["ok"] and result["status_code"] == 400
+    else:
+        ctx = ToolContext(home.store, home.memory, "primary", None, cfg.rooms_dir, cfg, federation=hub)
+        result = execute_tool(ctx, "message_peer", dict(peer="Lane", **data))
+        assert "Delivered" not in result and str(limit) in result
+    assert not home.store.query("SELECT * FROM messages WHERE channel='federation'")
+    assert not home.store.query("SELECT * FROM kv WHERE key LIKE 'fed_rl:%' OR key LIKE 'fed_dialog:%'")
+    hub._signed_request.assert_not_called()
+    last = "я" * 3984 + " Final correction"
+    last = last[-4000:]
+    sent = hub.send_to_peer(from_being_id="primary", peer_name="Lane", text=last, thread_id="project")
+    assert sent["ok"] and sent["turn"] == 1
+    assert hub._signed_request.call_args.kwargs["payload"]["text"] == last
+    received = hub.receive_inbox(dict(from_instance="Lane", text=last), wake_async=False)
+    assert received["ok"]
+    assert last in home.store.query_one("SELECT content FROM messages WHERE sender_type='peer'")["content"]
+
+@pytest.mark.parametrize("final_master", [1, 2, 3])
+@pytest.mark.parametrize("resolve", ["stale", "removed", "updated"])
+def test_stale_master_cannot_erase_a_later_detached_cancellation(home, final_master, resolve):
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file = cfg.home / "events.ics"
+    cfg.calendar_ics_paths = [str(file)]
+    cfg.save()
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    date = (now + timedelta(minutes=15)).strftime("%Y%m%dT%H%M%SZ")
+    moved = (now + timedelta(minutes=20)).strftime("%Y%m%dT%H%M%SZ")
+    def update(seq, detached):
+        extra = (f"BEGIN:VEVENT\nUID:team\nRECURRENCE-ID:{date}\n{detached}\nEND:VEVENT\n" if detached else "")
+        file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:team\nSUMMARY:Daily\n"
+                        f"SEQUENCE:{seq}\nDTSTART:{date}\nDURATION:PT10M\nRRULE:FREQ=DAILY;COUNT=3\n"
+                        "END:VEVENT\n" + extra + "END:VCALENDAR\n")
+    mon = home.monitors.add_monitor(kind="calendar", name="Day")
+    update(2, "SEQUENCE:4\nSTATUS:CANCELLED")
+    home.monitors.run_monitor(mon, now_utc=now)
+    update(1, "")
+    assert home.monitors.run_monitor(mon, now_utc=now)["state"]["warnings"]
+    assert not home.get_being()["wake_requested_at"]
+    override = 3 if resolve == "stale" else 5
+    update(final_master, "" if resolve == "removed" else f"SEQUENCE:{override}\nDTSTART:{moved}\nSUMMARY:Moved")
+    with closing(World(Config.load(cfg.home))) as again:
+        again.monitors.run_monitor(mon, now_utc=now)
+        expected = ["Moved"] if resolve == "updated" else (
+            ["Daily"] if resolve == "removed" and final_master >= 2 else []
+        )
+        assert [r["detail"]["title"] for r in again.monitors.unconsumed_signals("primary")] == expected
+        assert bool(again.get_being()["wake_requested_at"]) == bool(expected)
+
+
+@pytest.mark.parametrize("flag", ["allow_private", "urgent_on_down", "urgent_on_change", "track_change"])
+def test_http_monitor_requires_explicit_flags_on_create_and_edit(home, flag):
+    item = {"kind": "http", "name": "Status"}
+    cfg = {"url": "https://status.example.org/", flag: False}
+    ctx = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config,
+                      monitors=home.monitors)
+    with patch("anima.core.monitors._is_public_url", return_value=(True, "")):
+        for value in ("false", "true", None, 0, 1, []):
+            bad = dict(item, config=dict(cfg, **{flag: value}))
+            assert post_json(home, "/api/monitors", bad)[0] == 400
+            if flag != "allow_private":
+                execute_tool(ctx, "monitor", dict(bad, action="add"))
+            assert not home.monitors.list_monitors()
+        assert post_json(home, "/api/monitors", dict(item, config=cfg))[0] == 200
+        assert post_json(home, "/api/monitors", bad)[0] == 400
+        assert home.monitors.list_monitors()[0]["config"] == cfg
+
+
+@pytest.mark.parametrize("bad", [None, "false", [], 1])
+def test_bad_monitor_config_cannot_erase_saved_thresholds(home, bad):
+    item = dict(kind="system_metric", name="Disk")
+    cfg = {"disk_pct_warn": 70}
+    home.monitors.add_monitor(**item, config=cfg)
+    assert post_json(home, "/api/monitors", dict(item, config=bad))[0] == 400
+    ctx = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config,
+                      monitors=home.monitors)
+    execute_tool(ctx, "monitor", dict(item, config=bad, action="add"))
+    assert home.monitors.list_monitors()[0]["config"] == cfg
+
+
+@pytest.mark.parametrize("value", ["false", False, True, None, "invalid"])
+def test_saved_http_flags_never_infer_urgency_from_truthy_strings(home, value):
+    url = "https://status.example.org/"
+    with patch("anima.core.monitors._is_public_url", return_value=(True, "")) as public, patch(
+            "anima.core.monitors.urllib.request.build_opener") as opener:
+        mon = home.monitors.add_monitor(kind="http", name="Travel", config={"url": url})
+        public.reset_mock()
+        with home.store.tx() as c:
+            c.execute("UPDATE monitors SET config=?", (json.dumps(dict(url=url, urgent_on_down=value,
+                                                                       allow_private="false")),))
+        opener.return_value.open.side_effect = TimeoutError("offline")
+        result = home.monitors.run_monitor_by_id(mon["id"])
+        if value in ("invalid", None):
+            assert not result["signals"] and "urgent_on_down" in result["state"]["last_error"]
+            opener.assert_not_called()
+        else:
+            public.assert_called_once_with(url)
+            assert result["signals"][0]["severity"] == ("urgent" if value is True else "normal")
+        assert bool(home.get_being()["wake_requested_at"]) is (value is True)

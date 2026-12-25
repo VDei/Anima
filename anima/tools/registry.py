@@ -427,11 +427,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "parameters": _schema(
             {
                 "peer": {"type": "string", "description": "Configured peer name (e.g. 'tess' or 'mica')."},
-                "text": {"type": "string", "description": "Your message to the remote peer."},
-                "topic": {"type": "string", "description": "Optional short topic label."},
-                "thread_id": {"type": "string", "description": "Optional thread ID to continue an ongoing peer exchange."},
+                "text": {"type": "string", "description": "Your message to the remote peer (up to 4000 characters)."},
+                "topic": {"type": "string", "description": "Optional short topic label (up to 120 characters)."},
+                "thread_id": {"type": "string", "description": "Optional thread ID to continue an ongoing peer exchange (up to 60 characters)."},
                 "expect_reply": {"type": "boolean", "description": "Optional: false for closing/FYI notes that need no reply (default true)."},
-                "to_being": {"type": "string", "description": "Remote resident ID. Omit for a same-thread reply. New conversations default to primary."},
+                "to_being": {"type": "string", "description": "Remote resident ID (up to 60 characters). Omit for a same-thread reply. New conversations default to primary."},
             },
             required=["peer", "text"],
         ),
@@ -1353,7 +1353,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     return "Web access is disabled. HTTP monitors require web access."
                 if kind == "email_triage" and ctx.being_id != "primary":
                     return "Only the creator can delegate shared email alerts to a companion in monitor settings."
-                raw_cfg = dict(args.get("config")) if isinstance(args.get("config"), dict) else {}
+                if not isinstance(args.get("config", {}), dict):
+                    return "Monitor config must be a JSON object."
+                raw_cfg = dict(args.get("config", {}))
                 # LLM tool calls must NEVER bypass SSRF private-network blocking or monitor arbitrary host paths
                 raw_cfg.pop("allow_private", None)
                 raw_cfg.pop("path", None)

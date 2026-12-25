@@ -368,7 +368,9 @@ class ProactiveLifeEngine:
             sections.append("Calendar unavailable. Schedule changed during both scans.")
         elif with_calendar:
             try:
-                cal = self.world.connectors.format_calendar_summary(hours_ahead=24, now_utc=now_utc, stamp=stamp)
+                cal = self.world.connectors.format_calendar_summary(
+                    hours_ahead=24, hours_behind=0, now_utc=now_utc, stamp=stamp,
+                )
                 cal_events_count = len(cal["events"])
                 cal_conflicts_count = len(cal["conflicts"])
                 sections.append(self.calendar_section(cal))

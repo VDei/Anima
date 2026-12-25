@@ -717,11 +717,16 @@ class ConnectorManager:
                     series = ranks.setdefault(uid, {})
                     master = series.get("", -1)
                     advanced = master > older.get("", -1)
+                    outdated_master = 0 <= master // 2 < older.get("", -1) // 2
                     for slot, value in older.items():
                         if advanced and master // 2 > value // 2:
                             continue
                         if not partial:
-                            if slot not in series or series[slot] // 2 >= value // 2:
+                            # A stale master cannot attest that an omitted
+                            # detached cancellation was actually removed.
+                            if slot not in series and not outdated_master:
+                                continue
+                            if series.get(slot, -1) // 2 >= value // 2:
                                 continue
                             # An older cached feed is still complete for other
                             # IDs. Preserve only alerts affected by the rollback.
@@ -777,7 +782,7 @@ class ConnectorManager:
         now_utc: datetime | None = None,
         still_current: Callable[[], bool] | None = None,
         stamp: dict[str, str] | None = None,
-        briefing_events: list[dict[str, Any]] | None = None,
+        verified_events: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         sources = self.calendar_sources()
         self._require_enabled()
@@ -887,14 +892,9 @@ class ConnectorManager:
         )
         if changes:
             problems.append(STALE_REVISION)
-        # Reuse the same source snapshot for pending day-long briefings.
-        # A shorter lookup must neither drop later items nor return them.
-        horizon = now + timedelta(hours=24)
-        expand_end = win_end
-        if win_end < horizon and self.store and self.store.query_one(
-            "SELECT 1 FROM life_signals WHERE category='briefing' AND consumed_at IS NULL LIMIT 1"
-        ):
-            expand_end = horizon
+        # Reconcile a full day of queued work from this one read. Keep the
+        # requested result window distinct from the reconciliation window.
+        expand_end = max(win_end, now + timedelta(hours=24)) if self.on_calendar_read else win_end
         if components is not None:
             all_events.extend(_expand_components(components, win_start, expand_end, default_tz, problems, changes))
         if components is None or not self.calendar_read_current(proof) or self.calendar_sources() != sources:
@@ -915,13 +915,13 @@ class ConnectorManager:
             cancellations.extend(changes)
         # Monitors reconcile under their own generation check. A direct tool
         # read or briefing can also disprove an alert before the next tick.
-        if briefing_events is not None:
-            briefing_events.extend(events)
+        if verified_events is not None:
+            verified_events.extend(events)
         visible = events if expand_end == win_end else [
             ev for ev in events if datetime.fromisoformat(ev["start"]) < win_end
         ]
         if loaded and self.on_calendar_read and still_current is None:
-            self.on_calendar_read(visible, changes, problems, now, win_end, proof, briefing_events=events)
+            self.on_calendar_read(events, changes, problems, now, expand_end, proof)
         return visible
 
     def local_event_time(self, iso_str: str) -> str:
@@ -932,6 +932,7 @@ class ConnectorManager:
         self,
         *,
         hours_ahead: int = 24,
+        hours_behind: int = 2,
         today: bool = False,
         now_utc: datetime | None = None,
         offset: int | None = None,
@@ -939,8 +940,10 @@ class ConnectorManager:
         stamp: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         warnings: list[str] = []
-        events = self.fetch_calendar_events(hours_ahead=hours_ahead, today=today, now_utc=now_utc,
-                                            warnings=warnings, stamp=stamp)
+        events = self.fetch_calendar_events(
+            hours_ahead=hours_ahead, hours_behind=hours_behind, today=today, now_utc=now_utc,
+            warnings=warnings, stamp=stamp,
+        )
         return self.summarize_calendar_events(events, warnings, now_utc, offset=offset, conflicts_only=conflicts_only)
 
     def summarize_calendar_events(
