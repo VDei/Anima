@@ -11,6 +11,7 @@ Hardened against:
 from __future__ import annotations
 
 import base64
+import hashlib
 import http.client
 import json
 import logging
@@ -839,11 +840,29 @@ class TelegramBridge:
         if updates and int(updates[-1]["update_id"]) < offset - 10:  # Telegram has ignored it, see _update_offset
             self.world.store.kv_set("telegram_offset", 0)
         handled = 0
+        if not updates:
+            return handled
+        # A stale offset alone cannot distinguish a clock change from a
+        # restarted Telegram counter. Match the actual unacknowledged
+        # updates, including gaps, retaining only fingerprints per bot.
+        batch_key = f"telegram_batch:{bot}"
+        fingerprints = {str(u["update_id"]): hashlib.sha256(
+            json.dumps(u, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest() for u in updates}
+        with self.world.store.tx() as c:
+            if self.world.store.kv_get("telegram_offset_bot") != bot:
+                return 0
+            if done:
+                prior = self.world.store.kv_get(batch_key, {})
+                earlier = [key for key in fingerprints if int(key) < done]
+                if earlier and all(prior.get(key) == fingerprints[key] for key in earlier):
+                    self._advance_offset(done)
+                    updates = [u for u in updates if int(u["update_id"]) >= done]
+                # Never match a retry of the new batch against the old counter.
+                c.execute("DELETE FROM kv WHERE key=?", (f"telegram_offset:{bot}",))
+            self.world.store.kv_set(batch_key, fingerprints)
         for upd in updates:
             uid = int(upd.get("update_id") or 0)
-            if done - 100 <= uid < done:  # from the last batch, 100 at most, that Telegram has not been told about
-                self._advance_offset(done)  # over all of them at once, or an error in between would repeat the rest
-                continue
             scope = self._destination.set(destination)
             try:
                 self.world.config.refresh()  # e.g. `anima telegram --chat-id` while this poll was waiting
@@ -864,31 +883,39 @@ class TelegramBridge:
         Every bot counts its own updates, and after a quiet week the count starts again at a random number. An offset
         from another count must not be used: if it lies in the future, Telegram ignores it and returns the same updates
         at every poll, so that commands are carried out again and again. In doubt the offset is 0, which means whatever
-        is waiting; what lies just below `done` has been handled before.
+        is waiting; a matching previous batch below `done` has been handled before.
         """
         store = self.world.store
         if bot is None:
             bot = self.world.config.get_telegram_token().rpartition(":")[0]
-        known = store.kv_get("telegram_offset_bot")
-        if known is None:
-            store.kv_set("telegram_offset_bot", bot)
-            known = bot
-        row = store.query_one("SELECT updated_at FROM kv WHERE key = 'telegram_offset'")
-        since = row["updated_at"] if row else ""
-        # Updates wait for 24 hours only: after two days without any, there is nothing left that an offset could confirm.
-        two_days_ago = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat(timespec="seconds")
-        if known != bot or (since and since < two_days_ago):
-            with store.tx() as c:  # put the offset aside under the bot it belongs to
+        with store.tx() as c:
+            known = store.kv_get("telegram_offset_bot")
+            if known is None:
+                # A legacy cursor may belong to a different bot. Asking for
+                # pending updates at zero cannot acknowledge unseen letters.
+                c.execute("DELETE FROM kv WHERE key IN ('telegram_offset', 'telegram_failed_update')")
+                store.kv_set("telegram_offset_bot", bot)
+                known = bot
+            row = store.query_one("SELECT updated_at FROM kv WHERE key = 'telegram_offset'")
+            since = row["updated_at"] if row else ""
+            # Updates wait for 24 hours only: after two days without any, there is nothing left that an offset could confirm.
+            two_days_ago = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat(timespec="seconds")
+            if known != bot or (since and since < two_days_ago):
                 c.execute("DELETE FROM kv WHERE key='telegram_failed_update'")
                 c.execute("UPDATE OR REPLACE kv SET key = ? WHERE key = 'telegram_offset'", (f"telegram_offset:{known}",))
                 c.execute("UPDATE kv SET value = ? WHERE key = 'telegram_offset_bot'", (json.dumps(bot),))
+                # On a quick switch back, resume the exact recent cursor.
+                # A batch of 100 updates can span much more than 100 IDs.
+                if known != bot:
+                    c.execute("UPDATE OR REPLACE kv SET key='telegram_offset' WHERE key=? AND updated_at>=?",
+                              (f"telegram_offset:{bot}", two_days_ago))
                 # A new letter may get a number that an old one had, and is no duplicate then.
                 c.execute(
                     "UPDATE messages SET telegram_update_id = NULL WHERE telegram_update_id IS NOT NULL AND created_at <= ?",
                     (since,),
                 )
-        offset = int(store.kv_get("telegram_offset", 0) or 0)
-        return offset, 0 if offset else int(store.kv_get(f"telegram_offset:{bot}", 0) or 0)
+            offset = int(store.kv_get("telegram_offset", 0) or 0)
+            return offset, 0 if offset else int(store.kv_get(f"telegram_offset:{bot}", 0) or 0)
 
     def _give_up_on_update(self, upd: dict[str, Any], exc: Exception) -> None:
         """Get an update that cannot be handled out of the way of those behind it, e.g. `/revoke_computer`.

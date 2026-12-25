@@ -2246,3 +2246,247 @@ def test_peer_rejection_after_different_topic_preserves_both_turn_counts(home):
     assert not send("alpha", "Reject")["ok"]
     assert send("")["turn"] == 3
     assert send("alpha")["turn"] == 2
+
+
+@pytest.mark.parametrize("start", [60, 90])
+@pytest.mark.parametrize("kind", ["single", "recurring", "override"])
+def test_narrow_scan_preserves_out_of_window_conflicts(home, start, kind):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    entries = []
+    for i, minutes in enumerate((start - 15, start)):
+        date = (now + timedelta(minutes=minutes)).strftime("%Y%m%dT%H%M%SZ")
+        ev = f"BEGIN:VEVENT\nUID:team{i}\nSUMMARY:Meeting {i}\nDTSTART:{date}\nDURATION:PT30M\n"
+        entries.append(ev + ("RRULE:FREQ=DAILY;COUNT=1\n" if kind != "single" else "") + "END:VEVENT")
+        if kind == "override":
+            entries.append(ev + f"RECURRENCE-ID:{date}\nEND:VEVENT")
+    file = home.config.home / "events.ics"
+    file.write_text("BEGIN:VCALENDAR\n" + "\n".join(entries) + "\nEND:VCALENDAR\n")
+    home.config.calendar_ics_paths = [str(file)]
+    home.config.connectors_enabled = True
+    monitors = home.monitors
+    wide = monitors.add_monitor(kind="calendar", name="Day", config={"hours_ahead": 36})
+    narrow = monitors.add_monitor(kind="calendar", name="Hour", config={"hours_ahead": 1})
+    monitors.run_monitor(wide, now_utc=now)
+    original = [s["id"] for s in monitors.unconsumed_signals("primary")]
+    assert original and home.get_being()["wake_requested_at"]
+    monitors.run_monitor(narrow, now_utc=now)
+    assert [s["id"] for s in monitors.unconsumed_signals("primary")] == original
+    assert home.get_being()["wake_requested_at"]
+    assert not any(s["created"] for s in monitors.run_monitor(wide, now_utc=now)["signals"])
+
+
+@pytest.mark.parametrize("check", [{"track_change": True}, {"must_contain": "ready"}])
+def test_truncated_http_response_preserves_monitor_baseline(home, check):
+    import io
+    from http.client import HTTPResponse
+    sock = Mock(makefile=Mock(return_value=io.BytesIO(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\npart "
+    )))
+    response = HTTPResponse(sock)
+    response.begin()
+    with patch("anima.core.monitors.urllib.request.build_opener", return_value=Mock(open=Mock(return_value=response))):
+        emitted, state = home.monitors._check_http(
+            "primary", "Truncated", dict(check, url="http://127.0.0.1:1", allow_private=True),
+            {"content_hash": "previous"}, 60,
+        )
+    assert not emitted and not state["down"] and not home.get_being()["wake_requested_at"]
+    assert state["error"] and state["content_hash"] == "previous"
+
+
+@pytest.mark.parametrize("early", [False, True])
+@pytest.mark.parametrize("matches", [False, True])
+@pytest.mark.parametrize("recipient", ["primary", "Nora"])
+def test_first_reply_to_unconfirmed_post_verifies_alias_outside_transaction(home, early, matches, recipient):
+    home.config.federation_enabled = True
+    home.config.federation_token = "test"
+    hub = home.federation
+    hub.add_peer(name="Other", url="http://127.0.0.1:1")
+    letter = dict(from_instance="Lane", thread_id="one", text="Reply",
+                  from_being_id="primary" if recipient == "primary" else "companion-1", from_being_name=recipient)
+    deliveries = []
+    calls = []
+
+    def request(url, token, *, payload, method):
+        calls.append((method, home.store.conn.in_transaction))
+        if method == "GET":
+            return {"ok": True, "instance": "Lane" if matches else "Different"}
+        if early:
+            deliveries.append(hub.receive_inbox(letter, wake_async=False))
+        raise TimeoutError()
+
+    hub._signed_request = request
+    result = hub.send_to_peer(from_being_id="primary", peer_name="Other", text="Question",
+                              thread_id="one", to_being=recipient)
+    assert result["delivery_unknown"]
+    if not early:
+        deliveries.append(hub.receive_inbox(letter, wake_async=False))
+    assert calls == [("POST", False), ("GET", False)]
+    if matches:
+        assert deliveries[0]["turn"] == 2 and deliveries[0]["ok"]
+    else:
+        assert deliveries[0]["status_code"] == 409 and not home.get_being()["wake_requested_at"]
+
+
+@pytest.mark.parametrize("kind", ["calendar", "http"])
+def test_slower_check_cannot_rewind_newer_monitor_snapshot(home, kind):
+    home.config.connectors_enabled = True
+    file = home.config.home / "events.ics"
+    file.write_text("BEGIN:VCALENDAR\nEND:VCALENDAR\n")
+    home.config.calendar_ics_paths = [str(file)]
+    home.config.save()
+    cfg = {"url": "http://127.0.0.1:1", "allow_private": True, "track_change": True} if kind == "http" else {}
+    mon = home.monitors.add_monitor(kind=kind, name="Watched", config=cfg)
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    later = now + timedelta(seconds=30)
+    entered, release = threading.Event(), threading.Event()
+
+    def hold():
+        entered.set()
+        assert release.wait(timeout=10)
+
+    def open_page(*args, **kwargs):
+        import io
+        first = not entered.is_set()
+        if first:
+            hold()
+        page = io.BytesIO(b"old" if first else b"new")
+        page.status = 200
+        return page
+
+    def stale_calendar(**kwargs):
+        hold()
+        return []
+
+    with closing(World(Config.load(home.config.home))) as second, ThreadPoolExecutor(1) as pool, patch.object(
+            home.connectors, "fetch_calendar_events", side_effect=stale_calendar
+    ), patch("anima.core.monitors.urllib.request.build_opener", return_value=Mock(open=Mock(side_effect=open_page))):
+        slow = pool.submit(home.monitors.run_monitor, mon, now_utc=now)
+        try:
+            assert entered.wait(timeout=5)
+            file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Sync\n"
+                            f"DTSTART:{later + timedelta(minutes=10):%Y%m%dT%H%M%SZ}\n"
+                            "DURATION:PT30M\nEND:VEVENT\nEND:VCALENDAR\n")
+            newest = second.monitors.run_monitor(mon, now_utc=later)
+        finally:
+            release.set()
+        old = slow.result()
+    assert old["state"].get("skipped") and not newest["state"].get("skipped")
+    row = home.monitors.list_monitors()[0]
+    assert row["last_checked_at"] == later.isoformat() and row["last_state"] == newest["state"]
+    if kind == "calendar":
+        assert home.get_being()["wake_requested_at"] and len(home.monitors.unconsumed_signals("primary")) == 1
+    else:
+        assert not home.monitors.unconsumed_signals("primary")
+
+
+def test_email_preview_skips_unknown_size_without_downloading_body(home):
+    cfg = home.config
+    cfg.connectors_enabled = cfg.email_channel_enabled = True
+    cfg.email_imap_host, cfg.email_username = "imap.example.org", "person"
+    conn = Mock()
+    conn.response.return_value = ("UIDVALIDITY", [b"1"])
+    conn.uid.side_effect = [("OK", [b"1"]), ("NO", []), ("OK", [(b"", b"Body")])]
+    with patch("anima.channels.email_channel.imaplib.IMAP4_SSL", return_value=conn), patch.object(
+            cfg, "get_email_password", return_value="dummy"):
+        warnings = []
+        items = home.email_channel.read_recent_summaries(warnings=warnings)
+    assert conn.uid.call_count == 2 and not items and "partial" in str(warnings).lower()
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_unavailable_newest_feed_cannot_restore_an_old_revision(home, cancelled):
+    dt = datetime.now(timezone.utc).replace(microsecond=0)
+    cfg = home.config
+    cfg.connectors_enabled = True
+    feeds = [cfg.home / "old.ics", cfg.home / "new.ics"]
+    cfg.calendar_ics_paths = list(map(str, feeds))
+    cfg.save()
+    for seq, (file, offset) in enumerate(zip(feeds, (45, 10)), 1):
+        status = "STATUS:CANCELLED\n" if cancelled and seq == 2 else ""
+        file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:team\n"
+                        f"SEQUENCE:{seq}\nSUMMARY:Rev {seq}\n{status}"
+                        f"DTSTART:{dt + timedelta(minutes=offset):%Y%m%dT%H%M%SZ}\n"
+                        "DURATION:PT30M\nEND:VEVENT\nEND:VCALENDAR\n")
+    mon = home.monitors.add_monitor(kind="calendar", name="Day")
+    home.monitors.run_monitor(mon, now_utc=dt)
+    assert bool(home.get_being()["wake_requested_at"]) != cancelled
+    feeds[1].unlink()
+    with closing(World(Config.load(cfg.home))) as other:
+        scan = other.monitors.run_monitor_by_id(mon["id"])
+        assert scan["state"]["warnings"]
+        left = other.monitors.unconsumed_signals("primary")
+        assert [s["detail"]["title"] for s in left] == ([] if cancelled else ["Rev 2"])
+        assert bool(other.get_being()["wake_requested_at"]) != cancelled
+        assert not other.connectors.fetch_calendar_events(now_utc=dt)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_telegram_does_not_ack_unknown_offsets_or_repeat_sparse_batch(home, legacy):
+    home.set_paused(True)
+    cfg = home.config
+    cfg.telegram_bot_token, cfg.telegram_chat_id = "111:first", "123"
+    cfg.save()
+    bridge = TelegramBridge(home)
+    if legacy:
+        home.store.kv_set("telegram_offset", 902)
+    offsets = []
+    def query(method, data, **kwargs):
+        if method != "getUpdates":
+            return {"result": {}}
+        offsets.append(data["offset"])
+        ids = ([900] if legacy else [700, 900]) if cfg.telegram_bot_token == "111:first" else [700]
+        return {"result": [{"update_id": uid, "message": {"chat": {"type": "private", "id": 123},
+                           "text": f"{cfg.telegram_bot_token[:3]} message {uid}"}}
+                           for uid in ids if uid >= data["offset"]]}
+
+    bridge._call = query
+    bridge.poll_once()
+    if not legacy:
+        for bot in ("222:second", "111:first"):
+            cfg.mutate(lambda c: setattr(c, "telegram_bot_token", bot))
+            bridge.poll_once()
+    letters = [r["content"] for r in home.store.query("SELECT content FROM messages ORDER BY id")]
+    assert letters == (["111 message 900"] if legacy else ["111 message 700", "111 message 900", "222 message 700"])
+    assert offsets[0] == 0
+
+
+@pytest.mark.parametrize("restart_count", [True, False])
+def test_telegram_stale_cursor_matches_actual_updates_after_clock_change(home, restart_count):
+    home.set_paused(True)
+    cfg = home.config
+    cfg.telegram_bot_token, cfg.telegram_chat_id = "111:first", "123"
+    cfg.save()
+    bridge = TelegramBridge(home)
+    batch = [{"update_id": uid, "message": {"chat": {"type": "private", "id": 123}, "text": f"old {uid}"}}
+             for uid in (700, 900)]
+    bridge._call = Mock(side_effect=lambda method, data, **kw: {"result": [
+        u for u in batch if u["update_id"] >= data["offset"]
+    ]} if method == "getUpdates" else {"result": {}})
+    bridge.poll_once()
+    old = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+    with home.store.tx() as c:
+        c.execute("UPDATE kv SET updated_at=?", (old,))
+        c.execute("UPDATE messages SET created_at=?", (old,))
+    if restart_count:
+        batch[:] = [{"update_id": 900, "message": {"chat": {"type": "private", "id": 123}, "text": "new"}}]
+    bridge.poll_once()
+    bridge.poll_once()
+    letters = [r["content"] for r in home.store.query("SELECT content FROM messages ORDER BY id")]
+    assert letters == ["old 700", "old 900"] + (["new"] if restart_count else [])
+
+
+def test_telegram_failure_on_first_update_with_restarted_counter_stays_retryable(home):
+    home.set_paused(True)
+    cfg = home.config
+    cfg.telegram_bot_token, cfg.telegram_chat_id = "111:first", "123"
+    cfg.save()
+    bridge = TelegramBridge(home)
+    home.store.kv_set("telegram_offset_bot", "111")
+    home.store.kv_set("telegram_offset:111", 901)
+    update = {"update_id": 750, "message": {"chat": {"type": "private", "id": 123}, "text": "retry"}}
+    bridge._call = Mock(return_value={"result": [update]})
+    with patch.object(bridge, "_handle_updates", side_effect=TimeoutError()):
+        with pytest.raises(TimeoutError):
+            bridge.poll_once()
+    bridge.poll_once()
+    assert home.store.query("SELECT content FROM messages") == [{"content": "retry"}]

@@ -151,6 +151,10 @@ def _read_bounded(resp: Any, max_bytes: int, timeout: float) -> bytes:
             raise TimeoutError("Response exceeded wall-clock timeout")
         chunk = resp.read(min(MAX_READ_CHUNK, max_bytes + 1 - len(buf)))
         if not chunk:
+            # http.client.read(n) can silently return EOF for a short body.
+            remaining = getattr(resp, "length", None)
+            if isinstance(remaining, int) and remaining > 0:
+                raise ValueError("Incomplete HTTP response body")
             break
         buf.extend(chunk)
         if len(buf) > max_bytes:

@@ -89,7 +89,7 @@ class World:
         self.browser = BrowserManager(config)
         self.tts = TTSEngine(self.store, config)
         self.habits = HabitTracker(self.store, config)
-        self.connectors = ConnectorManager(config)
+        self.connectors = ConnectorManager(config, store=self.store)
         self.monitors = MonitorEngine(self)
         from ..channels.email_channel import EmailChannel
         from ..channels.federation import FederationHub

@@ -10,6 +10,7 @@ Pure Python stdlib:
 
 from __future__ import annotations
 
+import hashlib
 import re
 import shlex
 import ssl
@@ -19,10 +20,11 @@ import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 from ..config import Config
+from ..store import Store
 from .web import _NoRedirectHandler, _is_public_url as _web_is_public_url, _read_bounded
 
 _UNTRUSTED_NOTICE = (
@@ -338,13 +340,16 @@ def _expand_components(
                 and (cur.get("status") == "CANCELLED" or (cur.get("start_dt") and not cur.get("rrule")))):
             # An updated standalone meeting can move entirely outside this
             # window. It still supersedes any pending alert for the old time.
-            cancellations.append({"uid": cur["uid"], "master": True})
+            replacement = None if cur.get("status") == "CANCELLED" else cur["start_dt"].isoformat(timespec="seconds")
+            cancellations.append({"uid": cur["uid"], "master": True, "replacement_start": replacement})
         try:
             if cur and cur.get("uid") and cur.get("recurrence_id"):
                 # An exception replaces its original slot even if cancelled,
                 # missing DTSTART, or moved outside the requested window.
                 overrides.add((cur["uid"], cur["recurrence_id"]))
-                if cancellations is not None:
+                if cancellations is not None and (
+                    cur.get("status") == "CANCELLED" or cur.get("start_dt") != cur["recurrence_id"]
+                ):
                     cancellations.append({"uid": cur["uid"], "start": cur["recurrence_id"].isoformat(timespec="seconds")})
             if cur and cur.get("start_dt"):
                 start_dt: datetime = cur["start_dt"]
@@ -530,8 +535,9 @@ def _strip_private_keys(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 class ConnectorManager:
     """Creator-gated read-only access to Calendar and Email triage sources."""
 
-    def __init__(self, config: Config, *, email_channel: Any = None) -> None:
+    def __init__(self, config: Config, *, email_channel: Any = None, store: Store | None = None) -> None:
         self.config = config
+        self.store = store
         self.email_channel = email_channel
 
     def status(self) -> dict[str, Any]:
@@ -550,6 +556,49 @@ class ConnectorManager:
                 "They can enable them via Web UI Settings or `connectors_enabled = true` in config.json."
             )
 
+    def _filter_stale_copies(
+        self, components: list[dict[str, Any]], *, partial: bool, still_current: Callable[[], bool] | None,
+    ) -> list[dict[str, Any]]:
+        """A missing source must not let an older mirror roll back a known revision."""
+        if self.store is None:
+            return components
+        # Store only opaque IDs and revision ranks, never calendar text.
+        def digest(value: Any) -> str:
+            return hashlib.sha256(str(value).encode()).hexdigest()
+
+        cfg = self.config
+        sources = digest((sorted(map(str, cfg.calendar_ics_paths or [])),
+                          sorted(map(str, cfg.calendar_ics_urls or [])), cfg.calendar_cli_cmd))
+        ranks = {}
+        for item in components:
+            if not item.get("uid"):
+                continue
+            series = ranks.setdefault(digest(item["uid"]), {})
+            slot = digest(item["recurrence_id"]) if item.get("recurrence_id") else ""
+            rank = 2 * item.get("sequence", 0) + int(item.get("status") == "CANCELLED")
+            series[slot] = max(rank, series.get(slot, 0))
+
+        blocked = set()
+        with self.store.tx():
+            if still_current and not still_current():
+                return []
+            previous = self.store.kv_get("calendar_revisions", {})
+            known = previous.get("ranks", {}) if previous.get("sources") == sources else {}
+            if partial:
+                for uid, series in ranks.items():
+                    older = known.get(uid, {})
+                    if series.get("", -1) > older.get("", -1):
+                        continue
+                    if any(series.get(slot, -1) < value for slot, value in older.items()):
+                        blocked.add(uid)
+                ranks = {**known, **{uid: rev for uid, rev in ranks.items() if uid not in blocked}}
+            current = {"sources": sources, "ranks": ranks}
+            if current != previous:
+                self.store.kv_set("calendar_revisions", current)
+        if not blocked:
+            return components
+        return [item for item in components if not item.get("uid") or digest(item["uid"]) not in blocked]
+
     def fetch_calendar_events(
         self,
         *,
@@ -559,6 +608,7 @@ class ConnectorManager:
         cancellations: list[dict[str, Any]] | None = None,
         warnings: list[str] | None = None,
         now_utc: datetime | None = None,
+        still_current: Callable[[], bool] | None = None,
     ) -> list[dict[str, Any]]:
         self._require_enabled()
         now = now_utc or datetime.now(timezone.utc)
@@ -644,6 +694,9 @@ class ConnectorManager:
             except Exception:
                 problems.append("Calendar command unavailable.")
 
+        components = self._filter_stale_copies(
+            components, partial=bool(problems) or not loaded, still_current=still_current,
+        )
         all_events.extend(_expand_components(components, win_start, win_end, default_tz, problems, cancellations))
         if not loaded:
             problems.insert(0, "Calendar unavailable. The schedule could not be verified.")

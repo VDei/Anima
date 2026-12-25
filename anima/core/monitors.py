@@ -23,6 +23,7 @@ import ssl
 import time
 import urllib.error
 import urllib.request
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -513,6 +514,7 @@ class MonitorEngine:
                 cur = c.execute("DELETE FROM monitors WHERE id = ? RETURNING *", (int(monitor_id),))
             removed = cur.fetchone()
             if removed:
+                c.execute("DELETE FROM kv WHERE key=?", (f"monitor_scan:{monitor_id}",))
                 self._retire_monitor_receipts(removed)
             return removed is not None
 
@@ -535,12 +537,25 @@ class MonitorEngine:
         bid = str(monitor["being_id"])
         kind = str(monitor["kind"])
         cfg = monitor.get("config") or {}
-        prev_state = monitor.get("last_state") or {}
-        cooldown = int(monitor.get("cooldown_minutes") or 60)
+        # A manual check and a daemon tick can overlap across processes.
+        # Reserve a generation without holding SQLite over network IO.
+        scan_key = f"monitor_scan:{mid}"
+        generation = uuid.uuid4().hex
+        with self.store.tx():
+            raw = self.store.query_one("SELECT * FROM monitors WHERE id=?", (mid,))
+            current = self._decode_monitor(raw) if raw else None
+            if not current or any(current[k] != monitor[k] for k in ("being_id", "name", "kind", "config", "enabled")):
+                return {"monitor_id": mid, "name": monitor["name"], "kind": kind, "signals": [],
+                        "state": {"skipped": "configuration_changed"}}
+            self.store.kv_set(scan_key, generation)
+        prev_state = current["last_state"]
+        cooldown = int(current.get("cooldown_minutes") or 60)
         new_state = dict(prev_state)
         emitted: list[dict[str, Any]] = []
 
         def still_current() -> bool:
+            if self.store.kv_get(scan_key) != generation:
+                return False
             self.world.config.refresh()
             if kind == "http" and not self.world.config.web_enabled:
                 return False
@@ -744,13 +759,15 @@ class MonitorEngine:
         # of its occurrence can change the title, duration or availability.
         complete = not scan_warnings
         busy = [e for e in events if not e.get("transparent") and not e.get("all_day")]
-        revised = {e["uid"] for e in cancellations if e.get("master")}
+        revised = {e["uid"]: e["replacement_start"] for e in cancellations if e.get("master")}
         observed = {identity(e) for e in cancellations + events if "start" in e}
         active = {conflict_slot(e) for e in busy}
 
         def superseded(event: dict[str, Any]) -> bool:
-            known = event.get("uid") in revised or identity(event) in observed
-            return known and conflict_slot(event) not in active
+            # A shorter monitor window can omit an unchanged later slot.
+            uid = event.get("uid")
+            moved = uid in revised and revised[uid] != event["start"]
+            return (moved or identity(event) in observed) and conflict_slot(event) not in active
 
         live = {slot(e) for e in busy}
         prep = {slot(e): e for e in upcoming}
@@ -795,7 +812,7 @@ class MonitorEngine:
             elif row["category"] == "calendar_conflict":
                 pair = (detail["event_a"], detail["event_b"])
                 expired = min(datetime.fromisoformat(e["end"]) for e in pair) <= now
-                in_window = max(datetime.fromisoformat(e["start"]) for e in pair) <= end
+                in_window = max(datetime.fromisoformat(e["start"]) for e in pair) < end
                 if (expired or any(superseded(e) for e in pair)
                         or (complete and in_window and frozenset(map(conflict_slot, pair)) not in overlaps)):
                     stale.append(row)
@@ -851,16 +868,20 @@ class MonitorEngine:
         cancellations = []
         events = self.world.connectors.fetch_calendar_events(
             hours_ahead=hours_ahead, now_utc=now_dt, warnings=warnings, cancellations=cancellations,
+            still_current=still_current,
         )
         if not still_current():
             return [], {}
         conflicts = detect_calendar_conflicts(events, now_utc=now_dt)
         upcoming = upcoming_meeting_prep(events, now_utc=now_dt, within_minutes=prep_mins)
-        self._retire_calendar_alerts(
-            being_id, now_dt, now_dt + timedelta(hours=max(1, hours_ahead)),
-            events, conflicts, scan_warnings=warnings, upcoming=upcoming, urgent_minutes=urgent_prep_mins,
-            cancellations=cancellations,
-        )
+        with self.store.tx():
+            if not still_current():
+                return [], {}
+            self._retire_calendar_alerts(
+                being_id, now_dt, now_dt + timedelta(hours=max(1, hours_ahead)),
+                events, conflicts, scan_warnings=warnings, upcoming=upcoming, urgent_minutes=urgent_prep_mins,
+                cancellations=cancellations,
+            )
 
         display_tz = self.world.config.get_timezone()
 

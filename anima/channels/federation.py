@@ -350,7 +350,7 @@ class FederationHub:
             )
         }
         for row in self.store.query("SELECT key, value FROM kv WHERE key GLOB 'fed_dialog:*'"):
-            if json.loads(row["value"]).get("thread_id") == tid:
+            if tid in self._topics(json.loads(row["value"])):
                 instance, resident, _ = json.loads(row["key"].split(":", 1)[1])
                 if resident == local:
                     owners.add(instance)
@@ -445,7 +445,7 @@ class FederationHub:
             # guess primary for a known thread under another peer alias.
             known_thread = bool(self._thread_owners(local, tid))
             for row in self.store.query("SELECT key, value FROM kv WHERE key GLOB 'fed_dialog:*'"):
-                if json.loads(row["value"]).get("thread_id") != tid:
+                if tid not in self._topics(json.loads(row["value"])):
                     continue
                 instance, resident, remote = json.loads(row["key"].split(":", 1)[1])
                 if resident != local:
@@ -824,6 +824,20 @@ class FederationHub:
         safe_name = "".join(ch if (ch.isalnum() or ch in " ._-@") else "_" for ch in from_name).strip()[:60] or safe_inst
         peer_key = self._canonical_peer_key(from_inst, alt_name=safe_inst)
 
+        # A first reply can race the POST acknowledgement, or follow a
+        # lost one. Verify only the registered owner of this reservation.
+        # The transaction below rechecks all bindings after the network IO.
+        if req_tid and not self._matching_routes(peer_key):
+            owners = self._thread_owners(bid, req_tid)
+            if len(owners) == 1 and peer_key not in owners:
+                for peer in self.list_peers():
+                    if (peer["enabled"] and self._route(peer) in owners
+                            and not self.store.kv_get(f"fed_instance:{peer['id']}")
+                            and not self.store.kv_get(f"fed_retired:{peer_key}")
+                            and not self.store.kv_get(f"fed_route:{peer_key}")):
+                        self.ping_peer(peer["name"])
+                        break
+
         # Commit quota, turn, letter and wake request as one inbox receipt.
         with self.store.tx() as c:
             routes = self._matching_routes(peer_key)
@@ -859,6 +873,19 @@ class FederationHub:
             remote_id = _clean_single_line(payload.get("from_being_id") or payload.get("from_being_name"), 60)
             remote_id = remote_id or "primary"
             key = self._thread_key(dialog_peer, bid, remote_id)
+            if (req_tid and from_name != remote_id
+                    and not self.store.kv_get(self._reply_key(dialog_peer, bid, req_tid))):
+                # Before the first acknowledgement the outbound reservation
+                # may still be addressed by name. Transfer only this topic.
+                provisional = self._thread_key(dialog_peer, bid, from_name)
+                topics = self._topics(self.store.kv_get(provisional))
+                if req_tid in topics:
+                    self._merge_dialog(key, dict(thread_id=req_tid, **topics.pop(req_tid)))
+                    if topics:
+                        latest = max(topics, key=lambda t: topics[t]["updated_at"])
+                        self.store.kv_set(provisional, dict(thread_id=latest, topics=topics, **topics[latest]))
+                    else:
+                        c.execute("DELETE FROM kv WHERE key=?", (provisional,))
             tid, turn = self._advance_thread(key, thread_id=req_tid, topic=topic)
             self._remember_recipient(dialog_peer, bid, tid, remote_id, safe_name)
 

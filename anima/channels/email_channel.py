@@ -335,14 +335,17 @@ class EmailChannel:
                     m_sz = re.search(rb"RFC822\.SIZE\s+(\d+)", sz_blob)
                     if m_sz:
                         msg_size = int(m_sz.group(1))
-                if only_unseen_imap and skip_seen and (sz_status != "OK" or msg_size is None):
-                    log.warning("IMAP size unavailable at UID %s, retrying next poll", uid_int)
-                    break
+                if msg_size is None:
+                    if only_unseen_imap and skip_seen:
+                        log.warning("IMAP size unavailable at UID %s, retrying next poll", uid_int)
+                        break
+                    warn("Partial inbox. Message size unavailable.")
+                    continue
                 if msg_size == 0:
                     # An explicitly empty message has no body to retry.
                     max_seen_uid = max(max_seen_uid, uid_int)
                     continue
-                if msg_size is not None and msg_size > max_raw_bytes:
+                if msg_size > max_raw_bytes:
                     warn("Partial inbox. A message exceeded the size limit.")
                     log.warning("Skipping oversized IMAP message UID %s (%s bytes)", uid_int, msg_size)
                     max_seen_uid = max(max_seen_uid, uid_int)
