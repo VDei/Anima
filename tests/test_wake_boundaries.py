@@ -16,6 +16,7 @@ from anima import cli
 from anima.channels.telegram import TelegramBridge
 from anima.config import Config
 from anima.core.being import create_being_record
+from anima.core.monitors import MAX_WATCHED_BYTES
 from anima.core.world import World
 from anima.providers.base import ProviderError, Reply, ToolCall
 from anima.store import Store
@@ -57,7 +58,12 @@ def prompt(home):
 
 def give_up(home):
     """The model refuses twice at the same step, which ends a conversation that was under way."""
-    home.router.complete_with_failover.side_effect = ProviderError("refused", status=400)
+    def refuse(*args, messages, **kwargs):
+        if "Connection check" in messages[0]["text"]:
+            return Reply(text="OK"), "openai:main"
+        raise ProviderError("refused", status=400)
+
+    home.router.complete_with_failover.side_effect = refuse
     for _ in range(2):
         assert not home.wake_being("primary")["ok"]
 
@@ -260,12 +266,12 @@ def test_cli_checks_daemon_episode_after_consumption(home, capsys):
         assert not home.step_once()[0]["ok"]
         return queued
 
-    home.router.complete_with_failover.side_effect = [tool("list_notes"), ProviderError("offline")]
+    home.router.complete_with_failover.side_effect = [tool("list_notes"), ProviderError("offline"), ProviderError("offline")]
     with patch.object(cli, "_world", return_value=home), patch.object(home, "close"), patch.object(
             home.proactive, "trigger_briefing", side_effect=enqueue):
         code = cli.cmd_briefing(argparse.Namespace(being="primary", wake=True))
     assert code == 1 and "failed" in capsys.readouterr().out
-    assert home.router.complete_with_failover.call_count == 2
+    assert home.router.complete_with_failover.call_count == 3  # with the connection check
 
 
 def mailbox(home, sender, subject):
@@ -715,6 +721,11 @@ def test_email_image_served_under_stored_name(home):
     assert (home.config.home / "media" / image["filename"]).read_bytes() == data
 
 
+def identity(home):
+    """What a home answers to a ping."""
+    return {"ok": True, "instance": home.federation.instance_name(), "instance_id": home.federation.instance_id()}
+
+
 @pytest.mark.parametrize("explicit", [False, True])
 def test_peer_thread_replies_follow_sender_id_across_homes(home, explicit):
     nora = companion(home)
@@ -726,7 +737,7 @@ def test_peer_thread_replies_follow_sender_id_across_homes(home, explicit):
             a.config.federation_cooldown_seconds = 0
             a.federation.add_peer(name=b.federation.instance_name(), url="http://127.0.0.1:1")
             a.federation._signed_request = lambda *a, target=b, **k: target.federation.receive_inbox(
-                k["payload"], wake_async=False)
+                k["payload"], wake_async=False) if k["payload"] else identity(target)
         sent = home.federation.send_to_peer(from_being_id=nora, peer_name="Lane", text="Hello")
         if not explicit:
             companion(home)  # two residents now have the same display name
@@ -1185,7 +1196,7 @@ def test_alias_matches_peer_instance_for_both_sides_of_dialog(home, recipient):
 
             def transport(*args, target=b, **kwargs):
                 if kwargs.get("method") == "GET":
-                    return {"ok": True, "instance": target.federation.instance_name()}
+                    return identity(target)
                 return target.federation.receive_inbox(kwargs["payload"], wake_async=False)
 
             a.federation._signed_request = transport
@@ -2138,7 +2149,7 @@ def test_dream_refreshes_roles_after_summarizing_notes(home):
 @pytest.mark.parametrize("check", [{}, {"track_change": True}, {"must_contain": "ready"}])
 def test_large_healthy_http_response_does_not_trigger_outage(home, check):
     import io
-    content = io.BytesIO(b"ready" + b"x" * 250_000)
+    content = io.BytesIO(b"ready" + b"x" * MAX_WATCHED_BYTES)
     content.status = 200
     content.read = Mock(wraps=content.read)
     with patch("anima.core.monitors.urllib.request.build_opener", return_value=Mock(open=Mock(return_value=content))):
@@ -2324,7 +2335,7 @@ def test_first_reply_to_unconfirmed_post_verifies_alias_outside_transaction(home
     deliveries = []
     calls = []
 
-    def request(url, token, *, payload, method):
+    def request(url, token, *, payload, method, **kwargs):
         calls.append((method, home.store.conn.in_transaction))
         if method == "GET":
             return {"ok": True, "instance": "Lane" if matches else "Different"}
@@ -3619,7 +3630,8 @@ def test_slow_briefing_read_cannot_reset_calendar_revision_cache(home):
     assert not home.connectors.fetch_calendar_events(now_utc=now)
 
 @pytest.mark.parametrize("confirm", [True, False])
-def test_renamed_primary_can_continue_peer_thread_only_after_verification(home, confirm):
+@pytest.mark.parametrize("earlier_build", [True, False])  # it sends no ID, so its new name has to be verified
+def test_renamed_primary_can_continue_peer_thread_only_after_verification(home, confirm, earlier_build):
     from anima.core.being import update_being_identity
     with closing(World(Config(home=home.config.home / "other", default_model="openai:main"))) as other:
         other.ensure_initialized(primary_name="Lane")
@@ -3631,21 +3643,30 @@ def test_renamed_primary_can_continue_peer_thread_only_after_verification(home, 
             local.set_paused(True)
             local.federation.add_peer(name=alias, url="http://127.0.0.1:1")
 
-            def transport(*args, target=remote, payload, method):
+            def transport(*args, target=remote, payload, method, **kwargs):
                 if method == "GET":
                     seen.append(target.federation.instance_name())
-                    return {"ok": True, "instance": seen[-1] if confirm else "Unexpected"}
-                return target.federation.receive_inbox(payload, wake_async=False)
+                    answer = identity(target) if confirm else {"ok": True, "instance": "Unexpected", "instance_id": "0" * 32}
+                else:
+                    if earlier_build:
+                        del payload["from_instance_id"]
+                    answer = target.federation.receive_inbox(payload, wake_async=False)
+                if earlier_build:
+                    answer.pop("instance_id", None)
+                return answer
 
             local.federation._signed_request = transport
 
         def send(world, name):
             return world.federation.send_to_peer(from_being_id="primary", peer_name=name, text="Hello", thread_id="one")
         assert send(home, "Lane")["remote"]["turn"] == 1
+        if not earlier_build and not confirm:  # another home has taken this address
+            assert "does not match this thread" in send(other, "Mica")["error"]
+            return
         assert send(other, "Mica")["remote"]["turn"] == 2
         update_being_identity(home.store, "primary", section="name", value="Mila")
         response = send(home, "Lane")
-        assert seen == ["Mila"]
+        assert seen == (["Mila"] if earlier_build else ["Mica"])
         assert response["ok"] == confirm
         if confirm:
             assert response["remote"]["turn"] == 3
@@ -7103,7 +7124,7 @@ def test_event_stream_refreshes_after_other_process_rejects_an_approval(home):
     item = home.approvals.create(being_id="primary", action_type="action", summary="Question")
     handler = _make_handler(home, None)
     request = object.__new__(handler)
-    request.path = "/api/events"
+    request.path, request.headers = "/api/events", {}
     request.send_response = request.send_header = request.end_headers = Mock()
     request.wfile = Mock()
     q = Mock()
@@ -7485,7 +7506,7 @@ def test_http_upgrade_keeps_only_valid_legacy_baselines(home, old_state, middle)
     if middle == "timeout":
         checks.insert(0, TimeoutError("Timed out"))
     if middle == "partial":
-        checks.insert(0, response(b"ready" + b"x" * 250_000))
+        checks.insert(0, response(b"ready" + b"x" * MAX_WATCHED_BYTES))
     with patch("anima.core.monitors.urllib.request.build_opener",
                return_value=Mock(open=Mock(side_effect=checks))):
         with closing(World(Config.load(home.config.home))) as again:
@@ -8506,7 +8527,7 @@ def test_mixed_legacy_transfer_encodings_are_matched_per_file(home, creator, pri
     # Remove the new exact-bytes alias to simulate a pre-upgrade import.
     raw = [(a["filename"], a["mime_type"], hashlib.sha256(a["bytes"]).hexdigest())
            for a in parsed["attachments"]]
-    key = (home.email_channel.mailbox_key(), parsed["message_id"], parsed["from_raw"], parsed["sender_addr"],
+    key = (parsed["message_id"], parsed["from_raw"], parsed["sender_addr"],
            parsed["single_sender"], parsed["to_raw"], parsed["date_raw"], parsed["subject"], parsed["body"],
            parsed["omissions"], raw)
     with home.store.tx() as c:

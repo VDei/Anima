@@ -8,6 +8,7 @@ import re
 import shlex
 import smtplib
 from datetime import datetime, timedelta, timezone
+from email.utils import getaddresses
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..store import Store, parse_row_id, utc_now
@@ -87,11 +88,17 @@ class ApprovalQueue:
             raise ValueError("Approval summary is required.")
         clean_payload = dict(payload or {})
         if atype == "send_email":
-            to_addr = str(clean_payload.get("to") or "").strip()
+            to = clean_payload.get("to")
+            to_addr = str((to[0] if isinstance(to, list) and len(to) == 1 else to) or "").strip()
             subj = str(clean_payload.get("subject") or "").replace("\r", "").replace("\n", " ").strip()
             body = str(clean_payload.get("body") or "").strip()
             if not to_addr or "@" not in to_addr or "\r" in to_addr or "\n" in to_addr:
                 raise ValueError("send_email approval requires a valid payload.to email address.")
+            people = [address for _, address in getaddresses([to_addr])]
+            if len(people) != 1 or people[0].count("@") != 1 or not all(people[0].split("@")):
+                raise ValueError("payload.to must be one email address. For several people make several requests.")
+            if more := sorted(str(key) for key, value in clean_payload.items() if value and key not in ("to", "subject", "body", "from")):
+                raise ValueError(f"A letter goes to one person as plain text. This request cannot do: {', '.join(more)}.")
             if not subj:
                 raise ValueError("send_email approval requires a non-empty payload.subject.")
             if not body:
@@ -353,6 +360,8 @@ class ApprovalQueue:
     def _carry_out(self, approval_id: int, action: str, payload: dict[str, Any], *, connect: bool = True) -> tuple[str, str]:
         """Do what the creator has approved. Doing it a second time changes nothing, so an interrupted one is simply repeated."""
         status = "executed"
+        found = dict(payload)
+        self._name_replaced(action, found)  # it may have come only after the creator has read the request
         try:
             if action == "register_mcp":
                 srv = self.world.mcp.add_server(**{key: payload[key] for key in (
@@ -378,6 +387,10 @@ class ApprovalQueue:
                 if not saved["ok"]:
                     raise RuntimeError(saved["error"])
                 result = f"Connector added ({kind}: {value[:160]})."
+                if self.world.monitors.watch_first_calendar():
+                    result += " Its meetings and conflicts are watched from now on, see the monitor 'Calendar'."
+            if connect and found.get("replaces"):  # without its text, which may contain a password
+                result += " It replaced " + ("the server that had this name." if action == "register_mcp" else "the calendar command that was set before.")
             if not self.world.config.connectors_enabled:
                 result += " Connectors are switched off in Settings, so it is not used yet."
         except Exception as exc:
@@ -490,6 +503,8 @@ class ProactiveLifeEngine:
     @staticmethod
     def calendar_section(cal: dict[str, Any]) -> str:
         text = str(cal["untrusted_text"] or "")
+        if len(text) > 1150:  # a full day without places and guests
+            text = str(cal.get("brief_text") or text)
         if len(text) > 1150:
             end = "</untrusted_external_content>"
             text = text[:1100].rstrip() + "\n... (truncated)\n" + end if end in text else text[:1150]
@@ -516,7 +531,13 @@ class ProactiveLifeEngine:
         today_str = now_l.strftime("%Y-%m-%d")
         tz_lbl = now_l.tzname() or "local"
 
-        sections: list[str] = [f"Morning Briefing Context ({today_str}, {now_l.strftime('%H:%M')} {tz_lbl}):"]
+        if manual:
+            task = "Your creator has just asked you for this briefing. Write it with `message_creator`."
+        elif bid == "primary":
+            task = "This is the daily briefing for your creator. Write it with `message_creator`, short and in your own words."
+        else:
+            task = "The primary resident writes the daily briefing for your creator. Write to them only if you have something of your own for this day."
+        sections: list[str] = [f"Morning Briefing Context ({today_str}, {now_l.strftime('%H:%M')} {tz_lbl}):\n{task}"]
 
         # 1. Read-only Calendar (today + conflicts + imminent prep) if creator enabled connectors
         cal_events_count = 0
@@ -608,6 +629,8 @@ class ProactiveLifeEngine:
         beings = self.store.query("SELECT id, status, state FROM beings WHERE status = 'sleeping'")
         for row in beings:
             bid = str(row["id"])
+            if not json.loads(row["state"] or "{}").get("birth_done"):
+                continue  # her first waking is her own
             # 1. Morning Briefing
             if self.world.config.morning_briefing_enabled:
                 # Old builds also wrote last_briefing_day on manual requests.

@@ -19,6 +19,7 @@ import ctypes
 import logging
 import platform
 import shutil
+import struct
 import subprocess
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -59,6 +60,9 @@ def _mac_quartz():
     cg.CFRelease.argtypes = [ctypes.c_void_p]
     cg.CGEventCreateScrollWheelEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32]
     cg.CGEventCreateScrollWheelEvent.restype = ctypes.c_void_p
+    cg.CGMainDisplayID.restype = ctypes.c_uint32
+    for measure in (cg.CGDisplayPixelsWide, cg.CGDisplayPixelsHigh):  # in points, like the mouse
+        measure.argtypes, measure.restype = [ctypes.c_uint32], ctypes.c_size_t
     return cg
 
 
@@ -75,6 +79,7 @@ class ComputerController:
         self.store = store
         self.config = config
         self._deskdive: DeskDiveMCPClient | None = None
+        self._points_per_pixel = 1.0  # of the last picture: she clicks on what she has seen there
 
     def active_local_backend(self) -> str:
         pref = str(getattr(self.config, "computer_use_backend", "auto") or "auto").lower()
@@ -89,31 +94,34 @@ class ComputerController:
             self._deskdive.close()
             self._deskdive = None
 
+    def _grants(self) -> dict[str, str]:
+        """Until when each resident may act. An empty name stands for all of them."""
+        grant = self.store.kv_get(KV_GRANT) or {}
+        valid: dict[str, str] = {}
+        for who, until in (grant.get("beings") or {"": grant.get("until")}).items():
+            try:
+                end = datetime.fromisoformat(until)
+            except (TypeError, ValueError):
+                continue
+            if (end if end.tzinfo else end.replace(tzinfo=timezone.utc)) > datetime.now(timezone.utc):
+                valid[who] = until
+        return valid
+
+    def _may_act(self, being_id: str) -> bool:
+        mode = str(self.config.computer_use_mode or "ask").lower()
+        return mode == "always" or mode == "ask" and not {"", being_id}.isdisjoint(self._grants())
+
     def status(self) -> dict[str, Any]:
         mode = str(self.config.computer_use_mode or "ask").lower()
-        grant = self.store.kv_get(KV_GRANT) or {}
         pending = self.store.kv_get(KV_PENDING) or {}
-        now = datetime.now(timezone.utc)
-        active = False
-        until_iso = ""
-        if mode == "always":
-            active = True
-        elif mode == "ask" and isinstance(grant, dict) and grant.get("until"):
-            try:
-                until_dt = datetime.fromisoformat(grant["until"])
-                if until_dt.tzinfo is None:
-                    until_dt = until_dt.replace(tzinfo=timezone.utc)
-                if until_dt > now:
-                    active = True
-                    until_iso = grant["until"]
-            except Exception:
-                pass
+        grants = self._grants() if mode == "ask" else {}
         remote_url = str(getattr(self.config, "computer_use_remote_url", "") or "").strip()
         backend = "remote" if remote_url else self.active_local_backend()
         return {
             "mode": mode,
-            "active": active,
-            "granted_until": until_iso,
+            "active": mode == "always" or bool(grants),
+            "granted_until": max(grants.values(), default=""),
+            "granted_to": [] if "" in grants else sorted(grants),
             "pending": pending if isinstance(pending, dict) and pending.get("reason") else None,
             "platform": platform.system(),
             "backend": backend,
@@ -133,16 +141,22 @@ class ComputerController:
         self.store.log_event("computer_use_requested", req, being_id=being_id)
         return req
 
-    def grant_access(self, minutes: int | str = 30, *, granted_by: str = "creator") -> dict[str, Any]:
+    def grant_access(self, minutes: int | str = 30, *, granted_by: str = "creator", shown: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Let the resident who asked use the computer. `shown` is the request the creator has read, if there may be a newer one."""
         # Only an omitted duration gets the default. Never extend a typo to 30 minutes.
         raw = str(minutes).strip()
         if len(raw) > 19 or not raw.isascii() or not raw.isdecimal() or not int(raw):
             raise ValueError("Supply a positive whole number of minutes for Computer Use.")
         mins = min(480, int(raw))
         until = (datetime.now(timezone.utc) + timedelta(minutes=mins)).isoformat(timespec="seconds")
-        grant = {"until": until, "minutes": mins, "granted_by": granted_by, "granted_at": utc_now()}
-        self.store.kv_set(KV_GRANT, grant)
-        self.store.kv_set(KV_PENDING, {})
+        with self.store.tx():
+            pending = self.store.kv_get(KV_PENDING) or {}
+            if shown is not None and any(pending.get(key) != shown.get(key) for key in ("being_id", "reason")):
+                raise ValueError("This request is no longer waiting. Look at what is asked now.")
+            who = str(pending.get("being_id") or "")  # nobody has asked: it is for all of them
+            grant = {"until": until, "minutes": mins, "granted_by": granted_by, "granted_at": utc_now(), "beings": {**self._grants(), who: until}}
+            self.store.kv_set(KV_GRANT, grant)
+            self.store.kv_set(KV_PENDING, {})
         self.store.log_event("computer_use_granted", grant)
         return grant
 
@@ -152,10 +166,9 @@ class ComputerController:
         self.store.log_event("computer_use_revoked", {})
 
     def _check_allowed(self, being_id: str, action: str, reason: str = "") -> tuple[bool, str]:
-        st = self.status()
-        if st["mode"] == "off":
+        if self.status()["mode"] == "off":
             return False, "Computer Use is disabled (`computer_use_mode = off`)."
-        if st["active"]:
+        if self._may_act(being_id):
             return True, ""
         # Mode is 'ask' and no active grant -> file a polite pending request automatically
         req = self.request_access(being_id, reason or f"Wants to perform Computer Use action: {action}", minutes=30)
@@ -174,7 +187,7 @@ class ComputerController:
             st = self.status()
             if st["mode"] == "off":
                 return {"ok": False, "error": "Computer Use is turned off in Settings."}
-            if st["active"]:
+            if self._may_act(being_id):
                 return {"ok": True, "message": "Computer Use is already active.", **st}
             req = self.request_access(
                 being_id,
@@ -253,6 +266,10 @@ class ComputerController:
                         "ok": False,
                         "error": f"screencapture failed (grant Screen Recording permission in macOS Privacy & Security): {res.stderr.strip()}",
                     }
+                cg = _mac_quartz()
+                screen = cg.CGMainDisplayID()
+                longest = max(struct.unpack(">II", raw_path.read_bytes()[16:24]))  # width and height in the head of a PNG
+                self._points_per_pixel = max(cg.CGDisplayPixelsWide(screen), cg.CGDisplayPixelsHigh(screen)) / min(1440, longest)
                 # Resize nicely to max 1440px JPEG so vision models read it fast and accurately
                 subprocess.run(["sips", "-Z", "1440", "-s", "format", "jpeg", "-s", "formatOptions", "75", str(raw_path), "--out", str(out_path)], capture_output=True, timeout=15)
                 img_path = out_path if out_path.exists() else raw_path
@@ -302,7 +319,7 @@ class ComputerController:
     def _mouse(self, sys_name: str, act: str, x: float, y: float) -> dict[str, Any]:
         if sys_name == "Darwin":
             cg = _mac_quartz()
-            pt = _CGPoint(x, y)
+            pt = _CGPoint(x * self._points_per_pixel, y * self._points_per_pixel)
             if act == "move":
                 ev = cg.CGEventCreateMouseEvent(None, _kCGEventMouseMoved, pt, _kCGMouseButtonLeft)
                 cg.CGEventPost(_kCGHIDEventTap, ev)

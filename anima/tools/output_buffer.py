@@ -12,6 +12,7 @@ from typing import Any
 
 from ..store import Store, utc_now
 from .connectors import wrap_untrusted_external
+from .documents import UNTRUSTED_DOC_BANNER, wrap_untrusted_document
 from .web import redact_all_secrets, wrap_untrusted_web
 
 OFFLOAD_THRESHOLD = 4000
@@ -19,6 +20,18 @@ PREVIEW_HEAD = 1400
 PREVIEW_TAIL = 300
 OFFLOAD_TOOLS = {"read_page", "run_shell", "web_search", "feeds", "browser", "mcp"}
 WEB_UNTRUSTED_TOOLS = frozenset({"read_page", "web_search", "feeds"})
+
+
+def _framed(row: dict[str, Any], label: str, text: str, secret: str, *, kind: str = "") -> str:
+    """A part of a long answer, marked as foreign if the whole answer was."""
+    tool = str(row["tool_name"])
+    if tool in WEB_UNTRUSTED_TOOLS:
+        return wrap_untrusted_web(tool + kind, text, source_url=label, secret=secret)
+    if tool in ("mcp", "browser"):
+        return wrap_untrusted_external(f"{tool}:{label}", text)
+    if tool == "room_file" and UNTRUSTED_DOC_BANNER in str(row["start"]):  # a document of somebody else, not her own notes
+        return wrap_untrusted_document(label, text)
+    return text
 
 
 def _safe_fts_query(raw: str) -> str:
@@ -172,7 +185,7 @@ class OutputBuffer:
 
     def read_slice(self, being_id: str, output_id: int, *, offset: int = 0, limit: int = 3000, secret: str = "") -> str:
         row = self.store.query_one(
-            "SELECT id, tool_name, label, content, char_count FROM tool_outputs WHERE id = ? AND being_id = ?",
+            "SELECT id, tool_name, label, content, substr(content, 1, 1000) AS start, char_count FROM tool_outputs WHERE id = ? AND being_id = ?",
             (int(output_id), being_id),
         )
         if not row:
@@ -186,11 +199,7 @@ class OutputBuffer:
         header = f"[Output #{row['id']} · {row['tool_name']} · {safe_label} · chars {start}..{end} of {row['char_count']}]\n"
         if not chunk:
             return header + "(end of output)"
-        if row["tool_name"] in WEB_UNTRUSTED_TOOLS:
-            return header + wrap_untrusted_web(str(row["tool_name"]), chunk, source_url=safe_label, secret=secret)
-        if row["tool_name"] == "mcp":
-            return header + wrap_untrusted_external(f"mcp:{safe_label}", chunk)
-        return header + chunk
+        return header + _framed(row, safe_label, chunk, secret)
 
     def search(self, being_id: str, query: str, *, output_id: int | None = None, limit: int = 5, secret: str = "") -> str:
         q = str(query or "").strip()
@@ -199,7 +208,7 @@ class OutputBuffer:
 
         if output_id is not None:
             row = self.store.query_one(
-                "SELECT id, tool_name, label, content FROM tool_outputs WHERE id = ? AND being_id = ?",
+                "SELECT id, tool_name, label, content, substr(content, 1, 1000) AS start FROM tool_outputs WHERE id = ? AND being_id = ?",
                 (int(output_id), being_id),
             )
             if not row:
@@ -221,20 +230,13 @@ class OutputBuffer:
                 return f"No matches for '{q}' in output #{output_id}."
             safe_label = redact_all_secrets(str(row["label"]), secret)
             joined = "\n---\n".join(hits)
-            if row["tool_name"] in WEB_UNTRUSTED_TOOLS:
-                return (
-                    f"Matches in output #{output_id} ({safe_label}):\n\n"
-                    + wrap_untrusted_web(str(row["tool_name"]), joined, source_url=safe_label, secret=secret)
-                )
-            if row["tool_name"] == "mcp":
-                joined = wrap_untrusted_external(f"mcp:{safe_label}", joined)
-            return f"Matches in output #{output_id} ({safe_label}):\n\n" + joined
+            return f"Matches in output #{output_id} ({safe_label}):\n\n" + _framed(row, safe_label, joined, secret)
 
         fts_q = _safe_fts_query(q)
         if not fts_q:
             return f"No searchable terms in query '{q}'."
         rows = self.store.query(
-            "SELECT o.id, o.tool_name, o.label, o.char_count, "
+            "SELECT o.id, o.tool_name, o.label, o.char_count, substr(o.content, 1, 1000) AS start, "
             "       snippet(tool_outputs_fts, 1, '>>', '<<', '...', 24) AS snip "
             "FROM tool_outputs_fts f "
             "JOIN tool_outputs o ON o.id = f.rowid "
@@ -248,13 +250,7 @@ class OutputBuffer:
         for r in rows:
             safe_label = redact_all_secrets(str(r["label"]), secret)
             safe_snip = redact_all_secrets(str(r["snip"]), secret)
-            if r["tool_name"] in WEB_UNTRUSTED_TOOLS:
-                out_lines.append(
-                    f"- #{r['id']} [{r['tool_name']} · {safe_label} ({r['char_count']} chars)]:\n"
-                    + wrap_untrusted_web(f"{r['tool_name']}_fts", safe_snip, source_url=safe_label, secret=secret)
-                )
-            else:
-                if r["tool_name"] == "mcp":
-                    safe_snip = "\n" + wrap_untrusted_external(f"mcp:{safe_label}", safe_snip)
-                out_lines.append(f"- #{r['id']} [{r['tool_name']} · {safe_label} ({r['char_count']} chars)]: {safe_snip}")
+            shown = _framed(r, safe_label, safe_snip, secret, kind="_fts")
+            out_lines.append(f"- #{r['id']} [{r['tool_name']} · {safe_label} ({r['char_count']} chars)]:"
+                             + (" " if shown == safe_snip else "\n") + shown)
         return "\n".join(out_lines)

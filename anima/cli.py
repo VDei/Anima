@@ -65,7 +65,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"Anima home running headless at {w.config.home}. Ctrl+C to stop.")
         while True:
             tg.start()  # no-op while it runs; without a token it waits for `anima telegram --token`
-            w.pulse()
+            w.pulse(wait=False)
             time.sleep(3.0)
     except KeyboardInterrupt:
         print("\nStopping Anima safely...")
@@ -107,6 +107,10 @@ def cmd_say(args: argparse.Namespace) -> int:
         if new_replies:
             for m in new_replies:
                 print(m["content"])
+        elif res.get("paused"):
+            print("Letter stored. The home is paused, so she will read it after `anima resume`.")
+        elif ep.get("skipped"):
+            print("Letter stored. She is awake at the moment and reads it before she goes to sleep.")
         else:
             print("(No letter sent.)")
         return 0
@@ -265,7 +269,11 @@ def cmd_service(args: argparse.Namespace) -> int:
 
     cfg = Config.load(args.home)
     if args.action == "install":
-        res = install_service(cfg, mode=args.mode, dry_run=args.dry_run)
+        try:
+            res = install_service(cfg, mode=args.mode, dry_run=args.dry_run)
+        except (OSError, RuntimeError) as exc:
+            print(f"The service was not started. {exc}", file=sys.stderr)
+            return 1
         print(f"[{res['platform']}] Service file: {res['path']}")
         if args.dry_run:
             print(res["content"])
@@ -664,7 +672,8 @@ def cmd_monitor(args: argparse.Namespace) -> int:
                 print("No monitors configured.")
                 return 0
             for m in mons:
-                print(f"- #{m['id']} [{m['kind']}] {m['name']} ({'on' if m['enabled'] else 'off'}, every {m['interval_minutes']}m, last: {m.get('last_checked_at') or 'never'})")
+                print(f"- #{m['id']} [{m['kind']}] {m['name']} ({'on' if m['enabled'] else 'off'}, every {m['interval_minutes']}m, last: {m.get('last_checked_at') or 'never'})"
+                      + (f" - last look incomplete: {m['problem']}" if m["problem"] else ""))
             return 0
         if args.action == "signals":
             sigs = world.monitors.recent_signals(bid, limit=20)
@@ -883,7 +892,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_peer.add_argument("action", choices=["list", "add", "remove", "ping"], help="Peer action")
     s_peer.add_argument("--name", help="Peer name (e.g. 'tess')")
     s_peer.add_argument("--url", help="Peer federation listener URL (e.g. http://100.x.y.z:8427 in Tailscale, https:// elsewhere)")
-    s_peer.add_argument("--token-env", default="FEDERATION_TOKEN", help="Env var holding shared federation token")
+    s_peer.add_argument("--token-env", help="Env var holding the federation token (default: FEDERATION_TOKEN, or the one that the peer already has)")
     s_peer.set_defaults(func=cmd_peer)
 
     s_mon = sub.add_parser("monitor", help="Inspect sleep-active monitors and life signals")

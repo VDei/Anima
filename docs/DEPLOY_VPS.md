@@ -93,6 +93,12 @@ anima service uninstall             # Clean removal
 ```
 *(Use `--dry-run` to preview the generated file first.)*
 
+On Linux this is a service of your own user, so `systemctl --user` needs a login session. Log in over SSH as that user. After `su - anima` or `sudo -iu anima` the command reports "Failed to connect to bus". So that the service starts with the server and stays when you log out, run once:
+
+```bash
+sudo loginctl enable-linger anima   # the user that runs Anima
+```
+
 ---
 
 ## 3. Environment Variables (`.env`)

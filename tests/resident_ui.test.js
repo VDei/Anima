@@ -131,7 +131,7 @@ async function checkUI(page, base) {
   await firstButton.focus();
   approvals = [{ ...mail, id: 43 }, mail];
   await refreshBanner();
-  check(await firstButton.getAttribute("data-id") === "42", "approval changed during focus");
+  check(await page.getAttribute("#btn-app-approve", "data-id") === "42" && (await banner.textContent()).includes("#42"), "approval changed during focus");
   approvals = [{ ...mail, id: 43 }];
   await refreshBanner();
   check(!(await firstButton.evaluate(b => b.isConnected)), "approval button reused for a different action");
@@ -350,12 +350,17 @@ async function checkUI(page, base) {
   check(await input.inputValue() === "/" && await page.isVisible("#slash-menu"), "command button does nothing");
   // Enter completes a command, and never sends a bare "/" as a letter.
   await input.press("Enter");
+  await page.click("#btn-send");
   check(await input.inputValue() === "/" && sent.every((m) => m.text !== "/"), "a slash was sent as a letter");
   await input.pressSequentially("mon");
   const completed = page.waitForRequest(base + "/api/message");
   await input.press("Enter");
   check((await completed).postDataJSON().text === "/monitors", "unfinished command sent");
   await page.waitForFunction(() => document.getElementById("chat-input").value === "");
+  await input.pressSequentially("/mod");
+  await page.click("#btn-send");
+  check(await input.inputValue() === "/model " && sent.every((m) => m.text !== "/mod"), "half a command was sent as a letter");
+  await input.fill("");
 
   // Enter in the fields of a new entry adds it, and an answer can be read over the dialog.
   const openSettings = async (section) => {
@@ -363,7 +368,7 @@ async function checkUI(page, base) {
     await page.waitForSelector("#settings-dialog[open]");
     if (section) await page.click(`[data-section="${section}"]`);
   };
-  Object.assign(settings, { connectors_enabled: false, quiet_hours_start: 22, provider_urls: { splash: "http://127.0.0.1:1/v1", unsloth: "http://127.0.0.1:2/v1" },
+  Object.assign(settings, { connectors_enabled: false, telegram_chat_id: "42", quiet_hours_start: 22, provider_urls: { splash: "http://127.0.0.1:1/v1", unsloth: "http://127.0.0.1:2/v1" },
     federation_enabled: true, federation_listener: "[Errno 49] Can't assign requested address" });
   saves.length = 0;
   await openSettings("mcp");
@@ -375,6 +380,7 @@ async function checkUI(page, base) {
     await page.waitForFunction((id) => document.querySelector(id).value === "", field);
     check(added.at(-1).join() === `${path},new-${section}`, "Enter did not add " + section);
     if (section === "mcp") {
+      await page.waitForFunction(() => document.getElementById("toast").textContent.includes("new-mcp"), null, { timeout: 3000 }).catch(() => {});
       check((await page.textContent("#toast")).includes("Connectors are off") && await page.isVisible("#mcp-connectors-off"),
         "a server that nobody can use looks connected");
     }
@@ -421,14 +427,21 @@ async function checkUI(page, base) {
   await page.fill("#set-github-token", "secret");
   await page.click('[data-section="models"]');
   await page.fill("#set-splash-url", "http://127.0.0.1:3/v1");
+  await page.fill("#set-unsloth-url", "");  // back to the usual address
+  await page.click('[data-section="integrations"]');
+  await page.fill("#set-tg-chat", "");
   await page.click('[data-section="general"]');
   await page.fill("#set-quiet-start", "");
+  await page.click("#settings-form button[type=submit]");
+  check(await page.isVisible("#set-quiet-start") && !saves.length, "empty hour accepted");
+  await page.fill("#set-quiet-start", "21");
   const partly = page.waitForResponse(base + "/api/settings");
   await page.click("#settings-form button[type=submit]");
   await partly;
   const reloaded = await page.waitForResponse(base + "/api/state");
-  check(JSON.stringify(saves[0]) === JSON.stringify({ provider_urls: { splash: "http://127.0.0.1:3/v1" }, github_token: "secret",
-    calendar_ics_urls: ["https://example.org/a,b.ics", "https://example.org/c.ics"] }), "wrong settings posted " + JSON.stringify(saves[0]));
+  check(JSON.stringify(saves[0]) === JSON.stringify({ provider_urls: { splash: "http://127.0.0.1:3/v1", unsloth: "" }, github_token: "secret",
+    telegram_chat_id: "", quiet_hours_start: 21, calendar_ics_urls: ["https://example.org/a,b.ics", "https://example.org/c.ics"] }),
+  "wrong settings posted " + JSON.stringify(saves[0]));
   await reloaded.finished();
   await page.waitForFunction(() => !document.getElementById("settings-dialog").open);
   settings.morning_briefing_time = "07:15";  // changed elsewhere
@@ -464,18 +477,239 @@ async function checkUI(page, base) {
   return "Recipient, models, drafts, activity, settings and approval state OK";
 }
 
-test("late responses and dismissed approvals cannot cross resident views", async () => {
+/* One home whose data the test changes while somebody uses the page. */
+async function checkLivePage(page, base) {
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  const check = (condition, name) => { if (!condition) errors.push(name); };
+  const minute = (n) => new Date(Date.UTC(2026, 2, 17, 21, 30 + n)).toISOString();
+  const letter = (id, sender_type, content, more = {}) => ({ id, sender_type, content, created_at: minute(id), ...more });
+  const mica = { id: "primary", name: "Mica", model: "openai:mica", status: "sleeping" };
+  const state = { beings: [mica], pending_approvals: [], tts: { configured: true }, computer_use: { mode: "ask", active: false } };
+  const life = { being: mica, notes: [1, 2].map((id) => ({ id, title: `Note ${id}`, content: "Text", versions: [{ content: "Before" }] })),
+    messages: Array.from({ length: 60 }, (_, n) => letter(n + 1, n % 5 ? "being" : "creator", `Letter ${n + 1}. ` + "Some words. ".repeat(20))) };
+  const monitor = { id: 5, name: "Calendar", kind: "calendar", enabled: true, interval_minutes: 15, problem: "Calendar file #1 unavailable." };
+  const activity = { being_id: "primary", beings: [mica], monitors: [monitor], pending_approvals: [], life_signals: [] };
+  let up = false;
+  const asked = [];
+  const picture = await page.screenshot();  // as wide as a screen
+  const silence = Buffer.concat([Buffer.from("RIFF"), Buffer.from(Uint32Array.of(80036).buffer), Buffer.from("WAVEfmt "),
+    Buffer.from(Uint32Array.of(16).buffer), Buffer.from(Uint16Array.of(1, 1).buffer), Buffer.from(Uint32Array.of(8000, 8000).buffer),
+    Buffer.from(Uint16Array.of(1, 8).buffer), Buffer.from("data"), Buffer.from(Uint32Array.of(80000).buffer), Buffer.alloc(80000, 128)]);
+  await page.route(base + "/api/**", async (route) => {
+    const url = route.request().url().slice(base.length);
+    asked.push(url);
+    if (!up) return route.abort();
+    if (url === "/api/tts/60") return route.fulfill({ status: 503, json: { error: "The voice service is off." } });
+    if (url.startsWith("/api/tts/")) return route.fulfill({ contentType: "audio/wav", body: silence });
+    if (url.endsWith("/files/0")) return route.fulfill({ contentType: "image/png", body: picture });
+    if (url === "/api/message") return route.fulfill({ json: { command: "/status", reply: "Two residents, all asleep." } });
+    const known = { "/api/state": state, "/api/beings/primary": life, "/api/activity?being=primary": activity };
+    await route.fulfill({ json: known[url] || {} });
+  });
+  await page.addInitScript(() => {
+    window.streams = [];
+    window.EventSource = class extends EventTarget {
+      static OPEN = 1;
+      static CLOSED = 2;
+      readyState = 1;
+      constructor() { super(); window.streams.push(this); }
+      close() { this.readyState = 2; }
+    };
+    window.news = (name) => window.streams.at(-1).dispatchEvent(new MessageEvent(name, { data: '{"data": {}}' }));
+  });
+  // News of the home, until the page shows the data of now. The model is only a mark in the header.
+  let round = 0;
+  const news = async (name = "life_signal") => {
+    life.being = { ...mica, model: `openai:round-${++round}` };
+    await page.evaluate((event) => window.news(event), name);
+    await page.waitForFunction((model) => document.getElementById("open-model-modal").textContent.includes(model), life.being.model);
+  };
+  const feed = page.locator("#chat-feed");
+  const place = () => feed.evaluate((box) => [Math.round(box.scrollTop), Math.round(box.scrollHeight - box.clientHeight - box.scrollTop)]);
+  const tab = (name) => page.click(`[data-tab="${name}"]`);
+
+  // The page is open before the home is there.
+  await page.goto(base + "/");
+  await page.waitForFunction(() => window.streams.length);
+  await page.evaluate(() => window.news("error"));
+  check(await page.textContent("#live-status") === "No connection to the home", "a home that does not answer looks alive");
+  up = true;
+  await news("open");
+  check(await page.textContent("#live-status") === "Home alive · listening" && await page.textContent("#being-name") === "Mica",
+    "the page stays empty when the home comes back");
+  check((await feed.textContent()).includes("2026-03-17 23:31"), "times are not those of the reader");  // Kyiv, UTC+2
+
+  // Letters: the newest one stays in view, and somebody who reads an older one stays there.
+  check((await place())[1] < 2, "the newest letter is not shown");
+  life.messages.push(letter(61, "being", "Newest letter"));
+  await news();
+  check((await place())[1] < 2, "a new letter is not followed");
+  await feed.evaluate((box) => { box.scrollTop = 1200; });
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  await page.evaluate(() => getSelection().selectAllChildren(document.querySelectorAll("#chat-feed .md-body")[12]));
+  const [before, chosen] = [await place(), await page.evaluate(() => String(getSelection()))];
+  life.messages = [...life.messages.slice(1), letter(62, "being", "Another letter")];
+  await news();
+  check(chosen.startsWith("Letter 13") && await page.evaluate(() => String(getSelection())) === chosen, "a refresh takes away the selected text");
+  check((await page.textContent("#toast")).includes("below"), "a letter that is out of sight is not announced");
+  check(Math.abs((await place())[1] - before[1]) < 400 && (await place())[1] > 1000, "a refresh moves the reader");
+  life.messages.push(letter(63, "creator", "My own letter"));
+  await news();
+  check((await place())[1] < 2, "the letter just written is out of sight");
+
+  // What the home answers to a command stays where it was given.
+  await page.fill("#chat-input", "/status");
+  await page.click("#btn-send");
+  await page.waitForFunction(() => document.querySelector("#chat-feed").textContent.includes("all asleep"));
+  life.messages.push(letter(64, "being", "A letter after the command"));
+  await news();
+  const order = await feed.textContent();
+  check(order.indexOf("My own letter") < order.indexOf("all asleep") && order.indexOf("all asleep") < order.indexOf("after the command"),
+    "the answer to a command moves below newer letters");
+
+  // What letters can hold.
+  const sent = (filename, mime_type) => ({ kind: "room_file", room_path: "out/" + filename, filename, mime_type });
+  life.messages.push(letter(65, "being", ["```python title=a.py", "print(1)", "```", "<https://example.org/a> and **[site](https://example.org/b)**",
+    "logs/*old* and src\\*new*"].join("\n"), { attachments: [sent("chart.png", "image/png"), sent("report & plan.pdf", "application/pdf")] }));
+  await news();
+  const last = page.locator("#chat-feed .msg-row").last();
+  check(await last.locator(".md-code-head span").textContent() === "python" && await last.locator(".md-code-pre").textContent() === "print(1)",
+    "code with a title is not shown as code");
+  check(await last.locator(".md-body a").evaluateAll((links) => links.map((a) => a.href).join()) === "https://example.org/a,https://example.org/b"
+    && await last.locator("strong a").count() === 1 && !(await last.textContent()).includes("<https"), "links in brackets or in bold do not work");
+  check((await last.textContent()).includes("logs/*old* and src\\*new*"), "asterisks of a path are lost");
+  check(await last.locator("img").getAttribute("src") === "/api/messages/65/files/0"
+    && await last.locator("a[download]").evaluate((a) => `${a.getAttribute("href")} ${a.download}`) === "/api/messages/65/files/1 report & plan.pdf",
+  "files of a resident are not in the letter");
+
+  await page.waitForFunction(() => document.querySelector("#chat-feed img").complete);
+  await page.$eval("#chat-feed img", (img) => {
+    img.style.minHeight = "500px";  // it is loaded before the page hears of its own move to the end
+    img.closest("#chat-feed").dispatchEvent(new Event("scroll"));
+    img.dispatchEvent(new Event("load"));
+  });
+  check((await place())[1] < 2, "a picture pushes the newest letter out of sight");
+
+  // One letter is read aloud at a time, and a voice that is missing says why.
+  const listen = (text) => page.locator(".msg-row", { hasText: text }).getByRole("button");
+  const aloud = async (text) => {
+    await listen(text).click();
+    await page.waitForTimeout(150);
+    const quiet = await listen("Letter 59.").textContent();
+    return page.$$eval(".msg-row", (rows, label) => rows.filter((row) => row.querySelector(".msg-meta button")
+      && row.querySelector(".msg-meta button").textContent !== label).map((row) => row.querySelector(".md-body").textContent).join(), quiet);
+  };
+  const heard = [await aloud("Another letter"), await aloud("Newest letter"), await aloud("Newest letter")];
+  check(heard.join("|") === "Another letter|Newest letter|", "read aloud: " + heard.join("|"));
+  await listen("Letter 60.").click();
+  await page.waitForFunction(() => document.getElementById("toast").textContent.includes("The voice service is off."), null, { timeout: 3000 })
+    .catch(() => errors.push("a missing voice does not say why"));
+
+  // Other tabs: an open entry stays open, the focus stays on its button, and a slow click still counts.
+  await tab("notes");
+  await page.click("#panel-notes .card:nth-child(2) summary");
+  life.notes = [{ id: 3, title: "Note 3", content: "New", versions: [{ content: "Before" }] }, ...life.notes];
+  await news();
+  check(await page.$$eval("#panel-notes details", (all) => all.map((d) => d.open).join()) === "false,false,true", "a refresh closes what is open");
+  await page.evaluate(() => getSelection().selectAllChildren(document.querySelector("#panel-notes h3")));
+  await news();
+  check(await page.evaluate(() => String(getSelection())) === "Note 3", "a refresh takes away a selection in a note that has not changed");
+  await tab("activity");
+  check((await page.textContent("#panel-activity")).includes("Calendar file #1 unavailable."), "a monitor that sees nothing looks fine");
+  await page.focus("[data-check-id='5']");
+  activity.life_signals = [{ category: "meeting_prep", severity: "info", title: "Lunch" }];
+  activity.pending_approvals = [{ id: 1, being_id: "primary", action_type: "send_email", summary: "Mail", payload: {} }];
+  await news();
+  check(await page.evaluate(() => document.activeElement.dataset.checkId) === "5", "a refresh takes the focus away");
+  check(await page.textContent("#activity-badge") === "1", "the number on the tab is not that of the tab");
+  const button = await page.locator("[data-check-id='5']").boundingBox();
+  await page.mouse.move(button.x + 5, button.y + 5);
+  await page.mouse.down();
+  activity.life_signals = [];
+  const loaded = page.waitForResponse(base + "/api/activity?being=primary");
+  await page.evaluate(() => window.news("life_signal"));
+  await (await loaded).finished();
+  await page.waitForTimeout(60);
+  await page.mouse.up();
+  await page.waitForTimeout(150);
+  check(asked.includes("/api/monitors/5/check"), "a refresh swallows a slow click");
+  activity.pending_approvals = [];
+
+  // Access to the computer: another request does not take over the button of the first, and what is over is gone.
+  const ask = (reason, minutes) => { state.computer_use = { mode: "ask", active: false, pending: { being_id: "primary", reason, minutes } }; };
+  ask("Draw a plan", 10);
+  await news();
+  const allow = await page.waitForSelector("#btn-cu-allow");
+  await allow.focus();
+  await news();
+  check(await allow.evaluate((node) => node.isConnected && node === document.activeElement), "the button to allow loses the focus for no reason");
+  ask("Read the mail", 60);
+  await news();
+  check(!await allow.evaluate((node) => node.isConnected) && (await page.textContent("#cu-banner")).includes("Read the mail"),
+    "another request for the computer takes over the pressed button");
+  const allowed = page.waitForRequest(base + "/api/computer/allow");
+  await page.click("#btn-cu-allow");
+  check((await allowed).postData() === JSON.stringify({ minutes: 60, request: { being_id: "primary", reason: "Read the mail", minutes: 60 } }),
+    "the home does not learn which request was allowed");
+  state.computer_use = { mode: "ask", active: true, granted_to: ["primary"], granted_until: new Date().toISOString() };
+  await news();
+  check(await page.isVisible("#btn-cu-revoke"), "access to the computer is not shown");
+  state.computer_use = { mode: "ask", active: false };
+  await page.waitForFunction(() => document.getElementById("cu-banner").hidden, null, { timeout: 4000 }).catch(() => errors.push("access that is over is still shown"));
+
+  // A tab that nobody sees does not hold a connection.
+  const hide = (hidden) => page.evaluate((value) => {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => value });
+    document.dispatchEvent(new Event("visibilitychange"));
+    return [window.streams.length, window.streams.at(-1).readyState].join();
+  }, hidden);
+  const [away, back] = [await hide(true), await hide(false)];
+  check(away.endsWith(",2") && back === `${Number(away.split(",")[0]) + 1},1`, `hidden tabs hold connections: ${away} ${back}`);
+
+  // On a phone.
+  await page.setViewportSize({ width: 360, height: 640 });
+  await tab("letters");
+  check(await page.$eval(".tabs", (tabs) => tabs.offsetHeight) < 50, "the tabs take several rows");
+  check(await page.$eval("#chat-feed img", (img) => img.offsetWidth > 100 && img.getBoundingClientRect().right <= img.closest(".md-body, .msg").getBoundingClientRect().right),
+    "a picture is wider than its letter");
+  await page.fill("#chat-input", "/");
+  check(await page.$eval("#slash-menu", (menu) => menu.offsetHeight <= innerHeight * 0.25 && menu.scrollHeight >= menu.clientHeight), "the commands cover the letters");
+  await page.fill("#chat-input", "");
+  const bar = () => page.$eval("#sidebar", (box) => box.classList.contains("open"));
+  const opened = [];
+  for (const close of [() => page.mouse.click(330, 300), () => page.keyboard.press("Escape")]) {
+    await page.click("#btn-toggle-sidebar");
+    opened.push(await bar());
+    await close();
+    opened.push(await bar());
+  }
+  check(opened.join() === "true,false,true,false", "the side bar stays open: " + opened);
+  // Settings with the keyboard: one sees which switch has the focus.
+  await page.click("#btn-settings");
+  await page.waitForSelector("#settings-dialog[open]");
+  for (let n = 0; n < 40 && !await page.evaluate(() => document.activeElement.classList.contains("switch-input")); n++) await page.keyboard.press("Tab");
+  check(await page.evaluate(() => getComputedStyle(document.activeElement.nextElementSibling).boxShadow) !== "none", "the focus on a switch cannot be seen");
+  await page.click('[data-section="monitors"]');
+  check((await page.textContent("#settings-monitors-list")).includes("Calendar file #1 unavailable."), "the settings hide what a monitor cannot read");
+  if (errors.length) throw Error(errors.join("; "));
+}
+
+async function withPage(options, use) {
   const browser = await chromium.launch();
   try {
-    const page = await browser.newPage();
+    const page = await browser.newPage(options);
     const base = "http://127.0.0.1:8000";
     await page.route(base + "/**", route => {
       const asset = route.request().url().slice(base.length);
       const file = { "/": "index.html", "/style.css": "style.css", "/app.js": "app.js" }[asset];
       return file ? route.fulfill({ path: path.join(__dirname, "../anima/web/static", file) }) : route.abort();
     });
-    await checkUI(page, base);
+    await use(page, base);
   } finally {
     await browser.close();
   }
-});
+}
+
+test("late responses and dismissed approvals cannot cross resident views", () => withPage({}, checkUI));
+test("the page stays usable while the home goes on", () => withPage({ timezoneId: "Europe/Kyiv" }, checkLivePage));

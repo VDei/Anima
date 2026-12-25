@@ -29,12 +29,15 @@ from zoneinfo import ZoneInfo
 
 from ..config import Config
 from ..store import Store
-from .web import _NoRedirectHandler, _is_public_url as _web_is_public_url, _read_bounded, deadline_handlers, redact_all_secrets
+from .web import (
+    _NoRedirectHandler, _is_public_url as _web_is_public_url, _read_bounded, deadline_handlers, redact_all_secrets, redact_known_secrets,
+)
 
 RDATE_GROUP_GAP = 12 * 3600
 STALE_REVISION = "Older calendar revisions were ignored."
 PARTIAL_CALENDAR = "Partial calendar. Some events may be missing."
-NO_CALENDAR = "No calendar is connected yet. Propose one with connectors(action='propose_source')."
+NO_CALENDAR = "No calendar is connected yet."
+TEXT_ONLY_COMMAND = "The calendar command prints text, so its meetings and conflicts cannot be recognized. They need iCalendar data (.ics)."
 
 _UNTRUSTED_NOTICE = (
     "External connector data below comes from outside sources (calendar/email/web). "
@@ -73,12 +76,12 @@ _ACCOUNT_URGENT_RE = re.compile(
 _AMOUNT_RE = re.compile(r"(?:[$€£₴]\s*\d[\d\s,.]*|\d[\d\s,.]*\s*(?:UAH|USD|EUR|GBP|грн))", re.IGNORECASE)
 
 
-_UNTRUSTED_EXT_TAG_RE = re.compile(r"<\s*(/?)\s*untrusted_external_content\b[^>]*>", re.IGNORECASE)
+_UNTRUSTED_EXT_TAG_RE = re.compile(r"<([\s/]*)untrusted_external_content\b(?:[^<>]{0,300}>)?", re.IGNORECASE)
 
 
 def wrap_untrusted_external(source: str, text: str) -> str:
     safe_src = re.sub(r'[^a-zA-Z0-9_.:/-]+', "_", str(source or "external"))[:80]
-    cleaned = _UNTRUSTED_EXT_TAG_RE.sub(lambda m: f"[{m.group(1)}untrusted_external_content]", str(text or ""))
+    cleaned = _UNTRUSTED_EXT_TAG_RE.sub(lambda m: f"[{'/' * ('/' in m.group(1))}untrusted_external_content]", str(text or ""))
     return f'<untrusted_external_content source="{safe_src}">\n{cleaned}\n</untrusted_external_content>'
 
 
@@ -222,8 +225,13 @@ def _parse_ics_duration(raw_dur: str) -> tuple[timedelta, timedelta]:
 _WEEKDAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
 
 
+def _midnight(local: datetime) -> datetime:
+    """A date begins at midnight, even where the clocks skip it."""
+    return local.replace(hour=0, minute=0, second=0, fold=0)
+
+
 def _recurring_starts(
-    start: datetime, tz: Any, rule: str, earliest: datetime, latest: datetime,
+    start: datetime, tz: Any, rule: str, earliest: datetime, latest: datetime, all_day: bool = False,
 ) -> list[datetime]:
     """Expand daily/weekly recurrence in wall time. COUNT precedes EXDATE filtering."""
     parts = dict(pair.split("=", 1) for pair in rule.split(";") if "=" in pair)
@@ -241,7 +249,7 @@ def _recurring_starts(
         latest = min(latest, until)
     if start > latest or earliest > latest:
         return []
-    local_start = start.astimezone(tz)
+    local_start = _midnight(start.astimezone(tz)) if all_day else start.astimezone(tz)
     first = local_start.date()
     days = {_WEEKDAYS.index(d) for d in parts["BYDAY"].split(",")} if "BYDAY" in parts else set()
     # Represent a repeating block by its valid day offsets. For filtered DAILY
@@ -276,7 +284,7 @@ def _recurring_starts(
                 break
             wall_time = local_start + timedelta(days=day)
             occurrence = wall_time.astimezone(timezone.utc)
-            if occurrence.astimezone(tz) != wall_time:
+            if not all_day and occurrence.astimezone(tz) != wall_time:
                 continue  # Nonexistent local time during a forward clock change.
             generated += 1
             if earliest <= occurrence <= latest:
@@ -301,7 +309,10 @@ def parse_ics_events(
     return _expand_components(components, window_start, window_end, default_tz, warnings, cancellations)
 
 
-def _read_components(ics_text: str, source: str, default_tz: Any, warnings: list[str] | None) -> list[dict[str, Any]]:
+def _read_components(
+    ics_text: str, source: str, default_tz: Any, warnings: list[str] | None, skipped: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """`skipped` receives the UID of an entry left out only for its time zone, and "" for a damaged one."""
     components = []
     cur: dict[str, Any] | None = None
     in_valarm = 0
@@ -321,6 +332,7 @@ def _read_components(ics_text: str, source: str, default_tz: Any, warnings: list
             continue
         if u == "END:VEVENT":
             in_valarm = 0
+            count = len(components)
             if cur and not cur.get("invalid_time"):
                 try:
                     if "duration_raw" in cur:
@@ -334,6 +346,8 @@ def _read_components(ics_text: str, source: str, default_tz: Any, warnings: list
                         warnings.append("Calendar entry has an invalid time or duration. Entry skipped.")
                 else:
                     components.append(cur)
+            if cur and skipped is not None and len(components) == count:
+                skipped.add(cur.get("uid", "") if cur.get("foreign_zone") else "")
             cur = None
             continue
         if cur is None or in_valarm > 0 or ":" not in line:
@@ -344,6 +358,11 @@ def _read_components(ics_text: str, source: str, default_tz: Any, warnings: list
             values = val.split(",") if prop in ("EXDATE", "RDATE") else [val]
             if any(_parse_ics_dt(v, params, default_tz=default_tz)[0] is None for v in values):
                 cur["invalid_time"] = True
+                try:
+                    known = not (zone := _parameter(params, "TZID")) or bool(ZoneInfo(zone))
+                except (KeyError, ValueError):
+                    known = False
+                cur["foreign_zone"] = cur.get("foreign_zone", True) and not known
                 if warnings is not None:
                     warnings.append("Unknown calendar timezone or invalid local time. Entry skipped.")
                 continue
@@ -521,7 +540,7 @@ def _range_instances(
                     left = max(anchor, window_start - delta - duration - margin)
                     right = window_end - delta + margin
                     slots.update(_recurring_starts(master["start_dt"], tz, master["rrule"].upper(),
-                                                   left, min(right, until) if until else right))
+                                                   left, min(right, until) if until else right, bool(master.get("all_day"))))
                 for slot in slots:
                     if (slot <= anchor or (until and slot >= until) or (uid, slot) in detached
                             or _revision_key(slot) in excluded):
@@ -596,7 +615,7 @@ def _expand_components(
                 if cur.get("end_dt"):
                     end_dt = cur["end_dt"]
                     if base_ev["all_day"]:
-                        nominal = end_dt.astimezone(ev_tz) - start_dt.astimezone(ev_tz)
+                        nominal = end_dt.astimezone(ev_tz).date() - start_dt.astimezone(ev_tz).date()
                     else:
                         elapsed = end_dt - start_dt
                 elif "duration" in cur:
@@ -607,7 +626,7 @@ def _expand_components(
                 if rrule and window_start and window_end:
                     try:
                         lookback = nominal + elapsed + (timedelta(days=1) if nominal else timedelta())
-                        starts = _recurring_starts(start_dt, ev_tz, rrule, window_start - lookback, window_end)
+                        starts = _recurring_starts(start_dt, ev_tz, rrule, window_start - lookback, window_end, base_ev["all_day"])
                     except (ValueError, OverflowError):
                         valid_series = False
                         if warnings is not None:
@@ -642,7 +661,8 @@ def _expand_components(
                         continue
                     if cur.get("_excluded_slots") and _revision_key(os_dt) in cur["_excluded_slots"]:
                         continue
-                    end_base = ((os_dt.astimezone(ev_tz) + nominal).astimezone(timezone.utc)
+                    local = os_dt.astimezone(ev_tz)
+                    end_base = (((_midnight(local) if base_ev["all_day"] else local) + nominal).astimezone(timezone.utc)
                                 if nominal else os_dt)
                     oe_dt = end_base + elapsed
                     if window_start and oe_dt <= window_start and os_dt < window_start:
@@ -929,11 +949,11 @@ class ConnectorManager:
                     break
             if more and number == 10 and len(lines) <= offset + lim:
                 more = False
-                lines.append("- (The list goes on at GitHub. Only its newest 500 entries can be read here.)")
+                lines.append("- (Only the newest 500 entries can be read here. GitHub may have more.)")
             more = more or len(lines) > offset + lim
             lines = lines[:offset + lim]
 
-        lines = [redact_all_secrets(line, token) for line in lines]
+        lines = [redact_known_secrets(line.replace(token, "[REDACTED]") if token else line) for line in lines]
         return {
             "ok": True,
             "action": act,
@@ -1018,7 +1038,7 @@ class ConnectorManager:
             for slot in shifted[uid]:
                 try:
                     valid = slot in explicit or (slot == item["start_dt"] if not item.get("rrule") else
-                        bool(_recurring_starts(item["start_dt"], tz, item["rrule"].upper(), slot, slot)))
+                        bool(_recurring_starts(item["start_dt"], tz, item["rrule"].upper(), slot, slot, bool(item.get("all_day")))))
                 except (ValueError, OverflowError):
                     continue  # Unsupported recurrence is not a verified deletion.
                 key = (uid, _revision_key(slot))
@@ -1028,9 +1048,9 @@ class ConnectorManager:
                     removed.add(key)
 
     def _filter_stale_copies(
-        self, components: list[dict[str, Any]], *, partial: bool, order: int, proof: dict[str, str],
+        self, components: list[dict[str, Any]], *, incomplete: bool, order: int, proof: dict[str, str],
         changes: list[dict[str, Any]], verified_sources: set[str],
-        still_current: Callable[[], bool] | None,
+        still_current: Callable[[], bool] | None, skipped: set[str] = frozenset(),
     ) -> list[dict[str, Any]] | None:
         """A missing source must not let an older mirror roll back a known revision."""
         if self.store is None:
@@ -1104,7 +1124,9 @@ class ConnectorManager:
                 # slot, not the entire series or newly observed cancellations.
                 verified_series: set[str] = set()
                 missing: dict[str, set[str]] = {}
+                unread = {digest(uid) for uid in skipped}
                 for uid, older in known.items():
+                    partial = incomplete or uid in unread  # an entry that cannot be read says nothing about the others
                     if not partial and uid not in ranks:
                         removed.update((uid, slot) for slot in older)
                         continue  # verified deletion
@@ -1136,7 +1158,7 @@ class ConnectorManager:
                         elif observed[source] < _saved_rank(floor):
                             rolled_back.add(source)
                             observed[source] = _saved_rank(floor)
-                    verified = verified_sources - rolled_back
+                    verified = verified_sources - rolled_back if uid not in unread else set()
                     for slot, raw in older.items():
                         value = _saved_rank(raw)
                         witnesses = authorized.intersection(owners.get(slot, ()))
@@ -1304,9 +1326,11 @@ class ConnectorManager:
         # The feed body can change even if the publisher reuses SEQUENCE.
         fingerprints = []
         verified_sources: set[str] = set()
+        skipped: set[str] = set()
+        explained = 0
 
         def add_ics(raw: str, source: str, source_id: str) -> None:
-            nonlocal loaded
+            nonlocal loaded, explained
             upper = raw.upper()
             if (
                 "BEGIN:VCALENDAR" not in upper or "END:VCALENDAR" not in upper
@@ -1314,12 +1338,14 @@ class ConnectorManager:
             ):
                 raise ValueError("Incomplete calendar")
             fingerprints.append((source_id, _revision_key(raw)))
-            before = len(problems)
-            for component in _read_components(raw, source, default_tz, problems):
+            before, unread = len(problems), set()
+            for component in _read_components(raw, source, default_tz, problems, unread):
                 component["_source_id"] = source_id
                 components.append(component)
-            if len(problems) == before:
+            if "" not in unread:
                 verified_sources.add(source_id)
+                explained += len(problems) - before
+            skipped.update(unread)
             loaded += 1
 
         for index, raw_p in enumerate(sources[0], 1):
@@ -1390,8 +1416,8 @@ class ConnectorManager:
         proof["digest"] = _revision_key((sources, fingerprints, problems))
         changes = []
         components = self._filter_stale_copies(
-            components, partial=bool(problems) or not loaded, order=order, proof=proof,
-            still_current=still_current, changes=changes, verified_sources=verified_sources,
+            components, incomplete=len(problems) > explained or not loaded, order=order, proof=proof,
+            still_current=still_current, changes=changes, verified_sources=verified_sources, skipped=skipped,
         )
         if any("stale_uid" in change for change in changes):
             problems.append(STALE_REVISION)
@@ -1467,7 +1493,7 @@ class ConnectorManager:
             loc = dt.astimezone(display_tz)
             return loc.strftime("%Y-%m-%d %H:%M"), (loc.tzname() or "UTC")
 
-        lines = []
+        listed, short = [], []
         for e in ([] if conflicts_only else events):
             s_str, tz_lbl = _fmt_dt(e["start"], e.get("_start_dt"))
             e_str, end_tz = _fmt_dt(e["end"], e.get("_end_dt"))
@@ -1485,7 +1511,9 @@ class ConnectorManager:
                 time_part += " (free)"
             loc = f" @ {e['location']}" if e.get("location") else ""
             att = f" [with {', '.join(e['attendees'][:4])}]" if e.get("attendees") else ""
-            lines.append(f"- {time_part}: {e['title']}{loc}{att}")
+            listed.append(f"- {time_part}: {e['title']}{loc}{att}")
+            short.append(f"- {time_part}: {e['title'][:80]}")
+        lines = []  # conflicts first, as the end of a long day may be cut off
         if conflicts:
             for c in conflicts:
                 a_s, a_tz = _fmt_dt(c["event_a"]["start"])
@@ -1495,6 +1523,12 @@ class ConnectorManager:
                     f"'{c['event_a']['title']}' ({a_s} {a_tz}) vs "
                     f"'{c['event_b']['title']}' ({b_s} {b_tz})"
                 )
+        brief = [line[:200] for line in lines] + short
+        while len("\n".join(brief)) > 900:
+            brief.pop()
+        if left := len(lines) + len(listed) - len(brief):
+            brief.append(f"- and {left} more, see connectors(action='calendar_upcoming')")
+        lines += listed
         return {
             "warnings": list(dict.fromkeys(warnings)),
             "events": _strip_private_keys(events),
@@ -1502,5 +1536,6 @@ class ConnectorManager:
             "meeting_prep": _strip_private_keys(prep),
             "untrusted_text": connector_page("calendar", lines, warnings, offset,
                                               empty="(No scheduled events in this window.)"),
+            "brief_text": connector_page("calendar", brief, warnings, None, empty="(No scheduled events in this window.)"),
             "notice": _UNTRUSTED_NOTICE,
         }

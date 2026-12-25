@@ -57,6 +57,7 @@ OPENAI_STT_URL = "https://api.openai.com/v1/audio/transcriptions"
 _MAX_PERMANENT_DELIVERY_FAILURES = 3
 _MAX_UPDATE_ATTEMPTS = 3
 _ATTACHMENTS = {"photo": "photo", "voice": "voice message", "animation": "GIF", "document": "file"}
+_UNSEEN_KINDS = {"video": "a video", "video_note": "a round video", "audio": "an audio file", "story": "a story", "poll": "a poll", "dice": "a dice"}
 MAX_INCOMING_AUDIO_BYTES = 20 * 1024 * 1024  # Telegram Bot API getFile download limit (20 MB)
 MAX_THUMB_BYTES = 1 * 1024 * 1024
 _STATIC_IMAGE_MIMES = frozenset({"image/jpeg", "image/jpg", "image/png", "image/webp"})
@@ -101,6 +102,18 @@ class _PairingChanged(RuntimeError):
     """Stop processing a batch without acknowledging another bot's update."""
 
 
+def _message_parts(text: str) -> list[str]:
+    """Telegram takes 4096 characters at once and counts most emoji as two."""
+    parts, start, room = [], 0, 4000
+    for at, char in enumerate(text):
+        size = 1 + (char > "\uffff")
+        if size > room:
+            parts.append(text[start:at])
+            start, room = at, 4000
+        room -= size
+    return [part for part in (*parts, text[start:]) if part.strip()]
+
+
 class TelegramBridge:
     """Two-way Telegram bridge for Anima.
 
@@ -131,6 +144,7 @@ class TelegramBridge:
         self._sender: ContextVar[str | None] = ContextVar("telegram_sender", default="primary")
         self._thread: threading.Thread | None = None
         self._last_stt_reason = "not_configured"
+        self._refusal = ""
 
     @property
     def enabled(self) -> bool:
@@ -173,7 +187,6 @@ class TelegramBridge:
         filename: str,
         mime_type: str,
         caption: str = "",
-        timeout: float = 60.0,
     ) -> dict[str, Any]:
         token = self._current_token()
         if not token:
@@ -204,7 +217,7 @@ class TelegramBridge:
             headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
             method="POST",
         )
-        with _secure_opener(url).open(req, timeout=timeout) as resp:
+        with _secure_opener(url).open(req, timeout=60.0 + len(body) / 100_000) as resp:  # 100 kB per second at least
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         self._remember_sent(chat_id, data, caption or f"(file: {safe_fn})", token.rpartition(":")[0])
         return data
@@ -237,7 +250,7 @@ class TelegramBridge:
             "sendPhoto", "photo", chat_id, img_bytes, filename=filename, mime_type=mime_type, caption=caption
         )
 
-    def send_voice(self, chat_id: str, ogg_bytes: bytes, *, filename: str = "voice.ogg") -> dict[str, Any]:
+    def send_voice(self, chat_id: str, ogg_bytes: bytes, *, filename: str = "voice.ogg", caption: str = "") -> dict[str, Any]:
         """Upload an OGG_OPUS voice note via Telegram `sendVoice` (pure stdlib multipart/form-data)."""
         token = self._current_token()
         if not token:
@@ -245,6 +258,7 @@ class TelegramBridge:
         boundary = f"----AnimaBoundary{id(ogg_bytes):x}"
         parts = [
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n".encode("utf-8"),
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{caption}\r\n".encode("utf-8") if caption else b"",
             (
                 f"--{boundary}\r\n"
                 f"Content-Disposition: form-data; name=\"voice\"; filename=\"{filename}\"\r\n"
@@ -269,9 +283,7 @@ class TelegramBridge:
         return self._call("getMe", timeout=10.0)
 
     def send_text(self, chat_id: str, text: str) -> None:
-        # Telegram limit is 4096 chars per message
-        for i in range(0, len(text), 4000):
-            chunk = text[i:i + 4000]
+        for chunk in _message_parts(text):
             bot_id = self._current_token().rpartition(":")[0]
             data = self._call("sendMessage", {"chat_id": chat_id, "text": chunk}, timeout=15.0)
             self._remember_sent(chat_id, data, chunk, bot_id)
@@ -639,14 +651,22 @@ class TelegramBridge:
 
         return ""
 
-    def _send_voice_parts(self, chat_id: str, synthesized: dict[str, Any], msg_id: int) -> int:
+    def _send_text_once(self, chat_id: str, text: str, key: str) -> None:
+        """Send a letter part by part. After an interruption it goes on with the first part that has not arrived."""
+        sent = self.world.store.kv_get(key, 0)
+        parts = _message_parts(text) if sent is not True else []  # earlier builds saved only that all of it had gone out
+        for number in range(int(sent), len(parts)):
+            self.send_text(chat_id, parts[number])
+            self.world.store.kv_set(key, number + 1)
+
+    def _send_voice_parts(self, chat_id: str, synthesized: dict[str, Any], msg_id: int, sender: str = "") -> int:
         """Send OGG_OPUS parts sequentially, resuming after any previously confirmed parts."""
         parts = synthesized.get("audio_parts") or [synthesized["audio"]]
         part_key = f"tg_voice_parts_sent:{msg_id}"
         already = int(self.world.store.kv_get(part_key, 0) or 0)
         for idx in range(already, len(parts)):
             suffix = f"_p{idx + 1}" if len(parts) > 1 else ""
-            self.send_voice(chat_id, parts[idx], filename=f"anima_{msg_id}{suffix}.ogg")
+            self.send_voice(chat_id, parts[idx], filename=f"anima_{msg_id}{suffix}.ogg", **({"caption": sender} if sender and not idx else {}))
             self.world.store.kv_set(part_key, idx + 1)
         return len(parts)
 
@@ -689,17 +709,23 @@ class TelegramBridge:
             fname = sanitize_filename(str(att.get("filename") or resolved.name))
             mime = str(att.get("mime_type") or guess_mime_type(resolved))
             img_ok, canon_mime, _, _ = validate_static_image_bytes(raw_bytes, max_bytes=10 * 1024 * 1024)
-            if img_ok:
-                try:
-                    self.send_photo(chat_id, raw_bytes, filename=fname, mime_type=canon_mime)
-                except urllib.error.HTTPError as pexc:
-                    if pexc.code == 400:
-                        log.warning("sendPhoto HTTP 400 for #%s (%s); falling back to sendDocument", msg_id, fname)
-                        self.send_document(chat_id, raw_bytes, filename=fname, mime_type=canon_mime)
-                    else:
-                        raise
-            else:
-                self.send_document(chat_id, raw_bytes, filename=fname, mime_type=mime)
+            try:
+                if img_ok:
+                    try:
+                        self.send_photo(chat_id, raw_bytes, filename=fname, mime_type=canon_mime)
+                    except urllib.error.HTTPError as pexc:
+                        if pexc.code == 400:
+                            log.warning("sendPhoto HTTP 400 for #%s (%s); falling back to sendDocument", msg_id, fname)
+                            self.send_document(chat_id, raw_bytes, filename=fname, mime_type=canon_mime)
+                        else:
+                            raise
+                else:
+                    self.send_document(chat_id, raw_bytes, filename=fname, mime_type=mime)
+            except _PairingChanged:
+                raise
+            except Exception as exc:
+                if not self._give_up_on_file(chat_id, msg_id, idx, fname, exc):
+                    raise
             self.world.store.kv_set(att_key, idx + 1)
             delivered += 1
         return delivered
@@ -744,9 +770,10 @@ class TelegramBridge:
                 att_key = f"tg_att_sent:{mid}"
                 pair_key = f"tg_delivery_pair:{mid}"
                 fail_key = f"tg_deliver_fail:{mid}"
+                files_key = f"tg_att_fail:{mid}"
                 with self.world.store.tx() as c:
                     if self.world.store.kv_get(pair_key, destination) != destination:
-                        c.execute("DELETE FROM kv WHERE key IN (?, ?, ?, ?)", (part_key, text_key, att_key, fail_key))
+                        c.execute("DELETE FROM kv WHERE key IN (?, ?, ?, ?, ?)", (part_key, text_key, att_key, fail_key, files_key))
                     self.world.store.kv_set(pair_key, destination)
                 if mode == "auto" and want_voice and has_tts:
                     # Resume partial multi-part voice delivery without sending duplicate text after part 1 succeeded.
@@ -757,19 +784,15 @@ class TelegramBridge:
                             audio_encoding="OGG_OPUS",
                             cache_id=f"msg_{mid}",
                         )
-                        self._send_voice_parts(chat_id, synthesized, mid)
+                        self._send_voice_parts(chat_id, synthesized, mid, prefix.strip())
                     except Exception as vexc:
                         if int(self.world.store.kv_get(part_key, 0) or 0) > 0:
                             log.warning("Partial voice delivery interrupted for #%s; will resume remaining parts: %s", mid, vexc)
                             raise
                         log.warning("Voice delivery failed for #%s (falling back to text): %s", mid, vexc)
-                        if not self.world.store.kv_get(text_key, False):
-                            self.send_text(chat_id, prefix + row["content"])
-                            self.world.store.kv_set(text_key, True)
+                        self._send_text_once(chat_id, prefix + row["content"], text_key)
                 elif mode == "always" and has_tts:
-                    if not self.world.store.kv_get(text_key, False):
-                        self.send_text(chat_id, prefix + row["content"])
-                        self.world.store.kv_set(text_key, True)
+                    self._send_text_once(chat_id, prefix + row["content"], text_key)
                     try:
                         synthesized = self.world.tts.synthesize(
                             row["content"],
@@ -781,22 +804,27 @@ class TelegramBridge:
                     except Exception as vexc:
                         log.warning("Telegram voice attachment skipped for #%s: %s", mid, vexc)
                 else:
-                    if not self.world.store.kv_get(text_key, False):
-                        self.send_text(chat_id, prefix + row["content"])
-                        self.world.store.kv_set(text_key, True)
+                    self._send_text_once(chat_id, prefix + row["content"], text_key)
 
                 self._send_outgoing_attachments(chat_id, str(row["sender_id"]), row.get("attachments"), mid)
 
                 with self.world.store.tx() as c:
                     c.execute("UPDATE messages SET delivered_telegram = 1 WHERE id = ?", (mid,))
-                    c.execute("DELETE FROM kv WHERE key IN (?, ?, ?, ?, ?)", (part_key, text_key, att_key, pair_key, fail_key))
+                    c.execute("DELETE FROM kv WHERE key IN (?, ?, ?, ?, ?, ?)", (part_key, text_key, att_key, pair_key, fail_key, files_key))
                 # Best-effort cache cleanup strictly AFTER DB commit so unlink errors never re-send.
                 try:
                     self.world.tts.purge_message(f"msg_{mid}")
                 except Exception as pexc:
                     log.warning("TTS cache purge failed for #%s: %s", mid, type(pexc).__name__)
                 sent += 1
+                self._refusal = ""
             except urllib.error.HTTPError as exc:
+                error = self._error_text(exc)
+                if self._about_the_chat(exc, error):
+                    if error != self._refusal:  # it is tried again all the time
+                        log.warning("Telegram takes no letters at the moment, so they wait: %s", error)
+                    self._refusal = error
+                    break
                 if 400 <= exc.code < 500 and exc.code != 429:
                     # Permanent per-message client error (e.g. HTTP 400) — never wedge the entire queue forever
                     fails = int(self.world.store.kv_get(fail_key, 0) or 0) + 1
@@ -1041,6 +1069,32 @@ class TelegramBridge:
             except Exception as note_exc:
                 log.warning("Could not tell the creator about it: %s", type(note_exc).__name__)
 
+    @staticmethod
+    def _about_the_chat(exc: Exception, text: str) -> bool:
+        """The token, the pairing or a block is the reason. Another letter would fare no better, and this one waits."""
+        return isinstance(exc, urllib.error.HTTPError) and (
+            exc.code in (401, 403, 404, 409) or exc.code == 400 and ("chat not found" in text or "deactivated" in text))
+
+    def _give_up_on_file(self, chat_id: str, msg_id: int, idx: int, filename: str, exc: Exception) -> bool:
+        """True if a file has failed too often. It must not hold back every later letter."""
+        error = self._error_text(exc)
+        if isinstance(exc, urllib.error.HTTPError):
+            if self._about_the_chat(exc, error) or exc.code == 429 or exc.code >= 500:
+                return False
+        else:  # is it the size of the file, or is there no connection at all?
+            try:
+                self.verify_bot()
+            except Exception:
+                return False
+        key = f"tg_att_fail:{msg_id}"
+        failed = (self.world.store.kv_get(key) or {}).get(str(idx), 0) + 1
+        self.world.store.kv_set(key, {str(idx): failed})
+        log.warning("Telegram did not take the file '%s' of message #%s (attempt %s/%s): %s", filename, msg_id, failed, _MAX_PERMANENT_DELIVERY_FAILURES, error)
+        if failed < _MAX_PERMANENT_DELIVERY_FAILURES:
+            return False
+        self._send_notice(chat_id, f"⚠️ The file '{filename}' could not be sent here ({error}). It is in the room of the one who has sent it, on the page.")
+        return True
+
     def _error_text(self, exc: Exception) -> str:
         text = f"{type(exc).__name__}: {exc}"
         if isinstance(exc, urllib.error.HTTPError):
@@ -1069,6 +1123,35 @@ class TelegramBridge:
             if int(self.world.store.kv_get("telegram_offset", 0) or 0) <= int(upd["update_id"]):
                 return ""  # else it was handled, and only the reply was not sent
         return kind
+
+    @staticmethod
+    def _described(msg: dict[str, Any]) -> str:
+        """In words what cannot be shown to a resident. Nobody would answer it otherwise."""
+        sticker, place, contact = (msg.get(key) or {} for key in ("sticker", "location", "contact"))
+        if sticker:
+            return f"[Creator sent a sticker: {sticker.get('emoji') or 'without an emoji'}]"
+        if place:
+            title = " ".join(str((msg.get("venue") or {}).get(key) or "") for key in ("title", "address")).strip()
+            return f"[Creator sent a location: {place.get('latitude')}, {place.get('longitude')}{f' ({title})' if title else ''}]"
+        if contact:
+            name = " ".join(str(contact.get(key) or "") for key in ("first_name", "last_name")).strip()
+            return f"[Creator sent a contact: {name}, {contact.get('phone_number')}]"
+        kind = next((label for key, label in _UNSEEN_KINDS.items() if msg.get(key)), "")
+        return f"[Creator sent {kind}, which you cannot open. Tell them if it matters.]" if kind else ""
+
+    def _rest_of_a_long_letter(self, msg: dict[str, Any], chat_id: str, being_id: str, *, addressed: bool) -> str:
+        """The Telegram app cuts a letter of more than 4096 characters. Only the first part says to whom it goes."""
+        store = self.world.store
+        place = [self._current_token().rpartition(":")[0], chat_id]
+        number, date = msg.get("message_id"), msg.get("date")
+        if not isinstance(number, int) or not isinstance(date, int):
+            return being_id
+        before = store.kv_get("telegram_long_letter")
+        if not addressed and before and before[:2] == place and before[2] + 1 == number and 0 <= date - before[3] <= 2:
+            being_id = before[4]
+        if being_id != "primary" and len(str(msg.get("text") or "")) >= 3500:
+            store.kv_set("telegram_long_letter", [*place, number, date, being_id])
+        return being_id
 
     def _album_recipient(
         self, chat_id: str, album: str, batch: list[dict[str, Any]],
@@ -1148,7 +1231,8 @@ class TelegramBridge:
                 or str((doc_obj or {}).get("file_name") or "").lower().endswith(".gif")
             )
             is_static_img_doc = has_doc and (doc_mime in _STATIC_IMAGE_MIMES) and not is_gif_doc
-            if not (msg.get("chat") or {}).get("id") or (not text and not voice_obj and not photos and not has_doc and not has_anim):
+            described = "" if voice_obj or photos or has_doc or has_anim else self._described(msg)
+            if not (msg.get("chat") or {}).get("id") or not (text or voice_obj or photos or has_doc or has_anim or described):
                 self._advance_offset(uid + 1)
                 continue
 
@@ -1207,7 +1291,9 @@ class TelegramBridge:
                     self._send_notice(chat_id, "Cannot identify a conversation. Use @<being-id> or the requested command.")
                     continue
 
-            if not home_command and (address or album or isinstance(replied, dict)):
+            if not home_command and not album:
+                being_id = self._rest_of_a_long_letter(msg, chat_id, being_id, addressed=address or isinstance(replied, dict))
+            if not home_command and (address or album or being_id != "primary" or isinstance(replied, dict)):
                 with store.tx():
                     bindings = store.kv_get("telegram_recipients", {})
                     being_id = bindings.setdefault(route_id, being_id)
@@ -1222,7 +1308,9 @@ class TelegramBridge:
                 telegram_context = (self._sent_key(chat_id, msg["message_id"], bot_id), text)
 
             # Keep commands separate from generated file notes and extracted content.
-            caption_command = text if is_creator_command(text) and (voice_obj or photos or has_doc or has_anim) else ""
+            caption_command = text if is_creator_command(text) and (voice_obj or photos or has_doc or has_anim or described) else ""
+            if described and not caption_command:
+                text = f"{text}\n\n{described}".strip()
 
             # Update numbers can repeat across bots and after idle periods.
             identity = [self._current_token().rpartition(":")[0], chat_id, being_id, upd]
@@ -1231,7 +1319,8 @@ class TelegramBridge:
             channel = "telegram"
             pending: dict[Path, bytes] = {}
             attachments: list[dict[str, Any]] = []
-            if voice_obj and not text:
+            if voice_obj and not caption_command:
+                caption = text
                 channel = "telegram_voice"
                 self._last_stt_reason = "not_configured"
                 fsize = voice_obj.get("file_size")
@@ -1246,14 +1335,15 @@ class TelegramBridge:
                 heard = self._transcribe_voice(raw_audio) if raw_audio else ""
                 if heard:
                     text = f"[Voice message]: {heard}"
-                    if telegram_context:
-                        telegram_context = (telegram_context[0], text)
                 elif self._last_stt_reason in ("rate_limited", "http_error", "network_error", "redirect_blocked", "bad_response", "download_error"):
                     text = f"[Creator sent a voice message, but speech-to-text is temporarily unavailable ({self._last_stt_reason}).]"
                 elif self._last_stt_reason in ("oversized_audio", "empty_transcript"):
                     text = f"[Creator sent a voice message, but the audio could not be transcribed ({self._last_stt_reason}).]"
                 else:
                     text = "[Creator sent a voice message, but no speech-to-text backend (mlx_whisper / Groq / faster-whisper / Gemini / OpenAI key) is configured yet to transcribe it.]"
+                text = f"{caption}\n\n{text}".strip()
+                if heard and telegram_context:
+                    telegram_context = (telegram_context[0], text)
 
             if caption_command and (isinstance(replied, dict) or album):
                 # Global commands can reply to service notices. No resident

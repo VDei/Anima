@@ -193,7 +193,7 @@ class DeskDiveMCPClient:
             act_payload["action"] = {"move": {"target": {"point": {"x": x, "y": y}}}}
         elif act == "scroll":
             x, y = int(float(args.get("x", 0))), int(float(args.get("y", 0)))
-            delta = int(args.get("delta") or -4)
+            delta = int(args.get("dy") or args.get("delta") or -4)
             act_payload["action"] = {"scroll": {"target": {"point": {"x": x, "y": y}}, "delta": delta}}
         elif act == "type_text":
             text = str(args.get("text") or "")

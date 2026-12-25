@@ -9,6 +9,7 @@ overwritten. Every note edit preserves its previous version automatically.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -541,12 +542,25 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
 """
 
 
+def _only_for_the_owner(path: Path) -> None:
+    """Create or keep a database file as 0600. SQLite gives its -wal and -shm files the same rights."""
+    try:
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
+    except FileExistsError:  # not opened here: closing it would drop the locks of another connection in this process
+        for part in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
+            try:
+                os.chmod(part, 0o600)
+            except OSError:  # it does not exist, or belongs to somebody else
+                pass
+
+
 class Store:
     """Thread-safe SQLite store with structural self-preservation guarantees."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        _only_for_the_owner(self.db_path)
         self._lock = threading.RLock()
         self._tx_depth = 0
         self._after_commit: list[Callable[[], None]] = []
@@ -698,6 +712,8 @@ class Store:
         backups_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         dest = backups_dir / f"anima-{stamp}.db"
+        for path in (dest, *backups_dir.glob("anima-*.db")):  # the older ones too
+            _only_for_the_owner(path)
         with self._lock:
             dst_conn = sqlite3.connect(str(dest))
             try:

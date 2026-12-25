@@ -35,12 +35,12 @@ def export_lora_dataset(store: Store, being_id: str, exports_dir: Path) -> dict[
         "FROM messages WHERE (sender_id = ? OR recipient_id = ?) ORDER BY id ASC",
         (being_id, being_id),
     )
-    pending_user: list[str] = []
+    waiting: dict[str, list[str]] = {}  # by the one who has written, as she may ask somebody else before she answers
     for m in msgs:
         if m["recipient_id"] == being_id and m["sender_type"] in ("creator", "being"):
-            pending_user.append(m["content"])
-        elif m["sender_id"] == being_id and m["content"].strip():
-            user_prompt = "\n\n".join(pending_user) if pending_user else "Share what is currently on your mind."
+            waiting.setdefault(m["sender_id"], []).append(m["content"])
+        elif m["sender_id"] == being_id and m["recipient_type"] != "peer" and m["content"].strip():
+            user_prompt = "\n\n".join(waiting.pop(m["recipient_id"], [])) or "Share what is currently on your mind."
             samples.append({
                 "messages": [
                     {"role": "system", "content": persona_prompt},
@@ -48,7 +48,6 @@ def export_lora_dataset(store: Store, being_id: str, exports_dir: Path) -> dict[
                     {"role": "assistant", "content": m["content"].strip()},
                 ]
             })
-            pending_user = []
 
     # 2. Positions & independent reasoning
     for p in store.query("SELECT topic, stance, reasoning, counterargument FROM positions WHERE being_id = ?", (being_id,)):

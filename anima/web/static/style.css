@@ -904,6 +904,8 @@ a:hover { text-decoration: underline; }
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
   gap: 4px;
+  max-height: 24vh;
+  overflow-y: auto;
 }
 .slash-item {
   border: 0;
@@ -1005,6 +1007,7 @@ a:hover { text-decoration: underline; }
 
 /* ---- Cards, Activity View, & Grids ---- */
 .card {
+  overflow-wrap: anywhere;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -1270,6 +1273,10 @@ a:hover { text-decoration: underline; }
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
   transition: transform 0.18s;
 }
+.switch-input:focus-visible + .switch-track {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
 .switch-input:checked + .switch-track {
   background: var(--accent);
   border-color: var(--accent);
@@ -1413,8 +1420,9 @@ input:focus, select:focus, .settings-group textarea:focus {
 
 /* Images, Attachments & Code Views */
 .msg-images { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.msg-file { overflow-wrap: anywhere; font-size: 13px; }
 .msg-img {
-  max-width: 340px;
+  max-width: min(340px, 100%);
   max-height: 280px;
   border-radius: 12px;
   border: 1px solid var(--border);
@@ -1496,7 +1504,11 @@ details summary {
   .mobile-only { display: inline-flex; }
   .topbar { padding: 10px 14px; flex-wrap: wrap; height: auto; gap: 8px; }
   .topbar-right { flex-wrap: wrap; }
-  .nav-strip { padding: 6px 14px; }
+  .nav-strip { padding: 6px 14px; overflow-x: auto; }
+  .tabs { flex-wrap: nowrap; }
+  .tab { white-space: nowrap; }
+  .cu-banner { padding: 6px 14px; }
+  .cu-banner-text { max-height: 64px; }
   .panel { padding: 14px; }
   .composer-dock { padding: 8px 12px 12px; }
   .composer-hint { display: none; }

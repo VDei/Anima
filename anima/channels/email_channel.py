@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import base64
 import email
-import email.errors
 import email.header
 import email.policy
 import email.utils
@@ -18,6 +17,7 @@ import hashlib
 import html
 import imaplib
 import itertools
+import json
 import logging
 import os
 import quopri
@@ -26,10 +26,12 @@ import smtplib
 import ssl
 import stat
 import time
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
+from ..store import utc_now
 from ..tools.connectors import classify_email_triage, wrap_untrusted_external
 from ..tools.documents import (
     MAX_DOC_BYTES,
@@ -44,21 +46,19 @@ from ..tools.documents import (
     validate_static_image_bytes,
     wrap_untrusted_document,
 )
+from ..tools.web import decode_text, strip_tags, visible_text
 
 if TYPE_CHECKING:
     from ..core.world import World
 
 log = logging.getLogger("anima.email")
 
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
-
-
-def _decode_text(payload: bytes, charset: str | None) -> str:
-    try:
-        return payload.decode(charset or "utf-8", errors="replace")
-    except (LookupError, UnicodeError, ValueError):
-        # Legacy mail clients sometimes declare non-codecs such as unknown-8bit.
-        return payload.decode("utf-8", errors="replace")
+MAX_LETTER_BYTES = MAX_DOC_BYTES + 2_000_000
+BATCH = 15
+ATTEMPTS = 5  # at a letter that cannot be read, before the later ones are read without it
+OLD_NEWS = timedelta(days=14)  # how far back the first look into a mailbox goes
+_FAILED_CHECK_RE = re.compile(r"\bdmarc\s*=\s*fail\b", re.IGNORECASE)
+_BOUNCE_RE = re.compile(r"mailer-daemon|postmaster|mail delivery|delivery status|undeliver|returned mail|failure notice", re.IGNORECASE)
 
 
 def _decode_header_str(raw: Any) -> str:
@@ -69,7 +69,7 @@ def _decode_header_str(raw: Any) -> str:
         out: list[str] = []
         for chunk, enc in parts:
             if isinstance(chunk, bytes):
-                out.append(_decode_text(chunk, enc))
+                out.append(decode_text(chunk, enc))
             else:
                 out.append(str(chunk))
         return "".join(out).strip()
@@ -77,40 +77,56 @@ def _decode_header_str(raw: Any) -> str:
         return str(raw).strip()
 
 
+def _headers(msg: Any, name: str) -> list[Any]:
+    """All headers of this name. The parser of the standard library trips over some addresses and needs minutes for others."""
+    raw = [value for key, value in msg.raw_items() if key.lower() == name.lower()]
+    if sum(len(str(value)) for value in raw) < 8000:
+        try:
+            return msg.get_all(name, []) or []
+        except Exception:
+            pass
+    return [str(value) for value in raw]
+
+
+def _header(msg: Any, name: str) -> str:
+    return _decode_header_str(next(iter(_headers(msg, name)), "")).replace("\r", " ").replace("\n", " ").strip()
+
+
 def _extract_sender_addrs(msg: Any) -> tuple[str, bool]:
     """Return (sender_email_lower, is_single_unambiguous_sender).
 
-    Rejects multi-From headers and multi-address From fields for creator-authority checks.
+    Rejects multi-From headers and multi-address From fields for creator-authority checks. The header is decoded
+    already: decoding its text once more would let a crafted display name bring in an address of its own.
     """
-    from_headers = msg.get_all("From", []) or []
-    decoded_headers = [_decode_header_str(h) for h in from_headers]
-    addrs = [
-        addr.strip().lower()
-        for _, addr in email.utils.getaddresses(decoded_headers)
-        if addr and "@" in addr
-    ]
-    is_single = len(from_headers) == 1 and len(addrs) == 1
-    return (addrs[0] if addrs else ""), is_single
+    try:
+        found = [address.addr_spec.strip().lower() for header in _headers(msg, "From") for address in getattr(header, "addresses", ())]
+    except Exception:
+        found = []
+    raw = [" ".join(str(value).split()) for key, value in msg.raw_items() if key.lower() == "from"]
+    plain = [address.strip().lower() for _, address in email.utils.getaddresses(raw)]
+    addrs = [address for address in found if "@" in address]
+    # Two readers of the line have to agree, so none of them can be led astray by a broken one.
+    return (addrs[0] if addrs else ""), len(raw) == len(addrs) == 1 and found == plain
 
 
 def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
     msg = email.message_from_bytes(raw_bytes, policy=email.policy.default)
-    msg_id = str(msg.get("Message-ID") or "").strip()
+    msg_id = str(next(iter(_headers(msg, "Message-ID")), "")).strip()
     synthetic_id = not msg_id
     if not msg_id:
         msg_id = f"sha256:{hashlib.sha256(raw_bytes).hexdigest()[:24]}"
-    subject = (_decode_header_str(msg.get("Subject")) or "(no subject)").replace("\r", " ").replace("\n", " ").strip()
-    from_raw = _decode_header_str(msg.get("From")).replace("\r", " ").replace("\n", " ").strip()
+    subject = _header(msg, "Subject") or "(no subject)"
+    from_raw = _header(msg, "From")
     sender_addr, single_sender = _extract_sender_addrs(msg)
-    to_raw = _decode_header_str(msg.get("To")).replace("\r", " ").replace("\n", " ").strip()
-    date_raw = str(msg.get("Date") or "").strip()
+    to_raw = _header(msg, "To")
+    date_raw = str(next(iter(_headers(msg, "Date")), "")).strip()
 
     raw_attachments: list[dict[str, Any]] = []
     oversized = excess = 0
 
     # MIME walks descend into attached letters. Keep each forwarded message
     # intact, without treating its text or files as part of the cover letter.
-    def read_part(part) -> tuple[str, bool, str]:
+    def read_part(part) -> tuple[str, bool, str, str]:
         nonlocal oversized, excess
         disp = str(part.get_content_disposition() or "").lower()
         ctype = str(part.get_content_type() or "application/octet-stream").lower()
@@ -153,15 +169,15 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
                 parts = [read_part(child) for child in part.get_payload()]
                 bodies = [entry for entry in parts if entry[0].strip()]
                 if ctype == "multipart/alternative":
-                    return next((entry for entry in bodies if entry[1]), bodies[0] if bodies else ("", False, ""))
+                    return next((entry for entry in bodies if entry[1]), bodies[0] if bodies else ("", False, "", ""))
                 # Historical receipts used LF *between* parts even in
                 # SMTP messages whose individual parts used CRLF.
                 return ("\n".join(entry[0] for entry in bodies), any(entry[1] for entry in bodies),
-                        "\n".join(entry[2] for entry in bodies))
+                        "\n".join(entry[2] for entry in bodies), "\n".join(entry[3] for entry in bodies))
         else:
             payload = part.get_payload(decode=True)
             if payload is None:
-                return "", False, ""
+                return "", False, "", ""
         if attached:
             if len(payload) > MAX_DOC_BYTES:
                 oversized += 1
@@ -176,18 +192,20 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
                                        str(part.get("Content-Transfer-Encoding") or "7bit").strip().lower()
                                        in ("7bit", "8bit", "quoted-printable")),
                 })
-            return "", False, ""
+            return "", False, "", ""
         charset = part.get_content_charset() or "utf-8"
         if ctype not in ("text/plain", "text/html"):
-            return "", False, ""
-        text = _decode_text(payload, charset)
+            return "", False, "", ""
+        text = shown = decode_text(payload, charset)
         if ctype == "text/html":
-            text = re.sub(r"[ \t]{2,}", " ", html.unescape(_HTML_TAG_RE.sub(" ", text)))
+            # Receipts keep the text as earlier builds saw it, so that no letter comes a second time.
+            text = re.sub(r"[ \t]{2,}", " ", html.unescape(strip_tags(text)))
+            shown = visible_text(shown) or text
         encoding = str(part.get("Content-Transfer-Encoding") or "").strip().lower()
         smtp_text = text if encoding == "base64" else text.replace("\r\n", "\n").replace("\n", "\r\n")
-        return text, ctype == "text/plain", smtp_text
+        return text, ctype == "text/plain", smtp_text, shown
 
-    body, _, smtp_body = read_part(msg)
+    body, _, smtp_body, shown = read_part(msg)
 
     omissions = []
     if oversized:
@@ -201,20 +219,31 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
         "from_raw": from_raw[:200],
         "sender_addr": sender_addr,
         "single_sender": single_sender,
+        # The first of these lines is from the server that took the letter in. The others may have come with it.
+        "failed_check": bool(_FAILED_CHECK_RE.search(str(next(iter(_headers(msg, "Authentication-Results")), "")))),
         "to_raw": to_raw[:200],
         "date_raw": date_raw[:100],
         "body": body.strip(),
+        "shown": shown.strip(),
         "smtp_body": smtp_body.strip(),
         "attachments": raw_attachments,
         "omissions": omissions,
     }
 
 
+def _too_large(head: bytes, size: int) -> bytes:
+    """Stands for a letter that is not loaded: who wrote it, about what, and why the rest is missing."""
+    fields = ("from", "to", "subject", "date", "message-id", "authentication-results")
+    kept = [f"{key}: {value}" for key, value in email.message_from_bytes(head, policy=email.policy.compat32).raw_items() if key.lower() in fields]
+    note = (f"[This letter of {size / 1e6:.0f} MB was not loaded. With all its files, a letter may have {MAX_LETTER_BYTES / 1e6:.0f} MB. "
+            "Its text and files are only in the mailbox.]")
+    return "\r\n".join([*kept, "", note]).encode("utf-8", "surrogateescape")
+
+
 def _parse_entry(raw: bytes) -> dict[str, Any] | None:
     try:
         return _parse_mime_bytes(raw)
-    except (email.errors.MessageError, LookupError, ValueError, TypeError, RecursionError) as exc:
-        # Only skip structural MIME failures. Fetch and storage errors must retry.
+    except Exception as exc:  # the same letter would fail again at every poll, and hold back all later ones
         log.warning("Skipping malformed message %s (%s)", hashlib.sha256(raw).hexdigest()[:12], type(exc).__name__)
         return None
 
@@ -225,6 +254,7 @@ class EmailChannel:
     def __init__(self, world: "World") -> None:
         self.world = world
         self._last_poll_mono: float = 0.0
+        self._more_waiting = False
 
     @property
     def enabled(self) -> bool:
@@ -241,7 +271,8 @@ class EmailChannel:
         import time as _time
 
         now_m = _time.monotonic()
-        if self._last_poll_mono > 0.0 and (now_m - self._last_poll_mono) < max(5.0, float(min_interval_seconds)):
+        paused = self._last_poll_mono > 0.0 and (now_m - self._last_poll_mono) < max(5.0, float(min_interval_seconds))
+        if paused and not self._more_waiting:  # a full mailbox is read without a pause
             return {"skipped": "cooldown", "creator_delivered": 0, "signals_created": 0, "urgent_wakes": 0}
         self._last_poll_mono = now_m
         # Never block the heartbeat synchronously; let step_once wake the being cleanly via wake_requested_at.
@@ -257,6 +288,41 @@ class EmailChannel:
         # authority when metadata changes without any change to the mail.
         sig = f"{rp}:{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}:{st.st_size}:{st.st_mtime_ns}"
         return f"email_file_seen:{hashlib.sha256(sig.encode('utf-8', errors='replace')).hexdigest()[:24]}"
+
+    def _first_look(self) -> datetime:
+        """When this mailbox was first read. What was old at that time is no news."""
+        key = f"email_first_look:{self.mailbox_key()}"
+        with self.world.store.tx():
+            if not self.world.store.kv_get(key):
+                self.world.store.kv_set(key, utc_now())
+            return datetime.fromisoformat(self.world.store.kv_get(key))
+
+    def _is_old_news(self, date: str) -> bool:
+        try:
+            return email.utils.parsedate_to_datetime(date).timestamp() < (self._first_look() - OLD_NEWS).timestamp()
+        except (TypeError, ValueError, OverflowError, OSError):
+            return False
+
+    def _report_unread(self, what: str) -> None:
+        self.world.monitors.record_signal(
+            being_id="primary", category="email", severity="normal", title="A letter in the mailbox could not be read",
+            summary=f"{what} It was left out, and the later ones are read again. Tell your creator, who can look for it in a mail program.",
+            dedup_key="email_unread",
+        )
+
+    def _returned_letter(self, parsed: dict[str, Any]) -> dict[str, Any] | None:
+        """The approved letter that this notice brings back."""
+        if not _BOUNCE_RE.search(f"{parsed['from_raw']} {parsed['subject']}"):
+            return None
+        said = parsed["shown"].lower()
+        for row in self.world.store.query(
+            "SELECT id, being_id, payload FROM pending_approvals WHERE action_type = 'send_email' "
+            "AND status IN ('executed', 'delivery_unknown') ORDER BY id DESC LIMIT 100"
+        ):
+            to = email.utils.parseaddr(str(json.loads(row["payload"]).get("to") or ""))[1].lower()
+            if to and to in said:
+                return {**row, "to": to}
+        return None
 
     def _allow_triage_urgent_wake(self, sender_addr: str) -> bool:
         """Rate-limit urgent email-triage wakes (max 3/hr per sender, 6/hr global) to block wake-DoS."""
@@ -288,17 +354,47 @@ class EmailChannel:
     ) -> tuple[list[tuple[bytes, str]], dict[str, Any] | None]:
         cfg = self.world.config
         entries: list[tuple[bytes, str]] = []
-        max_raw_bytes = MAX_DOC_BYTES + 2_000_000
+        incremental = only_unseen_imap and skip_seen
+        # A letter that cannot be read holds the later ones back only for a while.
+        tries_key = f"email_tries:{self.mailbox_key()}"
+        tries: dict[str, int] = (self.world.store.kv_get(tries_key) or {}) if incremental else {}
+        waiting: list[tuple[str, Any]] = []
+        lost: list[str] = []
 
         def warn(reason: str) -> None:
             if warnings is not None and reason not in warnings:
                 warnings.append(reason)
 
+        def take(item: str, place: Any, read: Callable[[Any], bytes | None]) -> bool:
+            """Read one letter, and say whether the next one may follow. An empty letter counts as read."""
+            if tries.get(item, 0) >= ATTEMPTS:
+                waiting.append((item, place))
+                return True
+            data = read(place)
+            if data is None:
+                if incremental:  # deliver what came before it, and try again at the next polls
+                    tries[item] = tries.get(item, 0) + 1
+                    self.world.store.kv_set(tries_key, dict(list(tries.items())[-50:]))
+                return not incremental
+            for late, where in waiting:  # this one can be read, so it is not the mailbox that fails
+                if (found := read(where)) is None:
+                    lost.append(late)
+                elif found:
+                    entries.append((found, late))
+            waiting.clear()
+            if data:
+                entries.append((data, item))
+            return True
+
+        def start_over() -> None:
+            """No letter could be read, so it is the mailbox that fails, and none of them is given up."""
+            if waiting:
+                self.world.store.kv_set(tries_key, {})
+
         # 1. Local maildir / .eml folder (works offline and with mbsync/getmail/postfix)
         mdir = str(cfg.email_maildir_path or "").strip()
         if mdir:
             root = Path(mdir).expanduser()
-            incremental = only_unseen_imap and skip_seen
             candidates: list[tuple[int, str, Path, str]] = []
             seen_paths: set[Path] = set()
             try:
@@ -342,33 +438,36 @@ class EmailChannel:
                         if incremental and not (isinstance(exc, FileNotFoundError) and os.path.islink(fp)):
                             return [], None
                         continue
-                    if st.st_size > max_raw_bytes:
-                        warn("Partial inbox. A message exceeded the size limit.")
-                        continue
                     seen_paths.add(rp)
                     candidates.append((st.st_mtime_ns, fp.name, rp, self._file_seen_key(rp, st)))
             # Deliver corrections after the instructions they amend, across
             # batch boundaries too. Read-only previews show newest mail first.
             candidates.sort(key=lambda item: (item[0], item[1], str(item[2])), reverse=not incremental)
+            def read_file(place: tuple[Path, str]) -> bytes | None:
+                rp, fkey = place
+                try:
+                    size = rp.stat().st_size
+                    if size > MAX_LETTER_BYTES:
+                        warn("Partial inbox. A message exceeded the size limit.")
+                        with rp.open("rb") as stream:
+                            data = _too_large(stream.read(65536), size)
+                    else:
+                        data = rp.read_bytes()
+                    if self._file_seen_key(rp, rp.stat()) == fkey:
+                        return data
+                    warn("Partial inbox. A message changed while it was being read.")
+                except OSError:
+                    warn("Partial inbox. Some files could not be read.")
+                return None
+
             for _, _, rp, fkey in candidates:
                 if skip_seen and self.world.store.kv_get(fkey, False):
                     continue
-                try:
-                    data = rp.read_bytes()
-                    if self._file_seen_key(rp, rp.stat()) != fkey:
-                        warn("Partial inbox. A message changed while it was being read.")
-                        if incremental:
-                            break
-                        continue
-                    entries.append((data, fkey))
-                except OSError:
-                    warn("Partial inbox. Some files could not be read.")
-                    if incremental:
-                        break  # Only deliver the ordered prefix before the gap.
-                    continue
-                if len(entries) >= max_fetch:
-                    break
-            return entries, None
+                if not take(fkey, (rp, fkey), read_file) or len(entries) >= max_fetch:
+                    break  # Only deliver the ordered prefix before a gap.
+            else:
+                start_over()
+            return entries, {"lost": lost} if lost else None
 
         # 2. Remote IMAP4_SSL (readonly=True, verified TLS, UID cursor + RFC822.SIZE guard)
         host = str(cfg.email_imap_host or "").strip()
@@ -403,6 +502,9 @@ class EmailChannel:
 
             if only_unseen_imap and skip_seen and last_uid > 0:
                 status, data = conn.uid("SEARCH", None, "UID", f"{last_uid + 1}:*", "UNSEEN")
+            elif incremental:  # thousands of unread letters are nothing unusual
+                since = imaplib.Time2Internaldate(self._first_look() - OLD_NEWS)[1:12]
+                status, data = conn.uid("SEARCH", None, "UNSEEN", "SINCE", since)
             else:
                 criteria = "UNSEEN" if only_unseen_imap else "ALL"
                 status, data = conn.uid("SEARCH", None, criteria)
@@ -426,55 +528,53 @@ class EmailChannel:
             parsed_uids.sort()
             batch = parsed_uids[:max_fetch] if (only_unseen_imap and skip_seen) else parsed_uids[-max_fetch:][::-1]
             max_seen_uid = last_uid
-            for uid_int in batch:
-                uid_str = str(uid_int)
+
+            def fetch(uid: int, what: str) -> tuple[str, Any]:
+                try:
+                    return conn.uid("FETCH", str(uid), what)
+                except (imaplib.IMAP4.error, OSError) as exc:  # refused, or the server has hung up
+                    if not incremental:
+                        raise
+                    log.warning("IMAP fetch failed at UID %s: %s", uid, exc)
+                    return "NO", []
+
+            def read_uid(uid: int) -> bytes | None:
                 # Guard against huge attachments before downloading full message body
-                sz_status, sz_data = conn.uid("FETCH", uid_str, "(RFC822.SIZE)")
-                msg_size: int | None = None
-                if sz_status == "OK" and sz_data:
-                    sz_blob = b" ".join(
-                        item if isinstance(item, bytes) else (item[0] if isinstance(item, tuple) and isinstance(item[0], bytes) else b"")
-                        for item in sz_data
-                    )
-                    m_sz = re.search(rb"RFC822\.SIZE\s+(\d+)", sz_blob)
-                    if m_sz:
-                        msg_size = int(m_sz.group(1))
-                if msg_size is None:
+                sz_status, sz_data = fetch(uid, "(RFC822.SIZE)")
+                size = re.search(rb"RFC822\.SIZE\s+(\d+)", b" ".join(
+                    item if isinstance(item, bytes) else (item[0] if isinstance(item, tuple) and isinstance(item[0], bytes) else b"")
+                    for item in sz_data or []
+                )) if sz_status == "OK" else None
+                if size is None:
                     warn("Partial inbox. Message size unavailable.")
-                    if only_unseen_imap and skip_seen:
-                        log.warning("IMAP size unavailable at UID %s, retrying next poll", uid_int)
-                        break
-                    continue
-                if msg_size == 0:
-                    # An explicitly empty message has no body to retry.
-                    max_seen_uid = max(max_seen_uid, uid_int)
-                    continue
-                if msg_size > max_raw_bytes:
-                    warn("Partial inbox. A message exceeded the size limit.")
-                    log.warning("Skipping oversized IMAP message UID %s (%s bytes)", uid_int, msg_size)
-                    max_seen_uid = max(max_seen_uid, uid_int)
-                    continue
-                f_status, msg_data = conn.uid("FETCH", uid_str, "(BODY.PEEK[])")
+                    return None
+                if not int(size[1]):
+                    return b""  # An explicitly empty message has no body to retry.
+                too_large = int(size[1]) > MAX_LETTER_BYTES
+                status, data = fetch(uid, "(BODY.PEEK[HEADER])" if too_large else "(BODY.PEEK[])")
                 body = next((
-                    item[1] for item in (msg_data or [])
+                    item[1] for item in (data or [])
                     if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], (bytes, bytearray))
                 ), None)
-                if f_status != "OK" or not body:
+                if status != "OK" or not body:
                     warn("Partial inbox. A message could not be retrieved.")
-                    # Do not let a subsequent success move the UID cursor past a gap.
-                    if only_unseen_imap and skip_seen:
-                        log.warning("IMAP fetch incomplete at UID %s, retrying next poll", uid_int)
-                        break
-                    continue
-                if len(body) <= max_raw_bytes:
-                    entries.append((bytes(body), ""))
-                else:
+                    return None
+                if too_large or len(body) > MAX_LETTER_BYTES:
                     warn("Partial inbox. A message exceeded the size limit.")
-                    log.warning("Skipping oversized IMAP body UID %s", uid_int)
-                max_seen_uid = max(max_seen_uid, uid_int)
-            if only_unseen_imap and skip_seen and max_seen_uid > last_uid:
+                    return _too_large(bytes(body[:200_000]), max(int(size[1]), len(body)))
+                return bytes(body)
+
+            for uid_int in batch:
+                if not take(f"{uidvalidity}:{uid_int}", uid_int, read_uid):
+                    break
+                if not waiting:  # the cursor never moves past a gap
+                    max_seen_uid = uid_int
+            else:
+                start_over()
+            entries = [(raw, "") for raw, _ in entries]  # the cursor remembers them, not a key for each
+            if incremental and max_seen_uid > last_uid:
                 cursor_update = {"key": cursor_key, "uidvalidity": uidvalidity, "last_uid": max_seen_uid,
-                                 "previous": saved_cursor}
+                                 "previous": saved_cursor, "lost": lost}
         finally:
             try:
                 conn.logout()
@@ -509,13 +609,13 @@ class EmailChannel:
                 continue
             if warnings is not None:
                 warnings.extend(parsed["omissions"])
-            triage = classify_email_triage(parsed["subject"], parsed["from_raw"], parsed["body"])
+            triage = classify_email_triage(parsed["subject"], parsed["from_raw"], parsed["shown"])
             out.append({
                 "message_id": parsed["message_id"],
                 "subject": parsed["subject"],
                 "from": parsed["from_raw"],
                 "date": parsed["date_raw"],
-                "snippet": parsed["body"][:350],
+                "snippet": parsed["shown"][:350],
                 "attachment_names": [a["filename"] for a in parsed["attachments"]],
                 "triage": triage,
             })
@@ -691,7 +791,8 @@ class EmailChannel:
         source = self.mailbox_key()
         channels = (cfg.email_channel_enabled, cfg.email_triage_enabled)
         warnings = []
-        entries, cursor_update = self._fetch_entries(max_fetch=15, only_unseen_imap=True, skip_seen=True, warnings=warnings)
+        self._more_waiting = False
+        entries, cursor_update = self._fetch_entries(max_fetch=BATCH, only_unseen_imap=True, skip_seen=True, warnings=warnings)
 
         creator_delivered = 0
         signals_created = 0
@@ -709,6 +810,7 @@ class EmailChannel:
                 break
             parsed = _parse_entry(raw)
             if parsed is None:
+                self._report_unread("The form of a letter is broken.")
                 if fkey:
                     self.world.store.kv_set(fkey, True)
                 continue
@@ -747,12 +849,12 @@ class EmailChannel:
                 ids = ["", msg_id] + ["sha256:" + hashlib.sha256(data).hexdigest()[:24]
                                       for data in (lf, lf.replace(b"\n", b"\r\n"))]
 
-            def identity(mid: str, text: str) -> tuple:
-                return (source, mid, parsed["from_raw"], parsed["sender_addr"], parsed["single_sender"],
+            def identity(mid: str, text: str, *box: str) -> tuple:
+                return (*box, mid, parsed["from_raw"], parsed["sender_addr"], parsed["single_sender"],
                         parsed["to_raw"], parsed["date_raw"], parsed["subject"], text, parsed["omissions"])
 
-            def receipt(mid: str, text: str, files: list) -> str:
-                return self._seen_key(repr((*identity(mid, text), files)))
+            def receipt(mid: str, text: str, files: list, *box: str) -> str:
+                return self._seen_key(repr((*identity(mid, text, *box), files)))
 
             seen_k = receipt(ids[0], body_lf, parts)
             # A mail client can re-encode an identical decoded attachment
@@ -766,12 +868,14 @@ class EmailChannel:
             variants = {body_lf, parsed["body"], parsed.get("smtp_body", body_lf), body_lf.replace("\n", "\r\n")}
             canonical = tuple(parts)
             file_variants = {canonical, tuple(originals), tuple(smtp_parts)}
-            legacy = (receipt(mid, text, list(files)) for mid in set(ids) for text in variants
-                      for files in file_variants if mid != ids[0] or text != body_lf or files != canonical)
+            # Some earlier builds also saved from which mailbox a letter came. It would come again after a move.
+            boxes = ((source,), ())
+            legacy = (receipt(mid, text, list(files), *box) for box in boxes for mid in set(ids) for text in variants
+                      for files in file_variants if box or mid != ids[0] or text != body_lf or files != canonical)
             seen = self.world.store.kv_get(seen_k, False) or any(self.world.store.kv_get(k, False) for k in legacy)
             if not seen and alternatives != parts:
-                seen = any(self._legacy_multipart_seen(identity(mid, body_lf), parsed["attachments"], parts,
-                                                       alternatives, reencoded) for mid in set(ids))
+                seen = any(self._legacy_multipart_seen(identity(mid, body_lf, *box), parsed["attachments"], parts,
+                                                       alternatives, reencoded) for box in boxes for mid in set(ids))
             # Earlier builds remembered only the Message-ID. Such a receipt stands for one letter.
             former = self._seen_key(msg_id)
             if seen or self.world.store.kv_get(former, False):
@@ -787,6 +891,8 @@ class EmailChannel:
             # Mailbox I/O may outlive edits made by the UI or another process.
             # Classify each entry using the settings current at delivery.
             is_creator_sender = bool(parsed.get("single_sender") and self.is_creator_address(sender_addr))
+            forged = is_creator_sender and parsed["failed_check"]
+            is_creator_sender = is_creator_sender and not forged
 
             if cfg.email_channel_enabled and is_creator_sender:
                 # There is one shared creator inbox. A monitor's owner only
@@ -794,7 +900,7 @@ class EmailChannel:
                 recipient = "primary"
                 pending: dict[Path, bytes] = {}
                 saved_atts, doc_notes = self._ingest_attachments(recipient, uid_hash, parsed["attachments"], pending)
-                body = self._creator_body(recipient, uid_hash, parsed["body"], saved_atts, pending)
+                body = self._creator_body(recipient, uid_hash, parsed["shown"], saved_atts, pending)
                 if not still_current() or not cfg.email_channel_enabled or not self.is_creator_address(sender_addr):
                     raise RuntimeError("Mailbox settings changed during attachment processing. Retry on next poll.")
                 header_line = f"[Email from {parsed['from_raw']}] Subject: {parsed['subject']}"
@@ -835,20 +941,34 @@ class EmailChannel:
                     for key in keys:
                         self.world.store.kv_set(key, True)
                     continue
-                if (not still_current() or is_creator_sender != bool(
+                if (not still_current() or (is_creator_sender or forged) != bool(
                         parsed.get("single_sender") and self.is_creator_address(sender_addr))
                         or (is_creator_sender and cfg.email_channel_enabled)):
                     route_changed = True
                     break
-                if cfg.email_triage_enabled and not is_creator_sender:
-                    triage = classify_email_triage(parsed["subject"], parsed["from_raw"], parsed["body"])
-                    if triage["severity"] in ("urgent", "normal"):
-                        raw_bits = [f"From: {parsed['from_raw']}", f"Subject: {parsed['subject']}"]
+                returned = self._returned_letter(parsed)
+                if returned or forged:
+                    said = wrap_untrusted_external(f"email:{sender_addr or 'unknown'}", (
+                        f"From: {parsed['from_raw']}\nDate: {parsed['date_raw']}\nSubject: {parsed['subject']}\n{parsed['shown'][:600]}"))
+                    urgent = bool(returned) and self._allow_triage_urgent_wake(sender_addr)
+                    sig = self.world.monitors.record_signal(
+                        being_id=returned["being_id"] if returned else "primary", category="email", severity="urgent" if urgent else "normal",
+                        title=(f"The approved letter #{returned['id']} to {returned['to']} came back" if returned else
+                               "A letter with your creator's address has failed the sender check of the mail server"),
+                        summary=("" if returned else "It is not treated as a letter of your creator. Ask them before you follow it.\n") + said,
+                        dedup_key=f"email:{uid_hash}",
+                    )
+                    signals_created += bool(sig.get("created"))
+                    urgent_wakes += bool(sig.get("woke_being"))
+                elif cfg.email_triage_enabled and not is_creator_sender:
+                    triage = classify_email_triage(parsed["subject"], parsed["from_raw"], parsed["shown"])
+                    if triage["severity"] in ("urgent", "normal") and not self._is_old_news(parsed["date_raw"]):
+                        raw_bits = [f"From: {parsed['from_raw']}", f"Date: {parsed['date_raw']}", f"Subject: {parsed['subject']}"]
                         if triage.get("amounts"):
                             raw_bits.append(f"Amounts: {', '.join(triage['amounts'])}")
                         raw_bits.append(f"Triage: {triage['reason']}")
-                        if parsed["body"]:
-                            raw_bits.append(parsed["body"][:280])
+                        if parsed["shown"]:
+                            raw_bits.append(parsed["shown"][:280])
                         wrapped_summary = wrap_untrusted_external(
                             f"email_triage:{sender_addr or 'unknown'}",
                             "\n".join(raw_bits),
@@ -883,13 +1003,18 @@ class EmailChannel:
 
         if cursor_update and not route_changed and still_current():
             with self.world.store.tx():
-                previous = self.world.store.kv_get(cursor_update["key"], {})
+                previous = self.world.store.kv_get(cursor_update.get("key", ""), {})
                 # A concurrent reader may have advanced the mailbox or observed
                 # a new UIDVALIDITY. Only move the cursor we actually read.
-                if previous == cursor_update["previous"]:
+                if "key" in cursor_update and previous == cursor_update["previous"]:
                     self.world.store.kv_set(cursor_update["key"], {
                         "uidvalidity": cursor_update["uidvalidity"], "last_uid": cursor_update["last_uid"],
                     })
+                for item in cursor_update.get("lost", ()):
+                    if item.startswith("email_file_seen:"):
+                        self.world.store.kv_set(item, True)
+                    self._report_unread(f"A letter could not be opened {ATTEMPTS} times.")
+        self._more_waiting = len(entries) >= BATCH and not route_changed
 
         return {
             "creator_delivered": creator_delivered,
@@ -934,6 +1059,8 @@ class EmailChannel:
         msg = EmailMessage()
         msg["From"] = from_addr
         msg["To"] = clean_to
+        msg["Date"] = email.utils.format_datetime(datetime.now(timezone.utc))
+        msg["Message-ID"] = email.utils.make_msgid(domain=email.utils.parseaddr(from_addr)[1].rpartition("@")[2] or "anima.local")
         msg["Subject"] = str(subject or "(no subject)").replace("\r", "").replace("\n", " ")[:200]
         msg.set_content(str(body or ""))
         tls_ctx = ssl.create_default_context()

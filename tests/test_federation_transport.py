@@ -79,7 +79,7 @@ def test_plain_http_to_the_internet_is_refused(two, monkeypatch, url, ok):
     if ok:
         assert two[0].add_peer(name="other", url=url)["url"] == url
     else:
-        with pytest.raises(ValueError, match="https://"):
+        with pytest.raises(ValueError, match="unknown" if "unknown" in url else "https://"):
             two[0].add_peer(name="other", url=url)
 
 

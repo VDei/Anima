@@ -22,6 +22,7 @@ class ProviderError(RuntimeError):
         self.retryable = retryable
         self.status = status
         self.unreachable = unreachable  # nobody has read the request
+        self.failures: list[tuple[str, ProviderError | None]] = []  # of each model that was asked. None: it still rests from an earlier one
 
     @property
     def refused(self) -> bool:
@@ -34,11 +35,23 @@ class ProviderError(RuntimeError):
         return self.unreachable or self.status in (401, 402, 403, 404, 429) or (self.status or 0) >= 502
 
 
+def _storable(value: Any) -> Any:
+    """Half an emoji, which a model can write as \\ud83d, can be neither saved nor sent."""
+    try:
+        json.dumps(value, ensure_ascii=False).encode("utf-8")
+        return value
+    except UnicodeEncodeError:
+        return json.loads(json.dumps(value, ensure_ascii=False).encode("utf-8", "replace"))
+
+
 @dataclass
 class ToolCall:
     id: str
     name: str
     arguments: dict[str, Any]
+
+    def __post_init__(self) -> None:
+        self.name, self.arguments = _storable(self.name), _storable(self.arguments)
 
 
 @dataclass
@@ -55,6 +68,9 @@ class Reply:
     stop_reason: str = "stop"
     usage: Usage = field(default_factory=Usage)
     raw_assistant: dict[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        self.text, self.thinking, self.raw_assistant = _storable(self.text), _storable(self.thinking), _storable(self.raw_assistant)
 
 
 VALID_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh"})
@@ -146,7 +162,7 @@ def safe_json_loads(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, str) or not raw.strip():
         return {}
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(raw, strict=False)  # local models put real line breaks into a text
         return parsed if isinstance(parsed, dict) else {"value": parsed}
     except json.JSONDecodeError:
         return {"_raw_invalid_json": raw}

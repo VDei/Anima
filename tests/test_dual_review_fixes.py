@@ -669,7 +669,7 @@ def test_router_tls_skill_traversal_habits_race_and_checkin_midnight(tmp_path: P
         # 4. life_checkin uses constant dedup_key so midnight rollover (23:55 -> 00:05) never double-fires!
         old_msg_ts = (datetime(2026, 12, 24, 23, 55, tzinfo=timezone.utc) - timedelta(hours=24)).isoformat(timespec="seconds")
         with w.store.tx() as c:
-            c.execute("UPDATE beings SET status = 'sleeping', state = '{\"focus_threads\":[\"Project X\"]}' WHERE id = 'primary'")
+            c.execute("UPDATE beings SET status = 'sleeping', state = '{\"birth_done\":true,\"focus_threads\":[\"Project X\"]}' WHERE id = 'primary'")
             c.execute(
                 "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at) "
                 "VALUES ('creator', 'creator', 'being', 'primary', 'Hi', 'telegram', ?)",

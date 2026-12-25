@@ -119,6 +119,7 @@ class ModelRouter:
         tools: list[dict[str, Any]] | None = None,
         temperature: float = 0.75,
         max_tokens: int | None = None,
+        timeout: float | None = None,
     ) -> tuple[Reply, str]:
         """Try ordered model candidates with automatic failover on offline/quota errors.
 
@@ -128,16 +129,20 @@ class ModelRouter:
         if not ordered:
             raise ProviderError("No model configured")
         if len(ordered) == 1:
-            reply = self.complete(
-                ordered[0], system=system, messages=messages, tools=tools,
-                temperature=temperature, max_tokens=max_tokens,
-            )
+            try:
+                reply = self.complete(
+                    ordered[0], system=system, messages=messages, tools=tools,
+                    temperature=temperature, max_tokens=max_tokens, **({"timeout": timeout, "retries": 0} if timeout else {}),
+                )
+            except ProviderError as exc:
+                exc.failures = [(ordered[0], exc)]
+                raise
             return reply, (self._last_resolved_spec or ordered[0])
 
         # Prefer models not currently in cooldown; if all are in cooldown, try in original order anyway
         active = [m for m in ordered if not self._in_cooldown(m)]
         plan = active if active else ordered
-        errors: list[ProviderError] = []
+        errors: list[tuple[str, ProviderError]] = []
         refused_fallback: tuple[Reply, str] | None = None
         for idx, spec in enumerate(plan):
             is_last = idx == len(plan) - 1
@@ -161,12 +166,14 @@ class ModelRouter:
                     continue
                 return reply, used_spec
             except ProviderError as exc:
-                errors.append(exc)
+                errors.append((spec, exc))
                 self._mark_cooldown(spec, exc)
         if refused_fallback is not None:
             return refused_fallback
         # An objection to the request says more than another model that is away.
-        raise max(reversed(errors), key=lambda exc: (exc.refused, not exc.unreachable))
+        objection = max((exc for _, exc in reversed(errors)), key=lambda exc: (exc.refused, not exc.unreachable))
+        objection.failures = [*errors, *((spec, None) for spec in ordered if spec not in plan)]
+        raise objection
 
     def clear_resolved_url(self, provider: str) -> None:
         with self._state_lock:
@@ -268,6 +275,7 @@ class ModelRouter:
         temperature: float = 0.75,
         max_tokens: int | None = None,
         retries: int = 2,
+        timeout: float | None = None,
     ) -> Reply:
         spec = parse_model_spec(model_spec)
         settings, api_key = self._snapshot(spec.provider)
@@ -288,7 +296,7 @@ class ModelRouter:
         self._last_resolved_spec = (
             f"{spec.provider}:{model_id}@{spec.effort}" if spec.effort else f"{spec.provider}:{model_id}"
         )
-        timeout = float(settings.get("timeout") or 300.0)
+        timeout = timeout or float(settings.get("timeout") or 300.0)
         tokens = int(max_tokens or settings.get("max_tokens") or 4096)
         tool_list = tools or []
 

@@ -106,7 +106,8 @@ def complete_gemini(
     data = http_json(url, headers=headers, payload=payload, timeout=timeout)
     candidates = data.get("candidates") or []
     if not candidates:
-        raise ProviderError("Gemini returned no candidates")
+        reason = (data.get("promptFeedback") or {}).get("blockReason")
+        raise ProviderError(f"Gemini returned no candidates ({reason or 'no reason given'})", status=400 if reason else None)
     cand = candidates[0]
     parts = (cand.get("content") or {}).get("parts") or []
 

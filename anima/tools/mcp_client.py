@@ -32,7 +32,7 @@ from ..config import Config
 from ..store import Store, parse_row_id, utc_now
 from .connectors import ROOM_NEEDS_SERVER_MODE, names_a_room, wrap_untrusted_external
 from .web import (
-    _NoRedirectHandler, _is_public_url, _read_bounded, deadline_handlers, plain_http_to_internet, proxy_handlers,
+    _NoRedirectHandler, _is_public_url, _read_bounded, contains_likely_secret, deadline_handlers, plain_http_refusal, proxy_handlers,
     redact_known_secrets,
 )
 
@@ -41,7 +41,6 @@ log = logging.getLogger("anima.mcp")
 _NAME_RE = re.compile(r"^[a-zA-Z0-9._-]{1,60}$")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,79}$")
 _HEADER_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
-_PLAIN_HTTP_ERROR = "Plain http would show the keys to anyone on the way. Use https://, or the IP address of a device in your own network."
 _SAFE_BASE_ENV_KEYS = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TEMP", "TMP", "USER", "TERM", "SSL_CERT_FILE", "SSL_CERT_DIR")
 MAX_MCP_RESPONSE_BYTES = 20_000_000  # a screenshot is sent as text
 MAX_MCP_RESULT_CHARS = 200_000
@@ -59,6 +58,15 @@ def _clean_str_list(val: Any, what: str, *, max_items: int, max_len: int) -> lis
     if len(items) > max_items or any(len(x) > max_len for x in items):
         raise ValueError(f"MCP {what}: at most {max_items} of up to {max_len} characters each.")
     return items
+
+
+_SECRET_NAME_RE = re.compile(r"TOKEN|KEY|SECRET|PASS|PWD|AUTH(?!OR)|CRED|COOKIE|SESSION|WEBHOOK|DSN|(?:^|_)PAT(?:_|$)", re.IGNORECASE)
+
+
+def _is_secret(name: str, value: str) -> bool:
+    """A port, an address or DEBUG=1 is none. Hidden in every answer, it would take numbers, links and words with it."""
+    return len(value) >= 6 and bool(
+        _SECRET_NAME_RE.search(name) or contains_likely_secret(value) or re.search(r"://[^/\s]*@", value))
 
 
 def _ask(send: Callable[[str, dict[str, Any]], dict[str, Any]], method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -85,7 +93,7 @@ def _format_mcp_result(result: dict[str, Any]) -> str:
     is_err = bool(result.get("isError"))
     blocks = result.get("content")
     parts: list[str] = []
-    if isinstance(blocks, list):
+    if isinstance(blocks, list) and (blocks or result.get("structuredContent") is None):
         for item in blocks:
             if not isinstance(item, dict):
                 parts.append(str(item))
@@ -218,8 +226,11 @@ class MCPManager:
                 ok, reason = _is_public_url(clean_url, resolve_dns=resolve_dns, check_query_secrets=False)
                 if not ok:
                     raise ValueError(f"MCP HTTP URL blocked by SSRF guard: {reason} (creator can enable allow_private for local/Tailscale servers).")
-            if resolve_dns and (clean_env or clean_headers) and plain_http_to_internet(clean_url):
-                raise ValueError(_PLAIN_HTTP_ERROR)
+            if resolve_dns and (clean_env or clean_headers) and (refusal := plain_http_refusal(clean_url, "The keys")):
+                raise ValueError(refusal)
+            if len(clean_env) > 1 and not clean_headers:
+                raise ValueError("Over http one key is sent, as the Bearer token. More of them need headers, for example "
+                                 "headers={'X-Api-Key': 'NOTES_KEY'} in mcp(action='propose').")
             clean_cmd = ""
             clean_args = []
 
@@ -347,7 +358,8 @@ class MCPManager:
             val = self._resolve_secret(k)
             if val:
                 env[k] = val
-                secrets.append(val)
+                if _is_secret(k, val):
+                    secrets.append(val)
         return env, secrets
 
     def _run_stdio_session(
@@ -496,8 +508,8 @@ class MCPManager:
         timeout: float = 25.0,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         url = str(srv.get("url") or "").strip()
-        if (srv.get("env_keys") or srv.get("headers")) and plain_http_to_internet(url):  # an entry of an earlier version
-            raise PermissionError(_PLAIN_HTTP_ERROR)
+        if (srv.get("env_keys") or srv.get("headers")) and (refusal := plain_http_refusal(url, "The keys")):  # an earlier entry
+            raise PermissionError(refusal)
         if not srv.get("allow_private"):
             ok, reason = _is_public_url(url, resolve_dns=True, check_query_secrets=False)
             if not ok:
@@ -523,6 +535,14 @@ class MCPManager:
         deadline = time.monotonic() + timeout  # for the session as a whole, as with stdio
         session_id = ""
         seq = 0
+        private = bool(srv.get("allow_private"))
+
+        def send(req: urllib.request.Request, left: float) -> Any:
+            return urllib.request.build_opener(
+                *(proxy_handlers(url) if private else ()),
+                _NoRedirectHandler(),
+                *deadline_handlers(left, public_only=not private),
+            ).open(req, timeout=left)
 
         def post_rpc(method: str, params: dict[str, Any], *, is_notification: bool = False) -> dict[str, Any]:
             nonlocal session_id, seq
@@ -545,14 +565,8 @@ class MCPManager:
             left = deadline - time.monotonic()
             if left <= 0:
                 raise TimeoutError(f"MCP HTTP server '{srv['name']}' timed out after {int(timeout)}s.")
-            private = bool(srv.get("allow_private"))
-            opener = urllib.request.build_opener(
-                *(proxy_handlers(url) if private else ()),
-                _NoRedirectHandler(),
-                *deadline_handlers(left, public_only=not private),
-            )
             try:
-                with opener.open(req, timeout=left) as resp:
+                with send(req, left) as resp:
                     sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
                     if sid:
                         session_id = sid.strip()
@@ -587,17 +601,23 @@ class MCPManager:
             res = msg.get("result")
             return res if isinstance(res, dict) else {"value": res}
 
-        post_rpc("initialize", {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "Anima", "version": "1.0"},
-        })
         try:
-            post_rpc("notifications/initialized", {}, is_notification=True)
-        except Exception:
-            pass
-        results = [_ask(post_rpc, m, p) for m, p in requests]
-        return results, secrets
+            post_rpc("initialize", {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "Anima", "version": "1.0"},
+            })
+            try:
+                post_rpc("notifications/initialized", {}, is_notification=True)
+            except Exception:
+                pass
+            return [_ask(post_rpc, m, p) for m, p in requests], secrets
+        finally:
+            if session_id:  # otherwise the server keeps what belongs to it, for example an open browser
+                try:
+                    send(urllib.request.Request(url, headers={**base_headers, "Mcp-Session-Id": session_id}, method="DELETE"), 3.0).close()
+                except Exception:  # a server may refuse it
+                    pass
 
     def _run_requests(
         self, srv: dict[str, Any], requests: list[tuple[str, dict[str, Any]]], *, timeout: float = 25.0
@@ -644,6 +664,7 @@ class MCPManager:
                             "description": self._redact(str(t.get("description") or ""), secrets)[:240],
                             "inputSchema": self._redact_all(t["inputSchema"], secrets) if isinstance(t.get("inputSchema"), dict) else {},
                         })
+            compact = json.loads(json.dumps(compact, ensure_ascii=False).encode("utf-8", "replace"))  # half an emoji cannot be saved
             self._note(srv, compact, "")
             return {"ok": True, "server": srv["name"], "tools_count": len(compact), "tools": compact}
         except Exception as exc:

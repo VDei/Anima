@@ -698,9 +698,17 @@ class Config:
                     # to leave the running home's service setting unchanged.
                     if key == "server_mode" and raw.get(key) is None:
                         continue
-                    if key in raw and isinstance(getattr(cfg, key), bool) and not isinstance(raw[key], bool):
+                    usual = getattr(cfg, key)
+                    if key in raw and isinstance(usual, bool) and not isinstance(raw[key], bool):
                         raise ValueError(f"{key} must be a JSON boolean (true or false)")
-                    if key in raw and raw[key] is not None:
+                    if isinstance(usual, list) and raw.get(key) not in (None, "") and not isinstance(raw[key], list):
+                        raise ValueError(f'{key} must be a JSON list, for example ["..."]')
+                    if isinstance(usual, (int, float)) and raw.get(key) not in (None, ""):
+                        try:
+                            type(usual)(raw[key])
+                        except (TypeError, ValueError, OverflowError):
+                            raise ValueError(f"{key} must be a number") from None
+                    if raw.get(key) is not None and (raw[key] != "" or isinstance(usual, str)):
                         val = raw[key]
                         if key == "tool_output_ttl_days":
                             if isinstance(val, bool) or not isinstance(val, int) or val < 0:

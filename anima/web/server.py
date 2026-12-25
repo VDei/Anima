@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import ipaddress
 import json
 import mimetypes
@@ -23,10 +24,18 @@ from ..channels.telegram import TelegramBridge
 from ..core.being import BeingRoom
 from ..core.world import World, is_creator_command
 from ..store import parse_row_id
+from ..tools.documents import resolve_safe_room_attachment, validate_static_image_bytes
 from ..tools.web import _LOCAL_SUFFIXES
 
 STATIC_DIR = Path(__file__).with_name("static")
 CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'"
+
+
+_SETTING_LIMITS = {
+    "calendar_ics_paths": 20, "calendar_ics_urls": 20, "calendar_cli_cmd": 1000, "email_allowed_senders": 30, "email_imap_host": 200,
+    "email_smtp_host": 200, "email_address": 200, "email_username": 200, "email_maildir_path": 1000, "federation_instance_name": 60,
+    "federation_token": 200, "federation_listen_host": 100,
+}
 
 
 def _make_handler(world: World, telegram: TelegramBridge | None):
@@ -36,9 +45,11 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
         def log_message(self, format: str, *args: Any) -> None:
             return
 
-        def _send_headers(self, status: int, content_type: str, length: int | None = None) -> None:
+        def _send_headers(self, status: int, content_type: str, length: int | None = None, *, save_as: str = "") -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
+            if save_as:
+                self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{urllib.parse.quote(save_as, safe='')}")
             self.send_header("Content-Security-Policy", CSP)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Cache-Control", "no-store")
@@ -52,6 +63,24 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self._send_headers(status, "application/json; charset=utf-8", len(body))
             self.wfile.write(body)
+
+        def _send_sent_file(self, message_id: int, number: int) -> None:
+            """A file that a resident has sent with a letter. Pictures are shown, everything else is only saved."""
+            row = world.store.query_one(
+                "SELECT sender_id, attachments FROM messages WHERE id = ? AND sender_type = 'being' AND recipient_type = 'creator'", (message_id,))
+            files = json.loads(row["attachments"] or "[]") if row else []
+            sent = files[number] if number < len(files) else {}
+            if sent.get("kind") != "room_file":
+                self._send_json({"error": "File not found"}, 404)
+                return
+            ok, file, reason = resolve_safe_room_attachment(BeingRoom(world.config.rooms_dir, row["sender_id"]).root, str(sent.get("room_path") or ""))
+            data = file.read_bytes() if ok and file else b""
+            if not ok or hashlib.sha256(data).hexdigest() != sent.get("content_sha256"):
+                self._send_json({"error": reason or "The file has been changed since it was sent. Look for it in the room."}, 410)
+                return
+            is_picture, mime, _, _ = validate_static_image_bytes(data, max_bytes=len(data) + 1)
+            self._send_headers(200, mime if is_picture else "application/octet-stream", len(data), save_as="" if is_picture else str(sent["filename"]))
+            self.wfile.write(data)
 
         def _turn_away(self, error: str, status: int) -> None:
             """Answer and hang up: the unread body must not be taken for another request."""
@@ -180,6 +209,10 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
             if path == "/favicon.ico":
                 self._send_headers(204, "image/x-icon", 0)
                 return
+            # Another site cannot read an answer, but as the address of a picture it could still order speech or fill the log.
+            if str(self.headers.get("Sec-Fetch-Site") or "").strip().lower() in ("cross-site", "same-site"):
+                self._send_json({"error": "Requests from other sites are blocked."}, 403)
+                return
 
             if path == "/api/state":
                 world.config.refresh()
@@ -285,6 +318,10 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 self.wfile.write(body)
                 return
 
+            if sent := re.fullmatch(r"/api/messages/([0-9]{1,18})/files/([0-9]{1,3})", path):
+                self._send_sent_file(int(sent[1]), int(sent[2]))
+                return
+
             if path == "/api/models":
                 self._send_json(world.router.catalog())
                 return
@@ -335,9 +372,12 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         self._send_json({"error": str(exc)}, 404)
                     return
                 if len(parts) == 4 and parts[3] == "room":
-                    bid = urllib.parse.unquote(parts[2])
+                    being = world.get_being(urllib.parse.unquote(parts[2]))
+                    if not being:  # ".." is a folder, too
+                        self._send_json({"error": "Being not found"}, 404)
+                        return
                     rel_file = (qs.get("path") or [""])[0]
-                    room = BeingRoom(world.config.rooms_dir, bid)
+                    room = BeingRoom(world.config.rooms_dir, being["id"])
                     try:
                         if rel_file:
                             self._send_json({"path": rel_file, "content": room.read_file(rel_file)})
@@ -522,7 +562,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     peer = world.federation.add_peer(
                         name=str(data.get("name") or ""),
                         url=str(data.get("url") or ""),
-                        token_env=str(data.get("token_env") or "FEDERATION_TOKEN"),
+                        token_env=str(data.get("token_env") or ""),
                         enabled=data.get("enabled"),
                     )
                     self._send_json({"ok": True, "peer": peer})
@@ -672,7 +712,8 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
 
             if path == "/api/computer/allow":
                 try:
-                    grant = world.computer.grant_access(data.get("minutes", 30), granted_by="web")
+                    shown = data.get("request")
+                    grant = world.computer.grant_access(data.get("minutes", 30), granted_by="web", shown=shown if isinstance(shown, dict) else None)
                 except ValueError as exc:
                     self._send_json({"ok": False, "error": str(exc)}, 400)
                     return
@@ -728,6 +769,12 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                             ZoneInfo(zone.strip())
                     except (ZoneInfoNotFoundError, ValueError, OSError):
                         self._send_json({"ok": False, "error": "Use a valid IANA time zone or leave it blank."}, 400)
+                        return
+                for key, limit in _SETTING_LIMITS.items():  # cut in half, a command or path would look saved
+                    given = data.get(key)
+                    given = [x for x in given if str(x).strip()] if isinstance(given, list) else given.strip() if isinstance(given, str) else ""
+                    if len(given) > limit:
+                        self._send_json({"ok": False, "error": f"{key}: at most {limit} {'entries' if isinstance(given, list) else 'characters'}."}, 400)
                         return
                 changed = False
                 urls_to_clear: list[str] = []
@@ -837,19 +884,19 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         world.config.connectors_enabled = bool(data["connectors_enabled"])
                         changed = True
                     if isinstance(data.get("calendar_ics_paths"), list):
-                        world.config.calendar_ics_paths = [str(x).strip() for x in data["calendar_ics_paths"] if str(x).strip()][:20]
+                        world.config.calendar_ics_paths = [str(x).strip() for x in data["calendar_ics_paths"] if str(x).strip()]
                         changed = True
                     if isinstance(data.get("calendar_ics_urls"), list):
-                        world.config.calendar_ics_urls = [str(x).strip() for x in data["calendar_ics_urls"] if str(x).strip()][:20]
+                        world.config.calendar_ics_urls = [str(x).strip() for x in data["calendar_ics_urls"] if str(x).strip()]
                         changed = True
                     if isinstance(data.get("calendar_cli_cmd"), str):
-                        world.config.calendar_cli_cmd = data["calendar_cli_cmd"].strip()[:300]
+                        world.config.calendar_cli_cmd = data["calendar_cli_cmd"].strip()
                         changed = True
                     if "email_channel_enabled" in data:
                         world.config.email_channel_enabled = bool(data["email_channel_enabled"])
                         changed = True
                     if isinstance(data.get("email_imap_host"), str):
-                        world.config.email_imap_host = data["email_imap_host"].strip()[:200]
+                        world.config.email_imap_host = data["email_imap_host"].strip()
                         changed = True
                     if "email_imap_port" in data and data["email_imap_port"] is not None:
                         try:
@@ -858,7 +905,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         except (TypeError, ValueError):
                             pass
                     if isinstance(data.get("email_smtp_host"), str):
-                        world.config.email_smtp_host = data["email_smtp_host"].strip()[:200]
+                        world.config.email_smtp_host = data["email_smtp_host"].strip()
                         changed = True
                     if "email_smtp_port" in data and data["email_smtp_port"] is not None:
                         try:
@@ -867,16 +914,16 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         except (TypeError, ValueError):
                             pass
                     if isinstance(data.get("email_address"), str):
-                        world.config.email_address = data["email_address"].strip()[:200]
+                        world.config.email_address = data["email_address"].strip()
                         changed = True
                     if isinstance(data.get("email_username"), str):
-                        world.config.email_username = data["email_username"].strip()[:200]
+                        world.config.email_username = data["email_username"].strip()
                         changed = True
                     if isinstance(data.get("email_allowed_senders"), list):
-                        world.config.email_allowed_senders = [str(x).strip() for x in data["email_allowed_senders"] if str(x).strip()][:30]
+                        world.config.email_allowed_senders = [str(x).strip() for x in data["email_allowed_senders"] if str(x).strip()]
                         changed = True
                     if isinstance(data.get("email_maildir_path"), str):
-                        world.config.email_maildir_path = data["email_maildir_path"].strip()[:300]
+                        world.config.email_maildir_path = data["email_maildir_path"].strip()
                         changed = True
                     if "email_triage_enabled" in data:
                         world.config.email_triage_enabled = bool(data["email_triage_enabled"])
@@ -885,13 +932,13 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         world.config.federation_enabled = bool(data["federation_enabled"])
                         changed = True
                     if isinstance(data.get("federation_instance_name"), str):
-                        world.config.federation_instance_name = data["federation_instance_name"].strip()[:60]
+                        world.config.federation_instance_name = data["federation_instance_name"].strip()
                         changed = True
                     if isinstance(data.get("federation_token"), str) and data["federation_token"].strip():
-                        world.config.federation_token = data["federation_token"].strip()[:200]
+                        world.config.federation_token = data["federation_token"].strip()
                         changed = True
                     if isinstance(data.get("federation_listen_host"), str) and data["federation_listen_host"].strip():
-                        world.config.federation_listen_host = data["federation_listen_host"].strip()[:100]
+                        world.config.federation_listen_host = data["federation_listen_host"].strip()
                         changed = True
                     if "federation_listen_port" in data and data["federation_listen_port"] is not None:
                         try:
@@ -914,11 +961,14 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     if isinstance(data.get("provider_urls"), dict):
                         for raw_name, raw_url in data["provider_urls"].items():
                             pname = str(raw_name or "").strip().lower()
-                            purl = str(raw_url or "").strip() if isinstance(raw_url, str) else ""
-                            if pname and purl:
-                                world.config.providers.setdefault(pname, {})["base_url"] = purl
-                                urls_to_clear.append(pname)
-                                changed = True
+                            if not pname or not isinstance(raw_url, str):
+                                continue
+                            if raw_url.strip():
+                                world.config.providers.setdefault(pname, {})["base_url"] = raw_url.strip()
+                            else:  # emptied: back to the usual address
+                                world.config.providers.get(pname, {}).pop("base_url", None)
+                            urls_to_clear.append(pname)
+                            changed = True
                     if changed:
                         try:
                             world.config.save()
@@ -937,6 +987,8 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     if {"life_partner_mode", "morning_briefing_enabled", "life_checkin_enabled",
                         "connectors_enabled", "email_triage_enabled"} & data.keys():
                         world.monitors.dismiss_disabled_prompts()
+                    if {"calendar_ics_paths", "calendar_ics_urls", "calendar_cli_cmd"} & data.keys():
+                        world.monitors.watch_first_calendar()
                     if telegram and telegram.enabled:
                         telegram.start()
                     world.publish("settings_updated", {"ui_language": world.config.ui_language})

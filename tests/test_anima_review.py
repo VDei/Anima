@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import threading
+import time
 from datetime import datetime, timezone
 from unittest.mock import Mock, patch
 
@@ -122,20 +123,13 @@ def test_restart_resumes_running_episode_without_manual_wake(tmp_path):
         first.close()
     second = initialized(tmp_path)
     try:
-        # Exercise the actual daemon initialization and one tick.
-        complete = threading.Event()
-        step_once = second.step_once
-
-        def tick():
-            try:
-                return step_once()
-            finally:
-                complete.set()
-
-        with patch.object(second, "step_once", side_effect=tick):
-            second.start_background(interval=60)
-            assert complete.wait(4)
-            second.stop_background()
+        # Exercise the actual daemon initialization and one heartbeat.
+        second.start_background(interval=60)
+        for _ in range(80):
+            if second.store.query("SELECT 1 FROM episodes WHERE status='done'"):
+                break
+            time.sleep(0.05)
+        second.stop_background()
         assert second.store.query("SELECT id,status FROM episodes") == [{"id": episode_id, "status": "done"}]
     finally:
         second.close()
@@ -815,10 +809,12 @@ def test_failure_keeps_the_conversation_then_requeues_mid_episode_letter_only(wo
     world.config.federation_cooldown_seconds = 0
 
     def model(*args, messages, **kwargs):
-        if len(messages) == 1:
+        if len(messages) == 1 and "Connection check" not in messages[0]["text"]:
             world.federation.receive_inbox({"text": "later note", "expect_reply": True}, wake_async=False)
             calls = [ToolCall(id="t", name="list_notes", arguments={})] if with_tool else []
             return Reply(text="Working", tool_calls=calls), MODEL
+        if "Connection check" in messages[0]["text"]:
+            return Reply(text="OK"), MODEL
         assert "prior note" in messages[0]["text"] and "later note" in messages[-1]["text"]
         raise ProviderError("prompt is too long", status=400)
 

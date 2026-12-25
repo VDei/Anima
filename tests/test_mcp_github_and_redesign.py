@@ -678,7 +678,7 @@ def test_github_lists_say_when_there_is_more_and_skip_pull_requests(world: World
     assert "No more results." in execute_tool(ctx, "connectors", {"action": "github_prs", "repo": "a/b", "offset": 101})
     _github(monkeypatch, {"repos/a/b/pulls": [[_entry(n) for n in range(p * 50, p * 50 + 50)] for p in range(12)]})
     out = execute_tool(ctx, "connectors", {"action": "github_prs", "repo": "a/b", "limit": 25, "offset": 480})
-    assert "PR #499" in out and "goes on at GitHub" in out and "offset=" not in out
+    assert "PR #499" in out and "newest 500 entries" in out and "offset=" not in out
     # A later page that cannot be read does not take the others along.
     _github(monkeypatch, {"repos/a/b/issues": [[_entry(1)] + [_entry(n, pull_request={}) for n in range(2, 51)], TimeoutError("slow")]})
     out = execute_tool(ctx, "connectors", {"action": "github_issues", "repo": "a/b"})
@@ -1147,8 +1147,9 @@ def test_one_time_limit_covers_all_requests_of_a_session(world: World) -> None:
         httpd.server_close()
 
 
-def test_the_listener_waits_for_its_address(world: World) -> None:
+def test_the_listener_waits_for_its_address(world: World, monkeypatch) -> None:
     import socket
+    monkeypatch.setattr(Config, "_lookup_env_or_dotenv", lambda *args: "")  # not the operator's own token
     with socket.socket() as busy:
         busy.bind(("127.0.0.1", 0))
         busy.listen(1)

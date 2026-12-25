@@ -27,6 +27,17 @@ def _repo_dir() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def _call(*command: str) -> None:
+    done = subprocess.run(command, capture_output=True, text=True)
+    if done.returncode:
+        raise RuntimeError(f"`{' '.join(command)}` failed: {(done.stderr or done.stdout).strip() or done.returncode}")
+
+
+def _unit_word(text: str) -> str:
+    """One word of a systemd command or variable, also if it holds spaces."""
+    return '"' + str(text).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+
+
 def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False) -> dict[str, Any]:
     sys_name = platform.system()
     exe = _anima_executable()
@@ -45,17 +56,17 @@ def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False) 
     if sys_name == "Darwin":
         plist_dir = Path.home() / "Library" / "LaunchAgents"
         plist_path = plist_dir / f"{MAC_LABEL}.plist"
-        arg_xml = "\n    ".join(f"<string>{a}</string>" for a in args)
-        log_out = config.home / "service.log"
+        arg_xml = "\n    ".join(f"<string>{escape(a)}</string>" for a in args)
+        log_out = escape(str(config.home / "service.log"))
         content = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
             '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
             '<plist version="1.0">\n<dict>\n'
             f'  <key>Label</key><string>{MAC_LABEL}</string>\n'
             f'  <key>ProgramArguments</key>\n  <array>\n    {arg_xml}\n  </array>\n'
-            f'  <key>WorkingDirectory</key><string>{repo}</string>\n'
+            f'  <key>WorkingDirectory</key><string>{escape(str(repo))}</string>\n'
             f'  <key>EnvironmentVariables</key>\n  <dict>\n'
-            f'    <key>ANIMA_HOME</key><string>{config.home}</string>\n'
+            f'    <key>ANIMA_HOME</key><string>{escape(str(config.home))}</string>\n'
             f'    <key>HF_HUB_DISABLE_XET</key><string>1</string>\n'
             f'    <key>PATH</key><string>{escape(path)}</string>\n'
             f'  </dict>\n'
@@ -69,23 +80,24 @@ def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False) 
             plist_dir.mkdir(parents=True, exist_ok=True)
             plist_path.write_text(content, encoding="utf-8")
             subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True)
-            subprocess.run(["launchctl", "load", "-w", str(plist_path)], capture_output=True)
+            _call("launchctl", "load", "-w", str(plist_path))
+            _call("launchctl", "list", MAC_LABEL)  # `load` may report an error and still exit with 0
         return {"ok": True, "platform": "macOS", "path": str(plist_path), "content": content, "loaded": not dry_run}
 
     # Linux user systemd service (~/.config/systemd/user/anima.service)
     unit_dir = Path.home() / ".config" / "systemd" / "user"
     unit_path = unit_dir / LINUX_UNIT
-    exec_line = " ".join(args)
+    exec_line = " ".join(_unit_word(arg).replace("$", "$$") for arg in args)
     content = (
         "[Unit]\n"
         "Description=Anima Autonomous Home\n"
         "After=network-online.target\n\n"
         "[Service]\n"
         "Type=simple\n"
-        f"WorkingDirectory={repo}\n"
-        f"Environment=ANIMA_HOME={config.home}\n"
+        f"WorkingDirectory={str(repo).replace('%', '%%')}\n"
+        f"Environment={_unit_word(f'ANIMA_HOME={config.home}')}\n"
         "Environment=HF_HUB_DISABLE_XET=1\n"
-        f'Environment="PATH={path.replace("%", "%%")}"\n'
+        f"Environment={_unit_word(f'PATH={path}')}\n"
         f"ExecStart={exec_line}\n"
         "Restart=always\n"
         "RestartSec=5\n\n"
@@ -95,8 +107,9 @@ def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False) 
     if not dry_run:
         unit_dir.mkdir(parents=True, exist_ok=True)
         unit_path.write_text(content, encoding="utf-8")
-        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
-        subprocess.run(["systemctl", "--user", "enable", "--now", LINUX_UNIT], capture_output=True)
+        _call("systemctl", "--user", "daemon-reload")
+        _call("systemctl", "--user", "enable", LINUX_UNIT)
+        _call("systemctl", "--user", "restart", LINUX_UNIT)  # `enable --now` leaves a running one with the old file
     return {"ok": True, "platform": "Linux", "path": str(unit_path), "content": content, "loaded": not dry_run}
 
 

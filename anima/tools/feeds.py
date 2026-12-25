@@ -9,20 +9,20 @@ import xml.etree.ElementTree as ET
 from typing import Any
 
 from ..store import Store, utc_now
-from .web import USER_AGENT, _is_public_url, _read_bounded, deadline_handlers
+from .web import USER_AGENT, _is_public_url, _read_bounded, deadline_handlers, strip_tags
 
 MAX_FEED_BYTES = 1_000_000
 
 
 def _strip_tags(text: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html.unescape(text or ""))).strip()
+    return " ".join(strip_tags(html.unescape(text or "")).split())
 
 
 def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1].lower() if "}" in tag else tag.lower()
 
 
-def parse_feed_xml(raw_xml: str, *, limit: int = 8) -> dict[str, Any]:
+def parse_feed_xml(raw_xml: str | bytes, *, limit: int = 8) -> dict[str, Any]:
     root = ET.fromstring(raw_xml)
     kind = _local(root.tag)
     title = ""
@@ -88,8 +88,11 @@ def fetch_feed(url: str, *, limit: int = 8, timeout: float = 15.0) -> dict[str, 
     try:
         # Feeds often move, so redirects are followed, but every hop has to lead to a public address.
         with urllib.request.build_opener(*deadline_handlers(2 * timeout, public_only=True)).open(req, timeout=timeout) as resp:
-            raw = _read_bounded(resp, MAX_FEED_BYTES, 2 * timeout).decode(resp.headers.get_content_charset() or "utf-8", errors="replace")
-        parsed = parse_feed_xml(raw, limit=limit)
+            raw, charset = _read_bounded(resp, MAX_FEED_BYTES, 2 * timeout), resp.headers.get_content_charset()
+        try:  # without a charset in the header, the one in the first line of the XML counts
+            parsed = parse_feed_xml(raw.decode(charset, errors="replace") if charset else raw, limit=limit)
+        except (ET.ParseError, LookupError, ValueError):  # broken bytes, or a charset that nobody knows
+            parsed = parse_feed_xml(raw.decode("utf-8", errors="replace"), limit=limit)
         return {"ok": True, "url": url, **parsed}
     except Exception as exc:
         return {"ok": False, "url": url, "error": f"Feed error: {exc}", "items": []}
@@ -157,4 +160,6 @@ class FeedManager:
                 pub = f" [{it['published']}]" if it.get("published") else ""
                 lines.append(f"- **{it['title']}**{pub}\n  {it['link']}\n  {it['summary']}")
             sections.append("\n".join(lines))
+        if len(targets) > 8:
+            sections.append("Not read this time. Read them one by one with url: " + ", ".join(f["url"] for f in targets[8:]))
         return "\n\n".join(sections)

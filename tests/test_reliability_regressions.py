@@ -480,7 +480,8 @@ def test_save_retries_what_could_not_start_even_if_nothing_was_changed(home: Wor
     assert "unsloth" not in home.router._resolved_urls
 
 
-def test_federation_listener_follows_settings_changed_on_disk(home: World) -> None:
+def test_federation_listener_follows_settings_changed_on_disk(home: World, monkeypatch) -> None:
+    monkeypatch.setattr(Config, "_lookup_env_or_dotenv", lambda *args: "")  # not the operator's own token
     home.set_paused(True)
     home.start_daemon()
     with socket.socket() as one, socket.socket() as two:
@@ -1252,7 +1253,9 @@ def test_unexpected_error_after_a_saved_step_does_not_lose_the_letter(home: Worl
 def test_signal_is_free_again_if_the_first_reply_cannot_be_saved(home: World) -> None:
     home.config.mutate(lambda c: (setattr(c, "life_partner_mode", True), setattr(c, "morning_briefing_enabled", True)))
     home.proactive.trigger_briefing("primary", wake_now=True)
-    home.router.complete = lambda *a, **k: Reply(text="Good morning \ud83d")  # type: ignore[method-assign]  # half an emoji
+    home.router.complete = lambda *a, **k: Reply(text="Good morning")  # type: ignore[method-assign]
+    with home.store.tx() as c:
+        c.execute("CREATE TRIGGER disk_full BEFORE UPDATE OF steps ON episodes BEGIN SELECT RAISE(ABORT, 'no space'); END")
     assert not home.wake_being("primary", "pending")["ok"]
     assert home.store.query("SELECT episode_id, consumed_at FROM life_signals") == [{"episode_id": None, "consumed_at": None}]
 
@@ -1513,7 +1516,7 @@ def test_unusable_step_limit_does_not_leave_her_awake(home: World) -> None:
 def test_headless_home_survives_an_unexpected_error(home: World, monkeypatch) -> None:
     calls: list[str] = []
 
-    def step_once(self: World) -> list[dict[str, Any]]:
+    def step_once(self: World, **kwargs: Any) -> list[dict[str, Any]]:
         calls.append("heartbeat")
         if calls.count("heartbeat") == 1:
             raise RuntimeError("database is locked")

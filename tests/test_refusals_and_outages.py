@@ -129,6 +129,19 @@ def test_a_refused_picture_is_left_out_and_the_letter_is_answered(home, status):
     assert f"view_message_image(message_id={result['message_id']})" in first
 
 
+def test_pictures_are_not_copied_into_the_page_and_the_finished_waking(home):
+    def model(*args, messages, **kwargs):
+        running = home.being_overview("primary")
+        assert len(messages[0]["images"][0]["data_b64"]) > 2_000_000 and len(json.dumps(running["episodes"])) < 100_000
+        return answer(messages=messages)
+
+    home.router.complete_with_failover.side_effect = model
+    assert home.handle_creator_input("Look", wake_async=False, attachments=photo(home))["episode"]["ok"]
+    saved = home.store.query_one("SELECT messages FROM episodes")["messages"]
+    assert "Look" in saved and len(saved) < 100_000
+    assert home.conversation("primary")[0]["attachments"][0]["filename"] == "photo.jpg"
+
+
 def test_a_letter_too_long_for_the_model_is_cut_and_kept_in_the_room(home):
     def model(*args, messages, **kwargs):
         if sum(len(m.get("text") or m.get("content") or "") for m in messages) > 40_000:
@@ -278,6 +291,8 @@ def test_long_work_survives_a_provider_that_fails_at_every_second_request(home):
     asked = []
 
     def model(*args, messages, **kwargs):
+        if "Connection check" in messages[0]["text"]:
+            return Reply(text="OK"), MODEL
         asked.append(len(asked))
         if len(asked) % 2 == 0:
             raise BROKEN
@@ -491,3 +506,63 @@ def test_a_page_that_trickles_does_not_hold_the_home(home, slow_page, path, monk
     row = home.store.query_one("SELECT last_checked_at, last_state FROM monitors WHERE id=?", (monitor["id"],))
     assert row["last_checked_at"] and "Content check incomplete" in json.loads(row["last_state"])["error"]
     assert not home.store.query("SELECT id FROM life_signals")  # half a page does not prove that a text is missing
+
+
+def test_a_long_waking_does_not_hold_up_the_reminders_of_others(home, tmp_path):
+    from datetime import datetime, timedelta, timezone
+    start = datetime.now(timezone.utc) + timedelta(minutes=12)
+    calendar = tmp_path / "me.ics"
+    home.config.connectors_enabled, home.config.calendar_ics_paths = True, [str(calendar)]
+    calendar.write_text("BEGIN:VCALENDAR\nEND:VCALENDAR\n")
+    nora = create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")["id"]
+    home.monitors.add_monitor(being_id="primary", kind="calendar", name="Calendar")
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET state=?, next_wake_at='2099-01-01T00:00:00+00:00', wake_requested_at=NULL", (json.dumps({"birth_done": True}),))
+        c.execute("UPDATE beings SET next_wake_at='2001-01-01T00:00:00+00:00' WHERE id=?", (nora,))
+    working, told, order = threading.Event(), threading.Event(), []
+
+    def model(*args, system, messages, **kwargs):
+        order.append("Nora" if "Nora" in system.split("# Your Self (")[1][:200] else "Mica")
+        if order[-1] == "Nora":
+            working.set()
+            assert told.wait(15)  # she is still thinking when the meeting comes near
+        elif "Dentist" in messages[0]["text"]:
+            order.append("told")
+        return tool("sleep", summary="Done", wake_in_hours=8)
+
+    home.router.complete_with_failover.side_effect = model
+    home.start_background(interval=0.05)
+    assert working.wait(10)
+    calendar.write_text(f"BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:1\nSUMMARY:Dentist\nDTSTART:{start:%Y%m%dT%H%M%SZ}\nEND:VEVENT\nEND:VCALENDAR\n")
+    with home.store.tx() as c:
+        c.execute("UPDATE monitors SET last_checked_at=NULL")
+    for _ in range(200):
+        if home.store.query("SELECT 1 FROM life_signals WHERE category='meeting_prep' AND severity='urgent'"):
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail("the calendar was not read while Nora was awake")
+    assert home._waker.is_alive()
+    told.set()
+    for _ in range(200):
+        if "told" in order:
+            break
+        time.sleep(0.05)
+    assert order == ["Nora", "Mica", "told"]
+
+
+def test_a_home_that_stops_waits_for_a_waking_that_is_about_to_end(home):
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET state=?, next_wake_at='2001-01-01T00:00:00+00:00'", (json.dumps({"birth_done": True}),))
+    thinking = threading.Event()
+
+    def model(*args, **kwargs):
+        thinking.set()
+        time.sleep(0.4)
+        return tool("sleep", summary="Done", wake_in_hours=8)
+
+    home.router.complete_with_failover.side_effect = model
+    home.start_background(interval=0.05)
+    assert thinking.wait(10)
+    home.stop_background()
+    assert not home._waker.is_alive() and home.store.query_one("SELECT status FROM episodes")["status"] == "done"

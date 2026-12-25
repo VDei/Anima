@@ -56,10 +56,13 @@ _CRED_KEY_NAMES = frozenset({
     "id_token", "auth", "auth_token", "password", "passwd", "pwd", "secret",
     "client_secret", "session", "session_id", "csrf", "csrf_token", "sig", "signature",
 })
-_BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]+=*")
+_BEARER_RE = re.compile(  # but no ordinary word, as in "bearer authentication"
+    r"(?i)\bbearer\s+(?:(?=[A-Za-z._~+/-]*\d)[A-Za-z0-9._~+/-]{8,}|[A-Za-z0-9._~+/-]{24,})=*")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b")
 _KNOWN_KEY_RE = re.compile(
-    r"\b(?:tvly-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,})\b"
+    r"\b(?:tvly-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[abeoprs]-[A-Za-z0-9-]{10,}"
+    r"|ntn_[A-Za-z0-9]{20,}|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|\d{8,12}:AA[A-Za-z0-9_-]{30,})\b"
 )
 _KV_SECRET_RE = re.compile(
     r"(?i)(\b(?:password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|"
@@ -69,7 +72,46 @@ _KV_SECRET_RE = re.compile(
 _OPAQUE_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]{40})(?=[a-z0-9_-]*[A-Z])(?=[A-Z0-9_-]*[a-z])(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]+"
 )
-_UNTRUSTED_TAG_RE = re.compile(r"<\s*(/?)\s*untrusted_web_content\b", re.IGNORECASE)
+_UNTRUSTED_TAG_RE = re.compile(r"<([\s/]*)untrusted_web_content\b", re.IGNORECASE)
+_HIDDEN_MARKUP_RE = re.compile(r"<!--|-->|</?(?:script|style)\b", re.IGNORECASE)
+_LINE_END_RE = re.compile(r"<(?=(?:br|/p|/div|/tr|/li|/h[1-6])\b)", re.IGNORECASE)
+
+
+def decode_text(raw: bytes, charset: str | None) -> str:
+    """Text of a page or a letter. Whoever has sent it can name any charset, also one that does not exist."""
+    try:
+        text = raw.decode(charset or "utf-8", errors="replace")
+    except (LookupError, ValueError):
+        text = raw.decode("utf-8", errors="replace")
+    return text.encode("utf-8", errors="replace").decode("utf-8")  # half an emoji, possible in utf-7, cannot be saved
+
+
+def strip_tags(markup: str) -> str:
+    """Put a space in place of every tag. `<[^>]+>` would do the same, but takes hours for a text full of `<`."""
+    out, at, look = [], 0, 0
+    while (start := markup.find("<", look)) >= 0 and (end := markup.find(">", start)) >= 0:
+        if end == start + 1:  # "<>" is no tag
+            look = end
+            continue
+        out.append(markup[at:start])
+        at = look = end + 1
+    return " ".join([*out, markup[at:]])
+
+
+def visible_text(markup: str) -> str:
+    """The lines that a reader of the page sees, without style sheets, scripts and comments."""
+    out, at, hidden = [], 0, ""
+    for m in _HIDDEN_MARKUP_RE.finditer(markup):
+        token = m.group().lower()
+        if hidden and token == hidden:
+            hidden, at = "", m.end() if token == "-->" else m.start()
+        elif not hidden and token in ("<!--", "<script", "<style"):
+            out.append(markup[at:m.start()])
+            hidden = "-->" if token == "<!--" else "</" + token[1:]
+    if not hidden:
+        out.append(markup[at:])
+    text = html.unescape(strip_tags(_LINE_END_RE.sub("\n<", " ".join(out))))
+    return "\n".join(line for line in (" ".join(part.split()) for part in text.splitlines()) if line)
 
 
 def redact_all_secrets(text: str, secret: str = "") -> str:
@@ -83,8 +125,8 @@ def redact_all_secrets(text: str, secret: str = "") -> str:
     out = _JWT_RE.sub("[REDACTED_JWT]", out)
     out = _KNOWN_KEY_RE.sub("[REDACTED_KEY]", out)
     out = _KV_SECRET_RE.sub(lambda m: f"{m.group(1)}[REDACTED]", out)
-    out = _OPAQUE_TOKEN_RE.sub("[REDACTED_TOKEN]", out)
-    return out
+    # As a part of an address it leads to a document or an article, and she needs it to open them.
+    return _OPAQUE_TOKEN_RE.sub(lambda m: m.group() if m.string[m.start() - 1:m.start()] == "/" else "[REDACTED_TOKEN]", out)
 
 
 def redact_known_secrets(text: str) -> str:
@@ -150,7 +192,7 @@ def scrub_url_credentials(url: str, secret: str = "") -> str:
 
 def wrap_untrusted_web(tool_name: str, body: str, *, source_url: str = "", secret: str = "") -> str:
     """Wrap untrusted web output in explicit markers (defense-in-depth, not a complete prompt-injection barrier)."""
-    safe_body = _UNTRUSTED_TAG_RE.sub(lambda m: f"&lt;{m.group(1)}untrusted_web_content", redact_all_secrets(body, secret))
+    safe_body = _UNTRUSTED_TAG_RE.sub(lambda m: f"&lt;{'/' * ('/' in m.group(1))}untrusted_web_content", redact_all_secrets(body, secret))
     safe_src = scrub_url_credentials(source_url, secret).replace('"', "'") if source_url else ""
     attr = f' tool="{tool_name}"' + (f' source="{safe_src[:300]}"' if safe_src else "")
     return f"{UNTRUSTED_WEB_BANNER}\n<untrusted_web_content{attr}>\n{safe_body}\n</untrusted_web_content>"
@@ -163,7 +205,12 @@ def _read_bounded(resp: Any, max_bytes: int, timeout: float) -> bytes:
     while True:
         if time.monotonic() > deadline:
             raise TimeoutError("Response exceeded wall-clock timeout")
-        chunk = resp.read1(min(MAX_READ_CHUNK, max_bytes + 1 - len(buf)))  # read(n) would wait for all n bytes
+        try:
+            chunk = resp.read1(min(MAX_READ_CHUNK, max_bytes + 1 - len(buf)))  # read(n) would wait for all n bytes
+        except (OSError, ValueError):
+            if time.monotonic() < getattr(resp, "hangs_up_at", float("inf")):
+                raise
+            chunk = b""
         if not chunk and time.monotonic() >= getattr(resp, "hangs_up_at", float("inf")):
             raise TimeoutError("Response exceeded wall-clock timeout")  # we have hung up, which looks like the end of the page
         if not chunk:
@@ -400,17 +447,19 @@ def proxy_handlers(url: str) -> list[urllib.request.BaseHandler]:
     return [] if public else [urllib.request.ProxyHandler({})]
 
 
-def plain_http_to_internet(url: str) -> bool:
-    """Would this URL send readable text over the internet? An unknown name counts as one, unless its form says that it is local."""
+def plain_http_refusal(url: str, what: str) -> str:
+    """Why `what` must not be sent to this URL in readable text, or nothing if it stays in the own network."""
     parts = urllib.parse.urlsplit(url)
     host = (parts.hostname or "").rstrip(".")
     if parts.scheme != "http" or "." not in host and ":" not in host or host.endswith((*_LOCAL_SUFFIXES, ".ts.net")):
-        return False
+        return ""
     try:  # routers give out names like nas.fritz.box, so a dot says little
         found = [ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(host, None)]
     except OSError:
-        return True
-    return not all(any((getattr(ip, "ipv4_mapped", None) or ip) in net for net in _LOCAL_NETS) for ip in found)
+        return f"The name {host} is unknown at the moment. {what} can go over plain http only to a device in your own network."
+    if all(any((getattr(ip, "ipv4_mapped", None) or ip) in net for net in _LOCAL_NETS) for ip in found):
+        return ""
+    return f"Plain http would show {what[0].lower()}{what[1:]} to anyone on the way. Use https://, or the Tailscale or local IP address."
 
 
 class _HTMLTextExtractor(HTMLParser):
@@ -535,9 +584,9 @@ def read_webpage(
         with opener.open(req, timeout=timeout) as resp:
             ctype = (resp.headers.get("Content-Type") or "").lower()
             raw = _read_bounded(resp, MAX_PAGE_BYTES, timeout)
-            charset = resp.headers.get_content_charset() or "utf-8"
+            charset = resp.headers.get_content_charset()
             final_url = scrub_url_credentials(resp.geturl(), tavily_api_key)
-        decoded = raw.decode(charset, errors="replace")
+        decoded = decode_text(raw, charset)
         if "html" in ctype or "<html" in decoded[:500].lower():
             parser = _HTMLTextExtractor()
             parser.feed(decoded)

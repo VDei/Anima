@@ -33,6 +33,7 @@ from ..tools.connectors import (
     PARTIAL_CALENDAR,
     RDATE_GROUP_GAP,
     STALE_REVISION,
+    TEXT_ONLY_COMMAND,
     _is_public_url,
     _revision_key,
     detect_calendar_conflicts,
@@ -40,7 +41,7 @@ from ..tools.connectors import (
     upcoming_meeting_prep,
     wrap_untrusted_external,
 )
-from ..tools.web import NotPublicError, _NoRedirectHandler, _read_bounded, deadline_handlers, proxy_handlers
+from ..tools.web import NotPublicError, _NoRedirectHandler, _read_bounded, deadline_handlers, decode_text, proxy_handlers
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
 log = logging.getLogger("anima.monitors")
 
 PAGE_SECONDS = 15.0  # for a page as a whole; the heartbeat waits for it
+MAX_WATCHED_BYTES = 5_000_000  # shop pages are large
 VALID_MONITOR_KINDS = ("http", "calendar", "email_triage", "system_metric")
 
 
@@ -619,9 +621,9 @@ class MonitorEngine:
                     # The cooldown can expire while a resident is still asleep.
                     # Keep one pending reminder for a given occurrence and priority.
                     "SELECT id FROM life_signals WHERE being_id = ? AND dedup_key = ? "
-                    "AND (created_at >= ? OR (? AND (consumed_at IS NULL OR consumed_at >= ?))) LIMIT 1",
+                    "AND (created_at >= ? OR (? AND (consumed_at IS NULL OR consumed_at >= ?)) OR (? AND episode_id IS NOT NULL)) LIMIT 1",
                     (being_id, dedup_key[:160], cutoff, category in ("meeting_prep", "calendar_conflict", "life_checkin"),
-                     cutoff),
+                     cutoff, category in ("meeting_prep", "calendar_conflict")),  # its key changes with the meeting
                 )
                 if dup:
                     return {"created": False, "deduped": True, "id": int(dup["id"]), "woke_being": False}
@@ -960,6 +962,24 @@ class MonitorEngine:
                 self.store.after_commit(lambda: self.world.publish("home_status", {}))
             return removed is not None
 
+    @staticmethod
+    def problem(monitor: dict[str, Any]) -> str:
+        """Why its last look has told it nothing, or not all."""
+        state = monitor["last_state"]
+        warnings = state.get("warnings") or (state.get("last_poll") or {}).get("warnings") or []
+        return "" if state.get("down") else str(state.get("last_error") or state.get("error") or "; ".join(warnings))[:200]
+
+    def watch_first_calendar(self) -> bool:
+        """Once: a home that gets a calendar reminds of its meetings and reports conflicts without being asked."""
+        with self.store.tx():
+            if not self.world.connectors.calendar_source_ids() or self.store.kv_get("calendar_watched"):
+                return False
+            self.store.kv_set("calendar_watched", True)
+            if self.store.query_one("SELECT 1 FROM monitors WHERE kind = 'calendar' LIMIT 1"):
+                return False
+            self.add_monitor(being_id="primary", name="Calendar", kind="calendar")
+            return True
+
     def _decode_monitor(self, row: dict[str, Any]) -> dict[str, Any]:
         out = dict(row)
         for field in ("config", "last_state"):
@@ -968,6 +988,7 @@ class MonitorEngine:
             except Exception:
                 out[field] = {}
         out["enabled"] = bool(out.get("enabled"))
+        out["problem"] = self.problem(out)
         return out
 
     # ---- Execution ----
@@ -1024,6 +1045,8 @@ class MonitorEngine:
                 emitted, new_state = self._check_http(bid, monitor["name"], cfg, prev_state, cooldown, still_current)
             elif kind == "calendar":
                 emitted, new_state = self._check_calendar(bid, cfg, cooldown, now_dt, still_current)
+                if any("unavailable" in w for w in new_state.get("warnings", ())):
+                    new_state["failed_reads"] = prev_state.get("failed_reads", 0) + 1
             elif kind == "email_triage":
                 if self.world.config.email_triage_enabled:
                     res = self.world.email_channel.poll_once(being_id=bid, wake_async=False, defer_wake=True)
@@ -1036,6 +1059,7 @@ class MonitorEngine:
             log.warning("Monitor #%s (%s) check error: %s", mid, monitor["name"], exc)
             new_state["last_error"] = str(exc)[:240]
             if kind == "calendar":
+                new_state["failed_reads"] = prev_state.get("failed_reads", 0) + 1
                 new_state["calendar_sources"] = self.world.connectors.calendar_source_ids()
 
         last_alert = now if any(s.get("created") for s in emitted) else None
@@ -1077,10 +1101,18 @@ class MonitorEngine:
             mon = self._decode_monitor(raw)
             last_dt = _parse_iso(mon.get("last_checked_at"))
             interval = timedelta(minutes=max(1, int(mon.get("interval_minutes") or 15)))
+            if mon["kind"] == "calendar":
+                try:  # at least one look has to fall into the time in which a meeting wakes her
+                    _, prep, urgent = _calendar_windows(mon["config"], saved=True)
+                    interval = min(interval, timedelta(minutes=min(prep, urgent) or 1440))
+                except ValueError:
+                    pass
+            if failed := mon["last_state"].get("failed_reads"):  # a meeting may begin before the next regular look
+                interval = min(interval, timedelta(minutes=2 ** min(10, failed - 1)))
             if mon["kind"] == "calendar" and self.world.config.connectors_enabled:
                 if mon["last_state"].get("calendar_sources") != self.world.connectors.calendar_source_ids():
                     last_dt = None
-            if last_dt is not None and (now_dt - last_dt) < interval:
+            if last_dt is not None and timedelta(0) <= now_dt - last_dt < interval:  # a clock that ran ahead may have been set right
                 continue
             results.append(self.run_monitor(mon, now_utc=now_dt))
         return results
@@ -1119,7 +1151,8 @@ class MonitorEngine:
             if status != expected or not (track_change or must_contain):
                 return ""
             try:
-                text = _read_bounded(resp, 250_000, timeout=PAGE_SECONDS).decode("utf-8", errors="replace")
+                headers = getattr(resp, "headers", None)
+                text = decode_text(_read_bounded(resp, MAX_WATCHED_BYTES, timeout=PAGE_SECONDS), headers.get_content_charset() if headers else None)
                 if time.monotonic() - asked >= PAGE_SECONDS:  # we have hung up, which looks like the end of the page
                     raise TimeoutError(f"the page took longer than {PAGE_SECONDS:.0f} seconds")
                 return text
@@ -1705,6 +1738,8 @@ class MonitorEngine:
                 # Reconcile and publish one scan together. Another monitor can
                 # cover the same event with a different threshold.
                 emitted = self._calendar_signals(being_id, conflicts, upcoming, urgent_prep_mins, cooldown, still_current)
+            if any(event.get("source") == "cli" and not event.get("uid") for event in events):
+                warnings.append(TEXT_ONLY_COMMAND)
             return emitted, {
                 "events_seen": len(events), "conflicts": len(conflicts), "upcoming": configured_count,
                 "calendar_sources": self.world.connectors.calendar_source_ids(),

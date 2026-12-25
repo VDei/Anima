@@ -475,7 +475,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "mcp",
         "description": (
-            "Connect to and invoke ANY external or self-built Model Context Protocol (MCP) server (stdio or HTTP — e.g. GitHub, Notion, Linear, Slack, Google Calendar, or custom MCP servers you write in room/). "
+            "Connect to and invoke ANY external or self-built Model Context Protocol (MCP) server (stdio or HTTP — e.g. GitHub, Notion, Linear, Slack, Google Calendar, or custom MCP servers you write in room/, which needs Server Mode). "
             "Use action='propose' to request creator approval for registering a new MCP server; once approved, use 'tools' and 'call'. "
             "Every call is a session of its own, so a server does not remember an open page or a login from the call before."
         ),
@@ -490,7 +490,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "command": {"type": "string", "description": "Executable for stdio transport, e.g. 'npx' or 'python3' (for propose)."},
                 "args": {"type": "array", "items": {"type": "string"}, "description": "Command arguments list for stdio (for propose)."},
                 "url": {"type": "string", "description": "HTTP endpoint URL for http transport (for propose)."},
-                "env_keys": {"type": "array", "items": {"type": "string"}, "description": "Env var names to forward, e.g. ['GITHUB_PERSONAL_ACCESS_TOKEN'] (for propose)."},
+                "env_keys": {"type": "array", "items": {"type": "string"}, "description": "Env var names to forward, e.g. ['GITHUB_PERSONAL_ACCESS_TOKEN'] (for propose). Over http a single one, sent as the Bearer token."},
+                "headers": {"type": "object", "description": "For http: header names, each with the env var that holds its value, e.g. {'X-Api-Key': 'NOTES_KEY'} (for propose)."},
                 "allow_private": {"type": "boolean", "description": "Set true only if proposing a local/Tailscale HTTP MCP server (requires creator approval)."},
                 "reason": {"type": "string", "description": "Why you want to connect this MCP server (for propose)."},
             },
@@ -647,8 +648,11 @@ def _room_paths(ctx: ToolContext, args: Any) -> Any:
     room = BeingRoom(ctx.rooms_dir, ctx.being_id).root.resolve()
 
     def absolute(arg: Any) -> Any:
-        path = (room / str(arg)).resolve() if str(arg) and len(str(arg)) < 300 and "\x00" not in str(arg) else room
-        return str(path) if room in path.parents and os.path.isfile(path) else arg  # `is_file` fails for a long text
+        for name in (str(arg), str(arg).removeprefix("room/")):  # the folder has this name in every text that she reads
+            path = (room / name).resolve() if name and len(name) < 300 and "\x00" not in name else room
+            if room in path.parents and os.path.isfile(path):  # `is_file` fails for a long text
+                return str(path)
+        return arg
 
     return [absolute(arg) for arg in args]
 
@@ -700,9 +704,11 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             now = utc_now()
             with ctx.store.tx() as c:
                 cur = c.execute(
-                    "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, episode_id, created_at, want_voice, attachments) "
-                    "VALUES ('being', ?, 'creator', 'creator', ?, 'web', ?, ?, ?, ?)",
-                    (ctx.being_id, text, ctx.episode_id, now, want_voice, json.dumps(out_attachments, ensure_ascii=False)),
+                    "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, episode_id, created_at, want_voice, attachments, delivered_telegram) "
+                    "VALUES ('being', ?, 'creator', 'creator', ?, 'web', ?, ?, ?, ?, ?)",
+                    (ctx.being_id, text, ctx.episode_id, now, want_voice, json.dumps(out_attachments, ensure_ascii=False),
+                     # without a chat it is read on the page, and not kept for a bot that comes later
+                     0 if ctx.config.get_telegram_token() and ctx.config.telegram_chat_id else -1),
                 )
                 msg_id = int(cur.lastrowid)
             ctx.messaged_creator = True
@@ -897,7 +903,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             session_id = f"{socket.gethostname()}:{ctx.being_id}"
             res = bm.execute(session_id, act, args)
             if not res.get("ok"):
-                return f"Browser error: {res.get('error')}"
+                return "Browser error: " + wrap_untrusted_external("browser:error", str(res.get("error")))
             if res.get("image") and isinstance(res["image"], dict):
                 if ctx.pending_images is None:
                     ctx.pending_images = []
@@ -905,7 +911,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     "mime_type": str(res["image"].get("mime_type") or "image/jpeg"),
                     "data_b64": str(res["image"].get("data_b64") or ""),
                 })
-            return str(res.get("summary") or "Done.")
+            return wrap_untrusted_external(f"browser:{act}", str(res.get("summary") or "Done."))
 
         if name == "feeds":
             if not ctx.config.web_enabled:
@@ -916,16 +922,16 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 rows = fm.list_feeds(ctx.being_id)
                 if not rows:
                     return "No RSS/Atom feeds subscribed yet."
-                return "\n".join(f"- [{r['id']}] {r['title']}: {r['url']}" for r in rows)
+                return wrap_untrusted_external("feeds:list", "\n".join(f"- [{r['id']}] {r['title']}: {r['url']}" for r in rows))
             if act == "subscribe":
                 res = fm.subscribe(ctx.being_id, str(args.get("url") or ""), title=str(args.get("title") or ""))
                 if not res.get("ok"):
                     return f"Subscribe failed: {res.get('error')}"
-                return f"Subscribed to '{res['title']}' ({res['url']})."
+                return f"Subscribed to {res['url']} with this title:\n" + wrap_untrusted_external("feeds:title", res["title"])
             if act == "unsubscribe":
                 return fm.unsubscribe(ctx.being_id, str(args.get("url") or args.get("title") or ""))
             if act == "read":
-                return fm.read_feeds(ctx.being_id, url=str(args.get("url") or ""))
+                return wrap_untrusted_external("feeds:read", fm.read_feeds(ctx.being_id, url=str(args.get("url") or "")))
             return f"Unknown feeds action '{act}'."
 
         if name == "computer_use":
@@ -1209,7 +1215,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             )
             ctx.store.log_event("server_shell", {"command": str(args.get("command") or "")[:300], "ok": res.get("ok")}, being_id=ctx.being_id)
             if not res.get("ok") and res.get("error"):
-                return f"Shell refused/error: {res['error']}"
+                so_far = "".join(f"\n{part.upper()} so far:\n{res[part]}" for part in ("stdout", "stderr") if res.get(part))
+                return f"Shell refused/error: {res['error']}{so_far}"
             out_parts = [f"exit={res.get('returncode')} (cwd: {res.get('cwd')})"]
             if res.get("stdout"):
                 out_parts.append("STDOUT:\n" + res["stdout"])
@@ -1327,10 +1334,12 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
         if name == "connectors":
             if ctx.connectors is None:
                 return "Connectors are not initialized."
+            if not ctx.config.connectors_enabled:
+                return "Connectors are currently disabled by your creator."
             act = str(args.get("action") or "status").strip().lower()
             if act == "status":
                 return json.dumps(ctx.connectors.status(), ensure_ascii=False, indent=2)
-            from .connectors import connector_page
+            from .connectors import NO_CALENDAR, connector_page
             try:
                 offset = max(0, int(args.get("offset") or 0))
             except (TypeError, ValueError, OverflowError):
@@ -1362,14 +1371,11 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     hours_ahead=hours, hours_behind=0, today=act == "calendar_today", offset=offset,
                     conflicts_only=act == "calendar_conflicts",
                 )
-                if act == "calendar_conflicts":
-                    if not cal["conflicts"] and not cal.get("warnings"):
-                        return "No overlapping calendar conflicts detected."
-                    return cal["notice"] + "\n" + cal["untrusted_text"]
-                return cal["notice"] + "\n" + cal["untrusted_text"]
+                if act == "calendar_conflicts" and not cal["conflicts"] and not cal.get("warnings"):
+                    return "No overlapping calendar conflicts detected."
+                advice = "\nYou can propose one with connectors(action='propose_source')." if NO_CALENDAR in cal["warnings"] else ""
+                return cal["notice"] + "\n" + cal["untrusted_text"] + advice
             if act in ("email_inbox", "email_bills"):
-                if not getattr(ctx.config, "connectors_enabled", False):
-                    return "Read-only connectors are disabled by your creator."
                 # A triage monitor delegates alerts, not raw mailbox access.
                 if ctx.being_id != "primary":
                     return "The creator inbox is private to the primary resident."
@@ -1495,6 +1501,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     args=_room_paths(ctx, args.get("args")),
                     url=str(args.get("url") or ""),
                     env_keys=args.get("env_keys"),
+                    headers=args.get("headers"),
                     allow_private=_parse_bool(args.get("allow_private"), default=False),
                 )
                 reason = str(args.get("reason") or f"Connect MCP server '{spec['name']}'").strip()[:300]
@@ -1521,6 +1528,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     return "No background monitors configured."
                 return "\n".join(
                     f"- #{m['id']} [{m['kind']}] **{m['name']}** ({'on' if m['enabled'] else 'off'}, every {m['interval_minutes']}m, last: {m.get('last_checked_at') or 'never'})"
+                    + (f" — last look incomplete: {problem}" if (problem := m["problem"]) else "")
                     for m in mons
                 )
             if act == "add":
@@ -1582,7 +1590,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     goal=str(args.get("goal") or ""),
                     mode=str(args.get("mode") or "research"),
                     parent_episode_id=ctx.episode_id,
-                    notify_when_done=_parse_bool(args.get("notify_when_done"), default=False),
+                    # Without a daemon the report is the answer to this very call, and must not wake her again.
+                    notify_when_done=ctx.subagents.world.daemon_running and _parse_bool(args.get("notify_when_done"), default=False),
                     # Short-lived CLI commands close their World after the wake.
                     run_async=ctx.subagents.world.daemon_running,
                 )
@@ -1610,6 +1619,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if not item:
                 return "Approval not found."
             payload = item["payload"]
+            if payload.get("replaces"):
+                payload["replaces"] = True  # the creator's own command may contain a password
             if item["action_type"] == "send_email":
                 payload = {key: payload[key] for key in ("from", "to", "subject", "body") if key in payload}
             raw = json.dumps(payload, ensure_ascii=False)

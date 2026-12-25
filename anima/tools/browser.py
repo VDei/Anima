@@ -29,7 +29,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-from .web import _is_public_url, proxy_handlers
+from .web import _LOCAL_SUFFIXES, _REBINDING_SUFFIXES, _is_public_url, proxy_handlers
 
 log = logging.getLogger("anima.browser")
 
@@ -82,26 +82,29 @@ def playwright_available() -> bool:
         return False
 
 
-def _is_private_host_fast(url: str) -> bool:
-    """Quick check used inside Playwright route interception to block SSRF to loopback/private/Tailnet."""
+# Chromium itself opens none of these. A redirect is not shown to the check of the single requests.
+_CLOSED_TO_PAGES = ("localhost", *(f"*{name}" for name in (*_LOCAL_SUFFIXES, *_REBINDING_SUFFIXES, ".ts.net")), "0.*", "10.*", "100.*", "127.*",
+                    "169.254.*", *(f"172.{n}.*" for n in range(16, 32)), "192.168.*", "*:*")
+
+
+def _leads_inside(url: str, *, look_up: bool = False) -> str:
+    """Why a page must not lead to this address, or nothing. The home, too, has a page on this computer."""
     try:
-        parsed = urllib.parse.urlparse(url)
-    except Exception:
-        return True
-    if parsed.scheme in ("data", "blob", "about"):
-        return False
-    if parsed.scheme not in ("http", "https"):
-        return True
-    host = (parsed.hostname or "").strip().lower()
-    if not host or host in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or host.endswith(".local"):
-        return True
-    if host.startswith(("100.", "192.168.", "10.", "169.254.")):
-        return True
-    try:
-        ip = ipaddress.ip_address(host)
-        return bool(ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast)
+        parts = urllib.parse.urlsplit(url)
+        host = (parts.hostname or "").rstrip(".")
     except ValueError:
-        return False
+        return "Malformed URL."
+    if parts.scheme in ("data", "blob", "about", "chrome-error"):
+        return ""
+    if host.endswith(".ts.net") or host.startswith("100."):
+        return "Tailscale addresses cannot be opened."
+    ok, reason = _is_public_url(f"{parts.scheme}://{parts.netloc}/", resolve_dns=look_up)
+    return "" if ok else reason
+
+
+def _is_private_host_fast(url: str) -> bool:
+    """For every request that a page makes, so names are not looked up."""
+    return bool(_leads_inside(url))
 
 
 def _tcp_reachable(url: str, timeout: float = 1.5) -> bool:
@@ -218,7 +221,8 @@ class LocalPlaywrightController:
                 pw = pw_cm.__enter__()
                 browser = pw.chromium.launch(
                     headless=True,
-                    args=["--disable-dev-shm-usage", "--no-sandbox"],
+                    args=["--disable-dev-shm-usage", "--no-sandbox",
+                          "--host-resolver-rules=" + ",".join(f"MAP {name} ~NOTFOUND" for name in _CLOSED_TO_PAGES)],
                 )
             if sid in sessions:
                 ctx, page, _ = sessions[sid]
@@ -246,7 +250,13 @@ class LocalPlaywrightController:
             sessions[sid] = (ctx, page, time.monotonic())
             return page
 
+        def _stay_outside(page: Any) -> None:
+            reason = _leads_inside(page.url, look_up=True)
+            if reason:
+                raise PermissionError(f"the page has led to an address that is not public. {reason} Open another one.")
+
         def _inspect(page: Any) -> dict[str, Any]:
+            _stay_outside(page)
             snap = page.evaluate(_DOM_INSPECT_JS)
             return {
                 "ok": True,
@@ -323,6 +333,7 @@ class LocalPlaywrightController:
                         reply_q.put({"ok": False, "error": "No page is open yet. Call browser(action='open', url='https://...') first."})
                         continue
                     page = _ensure_page(sid)
+                    _stay_outside(page)  # a link or a script may have led on
 
                     if act == "snapshot":
                         reply_q.put(_inspect(page))

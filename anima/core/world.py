@@ -10,7 +10,7 @@ import queue
 import sqlite3
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
@@ -132,13 +132,17 @@ class World:
         self._subscribers: list[queue.Queue[dict[str, Any]]] = []
         self._sub_lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._clock = time.time(), time.monotonic()  # at the end of the last heartbeat
+        self._network_from = 0.0  # monotonic time from which the network is probably there, see _look_at_the_clock()
         self._bg_thread: threading.Thread | None = None
+        self._waker: threading.Thread | None = None  # wakes those who are due, beside the heartbeat
         self._unsettled: dict[str, tuple[str, str]] = {}  # being_id -> (failed at, wake again at), see _rest()
         self._resting: dict[str, float] = {}  # being_id -> monotonic time until which the heartbeat lets her be
         self._federation_settings: tuple[Any, ...] = ()  # what the listener was started with
         self._federation_retry = 0.0
         self.monitors.upgrade_calendar_subscriptions()
         self._keep_shared_models()
+        self._leave_letters_on_the_page()
 
     def close(self) -> None:
         self.stop_background()
@@ -194,6 +198,16 @@ class World:
                 "explore whatever genuinely interests you, and decide how we talk together."
             ),
         )
+
+    def _leave_letters_on_the_page(self) -> None:
+        """Earlier builds kept every letter for a bot. One that is connected later would send them all at once."""
+        if self.store.kv_get("upgrade:telegram_letters"):
+            return
+        with self.store.tx() as c:
+            if not (self.config.get_telegram_token() and self.config.telegram_chat_id):
+                c.execute("UPDATE messages SET delivered_telegram = -1 "
+                          "WHERE sender_type = 'being' AND recipient_type = 'creator' AND delivered_telegram = 0")
+            self.store.kv_set("upgrade:telegram_letters", True)
 
     def _keep_shared_models(self) -> None:
         """Once after an upgrade: give residents the background and backup model that they used to share.
@@ -558,7 +572,8 @@ class World:
                 mons = self.monitors.list_monitors(bid)
                 if not mons:
                     return {"ok": True, "command": "/monitors", "reply": "No background monitors configured."}
-                lines = [f"- #{m['id']} [{m['kind']}] {m['name']} ({'on' if m['enabled'] else 'off'}, every {m['interval_minutes']}m)" for m in mons]
+                lines = [f"- #{m['id']} [{m['kind']}] {m['name']} ({'on' if m['enabled'] else 'off'}, every {m['interval_minutes']}m)"
+                         + (f" - last look incomplete: {m['problem']}" if m["problem"] else "") for m in mons]
                 return {"ok": True, "command": "/monitors", "reply": "Monitors:\n" + "\n".join(lines)}
 
             if cmd == "/tasks":
@@ -1034,6 +1049,8 @@ class World:
         for ep in episodes:
             try:
                 ep["messages"] = json.loads(ep["messages"] or "[]")
+                for turn in ep["messages"]:
+                    turn.pop("images", None)  # megabytes that the journal does not show, at every refresh of the page
             except Exception:
                 ep["messages"] = []
         id_hist = self.store.query(
@@ -1134,8 +1151,8 @@ class World:
 
     # ---- Background heartbeat loop ----
 
-    def step_once(self) -> list[dict[str, Any]]:
-        """Run sleep-active monitors/email/proactive checks and wake any due beings."""
+    def step_once(self, *, wake: bool = True) -> list[dict[str, Any]]:
+        """Run sleep-active monitors/email/proactive checks and wake any due beings, unless `wake` leaves that to `pulse`."""
         recover_model_default(self.store, self.config)
         self.config.refresh()
         self.monitors.dismiss_disabled_prompts()
@@ -1169,27 +1186,8 @@ class World:
         except Exception as exc:
             log.warning("Proactive engine tick failed: %s", exc)
 
-        now = utc_now()
-        due = self.store.query(
-            "SELECT id FROM beings "
-            "WHERE status IN ('awake','dreaming') OR (status = 'sleeping' AND ("
-            "  wake_requested_at IS NOT NULL "
-            "  OR (next_wake_at IS NOT NULL AND next_wake_at <= ?)"
-            ")) ORDER BY CASE WHEN wake_requested_at IS NOT NULL THEN 0 ELSE 1 END, next_wake_at ASC",
-            (now,),
-        )
-        due = [row for row in due if self._resting.get(row["id"], 0) <= time.monotonic()]
         results: list[dict[str, Any]] = []
-        for row in due:
-            if self.is_paused():
-                break
-            result = self.wake_being(row["id"], "pending")
-            if not result.get("skipped"):
-                results.append(result)
-            if row["id"] in self._unsettled and not result.get("skipped"):  # avoid another 15 s database wait
-                return results
-
-        if self.is_paused():
+        if wake and not self._wake_due(results) or self.is_paused():
             return results
 
         # Tick adopted animals (Jev System One API or local fallback rules)
@@ -1259,11 +1257,47 @@ class World:
         month = datetime.now(timezone.utc).strftime("%Y-%m")
         if self.config.lora_auto_monthly and self.config.lora_base_model and self.store.kv_get("last_auto_lora_month") != month:
             self.store.kv_set("last_auto_lora_month", month)
-            try:
-                self.train_lora("primary")
-            except Exception as exc:
-                log.warning("Monthly auto LoRA training skipped: %s", exc)
+
+            def train() -> None:
+                try:
+                    self.train_lora("primary")
+                except Exception as exc:
+                    log.warning("Monthly auto LoRA training skipped: %s", exc)
+            if wake:
+                train()
+            else:
+                threading.Thread(target=train, name="anima-lora", daemon=True).start()
         return results
+
+    def _due(self) -> list[str]:
+        """Everybody whose waking is due, first those who were asked for."""
+        rows = self.store.query(
+            "SELECT id FROM beings "
+            "WHERE status IN ('awake','dreaming') OR (status = 'sleeping' AND ("
+            "  wake_requested_at IS NOT NULL "
+            "  OR next_wake_at <= ? OR next_wake_at > ?"  # nobody sleeps that long: the clock has been wrong
+            ")) ORDER BY CASE WHEN wake_requested_at IS NOT NULL THEN 0 ELSE 1 END, next_wake_at ASC",
+            (utc_now(), (datetime.now(timezone.utc) + timedelta(hours=max(73, self.config.default_sleep_hours + 1))).isoformat(timespec="seconds")),
+        )
+        return [row["id"] for row in rows if self._resting.get(row["id"], 0) <= time.monotonic()]
+
+    def _wake_due(self, results: list[dict[str, Any]]) -> bool:
+        """Wake everybody who is due, one after the other. False if the database refuses to save the outcome."""
+        for being_id in self._due():
+            if self.is_paused() or self._stop_event.is_set():
+                break
+            result = self.wake_being(being_id, "pending")
+            if not result.get("skipped"):
+                results.append(result)
+                if being_id in self._unsettled:  # avoid another 15 s database wait
+                    return False
+        return True
+
+    def _wake_due_aside(self) -> None:
+        try:
+            self._wake_due([])
+        except Exception as exc:
+            log.exception("Waking those who are due failed: %s", exc)
 
     def start_daemon(self) -> None:
         """Shared initialization for the UI thread and the headless foreground loop."""
@@ -1271,6 +1305,8 @@ class World:
             return
         if not self._daemon_lock.acquire():
             raise RuntimeError("Another Anima daemon already owns this home.")
+        if time.monotonic() < 120:  # the computer itself has just started
+            self._network_from = time.monotonic() + 20
         try:
             self.subagents.recover_orphaned_tasks()
             self.subagents.deliver_pending_notices()
@@ -1302,7 +1338,7 @@ class World:
 
         def _loop() -> None:
             while not self._stop_event.is_set():
-                self.pulse()
+                self.pulse(wait=False)
                 self._stop_event.wait(interval)
 
         self._bg_thread = threading.Thread(target=_loop, name="anima-pulse", daemon=True)
@@ -1320,21 +1356,47 @@ class World:
         self._federation_retry = time.monotonic() + 60
         self.federation.start_server()  # does nothing if it runs already, or if federation is off
 
-    def pulse(self) -> None:
-        """One heartbeat: apply settings another process saved, then `step_once`. Logs errors instead of raising."""
+    def _look_at_the_clock(self) -> bool:
+        """False while the network of a computer that has just woken up is probably still missing."""
+        wall, ticks = time.time(), time.monotonic()  # the second one stands still while a computer sleeps
+        ahead = (wall - self._clock[0]) - (ticks - self._clock[1])
+        if ahead > 60:
+            self._network_from = ticks + 20
+        elif ahead < -60:  # it was fast and has been set right, so everybody would sleep as much longer
+            def earlier(stamp: str) -> str:
+                return (datetime.fromisoformat(stamp.replace("Z", "+00:00")) + timedelta(seconds=ahead)).isoformat(timespec="seconds")
+
+            with self.store.tx() as c:
+                for row in self.store.query("SELECT id, next_wake_at FROM beings WHERE next_wake_at IS NOT NULL"):
+                    c.execute("UPDATE beings SET next_wake_at = ? WHERE id = ?", (earlier(row["next_wake_at"]), row["id"]))
+                    if retry := self.store.kv_get(f"signal_retry:{row['id']}"):
+                        self.store.kv_set(f"signal_retry:{row['id']}", {key: stamp and earlier(stamp) for key, stamp in retry.items()})
+        self._clock = wall, ticks
+        return ticks >= self._network_from
+
+    def pulse(self, *, wait: bool = True) -> None:
+        """One heartbeat: apply settings another process saved, then `step_once`. Logs errors instead of raising.
+
+        Without `wait`, wakings run in a thread of their own, still one after the other. A resident can work for half an
+        hour, and the calendars, the mail and the reminders of everybody else must not stand still meanwhile.
+        """
         try:
             self.config.refresh()
             if self._daemon_started:
                 self.follow_federation_settings()
-            if self._settle():
-                self.step_once()
+            if self._look_at_the_clock() and self._settle():
+                self.step_once(wake=wait)
+                if not wait and not (self._waker and self._waker.is_alive()) and not self.is_paused() and self._due():
+                    self._waker = threading.Thread(target=self._wake_due_aside, name="anima-waker", daemon=True)
+                    self._waker.start()
         except Exception as exc:
             log.exception("Background pulse error: %s", exc)
 
     def stop_background(self) -> None:
         self._stop_event.set()
-        if self._bg_thread and self._bg_thread.is_alive():
-            self._bg_thread.join(timeout=3.0)
+        for thread in (self._bg_thread, self._waker):
+            if thread and thread.is_alive():
+                thread.join(timeout=3.0)
         self.federation.stop_server()
         if self._daemon_started:
             self._daemon_lock.release()

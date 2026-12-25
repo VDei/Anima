@@ -213,7 +213,7 @@ def test_wrapup_steps_buffer_on_soft_limit(tmp_path: Path) -> None:
         res = world.wake_being(b["id"], "schedule")
         assert res["ok"] is True
         assert seen_wrapup is True
-        assert res["steps"] == 3  # 2 soft steps + 1 wrap-up step
+        assert res["steps"] == 4  # 2 soft steps, 1 wrap-up step, and 1 more, as her creator would hear nothing of her first day
         assert "Wrapped up after notice" in res["summary"]
     finally:
         world.close()

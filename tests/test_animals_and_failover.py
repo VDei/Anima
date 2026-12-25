@@ -64,7 +64,9 @@ def test_animal_adoption_jev_api_and_immutability(tmp_path: Path) -> None:
                     ToolCall(id="p2", name="pet", arguments={"action": "play", "animal": "Lumen"}),
                     ToolCall(id="p3", name="sleep", arguments={"summary": "Adopted Lumen.", "wake_in_hours": 4}),
                 ],
-            )
+            ),
+            # Asked whether that text was meant for the creator, she goes to sleep.
+            Reply(tool_calls=[ToolCall(id="p4", name="sleep", arguments={"summary": "Adopted Lumen.", "wake_in_hours": 4})]),
         ]
         world.router.complete = lambda *a, **kw: scripted.pop(0)  # type: ignore[method-assign]
         res = world.wake_being(primary["id"], "birth")

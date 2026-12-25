@@ -17,7 +17,7 @@
           <span class="pulse-dot" id="home-pulse"></span>
           <span class="brand-wordmark">Anima</span>
         </div>
-        <button type="button" class="icon-pill" id="btn-theme" title="Switch theme" aria-label="Switch theme">◐</button>
+        <button type="button" class="icon-pill" id="btn-theme" data-i18n-label="theme_switch" title="Switch theme" aria-label="Switch theme">◐</button>
       </div>
 
       <div class="sidebar-section">
@@ -65,7 +65,7 @@
     <div class="workspace">
       <header class="topbar">
         <div class="topbar-left">
-          <button type="button" class="icon-pill mobile-only" id="btn-toggle-sidebar" aria-label="Toggle sidebar">☰</button>
+          <button type="button" class="icon-pill mobile-only" id="btn-toggle-sidebar" data-i18n-label="menu" aria-label="Toggle sidebar">☰</button>
           <div class="being-identity">
             <div class="being-avatar-sm" id="being-avatar" aria-hidden="true">A</div>
             <div class="being-title-wrap">
@@ -76,12 +76,12 @@
         </div>
 
         <div class="topbar-right">
-          <button type="button" class="chip model-chip" id="open-model-modal" title="Switch model">
+          <button type="button" class="chip model-chip" id="open-model-modal" data-i18n-label="switch_model" title="Switch model">
             <span class="chip-dot" aria-hidden="true"></span>
             <span class="chip-label" data-i18n="model">Model</span>
             <strong id="active-model-label">—</strong>
           </button>
-          <div class="lang-toggle" role="group" aria-label="Interface language">
+          <div class="lang-toggle" role="group" data-i18n-label="ui_language" aria-label="Interface language">
             <button type="button" class="lang-btn" data-lang="en">EN</button>
             <button type="button" class="lang-btn" data-lang="uk">UK</button>
           </div>
@@ -138,10 +138,10 @@
                 <div class="composer-tools">
                   <input type="file" id="chat-image-input" accept="image/jpeg,image/png,image/webp" hidden>
                   <button type="button" class="composer-pill" id="btn-attach-image" data-i18n="attach_image">+ Image</button>
-                  <button type="button" class="composer-pill" id="btn-slash-trigger" title="Commands" data-i18n="slash_commands">/ Commands</button>
+                  <button type="button" class="composer-pill" id="btn-slash-trigger" data-i18n="slash_commands">/ Commands</button>
                   <span class="hint composer-hint" data-i18n="composer_hint">Enter to send · Shift+Enter newline · /model · /briefing</span>
                 </div>
-                <button type="submit" class="send-btn" id="btn-send" aria-label="Send" title="Send (Enter)">
+                <button type="submit" class="send-btn" id="btn-send" data-i18n-label="send" aria-label="Send" title="Send">
                   <span class="send-label" data-i18n="send">Send</span>
                   <span class="send-arrow" aria-hidden="true">↑</span>
                 </button>
@@ -170,7 +170,7 @@
           Personality, memory, and identity remain intact when switching models.
         </p>
       </div>
-      <button type="button" class="icon-btn" id="close-model-modal" aria-label="Close">×</button>
+      <button type="button" class="icon-btn" id="close-model-modal" data-i18n-label="close" aria-label="Close">×</button>
     </div>
     <div class="modal-body">
       <div class="role-switch" id="model-role-switch" role="group">
@@ -224,7 +224,7 @@
         <h2 data-i18n="settings_title">Home Settings & Connections</h2>
         <p class="modal-sub" data-i18n="settings_subtitle">Configure autonomy, models, integrations, MCP servers, Tailscale peers, and monitors.</p>
       </div>
-      <button type="button" class="icon-btn" id="close-settings-modal" aria-label="Close">×</button>
+      <button type="button" class="icon-btn" id="close-settings-modal" data-i18n-label="close" aria-label="Close">×</button>
     </div>
 
     <div class="settings-shell">
@@ -304,11 +304,11 @@
               <div class="two-col">
                 <div>
                   <label class="field-label" for="set-quiet-start" data-i18n="quiet_start_label">Quiet Hours Start (0–23)</label>
-                  <input id="set-quiet-start" type="number" min="0" max="23" value="23">
+                  <input id="set-quiet-start" type="number" min="0" max="23" value="23" required>
                 </div>
                 <div>
                   <label class="field-label" for="set-quiet-end" data-i18n="quiet_end_label">Quiet Hours End (0–23)</label>
-                  <input id="set-quiet-end" type="number" min="0" max="23" value="8">
+                  <input id="set-quiet-end" type="number" min="0" max="23" value="8" required>
                 </div>
               </div>
             </div>
@@ -405,7 +405,7 @@
                 </div>
                 <div>
                   <label class="field-label" for="set-tts-rate" data-i18n="tts_rate_label">Speaking Rate (0.25–2.0)</label>
-                  <input id="set-tts-rate" type="number" min="0.25" max="2.0" step="0.05" value="1.0">
+                  <input id="set-tts-rate" type="number" min="0.25" max="2.0" step="0.01" value="1.0" required>
                 </div>
               </div>
               <div id="tts-status-line" class="status-note"></div>
@@ -459,9 +459,10 @@
                 </div>
                 <div>
                   <label class="field-label" for="set-cal-cli" data-i18n="cal_cli_label">Optional Calendar CLI Command</label>
-                  <input id="set-cal-cli" type="text" placeholder="icalBuddy -f eventsToday+2">
+                  <input id="set-cal-cli" type="text" placeholder="/usr/local/bin/my-calendar --ics">
                 </div>
               </div>
+              <p class="muted" data-i18n="cal_cli_hint">Reminders need a command that prints iCalendar data (.ics). Other text can only be read.</p>
             </div>
 
             <div class="settings-group">
@@ -499,6 +500,7 @@
                   <input id="set-email-smtp" type="text" placeholder="smtp.gmail.com">
                 </div>
               </div>
+              <p class="muted" data-i18n="email_senders_hint">Letters from the allowed senders count as yours, unless your mail provider marks them as forged (dmarc=fail).</p>
               <div>
                 <label class="field-label" for="set-email-maildir" data-i18n="email_maildir">Local Maildir Path (optional offline inbox)</label>
                 <input id="set-email-maildir" type="text" placeholder="/home/anima/maildir">
@@ -617,14 +619,14 @@
                 </div>
                 <div>
                   <label class="field-label" for="set-fed-host" data-i18n="fed_host">Dedicated Listen Host (Tailscale IP)</label>
-                  <input id="set-fed-host" type="text" placeholder="127.0.0.1">
+                  <input id="set-fed-host" type="text" placeholder="127.0.0.1" required>
                 </div>
                 <div>
                   <label class="field-label" for="set-fed-port" data-i18n="fed_port">Dedicated Listen Port</label>
-                  <input id="set-fed-port" type="number" min="1" max="65535" value="8427">
+                  <input id="set-fed-port" type="number" min="1" max="65535" value="8427" required>
                 </div>
               </div>
-              <p class="muted" data-i18n="federation_hint">The listener opens once a token is set, by default on 127.0.0.1:8427. Use the same token in both homes. For Tailscale, set the listen host to this device’s Tailscale IP.</p>
+              <p class="muted" data-i18n="federation_hint">The listener opens once a token is set, by default on 127.0.0.1:8427. Use the same token in both homes. For Tailscale, set the listen host to this device’s Tailscale IP. Any home with the token can write to this one. To shut a home out for good, set a new token.</p>
             </div>
 
             <div class="settings-group">
@@ -649,7 +651,7 @@
           <!-- Section 6: Sleep-Active Monitors -->
           <div class="settings-pane" data-pane="monitors">
             <div class="settings-group">
-              <div class="settings-group-title" id="settings-monitors-title">Sleep-Active Monitors</div>
+              <div class="settings-group-title" id="settings-monitors-title">Monitors</div>
               <p class="muted" id="settings-triage-route"></p>
               <div id="settings-monitors-list" class="stack"></div>
             </div>

@@ -14,14 +14,15 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html
+import http.client
 import json
 import logging
 import re
-import socket
 import ssl
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timezone
@@ -29,19 +30,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
 
 from ..store import Store, utc_now
-from ..tools.web import plain_http_to_internet, proxy_handlers
+from ..tools.web import plain_http_refusal, proxy_handlers
 
 if TYPE_CHECKING:
     from ..core.world import World
 
 log = logging.getLogger("anima.federation")
 
+_UNTRUSTED_PEER_TAG_RE = re.compile(r"<([\s/]*)untrusted_peer_message\b(?:[^<>]{0,300}>)?", re.IGNORECASE)
 _REPLAY_WINDOW_SECS = 300
 _THREAD_IDLE_RESET_SECS = 7200  # reset auto thread turn counter after 2h silence
 _MAX_FED_BODY_BYTES = 64 * 1024
-_PLAIN_HTTP_ERROR = ("Plain http would show the letters to anyone on the way. "
-                     "Use https://, or the other home's Tailscale or local IP address.")
-_UNTRUSTED_PEER_TAG_RE = re.compile(r"<\s*(/?)\s*untrusted_peer_message\b[^>]*>", re.IGNORECASE)
 
 _CLOSING_RE = re.compile(
     r"\b("
@@ -110,6 +109,13 @@ def _message_limit_error(text: Any, topic: Any, thread_id: Any, to_being: Any) -
         if len(str(value or "").strip()) > limit:
             return f"Peer {key} exceeds {limit} characters."
     return ""
+
+
+def _home_key(name: Any, home_id: Any) -> str:
+    """By which a home is told from others. Its name does not do that, as every new one is called Anima. Earlier builds send no ID."""
+    if isinstance(home_id, str) and re.fullmatch(r"[0-9a-f]{32}", home_id):
+        return "\x1f" + home_id
+    return _clean_single_line(name, 60).lower()
 
 
 def _clean_single_line(val: Any, limit: int = 120) -> str:
@@ -183,6 +189,7 @@ def create_federation_server(
             self._send_json({
                 "ok": True,
                 "instance": world.federation.instance_name(),
+                "instance_id": world.federation.instance_id(),
                 "beings": [b["name"] for b in world.list_beings()],
                 "paused": world.is_paused(),
             })
@@ -221,6 +228,7 @@ class FederationHub:
         self.store: Store = world.store
         self._replay_lock = threading.Lock()
         self._seen_sigs: dict[str, float] = {}
+        self._asked: dict[tuple[int, str], float] = {}  # when a peer was last asked who it is, see _meet()
         self._srv_lock = threading.Lock()
         self._http_server: ThreadingHTTPServer | None = None
         self._http_thread: threading.Thread | None = None
@@ -289,9 +297,15 @@ class FederationHub:
         primary = self.world.get_being("primary")
         return str((primary or {}).get("name") or "Anima")
 
+    def instance_id(self) -> str:
+        with self.store.tx():
+            if not self.store.kv_get("fed_id"):
+                self.store.kv_set("fed_id", uuid.uuid4().hex)
+            return self.store.kv_get("fed_id")
+
     # ---- Peer registry ----
 
-    def add_peer(self, *, name: str, url: str, token_env: str = "FEDERATION_TOKEN", enabled: bool | None = None) -> dict[str, Any]:
+    def add_peer(self, *, name: str, url: str, token_env: str | None = None, enabled: bool | None = None) -> dict[str, Any]:
         clean_name = str(name or "").strip()
         if not _valid_peer_id(clean_name):
             raise ValueError("Peer name must fit on one line of up to 60 characters.")
@@ -300,9 +314,8 @@ class FederationHub:
             raise ValueError("Peer name is required.")
         if not clean_url.startswith(("http://", "https://")):
             raise ValueError("Peer URL must start with http:// or https://.")
-        if plain_http_to_internet(clean_url):
-            raise ValueError(_PLAIN_HTTP_ERROR)
-        clean_env = str(token_env or "FEDERATION_TOKEN").strip() or "FEDERATION_TOKEN"
+        if refusal := plain_http_refusal(clean_url, "The letters"):
+            raise ValueError(refusal)
         now = utc_now()
         with self.store.tx() as c:
             matches = self._named_peers(clean_name)
@@ -311,6 +324,7 @@ class FederationHub:
             existing = matches[0] if matches else None
             if enabled is None:
                 enabled = existing is None or bool(existing["enabled"])
+            clean_env = str(token_env or "").strip() or (existing or {}).get("token_env") or "FEDERATION_TOKEN"
             if existing:
                 if existing["url"] != clean_url or existing["token_env"] != clean_env:
                     self._retire_endpoint(existing)
@@ -394,34 +408,42 @@ class FederationHub:
                     owners.add(instance)
         return owners
 
+    def _known_as(self, peer: dict[str, Any]) -> tuple[str, str]:
+        """Key and name of the home that has answered at this address, or nothing."""
+        binding = self.store.kv_get(f"fed_instance:{peer['id']}") or []
+        return (binding[2], binding[-1]) if binding[:2] == [peer["url"], peer["token_env"]] else ("", "")
+
     def _retire_endpoint(self, peer: dict[str, Any]) -> None:
         # Keep the old routing history to reject stale replies, but never let
         # a replacement endpoint resume the last dialog under this alias.
+        if home := self._known_as(peer)[0]:
+            self.store.kv_set(f"fed_retired:{home}", self._route(peer))
+        self.store.kv_set(f"fed_instance:{peer['id']}", None)
         self.store.kv_set(f"fed_route:{peer['name'].lower()}", "\x00" + uuid.uuid4().hex)
-        key = f"fed_instance:{peer['id']}"
-        binding = self.store.kv_get(key)
-        if binding:
-            self.store.kv_set(f"fed_retired:{binding[2]}", True)
-        self.store.kv_set(key, None)
 
     def _route(self, peer: dict[str, Any]) -> str:
         alias = peer["name"].lower()
         return self.store.kv_get(f"fed_route:{alias}", alias)
 
-    def _learn_instance(self, peer: dict[str, Any], response: dict[str, Any]) -> str:
-        # An instance name is a hint for inbound replies, not a unique ID.
+    def _learn_instance(self, peer: dict[str, Any], response: dict[str, Any]) -> None:
         name = _clean_single_line(response.get("instance"), 60).lower()
         if not name or not response.get("ok"):
-            return ""
-        key = f"fed_instance:{peer['id']}"
-        binding = [peer["url"], peer["token_env"], name]
-        if self.store.kv_get(key) != binding:
-            self.store.kv_set(key, binding)
-            route = self._route(peer)
-            if (route != name and not self.get_peer(name) and not self.store.kv_get(f"fed_route:{name}")
-                    and not self.store.kv_get(f"fed_retired:{name}") and self._matching_routes(name) == {route}):
-                self._adopt_threads(name, route)
-        return name
+            return
+        home = _home_key(name, response.get("instance_id"))
+        binding = [peer["url"], peer["token_env"], home, name]
+        if self.store.kv_get(f"fed_instance:{peer['id']}") == binding:
+            return
+        self.store.kv_set(f"fed_instance:{peer['id']}", binding)
+        if home != name and (former := self.store.kv_get(f"fed_retired:{home}")):
+            # The very home that was removed or has moved. Its threads go on.
+            if all(self._route(other) != former for other in self.list_peers()):
+                self.store.kv_set(f"fed_route:{peer['name'].lower()}", former)
+            self.store.kv_set(f"fed_retired:{home}", None)
+        route = self._route(peer)
+        for owner in dict.fromkeys((home, name)):  # by its name, too, if it has written with an earlier build
+            if (route != owner and not self.get_peer(owner) and not self.store.kv_get(f"fed_route:{owner}")
+                    and not self.store.kv_get(f"fed_retired:{owner}") and self._routes_of(owner) == {route}):
+                self._adopt_threads(owner, route)
 
     def _adopt_threads(self, owner: str, route: str) -> None:
         """Bind previously unregistered inbound dialogs on first verified contact."""
@@ -441,54 +463,63 @@ class FederationHub:
                     self._remember_recipient(route, local, value["thread_id"], identifier, identifier)
                 c.execute("DELETE FROM kv WHERE key=?", (row["key"],))
 
-    def _matching_routes(self, name: str) -> set[str]:
+    def _routes_of(self, home: str) -> set[str]:
+        """The entries that can be this home: by its ID, or for an earlier build by its name."""
         routes = set()
         for peer in self.list_peers():
-            binding = self.store.kv_get(f"fed_instance:{peer['id']}") or []
-            instance = binding[2] if binding[:2] == [peer["url"], peer["token_env"]] else ""
-            if name in (instance, peer["name"].lower()):
+            known = self._known_as(peer)[0]
+            if home == known or home[:1] != "\x1f" != known[:1] and home == peer["name"].lower():
                 routes.add(self._route(peer))
         return routes
+
+    def _meet(self) -> None:
+        """Ask the homes of the list who they are. A letter can come from one that has not been heard at its present address."""
+        now = time.monotonic()
+        asking = []
+        for peer in self.list_peers():
+            place = (peer["id"], peer["url"])
+            if peer["enabled"] and now - self._asked.get(place, float("-inf")) > 60:
+                self._asked[place] = now
+                asking.append(threading.Thread(target=self.ping_peer, args=(peer["name"],), kwargs={"timeout": 3.0}, daemon=True))
+        for thread in asking:
+            thread.start()
+        for thread in asking:
+            thread.join(max(0.0, now + 4 - time.monotonic()))
 
     def _reply_peer(self, name: str, local: str, tid: str) -> dict[str, Any] | None:
         """Resolve the literal address of an inbound message that preceded discovery."""
         named = self._named_peers(name)
         if named:
             return named[0] if len(named) == 1 else None
-        instance = name.strip().lower()
-        if (not tid or not instance or self.store.kv_get(f"fed_retired:{instance}")
-                or self.store.kv_get(f"fed_route:{instance}")):
+        name = name.strip().lower()
+        owners = self._thread_owners(local, tid) if tid else set()
+        found = [peer for peer in self.list_peers() if self._route(peer) in owners and self._known_as(peer)[1] == name]
+        if len(found) != 1 or self._known_as(found[0])[0] == name and len(self._routes_of(name)) != 1:
             return None
-        routes = self._matching_routes(instance)
-        if len(routes) != 1 or routes != self._thread_owners(local, tid):
-            return None
-        return next((p for p in self.list_peers() if self._route(p) in routes), None)
+        return found[0]
 
-    def _dialog_peer(self, peer: dict[str, Any], local: str, tid: str) -> str:
+    def _dialog_peer(self, peer: dict[str, Any], local: str, tid: str) -> tuple[str, str]:
+        """The route for this thread, or why there is none."""
+        other = "", "The selected peer does not match this thread."
         route = self._route(peer)
         if not tid:
-            return route
+            return route, ""
         owners = self._thread_owners(local, tid)
         if not owners or route in owners:
-            return route
+            return route, ""
         # A first inbound message can precede discovery of the remote
         # instance name. Verify the alias before binding its dialogs.
         if len(owners) != 1:
-            return ""
+            return other
         owner = next(iter(owners))
-        if owner.startswith("\x00") or self.get_peer(owner) or self.store.kv_get(f"fed_route:{owner}"):
-            return ""
-        if self._matching_routes(owner) - {route}:
-            return ""
+        if owner.startswith("\x00") or self.get_peer(owner) or self.store.kv_get(f"fed_route:{owner}") or self._routes_of(owner) - {route}:
+            return other
         ping = self.ping_peer(peer["name"])
         if not ping.get("ok"):
-            return ""
+            return "", f"Peer unreachable: {ping['error']}"
         with self.store.tx():
-            if self._route(peer) != route or self._learn_instance(peer, ping["remote"]) != owner:
-                return ""
-            if self._matching_routes(owner) != {route} or route not in self._thread_owners(local, tid):
-                return ""
-        return route
+            route = self._route(peer)
+            return (route, "") if route in self._thread_owners(local, tid) else other
 
     def _reply_target(self, peer: str, local: str, tid: str, requested: str) -> str:
         addresses = self.store.kv_get(self._reply_key(peer, local, tid), {}) if tid else {}
@@ -556,7 +587,7 @@ class FederationHub:
         self.store.kv_set(kv_key, dict(thread_id=tid, topics=topics, **topics[tid]))
         return tid, turn
 
-    def _check_rate_limit(self, direction: str, peer_key: str, *, commit: bool = True) -> tuple[bool, str]:
+    def _check_rate_limit(self, direction: str, peer_key: str, *, commit: bool = True, shown: str = "") -> tuple[bool, str]:
         now = time.time()
         raw_max = self.world.config.federation_max_per_hour
         max_per_hour = 60 if raw_max is None else int(raw_max)
@@ -570,9 +601,9 @@ class FederationHub:
             stamps = [float(t) for t in raw if isinstance(t, (int, float)) and (now - float(t)) < 3600.0] if isinstance(raw, list) else []
             if stamps and cooldown > 0 and (now - stamps[-1]) < cooldown:
                 wait = int(cooldown - (now - stamps[-1])) + 1
-                return False, f"Federation cooldown active for '{peer_key}' ({wait}s remaining)."
+                return False, f"Federation cooldown active for '{shown or peer_key}' ({wait}s remaining)."
             if max_per_hour > 0 and len(stamps) >= max_per_hour:
-                return False, f"Federation hourly limit ({max_per_hour}/hr) reached for '{peer_key}' (anti-loop protection)."
+                return False, f"Federation hourly limit ({max_per_hour}/hr) reached for '{shown or peer_key}' (anti-loop protection)."
             if commit:
                 stamps.append(now)
                 self.store.kv_set(kv_key, stamps)
@@ -635,10 +666,12 @@ class FederationHub:
 
     # ---- Outbound ----
 
-    def _signed_request(self, url: str, token: str, payload: dict[str, Any] | None = None, method: str = "POST") -> dict[str, Any]:
+    def _signed_request(
+        self, url: str, token: str, payload: dict[str, Any] | None = None, method: str = "POST", *, timeout: float = 15.0,
+    ) -> dict[str, Any]:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else b""
-        if plain_http_to_internet(url):  # a peer saved by an earlier version
-            raise PermissionError(_PLAIN_HTTP_ERROR)
+        if refusal := plain_http_refusal(url, "The letters"):  # a peer saved by an earlier version, or a name that has moved
+            raise PermissionError(refusal)
         ts = str(int(time.time()))
         headers = {
             "X-Anima-Timestamp": ts,
@@ -655,10 +688,10 @@ class FederationHub:
             _NoRedirectHandler(),
             urllib.request.HTTPSHandler(context=ssl.create_default_context()),
         )
-        with opener.open(req, timeout=15) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             return json.loads(resp.read(200_000).decode("utf-8", errors="replace"))
 
-    def ping_peer(self, peer_name: str) -> dict[str, Any]:
+    def ping_peer(self, peer_name: str, *, timeout: float = 15.0) -> dict[str, Any]:
         self.world.config.refresh()
         if not self.world.config.federation_enabled:
             return {"ok": False, "error": "Federation is disabled on this Anima instance."}
@@ -670,11 +703,14 @@ class FederationHub:
             return {"ok": False, "error": "Federation token is not configured."}
         route = self._route(peer)
         try:
-            data = self._signed_request(f"{peer['url']}/api/federation/ping", tok, payload=None, method="GET")
+            data = self._signed_request(f"{peer['url']}/api/federation/ping", tok, payload=None, method="GET", timeout=timeout)
             if (not isinstance(data, dict) or data.get("ok") is not True
                     or not _valid_peer_id(data.get("instance", ""))):
                 return {"ok": False, "peer": peer["name"], "error": "Peer did not confirm the ping."}
             with self.store.tx() as c:
+                own = f"{self.world.config.federation_listen_host}:{self.world.config.federation_listen_port}"
+                if data.get("instance_id") == self.instance_id() and urllib.parse.urlsplit(peer["url"]).netloc != own:
+                    self.store.kv_set("fed_id", uuid.uuid4().hex)  # one of the two is a copy of the other's folder
                 current = self.get_peer(peer_name)
                 if (not current or self._route(current) != route
                         or any(peer[k] != current[k] for k in ("id", "url", "token_env"))):
@@ -735,9 +771,9 @@ class FederationHub:
         # transaction over HTTP, including when a peer calls us back.
         rate_key = f"fed_rl:out:{peer_key}"
         thread_id = _clean_single_line(thread_id, 60)
-        dialog_peer = self._dialog_peer(peer, from_being_id, thread_id)
-        if not dialog_peer:
-            return {"ok": False, "error": "The selected peer does not match this thread."}
+        dialog_peer, problem = self._dialog_peer(peer, from_being_id, thread_id)
+        if problem:
+            return {"ok": False, "error": problem}
 
         def delivery_current() -> bool:
             cfg = self.world.config
@@ -799,6 +835,7 @@ class FederationHub:
 
         payload = {
             "from_instance": instance,
+            "from_instance_id": self.instance_id(),
             "from_being_id": from_being_id,
             "from_being_name": from_name,
             "to_being": to_being,
@@ -833,6 +870,13 @@ class FederationHub:
                 exc.close()
                 return unconfirmed()
             release_reservation()
+            if exc.code == 409 and not thread_id and self.store.kv_get(thread_key, {}).get("thread_id"):
+                # The other home does not know the thread any more. She has not asked for this one, so start another.
+                exc.close()
+                with self.store.tx():
+                    self.store.kv_set(thread_key, dict(self.store.kv_get(thread_key, {}), thread_id=""))
+                return self.send_to_peer(from_being_id=from_being_id, peer_name=peer_name, text=text, topic=topic,
+                                         to_being=to_being, expect_reply=expect_reply)
             detail = ""
             try:
                 detail = exc.read(500).decode("utf-8", errors="replace")
@@ -845,9 +889,8 @@ class FederationHub:
                     pass
             return {"ok": False, "error": f"Peer HTTP {exc.code}: {detail or exc.reason}"}
         except Exception as exc:
-            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-            if (isinstance(reason, (ConnectionRefusedError, PermissionError, socket.gaierror, ssl.SSLCertVerificationError))
-                    or str(reason).startswith("Tunnel connection failed")):  # the proxy could not reach the peer
+            # urllib wraps whatever goes wrong until the whole request is written. Up to then the letter cannot have arrived.
+            if isinstance(exc, (urllib.error.URLError, PermissionError, http.client.InvalidURL)):
                 release_reservation()
                 return {"ok": False, "error": f"Peer unreachable: {exc}"}
             return unconfirmed()
@@ -908,13 +951,15 @@ class FederationHub:
         # can turn an instance name into an unrelated registered alias.
         safe_inst = html.escape(from_inst)
         safe_name = html.escape(from_name)
-        peer_key = from_inst.lower()
+        peer_key = _home_key(from_inst, payload.get("from_instance_id"))
+        if peer_key.startswith("\x1f") and not self._routes_of(peer_key):
+            self._meet()
 
         # A reply can precede the POST acknowledgement, or the remote
         # primary may rename herself and hence her default instance.
         # Verify only the unique registered owner of the reservation.
         # The transaction below rechecks all bindings after the network IO.
-        if req_tid and not self._matching_routes(peer_key):
+        if req_tid and not self._routes_of(peer_key):
             owners = self._thread_owners(bid, req_tid)
             if len(owners) == 1 and peer_key not in owners:
                 for peer in self.list_peers():
@@ -930,7 +975,7 @@ class FederationHub:
                 self.world.config.refresh()
                 if not self.world.config.federation_enabled:
                     return {"ok": False, "status_code": 403, "error": "Federation is disabled."}
-            routes = self._matching_routes(peer_key)
+            routes = self._routes_of(peer_key)
             if not routes:
                 if self.store.kv_get(f"fed_route:{peer_key}") or self.store.kv_get(f"fed_retired:{peer_key}"):
                     return {"ok": False, "status_code": 409, "error": "Peer is no longer registered."}
@@ -954,7 +999,7 @@ class FederationHub:
                 g_stamps = [float(t) for t in g_raw if isinstance(t, (int, float)) and (now_t - float(t)) < 3600.0] if isinstance(g_raw, list) else []
                 if len(g_stamps) >= global_cap:
                     return {"ok": False, "status_code": 429, "error": f"Global federation inbound hourly limit ({global_cap}/hr) reached."}
-            ok_rl, err_rl = self._check_rate_limit("in", peer_key, commit=True)
+            ok_rl, err_rl = self._check_rate_limit("in", peer_key, commit=True, shown=from_inst)
             if not ok_rl:
                 return {"ok": False, "status_code": 429, "error": err_rl}
             if max_per_hour > 0:
@@ -997,8 +1042,8 @@ class FederationHub:
                     "and finish silently, or close with expect_reply=false.]"
                 )
 
-            safe_body = _UNTRUSTED_PEER_TAG_RE.sub(lambda m: f"[{m.group(1)}untrusted_peer_message]", text)
-            safe_topic = _UNTRUSTED_PEER_TAG_RE.sub(lambda m: f"[{m.group(1)}untrusted_peer_message]", topic)
+            safe_body = _UNTRUSTED_PEER_TAG_RE.sub(lambda m: f"[{'/' * ('/' in m.group(1))}untrusted_peer_message]", text)
+            safe_topic = _UNTRUSTED_PEER_TAG_RE.sub(lambda m: f"[{'/' * ('/' in m.group(1))}untrusted_peer_message]", topic)
             inner_body = f"Topic: {safe_topic}\n{safe_body}" if safe_topic else safe_body
             guide_block = ("\n" + "\n".join(guidance_lines) + "\n") if guidance_lines else "\n"
             # This is plain text in a model prompt. JSON preserves punctuation
@@ -1051,6 +1096,7 @@ class FederationHub:
             "status_code": 200,
             "message_id": msg_id,
             "instance": self.instance_name(),
+            "instance_id": self.instance_id(),
             "to_being": bid,
             "thread_id": tid,
             "turn": turn,
