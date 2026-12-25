@@ -270,6 +270,7 @@ class World:
         # Eligibility belongs to the time of receipt, before a queued or
         # paused letter can reach the next heartbeat.
         self.config.refresh()
+        habit_eligible = self.config.life_partner_mode
         cleaned = text.strip()
         atts = attachments or []
         if not cleaned and not atts:
@@ -536,6 +537,7 @@ class World:
         with delivery_transaction(self.store, self.config.home, pending_downloads) as (c, stage):
             # A different process can change the active mailbox or pairing
             # while we wait for SQLite's writer. Never acknowledge a stale route.
+            self.config.refresh()
             if delivery_current and not delivery_current():
                 return {"ok": False, "skipped": "configuration_changed"}
             if email_seen_keys and self.store.kv_get(email_seen_keys[0], False):
@@ -564,7 +566,7 @@ class World:
                         now,
                         json.dumps(atts, ensure_ascii=False),
                         int(telegram_update_id) if telegram_update_id is not None else None,
-                        int(self.config.life_partner_mode),
+                        int(habit_eligible and self.config.life_partner_mode),
                     ),
                 )
                 msg_id = int(cur.lastrowid)

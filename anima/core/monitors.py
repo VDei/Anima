@@ -729,24 +729,12 @@ class MonitorEngine:
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         cfg = _http_config(cfg, saved=True)
         url = str(cfg.get("url") or "").strip()
-        if not cfg.get("allow_private"):
-            ok, reason = _is_public_url(url)
-            if not ok:
-                return [], {"error": reason}
-        if still_current and not still_current():
-            return [], {}
         expected = int(cfg.get("expected_status") or 200)
         must_contain = str(cfg.get("must_contain") or "")
         track_change = cfg.get("track_change", False)
         urgent_on_down = cfg.get("urgent_on_down", True)
         urgent_on_change = cfg.get("urgent_on_change", False)
 
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
-            _NoRedirectHandler(),
-            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
-        )
-        req = urllib.request.Request(url, headers={"User-Agent": "Anima/1.0 Monitor"})
         t0 = time.monotonic()
         status = 0
         body_text = ""
@@ -763,23 +751,41 @@ class MonitorEngine:
                 inspection_error = f"Content check incomplete: {exc}"
                 return ""
 
-        try:
-            with opener.open(req, timeout=15) as resp:
-                status = int(resp.status)
-                body_text = inspect_body(resp)
-        except urllib.error.HTTPError as exc:
-            status = int(exc.code)
+        # Both outcomes stop the request. Only an unavailable host is a
+        # downtime event. A blocked address is a policy error.
+        if not cfg.get("allow_private"):
             try:
-                body_text = inspect_body(exc)
-            finally:
-                try:
-                    exc.close()
-                except Exception:
-                    pass
-            if status != expected:
+                ok, reason = _is_public_url(url, raise_dns_error=True)
+                if not ok:
+                    return [], {"error": reason, "content_hash": prev_state.get("content_hash", "")}
+            except ConnectionError as exc:
                 err_msg = str(exc)
-        except Exception as exc:
-            err_msg = str(exc)
+        if still_current and not still_current():
+            return [], {}
+        if not err_msg:
+            try:
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({}),
+                    _NoRedirectHandler(),
+                    urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+                )
+                req = urllib.request.Request(url, headers={"User-Agent": "Anima/1.0 Monitor"})
+                with opener.open(req, timeout=15) as resp:
+                    status = int(resp.status)
+                    body_text = inspect_body(resp)
+            except urllib.error.HTTPError as exc:
+                status = int(exc.code)
+                try:
+                    body_text = inspect_body(exc)
+                finally:
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
+                if status != expected:
+                    err_msg = str(exc)
+            except Exception as exc:
+                err_msg = str(exc)
         if still_current and not still_current():
             return [], {}
         ms = int((time.monotonic() - t0) * 1000)

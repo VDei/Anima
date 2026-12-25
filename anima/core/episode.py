@@ -137,7 +137,9 @@ def _drain_mid_episode_messages(
     return rows, images, has_voice
 
 
-def _format_mid_episode_inbox(rows: list[dict[str, Any]], zone: Any = None) -> str:
+def _format_mid_episode_inbox(
+    rows: list[dict[str, Any]], zone: Any = None, *, include_image_hints: bool = True,
+) -> str:
     lines = ["(Home) New message(s) arrived while you are awake:"]
     for m in rows:
         stype = str(m.get("sender_type") or "")
@@ -149,6 +151,8 @@ def _format_mid_episode_inbox(rows: list[dict[str, Any]], zone: Any = None) -> s
             sender = f"Being ({m.get('sender_name') or m.get('sender_id')})"
         images = _inbox_images(m)
         id_bit = f", message #{m['id']}" if (images and m.get("id") is not None) else ""
+        if not include_image_hints:
+            images = ""
         lines.append(f"- From **{sender}** ({_wake_time(str(m.get('created_at') or ''), zone)}, via {m.get('channel') or 'web'}{id_bit}):\n  {m.get('content') or ''}{images}")
     return "\n".join(lines)
 
@@ -253,7 +257,12 @@ def _upgrade_turn(
     for row in rows:
         # The old runner cleared read_episode_id on acknowledgement. Match
         # stored letters, never a channel name quoted by a peer.
-        entries = [_format_mid_episode_inbox([row], zone).split("\n", 1)[1] for zone in (None, config.get_timezone())]
+        # Match the durable letter prefix shared by pre-index image
+        # prompts and current prompts. Image hints follow that prefix.
+        entries = [
+            _format_mid_episode_inbox([row], zone, include_image_hints=False).split("\n", 1)[1]
+            for zone in (None, config.get_timezone())
+        ]
         mid_turn = any(entry in batch for batch in batches for entry in entries)
         reserved = row["read_episode_id"] == running["id"]
         in_prompt = any(entry in first for entry in entries) or (reserved and not running["steps"])

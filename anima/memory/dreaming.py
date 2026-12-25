@@ -294,11 +294,13 @@ def consolidate_sleep(
                         merged_prof[k] = list(dict.fromkeys(cleaned))[:cap]
             if merged_prof:
                 with store.tx() as c:
-                    c.execute(
-                        "INSERT INTO creator_habits(being_id, telemetry, profile, updated_at) VALUES (?, '{}', ?, ?) "
-                        "ON CONFLICT(being_id) DO UPDATE SET profile = excluded.profile, updated_at = excluded.updated_at",
-                        (being_id, json.dumps(merged_prof, ensure_ascii=False), now),
-                    )
+                    cfg.refresh()
+                    if cfg.life_partner_mode:
+                        c.execute(
+                            "INSERT INTO creator_habits(being_id, telemetry, profile, updated_at) VALUES (?, '{}', ?, ?) "
+                            "ON CONFLICT(being_id) DO UPDATE SET profile = excluded.profile, updated_at = excluded.updated_at",
+                            (being_id, json.dumps(merged_prof, ensure_ascii=False), now),
+                        )
         except Exception:
             pass
 

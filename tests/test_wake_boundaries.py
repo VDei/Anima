@@ -4293,7 +4293,7 @@ def test_saved_http_flags_never_infer_urgency_from_truthy_strings(home, value):
             assert not result["signals"] and "urgent_on_down" in result["state"]["last_error"]
             opener.assert_not_called()
         else:
-            public.assert_called_once_with(url)
+            public.assert_called_once_with(url, raise_dns_error=True)
             assert result["signals"][0]["severity"] == ("urgent" if value is True else "normal")
         assert bool(home.get_being()["wake_requested_at"]) is (value is True)
 
@@ -5273,3 +5273,206 @@ def test_reboot_preserves_voice_preference_after_aborted_command_commit(home):
         assert again.store.kv_get("telegram_offset", 0) == 42
         assert again.config.tts_voice_mode == "always"
         assert not any("set to" in call.args[1] for call in retry._send_notice.call_args_list)
+
+
+@pytest.mark.parametrize("kind", ["letter", "profile", "telemetry"])
+def test_profile_opt_out_while_waiting_for_writer_is_respected(home, kind):
+    home.config.save()
+    if kind == "telemetry":
+        home.handle_creator_input("Eligible", skip_wake=True)
+        with home.store.tx() as c:
+            c.execute("DELETE FROM creator_habits")
+    waiting = threading.Event()
+    tx = home.store.tx
+
+    def begin():
+        waiting.set()
+        return tx()
+
+    def delayed():
+        if kind == "letter":
+            return home.handle_creator_input("Private", skip_wake=True)
+        if kind == "profile":
+            return home.habits.update_dialectical_profile("primary", {"routines": ["PRIVATE"]})
+        return home.habits.compute_telemetry("primary")
+
+    with closing(World(Config.load(home.config.home))) as admin, ThreadPoolExecutor(max_workers=1) as pool:
+        with patch.object(home.store, "tx", side_effect=begin):
+            with admin.store.tx():
+                future = pool.submit(delayed)
+                assert waiting.wait(5)
+                admin.config.life_partner_mode = False
+                admin.config.save()
+            future.result(timeout=5)
+    assert not home.store.query("SELECT * FROM creator_habits")
+    if kind == "letter":
+        assert home.store.query_one("SELECT habit_eligible FROM messages")["habit_eligible"] == 0
+        assert home.get_being()["wake_requested_at"]
+
+
+@pytest.mark.parametrize("mime,ext", [("text/csv", ".csv"), ("text/calendar", ".ics"),
+    ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".docx"),
+    ("application/vnd.oasis.opendocument.text", ".odt"), ("application/pdf", ".pdf"),
+    ("application/octet-stream", ".bin"), ("application/json", ".json")])
+def test_nameless_inline_document_has_working_room_address(home, mime, ext):
+    import re
+    from pathlib import Path
+    mailbox(home, "creator@example.org", "Original")
+    msg = EmailMessage()
+    msg["From"] = "creator@example.org"
+    msg.set_content("Take a look")
+    main, sub = mime.split("/")
+    msg.add_attachment(b"First document", maintype=main, subtype=sub, disposition="inline")
+    msg.add_attachment(b"Second document", maintype=main, subtype=sub, disposition="inline")
+    (home.config.home / "inbox/test.eml").write_bytes(msg.as_bytes())
+    assert home.email_channel.poll_once(defer_wake=True)["creator_delivered"] == 1
+    row = home.conversation("primary")[-1]
+    assert len(row["attachments"]) == 2
+    for i, att in enumerate(row["attachments"]):
+        assert att["filename"].endswith(ext)
+        assert Path(att["path"]).read_bytes() == (b"First document", b"Second document")[i]
+        assert att["room_path"] in re.findall(r"saved to `([^`]+)`", row["content"])
+    assert home.wake_being("primary", "pending")["ok"]
+    if ext == ".csv":
+        ctx = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config)
+        for ref in re.findall(r"saved to `([^`]+)`", prompt(home)):
+            assert "document" in execute_tool(ctx, "room_file", dict(action="read", path=ref))
+
+
+@pytest.mark.parametrize("kind", ["master", "exception"])
+@pytest.mark.parametrize("property_name", ["LAST-MODIFIED", "DTSTAMP", "both", "none"])
+@pytest.mark.parametrize("cancel", [True, False])
+def test_equal_sequence_stale_calendar_copy_never_supersedes_known_change(home, kind, property_name, cancel):
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file = cfg.home / "events.ics"
+    cfg.calendar_ics_paths = [str(file)]
+    cfg.save()
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    when = (now + timedelta(minutes=10)).strftime("%Y%m%dT%H%M%SZ")
+    def version(minutes, title, cancelled):
+        revision = (now + timedelta(minutes=minutes)).strftime("%Y%m%dT%H%M%SZ")
+        times = "".join(f"{prop}:{revision}\n" for prop in ("LAST-MODIFIED", "DTSTAMP")
+                        if property_name in (prop, "both"))
+        status = "STATUS:CANCELLED\n" if cancelled else ""
+        slot = f"RECURRENCE-ID:{when}\n" if kind == "exception" else ""
+        return (f"BEGIN:VEVENT\nUID:team\nSEQUENCE:2\nSUMMARY:{title}\n{times}{slot}{status}"
+                f"DTSTART:{when}\nDURATION:PT5M\nEND:VEVENT\n")
+    def publish(*items):
+        master = (f"BEGIN:VEVENT\nUID:team\nSEQUENCE:1\nSUMMARY:Daily\nDTSTART:{when}\n"
+                  "DURATION:PT5M\nRRULE:FREQ=DAILY;COUNT=3\nEND:VEVENT\n" if kind == "exception" else "")
+        file.write_text("BEGIN:VCALENDAR\n" + master + "".join(items) + "END:VCALENDAR\n")
+    active = version(-5, "Current", cancel)
+    stale = version(-10, "Stale", not cancel and property_name != "none")
+    newer = version(-1, "Restored", False)
+    mon = home.monitors.add_monitor(kind="calendar", name="Day")
+    publish(active)
+    home.monitors.run_monitor(mon, now_utc=now)
+    with closing(World(Config.load(cfg.home))) as again:
+        publish(stale)
+        again.monitors.run_monitor(mon, now_utc=now)
+        # Without timestamps two confirmed revisions are indistinguishable.
+        expected = "Stale" if property_name == "none" else "Current"
+        assert [r["detail"]["title"] for r in again.monitors.unconsumed_signals("primary")] == ([] if cancel else [expected])
+        assert bool(again.get_being()["wake_requested_at"]) != cancel
+        if property_name == "none":
+            newer = newer.replace("SEQUENCE:2", "SEQUENCE:3")
+        for versions in ((active, newer), (newer, active), (newer,)):
+            publish(*versions)
+            again.monitors.run_monitor(mon, now_utc=now)
+            assert [r["detail"]["title"] for r in again.monitors.unconsumed_signals("primary")] == ["Restored"]
+            assert again.get_being()["wake_requested_at"]
+
+
+@pytest.mark.parametrize("urgent", [False, True])
+@pytest.mark.parametrize("failure", ["error", "empty", "blocked"])
+def test_unreachable_http_monitor_preserves_baseline_through_dns_outage(home, failure, urgent):
+    import io
+    import socket
+    def response(data):
+        body = io.BytesIO(data)
+        body.status = 200
+        return body
+    op = Mock(open=Mock(side_effect=[response(b"Before"), response(b"After")]))
+    public = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+    blocked = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
+    cfg = {"url": "https://example.org/status", "track_change": True, "urgent_on_down": urgent}
+    with patch("anima.tools.web.socket.getaddrinfo", return_value=public) as resolve, patch(
+            "anima.core.monitors.urllib.request.build_opener", return_value=op):
+        monitor = home.monitors.add_monitor(kind="http", name="Service", config=cfg)
+        original = home.monitors.run_monitor(monitor)["state"]["content_hash"]
+        resolve.return_value = blocked if failure == "blocked" else []
+        if failure == "error":
+            resolve.side_effect = socket.gaierror(-2, "Name or service not known")
+        for _ in range(2):
+            outage = home.monitors.run_monitor(monitor)
+            assert outage["state"]["error"] and outage["state"]["content_hash"] == original
+            assert op.open.call_count == 1
+        pending = home.monitors.unconsumed_signals("primary")
+        assert len(pending) == int(failure != "blocked")
+        assert bool(home.get_being()["wake_requested_at"]) == (failure != "blocked" and urgent)
+        if pending:
+            assert outage["state"]["down"] and "DNS" in pending[0]["summary"]
+        resolve.side_effect = None
+        resolve.return_value = public
+        recovered = home.monitors.run_monitor(monitor)
+        assert not recovered["state"]["down"] and recovered["signals"][0]["created"]
+        assert op.open.call_count == 2
+
+
+@pytest.mark.parametrize("mid_turn", [False, True])
+@pytest.mark.parametrize("clock", ["legacy", "local"])
+def test_upgrade_old_image_prompt_still_retries_unacknowledged_photos(home, mid_turn, clock):
+    from pathlib import Path
+    from anima.core.charter import _wake_time
+    path = home.config.home / "media" / "photo.png"
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(b"\x89PNG\r\n\x1a\nabc")
+    image = {"kind": "image", "path": str(path), "filename": path.name, "mime_type": "image/png"}
+    def arrive():
+        home.handle_creator_input("Please check the labels", channel="telegram", attachments=[image], skip_wake=True)
+    def interrupted(*a, **k):
+        arrive()
+        home.router.complete_with_failover.side_effect = KeyboardInterrupt
+        return tool("list_notes")
+    home.router.complete_with_failover.side_effect = interrupted if mid_turn else KeyboardInterrupt
+    if mid_turn:
+        home.handle_creator_input("Previous message", skip_wake=True)
+    else:
+        arrive()
+    with pytest.raises(KeyboardInterrupt):
+        home.wake_being("primary", "pending")
+    row = home.store.query_one("SELECT id, created_at FROM messages WHERE channel='telegram'")
+    time = row["created_at"][:16] if clock == "legacy" else _wake_time(row["created_at"], home.config.get_timezone())
+    turns = json.loads(home.store.query_one("SELECT messages FROM episodes")["messages"])
+    header = "(Home) New message(s) arrived while you are awake:" if mid_turn else "## Unread Messages"
+    turns[-1]["text"] = (f"{header}\n- From **Creator** ({time}, via telegram, message #{row['id']}):"
+                         "\n  Please check the labels")
+    with home.store.tx() as c:
+        c.execute("UPDATE episodes SET resume_state='{}',messages=?", (json.dumps(turns),))
+        c.execute("UPDATE messages SET read_episode_id=NULL")
+    home.router.complete_with_failover.side_effect = ProviderError("retry later")
+    assert not home.wake_being("primary")["ok"]
+    assert home.store.query("SELECT id FROM messages WHERE read_at IS NULL") == [{"id": row["id"]}]
+    home.router.complete_with_failover.side_effect = sleep
+    assert home.wake_being("primary")["ok"]
+    assert "photo.png" in prompt(home) and "Please check the labels" in prompt(home)
+    assert len(home.router.complete_with_failover.call_args.kwargs["messages"][0]["images"]) == 1
+
+
+def test_prior_integer_calendar_cache_protects_cancelled_slot_after_upgrade(home):
+    from pathlib import Path
+    from anima.tools.connectors import _revision_key
+    add_calendar(home, ("slot", "Cancelled", 10, 30))
+    home.config.save()
+    prior = home.store.kv_get("calendar_revisions")
+    prior["ranks"] = {_revision_key("slot"): {"": 5}}  # previous format, SEQUENCE:2 and cancelled
+    home.store.kv_set("calendar_revisions", prior)
+    file = Path(home.config.calendar_ics_paths[0])
+    content = file.read_text().replace("UID:slot", "UID:slot\nSEQUENCE:2")
+    file.write_text(content)
+    with closing(World(Config.load(home.config.home))) as again:
+        assert not again.connectors.fetch_calendar_events()
+        file.write_text(content.replace("SEQUENCE:2", "SEQUENCE:3"))
+        appointment, = again.connectors.fetch_calendar_events()
+        assert appointment["uid"] == "slot"

@@ -51,6 +51,7 @@ class HabitTracker:
         return [int(self.config.quiet_hours_start) % 24, int(self.config.quiet_hours_end) % 24]
 
     def compute_telemetry(self, being_id: str, *, sample_limit: int = 200) -> dict[str, Any]:
+        self.config.refresh()
         if not self.config.life_partner_mode:
             return {}
         rows = self.store.query(
@@ -152,6 +153,9 @@ class HabitTracker:
             return
         now = utc_now()
         with self.store.tx() as c:
+            self.config.refresh()
+            if not self.config.life_partner_mode:
+                return
             if telemetry is not None and profile is not None:
                 c.execute(
                     "INSERT INTO creator_habits(being_id, telemetry, profile, updated_at) VALUES (?, ?, ?, ?) "
@@ -172,11 +176,15 @@ class HabitTracker:
                 )
 
     def get_snapshot(self, being_id: str, *, refresh_telemetry: bool = False) -> dict[str, Any]:
+        self.config.refresh()
         if not self.config.life_partner_mode:
             return {"telemetry": {}, "profile": {}, "updated_at": ""}
         if refresh_telemetry:
             self.compute_telemetry(being_id)
         row = self.store.query_one("SELECT telemetry, profile, updated_at FROM creator_habits WHERE being_id = ?", (being_id,))
+        self.config.refresh()
+        if not self.config.life_partner_mode:
+            return {"telemetry": {}, "profile": {}, "updated_at": ""}
         if not row:
             tel = self.compute_telemetry(being_id)
             return {"telemetry": tel, "profile": {}, "updated_at": utc_now()}

@@ -202,7 +202,9 @@ def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     )
 
 
-def _is_public_url(url: str, *, resolve_dns: bool = True, check_query_secrets: bool = True) -> tuple[bool, str]:
+def _is_public_url(
+    url: str, *, resolve_dns: bool = True, check_query_secrets: bool = True, raise_dns_error: bool = False,
+) -> tuple[bool, str]:
     raw = str(url or "").strip()
     if not raw or len(raw) > MAX_URL_CHARS:
         return False, "URL is empty or exceeds maximum allowed length."
@@ -248,9 +250,15 @@ def _is_public_url(url: str, *, resolve_dns: bool = True, check_query_secrets: b
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
-        return False, f"DNS resolution failed for {host}: {exc}"
+        reason = f"DNS resolution failed for {host}: {exc}"
+        if raise_dns_error:
+            raise ConnectionError(reason) from exc
+        return False, reason
     if not infos:
-        return False, f"DNS resolution returned no addresses for {host}."
+        reason = f"DNS resolution returned no addresses for {host}."
+        if raise_dns_error:
+            raise ConnectionError(reason)
+        return False, reason
     checked = 0
     for info in infos:
         ip_str = info[4][0]

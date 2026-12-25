@@ -107,8 +107,8 @@ def connector_page(
     return rendered
 
 
-def _is_public_url(url: str) -> tuple[bool, str]:
-    return _web_is_public_url(url, resolve_dns=True, check_query_secrets=False)
+def _is_public_url(url: str, *, raise_dns_error: bool = False) -> tuple[bool, str]:
+    return _web_is_public_url(url, resolve_dns=True, check_query_secrets=False, raise_dns_error=raise_dns_error)
 
 
 def _unfold_ics_lines(raw: str) -> list[str]:
@@ -313,6 +313,10 @@ def _read_components(ics_text: str, source: str, default_tz: Any, warnings: list
         elif prop == "SEQUENCE":
             if re.fullmatch(r"[0-9]{1,10}", val.strip()):
                 cur["sequence"] = int(val)
+        elif prop in ("LAST-MODIFIED", "DTSTAMP"):
+            stamp, all_day, _ = _parse_ics_dt(val, params, default_tz=timezone.utc)
+            if stamp and not all_day:
+                cur[prop] = stamp.astimezone(timezone.utc).isoformat(timespec="seconds")
         elif prop == "SUMMARY":
             cur["summary"] = _unescape_ics(val)
         elif prop == "DESCRIPTION":
@@ -361,6 +365,19 @@ def _revision_key(value: Any) -> str:
     return hashlib.sha256(str(value).encode()).hexdigest()
 
 
+def _revision_rank(item: dict[str, Any]) -> tuple[int, str, bool]:
+    # Compare identical sequences by the actual edit time, falling back
+    # to the generation time. Cancellation wins a tie.
+    return (item.get("sequence", 0), item.get("LAST-MODIFIED") or item.get("DTSTAMP", ""),
+            item.get("status") == "CANCELLED")
+
+
+def _saved_rank(value: Any) -> tuple[int, str, bool]:
+    if isinstance(value, int):  # earlier homes packed the cancellation bit into the sequence
+        return value // 2, "", bool(value % 2)
+    return value[0], value[1], value[2]
+
+
 def _latest_components(
     components: list[dict[str, Any]], default_tz: Any, cancellations: list[dict[str, Any]] | None,
 ) -> list[dict[str, Any]]:
@@ -373,7 +390,7 @@ def _latest_components(
             anonymous.append(item)
             continue
         key = (uid, item.get("recurrence_id"))
-        rank = (item.get("sequence", 0), item.get("status") == "CANCELLED")
+        rank = _revision_rank(item)
         if key not in revisions or rank > revisions[key][0]:
             revisions[key] = (rank, item)
         elif rank == revisions[key][0]:
@@ -395,7 +412,7 @@ def _latest_components(
     for (uid, slot), (rank, item) in revisions.items():
         master = revisions.get((uid, None))
         if slot and master and (
-            master[0][1] or excluded.get((uid, slot), -1) > rank[0]
+            master[0][-1] or excluded.get((uid, slot), -1) > rank[0]
             or master[1].get("_cached_exdates", {}).get(_revision_key(slot), -1) > rank[0]
         ):
             if cancellations is not None and item.get("start_dt"):
@@ -690,13 +707,13 @@ class ConnectorManager:
         paths, urls, command, zone, _ = self.calendar_sources()
         sources = digest((sorted(map(str, paths)), sorted(map(str, urls)), command, zone))
         ranks = {}
+        unseen = (-1, "", False)
         for item in components:
             if not item.get("uid"):
                 continue
             series = ranks.setdefault(digest(item["uid"]), {})
             slot = digest(item["recurrence_id"]) if item.get("recurrence_id") else ""
-            rank = 2 * item.get("sequence", 0) + int(item.get("status") == "CANCELLED")
-            series[slot] = max(rank, series.get(slot, 0))
+            series[slot] = max(_revision_rank(item), series.get(slot, unseen))
 
         # Mirrors of the same revision may each omit some EXDATEs. Remember
         # only those slots, so a failed mirror does not hide the rest of the week.
@@ -706,7 +723,7 @@ class ConnectorManager:
                 continue
             uid = digest(item["uid"])
             sequence = item.get("sequence", 0)
-            if ranks[uid][""] != 2 * sequence:
+            if ranks[uid][""] != _revision_rank(item) or item.get("status") == "CANCELLED":
                 continue
             for raw, params in item["exdates"]:
                 date, _, _ = _parse_ics_dt(raw, params, default_tz=item.get("tz") or self.config.get_timezone())
@@ -728,23 +745,25 @@ class ConnectorManager:
                     if not partial and uid not in ranks:
                         continue  # verified deletion
                     series = ranks.setdefault(uid, {})
-                    master = series.get("", -1)
-                    advanced = master > older.get("", -1)
-                    outdated_master = 0 <= master // 2 < older.get("", -1) // 2
-                    for slot, value in older.items():
-                        if advanced and master // 2 > value // 2:
+                    master = series.get("", unseen)
+                    prior_master = _saved_rank(older[""]) if "" in older else unseen
+                    advanced = master > prior_master
+                    outdated_master = unseen < master < prior_master
+                    for slot, raw in older.items():
+                        value = _saved_rank(raw)
+                        if advanced and master[0] > value[0]:
                             continue
                         if not partial:
                             # A stale master cannot attest that an omitted
                             # detached cancellation was actually removed.
                             if slot not in series and not outdated_master:
                                 continue
-                            if series.get(slot, -1) // 2 >= value // 2:
+                            if series.get(slot, unseen) >= value:
                                 continue
                             # An older cached feed is still complete for other
                             # IDs. Preserve only alerts affected by the rollback.
                             outdated.append({"stale_uid": uid, "stale_slot": slot})
-                        if series.get(slot, -1) < value:
+                        if series.get(slot, unseen) < value:
                             missing.setdefault(uid, set()).add(slot)
                             series[slot] = value
                     cached = previous.get("exclusions", {}).get(uid)
@@ -761,7 +780,7 @@ class ConnectorManager:
                     uid = digest(item["uid"])
                     slot = digest(item["recurrence_id"]) if item.get("recurrence_id") else ""
                     absent = missing.get(uid, ())
-                    master_cancelled = ranks[uid].get("", 0) % 2 == 1
+                    master_cancelled = ranks[uid].get("", unseen)[-1]
                     if slot in absent or (master_cancelled and "" in absent):
                         continue
                     excluded = exclusions.get(uid, {})

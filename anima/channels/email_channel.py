@@ -109,12 +109,18 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
         disp = str(part.get_content_disposition() or "").lower()
         ctype = str(part.get_content_type() or "application/octet-stream").lower()
         fname = part.get_filename()
-        # A related image often has only a Content-ID and inline disposition.
-        # Apply the same byte validation and attachment limits as for named files.
-        if not fname and ctype.startswith("image/"):
-            fname = f"inline-{len(raw_attachments) + 1}." + {
+        # Inline parts can have just a Content-ID. Preserve all non-body
+        # leaves, including unnamed attachments with no disposition.
+        if (not fname and not part.is_multipart()
+                and (disp == "attachment" or ctype not in ("text/plain", "text/html"))):
+            ext = {
                 "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif",
-            }.get(ctype, "img")
+                "application/pdf": "pdf", "application/json": "json", "text/csv": "csv",
+                "text/plain": "txt", "text/html": "html", "text/calendar": "ics",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+                "application/vnd.oasis.opendocument.text": "odt",
+            }.get(ctype, "bin")
+            fname = f"inline-{len(raw_attachments) + 1}.{ext}"
         attached = disp == "attachment" or bool(fname)
         if part.is_multipart():
             if ctype in ("message/rfc822", "message/global"):
@@ -541,9 +547,9 @@ class EmailChannel:
                     len(extracted["text"]) > 6000 or extracted.get("truncated")
                 ) else ""
                 wrapped = wrap_untrusted_document(fname, extracted["text"][:6000] + suffix)
-                doc_notes.append(f"Email attachment `{fname}` saved to `room/inbox/{doc_path.name}`:\n{wrapped}")
+                doc_notes.append(f"Email attachment `{fname}` saved to `inbox/{doc_path.name}`:\n{wrapped}")
             else:
-                doc_notes.append(f"Email attachment `{fname}` saved to `room/inbox/{doc_path.name}` ({len(raw_bytes)} bytes).")
+                doc_notes.append(f"Email attachment `{fname}` saved to `inbox/{doc_path.name}` ({len(raw_bytes)} bytes).")
 
             if rendered:
                 for rp in rendered:
