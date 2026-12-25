@@ -255,7 +255,7 @@ class FederationHub:
 
     # ---- Peer registry ----
 
-    def add_peer(self, *, name: str, url: str, token_env: str = "FEDERATION_TOKEN", enabled: bool = True) -> dict[str, Any]:
+    def add_peer(self, *, name: str, url: str, token_env: str = "FEDERATION_TOKEN", enabled: bool | None = None) -> dict[str, Any]:
         clean_name = _clean_single_line(name, 60)
         clean_url = str(url or "").strip().rstrip("/")
         if not clean_name:
@@ -269,6 +269,8 @@ class FederationHub:
                 "SELECT * FROM federation_peers WHERE lower(name) = lower(?) LIMIT 1",
                 (clean_name,),
             ).fetchone()
+            if enabled is None:
+                enabled = existing is None or bool(existing["enabled"])
             if existing:
                 if existing["url"] != clean_url or existing["token_env"] != clean_env:
                     self._retire_endpoint(existing)
@@ -357,7 +359,11 @@ class FederationHub:
         # Keep the old routing history to reject stale replies, but never let
         # a replacement endpoint resume the last dialog under this alias.
         self.store.kv_set(f"fed_route:{peer['name'].lower()}", "\x00" + uuid.uuid4().hex)
-        self.store.kv_set(f"fed_instance:{peer['id']}", None)
+        key = f"fed_instance:{peer['id']}"
+        binding = self.store.kv_get(key)
+        if binding:
+            self.store.kv_set(f"fed_retired:{binding[2]}", True)
+        self.store.kv_set(key, None)
 
     def _route(self, peer: dict[str, Any]) -> str:
         alias = peer["name"].lower()
@@ -368,8 +374,34 @@ class FederationHub:
         name = _clean_single_line(response.get("instance"), 60).lower()
         if not name or not response.get("ok"):
             return ""
-        self.store.kv_set(f"fed_instance:{peer['id']}", [peer["url"], peer["token_env"], name])
+        key = f"fed_instance:{peer['id']}"
+        binding = [peer["url"], peer["token_env"], name]
+        if self.store.kv_get(key) != binding:
+            self.store.kv_set(key, binding)
+            route = self._route(peer)
+            if (route != name and not self.get_peer(name) and not self.store.kv_get(f"fed_route:{name}")
+                    and not self.store.kv_get(f"fed_retired:{name}") and self._matching_routes(name) == {route}):
+                self._adopt_threads(name, route)
         return name
+
+    def _adopt_threads(self, owner: str, route: str) -> None:
+        """Bind previously unregistered inbound dialogs on first verified contact."""
+        with self.store.tx() as c:
+            for row in self.store.query("SELECT key, value FROM kv WHERE key GLOB 'fed_reply:*' OR key GLOB 'fed_dialog:*'"):
+                prefix, data = row["key"].split(":", 1)
+                instance, local, identifier = json.loads(data)
+                if instance != owner:
+                    continue
+                value = json.loads(row["value"])
+                if prefix == "fed_reply":
+                    for remote, name in value.items():
+                        self._remember_recipient(route, local, identifier, remote, name)
+                else:
+                    new_key = self._thread_key(route, local, identifier)
+                    if self.store.kv_get(new_key, {}).get("updated_at", 0) <= value.get("updated_at", 0):
+                        self.store.kv_set(new_key, value)
+                    self._remember_recipient(route, local, value["thread_id"], identifier, identifier)
+                c.execute("DELETE FROM kv WHERE key=?", (row["key"],))
 
     def _matching_routes(self, name: str) -> set[str]:
         routes = set()
@@ -388,7 +420,7 @@ class FederationHub:
         if not owners or route in owners:
             return route
         # A first inbound message can precede discovery of the remote
-        # instance name. Verify the alias before adopting that one thread.
+        # instance name. Verify the alias before binding its dialogs.
         if len(owners) != 1:
             return ""
         owner = next(iter(owners))
@@ -399,24 +431,11 @@ class FederationHub:
         ping = self.ping_peer(peer["name"])
         if not ping.get("ok"):
             return ""
-        with self.store.tx() as c:
+        with self.store.tx():
             if self._route(peer) != route or self._learn_instance(peer, ping["remote"]) != owner:
                 return ""
-            if self._matching_routes(owner) != {route}:
+            if self._matching_routes(owner) != {route} or route not in self._thread_owners(local, tid):
                 return ""
-            old_key = self._reply_key(owner, local, tid)
-            for remote, name in self.store.kv_get(old_key, {}).items():
-                self._remember_recipient(route, local, tid, remote, name)
-            c.execute("DELETE FROM kv WHERE key=?", (old_key,))
-            for row in self.store.query("SELECT key, value FROM kv WHERE key GLOB 'fed_dialog:*'"):
-                instance, resident, remote = json.loads(row["key"].split(":", 1)[1])
-                state = json.loads(row["value"])
-                if instance == owner and resident == local and state.get("thread_id") == tid:
-                    new_key = self._thread_key(route, local, remote)
-                    if self.store.kv_get(new_key, {}).get("updated_at", 0) <= state.get("updated_at", 0):
-                        self.store.kv_set(new_key, state)
-                    self._remember_recipient(route, local, tid, remote, remote)
-                    c.execute("DELETE FROM kv WHERE key=?", (row["key"],))
         return route
 
     def _reply_target(self, peer: str, local: str, tid: str, requested: str) -> str:
@@ -593,6 +612,8 @@ class FederationHub:
             return {"ok": False, "error": "Federation token is not configured."}
         try:
             data = self._signed_request(f"{peer['url']}/api/federation/ping", tok, payload=None, method="GET")
+            if not isinstance(data, dict) or data.get("ok") is not True:
+                return {"ok": False, "peer": peer["name"], "error": "Peer did not confirm the ping."}
             with self.store.tx() as c:
                 c.execute("UPDATE federation_peers SET last_seen_at = ? WHERE id = ?", (utc_now(), int(peer["id"])))
             return {"ok": True, "peer": peer["name"], "remote": data}
@@ -699,7 +720,9 @@ class FederationHub:
         }
         try:
             resp = self._signed_request(f"{peer['url']}/api/federation/inbox", tok, payload=payload, method="POST")
-            if resp.get("ok") is False:
+            if not isinstance(resp, dict) or not isinstance(resp.get("ok"), bool):
+                return unconfirmed()
+            if resp["ok"] is False:
                 release_reservation()
                 return {"ok": False, "error": str(resp.get("error") or "Peer rejected the message.")}
         except urllib.error.HTTPError as exc:
@@ -778,7 +801,11 @@ class FederationHub:
 
         # Commit quota, turn, letter and wake request as one inbox receipt.
         with self.store.tx() as c:
-            routes = self._matching_routes(peer_key) or {peer_key}
+            routes = self._matching_routes(peer_key)
+            if not routes:
+                if self.store.kv_get(f"fed_route:{peer_key}") or self.store.kv_get(f"fed_retired:{peer_key}"):
+                    return {"ok": False, "status_code": 409, "error": "Peer is no longer registered."}
+                routes = {peer_key}
             # A late reply may outlive removal or replacement of a peer.
             # Even a single matching alias must still own this thread.
             owners = self._thread_owners(bid, req_tid) if req_tid else set()
@@ -787,6 +814,8 @@ class FederationHub:
             if len(routes) != 1:
                 return {"ok": False, "status_code": 409, "error": "Ambiguous or stale peer thread. Start a new thread with a unique instance name."}
             dialog_peer = next(iter(routes))
+            if any(not p["enabled"] and self._route(p) == dialog_peer for p in self.list_peers()):
+                return {"ok": False, "status_code": 403, "error": "Peer is disabled."}
             raw_max = self.world.config.federation_max_per_hour
             max_per_hour = 60 if raw_max is None else int(raw_max)
             if max_per_hour > 0:

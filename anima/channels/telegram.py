@@ -689,9 +689,10 @@ class TelegramBridge:
                 text_key = f"tg_text_sent:{mid}"
                 att_key = f"tg_att_sent:{mid}"
                 pair_key = f"tg_delivery_pair:{mid}"
+                fail_key = f"tg_deliver_fail:{mid}"
                 with self.world.store.tx() as c:
                     if self.world.store.kv_get(pair_key, destination) != destination:
-                        c.execute("DELETE FROM kv WHERE key IN (?, ?, ?)", (part_key, text_key, att_key))
+                        c.execute("DELETE FROM kv WHERE key IN (?, ?, ?, ?)", (part_key, text_key, att_key, fail_key))
                     self.world.store.kv_set(pair_key, destination)
                 if mode == "auto" and want_voice and has_tts:
                     # Resume partial multi-part voice delivery without sending duplicate text after part 1 succeeded.
@@ -734,7 +735,7 @@ class TelegramBridge:
 
                 with self.world.store.tx() as c:
                     c.execute("UPDATE messages SET delivered_telegram = 1 WHERE id = ?", (mid,))
-                    c.execute("DELETE FROM kv WHERE key IN (?, ?, ?, ?)", (part_key, text_key, att_key, pair_key))
+                    c.execute("DELETE FROM kv WHERE key IN (?, ?, ?, ?, ?)", (part_key, text_key, att_key, pair_key, fail_key))
                 # Best-effort cache cleanup strictly AFTER DB commit so unlink errors never re-send.
                 try:
                     self.world.tts.purge_message(f"msg_{mid}")
@@ -744,7 +745,6 @@ class TelegramBridge:
             except urllib.error.HTTPError as exc:
                 if 400 <= exc.code < 500 and exc.code != 429:
                     # Permanent per-message client error (e.g. HTTP 400) — never wedge the entire queue forever
-                    fail_key = f"tg_deliver_fail:{mid}"
                     fails = int(self.world.store.kv_get(fail_key, 0) or 0) + 1
                     self.world.store.kv_set(fail_key, fails)
                     log.warning("Telegram HTTP %s for message #%s (attempt %s/%s): %s", exc.code, mid, fails, _MAX_PERMANENT_DELIVERY_FAILURES, exc)

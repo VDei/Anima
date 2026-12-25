@@ -483,6 +483,7 @@ class ConnectorManager:
         hours_ahead: int = 48,
         hours_behind: int = 2,
         today: bool = False,
+        cancellations: list[dict[str, Any]] | None = None,
         warnings: list[str] | None = None,
         now_utc: datetime | None = None,
     ) -> list[dict[str, Any]]:
@@ -582,7 +583,11 @@ class ConnectorManager:
         events = []
         for event in all_events:
             occurrence = (event["uid"], event["start"], event["end"])
-            if event["status"] == "CANCELLED" or (event["uid"] and occurrence in seen):
+            if event["status"] == "CANCELLED":
+                if cancellations is not None:
+                    cancellations.append(event)
+                continue
+            if event["uid"] and occurrence in seen:
                 continue
             seen.add(occurrence)
             events.append(event)

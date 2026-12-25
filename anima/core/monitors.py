@@ -320,11 +320,14 @@ class MonitorEngine:
         self.store.after_commit(lambda: self.world.publish("life_signal", event))
         return {"created": True, "deduped": False, "id": sig_id, "severity": sev, "woke_being": woke}
 
-    def unconsumed_signals(self, being_id: str, *, limit: int = 15) -> list[dict[str, Any]]:
+    def unconsumed_signals(
+        self, being_id: str, *, limit: int = 15, priority_id: int | None = None,
+    ) -> list[dict[str, Any]]:
         rows = self.store.query(
             "SELECT * FROM life_signals WHERE being_id = ? AND consumed_at IS NULL "
-            "ORDER BY CASE severity WHEN 'urgent' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, id ASC LIMIT ?",
-            (being_id, limit),
+            "ORDER BY CASE WHEN id=? THEN -1 WHEN severity='urgent' THEN 0 WHEN severity='normal' THEN 1 ELSE 2 END, "
+            "id ASC LIMIT ?",
+            (being_id, priority_id, limit),
         )
         for r in rows:
             try:
@@ -421,7 +424,7 @@ class MonitorEngine:
         config: dict[str, Any] | None = None,
         interval_minutes: int = 15,
         cooldown_minutes: int = 60,
-        enabled: bool = True,
+        enabled: bool | None = None,
     ) -> dict[str, Any]:
         k = str(kind or "").strip().lower()
         if k not in VALID_MONITOR_KINDS:
@@ -444,14 +447,18 @@ class MonitorEngine:
         cooldown = max(1, min(10080, int(cooldown_minutes or 60)))
         now = utc_now()
         with self.store.tx() as c:
+            if enabled is None:
+                previous = c.execute("SELECT enabled FROM monitors WHERE being_id=? AND name=?",
+                                     (being_id, clean_name)).fetchone()
+                enabled = previous is None or bool(previous["enabled"])
             c.execute(
                 "INSERT INTO monitors(being_id, name, kind, config, interval_minutes, cooldown_minutes, enabled, created_at, triage_authorized) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(being_id, name) DO UPDATE SET "
                 "  last_state = CASE WHEN monitors.kind != excluded.kind OR monitors.config != excluded.config THEN '{}' ELSE monitors.last_state END, "
                 "  kind = excluded.kind, config = excluded.config, interval_minutes = excluded.interval_minutes, "
-                "  cooldown_minutes = excluded.cooldown_minutes, enabled = excluded.enabled, triage_authorized = 1",
-                (being_id, clean_name, k, json.dumps(cfg_obj, ensure_ascii=False), interval, cooldown, 1 if enabled else 0, now),
+                "  cooldown_minutes = excluded.cooldown_minutes, enabled = excluded.enabled, triage_authorized = excluded.triage_authorized",
+                (being_id, clean_name, k, json.dumps(cfg_obj, ensure_ascii=False), interval, cooldown, int(enabled), now, int(enabled)),
             )
             row = c.execute("SELECT * FROM monitors WHERE being_id = ? AND name = ?", (being_id, clean_name)).fetchone()
         return self._decode_monitor(dict(row))
@@ -465,7 +472,8 @@ class MonitorEngine:
 
     def toggle_monitor(self, monitor_id: int, enabled: bool) -> dict[str, Any] | None:
         with self.store.tx() as c:
-            c.execute("UPDATE monitors SET enabled = ?, triage_authorized = 1 WHERE id = ?", (1 if enabled else 0, int(monitor_id)))
+            c.execute("UPDATE monitors SET enabled = ?, triage_authorized = ? WHERE id = ?",
+                      (int(enabled), int(enabled), int(monitor_id)))
             row = c.execute("SELECT * FROM monitors WHERE id = ?", (int(monitor_id),)).fetchone()
         return self._decode_monitor(dict(row)) if row else None
 
@@ -648,7 +656,7 @@ class MonitorEngine:
     def _retire_calendar_alerts(
         self, being_id: str, now: datetime, end: datetime,
         events: list[dict[str, Any]], conflicts: list[dict[str, Any]], *, complete: bool,
-        upcoming: list[dict[str, Any]], urgent_minutes: int,
+        upcoming: list[dict[str, Any]], urgent_minutes: int, cancellations: list[dict[str, Any]],
     ) -> None:
         """Withdraw only stale, unreserved alerts inside a verified calendar window."""
         def slot(event: dict[str, Any]) -> tuple[str, str, str]:
@@ -657,7 +665,14 @@ class MonitorEngine:
         def conflict_slot(event: dict[str, Any]) -> tuple[str, str, str, str]:
             return (*slot(event), event["end"])
 
-        live = {slot(e) for e in events if not e.get("transparent") and not e.get("all_day")}
+        def identity(event: dict[str, Any]) -> tuple[str, str, str]:
+            return (event.get("uid", ""), event["start"], "" if event.get("uid") else event["title"])
+
+        # On partial scans, absence alone proves nothing. An explicit
+        # cancellation or free occurrence can still supersede an alert.
+        busy = [e for e in events if not e.get("transparent") and not e.get("all_day")]
+        free = {identity(e) for e in cancellations + events} - {identity(e) for e in busy}
+        live = {slot(e) for e in busy}
         prep = {slot(e): e for e in upcoming}
         overlaps = {frozenset((conflict_slot(c["event_a"]), conflict_slot(c["event_b"]))) for c in conflicts}
         pending = self.store.query(
@@ -692,13 +707,15 @@ class MonitorEngine:
                     current.get(field) != detail.get(field) for field in ("end", "location", "attendees", "description")
                 )
                 promoted = current and current["minutes_until"] <= urgent_minutes and row["severity"] != "urgent"
-                if changed or promoted or start < now or (complete and start < end and slot(detail) not in live):
+                if (changed or promoted or start < now or identity(detail) in free
+                        or (complete and start < end and slot(detail) not in live)):
                     stale.append(row)
             elif row["category"] == "calendar_conflict":
                 pair = (detail["event_a"], detail["event_b"])
                 expired = min(datetime.fromisoformat(e["end"]) for e in pair) <= now
                 in_window = max(datetime.fromisoformat(e["start"]) for e in pair) <= end
-                if expired or (complete and in_window and frozenset(map(conflict_slot, pair)) not in overlaps):
+                if (expired or any(identity(e) in free for e in pair)
+                        or (complete and in_window and frozenset(map(conflict_slot, pair)) not in overlaps)):
                     stale.append(row)
         if any(row["episode_id"] is not None for row in stale):
             # A scanner may overlap a live provider call in another process.
@@ -745,12 +762,16 @@ class MonitorEngine:
         prep_mins = int(cfg.get("meeting_prep_minutes") or 60)
         urgent_prep_mins = int(cfg.get("urgent_prep_minutes") or 25)
         warnings: list[str] = []
-        events = self.world.connectors.fetch_calendar_events(hours_ahead=hours_ahead, now_utc=now_dt, warnings=warnings)
+        cancellations = []
+        events = self.world.connectors.fetch_calendar_events(
+            hours_ahead=hours_ahead, now_utc=now_dt, warnings=warnings, cancellations=cancellations,
+        )
         conflicts = detect_calendar_conflicts(events, now_utc=now_dt)
         upcoming = upcoming_meeting_prep(events, now_utc=now_dt, within_minutes=prep_mins)
         self._retire_calendar_alerts(
             being_id, now_dt, now_dt + timedelta(hours=max(1, hours_ahead)),
             events, conflicts, complete=not warnings, upcoming=upcoming, urgent_minutes=urgent_prep_mins,
+            cancellations=cancellations,
         )
 
         display_tz = self.world.config.get_timezone()

@@ -300,6 +300,17 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 self._send_json({"ok": False, "error": read_err}, read_code)
                 return
 
+            # Reject malformed flags before applying any part of an edit.
+            # In particular the JSON string "false" is truthy in Python.
+            flags = {"enabled", "async", "paused", "apply_all", "open_browser"}
+            if path == "/api/settings":
+                flags.update({"web_enabled", "server_mode", "lora_auto_monthly", "life_partner_mode",
+                              "morning_briefing_enabled", "life_checkin_enabled", "connectors_enabled",
+                              "email_channel_enabled", "email_triage_enabled", "federation_enabled"})
+            if any(not isinstance(data[key], bool) for key in flags & data.keys()):
+                self._send_json({"ok": False, "error": "Expected a JSON boolean."}, 400)
+                return
+
             if path.startswith("/api/approvals/"):
                 parts = [p for p in path.split("/") if p]
                 if len(parts) == 4 and parts[2].isdigit() and parts[3] in ("approve", "reject"):
@@ -328,6 +339,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         config=data.get("config") if isinstance(data.get("config"), dict) else {},
                         interval_minutes=int(data.get("interval_minutes") or 15),
                         cooldown_minutes=int(data.get("cooldown_minutes") or 60),
+                        enabled=data.get("enabled"),
                     )
                     self._send_json({"ok": True, "monitor": mon})
                 except Exception as exc:
@@ -339,7 +351,10 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 if len(parts) == 4 and parts[2].isdigit():
                     mid = int(parts[2])
                     if parts[3] == "toggle":
-                        mon = world.monitors.toggle_monitor(mid, bool(data.get("enabled", True)))
+                        if "enabled" not in data:
+                            self._send_json({"ok": False, "error": "Missing enabled flag."}, 400)
+                            return
+                        mon = world.monitors.toggle_monitor(mid, data["enabled"])
                         self._send_json({"ok": bool(mon), "monitor": mon}, 200 if mon else 404)
                         return
                     if parts[3] == "check":
@@ -356,6 +371,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         name=str(data.get("name") or ""),
                         url=str(data.get("url") or ""),
                         token_env=str(data.get("token_env") or "FEDERATION_TOKEN"),
+                        enabled=data.get("enabled"),
                     )
                     self._send_json({"ok": True, "peer": peer})
                 except Exception as exc:
@@ -374,7 +390,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     self._send_json({"ok": False, "error": str(exc)}, 400)
                     return
                 if wake_async and not world.is_paused():
-                    world.wake_being_async(str(res.get("being_id") or bid), "pending")
+                    world.wake_being_async(str(res.get("being_id") or bid), "pending", signal_id=res["signal"]["id"])
                 self._send_json(res)
                 return
 

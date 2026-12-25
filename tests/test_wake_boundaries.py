@@ -1527,3 +1527,160 @@ def test_rescan_with_transparent_calendar_entry_cancels_pending_prep(home):
     assert not home.monitors.unconsumed_signals("primary")
     assert not home.get_being()["wake_requested_at"]
     assert "Calendar hold" in home.connectors.format_calendar_summary()["untrusted_text"]
+
+
+def post_json(home, path, body):
+    from anima.web.server import _make_handler
+    handler = _make_handler(home, None)
+    request = object.__new__(handler)
+    request.path = path
+    request._check_csrf = lambda: (True, 200, "")
+    request._read_json = lambda: (body, 200, "")
+    results = []
+    request._send_json = lambda data, status=200: results.append((status, data))
+    request.do_POST()
+    return results[0]
+
+
+@pytest.mark.parametrize("kind", ["email_triage", "calendar", "peer"])
+def test_web_edits_preserve_disabled_state_until_explicit_enable(home, kind):
+    nora = companion(home)
+    if kind == "peer":
+        path, key = "/api/peers", "peer"
+        item = {"name": "Other", "url": "http://127.0.0.1:1"}
+    else:
+        path, key = "/api/monitors", "monitor"
+        item = {"being_id": nora, "name": "Alerts", "kind": kind}
+    for data in (dict(item, enabled=False), item):
+        status, response = post_json(home, path, data)
+        assert status == 200 and not response[key]["enabled"]
+        assert home.monitors.triage_owner() == "primary"
+    assert post_json(home, path, dict(item, enabled="false"))[0] == 400
+    assert post_json(home, path, dict(item, enabled=True))[1][key]["enabled"]
+    assert home.monitors.triage_owner() == (nora if kind == "email_triage" else "primary")
+
+
+@pytest.mark.parametrize("value", ["false", None, 1, []])
+def test_web_permission_flags_require_json_boolean_before_any_edit(home, value):
+    nora = companion(home)
+    home.config.email_triage_enabled = False
+    mon = home.monitors.add_monitor(being_id=nora, name="Bills", kind="email_triage", enabled=False)
+    endpoint = f"/api/monitors/{mon['id']}/toggle"
+    assert post_json(home, endpoint, {"enabled": value})[0] == 400
+    assert post_json(home, endpoint, {})[0] == 400
+    assert home.monitors.triage_owner() == "primary"
+    assert post_json(home, "/api/settings", {"email_triage_enabled": value, "life_partner_mode": False})[0] == 400
+    assert not home.config.email_triage_enabled and home.config.life_partner_mode
+
+
+def test_new_pairing_gets_full_delivery_retry_budget(home):
+    from urllib.error import HTTPError
+    home.config.telegram_bot_token = "111:first"
+    home.config.telegram_chat_id = "123"
+    with home.store.tx() as c:
+        c.execute("INSERT INTO messages(sender_type,sender_id,recipient_type,recipient_id,content,channel,created_at) "
+                  "VALUES ('being','primary','creator','creator','Hello','telegram','2026-01-01T00:00:00Z')")
+    bridge = TelegramBridge(home)
+    bridge._call = Mock(side_effect=[HTTPError("test", 400, "error", {}, None) for _ in range(3)] + [{"result": {}}])
+    assert bridge.deliver_pending() == bridge.deliver_pending() == 0
+    home.config.telegram_chat_id = "567"
+    assert bridge.deliver_pending() == 0
+    assert bridge.deliver_pending() == 1
+    assert not home.store.query("SELECT key FROM kv WHERE key LIKE 'tg_deliver_fail:%'")
+
+
+def test_removing_federation_peer_never_reopens_a_retired_dialog(home):
+    hub = home.federation
+    hub.add_peer(name="Work", url="http://127.0.0.1:1")
+    letter = dict(from_instance="Work", from_being_id="primary", thread_id="project", text="Hello", expect_reply=False)
+    assert hub.receive_inbox(letter, wake_async=False)["ok"]
+    assert hub.remove_peer("Work")
+    result = hub.receive_inbox(dict(letter, expect_reply=True), wake_async=False)
+    assert not result["ok"] and result["status_code"] == 409
+    assert not home.get_being()["wake_requested_at"]
+
+
+def test_incoming_federation_thread_survives_alias_discovery_on_other_dialog(home):
+    home.config.federation_enabled = True
+    home.config.federation_token = "test"
+    home.config.federation_cooldown_seconds = 0
+    hub = home.federation
+    hub.add_peer(name="Work", url="http://127.0.0.1:1")
+    letter = dict(from_instance="Anima", from_being_id="guest", thread_id="first", text="Hello")
+    assert hub.receive_inbox(letter, wake_async=False)["ok"]
+    hub._signed_request = Mock(return_value={"ok": True, "instance": "Anima", "to_being": "primary"})
+    assert hub.send_to_peer(from_being_id="primary", peer_name="Work", thread_id="other", text="Other")["ok"]
+    assert hub.receive_inbox(letter, wake_async=False)["turn"] == 2
+    assert hub.send_to_peer(from_being_id="primary", peer_name="Work", thread_id="first", text="Reply")["ok"]
+    assert hub._signed_request.call_args.kwargs["payload"]["to_being"] == "guest"
+
+
+@pytest.mark.parametrize("source", ["cli", "automatic"])
+def test_wake_includes_requested_briefing_ahead_of_report_backlog(home, source, capsys):
+    for i in range(14):
+        home.monitors.record_signal(being_id="primary", category="subagent_done", severity="urgent",
+                                    title=f"Report {i}", summary="R" * 1875)
+    if source == "cli":
+        with patch.object(cli, "_world", return_value=home), patch.object(home, "close"):
+            assert cli.cmd_briefing(argparse.Namespace(being="primary", wake=True)) == 0
+    else:
+        home.config.morning_briefing_enabled = True
+        home.proactive.trigger_briefing()
+        assert home.step_once()[0]["ok"]
+    assert "Morning Briefing Context" in prompt(home)
+    assert not home.store.query("SELECT id FROM life_signals WHERE consumed_at IS NULL AND category='briefing'")
+    remaining = home.monitors.unconsumed_signals("primary")
+    assert len(remaining) >= 13
+    assert [r["title"] for r in remaining] == [f"Report {i}" for i in range(14-len(remaining), 14)]
+    assert home.get_being()["wake_requested_at"]
+
+
+@pytest.mark.parametrize("reply", [{}, {"ok": "false"}, {"ok": 1}, {"status": "ok"}])
+def test_federation_requires_explicit_confirmation_of_delivery(home, reply):
+    home.config.federation_enabled = True
+    home.config.federation_token = "test"
+    home.config.federation_max_per_hour = 1
+    hub = home.federation
+    hub.add_peer(name="Work", url="http://127.0.0.1:1")
+    hub._signed_request = Mock(return_value=reply)
+    result = hub.send_to_peer(from_being_id="primary", peer_name="Work", text="Hello")
+    assert result.get("delivery_unknown") and not result["ok"]
+    assert not home.store.query("SELECT id FROM messages WHERE recipient_type='peer'")
+    assert not hub.send_to_peer(from_being_id="primary", peer_name="Work", text="Hello again")["ok"]
+    hub._signed_request.assert_called_once()
+    assert not hub.ping_peer("Work")["ok"]
+
+
+@pytest.mark.parametrize("change", ["TRANSP:TRANSPARENT", "STATUS:CANCELLED"])
+def test_partial_scan_keeps_missing_appointments_but_respects_explicit_updates(home, change):
+    from pathlib import Path
+    add_calendar(home, ("first", "Meeting", 10, 55), ("second", "Standup", 20, 35))
+    cal = Path(home.config.calendar_ics_paths[0])
+    assert len(home.monitors.unconsumed_signals("primary")) == 3
+    # Another unavailable calendar makes the result incomplete. The
+    # remaining invite is known to be free or cancelled.
+    first = cal.read_text().split("END:VEVENT")[0]
+    cal.write_text(first + change + "\nEND:VEVENT\nEND:VCALENDAR\n")
+    home.config.calendar_ics_paths.append(str(cal.parent / "missing.ics"))
+    home.monitors.run_monitor_by_id(home.monitors.list_monitors()[0]["id"])
+    left = home.monitors.unconsumed_signals("primary")
+    assert [s["category"] for s in left] == ["meeting_prep"]
+    assert left[0]["detail"]["uid"] == "second"
+
+
+@pytest.mark.parametrize("source", ["Work", "Work Station"])
+def test_disabled_endpoint_cannot_wake_with_a_shared_federation_token(home, source):
+    home.config.federation_enabled = True
+    home.config.federation_token = "test"
+    hub = home.federation
+    peer = dict(name="Work", url="http://127.0.0.1:1")
+    hub.add_peer(**peer)
+    hub._signed_request = Mock(return_value={"ok": True, "instance": "Work Station", "to_being": "primary"})
+    sent = hub.send_to_peer(from_being_id="primary", peer_name="Work", text="Hello")
+    hub.add_peer(**peer, enabled=False)
+    letter = dict(from_instance=source, text="Hello", thread_id=sent["thread_id"])
+    blocked = hub.receive_inbox(letter, wake_async=False)
+    assert not blocked["ok"] and blocked["status_code"] == 403
+    assert not home.get_being()["wake_requested_at"]
+    hub.add_peer(**peer, enabled=True)
+    assert hub.receive_inbox(letter, wake_async=False)["turn"] == 2

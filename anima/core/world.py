@@ -642,8 +642,9 @@ class World:
             # A recovered episode will restore its own trigger.
             return "schedule"
 
-    def wake_being_async(self, being_id: str, trigger: str = "schedule") -> None:
-        threading.Thread(target=self.wake_being, args=(being_id, trigger), daemon=True).start()
+    def wake_being_async(self, being_id: str, trigger: str = "schedule", *, signal_id: int | None = None) -> None:
+        threading.Thread(target=self.wake_being, args=(being_id, trigger),
+                         kwargs={"signal_id": signal_id}, daemon=True).start()
 
     def wake_being(
         self, being_id: str, trigger: str = "schedule", *, signal_id: int | None = None,
@@ -687,6 +688,7 @@ class World:
                 being_id=being_id,
                 trigger=trigger,
                 respect_pause=queued,
+                signal_id=signal_id,
                 animals=self.animals,
                 feeds=self.feeds,
                 computer=self.computer,

@@ -366,6 +366,7 @@ def run_episode(
     being_id: str,
     trigger: str = "schedule",
     respect_pause: bool = False,
+    signal_id: int | None = None,
     animals: Any = None,
     feeds: Any = None,
     computer: Any = None,
@@ -483,7 +484,17 @@ def run_episode(
         recent_mems = memory.recent_memories(being_id, limit=6)
 
         # Surface natural associative memories from unread letters & intention
-        pending_signals = monitors.unconsumed_signals(being_id, limit=12) if monitors is not None else []
+        # Select the actual reason for waking before either the row or
+        # character budget is applied. Other signals keep their queue order.
+        if signal_id is None and trigger in ("briefing", "life_checkin"):
+            requested = store.query_one(
+                "SELECT id FROM life_signals WHERE being_id=? AND category=? AND severity='urgent' "
+                "AND consumed_at IS NULL ORDER BY id LIMIT 1", (being_id, trigger),
+            )
+            signal_id = requested["id"] if requested else None
+        pending_signals = monitors.unconsumed_signals(
+            being_id, limit=12, priority_id=signal_id,
+        ) if monitors is not None else []
         cues = [m["content"] for m in unread]
         cues.extend(f"{s.get('title', '')} {s.get('summary', '')}" for s in pending_signals[:4])
         if state.get("intention"):
