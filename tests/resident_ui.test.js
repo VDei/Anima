@@ -18,6 +18,7 @@ async function checkUI(page, base) {
   let approvals = [mail], queue = [];
   const decisions = [];
   let states = 0;
+  let hold = null;
   let triageEnabled = false;
   const checks = [{ skipped: "web_disabled" }, { warnings: ["Partial calendar"] },
     { last_poll: { warnings: ["Inbox unavailable"] } }, { last_error: "Read failed" }, {}];
@@ -34,6 +35,9 @@ async function checkUI(page, base) {
     if (url === "/api/state") {
       states += 1;
       json = { beings: people, pending_approvals: approvals, ...settings };
+      const wait = hold;
+      hold = null;
+      await wait;
     }
     if (url === "/api/settings") {
       const fields = request.postDataJSON();
@@ -43,8 +47,8 @@ async function checkUI(page, base) {
     if (url.startsWith("/api/approvals/")) {
       decisions.push(url);
       approvals = queue;
-      if (url.endsWith("/44/reject")) {
-        return route.fulfill({ status: 400, json: { error: "Already decided" } });
+      if (url.endsWith("/44/reject") || url.endsWith("/49/approve")) {
+        return route.fulfill({ status: 400, json: { error: `#${url.split("/")[3]} is already decided` } });
       }
     }
     if (["/api/mcp", "/api/peers", "/api/monitors"].includes(url)) {
@@ -103,7 +107,8 @@ async function checkUI(page, base) {
         first = false;
         await delayed;
       }
-      json = { being, messages: letters || [{ sender_type: "being", content: "letter-" + being.id }] };
+      json = { being, messages: letters || [{ sender_type: "being", content: "letter-" + being.id }],
+        episodes: ["done", "running", "failed", "interrupted"].map((status, id) => ({ id, status, trigger: "manual", model: "" })) };
     }
     await route.fulfill({ json });
   });
@@ -163,15 +168,17 @@ async function checkUI(page, base) {
   approvals = [{ id: 48, being_id: "nora", action_type: "register_mcp", summary: "Notes", payload: { name: "notes", transport: "stdio", command: "sh", args: ["a"] } }];
   await refreshBanner();
   check((await banner.textContent()).includes("The files that it starts can be changed later"), "an approval seems to cover more than the command");
-  approvals = [{ ...mail, id: 44 }];
-  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-  await page.waitForFunction(() => document.querySelector("#btn-app-reject").dataset.id === "44");
-  const asked = states;
-  await page.click("#btn-app-reject");
-  await page.waitForFunction(() => document.querySelector("#toast").textContent.includes("Already decided"));
-  check(states > asked, "a decision that was refused does not refresh the page");
-  await page.waitForFunction(() => document.querySelector("#approval-banner").hidden);
-  check(decisions[1] === "/api/approvals/44/reject", "stale decision not refreshed");
+  for (const [id, action] of [["44", "reject"], ["49", "approve"]]) {
+    approvals = [{ ...mail, id }];
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await page.waitForFunction((n) => document.querySelector("#btn-app-reject").dataset.id === n, id);
+    const asked = states;
+    await page.click("#btn-app-" + action);
+    await page.waitForFunction((n) => document.querySelector("#toast").textContent.includes(`#${n} is already decided`), id);
+    check(states > asked, `a refused decision to ${action} does not refresh the page`);
+    await page.waitForFunction(() => document.querySelector("#approval-banner").hidden);
+  }
+  check(decisions.slice(1).join() === "/api/approvals/44/reject,/api/approvals/49/approve", "stale decision not refreshed");
   // The second half of a double click must not decide a request that has just taken the place of the first.
   queue = [{ ...mail, id: 47 }];
   approvals = [{ ...mail, id: 46 }];
@@ -179,7 +186,7 @@ async function checkUI(page, base) {
   await page.waitForFunction(() => document.querySelector("#btn-app-reject").dataset.id === "46");
   await page.dblclick("#btn-app-reject", { delay: 150 });
   await page.waitForFunction(() => document.querySelector("#btn-app-reject").dataset.id === "47");
-  check(decisions.length === 3 && decisions[2] === "/api/approvals/46/reject", "double click decided an unread request");
+  check(decisions.length === 4 && decisions[3] === "/api/approvals/46/reject", "double click decided an unread request");
   approvals = queue = [];
   await refreshBanner();
 
@@ -299,6 +306,19 @@ async function checkUI(page, base) {
   await page.waitForFunction(() => document.getElementById("chat-input").value === "");
   check(sent.length === 2 && sent[1].being_id === "primary" && sent[1].images.length === 1 && sent[1].require_all_images,
     "retried draft lost its recipient or attachment");
+  // Photos that the home would refuse are not taken, and the page says why.
+  const pick = (...sizes) => page.evaluate((all) => {
+    const transfer = new DataTransfer();
+    for (const size of all) transfer.items.add(new File([new Uint8Array(size)], size + ".png", { type: "image/png" }));
+    const picker = document.querySelector("#chat-image-input");
+    picker.files = transfer.files;
+    picker.dispatchEvent(new Event("change"));
+    return document.querySelectorAll(".attach-chip").length;
+  }, sizes);
+  await page.waitForFunction(() => !document.getElementById("chat-input").disabled);
+  check(await pick(8 * 2 ** 20 + 1) === 0 && (await page.textContent("#toast")).includes("up to 8 MB"), "a photo above 8 MB is taken");
+  check(await pick(6e6, 6e6) === 0 && await pick(8 * 2 ** 20) === 1, "the size of photos is judged wrongly");
+  await page.click(".attach-chip button");
   await input.fill("/reject abc");
   await page.click("#btn-send");
   await page.waitForFunction(() => document.getElementById("toast").textContent === "Invalid approval ID.");
@@ -378,10 +398,20 @@ async function checkUI(page, base) {
     await page.waitForSelector("#settings-dialog[open]");
     if (section) await page.click(`[data-section="${section}"]`);
   };
+  let arrive;
+  hold = new Promise((resolve) => { arrive = resolve; });
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  for (let n = 0; hold && n < 300; n++) await page.waitForTimeout(10);  // until the home has been asked
   Object.assign(settings, { connectors_enabled: false, telegram_chat_id: "42", quiet_hours_start: 22, provider_urls: { splash: "http://127.0.0.1:1/v1", unsloth: "http://127.0.0.1:2/v1" },
-    federation_enabled: true, federation_listener: "[Errno 49] Can't assign requested address", connectors: { email_configured: true, email_problem: "login" } });
+    federation_enabled: true, federation_listener: "[Errno 49] Can't assign requested address", connectors: { email_configured: true, email_problem: "login" },
+    mcp_servers: [{ id: 1, name: "Notes", transport: "stdio", command: "x" }], peers: [{ name: "tess", url: "http://127.0.0.1:1" }] });
   saves.length = 0;
   await openSettings("mcp");
+  const refreshed = page.waitForResponse((answer) => answer.url().includes("/api/activity"));
+  arrive();
+  await (await refreshed).finished();
+  await page.waitForTimeout(100);
+  check(await page.isVisible("#mcp-connectors-off"), "an older answer that comes later takes the place of the newer one");
   for (const [section, field, path] of [["mcp", "#mcp-name", "/api/mcp"], ["federation", "#peer-name", "/api/peers"],
     ["monitors", "#mon-name", "/api/monitors"]]) {
     await page.click(`[data-section="${section}"]`);
@@ -395,6 +425,17 @@ async function checkUI(page, base) {
       check(await page.isVisible("#mcp-connectors-off"), "the list of servers does not say that connectors are off");
     }
   }
+  // The home would replace an entry of the same name.
+  for (const [section, field, name] of [["mcp", "#mcp-name", "notes"], ["federation", "#peer-name", "Tess"]]) {
+    await page.click(`[data-section="${section}"]`);
+    await page.fill(field, name);
+    await page.press(field, "Enter");
+    await page.waitForFunction((n) => document.getElementById("toast").textContent.includes(`“${n}” exists already`), name, { timeout: 3000 })
+      .catch(() => errors.push("a name that is taken is not refused"));
+    check(added.length === 3 && await page.inputValue(field) === name, "a second entry replaces the one of the same name");
+    await page.fill(field, "");
+  }
+  settings.mcp_servers = settings.peers = [];
   check(await page.evaluate(() => {
     const toast = document.getElementById("toast"), box = toast.getBoundingClientRect();
     toast.style.pointerEvents = "auto";  // clicks go through it, and so would this question
@@ -437,6 +478,7 @@ async function checkUI(page, base) {
   await page.fill("#set-cal-urls", "https://example.org/a,b.ics\nhttps://example.org/c.ics");
   await page.fill("#set-github-token", "secret");
   await page.click('[data-section="models"]');
+  await page.fill("#key-openai", "sk-1");
   await page.fill("#set-splash-url", "http://127.0.0.1:3/v1");
   await page.fill("#set-unsloth-url", "");  // back to the usual address
   await page.click('[data-section="integrations"]');
@@ -450,8 +492,8 @@ async function checkUI(page, base) {
   await page.click("#settings-form button[type=submit]");
   await partly;
   const reloaded = await page.waitForResponse(base + "/api/state");
-  check(JSON.stringify(saves[0]) === JSON.stringify({ provider_urls: { splash: "http://127.0.0.1:3/v1", unsloth: "" }, github_token: "secret",
-    telegram_chat_id: "", quiet_hours_start: 21, calendar_ics_urls: ["https://example.org/a,b.ics", "https://example.org/c.ics"] }),
+  check(JSON.stringify(saves[0]) === JSON.stringify({ api_keys: { openai: "sk-1" }, provider_urls: { splash: "http://127.0.0.1:3/v1", unsloth: "" },
+    github_token: "secret", telegram_chat_id: "", quiet_hours_start: 21, calendar_ics_urls: ["https://example.org/a,b.ics", "https://example.org/c.ics"] }),
   "wrong settings posted " + JSON.stringify(saves[0]));
   await reloaded.finished();
   await page.waitForFunction(() => !document.getElementById("settings-dialog").open);
@@ -459,6 +501,15 @@ async function checkUI(page, base) {
   await openSettings("integrations");
   check(await page.inputValue("#set-github-token") === "" && await page.inputValue("#set-briefing-time") === "07:15",
     "settings opened with old values");
+  // Something is approved and removed while the dialog is open. Of a list only what he adds or removes himself counts.
+  const calendar = (name) => `https://example.org/${name}.ics`;
+  settings.calendar_ics_urls = [calendar("approved"), calendar("c")];
+  await page.fill("#set-cal-urls", [calendar("a,b"), calendar("mine")].join("\n"));
+  saves.length = 0;
+  await page.click("#settings-form button[type=submit]");
+  await page.waitForFunction(() => !document.getElementById("settings-dialog").open);
+  check(saves[0].calendar_ics_urls.join() === [calendar("approved"), calendar("mine")].join(), "Save drops what was approved meanwhile: " + saves[0].calendar_ics_urls);
+  await openSettings("integrations");
   // Selecting text with the mouse may end outside of the dialog.
   const field = await (await page.$("#set-cal-cli")).boundingBox();
   await page.mouse.move(field.x + 20, field.y + 10);
@@ -476,10 +527,11 @@ async function checkUI(page, base) {
   check(!await cut(), "settings cut off on a phone");
   await page.click("#close-settings-modal");
   await page.evaluate(() => document.querySelector('.lang-btn[data-lang="uk"]').click());
+  await page.waitForFunction(() => document.getElementById("being-meta").textContent.includes("спить"));  // it is drawn a moment after a click
   await openSettings("monitors");
-  const names = ["Anthropic", "Google Gemini", "OpenRouter / OpenAI", "http (Streamable HTTP JSON-RPC)", "Invoices [email_triage]",
+  const names = ["Anthropic", "Google Gemini", "OpenAI", "OpenRouter", "http (Streamable HTTP JSON-RPC)", "Invoices [email_triage]",
     "+ GitHub MCP", "+ Web Fetch MCP", "+ Filesystem MCP", "+ Custom HTTP MCP", "Anima", "Mica", "Nora", "openai:mica", "openai:updated", "primary"];
-  const english = (await page.$$eval("aside *, header *, .tabs *, .composer *, #panel-activity > :first-child *, "
+  const english = (await page.$$eval("aside *, header *, .tabs *, .composer *, #panel-activity > :first-child *, #panel-journal :is(.badge, .card-text), "
     + "#settings-dialog :is(label, strong, button, option, .settings-group-title, .status-tag, .status-note, .resource-meta span)",
   (nodes) => nodes.filter((n) => !n.children.length && /[a-z]{3}/i.test(n.textContent) && !/[а-яіїєґ]/i.test(n.textContent))
     .map((n) => n.textContent.trim()))).filter((text) => !names.includes(text));
@@ -496,10 +548,14 @@ async function checkLivePage(page, base) {
   const check = (condition, name) => { if (!condition) errors.push(name); };
   const minute = (n) => new Date(Date.UTC(2026, 2, 17, 21, 30 + n)).toISOString();
   const letter = (id, sender_type, content, more = {}) => ({ id, sender_type, content, created_at: minute(id), ...more });
-  const mica = { id: "primary", name: "Mica", model: "openai:mica", status: "sleeping" };
-  const nora = { id: "nora", name: "Nora", model: "openai:nora", status: "sleeping" };
+  const sent = (filename, mime_type) => ({ kind: "room_file", room_path: "out/" + filename, filename, mime_type });
+  const mica = { id: "primary", name: "Mica", model: "openai:mica", status: "sleeping", newest_letter: 60,
+    state: { mood: "calm, a little tired, and curious about tomorrow" } };
+  const nora = { id: "nora", name: "Nora", model: "openai:nora", status: "sleeping", newest_letter: 900 };
+  const noras = { being: nora, first_letter: 890,
+    messages: Array.from({ length: 30 }, (_, n) => letter(900 + n, "being", `${n ? "Again" : "Here"} is Nora. ` + "Some words. ".repeat(20))) };
   const state = { beings: [mica, nora], pending_approvals: [], tts: { configured: true }, computer_use: { mode: "ask", active: false } };
-  const life = { being: mica, notes: [1, 2].map((id) => ({ id, title: `Note ${id}`, content: "Text", versions: [{ content: "Before" }] })),
+  const life = { being: mica, notes: [1, 2].map((id) => ({ id, title: `Note ${id}`, content: "Text", versions: 1 })),
     messages: Array.from({ length: 60 }, (_, n) => letter(n + 1, n % 5 ? "being" : "creator", `Letter ${n + 1}. ` + "Some words. ".repeat(20))) };
   const monitor = { id: 5, name: "Calendar", kind: "calendar", enabled: true, interval_minutes: 15, problem: "Calendar file #1 unavailable." };
   const activity = { being_id: "primary", beings: [mica], monitors: [monitor], pending_approvals: [], life_signals: [] };
@@ -507,6 +563,7 @@ async function checkLivePage(page, base) {
   let changed = false;
   let refuse = false;
   let dreamt;
+  const dreams = [{ skipped: "busy" }, { skipped: "empty_reply" }, { consolidated: 3, insights: ["Trains"] }];
   const asked = [];
   const picture = await page.screenshot();  // as wide as a screen
   const silence = Buffer.concat([Buffer.from("RIFF"), Buffer.from(Uint32Array.of(80036).buffer), Buffer.from("WAVEfmt "),
@@ -520,13 +577,22 @@ async function checkLivePage(page, base) {
     if (url.startsWith("/api/tts/")) return route.fulfill({ contentType: "audio/wav", body: silence });
     if (changed && url.includes("/files/")) return route.fulfill({ status: 410, json: { error: "The file has been changed since it was sent." } });
     if (url.endsWith("/files/0")) return route.fulfill({ contentType: "image/png", body: picture });
+    if (url === "/api/dream") return route.fulfill({ json: dreams.shift() });
+    if (url === "/api/beings/nora/letters?before=900") {
+      return route.fulfill({ json: { messages: [letter(898, "being", "How are you?", { attachments: [sent("chart.png", "image/png")] }), letter(899, "being", "Words. ".repeat(200))] } });
+    }
+    if (url.startsWith("/api/beings/primary/room?path=")) {
+      return route.fulfill({ json: url.endsWith(".png") ? { picture: "data:image/png;base64," + picture.toString("base64") } : { content: "Dear tenant" } });
+    }
+    if (url === "/api/beings/primary/notes/2") return route.fulfill({ json: { versions: [{ content: "Before", saved_at: minute(1) }] } });
+    if (url === "/api/message" && state.paused) return route.fulfill({ json: { ok: true, paused: true } });
     if (url === "/api/message") {
       if (route.request().postDataJSON().text === "/dream") await new Promise((done) => { dreamt = done; });
       return route.fulfill({ json: { command: "/status", reply: route.request().postDataJSON().text === "/dream" ? "She has dreamt." : "Two residents, all asleep." } });
     }
     if (url === "/api/computer/allow" && refuse) return route.fulfill({ status: 400, json: { error: "This request is no longer waiting." } });
     const known = { "/api/state": state, "/api/beings/primary": life, "/api/activity?being=primary": activity,
-      "/api/beings/nora": { being: nora, messages: [letter(900, "being", "I am Nora")] }, "/api/activity?being=nora": { ...activity, being_id: "nora" } };
+      "/api/beings/nora": noras, "/api/activity?being=nora": { ...activity, being_id: "nora" } };
     await route.fulfill({ json: known[url] || {} });
   });
   await page.addInitScript(() => {
@@ -538,18 +604,27 @@ async function checkLivePage(page, base) {
       constructor() { super(); window.streams.push(this); }
       close() { this.readyState = 2; }
     };
-    window.news = (name) => window.streams.at(-1).dispatchEvent(new MessageEvent(name, { data: '{"data": {}}' }));
+    window.news = (name, data = {}) => window.streams.at(-1).dispatchEvent(new MessageEvent(name, { data: JSON.stringify({ data }) }));
+    window.sounds = [];
+    const play = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function() { window.sounds.push(this); return play.call(this); };
   });
   // News of the home, until the page shows the data of now. The model is only a mark in the header.
   let round = 0;
   const news = async (name = "life_signal") => {
-    life.being = { ...mica, model: `openai:round-${++round}` };
+    nora.model = `openrouter:anthropic/claude-round-${++round}`;
+    life.being = { ...mica, model: nora.model };
     await page.evaluate((event) => window.news(event), name);
     await page.waitForFunction((model) => document.getElementById("open-model-modal").textContent.includes(model), life.being.model);
   };
   const feed = page.locator("#chat-feed");
   const place = () => feed.evaluate((box) => [Math.round(box.scrollTop), Math.round(box.scrollHeight - box.clientHeight - box.scrollTop)]);
   const tab = (name) => page.click(`[data-tab="${name}"]`);
+  const says = (text, name) => page.waitForFunction((words) => document.getElementById("toast").textContent.includes(words), text).catch(() => errors.push(name));
+  const visit = async (name) => {
+    await page.click(`.being-item:has-text("${name}")`);
+    await page.waitForFunction((who) => document.querySelector("#being-name").textContent === who, name);
+  };
 
   // The page is open before the home is there.
   await page.goto(base + "/");
@@ -561,6 +636,7 @@ async function checkLivePage(page, base) {
   check(await page.textContent("#live-status") === "Home alive · listening" && await page.textContent("#being-name") === "Mica",
     "the page stays empty when the home comes back");
   check((await feed.textContent()).includes("2026-03-17 23:31"), "times are not those of the reader");  // Kyiv, UTC+2
+  check(!await page.$(".unread"), "on the first visit old letters are marked as new");
 
   // Letters: the newest one stays in view, and somebody who reads an older one stays there.
   check((await place())[1] < 2, "the newest letter is not shown");
@@ -580,6 +656,7 @@ async function checkLivePage(page, base) {
   check(Math.abs(await top() - stood) < 3, "the text moves away under the eyes of the reader");
   check(chosen.startsWith("Letter 13") && await page.evaluate(() => String(getSelection())) === chosen, "a refresh takes away the selected text");
   check((await page.textContent("#toast")).includes("below"), "a letter that is out of sight is not announced");
+  check((await feed.textContent()).includes("Letter 1. "), "a letter on the page vanishes when a new one comes");
   check(Math.abs((await place())[1] - before[1]) < 400 && (await place())[1] > 1000, "a refresh moves the reader");
   await page.evaluate(() => { document.getElementById("toast").textContent = ""; document.querySelector('.lang-btn[data-lang="uk"]').click(); });
   await page.evaluate(() => document.querySelector('.lang-btn[data-lang="en"]').click());
@@ -598,6 +675,18 @@ async function checkLivePage(page, base) {
   check(order.indexOf("My own letter") < order.indexOf("all asleep") && order.indexOf("all asleep") < order.indexOf("after the command"),
     "the answer to a command moves below newer letters");
 
+  // The button for her sleep says what has come of it.
+  for (const words of ["awake or dreaming", "not a readable dream", "episodes: 3 → insights: 1"]) {
+    await page.click("#btn-dream");
+    await says(words, "the page does not say what has come of her sleep: " + words);
+  }
+  // An input method needs Enter to confirm a word.
+  const devtools = await page.context().newCDPSession(page);
+  await page.focus("#chat-input");
+  await devtools.send("Input.imeSetComposition", { text: "かな", selectionStart: 2, selectionEnd: 2 });
+  await devtools.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 229 });
+  check(await page.isEnabled("#chat-input") && await page.inputValue("#chat-input") === "かな", "a letter is sent before its last word is complete");
+
   // The answer to a slow command is found at the end, also if somebody else was shown meanwhile.
   await page.fill("#chat-input", "/dream");
   await page.click("#btn-send");
@@ -611,16 +700,16 @@ async function checkLivePage(page, base) {
   check((await page.locator("#chat-feed .msg-row").last().textContent()).includes("has dreamt"), "the answer to a slow command is out of sight");
 
   // What letters can hold.
-  const sent = (filename, mime_type) => ({ kind: "room_file", room_path: "out/" + filename, filename, mime_type });
   life.messages.push(letter(65, "being", ["```python title=a.py", "print(1)", "```", "<https://example.org/a> and **[site](https://example.org/b)**",
-    "logs/*old* and src\\*new*", "glob **/*.py or src/**/*.ts", "**Monday**/**Tuesday**, *he*/*she*, yes/**no**", "*...and then we left.*",
+    "logs/*old* and src\\*new*", "glob **/*.py or src/**/*.ts", "skip **/node_modules/** and **/dist,**/build, but read **/etc/hosts**",
+    "**Monday**/**Tuesday**, *he*/*she*, yes/**no**", "*...and then we left.*",
     "Run ```ls -la``` in the folder first.", "Then start this:", "```bash", "pip install anima", "```"].join("\n"), { attachments: [sent("chart.png", "image/png"), sent("report & plan.pdf", "application/pdf")] }));
   await news();
   const last = page.locator("#chat-feed .msg-row").last();
   check((await last.locator(".md-code-head span").allTextContents()).join() === "python,bash"
     && (await last.locator(".md-code-pre").allTextContents()).join() === "print(1),pip install anima", "code with a title is not shown as code");
   const words = await last.locator(".md-body").evaluate((node) => node.innerText);
-  check(words.includes("glob **/*.py or src/**/*.ts") && words.includes("Monday/Tuesday, he/she, yes/no") && words.includes("\n...and then we left.")
+  check(words.includes("glob **/*.py or src/**/*.ts\nskip **/node_modules/** and **/dist,**/build, but read /etc/hosts\nMonday/Tuesday, he/she, yes/no\n...and then we left.")
     && words.includes("in the folder first.\nThen start this:"), "asterisks or backticks are read wrongly: " + words);
   check(await last.locator(".md-body a").evaluateAll((links) => links.map((a) => a.href).join()) === "https://example.org/a,https://example.org/b"
     && await last.locator("strong a").count() === 1 && !(await last.textContent()).includes("<https"), "links in brackets or in bold do not work");
@@ -636,6 +725,13 @@ async function checkLivePage(page, base) {
     img.dispatchEvent(new Event("load"));
   });
   check((await place())[1] < 2, "a picture pushes the newest letter out of sight");
+
+  // The page is open on another device over plain http, where browsers offer no clipboard to it.
+  await last.locator(".md-code-head button").first().click();
+  await page.fill("#chat-input", "");
+  await page.keyboard.press("ControlOrMeta+V");
+  check(!await page.evaluate(() => isSecureContext) && await page.inputValue("#chat-input") === "print(1)", "code cannot be copied on another device");
+  await page.fill("#chat-input", "");
 
   // She has written on in the files since.
   changed = true;
@@ -661,17 +757,55 @@ async function checkLivePage(page, base) {
   await page.waitForFunction(() => document.getElementById("toast").textContent.includes("The voice service is off."), null, { timeout: 3000 })
     .catch(() => errors.push("a missing voice does not say why"));
 
+  await listen("Another letter").click();
+  await visit("Nora");
+  check(await page.evaluate(() => window.sounds.length > 2 && window.sounds.every((sound) => sound.paused)), "a letter that has left the page is still read aloud");
+
+  // Older letters come when he asks for them, and stay. What he reads keeps its place, also when their pictures arrive.
+  changed = false;
+  await feed.evaluate((box) => { box.scrollTop = 0; });
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  const older = feed.getByRole("button", { name: "Show older letters" });
+  const first = () => feed.locator(".msg", { hasText: "Here is Nora" }).evaluate((node) => node.getBoundingClientRect().top);
+  const stays = await first();
+  const pictured = page.evaluate(() => new Promise((done) => { document.getElementById("chat-feed").addEventListener("load", done, { capture: true, once: true }); }).then(() => {}));
+  await older.click();
+  await pictured;
+  check(Math.abs(await first() - stays) < 3 && await older.count() === 1, "older letters push away what he reads");
+  noras.first_letter = 898;
+  await news();
+  check(await feed.locator(".msg").count() === 32 && (await feed.locator(".msg").first().textContent()).includes("How are you?") && !await older.count(),
+    "older letters are not where they belong");
+  // After a long absence some may be missing in between. Then the older ones have to be asked for again.
+  noras.messages = [letter(990, "being", "Long after")];
+  await news();
+  check(!(await feed.textContent()).includes("How are you?") && await older.count() === 1, "letters are missing in between, and nothing says so");
+  await visit("Mica");
+
   // Other tabs: an open entry stays open, the focus stays on its button, and a slow click still counts.
   await tab("notes");
   await page.click("#panel-notes .card:nth-child(2) summary");
-  life.notes = [{ id: 3, title: "Note 3", content: "New", versions: [{ content: "Before" }] }, ...life.notes];
+  await page.waitForSelector("#panel-notes pre", { timeout: 3000 }).catch(() => errors.push("the earlier versions of a note do not come"));
+  life.notes = [{ id: 3, title: "Note 3", content: "New", versions: 1 }, ...life.notes];
   await news();
-  check(await page.$$eval("#panel-notes details", (all) => all.map((d) => d.open).join()) === "false,false,true", "a refresh closes what is open");
+  check(await page.$$eval("#panel-notes details", (all) => all.map((d) => `${d.open} ${d.textContent}`).join())
+    === "false Previous versions (1),false Previous versions (1),true Previous versions (1)[2026-03-17 23:31]\nBefore", "a refresh closes what is open");
   await page.evaluate(() => getSelection().selectAllChildren(document.querySelector("#panel-notes h3")));
   await news();
   check(await page.evaluate(() => String(getSelection())) === "Note 3", "a refresh takes away a selection in a note that has not changed");
   await tab("activity");
   check((await page.textContent("#panel-activity")).includes("Calendar file #1 unavailable."), "a monitor that sees nothing looks fine");
+  activity.monitors = [monitor, { ...monitor, id: 6, name: "Shop", problem: "", last_state: { down: true, error: "HTTP Error 503" } },
+    { ...monitor, id: 7, name: "Old", enabled: false }];
+  activity.mcp_servers = [{ name: "notes", transport: "stdio", enabled: true, last_error: "exited early" }, { name: "maps", transport: "http", enabled: false }];
+  activity.recent_episodes = [{ id: 2, status: "running" }, { id: 1, status: "done" }];
+  await news();
+  const lines = await page.$$eval("#panel-activity .act-item", (items) => items.map((item) => item.textContent));
+  for (const words of ["Shop · every 15 min⚠️ Service unavailable: HTTP Error 503Check now", "Old · every 15 min · offCheck now",
+    "notesstdio · 0 tools · ⚠ exited early", "mapshttp · 0 tools · off"]) {
+    check(lines.some((line) => line.endsWith(words)), "Activity does not say: " + words);
+  }
+  check(lines.at(-2).endsWith("(in progress)") && lines.at(-1).endsWith("(quiet waking)"), "a waking under way looks like one that is over");
   await page.focus("[data-check-id='5']");
   activity.life_signals = [{ category: "meeting_prep", severity: "info", title: "Lunch" }];
   activity.pending_approvals = [{ id: 1, being_id: "primary", action_type: "send_email", summary: "Mail", payload: {} }];
@@ -690,6 +824,58 @@ async function checkLivePage(page, base) {
   await page.waitForTimeout(150);
   check(asked.includes("/api/monitors/5/check"), "a refresh swallows a slow click");
   activity.pending_approvals = [];
+
+  // The journal: a new waking comes on top, and what he reads keeps its place.
+  const waking = (id) => ({ id, status: "done", trigger: "manual", model: "openai:mica", summary: "Slept well. ".repeat(30),
+    messages: [{ role: "assistant", text: "A thought. ".repeat(90) }] });
+  life.episodes = Array.from({ length: 12 }, (_, n) => waking(12 - n));
+  await tab("journal");
+  await news();
+  const height = () => page.$eval('[data-key="waking8"]', (card) => card.getBoundingClientRect().top);
+  await page.$eval('[data-key="waking8"]', (card) => { card.querySelector("details").open = true; card.scrollIntoView(); });
+  const read = await height();
+  life.episodes = [waking(13), ...life.episodes];
+  await news();
+  check(Math.abs(await height() - read) < 3, "the entry that he reads in the journal moves away");
+  await page.$eval("#panel-journal", (box) => { box.querySelector("details[open]").open = false; box.scrollTop = 0; });
+  life.episodes = [waking(14), ...life.episodes];
+  await news();
+  check(await page.$eval("#panel-journal", (box) => box.scrollTop) === 0, "a new waking is out of sight");
+
+  // A letter that he does not see leaves a mark until he opens it.
+  const marked = () => page.$$eval(".being-item, #btn-toggle-sidebar, .tab", (nodes) => nodes.filter((node) => node.matches(".unread") || node.querySelector(".unread"))
+    .map((node) => node.id || node.dataset.tab || node.querySelector(".being-item-name").textContent).join());
+  nora.newest_letter = 991;
+  await page.evaluate(() => {
+    document.getElementById("toast").hidden = true;
+    window.news("message_to_creator", { being_id: "nora", content: "Please call me today" });
+  });
+  await says("Nora: Please call me today", "nobody tells of a letter from another resident");
+  check(await page.evaluate(() => {
+    const toast = document.getElementById("toast");
+    toast.hidden = false;
+    window.news("message_to_creator", { being_id: "nora", content: "And one more" });
+    return toast.textContent;
+  }) === "Nora: Please call me today", "a letter hides a message that he is just reading");
+  mica.newest_letter = 67;
+  await news();
+  check(await marked() === "Mica,Nora,btn-toggle-sidebar,letters", "letters that he has not seen are not marked: " + await marked());
+  await tab("letters");
+  await page.waitForFunction(() => !document.querySelector(".tab.unread"), null, { timeout: 3000 }).catch(() => {});
+  check(await marked() === "Nora,btn-toggle-sidebar", "the mark does not go when the letters are opened: " + await marked());
+
+  // A paused home says so, and who is awake finishes her waking.
+  Object.assign(state, { paused: true });
+  Object.assign(activity, { paused: true, being: { ...mica, status: "awake" } });
+  await news();
+  check((await page.textContent("#live-status")).startsWith("Home paused") && (await page.textContent("#being-meta")).endsWith("paused"),
+    "a paused home looks as if it listened");
+  check(await page.textContent(".activity-header-bar .badge") === "paused · awake", "Activity does not say that she is awake in a paused home");
+  await page.fill("#chat-input", "Hello?");
+  await page.click("#btn-send");
+  await says("Home paused: letters wait", "a letter to a paused home gets no answer and no reason");
+  Object.assign(state, { paused: false });
+  activity.paused = false;
 
   // Access to the computer: another request does not take over the button of the first, and what is over is gone.
   const ask = (reason, minutes) => { state.computer_use = { mode: "ask", active: false, pending: { being_id: "primary", reason, minutes } }; };
@@ -717,22 +903,38 @@ async function checkLivePage(page, base) {
   await page.click("#btn-cu-allow");
   check((await allowed).postData() === JSON.stringify({ minutes: 60, request: { being_id: "primary", reason: "Read the mail", minutes: 60 } }),
     "the home does not learn which request was allowed");
+  // Who has the computer stays in sight, with the button that ends it in its place, while another resident asks.
+  state.computer_use = { mode: "ask", active: true, granted_to: ["primary"], granted_until: new Date(Date.now() + 3600000).toISOString() };
+  await news();
+  const stop = await page.locator("#btn-cu-revoke").boundingBox();
+  check(stop && (await page.textContent("#cu-active")).includes("Mica") && !await page.isVisible("#cu-banner"), "access to the computer is not shown");
+  const request = { being_id: "nora", reason: "Draw a plan", minutes: 10 };
+  state.computer_use.pending = request;
+  await news();
+  check((await page.textContent("#cu-active")).includes("Mica") && (await page.textContent("#cu-banner")).includes("Nora"), "a request hides who has the computer");
+  check(JSON.stringify(await page.locator("#btn-cu-revoke").boundingBox()) === JSON.stringify(stop), "a request moves the button that ends access");
+  for (const [button, body, said] of [["#btn-cu-revoke", {}, "Computer Use revoked"], ["#btn-cu-deny", { request }, "Nora: Computer Use denied"]]) {
+    const sent = page.waitForRequest(base + "/api/computer/revoke");
+    await page.click(button);
+    check((await sent).postData() === JSON.stringify(body), button + " says something else to the home");
+    await page.waitForFunction((words) => document.getElementById("toast").textContent === words, said, { timeout: 3000 })
+      .catch(() => errors.push(button + " does not say what it has done"));
+  }
+  nora.name = "mica";
+  await news();
+  check((await page.textContent("#cu-active-text")).endsWith("Mica (primary)"), "nobody can tell which of two residents has the computer");
+  check((await page.textContent("#cu-banner-text")).includes("mica (nora)"), "nobody can tell which of two residents asks for the computer");
+  nora.name = "Nora";
+  state.computer_use = { mode: "ask", active: true, granted_to: [], granted_until: state.computer_use.granted_until };
+  await news();
+  check((await page.textContent("#cu-active-text")).endsWith("all residents"), "nobody can tell that everybody has the computer");
+  await page.waitForTimeout(300);  // the click has refreshed the page, too
   state.computer_use = { mode: "ask", active: true, granted_to: ["primary"], granted_until: new Date().toISOString() };
   await news();
-  check(await page.isVisible("#btn-cu-revoke"), "access to the computer is not shown");
-  // One button denies a request that waits, and otherwise ends all access.
-  for (const pending of [{ being_id: "nora", reason: "Draw a plan", minutes: 10 }, undefined]) {
-    state.computer_use.pending = pending;
-    await news();
-    const sent = page.waitForRequest(base + "/api/computer/revoke");
-    await page.click("#btn-cu-revoke");
-    check((await sent).postData() === JSON.stringify({ request: pending }), "the button of a request does not say which one it denies");
-  }
-  await page.waitForTimeout(300);  // the click has refreshed the page, too
-  state.computer_use.granted_until = new Date().toISOString();
-  await news();
+  check(!await page.isVisible("#cu-banner"), "a request that is decided is still shown");
   state.computer_use = { mode: "ask", active: false };
-  await page.waitForFunction(() => document.getElementById("cu-banner").hidden, null, { timeout: 4000 }).catch(() => errors.push("access that is over is still shown"));
+  await page.waitForFunction(() => document.getElementById("cu-active").hidden, null, { timeout: 4000 })
+    .catch(() => errors.push("access that is over is still shown"));
 
   // A tab that nobody sees does not hold a connection.
   const hide = (hidden) => page.evaluate((value) => {
@@ -742,6 +944,16 @@ async function checkLivePage(page, base) {
   }, hidden);
   const [away, back] = [await hide(true), await hide(false)];
   check(away.endsWith(",2") && back === `${Number(away.split(",")[0]) + 1},1`, `hidden tabs hold connections: ${away} ${back}`);
+
+  // On a tablet, or in a part of the screen, with long words.
+  await page.evaluate(() => document.querySelector('.lang-btn[data-lang="uk"]').click());
+  await news();
+  for (const width of [1280, 1024, 910]) {
+    await page.setViewportSize({ width, height: 700 });
+    check(await page.$$eval(".topbar button", (all) => all.every((button) => button.getBoundingClientRect().right <= innerWidth)),
+      `buttons are out of the window at ${width} px`);
+  }
+  await page.evaluate(() => document.querySelector('.lang-btn[data-lang="en"]').click());
 
   // On a phone.
   await page.setViewportSize({ width: 360, height: 640 });
@@ -760,11 +972,20 @@ async function checkLivePage(page, base) {
     return box.scrollHeight > box.clientHeight && shown > 0.2 && shown < 0.8;
   }), "nothing tells that a request goes on below");
   state.computer_use = { mode: "ask", active: false };
-  life.room_files = [{ path: "letters/2026-12-25-from-the-landlord-about-the-heating.txt", size: 10 }];
+  life.room_files = [{ path: "letters/2026-12-25-from-the-landlord-about-the-heating.txt", size: 10 }, { path: "photo.png", size: 10 }];
   await news();
   await tab("room");
   check(await page.$$eval("#panel-room .section-row .btn", (all) => all.length && all.every((btn) => btn.offsetHeight < 40)), "the word on a button is broken");
+  for (const button of await page.$$("#panel-room .btn")) await button.click();
+  await page.waitForFunction(() => document.querySelector("#panel-room pre")?.textContent === "Dear tenant" && document.querySelector("#panel-room img")?.naturalWidth)
+    .catch(() => errors.push("a picture in a room is not shown"));
+  check(await page.$eval("#panel-room", (box) => box.scrollWidth <= box.clientWidth), "a picture is wider than the room");
   await tab("letters");
+  await devtools.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+  await page.fill("#chat-input", "Dear Mica,");
+  await page.press("#chat-input", "Enter");
+  check(await page.inputValue("#chat-input") === "Dear Mica,\n", "the return key of a phone sends an unfinished letter");
+  await devtools.send("Emulation.setTouchEmulationEnabled", { enabled: false });
   await page.fill("#chat-input", "/");
   check(await page.$eval("#slash-menu", (menu) => menu.offsetHeight <= innerHeight * 0.25 && menu.scrollHeight >= menu.clientHeight), "the commands cover the letters");
   await page.fill("#chat-input", "");
@@ -784,14 +1005,36 @@ async function checkLivePage(page, base) {
   check(await page.evaluate(() => getComputedStyle(document.activeElement.nextElementSibling).boxShadow) !== "none", "the focus on a switch cannot be seen");
   await page.click('[data-section="monitors"]');
   check((await page.textContent("#settings-monitors-list")).includes("Calendar file #1 unavailable."), "the settings hide what a monitor cannot read");
+  check((await page.textContent("#settings-monitors-list")).includes("Service unavailable: HTTP Error 503"), "a site that is down looks fine in the settings");
+  await page.fill("#mon-name", "calendar");
+  await page.press("#mon-name", "Enter");
+  await says("“calendar” exists already", "a second monitor replaces the one of the same name");
+  check(!asked.includes("/api/monitors"), "a monitor was replaced");
+  await page.click("#close-settings-modal");
+
+  // A phone loads the page again when he comes back to it. Each resident keeps her draft and her mark until then.
+  await page.setViewportSize({ width: 1280, height: 720 });
+  nora.newest_letter = 992;
+  await news();
+  await page.fill("#chat-input", "A long letter to Mica");
+  await page.reload();
+  await page.waitForFunction(() => !document.getElementById("chat-input").disabled);
+  check(await page.inputValue("#chat-input") === "A long letter to Mica" && await marked() === "Nora,btn-toggle-sidebar", "a draft or a mark is lost with the page");
+  await visit("Nora");
+  check(await page.inputValue("#chat-input") === "" && await marked() === "", "the draft has gone to somebody else");
+  await visit("Mica");
+  await page.click("#btn-send");
+  await page.waitForFunction(() => !document.getElementById("chat-input").value && !document.getElementById("chat-input").disabled);
+  await page.reload();
+  await page.waitForFunction(() => !document.getElementById("chat-input").disabled);
+  check(await page.inputValue("#chat-input") === "", "a letter that was sent is there again as a draft");
   if (errors.length) throw Error(errors.join("; "));
 }
 
-async function withPage(options, use) {
+async function withPage(options, use, base = "http://127.0.0.1:8000") {
   const browser = await chromium.launch();
   try {
     const page = await browser.newPage(options);
-    const base = "http://127.0.0.1:8000";
     await page.route(base + "/**", route => {
       const asset = route.request().url().slice(base.length);
       const file = { "/": "index.html", "/style.css": "style.css", "/app.js": "app.js" }[asset];
@@ -804,4 +1047,4 @@ async function withPage(options, use) {
 }
 
 test("late responses and dismissed approvals cannot cross resident views", () => withPage({}, checkUI));
-test("the page stays usable while the home goes on", () => withPage({ timezoneId: "Europe/Kyiv" }, checkLivePage));
+test("the page stays usable while the home goes on", () => withPage({ timezoneId: "Europe/Kyiv" }, checkLivePage, "http://home.tail1234.ts.net"));

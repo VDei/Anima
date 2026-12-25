@@ -3,12 +3,15 @@
 import hashlib
 import http.server
 import json
+import os
 import socket
 import sys
 import threading
 import time
+import zoneinfo
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
@@ -16,7 +19,8 @@ import pytest
 
 from anima.config import Config
 from anima.core.world import World
-from anima.tools import web
+from anima.timezones import _USUAL_NAMES, find_zone
+from anima.tools import connectors, web
 from anima.tools.registry import ToolContext, execute_tool
 from anima.web.server import create_server
 
@@ -119,7 +123,7 @@ def test_the_same_overlap_is_told_once(home):
 @pytest.mark.parametrize("meanwhile", ["moved", "deleted", "free", "deleted beside an entry that cannot be read"])
 def test_an_overlap_that_was_solved_and_comes_back_is_told_again(home, meanwhile):
     interview, half_past = event("Interview", NOON), NOON + timedelta(minutes=30)
-    odd = [event("Old", NOON + timedelta(days=9), zone="W. Europe Standard Time")] if "beside" in meanwhile else []
+    odd = [event("Old", NOON + timedelta(days=9), zone="Customized Time Zone")] if "beside" in meanwhile else []
     solved = {"moved": [event("Dentist", NOON + timedelta(hours=6), SEQUENCE=1)], "free": [event("Dentist", half_past, SEQUENCE=1, TRANSP="TRANSPARENT")]}
     home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 0})
     told = []
@@ -196,8 +200,54 @@ def test_a_calendar_of_somebody_else_cannot_hold_up_the_home(home, entries):
     assert time.monotonic() - start < 6 and len(signals(home)) <= 20
 
 
+@pytest.mark.parametrize("zone, utc", [
+    ("FLE Standard Time", 10), ("W. Europe Standard Time", 11), ("Pacific Standard Time (Mexico)", 20), ("UTC", 12), ("GMT Standard Time", 12),
+    ("/mozilla.org/20050126_1/Europe/Kyiv", 10), ("/softwarestudio.org/Tzfile/America/Argentina/Buenos_Aires", 15), ("Europe/Kyiv", 10),
+])
+def test_the_meetings_of_outlook_and_thunderbird_are_seen(home, zone, utc):
+    """Outlook and Exchange have names of their own for the time zones."""
+    calendar(home, event("Dentist", datetime(2026, 1, 20, 12), zone=zone))
+    home.monitors.add_monitor(kind="calendar", name="Calendar")
+    home.monitors.tick_due(now_utc=datetime(2026, 1, 20, utc, tzinfo=timezone.utc) - timedelta(minutes=10))
+    assert [s["severity"] for s in signals(home, "meeting_prep")] == ["urgent"]
+
+
+def test_a_zone_is_found_by_its_old_and_its_new_name(monkeypatch, tmp_path):
+    """Debian has moved the old names to a package of their own, and Google still sends Europe/Kiev."""
+    assert all(find_zone(name) and ZoneInfo(usual) for name, usual in _USUAL_NAMES.items())
+    summer = datetime(2026, 7, 1, tzinfo=timezone.utc)
+    for here, asked in (("Europe/Kyiv", "Europe/Kiev"), ("Europe/Kiev", "Europe/Kyiv")):
+        folder = tmp_path / here.replace("/", "_")
+        (folder / "Europe").mkdir(parents=True)
+        source = next(path for path in (Path(root) / name for root in zoneinfo.TZPATH for name in (here, asked)) if path.is_file())
+        (folder / here).write_bytes(source.read_bytes())
+        with monkeypatch.context() as patched:
+            patched.setitem(sys.modules, "tzdata", None)
+            zoneinfo.reset_tzpath([str(folder)])
+            ZoneInfo.clear_cache()
+            find_zone.cache_clear()
+            try:
+                assert find_zone(asked).utcoffset(summer) == timedelta(hours=3) and find_zone("Europe") is None
+                assert Config(home=tmp_path, user_timezone=asked).get_timezone().utcoffset(summer) == timedelta(hours=3)
+            finally:
+                zoneinfo.reset_tzpath()
+                ZoneInfo.clear_cache()
+                find_zone.cache_clear()
+
+
+@pytest.mark.parametrize("rule, dates", [
+    ("FREQ=MONTHLY", "01-31 03-31 05-31"), ("FREQ=MONTHLY;BYMONTHDAY=-1", "01-31 02-28 03-31 04-30 05-31"), ("FREQ=MONTHLY;INTERVAL=2;COUNT=2", "01-31 03-31"),
+    ("FREQ=MONTHLY;BYDAY=2TU,-1FR", "01-30 02-10 02-27 03-10 03-27 04-14 04-24 05-12 05-29"), ("FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;UNTIL=20260401T000000Z", "01-30 02-27 03-31"),
+    ("FREQ=MONTHLY;BYDAY=FR;BYMONTHDAY=13", "02-13 03-13"), ("FREQ=YEARLY", "01-31"), ("FREQ=YEARLY;BYMONTH=3,5;BYDAY=1SU", "03-01 05-03"),
+])
+def test_monthly_and_yearly_dates_come_back(home, rule, dates):
+    calendar(home, event("Rent", datetime(2025, 1, 31, 9, tzinfo=timezone.utc) if "COUNT" not in rule else datetime(2026, 1, 31, 9, tzinfo=timezone.utc), RRULE=rule))
+    events = home.connectors.fetch_calendar_events(now_utc=datetime(2026, 1, 15, tzinfo=timezone.utc), hours_ahead=24 * 140)
+    assert [e["start"][5:10] for e in events] == dates.split()
+
+
 def test_an_entry_in_an_unknown_time_zone_does_not_hide_the_others(home):
-    odd = event("Old", NOON + timedelta(days=9), zone="W. Europe Standard Time")
+    odd = event("Old", NOON + timedelta(days=9), zone="Customized Time Zone")
     standup = event("Standup", NOON - timedelta(days=5), 15, RRULE="FREQ=DAILY")
     moved = event("Standup", NOON + timedelta(hours=3), 15, RECURRENCE_ID=f"{NOON:%Y%m%dT%H%M%SZ}", SEQUENCE=1)
     dentist = event("Dentist", NOON + timedelta(hours=1))
@@ -217,7 +267,7 @@ def test_an_entry_that_can_no_longer_be_read_keeps_its_reminder(home):
     home.monitors.add_monitor(kind="calendar", name="Calendar")
     home.monitors.tick_due(now_utc=NOON - timedelta(minutes=55))
     assert [s["title"] for s in signals(home, "meeting_prep") if not s["consumed_at"]]
-    calendar(home, event("Interview", NOON, zone="W. Europe Standard Time"), event("Dentist", NOON + timedelta(days=2)))
+    calendar(home, event("Interview", NOON, zone="Customized Time Zone"), event("Dentist", NOON + timedelta(days=2)))
     home.monitors.tick_due(now_utc=NOON - timedelta(minutes=35))
     assert [s["title"] for s in signals(home, "meeting_prep") if not s["consumed_at"]]
     calendar(home, event("Dentist", NOON + timedelta(days=2)))
@@ -263,6 +313,15 @@ def test_the_briefing_of_a_full_day_names_every_meeting_and_the_conflict(home):
     home.proactive.trigger_briefing("primary", now_local=NOON - timedelta(hours=3), manual=True)
     summary = home.store.query_one("SELECT summary FROM life_signals WHERE category='briefing' ORDER BY id DESC")["summary"]
     assert "more, see connectors(action='calendar_upcoming')" in summary
+
+
+def test_a_calendar_link_of_icloud_is_read(home):
+    link = "webcal://p47-caldav.icloud.com/published/2/MTk"
+    asked = home.approvals.create(being_id="primary", action_type="add_connector", summary="My calendar", payload={"kind": "calendar_ics_url", "value": link})
+    home.approvals.decide(asked["id"], approve=True)
+    with patch.object(connectors, "_is_public_url", return_value=(False, "")) as looked_up:
+        home.connectors.fetch_calendar_events()
+    assert home.config.calendar_ics_urls == [link] and looked_up.call_args[0][0] == "https://p47-caldav.icloud.com/published/2/MTk"
 
 
 # ---- monitors that see nothing, or something else
@@ -449,6 +508,13 @@ def test_a_home_whose_proxy_alone_finds_names_has_a_connection(home, site, netwo
     assert home.monitors.connection()[1]
 
 
+def test_a_subscribed_calendar_tells_whether_the_home_has_a_connection(home, monkeypatch):
+    monkeypatch.setattr("anima.core.monitors._ask_server", lambda address: 2 if address == "https://calendar.example/a.ics" else 0)
+    assert not home.monitors.connection()[1]
+    home.config.calendar_ics_urls = ["webcal://calendar.example/a.ics"]
+    assert home.monitors.connection()[1]
+
+
 def test_a_command_that_prints_text_is_no_calendar(home):
     script = home.config.home / "agenda.py"
     script.write_text("import sys; sys.stdout.buffer.write(b'Interview at 09:30 in the caf\\xe9')")  # an old program, with an odd letter
@@ -456,6 +522,22 @@ def test_a_command_that_prints_text_is_no_calendar(home):
     monitor = home.monitors.add_monitor(kind="calendar", name="Calendar")
     assert "need iCalendar data" in home.monitors.run_monitor(monitor)["state"]["warnings"][0]
     assert "Interview at 09:30" in tools_of(home)("connectors", action="calendar_today")
+
+
+def test_a_calendar_command_cannot_ask_in_the_terminal_of_the_home(home):
+    script = home.config.home / "agenda.py"
+    script.write_text("import sys; print(sys.stdin.read() or 'Interview at 09:30')")
+    home.config.calendar_cli_cmd = f"{sys.executable} {script}"
+    (keyboard, typed), before = os.pipe(), os.dup(0)
+    try:
+        os.dup2(keyboard, 0)
+        os.write(typed, b"What the owner types")
+        os.close(typed)
+        assert "Interview at 09:30" in tools_of(home)("connectors", action="calendar_today")
+    finally:
+        os.dup2(before, 0)
+        os.close(before)
+        os.close(keyboard)
 
 
 def test_who_can_connect_a_calendar_is_told_how(home):

@@ -9,19 +9,25 @@ from typing import Any
 from ..config import Config
 from ..core.charter import _wake_time, delivered_creator_messages
 from ..core.habits import HabitTracker, cut_short
+from ..providers.base import ProviderError
 from ..providers.router import ModelRouter
 from ..store import Store, utc_now
 from .lint import format_lint_report, lint_memory_graph
-from .recall import MemoryEngine
+from .recall import MemoryEngine, Question
+
+
+def _waiting(store: Store, being_id: str, *, after: int = 0) -> int:
+    row = store.query_one(
+        "SELECT COUNT(*) AS n FROM episodes WHERE being_id = ? AND status = 'done' "
+        "AND consolidated = 0 AND trigger != 'dream' AND id > ?",
+        (being_id, after),
+    )
+    return int(row["n"]) if row else 0
 
 
 def should_dream(store: Store, being_id: str, *, threshold: int = 5) -> bool:
-    row = store.query_one(
-        "SELECT COUNT(*) AS n FROM episodes WHERE being_id = ? AND status = 'done' "
-        "AND consolidated = 0 AND trigger != 'dream'",
-        (being_id,),
-    )
-    return bool(row and int(row["n"]) >= max(1, threshold))
+    """Whether enough wakings wait for a dream. If the last one has failed, only those since then count, or it would fail after each waking."""
+    return _waiting(store, being_id, after=store.kv_get(f"dream_failed:{being_id}", 0)) >= max(1, threshold)
 
 
 _DREAM_KEYS = {"insights", "focus_threads", "mental_models", "creator_profile", "voice_anchor"}
@@ -59,9 +65,11 @@ def consolidate_sleep(
     being_id = being_row["id"]
     cfg = getattr(router, "config", None)
     zone = cfg.get_timezone() if isinstance(cfg, Config) else None
-    # So many wakings can only wait if dreams have failed for long, maybe because of one of them. Take a few at a time, and give
-    # up on those with which it fails again.
-    stuck = should_dream(store, being_id, threshold=2 * max(max_episodes, int(cfg.dream_every_episodes) if isinstance(cfg, Config) else 0))
+    # So many wakings can only wait if dreams have failed for long, maybe because of one of them. Take a few at a time, without
+    # anything else that the model could object to, and give up on those with which it fails again.
+    failed = f"dream_failed:{being_id}"
+    enough = 2 * max(max_episodes, int(cfg.dream_every_episodes) if isinstance(cfg, Config) else 0)
+    stuck = bool(store.kv_get(failed)) and _waiting(store, being_id) >= enough
     episodes = store.query(
         "SELECT id, trigger, started_at, ended_at, summary, mood, intention, messages, habit_eligible "
         "FROM episodes WHERE being_id = ? AND status = 'done' AND consolidated = 0 AND trigger != 'dream' "
@@ -73,7 +81,7 @@ def consolidate_sleep(
 
     # DREAM still consolidates autobiographical memories. Do not infer a
     # creator profile from a digest that includes opted-out conversation.
-    life_partner_mode = life_partner_mode and all(ep["habit_eligible"] for ep in episodes)
+    life_partner_mode = life_partner_mode and not stuck and all(ep["habit_eligible"] for ep in episodes)
     identity = json.loads(being_row["identity"])
     state = json.loads(being_row["state"])
 
@@ -108,11 +116,11 @@ def consolidate_sleep(
             f"Intention left: {ep.get('intention') or '-'}"
         )
 
-    existing_models = store.query(
-        "SELECT subject, summary, caveat, confidence, evidence_count FROM mental_models "
-        "WHERE being_id = ? ORDER BY updated_at DESC LIMIT 16",
+    digest = "\n\n".join(digest_parts)
+    existing_models = [] if stuck else sorted(store.query(  # first those of whom the wakings speak
+        "SELECT subject, summary, caveat, confidence, evidence_count FROM mental_models WHERE being_id = ? ORDER BY updated_at DESC",
         (being_id,),
-    )
+    ), key=lambda m: Question(m["subject"]).answer(digest)[0], reverse=True)[:16]
     habit_row = store.query_one("SELECT profile FROM creator_habits WHERE being_id = ?", (being_id,))
     existing_habit_profile: dict[str, Any] = {}
     if life_partner_mode and habit_row:
@@ -125,7 +133,7 @@ def consolidate_sleep(
     lint_block = ""
     try:
         lint_report = lint_memory_graph(store, being_id)
-        lint_block = format_lint_report(lint_report, compact=True)
+        lint_block = "" if stuck else format_lint_report(lint_report, compact=True)
     except Exception:
         lint_block = ""
 
@@ -141,7 +149,7 @@ def consolidate_sleep(
         "Respond ONLY with valid JSON of this shape:\n"
         '{"insights": ["1 to 3 concise autobiographical insights or lessons"], '
         '"focus_threads": ["up to 4 active questions, curiosities, or ongoing projects"], '
-        '"mental_models": [{"subject": "person, project, or concept (2-40 chars)", "summary": "concise evolving synthesis of what you have learned (1-3 sentences)", "caveat": "optional short open check, uncertainty, or boundary condition (empty string if none)", "confidence": 0.8}], '
+        '"mental_models": [{"subject": "one of up to 8 persons, projects, or concepts (2-40 chars)", "summary": "concise evolving synthesis of what you have learned (1-3 sentences)", "caveat": "optional short open check, uncertainty, or boundary condition (empty string if none)", "confidence": 0.8}], '
         + ('"creator_profile": {"routines": ["optional observed daily/weekly habits"], "preferences": ["optional communication or life preferences"], "life_priorities": ["optional ongoing life priorities/projects"], "open_hypotheses": ["optional tentative hypotheses to verify gently"]}, ' if life_partner_mode else '')
         + '"voice_anchor": "optional 1-2 sentence quote from your own perspective that feels unmistakably like you"}'
     )
@@ -172,7 +180,7 @@ def consolidate_sleep(
         f"Current mental models (refine if new episodes deepened or changed them; omit unchanged ones):\n{mm_lines}"
         f"{habit_section}"
         f"{lint_section}\n\n"
-        "Recent episodes to consolidate:\n\n" + "\n\n".join(digest_parts)
+        f"Recent episodes to consolidate:\n\n{digest}"
     )
 
     roles = store.query_one(
@@ -185,15 +193,28 @@ def consolidate_sleep(
             str(roles.get("fallback_model") or "").strip(),
         ]) if m
     ]
-    reply, used_model = router.complete_with_failover(
-        candidates,
-        system=system,
-        messages=[{"role": "user", "text": user_msg}],
-        tools=[],
-        temperature=0.5,
-    )
 
-    parsed = _extract_dream(reply.text if reply.text.strip() else reply.thinking or "")
+    def give_up() -> None:
+        with store.tx() as c:
+            c.executemany("UPDATE episodes SET consolidated = 1 WHERE id = ?", [(ep_id,) for ep_id in ep_ids])
+
+    store.kv_set(failed, store.query_one("SELECT MAX(id) AS id FROM episodes WHERE being_id = ?", (being_id,))["id"])  # until it has succeeded
+    try:
+        reply, used_model = router.complete_with_failover(
+            candidates,
+            system=system,
+            messages=[{"role": "user", "text": user_msg}],
+            tools=[],
+            temperature=0.5,
+        )
+    except ProviderError as exc:
+        # One of the models objects to these wakings, and no other takes them. While they are only away, the wakings wait.
+        if stuck and {error.status for _, error in [*exc.failures, ("", exc)] if error} & {400, 403, 413, 422}:
+            give_up()
+        raise
+
+    said = reply.text if reply.text.strip() else reply.thinking or ""
+    parsed = _extract_dream(said) or _extract_dream(re.sub(r",(?=\s*[]}])", "", said))  # many small models write a comma too many
     insights: list[str] = []
     focus_threads: list[str] = list(state.get("focus_threads") or [])
     mental_models_in: list[dict[str, Any]] = []
@@ -209,7 +230,7 @@ def consolidate_sleep(
             focus_threads = [str(x).strip() for x in raw_threads if str(x).strip()][:5]
         raw_mm = parsed.get("mental_models")
         if isinstance(raw_mm, list):
-            for item in raw_mm[:4]:
+            for item in raw_mm[:8]:
                 if isinstance(item, dict):
                     subj = str(item.get("subject") or "").strip()[:80]
                     summ = cut_short(str(item.get("summary") or ""), 800)
@@ -226,13 +247,22 @@ def consolidate_sleep(
             voice_anchor = cut_short(parsed["voice_anchor"], 320)
     else:  # cut off, refused, or only thoughts. A memory is for ever, so none of this may become one, and the wakings wait.
         if stuck:
-            with store.tx() as c:
-                c.executemany("UPDATE episodes SET consolidated = 1 WHERE id = ?", [(ep_id,) for ep_id in ep_ids])
+            give_up()
         return {"consolidated": 0, "insights": [], "focus_threads": focus_threads, "mental_models": [],
                 "skipped": "unreadable_reply" if reply.text.strip() else "empty_reply"}
 
+    # Settings can change while the provider is consolidating a dream.
+    if cfg is not None:
+        cfg.refresh()
+    if life_partner_mode and creator_profile_in and cfg is not None and cfg.life_partner_mode:
+        try:
+            HabitTracker(store, cfg).update_dialectical_profile(being_id, creator_profile_in)
+        except Exception:
+            pass
+
     now = utc_now()
-    with store.tx() as c:
+    with store.tx() as c:  # all or nothing: from wakings that count as consolidated she learns nothing more
+        store.kv_set(failed, 0)
         ep_cur = c.execute(
             "INSERT INTO episodes(being_id, trigger, status, started_at, ended_at, model, system_prompt, messages, steps, summary, consolidated) "
             "VALUES (?, 'dream', 'done', ?, ?, ?, ?, ?, 1, ?, 1)",
@@ -265,11 +295,18 @@ def consolidate_sleep(
                     "UPDATE beings SET identity = ? WHERE id = ?",
                     (json.dumps(identity, ensure_ascii=False), being_id),
                 )
+                c.execute(
+                    "INSERT INTO identity_history(being_id, episode_id, section, identity_snapshot, created_at) VALUES (?, ?, 'voice_anchor', ?, ?)",
+                    (being_id, dream_ep_id, json.dumps(identity, ensure_ascii=False), now),
+                )
         c.execute(
             "UPDATE beings SET state = ? WHERE id = ?",
             (json.dumps(state, ensure_ascii=False), being_id),
         )
         for mm in mental_models_in:
+            old = c.execute("SELECT summary, caveat FROM mental_models WHERE being_id = ? AND subject = ?", (being_id, mm["subject"])).fetchone()
+            if old and mm["subject"] not in {m["subject"] for m in existing_models}:  # what the dream has not seen it cannot have refined
+                mm.update(summary=f"{old['summary']} {mm['summary']}", caveat=mm["caveat"] or old["caveat"])
             c.execute(
                 "INSERT INTO mental_models(being_id, subject, summary, caveat, confidence, evidence_count, created_at, updated_at, episode_id) "
                 "VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?) "
@@ -282,18 +319,8 @@ def consolidate_sleep(
                 "  episode_id = excluded.episode_id",
                 (being_id, mm["subject"], mm["summary"], mm.get("caveat", ""), mm["confidence"], now, now, dream_ep_id),
             )
-
-    for ins in insights:
-        memory.add_memory(being_id, ins, kind="dream", importance=4, tags=["dream", "consolidation"], episode_id=dream_ep_id)
-
-    # Settings can change while the provider is consolidating a dream.
-    if cfg is not None:
-        cfg.refresh()
-    if life_partner_mode and creator_profile_in and cfg is not None and cfg.life_partner_mode:
-        try:
-            HabitTracker(store, cfg).update_dialectical_profile(being_id, creator_profile_in)
-        except Exception:
-            pass
+        for ins in insights:
+            memory.add_memory(being_id, ins, kind="dream", importance=4, tags=["dream", "consolidation"], episode_id=dream_ep_id)
 
     store.log_event(
         "dream_consolidated",

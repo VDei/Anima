@@ -16,7 +16,7 @@ from ..core.being import BeingRoom, create_being_record, recover_model_default, 
 from ..core.charter import _wake_time, signal_title
 from ..core.habits import cut_short
 from ..memory.lint import format_lint_report, format_lint_summary_line, lint_memory_graph
-from ..memory.recall import MemoryEngine, cut_out
+from ..memory.recall import MemoryEngine, Question, cut_out
 from ..store import Store, utc_now
 from .browser import BrowserManager, playwright_available
 from .computer import ComputerController
@@ -142,7 +142,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         ),
         "parameters": _schema(
             {
-                "query": {"type": "string", "description": "What to search for."},
+                "query": {"type": "string", "description": "What to search for. One to three telling words find most, with a space between them in any language."},
                 "limit": {"type": "integer", "description": "Max results (default 6). Up to three letters come on top."},
                 "offset": {"type": "integer", "description": "Character at which to go on in a long letter (for query='message #12')."},
             },
@@ -154,7 +154,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "description": "Create or update a personal note or diary entry. Previous versions are always preserved automatically. Reference other notes via `[[Note Title]]` to create automatic bidirectional links.",
         "parameters": _schema(
             {
-                "title": {"type": "string", "description": "Note title (e.g. 'diary', 'ideas', 'reading-notes')."},
+                "title": {"type": "string", "description": "Note title, up to 120 characters (e.g. 'diary', 'ideas', 'reading-notes')."},
                 "content": {"type": "string", "description": "Text to write."},
                 "mode": {"type": "string", "enum": ["replace", "append"], "description": "Replace or append (default replace)."},
             },
@@ -282,13 +282,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "computer_use",
         "description": (
             "Observe or control the desktop GUI (screenshot, open_app, click, double_click, right_click, move, scroll, type_text, hotkey, active_window, status, request_access). "
-            "When creator approval is required, use request_access with a clear reason and wait for approval."
+            "When creator approval is required, use request_access with a clear reason and wait for approval. "
+            "session_resume goes on after the person at the computer has taken over: ask them first."
         ),
         "parameters": _schema(
             {
                 "action": {
                     "type": "string",
-                    "enum": ["status", "request_access", "screenshot", "active_window", "open_app", "click", "double_click", "right_click", "move", "scroll", "type_text", "hotkey"],
+                    "enum": ["status", "request_access", "screenshot", "active_window", "open_app", "click", "double_click", "right_click", "move", "scroll",
+                             "type_text", "hotkey", "session_resume"],
                     "description": "GUI action to perform.",
                 },
                 "reason": {"type": "string", "description": "For request_access: why you'd like temporary desktop access."},
@@ -438,8 +440,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             {
                 "action": {"type": "string", "enum": ["save", "list", "read", "search", "archive"], "description": "Action to perform."},
                 "slug": {"type": "string", "description": "Exact slug up to 64 lowercase ASCII letters/digits with internal '-' or '_' (e.g. 'vps-health-check') for save/read/archive."},
-                "name": {"type": "string", "description": "Human-friendly skill title (for save)."},
-                "summary": {"type": "string", "description": "One-sentence summary of when/why to use this skill (for save)."},
+                "name": {"type": "string", "description": "Human-friendly skill title, up to 100 characters (for save)."},
+                "summary": {"type": "string", "description": "One-sentence summary of when/why to use this skill, up to 240 characters (for save)."},
                 "triggers": {"type": "array", "items": {"type": "string"}, "description": "Keywords/triggers that should surface this skill."},
                 "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional tags."},
                 "content": {"type": "string", "description": "Markdown step-by-step instructions (for save)."},
@@ -693,7 +695,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             # Unknown target. A later attachment in this batch could be an old draft.
             ctx.unconfirmed_writes.add("")
     if "_raw_invalid_json" in args:
-        return f"Error: invalid JSON arguments provided to '{name}'. Please retry with valid JSON."
+        return (f"Error: invalid JSON arguments provided to '{name}', so nothing was done. Please retry with valid JSON. "
+                "If the call was long, it was probably cut off at the limit of length: make it shorter or do it in parts.")
 
     try:
         if name == "message_creator":
@@ -788,7 +791,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             limit = max(1, min(15, int(args.get("limit") or 6)))
             hits = ctx.memory.recall(ctx.being_id, query, limit=limit) + ctx.memory.letters(ctx.being_id, query)
             if not hits:
-                return "No matching memories, notes, positions, or letters found."
+                many = len(Question(query).words) > 3
+                return ("No matching memories, notes, positions, or letters found."
+                        + " A letter needs about a third of the words that you ask for, so ask again with one or two." * many)
             return "\n".join(f"- [{h['source']} #{h['id']}] ({_wake_time(h['created_at'], zone)[:10]}) {h['text']}" for h in hits)
 
         if name == "write_note":
@@ -817,9 +822,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             return f"Created note '{title}'."
 
         if name == "read_note":
-            title = str(args.get("title") or "").strip()
+            title = str(args.get("title") or "").strip()[:120].rstrip()  # as `write_note` has saved it
             row = ctx.store.query_one(
-                "SELECT title, content, updated_at FROM notes WHERE being_id = ? AND title = ?",
+                "SELECT title, content, updated_at FROM notes WHERE being_id = ? AND rtrim(title) = ?",
                 (ctx.being_id, title),
             )
             if not row:
@@ -1147,6 +1152,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 return "You can use notes or memories to talk to yourself."
             now = utc_now()
             expect_reply = _parse_bool(args.get("expect_reply"), default=True)
+            text = re.sub(r"(?m)^(?=\s*- From \*\*|## |\(Home\))", "> ", text)  # or she would take it for a letter of the creator, or for a word of the home
             stored_text = text if expect_reply else f"[FYI / closing note — no reply expected]\n{text}"
             with ctx.store.tx() as c:
                 c.execute(
@@ -1567,7 +1573,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     return "No background monitors configured."
                 return "\n".join(
                     f"- #{m['id']} [{m['kind']}] **{m['name']}** ({'on' if m['enabled'] else 'off'}, every {m['interval_minutes']}m, last: {m.get('last_checked_at') or 'never'})"
-                    + (f" — last look incomplete: {problem}" if (problem := m["problem"]) else "")
+                    + (" — last look incomplete: " + wrap_untrusted_external("monitor:list", problem) if (problem := m["problem"]) else "")
                     # Earlier builds have accepted any name.
                     + (f" — without effect: {', '.join(sorted(idle))}. It has: {_monitor_settings(m['kind'])}"
                        if (idle := set(m["config"] or ()) - set(MONITOR_SETTINGS.get(m["kind"], m["config"] or ())) - {"allow_private", "path"}) else "")
@@ -1600,7 +1606,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 return "Monitor removed." if ok else "Monitor not found."
             if act == "check_now":
                 res = ctx.monitors.run_monitor_by_id(int(args.get("monitor_id") or 0), being_id=ctx.being_id)
-                return json.dumps(res, ensure_ascii=False, indent=2)
+                return wrap_untrusted_external("monitor:check", json.dumps(res, ensure_ascii=False, indent=2))  # the server may have its say in it
             if act == "signals":
                 offset = args.get("offset", 0)
                 if type(offset) is not int or offset < 0:

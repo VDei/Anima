@@ -38,8 +38,8 @@ Anima's Telegram bridge automatically tries STT backends in this priority order:
 2. `GROQ_API_KEY` *(Groq `whisper-large-v3-turbo` — sub-second, free tier, zero VPS CPU/RAM load)*
 3. `faster-whisper` *(CPU int8 — free & private on Linux VPS)*
 4. `whisper` CLI
-5. `GEMINI_API_KEY` *(Gemini 2.5 Flash native audio — zero VPS CPU load)*
-6. `OPENAI_API_KEY` *(OpenAI `whisper-1` — zero VPS CPU load)*
+5. `GEMINI_API_KEY` *(Gemini native audio — zero VPS CPU load)*
+6. `OPENAI_API_KEY` *(OpenAI transcription — zero VPS CPU load)*
 
 Install the one matching your host:
 
@@ -78,7 +78,7 @@ Install the one matching your host:
     ```bash
     anima computer mode off
     ```
-- **Semantic Vector Embeddings (optional):** set `embedding_model` in Settings or `config.json` to `ollama:nomic-embed-text` (local, free) or `gemini:text-embedding-004` (cloud) to blend dense semantic recall with FTS5 + trigram matching. Memories from before follow in the background, some at each heartbeat. A cloud model receives all of them.
+- **Semantic Vector Embeddings (optional):** set `embedding_model` in Settings or `config.json` to `ollama:nomic-embed-text` (local, free) or `gemini:gemini-embedding-2` (cloud) to blend dense semantic recall with FTS5 + trigram matching. Memories from before follow in the background, some at each heartbeat. A cloud model receives all of them.
 
 ---
 
@@ -236,7 +236,7 @@ Let a 24/7 VPS or Android Anima politely request temporary GUI access to your Ma
    curl -fsSL https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh | sh
    deskdive --version
    ```
-   Grant **Screen Recording** and **Accessibility** permissions in *System Settings → Privacy & Security* to your Terminal / `deskdive` binary (or the Python binary running `anima computer-bridge`). If `deskdive` is absent, Anima seamlessly falls back to pure-stdlib macOS `screencapture` + CoreGraphics + AppleScript.
+   Grant **Screen Recording** and **Accessibility** permissions in *System Settings → Privacy & Security* to your Terminal / `deskdive` binary (or the Python binary running `anima computer-bridge`). If `deskdive` is absent or does not start, Anima seamlessly falls back to pure-stdlib macOS `screencapture` + CoreGraphics + AppleScript. What DeskDive declines, for example while you move the mouse, is not done in another way; `anima computer backend native` goes without DeskDive.
 
 2. **Generate a strong shared Bearer token & run the bridge on your Mac:**
    ```bash
@@ -420,6 +420,23 @@ anima status
 When each being wakes up naturally at her own scheduled time, she wakes up with the new code/capabilities active, receives her natural elapsed `Time sense` (sleep duration + time since last creator exchange), and sees the `Updated While You Slept` note once.
 
 Each waking defaults to **`max_steps_per_wake = 50`** plus **`wrapup_steps_per_wake = 10`** extra wrap-up steps (announced automatically at step 50 so deep research always finishes with clean notes and `sleep`).
+
+---
+
+## 9a. Going Back to a Daily Copy
+
+Once a day the home copies its database to `backups/` and looks whether the copy is sound. If the database is damaged, the name of the copy ends in `-damaged.db`, the log says so, and the primary resident gets an urgent alert. `anima doctor` then names the newest sound copy. If the database is gone altogether, the home does not start, because a new life would push out the old copies one day after the other. Go back to a copy as the user that runs Anima:
+
+```bash
+sudo systemctl stop anima.service              # on a Mac: launchctl unload ~/Library/LaunchAgents/com.anima.home.plist
+cd ~/anima-home
+mkdir damaged && mv anima.db* damaged/         # also anima.db-wal and anima.db-shm: left here, they would damage the copy, too
+cp backups/anima-20261225-000012.db anima.db   # the file that `anima doctor` has named
+anima doctor                                   # should say [OK]
+sudo systemctl start anima.service             # on a Mac: launchctl load ~/Library/LaunchAgents/com.anima.home.plist
+```
+
+Letters and memories that are newer than the copy are lost. The rooms and the settings stay as they are.
 
 ---
 

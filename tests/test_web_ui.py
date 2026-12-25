@@ -183,7 +183,7 @@ def test_telegram_reactions(tmp_path: Path, monkeypatch) -> None:
 
     def fake_call(method, payload=None, timeout=0):
         if method == "getUpdates":
-            assert set(payload["allowed_updates"]) == {"message", "message_reaction"}
+            assert set(payload["allowed_updates"]) == {"message", "edited_message", "message_reaction"}
             return {"result": [u for u in updates if u["update_id"] >= payload["offset"]]}
         assert method == "sendMessage"
         sent.append(payload["text"])

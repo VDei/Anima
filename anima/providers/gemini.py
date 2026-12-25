@@ -19,15 +19,19 @@ def _generation(model: str) -> float:
 
 
 def _thinking(model: str, effort: str) -> dict[str, Any]:
-    """The level of `@effort` as Google translates it, or nothing for a model that has no such setting."""
-    generation, pro = _generation(model), "pro" in model.lower()
+    """The level of `@effort` as Google translates it, or the nearest one that this model has, or nothing if it has no such setting."""
+    generation, name = _generation(model), model.lower()
     if not effort or generation < 2.5:
         return {}
     if generation < 3:
-        return {"thinkingBudget": max(_THINKING_BUDGETS[effort], 128 if pro else 0)}
-    level = {"none": "minimal", "xhigh": "high"}.get(effort, effort)
-    if pro:
-        level = {"minimal": "low", "medium": "medium" if generation > 3 else "high"}.get(level, level)
+        return {"thinkingBudget": max(_THINKING_BUDGETS[effort], 128 if "pro" in name else 0)}
+    level = "minimal" if effort == "none" else effort
+    if level == "minimal" and not ("helium" in name or "flash" in name and (generation < 3.8 or "lite" in name)):
+        level = "low"
+    elif level == "xhigh" and not any(one in name for one in ("neon", "helium", "hydrogen")):
+        level = "high"
+    elif level == "medium" and "pro" in name and generation == 3:
+        level = "high"
     return {"thinkingLevel": level}
 
 
@@ -62,7 +66,8 @@ def complete_gemini(
     encoded_model = urllib.parse.quote(model, safe="")
     url = f"{base_url.rstrip('/')}/v1beta/models/{encoded_model}:generateContent"
     headers = {"x-goog-api-key": api_key}
-    signed = _generation(model) >= 3  # these want every call back with its signature
+    # These want every call back with its signature. The two old names lead to newer models since December 2026.
+    signed = _generation(model) >= 3 or model.lower() in ("gemini-2.5-flash", "gemini-2.5-pro")
 
     # Track tool_call_id -> name for functionResponse
     id_to_name: dict[str, str] = {}

@@ -14,7 +14,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
+
+from .timezones import find_zone
 
 try:
     import fcntl
@@ -190,7 +192,7 @@ class Config:
     computer_use_remote_url: str = ""    # optional Tailscale bridge URL e.g. http://100.x.y.z:8425
     computer_use_token: str = ""         # shared bearer token for remote Computer Use bridge
     self_repo_path: str = ""
-    embedding_model: str = ""        # e.g. ollama:bge-m3 | ollama:nomic-embed-text | gemini:text-embedding-004 | openai:text-embedding-3-small
+    embedding_model: str = ""        # e.g. ollama:bge-m3 | ollama:nomic-embed-text | gemini:gemini-embedding-2 | openai:text-embedding-3-small
     lora_base_model: str = ""        # e.g. mlx-community/Qwen2.5-14B-Instruct-4bit
     lora_auto_monthly: bool = False
     search_provider: str = "auto"    # auto (tavily -> searxng -> bing -> duckduckgo) | tavily | searxng | bing | duckduckgo
@@ -410,11 +412,8 @@ class Config:
         # needs the rules for the date of the event, including DST transitions.
         env_zone = os.environ.get("TZ", "").lstrip(":")
         for name in (str(self.user_timezone or "").strip(), env_zone):
-            if name:
-                try:
-                    return ZoneInfo(name)
-                except (ZoneInfoNotFoundError, ValueError):
-                    pass
+            if name and (zone := find_zone(name)):
+                return zone
         if not env_zone or os.path.isabs(env_zone):
             try:
                 with Path(env_zone or "/etc/localtime").open("rb") as localtime:

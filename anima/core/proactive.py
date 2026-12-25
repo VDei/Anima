@@ -12,7 +12,7 @@ from email.utils import getaddresses
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..store import Store, parse_row_id, utc_now
-from ..tools.connectors import COMMAND_ONLY, ROOM_NEEDS_SERVER_MODE, names_a_room
+from ..tools.connectors import COMMAND_ONLY, ROOM_NEEDS_SERVER_MODE, calendar_address, names_a_room
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -127,8 +127,8 @@ class ApprovalQueue:
                 raise ValueError("add_connector kind must be calendar_ics_url, calendar_ics_path, or calendar_cli_cmd.")
             if not val or any(ch in val for ch in ("\r", "\n", "\x00")):
                 raise ValueError("add_connector requires a valid non-empty value.")
-            if kind == "calendar_ics_url" and not val.startswith(("http://", "https://")):
-                raise ValueError("calendar_ics_url must start with http:// or https://.")
+            if kind == "calendar_ics_url" and not calendar_address(val).startswith(("http://", "https://")):
+                raise ValueError("calendar_ics_url must start with https://, http:// or webcal://.")
             if len(val) > 1000:
                 raise ValueError("add_connector value is too long (at most 1000 characters).")
             clean_payload = {"kind": kind, "value": val}

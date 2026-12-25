@@ -25,8 +25,9 @@ import tempfile
 import threading
 import urllib.error
 import urllib.request
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -53,7 +54,7 @@ from ..tools.web import redact_all_secrets
 log = logging.getLogger("anima.telegram")
 
 GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
-GEMINI_STT_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+GEMINI_STT_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
 OPENAI_STT_URL = "https://api.openai.com/v1/audio/transcriptions"
 _MAX_PERMANENT_DELIVERY_FAILURES = 3
 _MAX_UPDATE_ATTEMPTS = 3
@@ -146,6 +147,9 @@ class TelegramBridge:
         self._thread: threading.Thread | None = None
         self._last_stt_reason = "not_configured"
         self._refusal = ""
+        self._refused_album = ""
+        self._unsaved: dict[tuple[str | None, str], Any] = {}  # what Telegram has taken, as long as the database cannot save that
+        self._unsaved_context: dict[str, Any] = {}
 
     @property
     def enabled(self) -> bool:
@@ -283,11 +287,14 @@ class TelegramBridge:
     def verify_bot(self) -> dict[str, Any]:
         return self._call("getMe", timeout=10.0)
 
-    def send_text(self, chat_id: str, text: str) -> None:
+    def send_text(self, chat_id: str, text: str) -> int:
+        """Returns the number of the last message. Those of the creator count on from it."""
+        data: dict[str, Any] = {}
         for chunk in _message_parts(text):
             bot_id = self._current_token().rpartition(":")[0]
             data = self._call("sendMessage", {"chat_id": chat_id, "text": chunk}, timeout=15.0)
             self._remember_sent(chat_id, data, chunk, bot_id)
+        return (data.get("result") or {}).get("message_id") or 0
 
     def _sent_key(self, chat_id: str, message_id: int, bot_id: str | None = None) -> str:
         if bot_id is None:
@@ -300,15 +307,38 @@ class TelegramBridge:
             return
         sender = self._sender.get()
         entry = {"sender": sender, "text": (text[:1600] + ("…" if len(text) > 1600 else "")) if sender else ""}
-        with self.world.store.tx():
-            recent = self.world.store.kv_get("telegram_sent_context", {})
-            recent[self._sent_key(chat_id, message_id, bot_id)] = entry
-            self.world.store.kv_set("telegram_sent_context", dict(list(recent.items())[-256:]))
+        self._unsaved_context[self._sent_key(chat_id, message_id, bot_id)] = entry
+        news = dict(self._unsaved_context)
+        try:
+            with self.world.store.tx():
+                recent = {**self.world.store.kv_get("telegram_sent_context", {}), **news}
+                self.world.store.kv_set("telegram_sent_context", dict(list(recent.items())[-256:]))
+            for key in news:
+                self._unsaved_context.pop(key, None)
+        except sqlite3.Error as exc:  # the message has arrived all the same, and only a reply to it needs this
+            log.warning("Telegram message %s could not be noted yet: %s", message_id, exc)
 
-    def _send_notice(self, chat_id: str, text: str) -> None:
+    def _note(self, key: str, value: Any) -> bool:
+        """Save what Telegram has taken. While the disk is full or the database locked only the bridge knows it, or it would be sent again and again."""
+        place = self._destination.get(), key
+        try:
+            self.world.store.kv_set(key, value)
+            self._unsaved.pop(place, None)
+            return True
+        except sqlite3.Error as exc:
+            if place not in self._unsaved:  # it is tried again all the time
+                log.warning("What Telegram has taken could not be saved yet: %s", exc)
+            self._unsaved[place] = value
+            return False
+
+    def _noted(self, key: str, default: Any = None) -> Any:
+        place = self._destination.get(), key
+        return self._unsaved[place] if place in self._unsaved else self.world.store.kv_get(key, default)
+
+    def _send_notice(self, chat_id: str, text: str) -> int:
         token = self._sender.set(None)
         try:
-            self.send_text(chat_id, text)
+            return self.send_text(chat_id, text)
         finally:
             self._sender.reset(token)
 
@@ -320,7 +350,7 @@ class TelegramBridge:
         return json.dumps(text[:1600] + ("…" if len(text) > 1600 else ""), ensure_ascii=False)
 
     def _reply_target(self, chat_id: str, message_id: int, *, include_creator: bool = False) -> tuple[str | None, str]:
-        recent = self.world.store.kv_get("telegram_sent_context", {})
+        recent = {**self.world.store.kv_get("telegram_sent_context", {}), **self._unsaved_context}
         key = self._sent_key(chat_id, message_id)
         entry = recent.get(key)
         if entry is None and include_creator:
@@ -640,35 +670,35 @@ class TelegramBridge:
             except Exception as exc:
                 log.debug("Gemini audio transcription failed: %s", exc)
 
-        # 6. OpenAI Whisper API (if OPENAI_API_KEY configured)
+        # 6. OpenAI (if OPENAI_API_KEY configured). Whisper goes away in February 2027.
         okey = self.world.config.get_api_key("openai")
-        if okey:
+        for model in ("gpt-transcribe", "whisper-1") if okey else ():
             try:
-                heard = self._transcribe_multipart_whisper(self.openai_stt_url, okey, "whisper-1", ogg_bytes)
+                heard = self._transcribe_multipart_whisper(self.openai_stt_url, okey, model, ogg_bytes)
                 if heard:
                     return heard
             except Exception as exc:
-                log.debug("OpenAI Whisper transcription failed: %s", exc)
+                log.debug("OpenAI transcription with %s failed: %s", model, exc)
 
         return ""
 
     def _send_text_once(self, chat_id: str, text: str, key: str) -> None:
         """Send a letter part by part. After an interruption it goes on with the first part that has not arrived."""
-        sent = self.world.store.kv_get(key, 0)
+        sent = self._noted(key, 0)
         parts = _message_parts(text) if sent is not True else []  # earlier builds saved only that all of it had gone out
         for number in range(int(sent), len(parts)):
             self.send_text(chat_id, parts[number])
-            self.world.store.kv_set(key, number + 1)
+            self._note(key, number + 1)
 
     def _send_voice_parts(self, chat_id: str, synthesized: dict[str, Any], msg_id: int, sender: str = "") -> int:
         """Send OGG_OPUS parts sequentially, resuming after any previously confirmed parts."""
         parts = synthesized.get("audio_parts") or [synthesized["audio"]]
         part_key = f"tg_voice_parts_sent:{msg_id}"
-        already = int(self.world.store.kv_get(part_key, 0) or 0)
+        already = int(self._noted(part_key, 0) or 0)
         for idx in range(already, len(parts)):
             suffix = f"_p{idx + 1}" if len(parts) > 1 else ""
             self.send_voice(chat_id, parts[idx], filename=f"anima_{msg_id}{suffix}.ogg", **({"caption": sender} if sender and not idx else {}))
-            self.world.store.kv_set(part_key, idx + 1)
+            self._note(part_key, idx + 1)
         return len(parts)
 
     def _send_outgoing_attachments(
@@ -688,24 +718,24 @@ class TelegramBridge:
         if not isinstance(items, list) or not items:
             return 0
         att_key = f"tg_att_sent:{msg_id}"
-        already = int(self.world.store.kv_get(att_key, 0) or 0)
+        already = int(self._noted(att_key, 0) or 0)
         room = BeingRoom(self.world.config.rooms_dir, being_id)
         delivered = 0
         for idx in range(already, len(items)):
             att = items[idx]
             if not isinstance(att, dict) or att.get("kind") != "room_file":
-                self.world.store.kv_set(att_key, idx + 1)
+                self._note(att_key, idx + 1)
                 continue
             rel = str(att.get("room_path") or "")
             ok_f, resolved, err_f = resolve_safe_room_attachment(room.root, rel, max_bytes=MAX_DOC_BYTES)
             if not ok_f or resolved is None:
                 log.warning("Skipping unsafe or missing outgoing attachment for #%s (%s): %s", msg_id, rel, err_f)
-                self.world.store.kv_set(att_key, idx + 1)
+                self._note(att_key, idx + 1)
                 continue
             raw_bytes = resolved.read_bytes()
             if att.get("content_sha256") and hashlib.sha256(raw_bytes).hexdigest() != att["content_sha256"]:
                 self._send_notice(chat_id, "Attachment skipped because the file changed after it was queued.")
-                self.world.store.kv_set(att_key, idx + 1)
+                self._note(att_key, idx + 1)
                 continue
             fname = sanitize_filename(str(att.get("filename") or resolved.name))
             mime = str(att.get("mime_type") or guess_mime_type(resolved))
@@ -727,7 +757,7 @@ class TelegramBridge:
             except Exception as exc:
                 if not self._give_up_on_file(chat_id, msg_id, idx, fname, exc):
                     raise
-            self.world.store.kv_set(att_key, idx + 1)
+            self._note(att_key, idx + 1)
             delivered += 1
         return delivered
 
@@ -746,6 +776,9 @@ class TelegramBridge:
             self._destination.reset(scope)
 
     def _deliver_to(self, chat_id: str, mode: str, destination: str) -> int:
+        for place, key in list(self._unsaved):
+            if place == destination and not self._note(key, self._unsaved[place, key]):
+                break  # there is still no room
         rows = self.world.store.query(
             "SELECT m.id, m.sender_id, m.content, m.want_voice, m.attachments, b.name AS sender_name, b.identity AS sender_identity "
             "FROM messages m LEFT JOIN beings b ON b.id = m.sender_id "
@@ -787,7 +820,7 @@ class TelegramBridge:
                         )
                         self._send_voice_parts(chat_id, synthesized, mid, prefix.strip())
                     except Exception as vexc:
-                        if int(self.world.store.kv_get(part_key, 0) or 0) > 0:
+                        if int(self._noted(part_key, 0) or 0) > 0:
                             log.warning("Partial voice delivery interrupted for #%s; will resume remaining parts: %s", mid, vexc)
                             raise
                         log.warning("Voice delivery failed for #%s (falling back to text): %s", mid, vexc)
@@ -812,6 +845,8 @@ class TelegramBridge:
                 with self.world.store.tx() as c:
                     c.execute("UPDATE messages SET delivered_telegram = 1 WHERE id = ?", (mid,))
                     c.execute("DELETE FROM kv WHERE key IN (?, ?, ?, ?, ?, ?)", (part_key, text_key, att_key, pair_key, fail_key, files_key))
+                for key in (part_key, text_key, att_key):
+                    self._unsaved.pop((destination, key), None)
                 # Best-effort cache cleanup strictly AFTER DB commit so unlink errors never re-send.
                 try:
                     self.world.tts.purge_message(f"msg_{mid}")
@@ -849,22 +884,21 @@ class TelegramBridge:
         if cu_pending and cu_pending.get("requested_at"):
             # Asked one after another. But a request that he has left unanswered must not hide the next one.
             req_ts = f"{destination}:{cu_pending['requested_at']}" + (f"|{others}" if others else "")
-            last_sent = str(self.world.store.kv_get("telegram_last_cu_req", "") or "")
+            last_sent = str(self._noted("telegram_last_cu_req", "") or "")
             if req_ts != last_sent:
-                who = cu_pending.get("being_id") or "primary"
-                b = self.world.get_being(str(who))
-                bname = b["name"] if b else str(who)
                 mins = int(cu_pending.get("minutes") or 30)
                 reason = cu_pending.get("reason") or ""
                 try:
-                    self._send_notice(
+                    number = self._send_notice(
                         chat_id,
-                        f"🖥️ {bname} is asking for Computer Use access ({mins} min):\n"
+                        f"🖥️ {self.world.names_of([str(cu_pending.get('being_id') or 'primary')])} is asking for Computer Use access ({mins} min):\n"
                         f"\"{reason}\"\n\n"
                         f"Reply /allow_computer {mins} to approve, or /deny_computer to deny."
                         + (f"\n{others} more waiting after this." if others else ""),
                     )
-                    self.world.store.kv_set("telegram_last_cu_req", req_ts)
+                    if last_sent.partition("|")[0] != req_ts.partition("|")[0]:  # not only once more
+                        self._note("telegram_last_cu_message", [destination, number])
+                    self._note("telegram_last_cu_req", req_ts)
                 except Exception as exc:
                     log.debug("Failed to send Computer Use alert to Telegram: %s", exc)
 
@@ -877,7 +911,7 @@ class TelegramBridge:
                 aid = int(app["id"])
                 self._approval_cursor = aid
                 notified_k = f"tg_approval_notified:{aid}"
-                if self.world.store.kv_get(notified_k) == destination:
+                if self._noted(notified_k) == destination:
                     continue
                 b = self.world.get_being(str(app.get("being_id") or "primary"))
                 bname = b["name"] if b else str(app.get("being_id") or "Anima")
@@ -890,7 +924,7 @@ class TelegramBridge:
                         f"{app['summary']}{preview_block}\n\n"
                         f"Reply /approve {aid} to approve, or /reject {aid} to decline.",
                     )
-                    self.world.store.kv_set(notified_k, destination)
+                    self._note(notified_k, destination)
                 except Exception as exc:
                     log.debug("Failed to deliver approval #%s to Telegram: %s", aid, exc)
         except Exception as exc:
@@ -911,7 +945,7 @@ class TelegramBridge:
         try:
             offset, done = self._update_offset(bot)
             data = self._call(
-                "getUpdates", {"offset": offset, "timeout": 10, "allowed_updates": ["message", "message_reaction"]},
+                "getUpdates", {"offset": offset, "timeout": 10, "allowed_updates": ["message", "edited_message", "message_reaction"]},
                 timeout=20.0,
             )
         except _PairingChanged:
@@ -1064,7 +1098,7 @@ class TelegramBridge:
         log.warning("Giving up on Telegram update %s: %s", uid, error)
         missing = self._deliver_without_attachment(upd, error)
         self._advance_offset(uid + 1)
-        chat = (upd.get("message") or upd.get("message_reaction") or {}).get("chat") or {}
+        chat = (upd.get("message") or upd.get("edited_message") or upd.get("message_reaction") or {}).get("chat") or {}
         paired_chat = str(self.world.config.telegram_chat_id or "").strip()
         if paired_chat and str(chat.get("id") or "") == paired_chat:
             what = f"The {missing} you sent could not be received" if missing else "Your message could not be processed and was skipped"
@@ -1127,6 +1161,16 @@ class TelegramBridge:
             if int(self.world.store.kv_get("telegram_offset", 0) or 0) <= int(upd["update_id"]):
                 return ""  # else it was handled, and only the reply was not sent
         return kind
+
+    @staticmethod
+    def _text_of(msg: dict[str, Any]) -> str:
+        """The text or the caption. An address that Telegram hides behind some words is written out, as she sees only the words."""
+        data = str(msg.get("text") or msg.get("caption") or "").encode("utf-16-le", "surrogatepass")  # so Telegram counts
+        for one in reversed(msg.get("entities") or msg.get("caption_entities") or []):
+            start, end = 2 * one["offset"], 2 * (one["offset"] + one["length"])
+            if one.get("type") == "text_link" and data[start:end].decode("utf-16-le", "replace").rstrip("/") != one["url"].rstrip("/"):
+                data = data[:end] + f" ({one['url']})".encode("utf-16-le", "replace") + data[end:]
+        return data.decode("utf-16-le", "replace").strip()
 
     @staticmethod
     def _described(msg: dict[str, Any]) -> str:
@@ -1217,6 +1261,22 @@ class TelegramBridge:
                 store.kv_set("telegram_recipients", dict(list(bindings.items())[-256:]))
             return owner or None
 
+    def _handle_edit(self, uid: int, msg: dict[str, Any]) -> bool:
+        """The creator has changed a message. What she has read cannot be taken back, so the new text comes as a letter of its own."""
+        text, chat_id = self._text_of(msg), str((msg.get("chat") or {}).get("id") or "")
+        if text.startswith("@"):
+            text = "".join(text.split(None, 1)[1:]).strip()
+        key = self._sent_key(chat_id, msg.get("message_id") or 0)
+        paired = chat_id == str(self.world.config.telegram_chat_id or "").strip()
+        before = self.world.store.kv_get("telegram_inbound_context", {}).get(key) if paired else None  # not of a command
+        res: dict[str, Any] = {}
+        if before and text and text[:1600] != before.get("text"):  # it also comes if only the picture of a link has changed
+            res = self.world.handle_creator_input(
+                f"[Your creator has changed an earlier message. It says now:]\n{text}", being_id=before["sender"], channel="telegram",
+                telegram_update_id=uid, telegram_context=(key, text), delivery_current=self._delivery_current, advance_telegram_offset=uid + 1)
+        self._advance_offset(uid + 1)
+        return bool(res.get("ok")) and not res.get("duplicate")
+
     def _handle_updates(
         self, updates: list[dict[str, Any]], *, original: dict[str, Any] | None = None,
         batch: list[dict[str, Any]] | None = None,
@@ -1239,8 +1299,12 @@ class TelegramBridge:
                     self._advance_offset(uid + 1)
                 continue
 
+            if upd.get("edited_message"):
+                handled += self._handle_edit(uid, upd["edited_message"])
+                continue
+
             msg = upd.get("message") or {}
-            text = str(msg.get("text") or msg.get("caption") or "").strip()
+            text = self._text_of(msg)
             author = self._forwarded_author(msg)  # what somebody else wrote is neither a command nor an address
             voice_obj = msg.get("voice")
             photos = msg.get("photo")
@@ -1292,7 +1356,9 @@ class TelegramBridge:
                 pinned = self._album_recipient(chat_id, album, batch or ([original] if original else updates))
                 if not pinned:
                     self._advance_offset(uid + 1)
-                    self._send_notice(chat_id, "Cannot identify one album recipient. Please resend using @<being-id>.")
+                    if album != self._refused_album:  # each of its photos comes as a message of its own
+                        self._send_notice(chat_id, "Cannot identify one album recipient. Please resend using @<being-id>.")
+                        self._refused_album = album
                     continue
                 being_id = pinned
             if address:
@@ -1325,6 +1391,8 @@ class TelegramBridge:
                     self._advance_offset(uid + 1)
                     self._send_notice(chat_id, "The original recipient is unavailable. Please resend using @<being-id>.")
                     continue
+            if ((msg.get("forward_origin") or {}).get("sender_user") or {}).get("id") == msg["chat"]["id"] and not is_creator_command(text):
+                author = ""  # his own words from another chat. But a command has to be given here
             telegram_context = None
             if isinstance(msg.get("message_id"), int) and msg["message_id"] > 0:
                 bot_id = self._current_token().rpartition(":")[0]
@@ -1571,6 +1639,9 @@ class TelegramBridge:
                 # Telegram's quote, even when it included a message ID.
                 legacy_quote = self._quote(replied.get("text") or replied.get("caption"))
                 if reply_target == being_id:
+                    part = msg.get("quote") or {}  # he has marked a part of a long letter
+                    if part.get("is_manual") and part.get("text") and not quoted.startswith("[Forwarded. "):
+                        quoted = part["text"]
                     reply_context = self._quote(quoted) if replied.get("message_id") else legacy_quote
 
             bot = self._current_token().rpartition(":")[0]
@@ -1586,6 +1657,11 @@ class TelegramBridge:
                     json.dumps(original or upd, sort_keys=True, separators=(",", ":")).encode()
                 ).hexdigest():
                     raise _CommandReplay("This command may have run before the upgrade. Please send it again if needed.")
+                # For example the second half of a double tap. It must not answer what has come in between.
+                chat, number = store.kv_get("telegram_last_cu_message") or ("", 0)
+                if (text.split(None, 1)[0].lower() in ("/allow_computer", "/approve_computer", "/deny_computer")
+                        and chat == f"{bot}:{chat_id}" and (msg.get("message_id") or 0) < number):
+                    raise _CommandReplay("You sent this before you could read the last question about Computer Use, so it changes nothing.")
                 self._advance_offset(uid + 1)
                 return route_id
 
@@ -1604,6 +1680,7 @@ class TelegramBridge:
                     pending_downloads=pending,
                     delivery_current=self._delivery_current,
                     advance_telegram_offset=uid + 1,
+                    reply_later=partial(copy_context().run, self._send_notice, chat_id),
                 )
             except _CommandReplay as replay:
                 self._advance_offset(uid + 1)
@@ -1614,7 +1691,9 @@ class TelegramBridge:
                 self._advance_offset(uid + 1)
             if res.get("reply"):
                 note = "\nAttachment not delivered. Send it separately." if caption_command else ""
-                self._send_notice(chat_id, res["reply"] + note)
+                number = self._send_notice(chat_id, res["reply"] + note)
+                if res.get("asks_again"):
+                    store.kv_set("telegram_last_cu_message", [f"{bot}:{chat_id}", number])
             if not res.get("duplicate"):
                 handled += 1
         return handled

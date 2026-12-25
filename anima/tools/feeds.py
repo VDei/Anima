@@ -8,13 +8,17 @@ import xml.etree.ElementTree as ET
 from typing import Any
 
 from ..store import Store, utc_now
-from .web import USER_AGENT, _is_public_url, _read_bounded, deadline_handlers, strip_tags, unescape
+from .web import USER_AGENT, _is_public_url, _read_bounded, deadline_handlers, page_text, strip_tags, unescape
 
 MAX_FEED_BYTES = 1_000_000
 
 
 def _strip_tags(text: str) -> str:
     return " ".join(strip_tags(unescape(text or "")).split())
+
+
+def _plain(node: ET.Element) -> str:
+    return _strip_tags("".join(node.itertext()))  # a title or a summary can have markup of its own
 
 
 def _local(tag: str) -> str:
@@ -29,23 +33,23 @@ def parse_feed_xml(raw_xml: str | bytes, *, limit: int = 8) -> dict[str, Any]:
 
     if kind == "rss" or any(_local(ch.tag) == "channel" for ch in root):
         chan = next((ch for ch in root if _local(ch.tag) == "channel"), root)
-        for ch in chan:
+        for ch in (*chan, *(ch for ch in root if chan is not root and _local(ch.tag) == "item")):  # in RSS 1.0 they stand beside the channel
             tag = _local(ch.tag)
             if tag == "title" and not title:
-                title = _strip_tags(ch.text or "")
+                title = _plain(ch)
             elif tag == "item" and len(items) < limit:
                 it: dict[str, str] = {"title": "", "link": "", "published": "", "summary": ""}
                 for sub in ch:
                     st = _local(sub.tag)
                     if st == "title":
-                        it["title"] = _strip_tags(sub.text or "")
+                        it["title"] = it["title"] or _plain(sub)
                     elif st == "link":
-                        it["link"] = (sub.text or "").strip()
+                        it["link"] = it["link"] or (sub.text or "").strip()
                     elif st in ("pubdate", "date", "published"):
                         it["published"] = (sub.text or "").strip()[:32]
                     elif st in ("description", "summary", "encoded"):
                         if not it["summary"]:
-                            it["summary"] = _strip_tags(sub.text or "")[:280]
+                            it["summary"] = _plain(sub)[:280]
                 if it["title"] or it["link"]:
                     items.append(it)
     else:
@@ -53,27 +57,39 @@ def parse_feed_xml(raw_xml: str | bytes, *, limit: int = 8) -> dict[str, Any]:
         for ch in root:
             tag = _local(ch.tag)
             if tag == "title" and not title:
-                title = _strip_tags(ch.text or "")
+                title = _plain(ch)
             elif tag == "entry" and len(items) < limit:
                 it = {"title": "", "link": "", "published": "", "summary": ""}
+                links: dict[str, str] = {}  # to the page itself, to its comments, to this entry
                 for sub in ch:
                     st = _local(sub.tag)
                     if st == "title":
-                        it["title"] = _strip_tags(sub.text or "")
-                    elif st == "link" and not it["link"]:
+                        it["title"] = _plain(sub)
+                    elif st == "link":
                         href = sub.attrib.get("href") or (sub.text or "")
                         if href.strip():
-                            it["link"] = href.strip()
+                            links.setdefault(sub.attrib.get("rel", "alternate"), href.strip())
                     elif st in ("published", "updated"):
                         if not it["published"]:
                             it["published"] = (sub.text or "").strip()[:32]
                     elif st in ("summary", "content"):
                         if not it["summary"]:
-                            it["summary"] = _strip_tags(sub.text or "")[:280]
+                            it["summary"] = _plain(sub)[:280]
+                it["link"] = links.get("alternate") or next(iter(links.values()), "")
                 if it["title"] or it["link"]:
                     items.append(it)
 
     return {"title": title or "Untitled Feed", "items": items}
+
+
+class _PublicHops(urllib.request.HTTPRedirectHandler):
+    """Feeds often move, so redirects are followed, but not inside. A proxy connects by itself, so the address counts, not only the connection."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        ok, err = _is_public_url(newurl.partition("?")[0])
+        if not ok:
+            raise ValueError(err)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def fetch_feed(url: str, *, limit: int = 8, timeout: float = 15.0) -> dict[str, Any]:
@@ -85,13 +101,12 @@ def fetch_feed(url: str, *, limit: int = 8, timeout: float = 15.0) -> dict[str, 
         headers={"User-Agent": USER_AGENT, "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml"},
     )
     try:
-        # Feeds often move, so redirects are followed, but every hop has to lead to a public address.
-        with urllib.request.build_opener(*deadline_handlers(2 * timeout, public_only=True)).open(req, timeout=timeout) as resp:
+        with urllib.request.build_opener(_PublicHops(), *deadline_handlers(2 * timeout, public_only=True)).open(req, timeout=timeout) as resp:
             raw, charset = _read_bounded(resp, MAX_FEED_BYTES, 2 * timeout), resp.headers.get_content_charset()
         try:  # without a charset in the header, the one in the first line of the XML counts
-            parsed = parse_feed_xml(raw.decode(charset, errors="replace") if charset else raw, limit=limit)
-        except (ET.ParseError, LookupError, ValueError):  # broken bytes, or a charset that nobody knows
-            parsed = parse_feed_xml(raw.decode("utf-8", errors="replace"), limit=limit)
+            parsed = parse_feed_xml(raw if b"\0" in raw[:4] else page_text(raw, charset), limit=limit)  # the parser knows UTF-16 itself
+        except ET.ParseError:  # the header may be wrong
+            parsed = parse_feed_xml(page_text(raw, None), limit=limit)
         return {"ok": True, "url": url, **parsed}
     except Exception as exc:
         return {"ok": False, "url": url, "error": f"Feed error: {exc}", "items": []}

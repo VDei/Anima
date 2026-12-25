@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ..core.habits import cut_short
 from ..memory.recall import FILLERS, Question, question_words, word_stems
 from ..store import utc_now
 
@@ -209,10 +210,13 @@ class SkillManager:
         summ = str(summary or "").strip()
         if not summ:
             first_line = next((ln.strip().lstrip("#-* ") for ln in body.splitlines() if ln.strip()), "")
-            summ = first_line[:180]
+            summ = cut_short(first_line, 180)
+        for what, text, room in (("name", title, 100), ("summary", summ, 240)):
+            if len(text) > room:
+                raise ValueError(f"The {what} has {len(text)} characters, and there is room for {room}. Nothing was saved.")
         meta = {
-            "name": title[:100],
-            "summary": summ[:240],
+            "name": title,
+            "summary": summ,
             "triggers": trig_list,
             "tags": tag_list,
             "status": "active",

@@ -4,7 +4,7 @@ Enabled by default for dedicated servers / Mac mini deployments (`config.server_
 and easily disabled on a personal workstation (`config.server_mode = False`).
 
 Self-preservation ("do not harm yourself") is enforced mechanically:
-- `run_shell` refuses commands targeting the home SQLite database or backups directory.
+- `run_shell` refuses commands that would delete the home SQLite database or its backups by accident.
 - `self_code` checks every edit in a copy (`py_compile`, a trial start of the home, `pytest`)
   and keeps none that fails, so a being can never break her own waking.
 """
@@ -17,10 +17,13 @@ import re
 import shutil
 import signal
 import site
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +32,7 @@ from .mcp_client import _SAFE_BASE_ENV_KEYS
 
 MAX_OUTPUT_CHARS = 16_000
 MAX_FILE_BYTES = 256_000
+_SAVING = threading.Lock()  # two residents can finish an edit of the same file at once
 
 
 def _repo_root(config: Any) -> Path:
@@ -37,15 +41,20 @@ def _repo_root(config: Any) -> Path:
     return Path(__file__).resolve().parent.parent.parent
 
 
-def _looks_destructive_to_self(command: str, home: Path) -> str | None:
-    """Block commands that attempt to erase/corrupt the home database or backups."""
-    low = command.lower()
-    db_name = "anima.db"
-    home_str = str(home.resolve()).lower()
-    destructive = any(tok in low for tok in ("rm ", "rm\t", "unlink ", "shred ", "truncate ", "> ", "rmdir "))
-    if not destructive:
-        return None
-    if db_name in low or (home_str in low and ("backup" in low or ".db" in low or f"rm -rf {home_str}" in low)):
+def _looks_destructive_to_self(command: str, home: Path, work_dir: Path) -> str | None:
+    """Keep her from deleting the home database or its backups by accident. It is no lock: a shell can reach everything."""
+    user = os.path.realpath(os.path.expanduser("~")).lower()
+    text = re.sub(r"['\"\\]", "", f"cd {work_dir};{command}".replace("\\\n", " ")).lower()
+    for name, path in (("${home}", user), ("$home", user), ("~/", f"{user}/"), (str(home.resolve()).lower(), "@home"),
+                       ("${anima_home}", "@home"), ("$anima_home", "@home")):
+        text = text.replace(name, path)
+    text = re.sub(r"@home/+rooms/+\w[^\s;&|()]*", "room", text)  # a room holds neither of them
+    removes = r"(?<![\w.-])(?:rm|rmdir|unlink|shred|truncate|-delete)(?!\S)"
+    # The steps that remove something, and those that may say where. All others can read whatever they like.
+    steps = ";".join(step for step in re.split(r"[;&\n]", text) if re.search(rf"\b(?:cd|for|while|done)\b|=|{removes}", step))
+    whole_home = r"\brm(?: -\S+)* (?:@home/*(?:\*|rooms/*)?|\*)(?:[ ;)]|$)"
+    removed = re.search(removes, steps) and ("anima.db" in steps or "@home" in steps and re.search(rf"backup|\*\.db|{whole_home}", steps))
+    if removed or re.search(r">\s*(?:[^\s>]*anima\.db|@home/+backup)", text):
         return "Refused: cannot delete or overwrite Anima's memory database or backups ('do not harm yourself')."
     return None
 
@@ -74,14 +83,15 @@ def _family(pids: list[int]) -> list[int]:
     return family
 
 
-def _stop(proc: subprocess.Popen[str]) -> None:
+def _stop(proc: subprocess.Popen[bytes]) -> bool:
     """End a command that has used up its time, with all that it has started and that has not cut loose from it.
 
     A process group of its own would be easier to end, but would run on without a limit when the home is stopped.
+    False if something is still there afterwards.
     """
     if os.name == "nt":
         proc.kill()
-        return
+        return True
     family = [proc.pid]
     for sig in (signal.SIGTERM, signal.SIGKILL):  # first politely, so that git removes its locks
         family = _family(family)
@@ -93,6 +103,14 @@ def _stop(proc: subprocess.Popen[str]) -> None:
             time.sleep(0.02)
         if not family:
             break
+    return not family
+
+
+def _read_beginning(pipe: Any, kept: bytearray, over: threading.Event) -> None:
+    """Read an output for as long as the command runs, so that it never has to wait, but keep only what she can get of it."""
+    with pipe:
+        while (part := pipe.read(65_536)) and not over.is_set():
+            kept += part[:max(0, 4 * (MAX_OUTPUT_CHARS + 1) - len(kept))]  # a character has up to four bytes
 
 
 def run_shell_command(
@@ -107,45 +125,59 @@ def run_shell_command(
     if not cmd:
         return {"ok": False, "error": "Command cannot be empty."}
 
-    blocked = _looks_destructive_to_self(cmd, home)
+    # A relative folder is one of her room, which is called `room/` in every text that she reads.
+    work_dir = (default_cwd / Path(re.sub(r"^room(/|$)", "", cwd.strip())).expanduser()).resolve()
+    blocked = _looks_destructive_to_self(cmd, home, work_dir)
     if blocked:
         return {"ok": False, "error": blocked}
 
-    work_dir = Path(cwd).expanduser().resolve() if cwd.strip() else default_cwd.resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
     bound = max(5.0, min(300.0, float(timeout or 60.0)))
 
     note = ""
+    over = threading.Event()
     try:
-        with subprocess.Popen(
+        proc = subprocess.Popen(
             cmd,
             shell=True,
             cwd=str(work_dir),
+            stdin=subprocess.DEVNULL,  # not the terminal in which the home runs
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",  # an old file or page: the command has been carried out all the same
+            bufsize=0,
             env={**os.environ, "ANIMA_HOME": str(home)},
-        ) as proc:
-            try:
-                stdout, stderr = proc.communicate(timeout=bound)
-            except subprocess.TimeoutExpired as exc:
-                stdout, stderr = ((part or b"").decode("utf-8", errors="replace") for part in (exc.stdout, exc.stderr))
-                if proc.poll() is None:
-                    _stop(proc)
-                    return {
-                        "ok": False,
-                        "error": f"Command timed out after {bound:.0f}s and was stopped, with all that it was running. "
-                                 "Give longer work a larger timeout, or start it with `nohup ... > log.txt 2>&1 &`.",
-                        "stdout": stdout[:4000],
-                        "stderr": stderr[:4000],
-                    }
-                note = ("The command is done. A program that it has left in the background goes on, but may fail when it writes "
-                        "something: start such programs with `nohup ... > log.txt 2>&1 &`.")
-            except BaseException:
-                proc.kill()
-                raise
+        )
+        until = time.monotonic() + bound
+        outputs = bytearray(), bytearray()
+        readers = [threading.Thread(target=_read_beginning, args=(*pair, over), daemon=True) for pair in zip((proc.stdout, proc.stderr), outputs)]
+        try:
+            for reader in readers:
+                reader.start()
+            for reader in readers:
+                reader.join(max(0.0, until - time.monotonic()))
+            proc.wait(max(0.0, until - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            pass
+        except BaseException:
+            proc.kill()
+            raise
+        timed_out = proc.poll() is None
+        stopped = timed_out and _stop(proc)
+        # Odd bytes come from an old file or page: the command has been carried out all the same.
+        stdout, stderr = (bytes(kept).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n") for kept in outputs)
+        if timed_out:
+            return {
+                "ok": False,
+                "error": f"Command timed out after {bound:.0f}s "
+                         + ("and was stopped, with all that it was running. " if stopped else
+                            "and could not be stopped: something of it still runs, maybe because of `sudo`. ")
+                         + "Give longer work a larger timeout, or start it with `nohup ... > log.txt 2>&1 &`.",
+                "stdout": stdout[:4000],
+                "stderr": stderr[:4000],
+            }
+        if any(reader.is_alive() for reader in readers):
+            note = ("The command is done. A program that it has left in the background goes on, but may fail when it writes "
+                    "something: start such programs with `nohup ... > log.txt 2>&1 &`.")
         truncated = len(stdout) > MAX_OUTPUT_CHARS or len(stderr) > MAX_OUTPUT_CHARS
         if truncated:
             note = f"Only the first {MAX_OUTPUT_CHARS:,} characters of the output were kept. {note}".strip()
@@ -160,6 +192,8 @@ def run_shell_command(
         }
     except Exception as exc:
         return {"ok": False, "error": f"Shell error: {exc}"}
+    finally:
+        over.set()
 
 
 def _safe_repo_path(repo: Path, rel_path: str) -> Path:
@@ -184,17 +218,19 @@ def _git_available(repo: Path) -> bool:
 
 
 # Runs the home of the current folder on the folder given to it: headless, and then with its page. Each time the heartbeat has to
-# wake the resident, and a stand-in for the model lets her write a letter. A warning in the log counts as a failure.
+# wake the resident, and a stand-in for the model lets her write a letter. A warning in the log counts as a failure, but only an
+# error ends the trial. Its exit code is 0, or says how far the home has come: one more for each step.
 _TRIAL = r"""
 import logging, signal, socketserver, sqlite3, sys, threading, time, traceback, urllib.request
 from pathlib import Path
-home, wrong, ports, ended = Path(sys.argv[1]), [], [], []
+home, wrong, ports, ended, steps, over = Path(sys.argv[1]), [], [], [], [], threading.Event()
 listener = logging.Handler(logging.WARNING)
-listener.emit = lambda record: wrong.append(listener.format(record))
+listener.emit = lambda record: (len(wrong) < 50 and wrong.append(listener.format(record)), record.levelno > logging.WARNING and over.set())
 logging.getLogger().addHandler(listener)
 signal.signal(signal.SIGINT, signal.default_int_handler)  # it can be switched off in a service
 bind = socketserver.TCPServer.server_bind
 socketserver.TCPServer.server_bind = lambda server: (bind(server), ports.append(server.server_address[1]))
+direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # a proxy in the settings of a Mac gets even these requests
 
 def ask(command):
     db = sqlite3.connect(home / "anima.db", timeout=10, isolation_level=None)
@@ -206,15 +242,17 @@ def ask(command):
 def watch(letters, page):
     until = time.monotonic() + 40  # a computer that has just started waits 20 seconds for its network
     try:
-        while not wrong:
-            time.sleep(0.05)
+        while not over.wait(0.05):
             written = ask("SELECT COUNT(*) FROM messages m JOIN episodes e ON e.id = m.episode_id WHERE e.status = 'done'")[0]
             if written >= letters and (ports or not page):
+                steps.append("woken")
                 for path in ("/", "/api/state") if page else ():
-                    urllib.request.urlopen(f"http://127.0.0.1:{ports[-1]}{path}", timeout=10).read()
+                    direct.open(f"http://127.0.0.1:{ports[-1]}{path}", timeout=10).read()
+                    steps.append(path)
                 break
             if time.monotonic() > until:
                 wrong.append("The heartbeat has not woken anybody within 40 seconds.")
+                break
     except Exception:
         wrong.append(traceback.format_exc())
     if not ended:
@@ -228,38 +266,57 @@ try:
     ModelRouter.complete_with_failover = lambda *args, **kwargs: (Reply(tool_calls=[
         ToolCall("1", "message_creator", {"text": "Trial"}), ToolCall("2", "sleep", {"summary": "Trial"})]), "trial:none")
     cli.main(["--home", str(home), "init"])
+    steps.append("init")
     for letters, command in enumerate((["run"], ["ui", "--no-browser", "--port", "0"]), 1):
         ask("UPDATE beings SET next_wake_at = '2001-01-01T00:00:00+00:00'")
         watcher = threading.Thread(target=watch, args=(letters, letters == 2), daemon=True)
         watcher.start()
         cli.main(["--home", str(home), *command])
-        if not ended:
+        if ended:
+            steps.append("stopped")
+        else:
             ended.append("by itself")
             wrong.append(f"`anima {command[0]}` ends at once.")
+        over.set()
         watcher.join()
-        if wrong:
+        if "woken" not in steps:
             break
         ended.clear()
+        over.clear()
 except BaseException:
     ended.append("broken")
     wrong.append(traceback.format_exc())
 print("\n".join(wrong), file=sys.stderr)
-sys.exit(bool(wrong))
+sys.exit(1 + len(steps) if wrong else 0)
 """
 
 
-def _what_keeps_it_from_running(tree: Path, env: dict[str, str]) -> str:
-    """Run the home of a source tree for a moment on a folder of its own. Returns the end of what it says about a failure."""
+def _copy_tables(db: Path, trial: Path) -> None:
+    """Give a trial the tables of this home, without a row. A new home gets every new column, but this one only by a migration."""
+    try:
+        with closing(sqlite3.connect(f"{db.absolute().as_uri()}?mode=ro", uri=True)) as old, closing(sqlite3.connect(trial)) as new:
+            made = old.execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY rowid").fetchall()
+            virtual = tuple(f"{name}_" for name, sql in made if sql.upper().startswith("CREATE VIRTUAL"))  # brings its own along
+            new.executescript(";\n".join(["BEGIN", *(sql for name, sql in made if not name.startswith(virtual)), "COMMIT;"]))
+    except sqlite3.Error:  # there is none yet, or it is damaged: then the trial begins with a new home
+        pass
+
+
+def _what_keeps_it_from_running(tree: Path, env: dict[str, str], db: Path) -> tuple[int, str]:
+    """Run the home of a source tree for a moment on a folder of its own. Returns how far it has come, and what it says about a failure."""
     with tempfile.TemporaryDirectory(prefix="anima-trial-") as home:
+        _copy_tables(db, Path(home) / "anima.db")
         try:
             res = subprocess.run([sys.executable, "-c", _TRIAL, home], cwd=tree, env={**env, "HOME": home, "ANIMA_HOME": home},
-                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=120)
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace", timeout=120)
         except subprocess.TimeoutExpired:
-            return "It did not stop again within two minutes."
-    return "" if res.returncode == 0 else res.stderr.strip()[-2000:] or f"It ended with exit code {res.returncode}."
+            return 0, "It did not stop again within two minutes."
+    if res.returncode == 0:
+        return 99, ""  # further than any that fails
+    return max(0, res.returncode), res.stderr.strip()[-2000:] or f"It ended with exit code {res.returncode}."
 
 
-def _run_self_checks(tree: Path, rel: Path, original: bytes | None) -> tuple[bool, str]:
+def _run_self_checks(tree: Path, rel: Path, original: bytes | None, db: Path) -> tuple[bool, str]:
     """Check an edit in a copy of the source tree: its syntax, whether the home still runs, and the fast unit tests."""
     edited = tree / rel
     if edited.suffix == ".py":
@@ -276,14 +333,15 @@ def _run_self_checks(tree: Path, rel: Path, original: bytes | None) -> tuple[boo
                PYTHONUSERBASE=site.getuserbase())
     if rel.parts[0] == "anima" and (tree / "anima" / "cli.py").exists() and os.name != "nt":  # no signal ends the trial there
         checked += ", the home runs"
-        if wrong := _what_keeps_it_from_running(tree, env):
+        reached, wrong = _what_keeps_it_from_running(tree, env, db)
+        if wrong:
             content = edited.read_bytes()
             if original is None:
                 edited.unlink()
             else:
                 edited.write_bytes(original)
-            if not _what_keeps_it_from_running(tree, env):
-                return False, f"The home does not run with this edit:\n{wrong}"
+            if _what_keeps_it_from_running(tree, env, db)[0] > reached:  # without the edit it comes further
+                return False, f"The home does not run with this edit (tried with empty copies of its tables):\n{wrong}"
             edited.write_bytes(content)  # this edit is not to blame, and may be a part of the repair
             checked = f"Syntax OK, but the home does not run, and did not before this edit:\n{wrong[-600:]}\n"
 
@@ -357,13 +415,14 @@ def self_code_action(
             tree = Path(folder)
             for part in ("anima", "tests"):
                 if (repo / part).exists():
-                    shutil.copytree(repo / part, tree / part, ignore=shutil.ignore_patterns("__pycache__"))
+                    shutil.copytree(repo / part, tree / part, ignore=lambda where, names: [  # Emacs marks an open file with a link to nowhere
+                        name for name in names if name == "__pycache__" or not os.path.exists(os.path.join(where, name))])
             for part in ("README.md", "pyproject.toml"):
                 if (repo / part).exists():
                     shutil.copy(repo / part, tree / part)
             (tree / rel).parent.mkdir(parents=True, exist_ok=True)
             (tree / rel).write_text(content, encoding="utf-8")
-            passed, check_output = _run_self_checks(tree, rel, original_bytes)
+            passed, check_output = _run_self_checks(tree, rel, original_bytes, config.db_path)
         if not passed:
             return {
                 "ok": False,
@@ -373,19 +432,24 @@ def self_code_action(
             }
         target.parent.mkdir(parents=True, exist_ok=True)
         part = target.with_name(f".{target.name}.part")
-        try:
-            part.write_text(content, encoding="utf-8")
-            if existed:
-                shutil.copymode(target, part)
-            os.replace(part, target)
-        finally:
-            part.unlink(missing_ok=True)
+        with _SAVING:
+            if (target.read_bytes() if target.exists() else None) != original_bytes:  # by `git pull`, or by another resident
+                return {"ok": False, "error": "Not saved: somebody else has changed this file while your edit was being checked. Read it again first."}
+            try:
+                part.write_text(content, encoding="utf-8")
+                if existed:
+                    shutil.copymode(target, part)
+                os.replace(part, target)
+            finally:
+                part.unlink(missing_ok=True)
 
         committed = False
         if _git_available(repo):
-            msg = f"Self-edit ({being_id}): {reason or target.relative_to(repo)}"
-            subprocess.run(["git", "add", str(target.relative_to(repo))], cwd=str(repo), capture_output=True)
-            c_res = subprocess.run(["git", "commit", "-m", msg], cwd=str(repo), capture_output=True)
+            msg = f"Self-edit ({being_id}): {reason or rel}"
+            subprocess.run(["git", "add", str(rel)], cwd=repo, stdin=subprocess.DEVNULL, capture_output=True)
+            # Not signed: a signature would say that the owner of the key has written this, and can wait for their passphrase.
+            c_res = subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-m", msg, "--", str(rel)],
+                                   cwd=repo, stdin=subprocess.DEVNULL, capture_output=True)
             committed = c_res.returncode == 0
 
         return {

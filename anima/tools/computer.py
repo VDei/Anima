@@ -24,16 +24,17 @@ import subprocess
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ..config import Config
 from ..store import Store, utc_now
-from .deskdive import DeskDiveMCPClient, RemoteComputerClient, find_deskdive_binary
+from .deskdive import DeskDiveMCPClient, NotAgain, RemoteComputerClient, find_deskdive_binary
 
 log = logging.getLogger("anima.computer")
 
 KV_GRANT = "computer_use_grant"
 KV_PENDING = "computer_use_pending"
+KV_REFUSED = "computer_use_refused:"  # and the resident: what the creator has decided, until she asks again herself
 
 # macOS Quartz CoreGraphics constants for mouse events
 _kCGEventMouseMoved = 5
@@ -80,6 +81,8 @@ class ComputerController:
         self.config = config
         self._deskdive: DeskDiveMCPClient | None = None
         self._points_per_pixel = 1.0  # of the last picture: she clicks on what she has seen there
+        self._granted_at: str | None = None  # the permission under which the last action was done
+        self.tell: Callable[..., Any] = lambda **signal: None  # records a signal for a resident, set by the home
 
     def active_local_backend(self) -> str:
         pref = str(getattr(self.config, "computer_use_backend", "auto") or "auto").lower()
@@ -112,11 +115,13 @@ class ComputerController:
         return mode == "always" or mode == "ask" and not {"", being_id}.isdisjoint(self._grants())
 
     def _requests(self) -> list[dict[str, Any]]:
-        """What the creator has not decided yet, oldest first and one for each resident."""
+        """What the creator has not decided yet, oldest first and one for each resident. After half a day she can ask again."""
         first = self.store.kv_get(KV_PENDING)
         if not isinstance(first, dict) or not first.get("reason"):
             return []
-        return [{key: value for key, value in first.items() if key != "next"}, *first.get("next", [])]
+        since = (datetime.now(timezone.utc) - timedelta(hours=12)).isoformat()
+        return [r for r in ({key: value for key, value in first.items() if key != "next"}, *first.get("next", []))
+                if str(r.get("requested_at") or "") > since]
 
     def _save_requests(self, requests: list[dict[str, Any]]) -> None:
         # Earlier builds knew a single request, and find the one that is shown where they look for it.
@@ -162,6 +167,7 @@ class ComputerController:
             requests = self._requests()
             place = next((n for n, r in enumerate(requests) if r["being_id"] == being_id), len(requests))
             self._save_requests([*requests[:place], req, *requests[place + 1:]])
+            self.store.kv_set(KV_REFUSED + being_id, "")
         self.store.log_event("computer_use_requested", req, being_id=being_id)
         return req
 
@@ -173,12 +179,18 @@ class ComputerController:
             raise ValueError("Supply a positive whole number of minutes for Computer Use.")
         mins = min(480, int(raw))
         until = (datetime.now(timezone.utc) + timedelta(minutes=mins)).isoformat(timespec="seconds")
-        with self.store.tx():
+        with self.store.tx() as c:
             asked = self._take_request(shown)
             who = str(asked["being_id"]) if asked else ""  # nobody has asked: it is for all of them
             grant = {"until": until, "minutes": mins, "granted_by": granted_by, "granted_at": utc_now(), "granted_to": who,
                      "beings": {**self._grants(), who: until}}
             self.store.kv_set(KV_GRANT, grant)
+            if asked:  # she may have gone to sleep since, and the time is running
+                self.tell(being_id=who, category="approval_decision", severity="urgent", title=f"Creator granted Computer Use for {mins} minutes",
+                          summary=f"You may use the computer until {until[:16]} UTC.\nYour request: {asked['reason']}",
+                          dedup_key=f"computer_use:{asked['requested_at']}")
+            else:
+                c.execute("DELETE FROM kv WHERE key LIKE ?", (KV_REFUSED + "%",))
         self.store.log_event("computer_use_granted", grant)
         return grant
 
@@ -187,15 +199,21 @@ class ComputerController:
         with self.store.tx():
             asked = self._take_request(shown)
             if asked:
+                self.store.kv_set(KV_REFUSED + asked["being_id"], f"has turned down your request (reason: '{asked['reason']}')")
                 self.store.log_event("computer_use_denied", asked)
         return asked
 
-    def revoke_access(self) -> list[str]:
-        """The stop for everybody, also for those who still wait. Returns who had access."""
+    def revoke_access(self, *, keep_requests: bool = False) -> list[str]:
+        """The stop for everybody, also for those who still wait, unless he has their requests in sight. Returns who had access."""
         with self.store.tx():
             had = sorted(self._grants())
+            ended = [row["id"] for row in self.store.query("SELECT id FROM beings")] if "" in had else had
             self.store.kv_set(KV_GRANT, {})
-            self.store.kv_set(KV_PENDING, {})
+            if not keep_requests:
+                ended = [*ended, *(r["being_id"] for r in self._requests())]
+                self.store.kv_set(KV_PENDING, {})
+            for being_id in ended:
+                self.store.kv_set(KV_REFUSED + being_id, "has stopped Computer Use for everybody")
             self.store.log_event("computer_use_revoked", {})
         return had
 
@@ -204,9 +222,11 @@ class ComputerController:
             return False, "Computer Use is disabled (`computer_use_mode = off`)."
         if self._may_act(being_id):
             return True, ""
+        req = next((r for r in self._requests() if r["being_id"] == being_id), None)
+        if not req and (refused := self.store.kv_get(KV_REFUSED + being_id)):
+            return False, f"Your creator {refused}. Nothing new was asked for. If something has changed, ask again with action='request_access'."
         # Mode is 'ask' and no active grant -> file a polite pending request automatically, unless she has already asked
-        req = next((r for r in self._requests() if r["being_id"] == being_id), None) or self.request_access(
-            being_id, reason or f"Wants to perform Computer Use action: {action}", minutes=30)
+        req = req or self.request_access(being_id, reason or f"Wants to perform Computer Use action: {action}", minutes=30)
         return False, (
             f"Computer Use requires your creator's temporary approval first. "
             f"A request has been sent to the Web UI and Telegram (reason: '{req['reason']}'). "
@@ -240,17 +260,25 @@ class ComputerController:
         if not allowed:
             return {"ok": False, "needs_approval": True, "error": msg}
 
-        self.store.log_event("computer_use_action", {"action": act, "args": {k: str(v)[:120] for k, v in args.items()}}, being_id=being_id)
+        with self.store.tx() as c:
+            self.store.log_event("computer_use_action", {"action": act, "args": {k: str(v)[:120] for k, v in args.items()}}, being_id=being_id)
+            # She was still awake and has found out herself that she may, so she need not be woken for it.
+            c.execute("DELETE FROM life_signals WHERE being_id = ? AND dedup_key LIKE 'computer_use:%' "
+                      "AND consumed_at IS NULL AND episode_id IS NULL", (being_id,))
 
         remote_url = str(getattr(self.config, "computer_use_remote_url", "") or "").strip()
-        if remote_url:
-            client = RemoteComputerClient(remote_url, self.config.get_computer_use_token())
-            return client.execute_action(act, args)
-        return self.execute_local_action(act, args)
+        perform = RemoteComputerClient(remote_url, self.config.get_computer_use_token()).execute_action if remote_url else self.execute_local_action
+        granted_at = (self.store.kv_get(KV_GRANT) or {}).get("granted_at")
+        if granted_at != self._granted_at:  # DeskDive pauses at every move of the mouse, also at the one with which he has allowed it
+            self._granted_at = granted_at
+            perform("session_resume", {})
+        return perform(act, args)
 
     def execute_local_action(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
         act = str(action or "").strip().lower()
-        # Prefer DeskDive MCP when configured/installed (with seamless fallback to native OS control)
+        if isinstance(args.get("keys"), str):
+            args = {**args, "keys": [k.strip() for k in args["keys"].replace("+", ",").split(",") if k.strip()]}
+        # Prefer DeskDive MCP when configured/installed (with fallback to native OS control as long as nothing was asked of it)
         if self.active_local_backend() == "deskdive":
             try:
                 if self._deskdive is None:
@@ -259,9 +287,9 @@ class ComputerController:
                 if not res.get("fallback_native"):
                     return res
             except Exception as exc:
-                log.warning("DeskDive backend error on '%s' (%s); falling back to native OS control.", act, exc)
-                if str(getattr(self.config, "computer_use_backend", "auto")).lower() == "deskdive":
+                if isinstance(exc, NotAgain) or str(getattr(self.config, "computer_use_backend", "auto")).lower() == "deskdive":
                     return {"ok": False, "backend": "deskdive", "error": f"DeskDive error ({act}): {exc}"}
+                log.warning("DeskDive backend error on '%s' (%s); falling back to native OS control.", act, exc)
 
         sys_name = platform.system()
         try:
@@ -282,10 +310,7 @@ class ComputerController:
             if act == "type_text":
                 return self._type_text(sys_name, str(args.get("text") or ""))
             if act == "hotkey":
-                keys = args.get("keys")
-                if isinstance(keys, str):
-                    keys = [k.strip() for k in keys.replace("+", ",").split(",") if k.strip()]
-                return self._hotkey(sys_name, list(keys or []))
+                return self._hotkey(sys_name, list(args.get("keys") or []))
             return {"ok": False, "error": f"Unknown computer_use action '{act}'."}
         except Exception as exc:
             return {"ok": False, "error": f"Computer Use error ({act}): {exc}"}

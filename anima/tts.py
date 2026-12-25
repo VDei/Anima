@@ -292,6 +292,7 @@ def _concat_ogg_with_ffmpeg(parts: list[bytes]) -> bytes | None:
             proc = subprocess.run(
                 [ffmpeg_exe, "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", "list.txt", "-c", "copy", str(out_path)],
                 cwd=str(td_path),
+                stdin=subprocess.DEVNULL,  # it would take what is typed in the terminal of the home
                 capture_output=True,
                 timeout=30,
             )

@@ -2,8 +2,8 @@
 
 Supports local Ollama (`ollama:bge-m3`, `ollama:nomic-embed-text`), OpenAI-compatible
 servers (`unsloth:...`, `lmstudio:...`, `openai:text-embedding-3-small`), and Google
-Gemini (`gemini:text-embedding-004`). Fails silently to None so lexical + trigram
-recall always keeps working when no embedding server is configured.
+Gemini (`gemini:gemini-embedding-2`). Without an answer lexical + trigram recall
+keeps working, the log says once what is wrong, and so does `anima doctor --live`.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import urllib.parse
 from typing import Any
 
 from ..config import Config
-from ..providers.base import ProviderError, http_json, parse_model_spec
+from ..providers.base import http_json, parse_model_spec
 from ..store import Store, utc_now
 
 log = logging.getLogger("anima.embeddings")
@@ -43,6 +43,7 @@ class EmbeddingClient:
     def __init__(self, store: Store, config: Config) -> None:
         self.store = store
         self.config = config
+        self.problem = ""  # why the last text got no vector
 
     @property
     def model_spec(self) -> str:
@@ -58,50 +59,58 @@ class EmbeddingClient:
         if not spec_str or not cleaned:
             return None
         try:
-            spec = parse_model_spec(spec_str)
-            settings = self.config.provider_settings(spec.provider)
-            kind = str(settings.get("kind") or "openai")
-            base_url = str(settings.get("base_url") or "").rstrip("/")
-            api_key = self.config.get_api_key(spec.provider)
-            local = bool(settings.get("local"))
+            vector = self._ask(spec_str, cleaned)
+            problem = "" if vector else "the answer holds none"
+        except Exception as exc:
+            vector, problem = None, str(exc)
+        if problem and problem != self.problem:
+            log.warning("The embedding model %s gives no vector: %s", spec_str, problem)
+        self.problem = problem
+        return vector
 
-            if kind == "ollama":
-                data = http_json(
-                    f"{base_url}/api/embeddings",
-                    payload={"model": spec.model, "prompt": cleaned},
-                    timeout=15.0,
-                    bypass_proxy=True,
-                )
-                vec = data.get("embedding")
-                return [float(x) for x in vec] if isinstance(vec, list) and vec else None
+    def _ask(self, spec_str: str, cleaned: str) -> list[float] | None:
+        spec = parse_model_spec(spec_str)
+        settings = self.config.provider_settings(spec.provider)
+        kind = str(settings.get("kind") or "openai")
+        base_url = str(settings.get("base_url") or "").rstrip("/")
+        api_key = self.config.get_api_key(spec.provider)
+        local = bool(settings.get("local"))
 
-            if kind == "gemini":
-                if not api_key:
-                    return None
-                enc = urllib.parse.quote(spec.model, safe="")
-                data = http_json(
-                    f"{base_url}/v1beta/models/{enc}:embedContent",
-                    headers={"x-goog-api-key": api_key},
-                    payload={"content": {"parts": [{"text": cleaned}]}},
-                    timeout=15.0,
-                )
-                vec = (data.get("embedding") or {}).get("values")
-                return [float(x) for x in vec] if isinstance(vec, list) and vec else None
-
-            # OpenAI-compatible /v1/embeddings
-            headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-            data = http_json(
-                f"{base_url}/embeddings",
-                headers=headers,
+        if kind == "ollama":
+            data = http_json(  # the older /api/embeddings refuses a text that is too long for the model, this one shortens it
+                f"{base_url}/api/embed",
                 payload={"model": spec.model, "input": cleaned},
                 timeout=15.0,
-                bypass_proxy=local,
+                bypass_proxy=True,
             )
-            rows = data.get("data") or []
-            if rows and isinstance(rows[0], dict) and isinstance(rows[0].get("embedding"), list):
-                return [float(x) for x in rows[0]["embedding"]]
-        except (ProviderError, ValueError, Exception) as exc:
-            log.debug("Embedding call skipped (%s): %s", spec_str, exc)
+            vec = (data.get("embeddings") or [None])[0]
+            return [float(x) for x in vec] if isinstance(vec, list) and vec else None
+
+        if kind == "gemini":
+            if not api_key:
+                raise ValueError("there is no key for Gemini")
+            enc = urllib.parse.quote(spec.model, safe="")
+            data = http_json(
+                f"{base_url}/v1beta/models/{enc}:embedContent",
+                headers={"x-goog-api-key": api_key},
+                payload={"content": {"parts": [{"text": cleaned}]}},
+                timeout=15.0,
+            )
+            vec = (data.get("embedding") or {}).get("values")
+            return [float(x) for x in vec] if isinstance(vec, list) and vec else None
+
+        # OpenAI-compatible /v1/embeddings
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        data = http_json(
+            f"{base_url}/embeddings",
+            headers=headers,
+            payload={"model": spec.model, "input": cleaned},
+            timeout=15.0,
+            bypass_proxy=local,
+        )
+        rows = data.get("data") or []
+        if rows and isinstance(rows[0], dict) and isinstance(rows[0].get("embedding"), list):
+            return [float(x) for x in rows[0]["embedding"]]
         return None
 
     def index_memory(self, memory_id: int, content: str) -> bool:

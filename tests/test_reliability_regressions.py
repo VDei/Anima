@@ -633,6 +633,9 @@ def test_permanently_bad_updates_do_not_hold_back_revoke_computer(
     last = bot.push(text="hello")
 
     bridge.poll_once()
+    for thread in threading.enumerate():
+        if thread.name == "anima-dream":  # its result follows when it is there
+            thread.join(30)
 
     assert home.computer.status()["active"] is False
     assert _letters(home) == [
@@ -640,9 +643,9 @@ def test_permanently_bad_updates_do_not_hold_back_revoke_computer(
         "hello",
     ]
     assert home.store.kv_get("telegram_offset") == last + 1
+    bot.sent.remove("Dream failed: model is offline")
     assert bot.sent == [
         "Model not changed: Missing model name in specification 'unsloth:'",
-        "Dream failed: model is offline",
         "⚠️ The file you sent could not be received: HTTP 400: Bad Request: file is too big",
         "Computer Use access revoked.",
     ]

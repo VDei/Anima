@@ -10,6 +10,7 @@ Allows Anima to:
 
 from __future__ import annotations
 
+import base64
 import hmac
 import json
 import logging
@@ -18,6 +19,7 @@ import platform
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import threading
 import urllib.error
@@ -30,6 +32,14 @@ from typing import Any
 from .web import proxy_handlers
 
 log = logging.getLogger("anima.deskdive")
+
+# It answers within a second or two, also while it asks the person at the Mac to confirm something. This is less than
+# RemoteComputerClient waits, so that a resident far away still hears what has become of her action.
+ANSWER_SECONDS = 20.0
+
+
+class NotAgain(RuntimeError):
+    """DeskDive has declined an action, or may have done it all the same. The home must not do it in its own way."""
 
 
 def find_deskdive_binary() -> str | None:
@@ -66,6 +76,7 @@ class DeskDiveMCPClient:
         self._lock = threading.RLock()
         self._seq = 0
         self._last_envelope: dict[str, Any] | None = None
+        self._picture: tuple[int, ...] | None = None  # the size of the last one, in which she names places. Empty if the home took it
 
     def _resolve_command(self) -> list[str]:
         if self._custom_command:
@@ -82,14 +93,15 @@ class DeskDiveMCPClient:
         if self._proc is not None and self._proc.poll() is None:
             return
         cmd = self._resolve_command()
+        # Its log goes where that of the home goes. A pipe for it that nobody empties would bring it to a stop one day.
         self._proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
         )
+        self._last_envelope = None  # of another session
         # Perform standard MCP initialize handshake
         self._rpc("initialize", {
             "protocolVersion": "2024-11-05",
@@ -105,43 +117,51 @@ class DeskDiveMCPClient:
         self._proc.stdin.flush()
 
     def _rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        """What it answers, be it a result or an error. Raises if there is no answer."""
         assert self._proc and self._proc.stdin and self._proc.stdout
         self._seq += 1
         req_id = self._seq
         payload = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
-        self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        self._proc.stdin.flush()
-
-        # Read lines until matching response id (ignoring server notifications)
-        for _ in range(50):
-            line = self._proc.stdout.readline()
-            if not line:
-                err_tail = ""
+        limit = threading.Timer(ANSWER_SECONDS, self._proc.kill)  # which also ends the waiting below
+        limit.daemon = True
+        limit.start()
+        try:
+            self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            self._proc.stdin.flush()
+            for line in self._proc.stdout:  # notifications of the server come in between
                 try:
-                    if self._proc.stderr:
-                        err_tail = self._proc.stderr.read(400).strip()
-                except Exception:
-                    pass
-                raise RuntimeError(f"DeskDive MCP process exited unexpectedly. {err_tail}".strip())
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if msg.get("id") == req_id:
-                if "error" in msg and msg["error"] is not None:
-                    e = msg["error"]
-                    emsg = e.get("message") if isinstance(e, dict) else str(e)
-                    raise RuntimeError(f"DeskDive MCP error: {emsg}")
-                return msg.get("result") or {}
-        raise RuntimeError("DeskDive MCP response timeout / too many skipped lines")
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(msg, dict) and msg.get("id") == req_id:
+                    return msg
+        except BrokenPipeError:
+            pass
+        finally:
+            limit.cancel()
+        self.close()  # nothing may happen later, and the next action starts it anew
+        raise RuntimeError(f"DeskDive has ended, or gave no answer within {ANSWER_SECONDS:.0f} seconds")
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        hint = "It may be done all the same, so take a screenshot before you repeat it."
         with self._lock:
             self._ensure_started()
-            return self._rpc("tools/call", {"name": name, "arguments": arguments or {}})
+            try:
+                answer = self._rpc("tools/call", {"name": name, "arguments": arguments or {}})
+            except Exception as exc:
+                if name != "desktop_observe":
+                    raise NotAgain(f"{exc}. {hint}") from exc
+                self._picture = ()  # looking twice does no harm. But who shows her the screen also acts on it
+                raise
+        error = answer.get("error")
+        if error is None:
+            return answer["result"] if isinstance(answer.get("result"), dict) else {}
+        error = error if isinstance(error, dict) else {"message": error}
+        if error.get("code") == -32001:  # paused, stopped or asking
+            hint = "The person at the computer has taken over, or is asked to confirm something. Ask them first, then action='session_resume' goes on."
+        elif name == "desktop_observe":
+            hint = "If DeskDive cannot see this screen, `anima computer backend native` goes without it."
+        raise NotAgain(f"{str(error.get('message')).rstrip('.')}. {hint}")  # version 0.3.0 has pressed some keys before such an answer
 
     def execute_action(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
         """Map Anima computer_use actions onto DeskDive's MCP tools."""
@@ -162,6 +182,7 @@ class DeskDiveMCPClient:
                 b64_img = str(sc["png_base64"])
             if not b64_img:
                 return {"ok": False, "error": "DeskDive desktop_observe returned no image data."}
+            self._picture = struct.unpack(">II", base64.b64decode(b64_img[:32])[16:24])  # in the head of a PNG
             return {
                 "ok": True,
                 "backend": "deskdive",
@@ -178,23 +199,32 @@ class DeskDiveMCPClient:
             res = self.call_tool("session_resume", {})
             return {"ok": True, "backend": "deskdive", "message": "DeskDive session resumed.", "data": res.get("structuredContent")}
 
+        if act not in ("click", "double_click", "right_click", "move", "scroll", "type_text", "hotkey", "open_app"):
+            return {"ok": False, "fallback_native": True, "error": f"Action '{act}' not mapped to DeskDive."}
+        if self._picture is None:
+            self.execute_action("screenshot", {})
+        if not self._picture:
+            raise RuntimeError("the last picture of the screen is not from DeskDive")
+
         # Map input/semantic actions to desktop_act
         act_payload: dict[str, Any] = {}
         if self._last_envelope:
             act_payload["envelope"] = self._last_envelope
 
+        def target() -> dict[str, Any]:
+            """DeskDive counts in fractions of the screen. The wheel turns in the middle if she does not say where."""
+            start = 0.5 if act == "scroll" else 0
+            return {"point": {key: float(args.get(key, start * size)) / size for key, size in zip("xy", self._picture)}}
+
         if act in ("click", "double_click", "right_click"):
-            x, y = int(float(args.get("x", 0))), int(float(args.get("y", 0)))
             btn = "right" if act == "right_click" else "left"
             cnt = 2 if act == "double_click" else 1
-            act_payload["action"] = {"click": {"target": {"point": {"x": x, "y": y}}, "button": btn, "count": cnt}}
+            act_payload["action"] = {"click": {"target": target(), "button": btn, "count": cnt}}
         elif act == "move":
-            x, y = int(float(args.get("x", 0))), int(float(args.get("y", 0)))
-            act_payload["action"] = {"move": {"target": {"point": {"x": x, "y": y}}}}
+            act_payload["action"] = {"move": {"target": target()}}
         elif act == "scroll":
-            x, y = int(float(args.get("x", 0))), int(float(args.get("y", 0)))
             delta = int(args.get("dy") or args.get("delta") or -4)
-            act_payload["action"] = {"scroll": {"target": {"point": {"x": x, "y": y}}, "delta": delta}}
+            act_payload["action"] = {"scroll": {"target": target(), "delta": delta}}
         elif act == "type_text":
             text = str(args.get("text") or "")
             if not text:
@@ -205,25 +235,23 @@ class DeskDiveMCPClient:
             if not keys:
                 return {"ok": False, "error": "Provide 'keys' list for hotkey."}
             act_payload["action"] = {"key": {"chord": keys}}
-        elif act == "open_app":
+        else:
             app = str(args.get("app") or args.get("text") or "").strip()
             if not app:
                 return {"ok": False, "error": "Provide 'app' name to open."}
             act_payload["update"] = {
                 "semantic_action": {
-                    "intent": "launch_app",
+                    "intent": "open_url" if app.startswith(("http://", "https://")) else "launch_app",
                     "target": app,
                     "expected_effect": f"Launch {app}",
                 }
             }
-        else:
-            return {"ok": False, "fallback_native": True, "error": f"Action '{act}' not mapped to DeskDive."}
 
         res = self.call_tool("desktop_act", act_payload)
         sc = res.get("structuredContent") or {}
         if isinstance(sc, dict) and isinstance(sc.get("envelope"), dict):
             self._last_envelope = sc["envelope"]
-        if res.get("isError"):
+        if res.get("isError") or sc.get("status") == "reviewing":  # it only asks the person to confirm it
             return {"ok": False, "backend": "deskdive", "error": json.dumps(sc or res.get("content"), ensure_ascii=False)}
         return {"ok": True, "backend": "deskdive", "message": f"DeskDive executed '{act}'.", "data": sc}
 
@@ -290,7 +318,8 @@ class RemoteComputerClient:
                 pass
             return {"ok": False, "error": f"Remote bridge HTTP {exc.code}: {detail or exc.reason}"}
         except Exception as exc:
-            return {"ok": False, "error": f"Remote bridge error: {exc}"}
+            hint = "" if action == "screenshot" else ". It may be done all the same, so take a screenshot before you repeat it."
+            return {"ok": False, "error": f"Remote bridge error: {exc}{hint}"}
 
 
 def create_bridge_server(

@@ -12,12 +12,12 @@ from typing import Any
 from ..config import Config
 from .anthropic import complete_anthropic
 from .base import ModelSpec, ProviderError, Reply, parse_model_spec
-from .chatgpt import ChatGPTAuth, complete_chatgpt
+from .chatgpt import ApiKey, ChatGPTAuth, complete_chatgpt, needs_responses
 from .gemini import complete_gemini
 from .ollama import complete_ollama, list_ollama_models
 from .openai_compat import complete_openai_compat, list_openai_compat_models
 
-_REFUSAL_FINISH_REASONS = {"content_filter", "refusal", "safety", "prohibited_content", "recitation"}
+_REFUSAL_FINISH_REASONS = {"content_filter", "refusal", "safety", "prohibited_content", "recitation", "blocklist", "spii"}
 _REFUSAL_PHRASES = (
     "i cannot assist with",
     "i can't assist with",
@@ -55,10 +55,30 @@ def is_model_refusal(reply: Reply) -> bool:
 
 
 def _accepted(reply: Reply, spec: str) -> Reply:
-    """Many services turn a request down with status 200, an empty reply, and only a word at its end that says so."""
-    if str(reply.stop_reason or "").strip().lower() in _REFUSAL_FINISH_REASONS and not reply.tool_calls:
+    """Many services turn a request down with status 200, an empty reply, and only a word at its end that says so.
+
+    If the reply ends in the middle of a call, half a letter or half a command stands in it.
+    """
+    reason = str(reply.stop_reason or "").strip().lower()
+    if reason in _REFUSAL_FINISH_REASONS or reason in ("language", "other") and not reply.tool_calls and not reply.text:
         raise ProviderError(f"{spec} refused the request ({reply.stop_reason})", status=400)
     return reply
+
+
+def _numbered_calls(messages: list[dict[str, Any]], model: str) -> list[dict[str, Any]]:
+    """Every service has its own rules for the ids of calls. Those of another model are numbered in a form that all of them take."""
+    out: list[dict[str, Any]] = []
+    ids: dict[str, str] = {}
+    for i, turn in enumerate(messages):
+        if turn.get("role") == "assistant":
+            foreign = str(turn.get("model") or model).partition("@")[0] != model.partition("@")[0]
+            ids = {call["id"]: f"call{i:03}{n:02}" for n, call in enumerate(turn.get("tool_calls") or [])} if foreign else {}
+            if ids:
+                turn = dict(turn, tool_calls=[dict(call, id=ids[call["id"]]) for call in turn["tool_calls"]])
+        elif turn.get("tool_call_id") in ids:
+            turn = dict(turn, tool_call_id=ids[turn["tool_call_id"]])
+        out.append(turn)
+    return out
 
 
 def _tcp_reachable(url: str, timeout: float = 1.5) -> bool:
@@ -172,7 +192,7 @@ class ModelRouter:
         # Those in cooldown come last, but before the caller cuts a letter short for the others. If all are, the usual order holds.
         active = [m for m in ordered if not self._in_cooldown(m)]
         plan = [*active, *(m for m in ordered if m not in active and not self._asked_in_vain(m))] or ordered
-        regular = active or plan
+        regular = list(active or plan)
         errors: list[tuple[str, ProviderError]] = []
         refused_fallback: tuple[Reply, str] | None = None
         for idx, spec in enumerate(plan):
@@ -203,6 +223,13 @@ class ModelRouter:
                     self._mark_cooldown(spec, exc)
                 else:  # its rest gets no longer, but it is not asked again so soon
                     self._mark_in_vain(spec)
+                limited = next((one for one in errors if one[0] in active and one[1].status == 429 and one[1].retry_after <= 60), None)
+                if is_last and limited and refused_fallback is None and all(said.status == 429 or not said.refused for _, said in errors):
+                    # Nobody has read this request, and a limit per minute is soon over. So wait for it, once, as above.
+                    time.sleep(limited[1].retry_after or 20.0)
+                    errors.remove(limited)
+                    active.remove(limited[0])
+                    plan.append(limited[0])
         if refused_fallback is not None:
             return refused_fallback
         # An objection to the request says more than another model that is away, or that is still over its limit.
@@ -335,6 +362,7 @@ class ModelRouter:
         timeout = timeout or float(settings.get("timeout") or 300.0)
         tokens = int(max_tokens or settings.get("max_tokens") or 4096)
         tool_list = tools or []
+        messages = _numbered_calls(messages, self._last_resolved_spec)
 
         last_err: ProviderError | None = None
         for attempt in range(retries + 1):
@@ -349,6 +377,18 @@ class ModelRouter:
                         tools=tool_list,
                         reasoning_effort=spec.effort,
                         timeout=timeout,
+                    )
+                if kind == "openai" and needs_responses(base_url, model_id):
+                    return complete_chatgpt(
+                        ApiKey(base_url, api_key),
+                        model=model_id,
+                        system=system,
+                        messages=messages,
+                        tools=tool_list,
+                        max_tokens=tokens,
+                        reasoning_effort=spec.effort,
+                        timeout=timeout,
+                        extra_body=settings.get("extra_body"),
                     )
                 if kind == "ollama":
                     return complete_ollama(
@@ -481,7 +521,7 @@ class ModelRouter:
         """Return discovered local models plus cloud presets with key availability."""
         local_models, auth_needed = self._probe_local()
         cgpt_status = self.chatgpt.status()
-        cgpt_models: list[str] = ["chatgpt:gpt-5", "chatgpt:gpt-5-mini", "chatgpt:o4-mini"]
+        cgpt_models: list[str] = ["chatgpt:gpt-6.2-sol", "chatgpt:gpt-6.1-terra", "chatgpt:gpt-6-luna"]
         if cgpt_status["connected"]:
             try:
                 live = self.chatgpt.list_models(timeout=5.0)
@@ -503,12 +543,12 @@ class ModelRouter:
             {
                 "provider": "gemini",
                 "configured": bool(self.config.get_api_key("gemini")),
-                "examples": ["gemini:gemini-2.5-flash", "gemini:gemini-2.5-pro"],
+                "examples": ["gemini:gemini-3.5-flash-lite", "gemini:gemini-3.8-flash"],
             },
             {
                 "provider": "openai",
                 "configured": bool(self.config.get_api_key("openai")),
-                "examples": ["openai:gpt-4.1", "openai:o4-mini"],
+                "examples": ["openai:gpt-6.2-sol", "openai:gpt-6-luna"],
             },
             {
                 "provider": "openrouter",

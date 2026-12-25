@@ -18,13 +18,13 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..channels.telegram import TelegramBridge
 from ..core.being import BeingRoom
 from ..core.world import World, is_creator_command
 from ..store import parse_row_id
-from ..tools.documents import resolve_safe_room_attachment, validate_static_image_bytes
+from ..timezones import find_zone
+from ..tools.documents import MAX_STATIC_IMAGE_BYTES, resolve_safe_room_attachment, validate_static_image_bytes
 from ..tools.web import _LOCAL_SUFFIXES
 
 STATIC_DIR = Path(__file__).with_name("static")
@@ -217,6 +217,9 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
             if path == "/api/state":
                 world.config.refresh()
                 beings = world.list_beings()
+                for being in beings:
+                    being["newest_letter"] = world.store.query_one(
+                        "SELECT MAX(id) AS id FROM messages WHERE sender_id = ? AND recipient_id = 'creator'", (being["id"],))["id"]
                 self._send_json({
                     "home": str(world.config.home),
                     "paused": world.is_paused(),
@@ -371,6 +374,13 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     except ValueError as exc:
                         self._send_json({"error": str(exc)}, 404)
                     return
+                if len(parts) == 5 and parts[3] == "notes":
+                    self._send_json({"versions": world.note_versions(urllib.parse.unquote(parts[2]), parse_row_id(parts[4]) or 0)})
+                    return
+                if len(parts) == 4 and parts[3] == "letters":
+                    before = parse_row_id((qs.get("before") or [""])[0]) or 0
+                    self._send_json({"messages": world.conversation(urllib.parse.unquote(parts[2]), before=before)})
+                    return
                 if len(parts) == 4 and parts[3] == "room":
                     being = world.get_being(urllib.parse.unquote(parts[2]))
                     if not being:  # ".." is a folder, too
@@ -380,7 +390,16 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     room = BeingRoom(world.config.rooms_dir, being["id"])
                     try:
                         if rel_file:
-                            self._send_json({"path": rel_file, "content": room.read_file(rel_file)})
+                            file = room._safe_path(rel_file)
+                            data = file.read_bytes() if file.is_file() and file.stat().st_size <= MAX_STATIC_IMAGE_BYTES else b""
+                            is_picture, mime, _, _ = validate_static_image_bytes(data)
+                            if is_picture:
+                                self._send_json({"path": rel_file, "picture": f"data:{mime};base64,{base64.b64encode(data).decode()}"})
+                                return
+                            content = room.read_file(rel_file)
+                            if "\0" in content and file.suffix.lower() not in (".pdf", ".docx", ".odt") and data[:2] not in (b"\xff\xfe", b"\xfe\xff"):  # UTF-16
+                                raise ValueError(f"'{rel_file}' cannot be shown, because it is not a text.")
+                            self._send_json({"path": rel_file, "content": content})
                         else:
                             self._send_json({"files": room.list_files()})
                     except Exception as exc:
@@ -730,7 +749,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         self._send_json({"ok": False, "error": str(exc)}, 400)
                         return
                 else:
-                    world.computer.revoke_access()
+                    world.computer.revoke_access(keep_requests=True)  # they stand below, each with a button of its own
                 st = world.computer.status()
                 world.publish("computer_use_updated", st)
                 self._send_json({"ok": True, "computer_use": st})
@@ -769,12 +788,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         return
                 if "user_timezone" in data:
                     zone = data["user_timezone"]
-                    try:
-                        if not isinstance(zone, str):
-                            raise ValueError
-                        if zone.strip():
-                            ZoneInfo(zone.strip())
-                    except (ZoneInfoNotFoundError, ValueError, OSError):
+                    if not isinstance(zone, str) or zone.strip() and not find_zone(zone.strip()):
                         self._send_json({"ok": False, "error": "Use a valid IANA time zone or leave it blank."}, 400)
                         return
                 for key, limit in _SETTING_LIMITS.items():  # cut in half, a command or path would look saved

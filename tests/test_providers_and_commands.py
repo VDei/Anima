@@ -1,18 +1,24 @@
 """Models get the parameters that they take, commands and backups end cleanly, and what the command line says is true."""
 
 import io
+import itertools
 import json
 import os
+import re
 import shutil
+import stat
+import subprocess
 import sys
 import threading
 import time
+import tracemalloc
 import urllib.error
 import urllib.request
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs
 
@@ -25,7 +31,7 @@ from anima.core.being import BeingRoom
 from anima.core.world import World
 from anima.providers import router as router_module
 from anima.providers.base import ProviderError, Reply, ToolCall, http_json
-from anima.providers.chatgpt import PLAN_SCOPE, ChatGPTAuth
+from anima.providers.chatgpt import PLAN_SCOPE, ApiKey, ChatGPTAuth, complete_chatgpt, needs_responses
 from anima.providers.router import ModelRouter
 from anima.store import Store, damage_in
 from anima.tools import server
@@ -54,7 +60,7 @@ def tools_of(home):
 
 @pytest.fixture
 def service():
-    """A local server. `answers` gets the path and the body, and returns a status and an object."""
+    """A local server. `answers` gets the path and the body, and returns a status and an object or a text."""
     servers = []
 
     def serve(answers):
@@ -64,7 +70,7 @@ def service():
             def do_GET(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
                 status, said = answers(self.path, body)
-                data = json.dumps(said).encode()
+                data = said.encode() if isinstance(said, str) else json.dumps(said).encode()
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -224,6 +230,62 @@ def test_doctor_reports_a_damaged_database_and_names_a_sound_copy(home, day, cap
     assert "[OK] Home database" in said.out and said.err.count("is damaged") == said.err.count(str(sound)) == 2
 
 
+def test_the_steps_that_doctor_names_bring_a_killed_home_back(home, tmp_path, capsys):
+    fill(home.store)
+    copy = home.store.backup(home.config.backups_dir)
+    home.store.kv_set("later", "still in the -wal file")
+    killed = tmp_path / "killed"
+    shutil.copytree(home.config.home, killed)
+    with (killed / "anima.db").open("r+b") as file:
+        file.write(b"\xaa" * 4096)
+    (killed / "backups/anima-20991231-000000.db").touch()  # an earlier build has left it on a full disk
+    args = ["--home", str(killed), "doctor"]
+    assert cli.main(args) == 1
+    said = " ".join(capsys.readouterr().err.split())
+    assert f"copy: {killed / 'backups' / copy.name} To go back to it: stop the home, move anima.db, anima.db-wal and anima.db-shm " in said
+    assert f"to another folder, and copy this file to {killed / 'anima.db'}." in said
+    for path in list(killed.glob("anima.db*")):  # SQLite may have emptied and removed the -wal file by now
+        path.rename(tmp_path / path.name)
+    shutil.copy(killed / "backups" / copy.name, killed / "anima.db")
+    with patch.object(ModelRouter, "discover_local_models", return_value=[]):
+        assert cli.main(args) == 0
+    assert "Primary being: Mica" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("left", [None, b""])
+def test_doctor_begins_no_new_life_in_the_place_of_a_lost_database(home, left, capsys):
+    db, copy = home.config.db_path, home.store.backup(home.config.backups_dir)
+    home.close()
+    for path in home.config.home.glob("anima.db*"):
+        path.unlink()
+    if left is not None:
+        db.write_bytes(left)
+    assert command(home, "doctor") == 1
+    said = capsys.readouterr()
+    assert "missing or empty" in said.err and str(copy) in said.err and not said.out
+    for name in ("status", "run"):
+        with pytest.raises(SystemExit, match="missing or empty.*anima doctor"):
+            command(home, name)
+    assert db.exists() == (left is not None) and not (left is not None and db.stat().st_size)
+    copy.unlink()  # without a copy it is simply a new home
+    with patch.object(ModelRouter, "discover_local_models", return_value=[]):
+        assert command(home, "doctor") == 0
+
+
+def test_a_damaged_database_is_told_once_and_again_after_it_was_sound(home, monkeypatch, caplog):
+    def told_after(damaged):
+        monkeypatch.setattr(store_module, "damage_in", lambda copy: "a page is lost" if damaged else "")
+        home.store.kv_set("last_backup_day", "")
+        home.step_once(wake=False)
+        alerts = [signal for signal in home.monitors.recent_signals("primary", limit=99) if "database" in signal["title"]]
+        assert all(alert["severity"] == "urgent" and "`anima doctor`" in alert["summary"] for alert in alerts)
+        assert caplog.text.count("`anima doctor` names the newest sound copy") == len(alerts)
+        return len(alerts)
+
+    assert [told_after(damaged) for damaged in (False, True, True, False, False, True)] == [0, 1, 1, 1, 1, 2]
+    assert home.get_being()["wake_requested_at"]
+
+
 # ---- the ChatGPT sign-in
 
 def sign_in(tmp_path, url):
@@ -313,7 +375,9 @@ def test_a_background_task_gives_the_signatures_back_too(home, service):
     assert task["result_summary"] == "At nine." and seen == [[], [["thought1"]]]
 
 
-@pytest.mark.parametrize("model, signature", [("gemini-3-pro-preview", "skip_thought_signature_validator"), ("gemini-2.5-flash", None)])
+@pytest.mark.parametrize("model, signature", [
+    ("gemini-3-pro-preview", "skip_thought_signature_validator"), ("gemini-2.5-flash", "skip_thought_signature_validator"), ("gemini-2.5-flash-lite", None),
+])
 def test_a_waking_that_another_model_or_build_has_begun_goes_on_with_gemini(home, service, model, signature):
     seen = []
     connect(home, service(gemini(seen)), f"gemini:{model}")
@@ -324,6 +388,65 @@ def test_a_waking_that_another_model_or_build_has_begun_goes_on_with_gemini(home
         c.execute("INSERT INTO episodes(being_id, trigger, status, started_at, model, system_prompt, messages, steps) VALUES "
                   "('primary', 'creator', 'running', '2026-01-01T10:00:00+00:00', 'openai:main', 'sys', ?, 1)", (json.dumps(turns),))
     assert home.wake_being("primary", "manual")["ok"] and letters(home) == ["At nine."] and seen[0] == [[signature, None]]
+
+
+@pytest.mark.parametrize("stop, sent", [("max_tokens", ["Dear Olena, all of it."]), ("tool_use", ["Dear Olena, the first ha", "Dear Olena, all of it."])])
+def test_claude_carries_out_no_call_that_was_cut_off(home, service, stop, sent):
+    """The other services send the arguments as text, so half a call is no JSON. Claude sends what there is as an object."""
+    told = []
+
+    def answers(path, body):
+        told.append(json.loads(body)["messages"][-1]["content"])
+        calls = [("list_notes", {}), ("message_creator", {"text": "Dear Olena, the first ha"})], [("message_creator", {"text": "Dear Olena, all of it."})], [("sleep", {"summary": "x"})]
+        return 200, {"stop_reason": stop if len(told) == 1 else "tool_use", "content": [
+            {"type": "tool_use", "id": f"t{len(told)}{n}", "name": name, "input": given} for n, (name, given) in enumerate(calls[len(told) - 1])]}
+
+    connect(home, service(answers), "anthropic:claude-opus-5-6")
+    home.handle_creator_input("Write to Olena", wake_async=False)
+    assert letters(home) == sent
+    notes, letter = [block["content"] for block in told[1]]
+    assert "no notes yet" in notes and ("cut off" in letter) == (stop == "max_tokens")  # what came before it is whole
+
+
+@pytest.mark.parametrize("effort", ["", "high"])
+def test_the_present_models_of_openai_are_asked_where_they_take_tools(home, service, effort):
+    """Since GPT-5.4 a request with tools is refused as a Chat Completion, unless the model is told not to think. Some of them must think."""
+    asked = []
+
+    def answers(path, body):
+        body = json.loads(body)
+        if path != "/responses":
+            return 400, {"error": {"message": "Function tools with reasoning are not supported in /v1/chat/completions. Use /v1/responses instead."}}
+        asked.append(body)
+        step = STEPS[sum(item["type"] == "function_call_output" for item in body["input"])]
+        output = [{"type": "reasoning", "summary": [{"type": "summary_text", "text": "He is in a hurry."}]},
+                  {"type": "function_call", "call_id": f"call_{step.id}", "name": step.name, "arguments": json.dumps(step.arguments)}]
+        done = {"type": "response.completed", "response": {"status": "completed", "output": output, "usage": {"input_tokens": 7, "output_tokens": 3}}}
+        return 200, f"event: response.completed\ndata: {json.dumps(done)}\n\n"
+
+    connect(home, service(answers), "openai:gpt-6.2-sol" + (f"@{effort}" if effort else ""))
+    with patch.object(router_module, "needs_responses", lambda url, model: needs_responses("https://api.openai.com/v1", model)):
+        home.handle_creator_input("When does the train leave?", wake_async=False)
+    assert letters(home) == ["At nine."] and len(asked) == 3
+    assert asked[0]["max_output_tokens"] == 4096 and asked[0]["store"] is False and asked[0].get("reasoning") == ({"effort": effort} if effort else None)
+    calls = [(item["type"], item["call_id"]) for item in asked[2]["input"] if item["type"].startswith("function_call")]
+    assert calls == [("function_call", "call_1"), ("function_call_output", "call_1"), ("function_call", "call_2"), ("function_call_output", "call_2")]
+
+
+@pytest.mark.parametrize("url, model, needed", [
+    ("https://api.openai.com/v1", "gpt-6.2-sol", True), ("https://eu.api.openai.com/v1/", "GPT-5.4-mini", True), ("https://api.openai.com/v1", "gpt-4.1", False),
+    ("https://api.openai.com/v1", "gpt-5-mini", False), ("https://openrouter.ai/api/v1", "gpt-6.2-sol", False), ("http://127.0.0.1:8000/v1", "gpt-oss:20b", False),
+])
+def test_other_models_and_servers_are_asked_as_before(url, model, needed):
+    assert needs_responses(url, model) is needed
+
+
+def test_a_refused_key_does_not_stand_in_the_error(home, service):
+    for key in ("sk-proj-secret", "sk-proj-secret\n"):
+        with pytest.raises(ProviderError) as caught:
+            complete_chatgpt(ApiKey(service(lambda path, body: (401, {"error": {"message": "Incorrect API key provided"}})), key), model="gpt-6.2-sol", system="",
+                             messages=[{"role": "user", "text": "Hello"}], tools=[])
+        assert "OpenAI" in str(caught.value) and "secret" not in str(caught.value)
 
 
 def sent(tmp_path, service, spec, **preset):
@@ -352,7 +475,8 @@ USUAL = {"max_tokens": 4096, "temperature": 0.75}
     ("anthropic:claude-opus-5-6", {"max_tokens": 4096}), ("anthropic:claude-opus-4-7", {"max_tokens": 4096}),
     ("anthropic:claude-sonnet-4-6", USUAL), ("anthropic:claude-opus-4-20250514", USUAL), ("anthropic:claude-3-5-sonnet-20241022", USUAL),
     ("gemini:gemini-3-flash-preview", {"generationConfig": {"maxOutputTokens": 4096}}),
-    ("gemini:gemini-2.5-pro", {"generationConfig": {"maxOutputTokens": 4096, "temperature": 0.75}}),
+    ("gemini:gemini-2.5-pro", {"generationConfig": {"maxOutputTokens": 4096}}),
+    ("gemini:gemini-2.5-flash-lite", {"generationConfig": {"maxOutputTokens": 4096, "temperature": 0.75}}),
 ])
 def test_a_model_gets_no_parameter_that_it_refuses(tmp_path, service, model, expected):
     assert sent(tmp_path, service, model) == expected
@@ -364,7 +488,9 @@ def test_a_model_gets_no_parameter_that_it_refuses(tmp_path, service, model, exp
     ("anthropic:claude-opus-4-5@none", {"output_config": {"effort": "low"}}), ("anthropic:claude-haiku-4-5@high", {}),
     ("gemini:gemini-3.1-pro-preview@medium", {"thinkingConfig": {"thinkingLevel": "medium"}}),
     ("gemini:gemini-3.1-pro-preview@none", {"thinkingConfig": {"thinkingLevel": "low"}}),
-    ("gemini:gemini-flash-latest@none", {"thinkingConfig": {"thinkingLevel": "minimal"}}),
+    ("gemini:gemini-flash-latest@none", {"thinkingConfig": {"thinkingLevel": "low"}}), ("gemini:gemini-3.8-flash@minimal", {"thinkingConfig": {"thinkingLevel": "low"}}),
+    ("gemini:gemini-3.6-flash@none", {"thinkingConfig": {"thinkingLevel": "minimal"}}), ("gemini:gemini-3-pro-preview@medium", {"thinkingConfig": {"thinkingLevel": "high"}}),
+    ("gemini:gemini-helium@xhigh", {"thinkingConfig": {"thinkingLevel": "xhigh"}}), ("gemini:gemini-4-carbon@xhigh", {"thinkingConfig": {"thinkingLevel": "high"}}),
     ("gemini:gemini-2.5-flash@medium", {"thinkingConfig": {"thinkingBudget": 8192}, "maxOutputTokens": 4096 + 8192}),
     ("gemini:gemini-2.5-flash@none", {"thinkingConfig": {"thinkingBudget": 0}}), ("gemini:gemini-2.5-pro@none", {"thinkingConfig": {"thinkingBudget": 128}}),
     ("gemini:gemini-2.0-flash@high", {}), ("ollama:gpt-oss:20b@xhigh", {"think": "high"}), ("ollama:qwen3@none", {"think": False}), ("ollama:qwen3@high", {}),
@@ -496,6 +622,54 @@ def test_a_short_limit_costs_the_letter_nothing_and_a_long_one_is_not_waited_for
     assert clock.pauses == pauses
 
 
+@pytest.mark.parametrize("backup, lasts, pauses, answered", [
+    ("away", 15, [20.0], True), ("away", 90, [20.0], False), ("limited", 15, [20.0], True), ("objects", 15, [], False),
+])
+def test_a_backup_that_is_away_does_not_make_a_short_limit_longer(tmp_path, clock, backup, lasts, pauses, answered):
+    router, asked = ModelRouter(Config(home=tmp_path)), []
+
+    def complete(spec, **kwargs):
+        asked.append(spec)
+        if clock.now >= 1000 + lasts and spec == "a:main":
+            return Reply(text="I see it")
+        if spec == "b:backup" and backup != "limited":
+            raise ProviderError("away", unreachable=True) if backup == "away" else NO_PICTURES
+        raise LIMIT
+
+    router.complete = complete
+    failures = []
+    for _ in range(2):  # and the next step does not wait again if it was in vain
+        try:
+            assert router.complete_with_failover(["a:main", "b:backup"], system="", messages=PICTURE)[0].text == "I see it"
+        except ProviderError as exc:
+            failures.append(exc)
+    assert clock.pauses == pauses and len(failures) == (0 if answered else 2)
+    if failures:
+        assert failures[0].status == (400 if backup == "objects" else 429) and sorted(spec for spec, _ in failures[0].failures) == ["a:main", "b:backup"]
+
+
+def test_the_calls_of_another_service_get_ids_that_every_service_takes(home, service):
+    """Claude takes letters, digits, _ and - only, OpenAI at most 40 characters, and neither of them an id that comes twice."""
+    got = []
+
+    def answers(path, body):
+        got.append(json.loads(body)["messages"])
+        return 200, {"content": [{"type": "tool_use", "id": "toolu_1", "name": "message_creator", "input": {"text": "At nine."}},
+                                 {"type": "tool_use", "id": "toolu_2", "name": "sleep", "input": {"summary": "x"}}],
+                     "choices": [{"message": {"tool_calls": [{"id": "z", "function": {"name": "sleep", "arguments": "{}"}}]}}]}
+
+    url, turns = service(answers), [{"role": "user", "text": "When does the train leave?"}]
+    for model, call in (("vllm:kimi", "functions.recall:0"), ("vllm:kimi", "functions.recall:0"), ("anthropic:claude-opus-5-6", "toolu_01")):
+        turns += [{"role": "assistant", "text": "", "model": model, "tool_calls": [{"id": call, "name": "list_notes", "arguments": {}}]},
+                  {"role": "tool", "tool_call_id": call, "tool_name": "list_notes", "content": "none"}]
+    connect(home, url, "anthropic:claude-opus-5-6")
+    home.router.complete("anthropic:claude-opus-5-6", system="", messages=turns)
+    blocks = [block for turn in got[0] for block in (turn["content"] if isinstance(turn["content"], list) else [])]
+    asked = [block["id"] for block in blocks if block["type"] == "tool_use"]
+    assert asked == [block["tool_use_id"] for block in blocks if block["type"] == "tool_result"] and len(set(asked)) == 3 and asked[-1] == "toolu_01"
+    assert all(re.fullmatch(r"[a-zA-Z0-9]{1,40}", call) for call in asked[:2]) and turns[1]["tool_calls"][0]["id"] == "functions.recall:0"
+
+
 # ---- long answers
 
 def test_a_search_in_one_long_line_shows_the_place_and_not_the_line(home):
@@ -597,6 +771,30 @@ def test_an_edited_room_file_keeps_its_previous_text(tmp_path):
     assert [path.read_text() for path in room.history_dir.iterdir()] == ["old"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="no such limit there")
+def test_a_full_disk_leaves_a_room_file_as_it_was(tmp_path):
+    room = BeingRoom(tmp_path, "primary")
+    room.write_file("run.sh", "old\n")
+    file = room.root / "run.sh"
+    file.chmod(0o750)
+    for mode in ("replace", "append"):
+        with full_disk(), pytest.raises(OSError):
+            room.write_file("run.sh", "new" * 50_000, mode=mode)
+        assert file.read_text() == "old\n" and [found["path"] for found in room.list_files()] == ["run.sh"]
+    room.write_file("run.sh", "new", mode="append")
+    assert file.read_text() == "old\nnew" and stat.S_IMODE(file.stat().st_mode) == 0o750
+
+
+@pytest.mark.skipif(sys.platform == "win32" or not os.geteuid(), reason="these rights mean nothing there")
+def test_a_write_protected_room_file_stays_as_it_is(tmp_path):
+    room = BeingRoom(tmp_path, "primary")
+    room.write_file("rules.md", "keep")
+    (room.root / "rules.md").chmod(0o440)
+    with pytest.raises(PermissionError):
+        room.write_file("rules.md", "lost")
+    assert room.read_file("rules.md") == "keep" and len(room.list_files()) == 1
+
+
 def test_an_animal_survives_a_long_absence(home):
     home.animals.adopt("primary", species="cat", name="Miu")
     month_ago = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat(timespec="seconds")
@@ -617,6 +815,100 @@ def test_output_that_was_cut_says_so(home):
     use = tools_of(home)
     assert "Only the first 16,000 characters" in use("run_shell", command=f"{sys.executable} -c 'print(100_000 * chr(120))'")
     assert "Only the first" not in use("run_shell", command="echo short")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="sh")
+def test_a_long_output_is_read_to_its_end_but_not_kept(tmp_path):
+    tracemalloc.start()
+    try:
+        said = server.run_shell_command("yes | head -c 30000000 && yes no | head -c 30000000 >&2 && exit 3", home=tmp_path, default_cwd=tmp_path)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 3_000_000 and (said["stdout"][:4], said["stderr"][:6]) == ("y\ny\n", "no\nno\n")
+    assert said["returncode"] == 3  # both could write to their end
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="sh")
+def test_a_command_that_cannot_be_stopped_does_not_hold_her(tmp_path, monkeypatch):
+    kill, asked = os.kill, []
+
+    def refuse(pid, sig):  # as for a program behind `sudo`
+        asked.append(pid)
+        raise PermissionError
+
+    monkeypatch.setattr(server.os, "kill", refuse)
+    monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=itertools.count(step=5).__next__, sleep=time.sleep))  # its time is up at once
+    said = server.run_shell_command("exec sleep 20", home=tmp_path, default_cwd=tmp_path, timeout=5)
+    assert "could not be stopped" in said["error"]
+    kill(asked[0], 9)  # it was still there
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="sh")
+def test_a_command_does_not_read_what_the_owner_types(tmp_path):
+    read, write = os.pipe()
+    os.write(write, b"typed into the terminal\n")
+    os.close(write)
+    terminal = os.dup(0)
+    os.dup2(read, 0)
+    try:
+        said = server.run_shell_command("cat; echo piped | cat", home=tmp_path, default_cwd=tmp_path)
+    finally:
+        os.dup2(terminal, 0)
+        os.close(terminal)
+        os.close(read)
+    assert said["stdout"] == "piped\n"
+
+
+@pytest.mark.parametrize("cwd", ["site", "room/site", "{room}/site"])
+def test_a_working_folder_is_one_of_her_room(home, tmp_path, monkeypatch, cwd):
+    (tmp_path / "started").mkdir()
+    monkeypatch.chdir(tmp_path / "started")
+    use = tools_of(home)
+    use("room_file", action="write", path="site/index.html", content="<h1>Hi</h1>")
+    assert "index.html" in use("run_shell", command="ls", cwd=cwd.format(room=home.config.rooms_dir / "primary"))
+    assert not list((tmp_path / "started").iterdir())
+
+
+@pytest.fixture
+def shell(tmp_path, monkeypatch):
+    """Runs a command in her room or in another folder of a home whose path contains a space, as on a Mac. `lost` if it has cost memories."""
+    user = tmp_path.resolve() / "user"
+    home = user / "Application Support" / "home"
+    for name in ("anima.db", "backups/anima-20261224.db", "rooms/primary/backups/mine.db", "service.log"):
+        (home / name).parent.mkdir(parents=True, exist_ok=True)
+        (home / name).write_text("x")
+    monkeypatch.setenv("HOME", str(user))
+
+    def run(command, folder="rooms/primary"):
+        said = server.run_shell_command(command, home=home, default_cwd=home / "rooms/primary", cwd=str(home / folder))
+        return SimpleNamespace(**said, lost=[(home / name).read_text() for name in ("anima.db", "backups/anima-20261224.db")] != ["x", "x"])
+
+    return run
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="sh")
+@pytest.mark.parametrize("command, folder", [
+    ('rm -rf "$ANIMA_HOME/backups"', "rooms/primary"), ('rm -rf "${ANIMA_HOME}"/backups/*', "rooms/primary"),
+    ("rm -rf ~/Application\\ Support/home/backups", "rooms/primary"), ('cd "$ANIMA_HOME" && rm -rf backups', "rooms/primary"),
+    ("rm -rf backups", "."), ("rm -f *", "backups"), ('rm -rf "$ANIMA_HOME"', "rooms/primary"),
+    ('for f in "$ANIMA_HOME"/backups/*; do rm "$f"; done', "rooms/primary"), ('ls "$ANIMA_HOME"/backups/* | tr "\\n" "\\0" | xargs -0 rm', "rooms/primary"),
+    ('find "$ANIMA_HOME/backups" -type f -delete', "rooms/primary"), ('echo >"$ANIMA_HOME/anima.db"', "rooms/primary"),
+])
+def test_no_accident_costs_her_memories(shell, command, folder):
+    said = shell(command, folder)
+    assert "do not harm yourself" in getattr(said, "error", "") and not said.lost
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="sh")
+@pytest.mark.parametrize("command, folder", [
+    ('ls "$ANIMA_HOME/backups" > backups.txt', "rooms/primary"), ("ls backups > /dev/null", "."), ('cat "$ANIMA_HOME/anima.db" > copy.txt', "rooms/primary"),
+    ('cp "$ANIMA_HOME/anima.db" copy; cat copy; rm copy', "rooms/primary"), ('ls "$ANIMA_HOME/backups"; touch old && rm old', "rooms/primary"),
+    ("rm -rf backups", "rooms/primary"), ('rm "$ANIMA_HOME/rooms/primary/backups/mine.db"', "."), ('rm "$ANIMA_HOME"/*.log', "rooms/primary"),
+])
+def test_what_costs_no_memories_is_not_refused(shell, command, folder):
+    said = shell(command, folder)
+    assert said.ok and not said.lost
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="sh")
@@ -698,6 +990,44 @@ def test_a_harmless_edit_is_kept_and_a_home_that_does_not_run_can_be_repaired(so
     assert not source("anima/core/world.py", "def start_daemon(self)", "def start_daemons(self)")["ok"]
 
 
+@pytest.mark.parametrize("path, old, new", [
+    ("anima/web/server.py", "beings = world.list_beings()", "beings = world.list_people()"),
+    ("anima/core/world.py", "        self.store = Store(config.db_path)\n", "        self.store = Store(config.db_path)\n        log.warning('At each start')\n"),
+])
+def test_an_edit_is_kept_only_if_the_home_comes_as_far_as_without_it(source, path, old, new):
+    file = source.repo / path
+    file.write_text(file.read_text().replace(old, new, 1))  # by hand
+    assert source("anima/deploy.py", "24/7", "Day and night")["ok"]
+    assert not source("anima/core/world.py", "def start_daemon(self)", "def start_daemons(self)")["ok"]
+    assert not source("anima/web/server.py", "server = create_server(world, host", "server = no_server(world, host")["ok"]
+    assert "the home runs" in source(path, new, old)["check_output"]
+
+
+def test_the_trial_asks_its_own_page_without_the_proxy_of_the_mac(source, tmp_path, monkeypatch):
+    (tmp_path / "mac").mkdir()
+    (tmp_path / "mac/sitecustomize.py").write_text(
+        "import urllib.request\nurllib.request.getproxies = lambda: {'http': 'http://127.0.0.1:9'}\nurllib.request.proxy_bypass = lambda host: False\n")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "mac"), prepend=os.pathsep)
+    assert "the home runs" in source("anima/deploy.py", "24/7", "Day and night")["check_output"]
+
+
+def test_a_new_column_needs_a_migration_for_the_tables_that_are_there(source, tmp_path):
+    db = tmp_path / "home/anima.db"
+    with closing(Store(db)) as store:
+        store.kv_set("private", "Dear Olena")
+        server._copy_tables(db, tmp_path / "copy.db")
+    assert b"Dear Olena" not in (tmp_path / "copy.db").read_bytes()
+    last = "    value TEXT NOT NULL,\n    updated_at TEXT NOT NULL\n);"
+    column = last.replace("\n);", ",\n    owner TEXT NOT NULL DEFAULT ''\n);\nCREATE INDEX IF NOT EXISTS kv_owner ON kv(owner);")
+    result = source("anima/store.py", last, column)
+    assert result["rolled_back"] and "no such column: owner" in result["check_output"]
+    first = '            cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(beings)").fetchall()}\n'
+    migration = """            if "owner" not in {row["name"] for row in self.conn.execute("PRAGMA table_info(kv)")}:
+                self.conn.execute("ALTER TABLE kv ADD COLUMN owner TEXT NOT NULL DEFAULT ''")
+"""
+    assert "the home runs" in source("anima/store.py", first, migration + first)["check_output"]
+
+
 def test_the_trial_of_an_edit_sees_neither_the_keys_nor_the_home_of_the_creator(source, tmp_path, monkeypatch):
     (source.repo / ".env").write_text("TELEGRAM_BOT_TOKEN=1:secret\n")
     monkeypatch.setenv("FEDERATION_TOKEN", "secret")
@@ -727,6 +1057,64 @@ def test_self_code_keeps_a_copy_and_rolls_back_if_the_tests_fail(tmp_path):
         assert result["ok"] == kept and ("1 passed" if kept else "assert 3 < 3") in result["check_output"]
         assert (repo / "anima/x.py").read_text() == f"V = {value if kept else 1}\n"
     assert {path.read_text() for path in (tmp_path / "home/self-backups").iterdir()} == {"V = 1\n"}
+
+
+@pytest.fixture
+def small(tmp_path):
+    """A source of one file, which is quickly checked."""
+    repo, config = tmp_path / "repo", Config(home=tmp_path / "home", self_repo_path=str(tmp_path / "repo"))
+    (repo / "anima").mkdir(parents=True)
+    (repo / "anima/x.py").write_text("V = 1\n")
+    write = lambda: server.self_code_action(config, "primary", action="write", path="anima/x.py", content="V = 2\n")
+    return SimpleNamespace(repo=repo, file=repo / "anima/x.py", write=write)
+
+
+def test_an_edit_is_committed_without_the_signature_of_the_owner(small, monkeypatch):
+    git = lambda *args: subprocess.run(["git", *args], cwd=small.repo, check=True, capture_output=True, text=True).stdout  # noqa: E731
+    git("init", "-q")
+    for key, value in (("user.name", "Owner"), ("user.email", "owner@example.org"), ("commit.gpgsign", "true"), ("gpg.program", "/usr/bin/false")):
+        git("config", key, value)  # a program for signatures that asks for a passphrase would wait here for ever
+    monkeypatch.setattr(server, "_run_self_checks", lambda *args: (True, ""))
+    assert small.write()["committed"] and "Self-edit (primary)" in git("log", "--format=%s")
+
+
+@pytest.mark.parametrize("meanwhile", ["V = 'by git pull'\n", None])
+def test_a_change_during_the_check_is_not_overwritten(small, monkeypatch, meanwhile):
+    def check(*args):
+        small.file.write_text(meanwhile) if meanwhile else small.file.unlink()
+        return True, ""
+
+    monkeypatch.setattr(server, "_run_self_checks", check)
+    result = small.write()
+    assert not result["ok"] and "Read it again" in result["error"]
+    assert (small.file.read_text() if small.file.exists() else None) == meanwhile and len(list(small.file.parent.iterdir())) == bool(meanwhile)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="links need special rights there")
+def test_an_edit_works_while_a_file_is_open_in_emacs(small):
+    (small.repo / "anima/.#x.py").symlink_to("owner@computer.123:456")
+    (small.repo / "tests").mkdir()
+    (small.repo / "tests/test_store.py").symlink_to("../test_of_the_owner.py")  # one that leads somewhere is followed
+    (small.repo / "test_of_the_owner.py").write_text("def test_v(): pass\n")
+    result = small.write()
+    assert result["ok"] and "1 passed" in result["check_output"]
+
+
+@pytest.mark.skipif(not shutil.which("git"), reason="git")
+def test_her_commit_leaves_the_staged_work_of_the_owner_alone(small, monkeypatch):
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):  # a hook that runs the tests sets them
+        monkeypatch.delenv(name, raising=False)
+    for name in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+        monkeypatch.setenv(name, "owner")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    git = lambda *args: subprocess.run(["git", *args], cwd=small.repo, check=True, capture_output=True, text=True).stdout.split()
+    git("init", "-q")
+    git("add", ".")
+    git("commit", "-q", "-m", "start")
+    (small.repo / "plan.md").write_text("unfinished")
+    git("add", "plan.md")
+    assert small.write()["committed"]
+    assert git("show", "--format=", "--name-only") == ["anima/x.py"] and git("diff", "--cached", "--name-only") == ["plan.md"]
 
 
 # ---- background tasks
@@ -797,3 +1185,35 @@ def test_a_finished_training_names_its_steps(home, capsys):
     with patch.object(World, "train_lora", return_value={"ok": True, "samples": 30, "adapter_path": "/a"}):
         assert command(home, "train-lora", "--iters", "80") == 0
     assert "30 samples, 80 iters" in capsys.readouterr().out
+
+
+def test_a_dream_that_fails_is_told_in_one_line(home, capsys):
+    with home.store.tx() as c:
+        c.execute("INSERT INTO episodes(being_id, trigger, status, started_at, model, system_prompt, summary) "
+                  "VALUES ('primary', 'schedule', 'done', '2026-01-01T10:00:00+00:00', 'm', '', 'I read.')")
+    with patch.object(ModelRouter, "complete_with_failover", side_effect=ProviderError("The model is away")):
+        assert command(home, "dream") == 1
+    said = capsys.readouterr()
+    assert (said.out, said.err) == ("", "Dream failed: The model is away\n")
+
+
+def test_a_model_that_answers_with_nothing_is_not_healthy(home, capsys):
+    with patch.object(ModelRouter, "discover_local_models", return_value=[]):
+        for reply, code in ((Reply(stop_reason="content_filter"), 1), (Reply(thinking="Hm", stop_reason="length"), 1), (Reply(text="I hear you."), 0)):
+            with patch.object(ModelRouter, "complete", return_value=reply):
+                assert command(home, "doctor", "--live") == code
+    said = capsys.readouterr()
+    assert said.out.count("[OK] Live response") == 1 and "(content_filter)" in said.err and "(length)" in said.err
+
+
+def test_an_embedding_model_that_is_gone_is_not_passed_over_in_silence(home, service, capsys, caplog):
+    said = [404, {"error": "model not found"}]
+    connect(home, service(lambda path, body: tuple(said)), "openai:main")
+    home.config.mutate(lambda c: setattr(c, "embedding_model", "openai:old-embedder"))
+    for _ in range(3):
+        home.embeddings.embed("The cat sleeps")
+    assert caplog.text.count("openai:old-embedder gives no vector") == 1 and "model not found" in caplog.text
+    with patch.object(ModelRouter, "discover_local_models", return_value=[]), patch.object(ModelRouter, "complete", return_value=Reply(text="I hear you.")):
+        assert command(home, "doctor", "--live") == 1 and "model not found" in capsys.readouterr().err
+        said[:] = 200, {"data": [{"embedding": [0.1, 0.2]}]}
+        assert command(home, "doctor", "--live") == 0 and "[OK] Embedding model: openai:old-embedder" in capsys.readouterr().out

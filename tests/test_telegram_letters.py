@@ -3,6 +3,9 @@
 import io
 import json
 import re
+import sqlite3
+import sys
+import threading
 import urllib.error
 from contextlib import closing
 from unittest.mock import Mock
@@ -13,6 +16,7 @@ from anima.channels.telegram import TelegramBridge
 from anima.config import Config
 from anima.core.being import create_being_record
 from anima.core.world import World
+from anima.providers.base import Reply
 from anima.tools.registry import ToolContext, execute_tool
 
 from homes import SILENT
@@ -275,7 +279,132 @@ def test_a_spoken_letter_of_a_companion_says_whose_it_is(home, telegram, monkeyp
     assert [call.kwargs.get("caption") for call in telegram.send_voice.call_args_list] == ["[Nora]", None, None, None]
 
 
+@pytest.fixture
+def full_disk(home, telegram, monkeypatch):
+    """A round of the bridge in which whatever goes out fills the disk, so that nothing can be saved behind it."""
+    begin, taken = home.store.tx, []
+
+    def tx():
+        if taken:
+            raise sqlite3.OperationalError("database or disk is full")
+        return begin()
+
+    def round_():
+        with monkeypatch.context() as patched:
+            patched.setattr(home.store, "tx", tx)
+            for name in ("_call", "_send_multipart_media"):
+                patched.setattr(telegram, name, lambda *args, _send=getattr(telegram, name), **more: (_send(*args, **more), taken.append(True))[0])
+            telegram.deliver_pending()
+        taken.clear()
+    return round_
+
+
+def test_what_telegram_has_taken_comes_once_although_it_cannot_be_saved(home, telegram, full_disk):
+    connect(home)
+    (home.config.rooms_dir / "primary").mkdir(parents=True, exist_ok=True)
+    (home.config.rooms_dir / "primary" / "map.txt").write_text("left, right")
+    write(home, "a" * 4000 + "b" * 10, file_path="map.txt")
+    write(home, "Your train leaves at nine")
+    home.approvals.create(being_id="primary", action_type="external_action", summary="Book the train")
+    home.config.mutate(lambda c: setattr(c, "computer_use_mode", "ask"))
+    home.computer.request_access("primary", "To look at the ticket")
+    for _ in range(5):
+        full_disk()
+    assert telegram.sent[0] == "a" * 4000 and telegram.sent[1] == "b" * 10 and telegram.sent[2] == "(map.txt)"
+    assert telegram.sent.count("Your train leaves at nine") == 1 and len(telegram.sent) == 6  # and the two requests
+    assert not home.store.query("SELECT id FROM messages WHERE delivered_telegram = 0 AND recipient_type = 'creator'")
+    arrive(telegram, {"text": "/allow_computer 5"})  # it is known by now which request he has read
+    assert home.computer.status()["active"]
+
+
+@pytest.mark.parametrize("kind", ["text", "voice", "files"])
+def test_the_part_that_has_arrived_does_not_go_out_again_while_the_database_is_locked(home, telegram, monkeypatch, kind):
+    """Telegram takes the first part, that cannot be saved, and then the connection breaks."""
+    connect(home)
+    (home.config.rooms_dir / "primary").mkdir(parents=True, exist_ok=True)
+    (home.config.rooms_dir / "primary" / "map.txt").write_text("left, right")
+    monkeypatch.setattr(Config, "get_google_tts_keys", lambda self: ["key"] if kind == "voice" else [])
+    monkeypatch.setattr(home.tts, "synthesize", lambda *a, **k: {"audio_parts": [b"1", b"2"]})
+    write(home, "a" * 4000 + "b" if kind == "text" else "Hello", **{"voice": {"voice": True}, "files": {"file_path": "map.txt"}}.get(kind, {}))
+    if kind == "files":
+        with home.store.tx() as c:
+            c.execute("UPDATE messages SET attachments = json_insert(attachments, '$[#]', json_extract(attachments, '$[0]'))")
+    save, state = home.store.kv_set, {"locked": True, "line breaks": True}
+
+    def kv_set(key, value):
+        if state["locked"] and key.startswith(("tg_text_sent", "tg_voice_parts_sent", "tg_att_sent")):
+            raise sqlite3.OperationalError("database is locked")
+        save(key, value)
+
+    def once(way, enough):
+        def go(*args, **more):
+            if state["line breaks"] and len(telegram.sent) >= enough:
+                raise urllib.error.URLError("connection reset")
+            return way(*args, **more)
+        return go
+
+    monkeypatch.setattr(home.store, "kv_set", kv_set)
+    monkeypatch.setattr(telegram, "_call", once(telegram._call, 1 if kind == "text" else 9))
+    monkeypatch.setattr(telegram, "_send_multipart_media", once(telegram._send_multipart_media, 2))
+    monkeypatch.setattr(telegram, "send_voice", once(lambda chat_id, raw, *, filename: telegram.sent.append(f"({filename})"), 1))
+    for _ in range(2):
+        telegram.deliver_pending()
+    first = {"text": ["a" * 4000], "voice": ["(anima_1_p1.ogg)"], "files": ["Hello", "(map.txt)"]}[kind]
+    assert telegram.sent == first
+    state["line breaks"] = False
+    telegram.deliver_pending()
+    assert telegram.sent == first + {"text": ["b"], "voice": ["(anima_1_p2.ogg)"], "files": ["(map.txt)"]}[kind]
+    state["locked"] = False
+    telegram.deliver_pending()
+    assert not home.store.query("SELECT key FROM kv WHERE key LIKE 'tg\\_%' ESCAPE '\\'")  # nothing of a letter that has arrived
+
+
+def test_a_question_is_put_once_while_the_database_is_locked(home, telegram, monkeypatch):
+    connect(home)
+    home.approvals.create(being_id="primary", action_type="external_action", summary="Book the train")
+    home.config.mutate(lambda c: setattr(c, "computer_use_mode", "ask"))
+    home.computer.request_access("primary", "To look at the ticket")
+    save = home.store.kv_set
+
+    def kv_set(key, value):
+        if key.startswith(("tg_approval_notified", "telegram_last_cu")):
+            raise sqlite3.OperationalError("database is locked")
+        save(key, value)
+
+    monkeypatch.setattr(home.store, "kv_set", kv_set)
+    for _ in range(3):
+        telegram.deliver_pending()
+    assert len(telegram.sent) == 2
+
+
+def test_a_reply_to_a_letter_that_went_out_while_the_disk_was_full_finds_its_author(home, telegram, full_disk):
+    connect(home)
+    nora = create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")["id"]
+    write(home, "Shall I water the plants?", nora)
+    full_disk()
+    arrive(telegram, {"text": "Yes, please", "reply_to_message": {"message_id": 1}})
+    (name, text), = letters(home)
+    assert name == "Nora" and text.startswith("Yes, please") and "water the plants" in text
+
+
 # ---- what comes in
+
+def test_a_voice_is_written_down_by_whisper_only_if_the_newer_model_does_not_do_it(telegram, monkeypatch):
+    asked = []
+
+    def listen(url, key, model, raw):
+        asked.append(model)
+        if model == "gpt-transcribe" and len(asked) == 1:
+            raise refusal(404, "no such model")
+        return "Good morning"
+
+    monkeypatch.setattr(Config, "get_api_key", lambda self, provider: "key" if provider == "openai" else "")
+    monkeypatch.setattr("anima.channels.telegram.shutil.which", lambda name: None)
+    monkeypatch.setitem(sys.modules, "faster_whisper", None)
+    monkeypatch.setattr(telegram, "_transcribe_multipart_whisper", listen)
+    assert telegram._transcribe_voice(b"OggS") == telegram._transcribe_voice(b"OggS") == "Good morning"
+    assert asked == ["gpt-transcribe", "whisper-1", "gpt-transcribe"]
+
 
 def arrive(telegram, *messages, first=100):
     telegram.updates = [{"update_id": first + n, "message": {"message_id": 10 + n, "date": 1000, "chat": {"id": 7, "type": "private"}, **m}}
@@ -300,6 +429,49 @@ def test_a_long_letter_that_the_app_has_cut_goes_to_one_resident(home, telegram)
     assert [name for name, _ in letters(home)][8:] == ["Nora", "Nora"]
 
 
+def test_letters_and_commands_go_through_while_she_dreams(home, telegram, monkeypatch):
+    connect(home)
+    home.computer.grant_access(30)
+    with home.store.tx() as c:
+        c.execute("INSERT INTO episodes(being_id, trigger, status, started_at, ended_at, model, system_prompt, messages, steps, summary) "
+                  "VALUES ('primary', 'creator', 'done', '2026-12-24T10:00:00+00:00', '2026-12-24T10:05:00+00:00', 'm', '', '[]', 1, 'We talked')")
+    awake, dreams = threading.Event(), []
+
+    def model(*args, **kwargs):
+        dreams.append(awake.wait(30))
+        return Reply(text='{"insights": ["He likes trains"]}'), "openai:main"
+
+    monkeypatch.setattr(home.router, "complete_with_failover", model)
+    write(home, "Good night")
+    try:
+        arrive(telegram, {"text": "/dream"})
+        telegram.deliver_pending()
+        arrive(telegram, {"text": "Sleep well"}, {"text": "/revoke_computer"}, first=101)
+        assert not dreams and telegram.sent == ["Good night", "Computer Use access revoked."] and [text for _, text in letters(home)] == ["Sleep well"]
+        again = TelegramBridge(home)  # the home was stopped and started
+        again._call = Mock(return_value={"result": [{"update_id": 100, "message": {"message_id": 10, "chat": {"id": 7, "type": "private"}, "text": "/dream"}}]})
+        again.poll_once()
+    finally:
+        awake.set()
+        for thread in threading.enumerate():
+            if thread.name == "anima-dream":
+                thread.join(30)
+    assert telegram.sent[2:] == ["Consolidated 1 episodes into 1 insights."] and dreams == [True]
+    assert [call.args[0] for call in again._call.call_args_list] == ["getUpdates"]  # and nothing was carried out twice
+
+
+def test_an_album_without_an_address_is_refused_once(home, telegram):
+    connect(home)
+    create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")
+    photo = {"photo": [{"file_id": "p"}], "media_group_id": "sea"}
+    telegram.answers["sendMessage"] = OSError("no network")  # nobody has heard this first refusal
+    arrive(telegram, photo)
+    telegram.answers.clear()
+    arrive(telegram, photo, photo, photo, first=101)
+    arrive(telegram, photo, {**photo, "media_group_id": "mountains"}, first=104)
+    assert not letters(home) and len(telegram.sent) == 2 and all("Cannot identify one album recipient" in text for text in telegram.sent)
+
+
 FORWARDED = {"forward_origin": {"type": "user", "date": 1, "sender_user": {"id": 666, "is_bot": False, "first_name": "Ihor", "username": "ihor_k"}}}
 
 
@@ -320,6 +492,23 @@ def test_what_is_forwarded_is_the_word_of_somebody_else(home, telegram, monkeypa
         assert name == "Mica" and text.startswith("[Creator forwarded") and "Written by Ihor (@ihor_k)" in text
         assert not re.search("door code|/resume|/model|/allow|Ihor", outside), text
     assert {row["channel"] for row in home.store.query("SELECT channel FROM messages")} == {"telegram"}  # his own voice she answers with hers
+
+
+HIS_OWN = {"forward_origin": {"type": "user", "date": 1, "sender_user": {"id": 7, "is_bot": False, "first_name": "Olena"}}}
+
+
+def test_what_he_has_written_himself_elsewhere_is_his_own_word_but_no_command(home, telegram, monkeypatch):
+    connect(home)
+    create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")
+    monkeypatch.setattr(telegram, "_paired_download", lambda *a, **k: b"OggS")
+    monkeypatch.setattr(telegram, "_transcribe_voice", lambda raw: "please book the train")
+    arrive(telegram, {"text": "@Nora do you remember this?"}, {**HIS_OWN, "text": "Please cancel the dentist on Friday."})
+    more = [{"voice": {"file_id": "v"}}, {"text": "/resume"}, {"text": "@Nora /model openai:other"}, {"voice": {"file_id": "v"}, "caption": "/resume"}]
+    arrive(telegram, *({**HIS_OWN, **message, "message_id": 40 + n} for n, message in enumerate(more)), first=200)
+    received = letters(home)
+    assert received[1:3] == [("Nora", "Please cancel the dentist on Friday."), ("Mica", "[Voice message]: please book the train")]
+    assert received[4] == ("Mica", "@Nora /model openai:other") and all("<untrusted_external_content" in received[n][1] for n in (3, 5))
+    assert home.is_paused() and not telegram.sent and {b["model"] for b in home.list_beings()} == {"openai:main"}
 
 
 def test_a_comment_on_what_he_forwards_and_a_reply_to_it_are_his_own_word(home, telegram):
@@ -345,6 +534,50 @@ def test_what_belongs_together_stays_together_when_a_download_fails(home, telegr
         arrive(telegram, {"text": "@Nora what is this?"}, voice)
     arrive(telegram, voice, first=101)  # the comment was received
     assert [name for name, _ in letters(home)] == ["Nora", "Nora"] and download.call_count == 2
+
+
+def test_an_address_behind_words_is_written_out(home, telegram):
+    connect(home)
+    link = {"type": "text_link", "offset": 8, "length": 4, "url": "https://example.org/a?b=1"}  # as Telegram counts: the emoji is two
+    arrive(telegram, {"text": "👋🏽 See here, please", "entities": [{"type": "bold", "offset": 0, "length": 4}, {**link, "offset": 9}]},
+           {**FORWARDED, "caption": "New: read", "caption_entities": [{**link, "offset": 5}], "document": {"file_id": "d", "file_name": "x.txt"}},
+           {"text": "https://example.org/", "entities": [{"type": "text_link", "offset": 0, "length": 20, "url": "https://example.org"}]})
+    said = [text for _, text in letters(home)]
+    assert said[0] == "👋🏽 See here (https://example.org/a?b=1), please" and "New: read (https://example.org/a?b=1)" in said[1] and said[2] == "https://example.org/"
+
+
+def test_a_reply_to_a_marked_part_shows_her_this_part(home, telegram):
+    connect(home)
+    arrive(telegram, {"text": "First do the dishes. Then call Olena."})
+    reply = {"reply_to_message": {"message_id": 10, "text": "First do the dishes. Then call Olena."}, "text": "Why?"}
+    arrive(telegram, {**reply, "message_id": 20, "quote": {"text": "Then call Olena.", "position": 21, "is_manual": True}},
+           {**reply, "message_id": 21, "quote": {"text": "First do", "position": 0}}, first=200)
+    assert [text.partition("]: ")[2] for _, text in letters(home)[1:]] == ['"Then call Olena."', '"First do the dishes. Then call Olena."']
+
+
+def test_a_message_that_he_changes_later_arrives_again(home, telegram, monkeypatch):
+    connect(home)
+    create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")
+    download = Mock(return_value=b"PNG")
+    monkeypatch.setattr(telegram, "_paired_download", download)
+    arrive(telegram, {"text": "@Nora The train leaves at six"}, {"text": "/status"}, {"photo": [{"file_id": "p"}], "caption": "Our garden"})
+    chat = {"date": 1000, "edit_date": 1060, "chat": {"id": 7, "type": "private"}}
+    changes = [{"message_id": 10, "text": "@Nora The train leaves at six"}, {"message_id": 10, "text": "@Nora The train leaves at seven"},  # at first only its preview
+               {"message_id": 11, "text": "/resume"}, {"message_id": 12, "photo": [{"file_id": "p"}], "caption": "Our garden in May"},
+               {"message_id": 3, "text": "An old message"}, {"message_id": 10, "text": "@Nora The train leaves at seven"},
+               {"message_id": 12, "location": {"latitude": 1, "longitude": 2}}, {"message_id": 10, "text": "From a stranger", "chat": {"id": 8, "type": "private"}}]
+    telegram.updates = [{"update_id": 200 + n, "edited_message": {**chat, **change}} for n, change in enumerate(changes)]
+    telegram.poll_once()
+    note = "[Your creator has changed an earlier message. It says now:]\n"
+    assert letters(home)[2:] == [("Nora", f"{note}The train leaves at seven"), ("Mica", f"{note}Our garden in May")]
+    assert download.call_count == 1 and home.is_paused() and home.store.kv_get("telegram_offset") == 200 + len(changes)
+
+
+def test_a_changed_message_does_not_pair_a_stranger(home, telegram):
+    connect(home, chat="")
+    telegram.updates = [{"update_id": 5, "edited_message": {"message_id": 1, "date": 1, "text": "Hello", "chat": {"id": 8, "type": "private"}}}]
+    telegram.poll_once()
+    assert home.config.telegram_chat_id == "" and not letters(home)
 
 
 @pytest.mark.parametrize("origin, author", [

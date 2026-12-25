@@ -18,6 +18,10 @@
       image_limit: "Attach up to four images per letter.",
       letter_first: "Send or clear your letter first.",
       letter_below: "A new letter is below.",
+      new_letter: "New letter",
+      older_letters: "Show older letters",
+      image_size: "An image can have up to 8 MB, and all images of a letter together up to 11 MB.",
+      name_taken: "“#” exists already. Choose another name, or remove the old entry first.",
       email_password_missing: "Password missing: set ANIMA_EMAIL_PASSWORD in .env",
       email_problem_folder: "The mail folder cannot be opened: check its path",
       email_problem_server: "The mail server cannot be reached: check the IMAP host and the network",
@@ -232,11 +236,14 @@
       inner_thought: "Inner thought",
       tool_call: "Tool",
       connected: "Home alive · listening",
+      home_paused: "Home paused: letters wait until you press Resume",
       waking_now: "Thinking…",
       model_switched: "Model switched to ",
       saved: "Settings saved",
       lora_done: "Exported LoRA dataset: ",
       dream_done: "Sleep consolidated: ",
+      dream_busy: "Nothing was consolidated: she is awake or dreaming at the moment.",
+      dream_unreadable: "Nothing was consolidated: the model's answer was not a readable dream.",
       approve: "Approve",
       approve_command: "The approval covers this command. The files that it starts can be changed later.",
       reject: "Reject",
@@ -317,6 +324,7 @@
       animal_events: "Recent activity",
       cu_requested: "Computer Use requested",
       cu_active: "Computer Use active until",
+      cu_everybody: "all residents",
       minutes: "min",
       role_same: "(same as primary)",
       role_none: "(none)",
@@ -350,6 +358,10 @@
       image_limit: "До листа можна додати до чотирьох зображень.",
       letter_first: "Спершу надішли або прибери свій лист.",
       letter_below: "Унизу новий лист.",
+      new_letter: "Новий лист",
+      older_letters: "Показати давніші листи",
+      image_size: "Зображення може мати до 8 МБ, а всі зображення листа разом до 11 МБ.",
+      name_taken: "«#» уже є. Вибери іншу назву або спершу прибери старий запис.",
       email_password_missing: "Немає пароля: задай ANIMA_EMAIL_PASSWORD у .env",
       email_problem_folder: "Не вдається відкрити папку з поштою: перевір шлях",
       email_problem_server: "Поштовий сервер недоступний: перевір сервер IMAP і мережу",
@@ -564,11 +576,14 @@
       inner_thought: "Внутрішня думка",
       tool_call: "Інструмент",
       connected: "Дім працює · на зв'язку",
+      home_paused: "Дім на паузі: листи чекають, поки не натиснеш «Продовжити»",
       waking_now: "Думає…",
       model_switched: "Модель змінено на ",
       saved: "Налаштування збережено",
       lora_done: "Експортовано LoRA датасет: ",
       dream_done: "Сон осмислено: ",
+      dream_busy: "Нічого не осмислено: вона зараз не спить або вже бачить сон.",
+      dream_unreadable: "Нічого не осмислено: відповідь моделі не вдалося прочитати як сон.",
       approve: "Схвалити",
       approve_command: "Дозвіл стосується лише цієї команди. Файли, які вона запускає, можна змінити й потім.",
       reject: "Відхилити",
@@ -649,6 +664,7 @@
       animal_events: "Останні події",
       cu_requested: "Запит на Computer Use",
       cu_active: "Computer Use активний до",
+      cu_everybody: "усі мешканці",
       minutes: "хв",
       role_same: "(як основна)",
       role_none: "(немає)",
@@ -683,9 +699,16 @@
   // Only commit the visible recipient together with the corresponding data.
   let activeBeingId = "primary";
   let requestedBeingId = activeBeingId;
-  let stateVersion = 0;
+  let stateVersion = 0;  // of the newest question for the state of the home
+  let stateShown = 0;  // of the one whose answer is shown
+  let loads = 0;
   let viewVersion = 0;
   const drafts = new Map();
+  // Also in the browser: a phone throws away a page that is not in front, and loads it again later.
+  function keepDraft(id, text) {
+    try { sessionStorage.setItem(`anima_draft_${id}`, text); } catch (_) {}  // too long for it
+  }
+  const keptDraft = (id) => sessionStorage.getItem(`anima_draft_${id}`) || "";
   const sending = new Set();
   let overview = null;
   let activityData = null;
@@ -763,22 +786,39 @@
     return data;
   }
 
+  async function copyText(text) {
+    if (navigator.clipboard) return navigator.clipboard.writeText(text);
+    // Browsers offer it only to https and to this computer.
+    const focused = document.activeElement;
+    const box = el("textarea", { class: "copy-box", readonly: "" });
+    box.value = text;
+    document.body.append(box);
+    box.select();
+    box.setSelectionRange(0, text.length);  // for iPhones
+    const done = document.execCommand("copy");
+    box.remove();
+    focused?.focus({ preventScroll: true });
+    if (!done) throw new Error();
+  }
+
   /* ---- Safe DOM-only Markdown renderer (pure DOM nodes) ---- */
   function appendInlineMarkdown(parent, text) {
     // Asterisks before a space, a slash or an ending such as .py are multiplication or file patterns, not emphasis.
     const tokenRe = /(`[^`]+`|\*\*(?!\s)[^*]*[^*\s]\*\*|\*(?!\s|\.\w|[/\\])[^*\n]*[^*\s]\*|\[([^\]]+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)|<https?:\/\/[^\s<>]+>|https?:\/\/[^\s<>]+)/g;
     const inWord = (ch) => /[\p{L}\p{N}]/u.test(ch || "");
+    const isSlash = (ch) => ch === "/" || ch === "\\";
     let last = 0;
     let m;
     while ((m = tokenRe.exec(text)) !== null) {
       if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
       const tok = m[0];
+      const next = text[m.index + tok.length];
       if (tok.startsWith("`")) {
         parent.appendChild(el("code", { class: "md-inline-code", text: tok.slice(1, -1) }));
       } else if (tok.startsWith("*") && (inWord(text[m.index - 1])
         || (!tok.startsWith("**") && "/\\".includes(text[m.index - 1] || " ") && text[m.index - 2] !== "*")
-        || (tok.startsWith("**") ? /[([{]\*\*$/.test(tok) : inWord(text[m.index + tok.length])))) {
-        parent.appendChild(document.createTextNode(tok));  // 2*3*4, 10**-3, logs/*old
+        || (tok.startsWith("**") ? /[([{]\*\*$/.test(tok) || (isSlash(tok[2]) && (isSlash(tok.at(-3)) || isSlash(next))) : inWord(next)))) {
+        parent.appendChild(document.createTextNode(tok));  // 2*3*4, 10**-3, logs/*old, **/build/**
       } else if (tok.startsWith("**")) {
         appendInlineMarkdown(parent.appendChild(el("strong")), tok.slice(2, -2));  // it can hold a link
       } else if (tok.startsWith("*")) {
@@ -824,7 +864,7 @@
           text: t("copy"),
           onclick: async () => {
             try {
-              await navigator.clipboard.writeText(seg.content);
+              await copyText(seg.content);
               copyBtn.textContent = t("copied");
               setTimeout(() => { copyBtn.textContent = t("copy"); }, 1500);
             } catch (_) {
@@ -982,7 +1022,7 @@
               el("span", { class: "being-item-name", text: b.name || b.id }),
               el("span", { class: "status-pill " + st, text: t("status_" + st) || st }),
             ),
-            el("span", { class: "being-item-sub", text: b.model || "" }),
+            el("span", { class: "being-item-sub" }, isUnread(b) ? el("strong", { class: "unread", text: `${t("new_letter")} · ` }) : null, b.model || ""),
           ),
         ),
       );
@@ -990,7 +1030,18 @@
     }
   }
 
-  const residentName = (id) => homeState?.beings?.find((one) => one.id === id)?.name || id;
+  const residentName = (id) => {
+    const beings = homeState?.beings || [];
+    const name = beings.find((one) => one.id === id)?.name || id;
+    return beings.some((one) => one.id !== id && one.name.toLowerCase() === name.toLowerCase()) ? `${name} (${id})` : name;
+  };
+
+  // The newest letter of each resident that this browser has shown. The others are marked until he opens them.
+  const seenLetters = () => JSON.parse(localStorage.getItem("anima_seen_letters") || "null");
+  const markSeen = (beings) => localStorage.setItem("anima_seen_letters",
+    JSON.stringify({ ...seenLetters(), ...Object.fromEntries(beings.map((b) => [b.id, b.newest_letter])) }));
+  const isUnread = (b) => Boolean(b.newest_letter) && b.newest_letter !== seenLetters()?.[b.id];
+
   let accessEnds = null;
   async function allowComputer(ev) {
     const request = JSON.parse(ev.currentTarget.dataset.request);
@@ -1004,52 +1055,48 @@
     });
   }
 
-  function renderComputerUseBanner() {
-    const banner = $("cu-banner");
-    const textEl = $("cu-banner-text");
-    let allowBtn = $("btn-cu-allow");
-    const revokeBtn = $("btn-cu-revoke");
-    clearTimeout(accessEnds);
-    const cu = homeState?.computer_use || overview?.computer_use;
-    if (!cu || cu.mode === "off") {
-      banner.hidden = true;
-      return;
-    }
-    const nameOf = (id) => homeState?.beings?.find((one) => one.id === id)?.name || id;
-    if (cu.pending) {
-      const mins = cu.pending.minutes || 30;
-      banner.classList.add("pending");
-      banner.hidden = false;
-      textEl.textContent = `🖥️ ${nameOf(cu.pending.being_id)}: ${t("cu_requested")} (${mins} ${t("minutes")}): "${cu.pending.reason}"`;
-      // As with approvals: another request must not take over a button that has the focus or is being pressed.
-      const request = JSON.stringify({ being_id: cu.pending.being_id, reason: cu.pending.reason, minutes: mins });
-      if (allowBtn.dataset.request !== request) {
-        const next = allowBtn.cloneNode(true);
-        next.disabled = false;
-        next.dataset.request = request;
-        next.addEventListener("click", allowComputer);
-        allowBtn.replaceWith(next);
-        allowBtn = next;
+  // It denies the request beside it. The button beside the running access has none, and ends the access of everybody.
+  async function endComputer(ev) {
+    const request = JSON.parse(ev.currentTarget.dataset.request || "null");
+    await runButtonAction(ev, async () => {
+      try {
+        await api("/api/computer/revoke", { method: "POST", body: JSON.stringify(request ? { request } : {}) });
+        showToast(request ? `${residentName(request.being_id)}: ${t("cu_denied_toast")}` : t("cu_revoked_toast"));
+      } finally {
+        await loadState();
       }
-      allowBtn.hidden = false;
-      allowBtn.textContent = lang === "uk" ? `Дозволити ${mins} хв` : `Allow ${mins}m`;
-      revokeBtn.textContent = t("cu_deny");
-      revokeBtn.dataset.request = request;
-      return;
-    }
-    if (cu.active && cu.mode === "ask") {
-      banner.classList.remove("pending");
-      banner.hidden = false;
-      const until = localTime(cu.granted_until);
-      textEl.textContent = `🖥️ ${[t("cu_active") + " " + until, (cu.granted_to || []).map(nameOf).join(", ")].filter(Boolean).join(" · ")}`;
-      allowBtn.hidden = true;
-      revokeBtn.textContent = t("cu_revoke");
-      revokeBtn.dataset.request = "";
+    });
+  }
+
+  function renderComputerUseBanner() {
+    clearTimeout(accessEnds);
+    const cu = homeState?.computer_use || overview?.computer_use || {};
+    // Who has the computer stands above, so that a request which comes in does not push the button away that ends it.
+    const running = cu.mode === "ask" && cu.active;
+    $("cu-active").hidden = !running;
+    if (running) {
+      const who = (cu.granted_to || []).map(residentName).join(", ") || t("cu_everybody");
+      $("cu-active-text").textContent = `🖥️ ${t("cu_active")} ${localTime(cu.granted_until)} · ${who}`;
       const left = Date.parse(cu.granted_until) - Date.now();
       accessEnds = setTimeout(() => loadState().catch(() => {}), Math.min(2 ** 31 - 1, Math.max(0, left) + 1500));  // nothing else tells when it is over
-      return;
     }
-    banner.hidden = true;
+    const asked = cu.mode !== "off" && cu.pending;
+    $("cu-banner").hidden = !asked;
+    if (!asked) return;
+    const mins = asked.minutes || 30;
+    $("cu-banner-text").textContent = `🖥️ ${residentName(asked.being_id)}: ${t("cu_requested")} (${mins} ${t("minutes")}): "${asked.reason}"`;
+    // As with approvals: another request must not take over a button that has the focus or is being pressed.
+    const request = JSON.stringify({ being_id: asked.being_id, reason: asked.reason, minutes: mins });
+    if ($("btn-cu-allow").dataset.request !== request) {
+      for (const [id, answer] of [["btn-cu-allow", allowComputer], ["btn-cu-deny", endComputer]]) {
+        const next = $(id).cloneNode(true);
+        next.disabled = false;
+        next.dataset.request = request;
+        next.addEventListener("click", answer);
+        $(id).replaceWith(next);
+      }
+    }
+    $("btn-cu-allow").textContent = lang === "uk" ? `Дозволити ${mins} хв` : `Allow ${mins}m`;
   }
 
   function renderAttachPreview() {
@@ -1092,7 +1139,7 @@
     if ($("being-avatar")) $("being-avatar").textContent = name.trim().slice(0, 1).toUpperCase();
     $("active-model-label").textContent = b.model || homeState?.default_model || "—";
     const mood = b.state?.mood ? ` · ${b.state.mood}` : "";
-    const next = b.next_wake_at ? ` · ${t("next_wake")} ${localTime(b.next_wake_at)}` : "";
+    const next = homeState?.paused ? ` · ${t("status_paused")}` : b.next_wake_at ? ` · ${t("next_wake")} ${localTime(b.next_wake_at)}` : "";
     $("being-meta").textContent = `${kind} · ${statusLabel}${mood}${next}`;
     $("home-pulse").classList.toggle("paused", Boolean(homeState?.paused));
     $("btn-pause").textContent = homeState?.paused ? t("resume") : t("pause");
@@ -1136,7 +1183,15 @@
     else if (feed.scrollTop < feedTop) followLetters = false;  // else only the letters below have grown, by a picture
     feedTop = feed.scrollTop;
   });
-  $("chat-feed").addEventListener("load", keepNewestLetter, true);  // a picture needs room
+  $("chat-feed").addEventListener("load", (ev) => {  // a picture needs room
+    const [feed, row] = [$("chat-feed"), ev.target.closest(".msg-row")];
+    const grown = row.offsetHeight - (row.dataset.height ?? row.offsetHeight);
+    row.dataset.height = row.offsetHeight;
+    // Safari does not keep the place of a reader when something above him grows.
+    const above = ev.target.getBoundingClientRect().top < feed.getBoundingClientRect().top;
+    if (above && !followLetters && getComputedStyle(feed).overflowAnchor !== "auto") feed.scrollTop += grown;
+    keepNewestLetter();
+  }, true);
   new ResizeObserver(keepNewestLetter).observe($("chat-feed"));  // another tab, a banner, a longer draft
 
   function renderLetters() {
@@ -1159,6 +1214,10 @@
     }
     msgs.push(...replies);
 
+    if (overview?.first_letter < overview?.messages?.[0]?.id) {
+      row(`older ${lang}`, () => el("div", { class: "msg-row system" },
+        el("button", { type: "button", class: "btn small ghost", text: t("older_letters"), onclick: (ev) => runButtonAction(ev, loadOlderLetters) })));
+    }
     if (!msgs.length) {
       row(`empty ${lang} ${bName} ${greetingForHour()}`, () => el(
         "div",
@@ -1279,22 +1338,33 @@
       ));
     }
 
+    if (activeAudio && !rows.some((node) => node.contains(activeAudio.button))) activeAudio.stop();  // nothing else would stop it
     // Rows that have not changed stay in place, with the selected text and the sound that plays in them.
-    const newest = rows[msgs.length - 1];
+    const newest = rows.filter((node) => node.querySelector(".msg")).at(-1);
     const newestId = String(msgs.at(-1)?.id ?? msgs.at(-1)?.created_at);
     const arrived = newest && feed.dataset.newest !== newestId;  // not only drawn anew, in another language
     const other = feed.dataset.being !== activeBeingId;
     feed.dataset.being = activeBeingId;
     feed.dataset.newest = newestId;
     const top = feed.getBoundingClientRect().top;
-    const reading = followLetters || other ? null : rows.find((node) => node.isConnected && node.getBoundingClientRect().bottom > top);
+    const reading = followLetters || other ? null
+      : rows.find((node) => node.querySelector(".msg") && node.isConnected && node.getBoundingClientRect().bottom > top);
     const stood = reading?.getBoundingClientRect().top;
     for (const node of [...feed.children]) if (!rows.includes(node)) node.remove();
     rows.forEach((node, at) => { if (feed.children[at] !== node) feed.insertBefore(node, feed.children[at] || null); });
     if (reading) feed.scrollTop += reading.getBoundingClientRect().top - stood;  // Safari does not do this by itself
+    for (const node of rows) if (node.offsetHeight) node.dataset.height ??= node.offsetHeight;  // its pictures may come later
     if (other || (arrived && !newest.classList.contains("being"))) toNewestLetter();
     else if (followLetters) keepNewestLetter();
     else if (arrived && activeTab === "letters") showToast(t("letter_below"));
+  }
+
+  async function loadOlderLetters() {
+    const first = overview.messages[0].id;
+    const older = await api(`/api/beings/${encodeURIComponent(activeBeingId)}/letters?before=${first}`);
+    if (overview.messages[0]?.id !== first) return;  // somebody else is shown by now
+    overview.messages.unshift(...older.messages);
+    renderLetters();
   }
 
   function renderMind() {
@@ -1308,7 +1378,7 @@
     const addCard = (title, content) => {
       if (!content || (Array.isArray(content) && !content.length)) return;
       const body = Array.isArray(content) ? content.map((x) => `• ${x}`).join("\n") : String(content);
-      panel.appendChild(el("div", { class: "card" }, el("h3", { text: title }), el("p", { class: "card-text", text: body })));
+      panel.appendChild(el("div", { class: "card", "data-key": title }, el("h3", { text: title }), el("p", { class: "card-text", text: body })));
     };
 
     addCard(t("self_who"), id.narrative || "—");
@@ -1332,6 +1402,8 @@
     }
   }
 
+  const noteVersions = new Map();  // of the notes that he has opened
+
   function renderNotes() {
     const panel = $("panel-notes");
     panel.replaceChildren();
@@ -1348,11 +1420,15 @@
         el("p", { class: "muted", text: localTime(n.updated_at) }),
         renderMarkdown(n.content),
       );
-      if (n.versions?.length) {
-        const det = el("details", {}, el("summary", { text: `${t("versions")} (${n.versions.length})` }));
-        for (const v of n.versions) {
-          det.appendChild(el("pre", { class: "code-view", text: `[${localTime(v.saved_at)}]\n${v.content}` }));
-        }
+      if (n.versions) {
+        const det = el("details", {}, el("summary", { text: `${t("versions")} (${n.versions})` }));
+        const show = () => det.replaceChildren(det.firstChild, ...(noteVersions.get(n.id) || []).map((v) => el("pre", { class: "code-view", text: `[${localTime(v.saved_at)}]\n${v.content}` })));
+        show();
+        const owner = encodeURIComponent(activeBeingId);
+        det.addEventListener("toggle", () => {
+          if (!det.open) return;
+          api(`/api/beings/${owner}/notes/${n.id}`).then((note) => { noteVersions.set(n.id, note.versions); show(); }).catch((err) => showToast(err.message));
+        });
         card.appendChild(det);
       }
       panel.appendChild(card);
@@ -1372,7 +1448,7 @@
         const pct = Math.round((p.confidence || 0) * 100);
         const body = `${p.stance}\n\n${p.reasoning}${p.counterargument ? `\n\n${t("counterargument")}: ${p.counterargument}` : ""}`;
         panel.appendChild(
-          el("div", { class: "card" }, el("h3", { text: `${p.topic} (${pct}%)` }), el("p", { class: "card-text", text: body })),
+          el("div", { class: "card", "data-key": `position${p.id}` }, el("h3", { text: `${p.topic} (${pct}%)` }), el("p", { class: "card-text", text: body })),
         );
       }
     }
@@ -1385,7 +1461,7 @@
         panel.appendChild(
           el(
             "div",
-            { class: "card" },
+            { class: "card", "data-key": `model${mm.id}` },
             el(
               "div",
               {},
@@ -1411,7 +1487,7 @@
         panel.appendChild(
           el(
             "div",
-            { class: "card" },
+            { class: "card", "data-key": `memory${m.id}` },
             el(
               "div",
               {},
@@ -1451,7 +1527,7 @@
         el("p", { class: "card-text", text: ep.summary || t("in_progress") }),
       );
       if (ep.messages?.length) {
-        const det = el("details", {}, el("summary", { text: `${t("inner_thought")} & ${t("tool_call")} (${ep.steps} ${t("steps")})` }));
+        const det = el("details", {}, el("summary", { text: `${t("inner_thought")} & ${t("tool_call")} (${t("steps")}: ${ep.steps})` }));
         for (const msg of ep.messages) {
           if (msg.role === "assistant") {
             const chunks = [];
@@ -1482,26 +1558,27 @@
     }
     for (const f of files) {
       const key = `${activeBeingId}/${f.path}`;
-      const pre = el("pre", { class: "code-view", text: openFiles.get(key) ?? "" });
-      pre.hidden = !openFiles.has(key);
+      const box = el("div");
+      const show = ({ content, picture }) => box.replaceChildren(picture ? el("img", { src: picture, alt: f.path }) : el("pre", { class: "code-view", text: content }));
       const read = async () => {
-        const res = await api(`/api/beings/${encodeURIComponent(activeBeingId)}/room?path=${encodeURIComponent(f.path)}`);
-        openFiles.set(key, res.content);
-        pre.textContent = res.content;
-        pre.hidden = false;
+        openFiles.set(key, await api(`/api/beings/${encodeURIComponent(activeBeingId)}/room?path=${encodeURIComponent(f.path)}`));
+        show(openFiles.get(key));
       };
-      if (openFiles.has(key)) read().catch(() => {});  // it may have been written since
+      if (openFiles.has(key)) {
+        show(openFiles.get(key));
+        read().catch(() => {});  // it may have been written since
+      }
       const btn = el("button", {
         type: "button",
         class: "btn small ghost",
         text: t("read"),
         onclick: (ev) => runButtonAction(ev, async () => {
-          if (openFiles.delete(key)) pre.hidden = true;
+          if (openFiles.delete(key)) box.replaceChildren();
           else await read();
         }),
       });
       panel.appendChild(
-        el("div", { class: "card", "data-key": key }, el("div", { class: "section-row" }, el("strong", { text: `${f.path} (${f.size} B)` }), btn), pre),
+        el("div", { class: "card", "data-key": key }, el("div", { class: "section-row" }, el("strong", { text: `${f.path} (${f.size} B)` }), btn), box),
       );
     }
   }
@@ -1569,8 +1646,14 @@
     drawn.set(box, now);
     const open = new Set([...box.querySelectorAll("details[open]")].map(entryOf));
     const focused = box.contains(document.activeElement) && refind(document.activeElement);
+    // The entry that he reads keeps its place, also if a new one comes above it.
+    const top = box.scrollTop > 0 || open.size ? box.getBoundingClientRect().top : Infinity;
+    const reading = [...box.children].find((node) => node.dataset.key && node.getBoundingClientRect().bottom > top);
+    const stood = reading?.getBoundingClientRect().top;
     draw();
     for (const node of box.querySelectorAll("details")) node.open = open.has(entryOf(node));
+    const again = reading && [...box.children].find((node) => node.dataset.key === reading.dataset.key);
+    if (again) box.scrollTop += again.getBoundingClientRect().top - stood;
     if (focused) focused()?.focus({ preventScroll: true });
   }
 
@@ -1587,7 +1670,12 @@
       return;
     }
     const act = activityData;
-    redraw($("beings-list"), homeState?.beings, renderBeings);
+    const shown = homeState?.beings?.find((b) => b.id === activeBeingId);
+    if (activeTab === "letters" && shown && isUnread(shown)) markSeen([shown]);
+    const unread = (homeState?.beings || []).filter(isUnread);
+    document.querySelector('[data-tab="letters"]').classList.toggle("unread", unread.includes(shown));
+    $("btn-toggle-sidebar").classList.toggle("unread", unread.some((b) => b !== shown));
+    redraw($("beings-list"), [homeState?.beings, unread.map((b) => b.id)], renderBeings);
     renderHeader();
     renderLetters();
     redraw($("panel-mind"), [overview?.being?.identity, overview?.being?.state?.focus_threads, overview?.relationships, overview?.feeds], renderMind);
@@ -1729,6 +1817,12 @@
     await loadState();
   }
 
+  // What is wrong with a monitor that is on, for its owner to see at a glance
+  function troubleOf(m) {
+    if (!m.enabled) return "";
+    return m.last_state?.down ? [t("check_down"), m.last_state.error].filter(Boolean).join(": ") : m.problem;
+  }
+
   function renderActivity() {
     const panel = $("panel-activity");
     if (!panel) return;
@@ -1740,15 +1834,17 @@
     }
 
     const isPaused = Boolean(act.paused);
+    const status = act.being?.status || "sleeping";
     const bar = el(
       "div",
       { class: "activity-header-bar card", "data-key": act.being_id },
       el(
         "div",
         { class: "row" },
-        el("span", { class: "badge " + (isPaused ? "urgent" : "ok"), text: t("status_" + (isPaused ? "paused" : act.being?.status || "sleeping")) }),
+        el("span", { class: "badge " + (isPaused ? "urgent" : "ok"),  // who is awake goes on to the end of her waking
+          text: [isPaused && t("status_paused"), (!isPaused || status !== "sleeping") && t("status_" + status)].filter(Boolean).join(" · ") }),
         el("strong", { text: act.being?.name || act.being_id }),
-        el("span", { class: "muted", text: act.being?.next_wake_at ? `${t("next_wake")}: ${localTime(act.being.next_wake_at)}` : "" }),
+        el("span", { class: "muted", text: act.being?.next_wake_at && !isPaused ? `${t("next_wake")}: ${localTime(act.being.next_wake_at)}` : "" }),
       ),
       el(
         "div",
@@ -1899,8 +1995,9 @@
           el(
             "div",
             { class: "act-item", "data-key": `monitor${m.id}` },
-            el("div", {}, el("span", { class: "badge " + (m.enabled ? "ok" : ""), text: m.kind }), " ", el("strong", { text: m.name }), el("span", { class: "muted", text: ` · ${m.interval_minutes}m` }),
-              m.problem ? el("div", { class: "muted", text: `⚠️ ${m.problem}` }) : null),
+            el("div", {}, el("span", { class: "badge " + (troubleOf(m) ? "urgent" : m.enabled ? "ok" : ""), text: m.kind }), " ", el("strong", { text: m.name }),
+              el("span", { class: "muted", text: ` · ${t("mon_every").replace("#", m.interval_minutes)}${m.enabled ? "" : ` · ${t("fed_off").toLowerCase()}`}` }),
+              troubleOf(m) ? el("div", { class: "muted", text: `⚠️ ${troubleOf(m)}` }) : null),
             m.kind === "email_triage" ? el("button", {
               type: "button",
               class: "btn small ghost",
@@ -1961,7 +2058,9 @@
         skCard.appendChild(el("div", { class: "act-item" }, el("strong", { text: `⇄ ${p.name}` }), el("span", { class: "muted", text: p.url })));
       }
       for (const s of mcps) {
-        skCard.appendChild(el("div", { class: "act-item" }, el("strong", { text: `⬡ MCP: ${s.name}` }), el("span", { class: "muted", text: `${s.transport} · ${t("mcp_tools").replace("#", (s.tools_cache || []).length)}` })));
+        const state = [s.transport, t("mcp_tools").replace("#", (s.tools_cache || []).length), s.enabled ? "" : t("fed_off").toLowerCase(),
+          s.last_error && `⚠ ${s.last_error.slice(0, 200)}`].filter(Boolean).join(" · ");
+        skCard.appendChild(el("div", { class: "act-item" }, el("strong", { text: `⬡ MCP: ${s.name}` }), el("span", { class: "muted", text: state })));
       }
     }
     grid.appendChild(skCard);
@@ -1977,8 +2076,8 @@
           el(
             "div",
             { class: "act-item" },
-            el("div", {}, el("span", { class: "badge", text: `#${ep.id} ${ep.trigger}` }), " ", el("span", { class: "muted", text: `${localTime(ep.started_at)} · ${ep.steps} ${t("steps")} · ${ep.mood || "-"}` })),
-            el("p", { text: ep.summary || t("quiet_waking") }),
+            el("div", {}, el("span", { class: "badge", text: `#${ep.id} ${ep.trigger}` }), " ", el("span", { class: "muted", text: `${localTime(ep.started_at)} · ${t("steps")}: ${ep.steps} · ${ep.mood || "-"}` })),
+            el("p", { text: ep.summary || t(ep.status === "running" ? "in_progress" : "quiet_waking") }),
           ),
         );
       }
@@ -1988,11 +2087,18 @@
     panel.appendChild(grid);
   }
 
-  async function loadState() {
+  async function askState() {
     const version = ++stateVersion;
     const state = await api("/api/state");
-    if (version !== stateVersion) return;
-    homeState = state;
+    if (version > stateShown) [stateShown, homeState] = [version, state];  // an older answer can come later
+    return homeState;
+  }
+
+  async function loadState() {
+    const load = ++loads;
+    const state = await askState();
+    if (load !== loads) return;
+    if (!seenLetters()) markSeen(state.beings);  // the first visit
     if (!localStorage.getItem("anima_ui_lang") && homeState.ui_language) {
       lang = homeState.ui_language;
     }
@@ -2004,7 +2110,7 @@
   let live = ["connected", ""];
   function showLive(key = live[0], more = live[1]) {
     live = [key, more];
-    $("live-status").textContent = [key && t(key), more].filter(Boolean).join(": ");
+    $("live-status").textContent = [key && t(key === "connected" && homeState?.paused ? "home_paused" : key), more].filter(Boolean).join(": ");
   }
 
   function updateResidentControls() {
@@ -2041,12 +2147,16 @@
         drafts.set(activeBeingId, { text: input.value, images: pendingImages });
         const draft = drafts.get(id);
         drafts.delete(id);
-        input.value = draft?.text || "";
+        input.value = draft?.text ?? keptDraft(id);
         pendingImages = draft?.images || [];
         renderAttachPreview();
         autoSizeTextarea(input);
         updateSlashMenu();
       }
+      // The home sends only the newest letters. Those that are on the page already stay there.
+      const letters = id === activeBeingId ? overview?.messages || [] : [];
+      const known = letters.findIndex((m) => m.id === next.messages?.[0]?.id);
+      if (known > 0) next.messages.unshift(...letters.slice(0, known));
       activeBeingId = id;
       overview = next;
       activityData = activity?.being_id === id ? activity : null;
@@ -2369,7 +2479,7 @@
                 { class: "resource-meta" },
                 el("strong", { text: `${m.name} [${m.kind}]` }),
                 el("span", { text: `${t("mon_every").replace("#", m.interval_minutes)} · ${t(m.enabled ? "tag_enabled" : "fed_off").toLowerCase()}` }),
-                m.problem ? el("span", { text: `⚠️ ${m.problem}` }) : null,
+                troubleOf(m) ? el("span", { text: `⚠️ ${troubleOf(m)}` }) : null,
               ),
               el(
                 "div",
@@ -2414,6 +2524,9 @@
   const newEntry = (section) => NEW_ENTRY[section].filter((id) => !$(id).closest("[hidden]")).map((id) => $(id).value.trim()).join("\n");
   const adding = {};
   async function addEntry(section, path, entry) {
+    // The home would replace the old entry of this name.
+    const known = { mcp: homeState?.mcp_servers, federation: homeState?.peers, monitors: activityData?.monitors }[section] || [];
+    if (known.some((one) => one.name.toLowerCase() === entry.name.toLowerCase())) throw new Error(t("name_taken").replace("#", entry.name));
     const sent = adding[section] = newEntry(section);
     try {
       const res = await api(path, { method: "POST", body: JSON.stringify(entry) });
@@ -2425,9 +2538,10 @@
   }
 
   let settingsShown = {};
+  let settingsHome = {};
   async function openSettings(section = "general") {
     // The CLI may have changed settings since this tab last looked.
-    const hs = (await api("/api/state").catch(() => homeState)) || {};
+    const hs = (await askState().catch(() => homeState)) || {};
     if ($("settings-dialog").open) return;  // clicked twice on a slow line
     for (const secret of document.querySelectorAll("#settings-form input[type=password]")) secret.value = "";
     Object.keys(NEW_ENTRY).forEach(clearNewEntry);
@@ -2471,6 +2585,7 @@
     if ($("set-unsloth-url")) $("set-unsloth-url").value = hs.provider_urls?.unsloth || "";
     if ($("set-theme-select")) $("set-theme-select").value = themePref;
     settingsShown = readSettingsForm();
+    settingsHome = hs;
     renderSettingsDynamicLists(hs);
     drawn.set($("settings-form"), "");
     setSettingsSection(section);
@@ -2574,6 +2689,9 @@
             else if (evt === "tool_used") showLive("tool_call", payload.data.tool);
             else if (evt === "episode_done") showLive("connected", "");
             else if (evt === "episode_failed") showLive("", payload.data.error || t("action_failed"));
+            else if (evt === "message_to_creator" && (payload.data.being_id !== activeBeingId || activeTab !== "letters") && $("toast").hidden) {
+              showToast(`${residentName(payload.data.being_id)}: ${payload.data.content}`.slice(0, 160));  // the mark stays, and what is shown just now may be an error
+            }
           } catch (_) {}
           scheduleRefresh();
         });
@@ -2635,6 +2753,7 @@
       document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b === btn));
       document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${activeTab}`));
       if (activeTab === "letters") autoSizeTextarea($("chat-input"));
+      if (overview) renderAll();  // letters that he opens are no longer marked
     });
   });
 
@@ -2653,9 +2772,13 @@
     e.target.value = "";
     if (sending.has(activeBeingId) || activeBeingId !== requestedBeingId) return;
     if (files.length + images.length > 4) return showToast(t("image_limit"));
+    // The home takes 8 MiB per image, and 15 MB per letter with the images as text, which is a third longer.
+    if (files.some((file) => file.size > 8 * 2 ** 20) || [...images, ...files].reduce((sum, file) => sum + file.size, 0) > 11e6) {
+      return showToast(t("image_size"));
+    }
     for (const file of files) {
       const reader = new FileReader();
-      const image = { name: file.name, mime_type: file.type || "image/jpeg" };
+      const image = { name: file.name, size: file.size, mime_type: file.type || "image/jpeg" };
       images.push(image);
       reader.onloadend = () => {
         const result = String(reader.result || "");
@@ -2673,6 +2796,7 @@
   });
 
   $("chat-input").addEventListener("input", (e) => {
+    keepDraft(activeBeingId, e.target.value);
     autoSizeTextarea(e.target);
     updateSlashMenu();
   });
@@ -2682,10 +2806,11 @@
       $("slash-menu").hidden = true;
       return;
     }
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      $("chat-form").requestSubmit();
-    }
+    // An input method takes Enter for the word that it is composing. Safari tells it only by the number of the key.
+    if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+    if (matchMedia("(pointer: coarse)").matches && $("slash-menu").hidden) return;  // a phone has no Shift+Enter for a new line
+    e.preventDefault();
+    $("chat-form").requestSubmit();
   });
 
   $("chat-form").addEventListener("submit", async (e) => {
@@ -2715,6 +2840,7 @@
         method: "POST",
         body: JSON.stringify({ text: text || "[Image attached]", being_id: recipient, async: true, images: imgs, require_all_images: true }),
       });
+      keepDraft(recipient, "");
       if (recipient === activeBeingId) {
         input.value = "";
         autoSizeTextarea(input);
@@ -2723,6 +2849,7 @@
       } else {
         drafts.delete(recipient);
       }
+      if (res.paused) showToast(t("home_paused"));
       if (res.reply) {
         commandReplies.push({
           being_id: recipient,
@@ -2875,7 +3002,8 @@
 
   function readSettingsForm() {
     const apiKeys = {};
-    for (const [id, prov] of [["key-splash", "splash"], ["key-unsloth", "unsloth"], ["key-anthropic", "anthropic"], ["key-gemini", "gemini"], ["key-openrouter", "openrouter"]]) {
+    for (const [id, prov] of [["key-splash", "splash"], ["key-unsloth", "unsloth"], ["key-anthropic", "anthropic"], ["key-gemini", "gemini"],
+      ["key-openai", "openai"], ["key-openrouter", "openrouter"]]) {
       const val = $(id).value.trim();
       if (val) apiKeys[prov] = val;
     }
@@ -2970,6 +3098,13 @@
       if (JSON.stringify(payload[key]) === JSON.stringify(settingsShown[key])) delete payload[key];
     }
     try {
+      // A list may have changed while the dialog was open, for example by an approval. Then only what he has added or removed counts.
+      const lists = Object.keys(payload).filter((key) => Array.isArray(payload[key]));
+      const now = lists.length ? await api("/api/state") : {};
+      for (const key of lists.filter((one) => JSON.stringify(now[one]) !== JSON.stringify(settingsHome[one]))) {
+        const [was, mine] = [settingsShown[key], payload[key]];
+        payload[key] = [...now[key].filter((x) => mine.includes(x) || !was.includes(x)), ...mine.filter((x) => !was.includes(x) && !now[key].includes(x))];
+      }
       await api("/api/settings", { method: "POST", body: JSON.stringify(payload) });
       $("settings-dialog").close();
       showToast(t("saved"));
@@ -2995,7 +3130,8 @@
   $("btn-dream").addEventListener("click", async () => {
     try {
       const res = await api("/api/dream", { method: "POST", body: JSON.stringify({ being_id: activeBeingId }) });
-      showToast(`${t("dream_done")}${res.consolidated} ${t("dream_episodes")} → ${(res.insights || []).length} ${t("dream_insights")}`);
+      showToast(res.skipped ? t(res.skipped === "busy" ? "dream_busy" : "dream_unreadable")
+        : `${t("dream_done")}${t("dream_episodes")}: ${res.consolidated} → ${t("dream_insights")}: ${(res.insights || []).length}`);
       await loadBeing();
     } catch (err) {
       showToast(err.message);
@@ -3021,18 +3157,7 @@
     }
   });
 
-  // It denies the request beside it, and only without one it ends the access of everybody.
-  $("btn-cu-revoke").addEventListener("click", (ev) => {
-    const request = JSON.parse(ev.currentTarget.dataset.request || "null");
-    runButtonAction(ev, async () => {
-      try {
-        await api("/api/computer/revoke", { method: "POST", body: JSON.stringify(request ? { request } : {}) });
-        showToast(request ? `${residentName(request.being_id)}: ${t("cu_denied_toast")}` : t("cu_revoked_toast"));
-      } finally {
-        await loadState();
-      }
-    });
-  });
+  $("btn-cu-revoke").addEventListener("click", endComputer);
 
   for (const dlg of [$("model-dialog"), $("settings-dialog")]) {
     let pressed = null;  // text selected with the mouse may end outside of the dialog
@@ -3042,6 +3167,8 @@
     });
   }
 
+  $("chat-input").value = keptDraft(activeBeingId);
+  if ($("chat-input").value) autoSizeTextarea($("chat-input"));
   updateResidentControls();
   loadState().catch((err) => showToast(err.message)).finally(connectEvents);
 })();

@@ -1044,8 +1044,24 @@ def _to_responses_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return items
 
 
+class ApiKey:
+    """In place of the sign-in, where a key of the OpenAI API pays for the request."""
+
+    def __init__(self, api_url: str, key: str) -> None:
+        self.api_url, self.key = api_url.rstrip("/"), key
+
+    def get_access_token(self, **_: Any) -> str:
+        return self.key
+
+
+def needs_responses(base_url: str, model: str) -> bool:
+    """Starting with GPT-5.4, OpenAI takes tools together with thinking at this interface only, and no longer as Chat Completions."""
+    version = re.match(r"gpt-(\d+(?:\.\d+)?)", model.lower())
+    return bool(version) and float(version[1]) >= 5.4 and (urllib.parse.urlsplit(base_url).hostname or "").endswith("api.openai.com")
+
+
 def complete_chatgpt(
-    auth: ChatGPTAuth,
+    auth: ChatGPTAuth | ApiKey,
     *,
     model: str,
     system: str,
@@ -1053,8 +1069,11 @@ def complete_chatgpt(
     tools: list[dict[str, Any]],
     reasoning_effort: str = "",
     timeout: float = 180.0,
+    max_tokens: int | None = None,
+    extra_body: dict[str, Any] | None = None,
 ) -> Reply:
-    """Call OpenAI Responses API (/v1/responses, SSE stream) using the ChatGPT subscription token."""
+    """Call OpenAI Responses API (/v1/responses, SSE stream) with the ChatGPT subscription token, which knows no `max_tokens`, or with a key."""
+    account = "OpenAI" if isinstance(auth, ApiKey) else "ChatGPT plan"
     payload: dict[str, Any] = {
         "model": model,
         "instructions": system or "You are a helpful autonomous being.",
@@ -1074,6 +1093,9 @@ def complete_chatgpt(
             }
             for t in tools
         ]
+    if max_tokens:
+        payload["max_output_tokens"] = max_tokens
+    payload.update(extra_body or {})
 
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     url = f"{auth.api_url}/responses"
@@ -1106,17 +1128,19 @@ def complete_chatgpt(
             except Exception:
                 pass
             retryable = exc.code in (408, 429, 500, 502, 503, 504)
+            after = str((exc.headers or {}).get("Retry-After") or "").strip()
             raise ProviderError(
-                f"ChatGPT plan error HTTP {exc.code}: {_redact_text(err_text or exc.reason)}",
+                f"{account} error HTTP {exc.code}: {_redact_text(err_text or exc.reason)}",
                 retryable=retryable,
                 status=exc.code,
+                retry_after=float(after) if after.isdecimal() else 0.0,
             ) from None
         except ProviderError:
             raise
         except Exception as exc:
             reason = getattr(exc, "reason", None)  # of a URLError: the request has not arrived, or not as a whole
             hung_up = isinstance(reason, (BrokenPipeError, ConnectionResetError))
-            raise ProviderError(f"ChatGPT plan request failed: {_redact_text(exc)}", retryable=True,
+            raise ProviderError(f"{account} request failed: {_redact_text(exc)}", retryable=True,
                                 unreachable=reason is not None and not hung_up,
                                 status=413 if hung_up else 408 if isinstance(exc, TimeoutError) else None) from None
 

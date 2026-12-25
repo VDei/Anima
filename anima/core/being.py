@@ -7,6 +7,7 @@ import itertools
 import json
 import os
 import re
+import shutil
 import tempfile
 import uuid
 from pathlib import Path
@@ -94,6 +95,7 @@ def create_being_record(
     birth_wish: str = "",
 ) -> dict[str, Any]:
     being_id = "primary" if kind == "primary" and not store.query_one("SELECT id FROM beings WHERE id = 'primary'") else make_being_id(kind)
+    name = " ".join(name.split())  # with a line break it could look like the head of a letter
     now = utc_now()
     identity: dict[str, Any] = {
         "name": name,
@@ -160,7 +162,7 @@ def update_being_identity(
     if section not in valid_sections:
         raise ValueError(f"Unknown self section '{section}'. Allowed: {', '.join(sorted(valid_sections))}")
 
-    cleaned = str(value).strip()
+    cleaned = " ".join(str(value).split()) if section == "name" else str(value).strip()
     room = {"name": 64, "voice_anchor": 320}.get(section, 2000)
     if section in ("values", "rules"):
         items = value if isinstance(value, list) else [ln.strip(" -•\t") for ln in cleaned.splitlines()]
@@ -260,32 +262,36 @@ class BeingRoom:
                 return f"{header}\n\n{wrap_untrusted_document(target.name, res['text'] + trunc)}"
             return f"Could not extract text from '{rel_path}': {res.get('note') or 'no readable text found.'}"
         inbox = target.relative_to(self.root).parts[0] == "inbox"
+        if inbox:
+            from ..tools.documents import MAX_DOC_BYTES, wrap_untrusted_document
+            from ..tools.web import guess_charset, page_text
         size = target.stat().st_size
         if size > self.MAX_FILE_BYTES:
-            from ..tools.documents import MAX_DOC_BYTES, wrap_untrusted_document
             if not inbox or size > MAX_DOC_BYTES:
                 raise ValueError(f"File '{rel_path}' exceeds {self.MAX_FILE_BYTES} bytes")
             if type(offset) is not int or not 0 <= offset < size:
                 raise ValueError("Invalid byte offset for this attachment.")
-            # Keep each text page bounded without splitting a UTF-8 character.
+            # Keep each text page bounded without splitting a character.
             with target.open("rb") as stream:
-                if b"\x00" in stream.read(4096):
+                beginning = stream.read(65_536)
+                charset = guess_charset(beginning)
+                if b"\x00" in beginning[:4096] and not charset.startswith("utf-16"):
                     raise ValueError("This attachment is not a text file.")
                 stream.seek(offset)
                 data = stream.read(6000)
-            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            decoder = codecs.getincrementaldecoder(charset)(errors="replace")
             chunk = decoder.decode(data, final=offset + len(data) >= size)
             end = offset + len(data) - len(decoder.getstate()[0])
             more = f" Continue with room_file read offset={end}." if end < size else ""
             return f"[Attachment bytes {offset}..{end} of {size}.{more}]\n" + wrap_untrusted_document(target.name, chunk)
         if offset:
             raise ValueError("Offset is only available for large inbox text files.")
-        raw_text = target.read_text(encoding="utf-8", errors="replace")
         if inbox:
-            from ..tools.documents import wrap_untrusted_document
-
-            return wrap_untrusted_document(target.name, raw_text)
-        return raw_text
+            data = target.read_bytes()
+            if b"\x00" in data[:4096] and not guess_charset(data).startswith("utf-16"):
+                raise ValueError("This attachment is not a text file.")
+            return wrap_untrusted_document(target.name, page_text(data, None).replace("\r\n", "\n").replace("\r", "\n"))
+        return target.read_text(encoding="utf-8", errors="replace")
 
     def write_file(self, rel_path: str, content: str, *, mode: str = "replace") -> str:
         target = self._safe_path(rel_path)
@@ -297,8 +303,14 @@ class BeingRoom:
             keep_version(self.history_dir, rel_path.replace("/", "__"), target.read_bytes())
         if mode == "append" and target.exists():
             prev = target.read_text(encoding="utf-8", errors="replace")
-            sep = "\n" if prev and not prev.endswith("\n") else ""
-            target.write_text(prev + sep + content, encoding="utf-8")
-        else:
-            target.write_text(content, encoding="utf-8")
+            content = prev + ("\n" if prev and not prev.endswith("\n") else "") + content
+        part = target.with_name(f".{uuid.uuid4().hex}.part")  # on a full disk the file stays as it is
+        try:
+            part.write_text(content, encoding="utf-8")
+            if target.exists():
+                target.open("ab").close()  # one that is write-protected stays so
+                shutil.copymode(target, part)
+            os.replace(part, target)
+        finally:
+            part.unlink(missing_ok=True)
         return str(target.relative_to(self.root))

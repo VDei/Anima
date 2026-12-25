@@ -10,6 +10,7 @@ Pure Python stdlib:
 
 from __future__ import annotations
 
+import calendar
 import hashlib
 import json
 import math
@@ -24,11 +25,11 @@ import urllib.request
 from bisect import bisect_left, bisect_right
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
-from zoneinfo import ZoneInfo
+from typing import Any, Callable, Iterable, Iterator
 
 from ..config import Config
 from ..store import Store
+from ..timezones import find_zone
 from .web import (
     _NoRedirectHandler, _is_public_url as _web_is_public_url, _read_bounded, deadline_handlers, redact_all_secrets, redact_known_secrets,
 )
@@ -173,6 +174,11 @@ def _is_public_url(url: str, *, raise_dns_error: bool = False) -> tuple[bool, st
     return _web_is_public_url(url, resolve_dns=True, check_query_secrets=False, raise_dns_error=raise_dns_error)
 
 
+def calendar_address(url: Any) -> str:
+    """iCloud and others hand out webcal links, for the calendar programs that open them."""
+    return re.sub(r"(?i)^webcals?://", "https://", str(url).strip())
+
+
 def _unfold_ics_lines(raw: str) -> list[str]:
     return re.sub(r"\n[ \t]", "", raw.replace("\r\n", "\n").replace("\r", "\n")).split("\n")
 
@@ -214,10 +220,9 @@ def _parse_ics_dt(raw_val: str, params: str = "", default_tz: Any = None) -> tup
     tz = default_tz or datetime.now().astimezone().tzinfo or timezone.utc
     tz_name = _parameter(params, "TZID")
     if tz_name:
-        try:
-            tz = ZoneInfo(tz_name)
-        except (KeyError, ValueError):
+        if not (zone := find_zone(tz_name)):
             return None, is_date, tz
+        tz = zone
     if is_date:
         try:
             if len(v) != 8:
@@ -258,14 +263,46 @@ def _midnight(local: datetime) -> datetime:
     return local.replace(hour=0, minute=0, second=0, fold=0)
 
 
+def _monthly_dates(parts: dict[str, str], interval: int, first: date, begin: date, last: date) -> Iterator[date]:
+    """The dates of a monthly or yearly rule from the month of `begin` to that of `last`."""
+    yearly = parts["FREQ"] == "YEARLY"
+    said = {key: list(dict.fromkeys(parts[key].split(","))) if key in parts else [] for key in ("BYDAY", "BYMONTH", "BYMONTHDAY", "BYSETPOS")}
+    weekdays = [re.fullmatch(r"([+-]?\d{1,2})?(MO|TU|WE|TH|FR|SA|SU)", day) for day in said.pop("BYDAY")]
+    months, dates, positions = ([int(n) if re.fullmatch(r"[+-]?\d{1,3}", n) else 0 for n in numbers] for numbers in said.values())
+    if (None in weekdays or 0 in months + dates + positions or any(not 0 < n < 13 for n in months) or any(abs(n) > 31 for n in dates)
+            or yearly and (weekdays and not months or positions and len(months) != 1)):  # these count within the whole year
+        raise ValueError("Unsupported recurrence rule")
+    if yearly and not months and not dates:
+        months = [first.month]
+    for index in range(begin.year * 12 + begin.month - 1, last.year * 12 + last.month):
+        year, month = index // 12, index % 12 + 1
+        if (year - first.year if yearly else index - first.year * 12 - first.month + 1) % interval or months and month not in months:
+            continue
+        lead, length = calendar.monthrange(year, month)
+        days = {n if n > 0 else length + 1 + n for n in dates} if dates or weekdays else {first.day}
+        if weekdays:
+            fitting = set()
+            for match in weekdays:
+                same = list(range(1 + (_WEEKDAYS.index(match[2]) - lead) % 7, length + 1, 7))
+                nth = int(match[1] or 0)
+                fitting.update(same if not nth else same[nth - 1:nth] if nth > 0 else same[nth:][:1] if -nth <= len(same) else [])
+            days = days & fitting if dates else fitting
+        ordered = sorted(n for n in days if 1 <= n <= length)
+        if positions:
+            ordered = sorted({ordered[n - (n > 0)] for n in positions if 0 < abs(n) <= len(ordered)})
+        yield from (day for n in ordered if (day := date(year, month, n)) >= first)
+
+
 def _recurring_starts(
     start: datetime, tz: Any, rule: str, earliest: datetime, latest: datetime, all_day: bool = False,
     counted: list[int] | None = None,
 ) -> list[datetime]:
-    """Expand daily/weekly recurrence in wall time. COUNT precedes EXDATE filtering. `counted` sums up its steps for a calendar."""
+    """Expand a recurrence in wall time. COUNT precedes EXDATE filtering. `counted` sums up its steps for a calendar."""
     parts = dict(pair.split("=", 1) for pair in rule.split(";") if "=" in pair)
     freq = parts.get("FREQ")
-    if freq not in ("DAILY", "WEEKLY") or set(parts) - {"FREQ", "BYDAY", "WKST", "INTERVAL", "COUNT", "UNTIL"}:
+    by_month = freq in ("MONTHLY", "YEARLY")
+    known = {"FREQ", "BYDAY", "WKST", "INTERVAL", "COUNT", "UNTIL", *(("BYMONTH", "BYMONTHDAY", "BYSETPOS") if by_month else ())}
+    if freq not in ("DAILY", "WEEKLY") and not by_month or set(parts) - known:
         raise ValueError("Unsupported recurrence rule")
     interval = int(parts.get("INTERVAL", "1"))
     count = int(parts["COUNT"]) if "COUNT" in parts else None
@@ -280,6 +317,15 @@ def _recurring_starts(
         return []
     local_start = _midnight(start.astimezone(tz)) if all_day else start.astimezone(tz)
     first = local_start.date()
+    if by_month:
+        begin, last = max(first, earliest.astimezone(tz).date()), latest.astimezone(tz).date()
+        if count is not None:  # it counts from the first one on
+            begin, counted = first, [0] if counted is None else counted
+            counted[0] += (last.year - first.year + 1) * 12
+            if counted[0] > MAX_COUNTED:
+                raise ValueError("Too many repetitions to count")
+        dates = _monthly_dates(parts, interval, first, begin, last)
+        return _wall_times(local_start, tz, ((day - first).days for day in dates), earliest, latest, all_day, count)
     days = {_WEEKDAYS.index(d) for d in parts["BYDAY"].split(",")} if "BYDAY" in parts else set()
     # Represent a repeating block by its valid day offsets. For filtered DAILY
     # rules the weekday pattern repeats every seven intervals.
@@ -306,24 +352,30 @@ def _recurring_starts(
             raise ValueError("Too many repetitions to count")
         counted[0] += count
         first_block = 0
-    generated = first_block * len(offsets)
-    result = []
-    for block in range(first_block, last_day // period + 1):
-        for delta in offsets:
-            if count is not None and generated >= count:
-                return result
-            day = block * period + delta
-            if day > last_day:
-                break
-            wall_time = local_start + timedelta(days=day)
-            occurrence = wall_time.astimezone(timezone.utc)
-            if not all_day and occurrence.astimezone(tz) != wall_time:
-                continue  # Nonexistent local time during a forward clock change.
-            generated += 1
-            if earliest <= occurrence <= latest:
-                if len(result) >= 5000:
-                    raise ValueError("Too many occurrences in the requested calendar window")
-                result.append(occurrence)
+    every = (block * period + delta for block in range(first_block, last_day // period + 1) for delta in offsets)
+    return _wall_times(local_start, tz, every, earliest, latest, all_day, None if count is None else count - first_block * len(offsets))
+
+
+def _wall_times(
+    local_start: datetime, tz: Any, days: Iterable[int], earliest: datetime, latest: datetime, all_day: bool, count: int | None,
+) -> list[datetime]:
+    """The first `count` repetitions, so many days after the start each, as far as they lie in the window."""
+    result: list[datetime] = []
+    for day in days:
+        if count is not None and count <= 0:
+            break
+        wall_time = local_start + timedelta(days=day)
+        occurrence = wall_time.astimezone(timezone.utc)
+        if occurrence > latest:
+            break
+        if not all_day and occurrence.astimezone(tz) != wall_time:
+            continue  # Nonexistent local time during a forward clock change.
+        if count is not None:
+            count -= 1
+        if earliest <= occurrence:
+            if len(result) >= 5000:
+                raise ValueError("Too many occurrences in the requested calendar window")
+            result.append(occurrence)
     return result
 
 
@@ -337,7 +389,7 @@ def parse_ics_events(
     default_tz: Any = None,
     cancellations: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Parse RFC 5545 VEVENT blocks into normalized UTC event dicts (with DST-safe DAILY/WEEKLY RRULE expansion)."""
+    """Parse RFC 5545 VEVENT blocks into normalized UTC event dicts (with DST-safe RRULE expansion)."""
     components = _read_components(ics_text, source, default_tz, warnings)
     return _expand_components(components, window_start, window_end, default_tz, warnings, cancellations)
 
@@ -391,11 +443,8 @@ def _read_components(
             values = val.split(",") if prop in ("EXDATE", "RDATE") else [val]
             if any(_parse_ics_dt(v, params, default_tz=default_tz)[0] is None for v in values):
                 cur["invalid_time"] = True
-                try:
-                    known = not (zone := _parameter(params, "TZID")) or bool(ZoneInfo(zone))
-                except (KeyError, ValueError):
-                    known = False
-                cur["foreign_zone"] = cur.get("foreign_zone", True) and not known
+                zone = _parameter(params, "TZID")
+                cur["foreign_zone"] = cur.get("foreign_zone", True) and bool(zone) and not find_zone(zone)
                 if warnings is not None:
                     warnings.append("Unknown calendar timezone or invalid local time. Entry skipped.")
                 continue
@@ -1405,10 +1454,10 @@ class ConnectorManager:
         )
         for index, url in enumerate(sources[1], 1):
             try:
-                ok, _ = _is_public_url(str(url))
+                ok, _ = _is_public_url(calendar_address(url))
                 if not ok:
                     raise ValueError("Invalid calendar URL")
-                req = urllib.request.Request(str(url), headers={"User-Agent": "Anima/1.0 CalendarConnector"})
+                req = urllib.request.Request(calendar_address(url), headers={"User-Agent": "Anima/1.0 CalendarConnector"})
                 with opener.open(req, timeout=15) as resp:
                     raw = _read_bounded(resp, 5_000_000, timeout=15.0).decode("utf-8", errors="replace")
                 add_ics(raw, "ics_url", self._source_id("url", url))
@@ -1422,7 +1471,7 @@ class ConnectorManager:
                 if argv and not self.config.server_mode and names_a_room(self.config, argv):
                     problems.append(f"Calendar command: {ROOM_NEEDS_SERVER_MODE}")
                 elif argv:
-                    res = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, shell=False)
+                    res = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
                     if res.returncode:
                         raise ValueError("Calendar command failed")
                     if "BEGIN:VCALENDAR" in res.stdout.upper():

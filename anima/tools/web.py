@@ -81,6 +81,9 @@ _LINE_END_RE = re.compile(r"<(?=(?:br|/p|/div|/tr|/li|/h[1-6])\b)", re.IGNORECAS
 _SELF_DESCRIPTION_RE = re.compile(rb"<!--.*?(?:-->|\Z)|<script\b.*?(?:</script|\Z)|<(?:meta\b|\?xml\s)([^>]*)", re.IGNORECASE | re.DOTALL)
 _NAMED_CHARSET_RE = re.compile(rb"\b(?:charset|encoding)\s*=[\s\"']*([\w.:-]+)", re.IGNORECASE)
 _OTHER_META_RE = re.compile(rb"\b(?:name|property|itemprop)\s*=", re.IGNORECASE)
+# Compared with Chromium byte by byte. For euc-jp, Python has no larger codec that agrees with the browsers.
+_LARGER_CHARSETS = {"ascii": "cp1252", "iso8859-1": "cp1252", "iso8859-9": "cp1254", "iso8859-11": "cp874", "tis-620": "cp874",
+                    "gb2312": "gb18030", "gbk": "gb18030", "big5": "big5hkscs", "shift_jis": "cp932", "euc_kr": "cp949"}
 
 
 def decode_text(raw: bytes, charset: str | None) -> str:
@@ -103,6 +106,46 @@ def page_charset(raw: bytes, header: str | None) -> str | None:
             charset = named[1].decode("ascii")
             return charset if decode_text(b"<meta", charset) == "<meta" else None  # in UTF-16 it would not have been found
     return None
+
+
+def larger_charset(name: str | None) -> str | None:
+    """What browsers and mail programs take a charset for: programs on Windows have always written more characters than the old names stand for.
+
+    Python does not know all of the names, for example `x-sjis`, `iso-8859-8-i` and `win-1251`.
+    """
+    low = (name or "").lower()
+    for known in (low, low.removeprefix("x-").removesuffix("-i"), re.sub(r"^\D*", "cp", low)):
+        try:
+            codec = codecs.lookup(known).name
+            return _LARGER_CHARSETS.get(codec, codec)
+        except (LookupError, ValueError):
+            pass
+    return name
+
+
+def guess_charset(raw: bytes) -> str:
+    """For a text that does not say how it was written. Programs on Windows still save tables as they did before UTF-8."""
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return "utf-16-le" if raw.startswith(codecs.BOM_UTF16_LE) else "utf-16-be"
+    text = decode_text(raw, "utf-8")
+    broken = text.count("\ufffd")
+    if 2 * broken <= len(text) - len(text.encode("ascii", "ignore")):  # UTF-8, maybe with an odd byte
+        return "utf-8"
+    # A Cyrillic word consists of such bytes, a German or French one only has one here and there.
+    runs = re.findall(rb"[\x80-\xff]+", raw)
+    return "cp1251" if sum(map(len, runs)) > 2 * len(runs) else "cp1252"
+
+
+def page_text(raw: bytes, header: str | None) -> str:
+    """Text of a page, a letter or a file as browsers and mail programs show it, given the charset that the header names."""
+    unnamed = "us-ascii", "ansi_x3.4-1968", None
+    if header in unnamed and not raw.isascii():
+        try:  # a page inside a letter often names a charset that it had before. Nothing else can be taken for UTF-8
+            return raw.decode("utf-8").removeprefix("\ufeff")
+        except UnicodeDecodeError:
+            pass
+    charset = page_charset(raw, header)
+    return decode_text(raw, guess_charset(raw) if charset in unnamed else larger_charset(charset)).removeprefix("\ufeff")
 
 
 def unescape(markup: str) -> str:
@@ -612,7 +655,7 @@ def read_webpage(
             raw = _read_bounded(resp, MAX_PAGE_BYTES, timeout)
             charset = resp.headers.get_content_charset()
             final_url = scrub_url_credentials(resp.geturl(), tavily_api_key)
-        decoded = decode_text(raw, page_charset(raw, charset))
+        decoded = page_text(raw, charset)
         if "html" in ctype or "<html" in decoded[:500].lower():
             parser = _HTMLTextExtractor()
             parser.feed(_ENDLESS_NUMBER_RE.sub("\ufffd", decoded))

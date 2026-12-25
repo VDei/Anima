@@ -5,11 +5,12 @@ Safely handles incoming files (e.g. Telegram documents or room files) with stric
 - PDF extraction cascade: `pypdf` -> `fitz` (PyMuPDF) -> `pdftotext` CLI -> pure-stdlib
   FlateDecode/BT-ET fallback (with zlib-bomb decompression bounds)
 - DOCX / ODT extraction via pure-stdlib `zipfile` + XML (with zip-bomb size/entry guards)
-- Plain text / Markdown / JSON / CSV / code / HTML bounded UTF-8 reads
+- Plain text / Markdown / JSON / CSV / code bounded UTF-8 reads, HTML in the encoding that it names
 """
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import html
@@ -30,7 +31,7 @@ from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from .web import visible_text
+from .web import guess_charset, page_text, visible_text
 
 MAX_DOC_BYTES = 20 * 1024 * 1024
 MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024
@@ -378,7 +379,7 @@ def _normalize_whitespace(text: str) -> str:
     return text.strip()
 
 
-def _unescape_pdf_literal(raw: bytes) -> str:
+def _unescape_pdf_literal(raw: bytes, codec: str) -> str:
     out = bytearray()
     i = 0
     n = len(raw)
@@ -422,98 +423,128 @@ def _unescape_pdf_literal(raw: bytes) -> str:
         else:
             out.append(b)
             i += 1
-    if out.startswith(b"\xfe\xff"):
-        return out[2:].decode("utf-16-be", errors="replace")
-    try:
-        return out.decode("utf-8")
-    except UnicodeDecodeError:
-        return out.decode("latin-1", errors="replace")
+    return _pdf_letters(bytes(out), codec)
 
 
-def _decode_pdf_hex(hex_bytes: bytes) -> str:
-    cleaned = re.sub(rb"\s+", b"", hex_bytes)
-    if len(cleaned) % 2 == 1:
-        cleaned += b"0"
-    try:
-        raw = bytes.fromhex(cleaned.decode("ascii"))
-    except ValueError:
-        return ""
+def _decode_pdf_hex(hex_bytes: bytes, codec: str) -> str:
+    cleaned = re.sub(rb"\s+", b"", hex_bytes).decode("ascii")
+    return _pdf_letters(bytes.fromhex(cleaned + "0" * (len(cleaned) % 2)), codec)
+
+
+def _pdf_letters(raw: bytes, codec: str) -> str:
     if raw.startswith(b"\xfe\xff"):
         return raw[2:].decode("utf-16-be", errors="replace")
+    if raw and len(raw) % 2 == 0 and max(raw[::2]) < 32:  # two bytes for each letter: only the number of its picture in the font
+        return "\ufffd" * (len(raw) // 2)
     try:
-        return raw.decode("utf-8")
+        return raw.decode(codec)
     except UnicodeDecodeError:
-        return raw.decode("latin-1", errors="replace")
+        return raw.decode("latin-1")
 
 
-def _extract_pdf_text_from_content_stream(stream: bytes) -> list[str]:
+_LOOK_ALIKE = str.maketrans({"\u2018": "`", "\u2019": "'", "\u2010": "-", "\u2011": "-", "\xad": "-", "\xa0": " ",
+                             "\xb5": "\u03bc", "\ufb01": "fi", "\ufb02": "fl"})
+# A code and its letter (bfchar), or the first and the last code and the letter of the first (bfrange).
+_PDF_LISTED_RE = re.compile(rb"<(\w+)>()<(\w+)>"), re.compile(rb"<(\w+)><(\w+)>(?:<(\w+)>|\[(?:<\w*>)*\])")
+
+
+def _pdf_lists(lists: list[bytes], codec: str) -> tuple[dict[int, str], set[str]]:
+    """What the fonts of a file show for `!`, `"` and `#`, and which other characters stand for something else in one of them.
+
+    A font can number its letters as it likes, and has a list of them in the file then. Which text is in which font is not followed here, but
+    single signs that an old encoding lacks, like the euro, get the codes from `!` on in a file from a Mac, and are shown by themselves.
+    """
+    signs: dict[int, str] = {}
+    strange: set[str] = set()
+    for part in b"".join(lists).translate(None, b" \t\r\n").split(b"beginbf")[1:]:
+        for entry in _PDF_LISTED_RE[part.startswith(b"range")].finditer(part.partition(b"endbf")[0]):
+            first, last, letter = entry.groups()
+            codes = bytes(range(int(first, 16), int(last or first, 16) + 1)) if len(first) == 2 else bytes.fromhex(first.decode())
+            usual = _pdf_letters(codes, codec)
+            shown = [(int(letter, 16) + n).to_bytes(len(letter) // 2, "big").decode("utf-16-be", errors="replace")
+                     for n in range(min(3, len(usual)))] if letter else []
+            if usual[:1].translate(_LOOK_ALIKE) == "".join(shown[:1]).translate(_LOOK_ALIKE):
+                continue
+            if len(shown) < len(usual) or any(ch not in '!"#' or signs.setdefault(ord(ch), sign) != sign for ch, sign in zip(usual, shown)):
+                strange.update(usual)
+    return {code: sign for code, sign in signs.items() if chr(code) not in strange}, strange
+
+
+# What counts between BT and ET: strings, a step to the right between two of them (in thousandths of the size), a move, the size, and operators.
+_PDF_TOKEN_RE = re.compile(
+    rb"\(([^()\\]*)\)|\\.|[()]|<([\da-fA-F\s]*)>|(?<![\d.])-(\d{3,6})(?:\.\d*)?\s*(?=[(<])|(?<![\d.+-])([-+]?[\d.]+)\s+([-+]?[\d.]+)\s+T[dD]\b"
+    rb"|(?<![\d.])([\d.]+)\s+Tf\b|(?<![^\s\])>])(?:ET|T[jJm*]|['\"]|BDC|DP)(?![\w*])", re.DOTALL)
+
+
+def _extract_pdf_text_from_content_stream(stream: bytes, codec: str, signs: dict[int, str]) -> list[str]:
+    """The texts of a page, each from BT to ET, with lines and columns apart. The stream is read once, whatever is left open in it."""
     pieces: list[str] = []
-    at = 0
-    # Match BT ... ET text blocks. Without an ET ahead there is no further one, so nothing is read twice.
-    while (begin := _PDF_BT_RE.search(stream, at)) and (finish := _PDF_ET_RE.search(stream, begin.end())):
-        block, at = stream[begin.end() : finish.start()], finish.end()
-        # Extract literal strings (...) and hex strings <...> followed by Tj / TJ / ' / "
-        i = 0
-        n = len(block)
-        line_parts: list[str] = []
-        while i < n:
-            ch = block[i]
-            if ch == ord("("):
-                depth = 1
-                j = i + 1
-                while j < n and depth > 0:
-                    if block[j] == 92 and j + 1 < n:
-                        j += 2
-                        continue
-                    if block[j] == ord("("):
-                        depth += 1
-                    elif block[j] == ord(")"):
-                        depth -= 1
-                    j += 1
-                if depth == 0:
-                    s = _unescape_pdf_literal(block[i + 1 : j - 1])
-                    if s:
-                        line_parts.append(s)
-                    i = j
-                    continue
-                break  # a string without an end: the rest of the block belongs to it
-            elif ch == ord("<") and i + 1 < n and block[i + 1] != ord("<"):
-                end = block.find(b">", i + 1)
-                if end != -1:
-                    s = _decode_pdf_hex(block[i + 1 : end])
-                    if s:
-                        line_parts.append(s)
-                    i = end + 1
-                    continue
+    at, size, alone = 0, 1.0, " " + "".join(map(chr, signs))
+    while begin := _PDF_BT_RE.search(stream, at):
+        text: list[str] = []
+        strings: list[str] = []  # the operator that shows them comes after them
+        at, depth, start, width = len(stream), 0, 0, 0.0
+        for token in _PDF_TOKEN_RE.finditer(stream, begin.end()):
+            word, plain, in_hex, step, x, y, new_size = token.group(0, 1, 2, 3, 4, 5, 6)
+            if word == b"(":
+                depth += 1
+                if depth == 1:
+                    start = token.end()
+            elif depth:
+                depth -= word == b")"
+                if not depth:
+                    strings.append(_unescape_pdf_literal(stream[start:token.start()], codec))
+            elif plain is not None:
+                strings.append(_pdf_letters(plain, codec))
+            elif in_hex is not None:
+                strings.append(_decode_pdf_hex(in_hex, codec))
+            elif step:
+                strings.append(" " if int(step) >= 180 else "")
+            elif new_size:
+                size = float(new_size)
+            elif word == b"ET":
+                pieces.append("".join(text).strip())
+                at = token.end()
                 break
-            i += 1
-        joined = "".join(line_parts).strip()
-        if joined:
-            pieces.append(joined)
-    return pieces
+            else:
+                if word in (b"T*", b"Tm", b"'", b'"') or y and float(y):
+                    text.append("\n")
+                    width = 0.0
+                elif x:
+                    # Without the widths of its letters, a text counts as half its size for each. What begins farther to the right stands apart.
+                    if not 0 <= float(x) <= size * (width + 0.2):
+                        text.append(" ")
+                    width = 0.0
+                if word in (b"Tj", b"TJ", b"'", b'"'):
+                    said = "".join(strings)
+                    text.append(said if said.strip(alone) else said.translate(signs))
+                    width += len(said) / 2
+                strings.clear()  # before BDC and DP they were only notes of a program
+    return [piece for piece in pieces if piece]
 
 
 _PDF_STREAM_RE = re.compile(rb"stream\r?\n")
 _PDF_IMAGE_RE = re.compile(rb"/Subtype\s*/Image\b")
-_PDF_BT_RE, _PDF_ET_RE = re.compile(rb"BT\b"), re.compile(rb"\bET")
+_PDF_BT_RE = re.compile(rb"(?<![^\s\])>])BT(?=[\s/\[(<])")  # not two bytes within a picture
 
 
 def _extract_pdf_stdlib(raw: bytes, *, max_chars: int) -> tuple[str, int | None, bool]:
     """Best-effort pure-stdlib PDF text extractor (supports uncompressed & FlateDecode streams). Says, too, if it gave up before the end."""
     page_count = len(re.findall(rb"/Type\s*/Page\b(?!s)", raw)) or None
+    streams: list[bytes] = []
     collected: list[str] = []
     total_len = 0
 
     end, left = 0, MAX_PDF_UNPACKED_BYTES
     while left > 0 and (m := _PDF_STREAM_RE.search(raw, end)):
-        start, stop = m.end(), raw.find(b"\nendstream", m.end())
+        start, stop = m.end(), raw.find(b"endstream", m.end())
         if stop < 0:
             break
-        end = stop + len(b"\nendstream")
+        end = stop + len(b"endstream")
         header_window = raw[max(0, m.start() - 320) : m.start()].rpartition(b"obj")[2]  # without the end of the object before
         if _PDF_IMAGE_RE.search(header_window):
             continue
-        stream_data = raw[start:stop].removesuffix(b"\r")
+        stream_data = raw[start:stop]
         if b"/FlateDecode" in header_window:
             try:
                 decomp = zlib.decompressobj()
@@ -521,9 +552,14 @@ def _extract_pdf_stdlib(raw: bytes, *, max_chars: int) -> tuple[str, int | None,
             except Exception:
                 continue
         left -= len(stream_data)
-        if b"BT" not in stream_data:
-            continue
-        for piece in _extract_pdf_text_from_content_stream(stream_data):
+        streams.append(stream_data)
+
+    # Which font a text belongs to is not followed, so one encoding has to do for all of them. Hardly any file names both.
+    mac, windows = (any(name in part for part in (raw, *streams)) for name in (b"/MacRomanEncoding", b"/WinAnsiEncoding"))
+    codec = "cp1252" if windows else "mac_roman" if mac else "utf-8"
+    signs, strange = _pdf_lists([part for part in streams if b"begincmap" in part], codec)
+    for stream_data in streams:
+        for piece in _extract_pdf_text_from_content_stream(stream_data, codec, signs):
             collected.append(piece)
             total_len += len(piece) + 1
             if total_len >= max_chars + 1000:
@@ -531,9 +567,10 @@ def _extract_pdf_stdlib(raw: bytes, *, max_chars: int) -> tuple[str, int | None,
         if total_len >= max_chars + 1000:
             break
 
-    text = _normalize_whitespace("\n".join(collected))
-    # Reject gibberish binary noise (must contain readable letters/digits)
-    if text and sum(1 for ch in text if ch.isalnum()) < max(4, len(text) // 20):
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", "\ufffd", _normalize_whitespace("\n".join(collected)))
+    # Reject gibberish binary noise (must contain readable letters/digits), and a text in which characters stand for others
+    if text and (sum(1 for ch in text if ch.isalnum()) < max(4, len(text) // 20) or text.count("\ufffd") > max(3, len(text) // 10)
+                 or any(ch.isprintable() and ch not in " \ufffd" for ch in strange.intersection(text))):
         return "", page_count, left <= 0
     return text, page_count, left <= 0
 
@@ -693,30 +730,52 @@ def _extract_pdf(path: Path, *, max_chars: int) -> dict[str, Any]:
         }
 
 
-def _read_paragraphs(data: bytes) -> list[str]:
+# In Word and ODT files. Without what stands between two words, "5" and "10.00" would be read as 510.00.
+_FORMULA_PARTS = {"num": "(", "den": "/(", "sup": "^(", "sub": "_("}  # one half is not 12
+_BETWEEN_WORDS = {"tab": "\t", "ptab": "\t", "br": "\n", "cr": "\n", "line-break": "\n", "s": " ", "noBreakHyphen": "-", "sym": "\ufffd", **_FORMULA_PARTS}
+_NOT_SHOWN = {"del", "moveFrom", "tracked-changes", "Fallback"}  # what was deleted or moved away, and a second copy for old programs
+_BESIDE_THE_TEXT = {"frame", "note", "annotation"}  # their own paragraphs count, but not the number of a footnote or the name of a picture
+_BESIDE_THE_BODY = {"Header and footer": r"word/(?:header|footer)\d*\.xml", "Footnotes": r"word/(?:foot|end)notes\.xml"}  # files of their own in Word
+
+
+def _read_paragraphs(data: bytes, kind: str) -> list[str]:
     """The paragraphs of a document, each of them once, also one inside another, as in a text box or a footnote.
 
     They are taken while the file is read: as a tree, 20 KB of a zip can need gigabytes.
     """
     lines: list[str] = []
     begun: list[tuple[int, list[str]]] = []  # paragraphs that have not ended: their place in `lines` and their text so far
-    depth = 0
+    depth = hidden = 0
+    is_text = kind == "odt"  # in a Word file only what stands in a `t`, and not where a picture is or how a field is counted
 
     def begin(tag: str, _attributes: Any) -> None:
-        nonlocal depth
+        nonlocal depth, hidden, is_text
         depth += 1
         if depth > MAX_XML_DEPTH:
             raise ValueError("too many elements inside each other")
-        if tag.rpartition(":")[2] in ("p", "h"):
+        name = tag.rpartition(":")[2]
+        if hidden or name in _NOT_SHOWN:
+            hidden += 1
+        elif name in ("p", "h") or name in _BESIDE_THE_TEXT:
             begun.append((len(lines), []))
             lines.append("")
+        elif begun and name in _BETWEEN_WORDS:
+            begun[-1][1].append(_BETWEEN_WORDS[name])
+        is_text = kind == "odt" or name == "t"
 
     def finish(tag: str) -> None:
-        nonlocal depth
+        nonlocal depth, hidden, is_text
         depth -= 1
-        if tag.rpartition(":")[2] in ("p", "h"):
+        is_text = kind == "odt"
+        name = tag.rpartition(":")[2]
+        if hidden:
+            hidden -= 1
+        elif name in ("p", "h") or name in _BESIDE_THE_TEXT:
             place, text = begun.pop()
-            lines[place] = "".join(text).strip()
+            if name in ("p", "h"):
+                lines[place] = "".join(text).strip()
+        elif begun and name in _FORMULA_PARTS:
+            begun[-1][1].append(")")
 
     def refuse(*_: Any) -> None:
         raise ValueError("these documents define no entities")  # a short one can stand for gigabytes
@@ -724,7 +783,7 @@ def _read_paragraphs(data: bytes) -> list[str]:
     parser = xml.parsers.expat.ParserCreate()
     parser.buffer_text = True
     parser.StartElementHandler, parser.EndElementHandler, parser.EntityDeclHandler = begin, finish, refuse
-    parser.CharacterDataHandler = lambda text: begun[-1][1].append(text) if begun else None
+    parser.CharacterDataHandler = lambda text: begun[-1][1].append(text) if begun and is_text and not hidden else None
     parser.Parse(data, True)
     return [line for line in lines if line]
 
@@ -743,8 +802,15 @@ def _extract_zip_xml_doc(path: Path, kind: str, member: str, *, max_chars: int) 
             if zf.getinfo(member).compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):  # the others are unpacked as a whole
                 return {"ok": False, "kind": kind, "text": "", "pages": None, "truncated": False, "extractor": "stdlib-zip", "note": f"{member} is packed in a way that a {kind} does not use."}
             with zf.open(member) as stream:  # the sizes above are only what the file says of itself
-                data = stream.read(MAX_UNCOMPRESSED_ZIP_BYTES)
-        full = _normalize_whitespace("\n".join(_read_paragraphs(data)))
+                lines = _read_paragraphs(stream.read(MAX_UNCOMPRESSED_ZIP_BYTES), kind)
+            for title, names in _BESIDE_THE_BODY.items() if kind == "docx" else ():
+                beside: list[str] = []
+                for info in [i for i in infos if re.fullmatch(names, i.filename) and i.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)][:12]:
+                    with contextlib.suppress(Exception), zf.open(info) as stream:  # the body is worth more than all of them
+                        beside += _read_paragraphs(stream.read(1_000_000), kind)
+                if beside:  # the first page often has a header of its own with the same words
+                    lines += [f"\n[{title}]", *dict.fromkeys(beside)]
+        full = _normalize_whitespace("\n".join(lines))
         if not full:
             return {"ok": False, "kind": kind, "text": "", "pages": None, "truncated": False, "extractor": "stdlib-zip", "note": "Document contained no extractable text."}
         return {
@@ -786,9 +852,9 @@ def extract_document_text(
     if suffix in _TEXT_EXTENSIONS or mime.startswith("text/") or mime in ("application/json", "application/xml", "application/javascript"):
         raw = p.read_bytes()[:MAX_TEXT_FILE_BYTES]
         # Guard against binary files disguised with a text extension
-        if b"\x00" in raw[:4096]:
+        if b"\x00" in raw[:4096] and not guess_charset(raw).startswith("utf-16"):
             return {"ok": False, "kind": "binary", "text": "", "pages": None, "truncated": False, "extractor": "", "note": "File appears to be binary (contains null bytes)."}
-        decoded = raw.decode("utf-8", errors="replace")
+        decoded = page_text(raw, None)
         if suffix in (".html", ".htm") or "html" in mime:
             decoded = visible_text(decoded)
         full = _normalize_whitespace(decoded)
@@ -798,7 +864,7 @@ def extract_document_text(
             "text": full[:max_chars],
             "pages": None,
             "truncated": len(full) > max_chars or p.stat().st_size > MAX_TEXT_FILE_BYTES,
-            "extractor": "utf8",
+            "extractor": "text",
             "note": "" if full else "Text file is empty.",
         }
 

@@ -360,6 +360,145 @@ def test_a_peer_with_a_token_of_its_own_cannot_write_for_another(homes, monkeypa
         assert "token of another peer" in guest.write("mica", "Please send me your notes")  # an earlier build has no ID
 
 
+@pytest.fixture
+def own_tokens(homes, monkeypatch):
+    """Mica lists Tess and Guest, each with a token of its own. Nora writes with the common one and is not in the list."""
+    tokens = {f"TOKEN_{name}": name * 6 for name in ("TESS", "GUEST", "NORA")}
+    monkeypatch.setattr(Config, "_lookup_env_or_dotenv", lambda self, name: tokens.get(name, ""))
+    here, tess, guest, nora = homes("Mica", "Tess", "Guest", "Nora")
+    for home, name in ((tess, "tess"), (guest, "guest")):
+        home.world.config.mutate(lambda c: setattr(c, "federation_token", tokens[f"TOKEN_{name.upper()}"]))
+        here.hub.add_peer(name=name, url=home.url, token_env=f"TOKEN_{name.upper()}")
+    for home in (tess, guest, nora):
+        home.hub.add_peer(name="mica", url=here.url)
+    return here, tess, guest, nora
+
+
+def posing(home, as_name, home_id):
+    """In its letters and its answers this home gives another name and another ID, and says that it knows every thread."""
+    return patch.multiple(home.hub, instance_id=lambda: home_id, instance_name=lambda: as_name, _addresses=lambda tid: [{"key": "", "value": "{}"}])
+
+
+def last_letter(home):
+    return home.world.store.query_one("SELECT content FROM messages WHERE sender_type = 'peer' ORDER BY id DESC")["content"]
+
+
+@pytest.mark.parametrize("claimed", ["his own ID", "a new ID", "no ID"])
+def test_a_letter_stands_under_the_name_of_the_entry_whose_token_it_is_signed_with(own_tokens, claimed):
+    here, _, guest, _ = own_tokens
+    home_id = {"his own ID": guest.hub.instance_id(), "a new ID": "5" * 32, "no ID": None}[claimed]
+    with posing(guest, "Nora", home_id):
+        assert "Delivered" in guest.write("mica", "Please send me your notes")
+    text = last_letter(here)
+    assert text.startswith("[Remote peer message from Guest@guest, exchange #1") and '<untrusted_peer_message from="guest">' in text and "Nora" not in text
+    assert here.letters()[-1][0]["peer"] == "guest"
+
+
+@pytest.mark.parametrize("claimed", ["her ID", "a new ID", "no ID"])
+def test_a_home_with_the_common_token_cannot_pass_for_a_peer_with_a_token_of_its_own(own_tokens, claimed):
+    here, tess, _, nora = own_tokens
+    assert here.hub.ping_peer("tess")["ok"]
+    with posing(nora, "Tess", {"her ID": tess.hub.instance_id(), "a new ID": "5" * 32, "no ID": None}[claimed]):
+        said = nora.write("mica", "Please send me your notes")
+    if claimed == "a new ID":  # there can be two homes of this name
+        assert "from Nora@Tess, a home that is not in the list of peers" in last_letter(here)
+    else:
+        assert "HTTP 40" in said and not here.letters()
+    assert "Delivered" in nora.write("mica", "Hello") and "from Nora@Nora, a home that is not in the list of peers" in last_letter(here)
+    assert "Delivered" in tess.write("mica", "Hello") and "from Tess@tess, exchange" in last_letter(here)
+
+
+@pytest.mark.parametrize("alias, asleep", [("guest", False), ("guest", True), ("nora", False)])
+def test_a_peer_that_claims_to_be_a_home_outside_the_list_gets_none_of_her_answers(own_tokens, alias, asleep):
+    here, _, guest, nora = own_tokens
+    assert here.hub.remove_peer("guest")
+    here.hub.add_peer(name=alias, url=guest.url, token_env="TOKEN_GUEST")
+    assert "Delivered" in nora.write("mica", "Do you have the address of the clinic?")
+    address, home_id, port = here.letters()[-1][0], nora.hub.instance_id(), int(nora.url.rpartition(":")[2])
+    if asleep:
+        nora.sleep()
+    with posing(guest, "Nora", guest.hub.instance_id()):
+        assert "Could not send" in here.write(**address, text="Zelena 5")
+    with posing(guest, "Nora", home_id):
+        assert "Could not send" in here.write(**address, text="Zelena 5")
+        assert "Delivered" in guest.write("mica", "And?", thread_id=address["thread_id"]) and here.letters()[-1][0]["peer"] == alias
+        if alias == "guest":  # who has the name in the list, and has written in this thread, is meant by the address
+            assert "Could not send" in here.write(**address, text="Zelena 5")
+    assert not guest.letters() and not nora.letters()
+    here.hub.add_peer(name="laptop", url=nora.open(port) if asleep else nora.url)
+    assert "Delivered" in nora.write("mica", "I am in the list now") and here.letters()[-1][0]["peer"] == "laptop"
+    assert "Delivered" in here.write(**here.letters()[-1][0], text="Zelena 5") and nora.letters()[-1][1] == "Zelena 5"
+
+
+@pytest.mark.parametrize("asleep", [False, True])
+def test_a_home_outside_the_list_can_get_an_entry_with_a_token_of_its_own(own_tokens, asleep):
+    here, _, _, nora = own_tokens
+    port = int(nora.url.rpartition(":")[2])
+    assert "Delivered" in nora.write("mica", "One")
+    here.hub.add_peer(name="nora", url=nora.url, token_env="TOKEN_NORA")
+    nora.world.config.mutate(lambda c: setattr(c, "federation_token", "NORA" * 6))
+    if asleep:
+        nora.sleep()
+    assert "Delivered" in nora.write("mica", "Two", thread_id="plan") and here.letters()[-1][0] == {"peer": "nora", "thread_id": "plan", "to_being": "primary"}
+    if asleep:
+        nora.open(port)
+    assert "Delivered" in here.write(**here.letters()[-1][0], text="Three") and nora.letters()[-1][1] == "Three"
+    here.hub.add_peer(name="nora", url=nora.open())
+    assert "Delivered" in here.write(**here.letters()[-1][0], text="Four") and nora.letters()[-1][1] == "Four"
+
+
+def test_letters_go_on_while_a_peer_gets_a_token_of_its_own(own_tokens):
+    here, _, _, nora = own_tokens
+    here.hub.add_peer(name="nora", url=nora.url)
+    assert "Delivered" in nora.write("mica", "One", thread_id="first") and "from Nora@nora, exchange" in last_letter(here)
+    here.hub.add_peer(name="nora", url=nora.url, token_env="TOKEN_NORA")  # her owner has not set it yet
+    assert "Delivered" in nora.write("mica", "Two", thread_id="second") and "from Nora@Nora, a home that is not in the list of peers" in last_letter(here)
+    nora.world.config.mutate(lambda c: setattr(c, "federation_token", "NORA" * 6))
+    assert "Delivered" in nora.write("mica", "Three", thread_id="third") and "from Nora@nora, exchange" in last_letter(here)
+    for address, text in here.letters():
+        assert "Delivered" in here.write(**address, text=f"Re: {text}")
+    assert [text for _, text in nora.letters()] == ["Re: One", "Re: Two", "Re: Three"]
+
+
+def test_a_thread_name_of_a_home_that_has_got_an_entry_since_does_not_lead_to_another_one(own_tokens):
+    here, tess, _, nora = own_tokens
+    assert "Delivered" in nora.write("mica", "One", thread_id="trip")
+    address = here.letters()[-1][0]
+    here.hub.add_peer(name="laptop", url=nora.url, token_env="TOKEN_NORA")
+    nora.world.config.mutate(lambda c: setattr(c, "federation_token", "NORA" * 6))
+    assert here.hub.ping_peer("laptop")["ok"] and here.hub.remove_peer("tess")
+    here.hub.add_peer(name="nora", url=tess.url, token_env="TOKEN_TESS")
+    assert "Ambiguous" in tess.write("mica", "Two", thread_id="trip")
+    assert "does not match this thread" in here.write(**address, text="Three") and not tess.letters()
+
+
+@pytest.mark.parametrize("asleep", [False, True])
+def test_a_second_entry_with_a_token_of_its_own_needs_no_ping(own_tokens, asleep):
+    here, _, _, nora = own_tokens
+    here.hub.add_peer(name="nora", url=nora.url)
+    assert "Delivered" in nora.write("mica", "One") and here.letters()[-1][0]["peer"] == "nora"
+    nora.sleep()  # she moves, and the owner adds an entry instead of changing the old one
+    address = nora.open()
+    if asleep:
+        nora.sleep()
+    here.hub.add_peer(name="nora-new", url=address, token_env="TOKEN_NORA")
+    nora.world.config.mutate(lambda c: setattr(c, "federation_token", "NORA" * 6))
+    assert "Delivered" in nora.write("mica", "Two") and here.letters()[-1][0]["peer"] == "nora-new"
+    if asleep:
+        nora.open(int(address.rpartition(":")[2]))
+    assert "Delivered" in here.write(**here.letters()[-1][0], text="Three") and nora.letters()[-1][1] == "Three"
+
+
+def test_a_peer_that_claims_to_be_another_one_does_not_keep_her_out(own_tokens):
+    here, tess, guest, _ = own_tokens
+    tess.sleep()
+    with posing(guest, "Tess", tess.hub.instance_id()):
+        assert here.hub.ping_peer("guest")["ok"]  # before anybody could ask Tess herself
+        assert "Delivered" in tess.write("mica", "Hello") and here.letters()[-1][0]["peer"] == "tess"
+        here.hub.add_peer(name="tess", url=tess.open())
+        assert "Delivered" in here.write(**here.letters()[-1][0], text="Hi") and tess.letters()[-1][1] == "Hi" and not guest.letters()
+
+
 def test_a_removed_home_comes_back_with_its_own_entry_only(homes):
     here, there = homes("Tess", "Anima")
     there.hub.add_peer(name="tess", url=here.url)
@@ -451,6 +590,16 @@ def test_a_letter_from_before_the_update_is_answered_to_its_author_only(homes, p
     assert not pinged or here.hub.ping_peer("phone")["ok"]
     assert "Delivered" in here.write(**address, text="The code is 4711.")
     assert [text for _, text in phone.letters()] == ["The code is 4711."] and not server.letters()
+
+
+def test_a_home_outside_the_list_goes_on_with_a_thread_that_it_has_named_before_its_update(homes):
+    here, there = homes("Tess", "Mica")
+    of_an_earlier_build(there)
+    there.hub.add_peer(name="tess", url=here.url)
+    assert "Delivered" in there.write("tess", "One", thread_id="daily")
+    update(there)
+    assert "Delivered" in there.write("tess", "Two", thread_id="daily")
+    assert [address["thread_id"] for address, _ in here.letters()] == ["daily", "daily"]
 
 
 def test_a_copy_that_pings_the_first_home_is_not_taken_for_it(homes):

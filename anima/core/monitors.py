@@ -42,12 +42,13 @@ from ..tools.connectors import (
     TEXT_ONLY_COMMAND,
     _is_public_url,
     _revision_key,
+    calendar_address,
     detect_calendar_conflicts,
     meeting_title,
     upcoming_meeting_prep,
     wrap_untrusted_external,
 )
-from ..tools.web import NotPublicError, _NoRedirectHandler, _read_bounded, deadline_handlers, decode_text, page_charset, proxy_handlers
+from ..tools.web import NotPublicError, _NoRedirectHandler, _read_bounded, deadline_handlers, decode_text, page_charset, page_text, proxy_handlers
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -730,7 +731,7 @@ class MonitorEngine:
         cfg = self.world.config
         used = ["https://api.telegram.org"] if cfg.get_telegram_token() else []
         used += [cfg.provider_settings(row["model"].partition(":")[0]).get("base_url") for row in self.store.query("SELECT DISTINCT model FROM beings")]
-        used += cfg.calendar_ics_urls or []
+        used += map(calendar_address, cfg.calendar_ics_urls or [])
         used += [monitor["config"].get("url") for monitor in self.list_monitors()
                  if monitor["kind"] == "http" and monitor["enabled"] and not monitor["last_state"].get("down")]
         others = {_site(str(one)): str(one) for one in used if one and _site(str(one)) != _site(url)}
@@ -1251,7 +1252,7 @@ class MonitorEngine:
                 headers = getattr(resp, "headers", None)
                 charset = headers.get_content_charset() if headers else None
                 body = _read_bounded(resp, MAX_WATCHED_BYTES, timeout=PAGE_SECONDS)
-                text = decode_text(body, page_charset(body, charset))
+                text = page_text(body, charset)
                 if time.monotonic() - asked >= PAGE_SECONDS:  # we have hung up, which looks like the end of the page
                     raise TimeoutError(f"the page took longer than {PAGE_SECONDS:.0f} seconds")
                 return text
@@ -1348,9 +1349,9 @@ class MonitorEngine:
             )
             emitted.append(sig)
         elif (track_change and prev_state.get("content_hash") and content_hash and prev_state["content_hash"] != content_hash
-                # Earlier builds have read every page as UTF-8, only its beginning, or as the header alone says.
+                # Earlier builds have read every page as UTF-8, only its beginning, as the header alone says, or with fewer characters.
                 and prev_state["content_hash"] not in [_text_hash(decode_text(*read)) for read in (
-                    (body, None), (body[:250_000], None), (body, charset))]):
+                    (body, None), (body[:250_000], None), (body, charset), (body, page_charset(body, charset)))]):
             sig = self.record_signal(
                 still_current=still_current,
                 being_id=being_id,

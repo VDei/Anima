@@ -17,7 +17,7 @@ import unicodedata
 from collections import Counter
 from datetime import datetime, timezone
 from functools import lru_cache
-from typing import Any
+from typing import Any, Callable
 
 from ..store import Store, utc_now
 from .embeddings import EmbeddingClient, dense_cosine
@@ -79,16 +79,16 @@ def _recency_reinforcement_factor(
     return 0.65 + 0.35 * (0.5 ** (age_days / half_life))
 
 
-def _tokenize_hybrid(text: str) -> Counter[str]:
+def _tokenize_hybrid(text: str, weigh: Callable[[str], float] = lambda word: 1) -> Counter[str]:
     """Produce a weighted bag of lowercased words + character 3-grams for inflection tolerance."""
-    low = text.lower()
-    words = _WORD_RE.findall(low)
+    words = _WORD_RE.findall(_plain(text))
     counts: Counter[str] = Counter()
     for w in words:
-        counts[f"w:{w}"] += 2
+        weight = weigh(w)
+        counts[f"w:{w}"] += 2 * weight
         if len(w) >= 4:
             for i in range(len(w) - 2):
-                counts[f"g:{w[i:i + 3]}"] += 1
+                counts[f"g:{w[i:i + 3]}"] += weight
     return counts
 
 
@@ -131,27 +131,37 @@ we well went were what when where whether which while who whose why will with wi
 """.split())
 # Those of them that somebody may ask for in another form. The others only look like forms of something: not and notes, від and вода.
 _NOUNS = frozenset("answer answers morning night thing things time way відповідь день ніч раз ранку час ответ".split())
-_TOKEN_RE = re.compile(r"(?:[^\W_\u02bc][\u0300-\u036f]*){2,}")  # with stress marks, and not with the apostrophe that counts as a letter
+# From here on stand the scripts that the indexes do not cut into words, as Chinese, or cut into single letters, as Hindi. And the emoji that
+# are younger than the tables of SQLite, which takes them for letters.
+_UNCUT = "\u0590"
+# Without those from Thai on: where no spaces part the words, they cut a sentence into pieces that are found one by one.
+_VOWEL_SIGNS = "".join(sign for sign in map(chr, range(0x300, 0xE00)) if unicodedata.category(sign) in ("Mn", "Mc"))
+# A word with stress marks, and not with the apostrophe that counts as a letter, or whatever stands together in one of the other scripts.
+_TOKEN_RE = re.compile(rf"(?:[^\W_\u02bc{_UNCUT}-\U0010ffff][\u0300-\u036f]*){{2,}}|(?:[^\W_\0-\u058f][{_VOWEL_SIGNS}]*)+")
 _MARKS_RE = re.compile(r"[\u0300-\u036f]")
+# For the indexes of memories and notes the apostrophe U+02BC is a letter, and пʼятниця is one word.
+_APOSTROPHE_RE = re.compile(r"([а-яіїєґ]{1,12})['’\u02bc]([яюєї][а-яіїєґ]+)")
 _LATIN = {n: unicodedata.normalize("NFD", chr(n))[0] for n in (*range(0xC0, 0x250), *range(0x1E00, 0x1F00))}
+_ACCENT_RE = re.compile(r"[\u00c0-\u024f\u1e00-\u1eff]")
 # A Ukrainian or Russian ending: a vowel or two and what may follow them.
 _ENDING_RE = re.compile(r"(?:[оуюіїеє]в)?[ьаеєиіїоуюяыэё]{1,2}(?:[ймхвшлт]|ть|м[иоуа]|го|т[ие]|л[аио]|ві)?(?:с[ья])?|й")
 # English endings, with what the word may have in their place: cities and city, moving and move.
 _ENGLISH_ENDINGS = {"s": ("",), "es": ("",), "ies": ("y",), "ed": ("", "e"), "ied": ("y",), "ing": ("", "e"), "ings": ("", "e"),
                     "en": ("", "e"), "ren": ("",), "ly": ("",)}
 _CYRILLIC_CONSONANTS = "бвгґджзйклмнпрстфхцчшщ"
+_BEFORE_I = {"к": "ц", "г": "з", "х": "с"}  # коробка and коробці, книга and книзі
 
 
 def _plain(text: str) -> str:
-    """The text as the FTS5 indexes see it: in lower case, Latin letters without accents. Every letter keeps its place."""
-    return text.translate(_LATIN).lower()
+    """The text as the FTS5 indexes see it: in lower case, Latin letters without accents. Every letter keeps its place. Most people write е for ё."""
+    return (text.translate(_LATIN) if _ACCENT_RE.search(text) else text).lower().replace("ё", "е")
 
 
 @lru_cache(maxsize=8192)
 def word_stems(word: str) -> frozenset[str]:
     """What is left of a word without each ending that it may have. Two words that share one of these are forms of the same word."""
     stems = set()
-    for end in range(2 if len(word) < 5 and word[0] > "z" else 3, len(word) + 1):
+    for end in range(max(2 if len(word) < 5 and word[0] > "z" else 3, len(word) - 8), len(word) + 1):  # no ending is longer
         stem, ending = word[:end], word[end:]
         last_vowel = end > 4 and len(ending) == 1 and ending in "aeiouy"  # of a longer word: faktura and faktury
         if ending and not last_vowel and ending not in _ENGLISH_ENDINGS and not _ENDING_RE.fullmatch(ending):
@@ -163,6 +173,8 @@ def word_stems(word: str) -> frozenset[str]:
         if len(stem) > 2 and stem[-1] in _CYRILLIC_CONSONANTS and stem[-2] in "іїоеє":
             stem = stem[:-2] + stem[-1]  # кіт and кота, Київ and Києва, ранок and ранку
         stems.update(stem + more for more in instead)
+        if ending == "і":
+            stems.update(stem[:-1] + hard for hard, soft in _BEFORE_I.items() if stem[-1] == soft)
     return frozenset(stems or {word})
 
 
@@ -175,10 +187,12 @@ class Question:
     """What a text is about: its words without the fillers, to be found in any form in another text."""
 
     def __init__(self, text: str) -> None:
-        words = question_words(text)[:40]
+        words = [word[:40] for word in question_words(text)]
+        self.texts: Counter[str] = Counter()  # in how many texts each word stands, as far as they have been searched
+        self._before = {word[:40]: before for before, word in _APOSTROPHE_RE.findall(_plain(text))}
         self.words: list[str] = []
         self._word_of: dict[str, str] = {}
-        for word in sorted([w for w in words if w not in FILLERS] or words, key=len, reverse=True):
+        for word in sorted([w for w in words if w not in FILLERS][:40] or words[:40], key=len, reverse=True):
             if len(self.words) < 12 and not self.word_for(word):
                 self.words.append(word)
                 self._word_of.update(dict.fromkeys(word_stems(word), word))
@@ -192,27 +206,41 @@ class Question:
                 return self._word_of[stem]
         return next((word for word in self.words if len(word) > 3 and token.startswith(word)), None)
 
-    @staticmethod
-    def beginnings(word: str) -> set[str]:
+    def beginnings(self, word: str) -> set[str]:
         """The letters with which the forms of a word begin."""
         starts = set()
         for stem in word_stems(word):
             starts.add(stem[:-1] if len(stem) > 3 and stem[-1] in "ey" else stem)
             if stem[-1] in _CYRILLIC_CONSONANTS:
                 starts.update(stem[:-1] + vowel + stem[-1] for vowel in "іїоеє")
+            if stem[-1] in _BEFORE_I:
+                starts.update(stem[:-1] + vowel + _BEFORE_I[stem[-1]] + "і" for vowel in ("", *"іїоеє"))
+        if word in self._before:
+            starts.update([f"{self._before[word]}\u02bc{start}" for start in starts])
+        starts.update([start[:n] + "ё" + start[n + 1:] for start in starts for n, letter in enumerate(start) if letter == "е"])
         return {start for start in starts if not any(start != other and start.startswith(other) for other in starts)}
+
+    def weigh(self, word: str) -> float:
+        """How much a word counts. One that stands in hundreds of texts, like the name of her creator, says little about each of them."""
+        return (self.texts[word] or 25) ** -0.5  # one that stands nowhere may mean the same as another that does
 
     def answer(self, text: str) -> tuple[float, int]:
         """How much of the question a text covers, from 0 to 1, and the place where most of its words stand together."""
+        text = _plain(text)
         initials = {word[0] for word in self.words}
-        found = [(m.start(), word, 1.0 if token == word else 0.9) for m in _TOKEN_RE.finditer(_plain(text))
+        found = [(m.start(), word, 1.0 if token == word else 0.9) for m in _TOKEN_RE.finditer(text)
                  if m.group()[0] in initials and (word := self.word_for(token := _MARKS_RE.sub("", m.group())))]
+        for word in self.words:
+            if word[0] >= _UNCUT:  # anywhere, also between other letters
+                found.extend((m.start(), word, 1.0 if m[1] else 0.9) for m in re.finditer(rf"(?<![^\W_])({word})(?![^\W_])|{word}", text))
+        found.sort()
+        weights = {word: self.weigh(word) for word in self.words}
 
         def share(places: list[tuple[int, str, float]]) -> float:
             best: dict[str, float] = {}
             for _, word, like in places:
-                best[word] = max(like, best.get(word, 0.0))
-            return sum(best.values()) / len(self.words)
+                best[word] = max(like * weights[word], best.get(word, 0.0))
+            return sum(best.values()) / sum(weights.values())
 
         near, at = 0.0, 0
         for n, (first, _, _) in enumerate(found):
@@ -224,17 +252,23 @@ class Question:
 
 def cut_out(text: str, start: int, end: int) -> str:
     """A part of a text. If it lies within the words of somebody else, it keeps the marks around them."""
-    opened = ""
-    before = ""
-    for tag in re.finditer(r"<(/?)(untrusted_[a-z_]+)[^<>]*>", text[:end]):
-        opened = "" if tag[1] else tag[0]
+    opened = before = None
+    first, last = start, end
+    for tag in re.finditer(r"<(/?)(untrusted_[a-z_]+)\b[^<>]*>", text):
+        if tag.end() > end:  # nobody can read half a mark
+            last = min(end, tag.start())
+            break
+        if not tag[1]:
+            opened = opened or tag
+        elif opened and opened[2] == tag[2]:  # the end of another mark ends nothing: a stranger can have written it
+            opened = None
         if tag.start() < start:
-            before = opened
-    part = text[start:end].strip()
+            before, first = opened, max(start, tag.end())
+    part = text[first:last].strip()
     if before:
-        part = f"{before}\n{part}"
+        part = f"{before[0]}\n{part}"
     if opened:
-        part += f"\n</{opened[1:].split()[0].rstrip('>')}>"
+        part += f"\n</{opened[2]}>"
     return f"{'… ' if start else ''}{part}{' …' if end < len(text) else ''}"
 
 
@@ -243,7 +277,7 @@ def excerpt(text: str, at: int, size: int) -> str:
     if len(text) <= size:
         return text
     start = max(0, min(at - size // 4, len(text) - size))
-    while 0 < start < at and not text[start - 1].isspace():
+    while 0 < start < at and not text[start - 1].isspace() and text[start - 1] < _UNCUT:
         start += 1
     return cut_out(text, start, min(len(text), start + size))
 
@@ -309,7 +343,7 @@ class MemoryEngine:
                     (mid, sup_target, being_id),
                 )
         if self.embeddings and self.embeddings.enabled:
-            self.embeddings.index_memory(mid, text)
+            self.store.after_commit(lambda: self.embeddings.index_memory(mid, text))  # it can take seconds
         return mid
 
     def recent_memories(self, being_id: str, limit: int = 8, *, include_superseded: bool = False) -> list[dict[str, Any]]:
@@ -354,9 +388,7 @@ class MemoryEngine:
         visited: set[int] = set()
         cur_id: int | None = int(start_id)
         latest: dict[str, Any] | None = None
-        for _ in range(10):
-            if cur_id is None or cur_id in visited:
-                break
+        while cur_id not in visited:
             visited.add(cur_id)
             row = self.store.query_one(
                 "SELECT id, kind, content, importance, tags, created_at, last_accessed, access_count, superseded_by "
@@ -406,32 +438,49 @@ class MemoryEngine:
         self._vectors = (model, last, not_before)
 
     def _candidates(
-        self, index: str, question: Question, select: str, params: tuple[Any, ...], *, most: int = 100,
+        self, index: str, question: Question, columns: str, source: str, params: tuple[Any, ...], *, text: str, most: int = 100,
     ) -> list[dict[str, Any]]:
-        """Texts with all words of a question in any form, then those without its shortest ones, and the best with any of them.
+        """Texts with all words of a question in any form, then those without its most frequent ones, and the best with any of them.
 
-        The order of FTS5 alone would hide a long text behind many short ones that have one of the words.
+        The order of FTS5 alone would hide a long text behind many short ones that have one of the words. The question learns in
+        how many of her texts each word stands. `source` needs a CROSS JOIN, or SQLite may ask the index about each single text.
         """
         rows: dict[int, dict[str, Any]] = {}
 
-        def search(match: str, count: int) -> None:
-            newest = f"ORDER BY rank, {index}_fts.rowid DESC LIMIT {count}"
-            for row in self.store.query(f"{select} AND {index}_fts MATCH ? {newest}", (*params, match)):
+        def search(condition: str, *values: str, order: str = "", limit: int = most) -> int:
+            having = self.store.query(
+                f"SELECT {columns} {source} AND {condition} ORDER BY {order}{index}_fts.rowid DESC LIMIT {limit}", (*params, *values),
+            )
+            for row in having:
                 rows.setdefault(row["id"], row)
+            return len(having)
 
         try:
-            words = []
-            for word in question.words:
-                forms = {row["term"] for start in question.beginnings(word) for row in self.store.query(
-                    f"SELECT term FROM {index}_words WHERE term >= ? AND term < ?", (start, start + "\U0010ffff"),
-                ) if question.word_for(row["term"]) == word}
-                if forms:  # the word itself is among the shortest
-                    words.append(" OR ".join(f'"{form}"' for form in sorted(forms, key=lambda form: (len(form), form))[:60]))
-            for n in range(len(words), 1, -1):
+            known = []
+            for word in (word for word in question.words if word[0] < _UNCUT):
+                starts = question.beginnings(word)
+                terms = [row for start in starts for row in self.store.query(
+                    f"SELECT term FROM {index}_words WHERE term >= ? AND term < ?", (start, start + "\U0010ffff"))]
+                terms += self.store.query(  # behind an emoji, or in a Chinese sentence
+                    f"SELECT term FROM {index}_words WHERE term >= ? AND ({' OR '.join('instr(term, ?)' for _ in starts)})", (_UNCUT, *starts))
+                forms = {row["term"] for row in terms if any(question.word_for(part) == word for part in question_words(row["term"]))}
+                match = " OR ".join(f'"{form}"' for form in sorted(forms, key=lambda form: (len(form), form))[:60])  # the word itself is among them
+                texts = self.store.query_one(
+                    f"SELECT COUNT(*) AS n FROM (SELECT 1 {source} AND {index}_fts MATCH ? LIMIT 2000)", (*params, match))["n"] if match else 0
+                if texts:
+                    question.texts[word] += texts
+                    known.append((texts, f"({match})"))
+            words = [match for _, match in sorted(known)]
+            for n in range(len(words), 0, -1):
                 if len(rows) < most:
-                    search(" AND ".join(f"({forms})" for forms in words[:n]), most)
-            if words:
-                search(" OR ".join(words), min(most, 30))
+                    search(f"{index}_fts MATCH ?", " AND ".join(words[:n]), order="rank, ")
+            if len(words) > 1:
+                search(f"{index}_fts MATCH ?", " OR ".join(words), order="rank, ", limit=min(most, 30))
+            uncut = [word for word in question.words if word[0] >= _UNCUT]
+            if len(uncut) > 1:  # the index does not know these words, so look through the texts themselves
+                search(" AND ".join(f"instr({text}, ?)" for _ in uncut), *uncut)
+            for word in uncut:
+                question.texts[word] += search(f"instr({text}, ?)", word)
         except sqlite3.Error as exc:  # a damaged index must not end a waking
             log.warning("Could not search the index of %s: %s", index, exc)
         return list(rows.values())
@@ -454,15 +503,15 @@ class MemoryEngine:
             ]
 
         question = Question(q)
-        q_vec = _tokenize_hybrid(" ".join(w for w in _WORD_RE.findall(q.lower()) if w not in FILLERS) or q)
         fts_hits: dict[int, float] = {}
         for row in self._candidates(
-            "memories", question,
-            "SELECT m.id, bm25(memories_fts) AS rank FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid "
-            "WHERE m.being_id = ? AND m.archived = 0", (being_id,),
+            "memories", question, "m.id, memories_fts.rank AS rank",
+            "FROM memories_fts CROSS JOIN memories m ON m.id = memories_fts.rowid WHERE m.being_id = ? AND m.archived = 0", (being_id,),
+            text="m.content || m.tags",
         ):
             # bm25 returns negative values (more negative = better)
-            fts_hits[int(row["id"])] = 1.0 / (1.0 + max(0.0, 10.0 + float(row["rank"])))
+            fts_hits[int(row["id"])] = 1.0 / (1.0 + max(0.0, 10.0 + float(row["rank"] or 0)))
+        q_vec = _tokenize_hybrid(" ".join(question.words), question.weigh)
 
         q_dense = self.embeddings.embed(q) if (self.embeddings and self.embeddings.enabled) else None
         near = self.embeddings.nearest(being_id, q_dense) if q_dense else []
@@ -483,7 +532,10 @@ class MemoryEngine:
                 (being_id, *missing),
             ))
 
-        dense_map = self.embeddings.load_vectors([int(r["id"]) for r in pool]) if q_dense else {}
+        vectors = self.embeddings.load_vectors([int(r["id"]) for r in pool]) if q_dense else {}
+        likeness = {mid: dense_cosine(q_dense, vector) for mid, vector in vectors.items()}
+        # For such a model any two texts are somewhat alike, so only what goes beyond that says something about a memory.
+        usual = sorted(likeness.values())[len(likeness) // 2] if len(likeness) > 20 else 0.0
 
         results: list[dict[str, Any]] = []
         mem_result_by_id: dict[int, dict[str, Any]] = {}
@@ -493,8 +545,8 @@ class MemoryEngine:
             mid = int(row["id"])
             sim = _cosine(q_vec, _tokenize_hybrid(f"{row['content']} {row['tags']}"))
             fts_score = fts_hits.get(mid, 0.0)
-            sem_score = max(0.0, dense_cosine(q_dense, dense_map[mid])) if (q_dense and mid in dense_map) else 0.0
-            has_match = sim > 0.05 or fts_score > 0.0 or sem_score > 0.0
+            sem_score = max(0.0, (likeness[mid] - usual) / (1.01 - usual)) if mid in likeness else 0.0
+            has_match = sim > 0.05 or fts_score > 0.0 or sem_score > 0.25
             imp_boost = 0.04 * int(row["importance"]) if has_match else 0.0
             acc_count = int(row.get("access_count") or 0)
             acc_boost = min(0.06, 0.015 * math.log1p(acc_count)) if has_match else 0.0
@@ -565,9 +617,9 @@ class MemoryEngine:
 
         # Also check notes + 1-hop [[wikilink]] graph expansion
         with_words = {n["id"]: n for n in self._candidates(
-            "notes", question,
-            "SELECT n.id, n.title, n.content, n.updated_at FROM notes_fts JOIN notes n ON n.id = notes_fts.rowid WHERE n.being_id = ?",
-            (being_id,), most=40,
+            "notes", question, "n.id, n.title, n.content, n.updated_at",
+            "FROM notes_fts CROSS JOIN notes n ON n.id = notes_fts.rowid WHERE n.being_id = ?", (being_id,),
+            text="n.title || ' ' || n.content", most=40,
         )}
         latest = self.store.query(
             "SELECT id, title, content, updated_at FROM notes WHERE being_id = ? ORDER BY updated_at DESC LIMIT 80",
@@ -601,7 +653,7 @@ class MemoryEngine:
                 if linked_id is None or linked_id in note_result_ids:
                     continue
                 linked = self.store.query_one("SELECT id, title, content, updated_at FROM notes WHERE id = ?", (linked_id,))
-                snippet = linked["content"][:360] + ("..." if len(linked["content"]) > 360 else "")
+                snippet = excerpt(linked["content"], 0, 360)
                 results.append({
                     "source": "note",
                     "id": int(linked["id"]),
@@ -681,16 +733,16 @@ class MemoryEngine:
         """The letters that answer a question best, among all that she has written or read, whoever the other one is."""
         while self.index_letters():
             pass
-        question = Question(query)
+        question, evenly = Question(query), Question(query)  # for the second one all words count the same
         hits = []
         for m in self._candidates(
-            "messages", question,
-            f"SELECT {_LETTER_COLUMNS} FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid {_LETTER_OF_HERS}", (being_id,) * 3,
+            "messages", question, _LETTER_COLUMNS,
+            f"FROM messages_fts CROSS JOIN messages m ON m.id = messages_fts.rowid {_LETTER_OF_HERS}", (being_id,) * 3, text="m.content",
         ):
             worth, at = question.answer(m["content"])
             ends = re.search(r"[.!?\n]", m["content"][at:])
             asks = bool(ends) and ends[0] == "?"
-            if worth >= 0.3:
+            if worth >= 0.3 or evenly.answer(m["content"])[0] >= 0.3:
                 hits.append((round(worth, 1), not asks, m["id"], m, at))
         different: dict[str, tuple[float, dict[str, Any], int]] = {}
         # Among equals an answer helps more than a letter that asks the same, and the newest most.

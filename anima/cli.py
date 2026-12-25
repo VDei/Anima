@@ -8,6 +8,7 @@ import json
 import sqlite3
 import sys
 import time
+from pathlib import Path
 from typing import Sequence
 
 from .channels.telegram import TelegramBridge
@@ -18,8 +19,21 @@ from .store import damage_in
 from .web.server import run_ui
 
 
+def _copies(cfg: Config) -> list[Path]:
+    """The daily copies of the database, the newest first. Earlier builds have left empty ones."""
+    return sorted((copy for copy in cfg.backups_dir.glob("anima-*.db") if copy.stat().st_size), reverse=True)
+
+
+def _is_lost(cfg: Config) -> bool:
+    """Only the copies of the database are left. A World would begin a new life, whose copies push them out one after the other."""
+    return bool(_copies(cfg)) and not (cfg.db_path.exists() and cfg.db_path.stat().st_size)
+
+
 def _world(args: argparse.Namespace) -> World:
     cfg = Config.load(args.home)
+    if _is_lost(cfg):
+        raise SystemExit(f"The database {cfg.db_path} is missing or empty, but there are daily copies of it. `anima doctor` says how to go "
+                         f"back to one. To begin a new life in this home, move the folder {cfg.backups_dir} away first.")
     return World(cfg)
 
 
@@ -209,6 +223,9 @@ def cmd_dream(args: argparse.Namespace) -> int:
         res = w.dream_being(_resident_id(w, args.being))
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
+    except ProviderError as exc:
+        print(f"Dream failed: {exc}", file=sys.stderr)
+        return 1
     finally:
         w.close()
 
@@ -485,7 +502,7 @@ def cmd_chatgpt(args: argparse.Namespace) -> int:
         res = get_result() if callable(get_result) else (auth.status().get("pending") or {})
         if res.get("state") == "connected":
             print(f"Connected ChatGPT subscription ({res.get('email') or 'verified'})!")
-            print("Set it via: anima model chatgpt:gpt-5.4   or   anima model --role fallback chatgpt:gpt-5-mini")
+            print("Set it via: anima model chatgpt:gpt-6.2-sol   or   anima model --role fallback chatgpt:gpt-6.1-terra")
             return 0
         if res.get("state") == "plan_usage_disabled":
             print(f"Signed in, but ChatGPT plan usage was not enabled: {res.get('error')}", file=sys.stderr)
@@ -586,6 +603,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     cfg, w = Config.load(args.home), None
     try:
         try:
+            if _is_lost(cfg):
+                raise sqlite3.DatabaseError("it is missing or empty")
             w = World(cfg)
             said = w.store.query_one("PRAGMA quick_check(1)")["quick_check"]
         except sqlite3.OperationalError as exc:  # for example locked, or no rights
@@ -595,8 +614,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             said = str(exc)
         if said != "ok":
             print(f"[FAIL] Home database {cfg.db_path} is damaged: {' '.join(said.split())}", file=sys.stderr)
-            sound = next((copy for copy in sorted(cfg.backups_dir.glob("anima-*.db"), reverse=True) if not damage_in(copy)), None)
+            sound = next((copy for copy in _copies(cfg) if not damage_in(copy)), None)
             print(f"       Newest sound daily copy: {sound or f'none in {cfg.backups_dir}'}", file=sys.stderr)
+            if sound:  # an old -wal file that stays there would be written into the copy
+                print(f"       To go back to it: stop the home, move anima.db, anima.db-wal and anima.db-shm to another folder, "
+                      f"and copy this file to {cfg.db_path}.", file=sys.stderr)
             return 1
         being = w.ensure_initialized()
         print(f"[OK] Home database: {w.config.db_path}")
@@ -613,12 +635,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     system="Reply with one short sentence confirming you can hear this check.",
                     messages=[{"role": "user", "text": "Ping — are you reachable?"}],
                     tools=[],
-                    max_tokens=1024,  # some think before they answer
                 )
+                if not reply.text.strip():
+                    raise ProviderError(f"the model has answered with nothing ({reply.stop_reason})")
                 print(f"[OK] Live response: {reply.text[:200]}")
             except ProviderError as exc:
                 print(f"[FAIL] Live model check failed: {exc}", file=sys.stderr)
                 return 1
+            if w.embeddings.enabled:
+                if not w.embeddings.embed("Ping"):
+                    print(f"[FAIL] The embedding model `{w.embeddings.model_spec}` gives no vector: {w.embeddings.problem}", file=sys.stderr)
+                    return 1
+                print(f"[OK] Embedding model: {w.embeddings.model_spec}")
         return 0
     finally:
         if w:

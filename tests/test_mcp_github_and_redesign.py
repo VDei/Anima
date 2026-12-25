@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import io
 import json
 import os
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -790,6 +792,38 @@ def test_an_mcp_server_that_does_not_answer_has_not_succeeded(world: World, ctyp
         httpd.server_close()
 
 
+@pytest.mark.parametrize("answer,unsure", [
+    ("none", True), ("half", True), ("504", True), ("500", True), ("404", False), ("error", False), ("unreachable", False)])
+def test_a_call_whose_answer_is_lost_may_have_been_carried_out(world: World, answer: str, unsure: bool) -> None:
+    class Booking(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            asked = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            called = asked["method"] == "tools/call"
+            if called and answer == "none":
+                return  # it hangs up
+            said: dict[str, Any] = {"error": {"message": "No seat is left"}} if called and answer == "error" else {"result": {}}
+            data = json.dumps({"jsonrpc": "2.0", "id": asked.get("id"), **said}).encode()
+            self.send_response(int(answer) if called and answer.isdigit() else 200)
+            self.send_header("Content-Length", str(len(data) + (called and answer == "half")))
+            self.end_headers()
+            self.wfile.write(data)
+            if answer == "unreachable" and asked["method"].startswith("notifications/"):
+                httpd.socket.close()  # nobody is there any more when she calls
+
+    httpd = HTTPServer(("127.0.0.1", 0), Booking)
+    threading.Thread(target=httpd.serve_forever, args=(0.02,), daemon=True).start()
+    try:
+        world.mcp.add_server(name="trains", transport="http", url=f"http://127.0.0.1:{httpd.server_address[1]}/", allow_private=True)
+        said = world.mcp.call_tool("trains", "book", {})
+        assert said.startswith("MCP tool 'trains.book' error:") and ("The call may have been carried out." in said) == unsure
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 SERVER = r'''
 import json, os, signal, subprocess, sys, time
 mode = sys.argv[1]
@@ -888,8 +922,16 @@ def test_special_ends_of_a_stdio_call(world: World, server_file: str) -> None:
         said[mode] = world.mcp.call_tool(mode, "x", {"a": 1})
         assert time.monotonic() - started < 4  # the helper runs for six seconds
     assert "ї {'a': 1}" in said["helper"]
-    assert "SyntaxError first" in said["crash"] and "No module named 'x'" in said["crash"]
+    assert "SyntaxError first" in said["crash"] and "No module named 'x'" in said["crash"] and "may have been carried out" in said["crash"]
     assert "Saved as page.png" in said["shot"] and "[Image block: image/png]" in said["shot"] and "iVBOR" not in said["shot"]
+
+
+def test_a_server_that_never_starts_has_carried_out_nothing(world: World) -> None:
+    world.mcp.add_server(name="broken", command=sys.executable, args=["-c", "import no_such_module"])
+    world.mcp.add_server(name="slow", command=sys.executable, args=["-c", "import time; time.sleep(9)"])
+    for name, timeout, reason in (("broken", 30.0, "no_such_module"), ("slow", 1.0, "gave no answer within 1s.")):
+        said = world.mcp.call_tool(name, "book", {}, timeout=timeout)
+        assert reason in said and "carried out" not in said
 
 
 @pytest.mark.skipif(os.name == "nt", reason="process groups")
@@ -1232,3 +1274,126 @@ def test_the_morning_brings_one_prompt(world: World) -> None:
         c.execute("UPDATE life_signals SET consumed_at='2020-01-01T00:00:00+00:00'")
         c.execute("DELETE FROM kv WHERE key LIKE 'last_%briefing%'")
     assert world.proactive.tick_due(now_local=morning)["checkins"] == ["primary"]
+
+
+# ---- What the page gets from the home
+
+@pytest.fixture
+def ask(world: World) -> Any:
+    """Asks the home as the page does: the status and the answer."""
+    server = create_server(world, host="127.0.0.1", port=0)
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+
+    def send(path: str) -> tuple[int, dict[str, Any]]:
+        status, _, body = _req(f"http://127.0.0.1:{server.server_address[1]}{path}")
+        return status, json.loads(body)
+    yield send
+    server.shutdown()
+    server.server_close()
+
+
+def test_the_page_gets_what_the_journal_shows_and_no_more(world: World) -> None:
+    turns = [{"role": "user", "text": "A prompt"},
+             {"role": "assistant", "text": "First I look", "thinking": "Hm", "model": "m",
+              "tool_calls": [{"id": "1", "name": "room_file", "arguments": {"path": "a" * 900}, "signature": "SIGNATURE"}]},
+             {"role": "tool", "tool_call_id": "1", "tool_name": "room_file", "content": "ї" * 5000}]
+    with world.store.tx() as c:
+        c.execute("INSERT INTO episodes(being_id, trigger, started_at, model, system_prompt, messages) VALUES ('primary', 'manual', ?, 'm', '', ?)",
+                  (utc_now(), json.dumps(turns)))
+    assert world.being_overview("primary")["episodes"][0]["messages"] == [
+        {"role": "assistant", "text": "First I look", "thinking": "Hm", "tool_calls": [{"name": "room_file", "arguments": {"path": "a" * 900}}]},
+        {"role": "tool", "tool_name": "room_file", "content": "ї" * 500},
+    ]
+    world.mcp.add_server(name="notes", command="x")
+    world.mcp._run_requests = lambda *a, **k: ([{"tools": [{"name": "read", "description": "DESCRIPTION", "inputSchema": {}}]}], [])  # type: ignore[method-assign]
+    world.mcp.sync_tools("notes")
+    assert world.activity_snapshot()["mcp_servers"][0]["tools_cache"] == [{"name": "read"}]
+    assert world.mcp.get_server("notes")["tools_cache"][0]["description"] == "DESCRIPTION"  # she still gets it
+
+
+def test_the_page_gets_the_earlier_versions_of_a_note_when_it_asks(world: World, ask: Any) -> None:
+    with world.store.tx() as c:
+        c.execute("INSERT INTO notes(id, being_id, title, content, created_at, updated_at) VALUES (7, 'primary', 'Plan', 'Text 0', 'x', 'x')")
+        for n in range(1, 13):
+            c.execute("UPDATE notes SET content = ? WHERE id = 7", (f"Text {n}",))
+    note, = ask("/api/beings/primary")[1]["notes"]
+    assert (note["content"], note["versions"]) == ("Text 12", 10)
+    assert [v["content"] for v in ask("/api/beings/primary/notes/7")[1]["versions"]] == [f"Text {n}" for n in range(11, 1, -1)]
+    assert ask("/api/beings/nora/notes/7")[1]["versions"] == ask("/api/beings/primary/notes/x")[1]["versions"] == []
+
+
+def test_the_page_can_reach_every_letter(world: World, ask: Any) -> None:
+    with world.store.tx() as c:
+        for n in range(1, 401):  # every second one belongs to somebody else
+            mine = "primary" if n % 2 else "nora"
+            sender, recipient = (("creator", "creator"), ("being", mine)) if n % 3 else (("being", mine), ("creator", "creator"))
+            c.execute("INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                      (*sender, *recipient, f"Letter {n}", utc_now()))
+    overview = ask("/api/beings/primary")[1]
+    letters = overview["messages"]
+    assert len(letters) == 80 and overview["first_letter"] == 1
+    for _ in range(2):
+        letters = ask(f"/api/beings/primary/letters?before={letters[0]['id']}")[1]["messages"] + letters
+    assert [m["content"] for m in letters] == [f"Letter {n}" for n in range(1, 401, 2)]
+    assert ask("/api/beings/primary/letters?before=1")[1]["messages"] == ask("/api/beings/primary/letters?before=x")[1]["messages"] == []
+    assert ask("/api/state")[1]["beings"][0]["newest_letter"] == 399  # hers, for the mark at a letter that nobody has read
+
+
+def test_a_file_of_a_room_is_shown_or_refused_with_a_reason(world: World, ask: Any) -> None:
+    room = world.config.rooms_dir / "primary"
+    room.mkdir(parents=True, exist_ok=True)
+    picture = b"\x89PNG\r\n\x1a\n" + bytes(200)
+    for name, data in {"photo.png": picture, "sheet.xlsx": b"PK\3\4\0\0", "notes.png": b"only words", "windows.txt": "Mica".encode("utf-16")}.items():
+        (room / name).write_bytes(data)
+    get = lambda name: ask(f"/api/beings/primary/room?path={name}")  # noqa: E731
+    assert get("photo.png") == (200, {"path": "photo.png", "picture": "data:image/png;base64," + base64.b64encode(picture).decode()})
+    status, answer = get("sheet.xlsx")
+    assert status == 400 and "not a text" in answer["error"]
+    assert get("notes.png")[1]["content"] == "only words" and "M\0i\0c\0a" in get("windows.txt")[1]["content"]
+    assert get("../../config.json")[0] == get("missing.png")[0] == 400
+
+
+def test_a_pause_and_a_dream_say_what_is_true(world: World) -> None:
+    say = lambda text: world.handle_creator_input(text)["reply"]  # noqa: E731
+    assert say("/pause") == "Home paused. Everyone sleeps safely."
+    assert say("/status").startswith("The home is paused.") and "Anima (`primary`)" in say("/status")
+    assert say("/resume") == "Home resumed." and "paused" not in say("/status")
+    with world.store.tx() as c:
+        c.execute("UPDATE beings SET status='awake'")
+    assert say("/pause") == "Home paused. Anima will finish this waking first."
+    lock = world._lock_for("primary")
+    assert lock.acquire()
+    try:
+        assert "is awake or dreaming already" in say("/dream")
+    finally:
+        lock.release()
+
+
+def test_the_list_of_monitors_says_what_is_down(world: World) -> None:
+    for name in ("shop", "old"):
+        world.monitors.add_monitor(name=name, kind="http", config={"url": "http://127.0.0.1:9/", "allow_private": True}, enabled=name == "shop")
+    with world.store.tx() as c:
+        c.execute("""UPDATE monitors SET last_state='{"down": true, "error": "HTTP Error 503"}'""")
+    shop, old = world.handle_creator_input("/monitors")["reply"].splitlines()[1:]
+    assert shop.endswith("(on, every 15m) - down: HTTP Error 503") and old.endswith("(off, every 15m)")
+
+
+def test_the_creator_sees_that_a_server_has_broken_since(world: World, server_file: str) -> None:
+    trouble = lambda: world.mcp.list_servers()[0]["last_error"]  # noqa: E731
+    world.mcp.add_server(name="notes", command=sys.executable, args=[server_file, "chat"])
+    assert world.mcp.sync_tools("notes")["ok"] and not trouble()
+    os.rename(server_file, server_file + ".gone")
+    assert "exited early" in world.mcp.call_tool("notes", "x") and "exited early" in trouble()
+    assert world.mcp.get_server("notes")["tools_cache"]  # they are there when it is back
+    os.rename(server_file + ".gone", server_file)
+    assert "ї {}" in world.mcp.call_tool("notes", "x") and not trouble()
+
+    def fails(reason: BaseException) -> Any:
+        return lambda *a, **k: (_ for _ in ()).throw(reason)
+    world.mcp._run_requests = fails(RuntimeError("MCP error (tools/call): Unknown tool"))  # type: ignore[method-assign]
+    assert "Unknown tool" in world.mcp.call_tool("notes", "y") and not trouble()  # it works, only her call was wrong
+    world.mcp._run_requests = fails(TimeoutError())  # type: ignore[method-assign]
+    assert "TimeoutError" in world.mcp.call_tool("notes", "x") and trouble() == "TimeoutError"
+    world.mcp._run_requests = lambda *a, **k: ([{"content": [{"type": "text", "text": "Issue 7 created"}]}], [])  # type: ignore[method-assign]
+    with patch.object(world.mcp, "_note", side_effect=sqlite3.OperationalError("database is locked")):
+        assert "Issue 7 created" in world.mcp.call_tool("notes", "x")  # otherwise she would do it again

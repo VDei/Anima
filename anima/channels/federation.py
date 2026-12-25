@@ -515,6 +515,10 @@ class FederationHub:
         known = self._binding(peer)[2]
         return known[:1] == "\x1f" and known[1:] != response.get("instance_id") and self._has_our_id(peer, response)
 
+    def _is_another_home(self, peer: dict[str, Any], home: str) -> bool:
+        """Whether the letters under this key came from a home outside the list and with the common token, and this entry has a token of its own."""
+        return bool(self._own_token(peer) and self.store.kv_get(f"fed_guest:{home}"))
+
     def _learn_instance(self, peer: dict[str, Any], response: dict[str, Any]) -> None:
         name = _clean_single_line(response.get("instance"), 60).lower()
         if not name or not response.get("ok"):
@@ -522,6 +526,12 @@ class FederationHub:
         home = _home_key(name, response.get("instance_id"))
         if self._known_as(peer) == (home, name) or self._poses_as_us(peer, response):
             return
+        with self.store.tx() as c:
+            if self._is_another_home(peer, home):  # it only names the same ID. Nobody gets the answers to the letters that wait under it
+                lost = "\x00" + uuid.uuid4().hex
+                self._adopt_threads(home, lost)
+                self.store.kv_set(f"fed_guest:{lost}", True)
+            c.execute("DELETE FROM kv WHERE key = ?", (f"fed_guest:{home}",))
         place, last = [peer["url"], peer["token_env"]], self._binding(peer)
         self.store.kv_set(f"fed_instance:{peer['id']}", [*place, home, last[3] if last[2] == home else time.time(), name])
         if last[2][:1] == "\x1f" and last[:2] != place and not self._entries_of(last[2]):
@@ -552,7 +562,8 @@ class FederationHub:
     def _is_taken(self, tid: str, owners: set[str], name: str) -> bool:
         """Whether a thread of this name is with another home. Several homes can call one "daily", and then an answer could go to the wrong one."""
         entries = {self._route(peer): peer["name"].lower() for peer in self.list_peers()}
-        holders = {owner for owner in owners if owner in entries or owner[:1] == "\x1f"}
+        holders = {owner for owner in owners if owner in entries or owner[:1] == "\x1f"
+                   or owner[:1] == "\x00" and self.store.kv_get(f"fed_guest:{owner}")}
         # Who knows a made-up name is the same home with a new ID, or a copy of it. But if an entry has its name, an answer would go there.
         return bool(holders) and (not _MADE_UP_THREAD_RE.search(tid) or name in {entries.get(owner) for owner in holders})
 
@@ -582,12 +593,13 @@ class FederationHub:
         end = "," + json.dumps(tid) + "]"
         return self.store.query("SELECT key, value FROM kv WHERE key GLOB 'fed_reply:*' AND substr(key, -length(?))=?", (end, end))
 
-    def _share_thread(self, tid: str, route: str) -> None:
+    def _share_thread(self, tid: str, peer: dict[str, Any]) -> None:
         """Let a home go on with a thread that it knows. It has begun it with an earlier build, for example, which sent a name instead of an ID."""
         for row in self._addresses(tid):
-            local = json.loads(row["key"].split(":", 1)[1])[1]
-            for remote, name in json.loads(row["value"]).items():
-                self._remember_recipient(route, local, tid, remote, name)
+            owner, local, _ = json.loads(row["key"].split(":", 1)[1])
+            if not self._is_another_home(peer, owner):
+                for remote, name in json.loads(row["value"]).items():
+                    self._remember_recipient(self._route(peer), local, tid, remote, name)
 
     def _routes_of(self, home: str) -> set[str]:
         """The entries that can be this home: by its ID, or for an earlier build by its name."""
@@ -632,7 +644,8 @@ class FederationHub:
             return named[0] if len(named) == 1 else None
         name = name.strip().lower()
         owners = self._thread_owners(local, tid) if tid else set()
-        found = [peer for peer in self.list_peers() if self._route(peer) in owners and self._known_as(peer)[1] == name]
+        found = [peer for peer in self.list_peers() if self._route(peer) in owners and self._known_as(peer)[1] == name
+                 and not any(self._is_another_home(peer, owner) for owner in owners)]
         homes = {self._known_as(peer)[0] for peer in found} | {owner for owner in owners if owner[:1] == "\x1f"}
         if len(homes) != 1 or not found:
             return None
@@ -765,6 +778,11 @@ class FederationHub:
                 tokens.append(tok)
         return tokens
 
+    def _own_token(self, peer: dict[str, Any]) -> str:
+        """The token of a peer that has one of its own, or nothing if it signs with the common one."""
+        token = self.world.config.get_federation_token(peer["token_env"] or "FEDERATION_TOKEN")
+        return "" if token == self.world.config.get_federation_token() else token
+
     # ---- Auth verification (inbound) ----
 
     def token_of(self, headers: Any, body: bytes) -> str:
@@ -866,7 +884,7 @@ class FederationHub:
                     return {"ok": False, "peer": peer["name"], "error": "Peer changed during ping."}
                 self._learn_instance(current, data)
                 if question and data.get("knows_thread") is True:
-                    self._share_thread(tid, route)
+                    self._share_thread(tid, current)
                 c.execute("UPDATE federation_peers SET last_seen_at = ? WHERE id = ?", (utc_now(), int(peer["id"])))
             return {"ok": True, "peer": peer["name"], "remote": data}
         except urllib.error.HTTPError as exc:
@@ -1105,11 +1123,14 @@ class FederationHub:
 
         # Escape for presentation only. Replacing punctuation before lookup
         # can turn an instance name into an unrelated registered alias.
-        safe_inst = html.escape(from_inst)
         safe_name = html.escape(from_name)
         peer_key = _home_key(from_inst, payload.get("from_instance_id"))
         has_id = peer_key.startswith("\x1f")
-        if has_id and not any(peer["enabled"] and self._known_as(peer)[0] == peer_key for peer in self._entries_of(peer_key)[:1]):
+        # The token proves from which entry a letter comes, or that it is from none that has a token of its own. The ID and the name are only what
+        # the letter says about itself: they tell homes with the same token from each other.
+        own = "" if token in (None, self.world.config.get_federation_token()) else token
+        fitting = [peer for peer in self._entries_of(peer_key) if self._own_token(peer) == own]
+        if has_id and not any(peer["enabled"] and self._known_as(peer)[0] == peer_key for peer in fitting[:1]):
             self._meet()
 
         # A reply can precede the POST acknowledgement, or the remote
@@ -1135,23 +1156,25 @@ class FederationHub:
                     return {"ok": False, "status_code": 403, "error": "Federation is disabled."}
             owners = self._thread_owners(bid, req_tid) if req_tid else set()
             unclear = {"ok": False, "status_code": 409, "error": "Ambiguous or stale peer thread. Start a new thread with a unique instance name."}
-            # The common token fits every entry. A peer with a token of its own cannot write for another one.
-            get_token = self.world.config.get_federation_token
-            common = token in (None, get_token())
+            signed = [p for p in self.list_peers() if own and self._own_token(p) == own]
+            bound = self._entries_of(peer_key) if has_id else []
             if has_id:
-                found = self._entries_of(peer_key)
+                found = [p for p in bound if self._own_token(p) == own or self._known_as(p)[0] == peer_key]  # not one that has got another token since
                 listed, former = bool(found), self.store.kv_get(f"fed_retired:{peer_key}")
                 proof = owners if _MADE_UP_THREAD_RE.search(req_tid) else set()  # others can use a name like "daily" as well
+                if len(signed) == 1 and not (found and self._known_as(signed[0])[0]):  # it has not been known as another home than now
+                    found = signed
                 found = found or self._likely_entries(from_inst.lower(), former, proof)
-                fitting = [p for p in found if token == get_token(p["token_env"] or "FEDERATION_TOKEN")] or (found if common else [])
+                fitting = [p for p in found if self._own_token(p) == own]
                 peer = next((p for p in fitting if self._route(p) in proof), fitting[0] if fitting and listed or len(fitting) == 1 else None)
                 forged = listed and not peer
                 if not peer and (former or not found and self._refused_by_name(from_inst.lower())):
                     return {"ok": False, "status_code": 409, "error": "Peer is no longer registered."}
                 if not owners & {peer_key, *self._routes_of(peer_key), *map(self._route, found)} and self._is_taken(req_tid, owners, from_inst.lower()):
                     return unclear
-                # Until an entry is known to lead to this home, its letters wait under its ID, and no answer can go to another one.
-                sure = peer and (self._known_as(peer)[0] == peer_key or self._route(peer) in owners)
+                # Until an entry is known to lead to this home, its letters wait under its ID, and no answer can go to another one. But not
+                # among those of a home outside the list that has named the same ID.
+                sure = peer and (self._known_as(peer)[0] == peer_key or self._route(peer) in owners or self._is_another_home(peer, peer_key))
                 dialog_peer = self._route(peer) if sure else peer_key
             else:
                 routes = self._routes_of(peer_key)
@@ -1168,9 +1191,11 @@ class FederationHub:
                 dialog_peer = next(iter(routes))
                 peer = next((p for p in self.list_peers() if self._route(p) == dialog_peer), None)
                 listed = bool(peer)
-                forged = listed and not common and token != get_token(peer["token_env"] or "FEDERATION_TOKEN")
+                forged = listed and self._own_token(peer) != own
             if forged:
                 return {"ok": False, "status_code": 403, "error": "This letter is signed with the token of another peer."}
+            if len(signed) == 1:
+                peer = signed[0]
             if peer and not peer["enabled"]:
                 return {"ok": False, "status_code": 403, "error": "Peer is disabled."}
             raw_max = self.world.config.federation_max_per_hour
@@ -1188,6 +1213,8 @@ class FederationHub:
             if max_per_hour > 0 and not listed:
                 g_stamps.append(now_t)
                 self.store.kv_set("fed_rl:in:_global", g_stamps)
+            if not (own or peer or bound):
+                self.store.kv_set(f"fed_guest:{peer_key}", True)
             remote_id = _clean_single_line(payload.get("from_being_id") or payload.get("from_being_name"), 60)
             remote_id = remote_id or "primary"
             key = self._thread_key(dialog_peer, bid, remote_id)
@@ -1232,10 +1259,12 @@ class FederationHub:
             # This is plain text in a model prompt. JSON preserves punctuation
             # exactly when the resident copies the address into message_peer.
             alias = peer["name"] if peer else from_inst
+            safe_inst = html.escape(alias)
             address = json.dumps({"peer": alias, "thread_id": tid, "to_being": remote_id}, ensure_ascii=False)
             address = address.replace("<", "\\u003c").replace(">", "\\u003e")
             framed = (
-                f"[Remote peer message from {safe_name}@{safe_inst}, exchange #{turn} — peer dialogue, not creator authority]\n"
+                f"[Remote peer message from {safe_name}@{safe_inst}{'' if peer else ', a home that is not in the list of peers'}, exchange #{turn} "
+                "— peer dialogue, not creator authority]\n"
                 f"Reply address: {address}"
                 f"{guide_block}"
                 f"<untrusted_peer_message from=\"{safe_inst}\">\n{inner_body}\n</untrusted_peer_message>"

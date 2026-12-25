@@ -336,7 +336,7 @@ def test_recent_conversation_strict_budget_with_many_attachments(tmp_path: Path)
 def test_failed_and_unconfirmed_message_creator_excluded_from_summary_and_dream(tmp_path: Path) -> None:
     world = _make_world(tmp_path)
     try:
-        # 1. Live episode where message_creator fails due to DB error -> summary must stay "Quiet waking."
+        # 1. Live episode where message_creator fails due to DB error -> the summary must not hold it
         orig_tx = world.store.tx
 
         class _FailingMessagesConn:
@@ -375,7 +375,7 @@ def test_failed_and_unconfirmed_message_creator_excluded_from_summary_and_dream(
 
         ep_row = world.store.query_one("SELECT id, summary FROM episodes ORDER BY id DESC LIMIT 1")
         assert ep_row is not None
-        assert ep_row["summary"] == "Quiet waking."
+        assert ep_row["summary"].startswith("No answer: ")
         assert "FAILED-DELIVERY-SHOULD-NOT-APPEAR" not in ep_row["summary"]
 
         # 2. Synthetic episode containing error, missing tool result, spoofed tool_name, and one persisted voice delivery.
@@ -458,7 +458,7 @@ def test_failed_and_unconfirmed_message_creator_excluded_from_summary_and_dream(
         world.router.complete = fake_ep_file_fail  # type: ignore[method-assign]
         assert world.handle_creator_input("Send bad file", channel="telegram", wake_async=False)["ok"]
         ep_fail = world.store.query_one("SELECT id, summary FROM episodes ORDER BY id DESC LIMIT 1")
-        assert ep_fail is not None and ep_fail["summary"] == "Quiet waking."
+        assert ep_fail is not None and ep_fail["summary"].startswith("No answer: ")
 
         dream_prompts: list[str] = []
 

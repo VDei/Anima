@@ -47,7 +47,7 @@ from ..tools.documents import (
     validate_static_image_bytes,
     wrap_untrusted_document,
 )
-from ..tools.web import decode_text, strip_tags, unescape, visible_text
+from ..tools.web import decode_text, guess_charset, page_text, strip_tags, unescape, visible_text
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -78,6 +78,7 @@ _ON_ITS_WAY_RE = re.compile(r"\bdelay|\bwarning|\bretr(?:y|ied)|\bsuccess|\brela
 # after one of them or a blank would go on with an address: `boss@example.com .evil.example`.
 _NAME = r'(?:"[^"\\]*"|\([^()"\\]*\)|[^"()<>\\.]|(?<![ \t")>])\.)*'
 _CLOSED_LINE_RE = re.compile(rf'{_NAME}(?:<(?:"[^"<>\\]*"|[^"()<>\\])*>{_NAME})*')
+_ASIDE_RE = re.compile(r'"(?:[^"\\]|\\.)*"(@?)|\((?:[^()\\]|\\.|\((?:[^()\\]|\\.)*\))*\)', re.DOTALL)  # a quoted part, or a comment
 
 
 def _decode_header_str(raw: Any) -> str:
@@ -161,6 +162,18 @@ def _header(msg: Any, name: str) -> str:
     return _one_line(_decode_header_str(_first(msg, name)))
 
 
+def _in_old_letters(msg: Any, name: str) -> Any:
+    """The header, if it holds the raw bytes of an old Windows program: then it can be read after all. Otherwise None."""
+    raw = next((str(value)[:MAX_HEADER] for key, value in msg.raw_items() if key.lower() == name.lower()), "").encode("utf-8", "surrogateescape")
+    charset = guess_charset(raw)
+    if charset not in ("cp1251", "cp1252"):
+        return None
+    try:
+        return msg.policy.header_fetch_parse(name, decode_text(raw, charset))
+    except Exception:
+        return None
+
+
 def _one_line(text: str) -> str:
     return text.replace("\r", " ").replace("\n", " ").strip()
 
@@ -172,14 +185,26 @@ def _addresses(line: str) -> list[str]:
         return []
 
 
-def _only_address(line: str, found: list[str]) -> str:
+def _only_address(line: str) -> str:
     """The address of a sender line that names no other one, however the name beside it is written: `Boss, Jr. <boss@example.com>`."""
     shown, line = _decode_header_str(line), line.lower()
     named = {word.replace('"', "").strip("'") for word in re.split(r"[ \t<>(),;:]+", f"{line} {shown.lower()}") if "@" in word}
-    address = named.pop() if len(named) == 1 else ""
-    bare = re.sub(r'"[^"]*"|\([^()]*\)', " ", line)  # in quotes or as a comment it would only be a name
-    clear = found == [address] or f"<{address}>" in bare or f":{address}>" in bare
-    return address if clear and _CLOSED_LINE_RE.fullmatch(line) else ""
+    return named.pop() if len(named) == 1 and _CLOSED_LINE_RE.fullmatch(line) else ""
+
+
+def _in_its_place(line: str) -> set[str]:
+    """What the place for the address holds: all that is between angle brackets, or the whole line if there are none.
+
+    A mail server checks only that. In `boss@example.com <x>` it finds nothing to check, so it marks nothing either.
+    """
+    def aside(part: re.Match[str]) -> str:
+        if part[1] is None:  # a comment
+            return " "
+        return part[0].replace('"', "") if part[1] else "?"  # quoted before an @ it belongs to the address, otherwise it is a name
+
+    bare = _ASIDE_RE.sub(aside, line.lower())
+    places = re.findall(r"<([^<>]*)(>?)", bare) or [(bare, True)]
+    return {"".join(place.split()).strip(",;").removeprefix("mailto:") if closed and '"' not in bare else "" for place, closed in places}
 
 
 def _from_lines(raw_bytes: bytes) -> list[bytes]:
@@ -205,9 +230,10 @@ def _senders(msg: Any, raw_bytes: bytes) -> list[tuple[str, bool]]:
     line = lines[0] if len(lines) == 1 and len(lines[0]) < MAX_HEADER else ""
     # Two readers of the line have to agree, so none of them can be led astray by a broken one.
     agreed = len(addrs) == 1 and found == _addresses(" ".join(line.split()))
-    only = "" if agreed else _only_address(re.sub(r"[\r\n]+", "", line), addrs)
     sender = addrs[0] if addrs else ""
-    return [(_readable(only or sender), len(_from_lines(raw_bytes)) == 1 and (agreed or bool(only))), (sender, agreed),
+    named = sender if agreed else _only_address(re.sub(r"[\r\n]+", "", line))
+    only = named if _in_its_place(line) == {named} else ""
+    return [(_readable(only or sender), len(_from_lines(raw_bytes)) == 1 and bool(only)), (_readable(named or sender), bool(named)), (sender, agreed),
             (former[0] if former else "", len(lines) == len(former) == 1)]
 
 
@@ -299,8 +325,12 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
             elif len(raw_attachments) >= 8:
                 excess += 1
             else:
+                known_as = sanitize_filename(_decode_header_str(fname) or "attachment")
+                named = [getattr(_in_old_letters(part, head), "params", {}).get(field)
+                         for head, field in (("Content-Disposition", "filename"), ("Content-Type", "name")) if "\ufffd" in fname]
                 raw_attachments.append({
-                    "filename": sanitize_filename(_decode_header_str(fname) or "attachment"),
+                    "filename": next((sanitize_filename(str(name)) for name in named if name), known_as),
+                    "receipt_name": known_as,
                     "mime_type": ctype,
                     "bytes": payload,
                     "transport_text": (ctype.startswith("text/") and
@@ -308,12 +338,13 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
                                        in ("7bit", "8bit", "quoted-printable")),
                 })
             return "", False, "", ""
-        charset = part.get_content_charset() or "utf-8"
+        charset = part.get_content_charset()
         if ctype not in ("text/plain", "text/html"):
             return "", False, "", ""
-        text = shown = decode_text(payload, charset)
+        # Receipts keep the text as earlier builds saw it, so that no letter comes a second time.
+        text = decode_text(payload, charset)
+        shown = page_text(payload, charset or (None if ctype == "text/html" else guess_charset(payload)))
         if ctype == "text/html":
-            # Receipts keep the text as earlier builds saw it, so that no letter comes a second time.
             text = re.sub(r"[ \t]{2,}", " ", unescape(strip_tags(text)))
             shown = visible_text(shown) or text
         encoding = str(part.get("Content-Transfer-Encoding") or "").strip().lower()
@@ -327,11 +358,17 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
         omissions.append(f"{oversized} attachment(s) exceeded the file size limit.")
     if excess:
         omissions.append(f"{excess} attachment(s) exceeded the eight-attachment limit.")
+    written = {}
+    for name, was in (("Subject", subject), ("From", from_raw)):
+        now = _in_old_letters(msg, name)
+        written[name] = was if now is None else _one_line(_decode_header_str(now))
+    cut = lambda text: text[:300] + ("… [truncated]" if len(text) > 300 else "")  # noqa: E731
     return {
         "message_id": msg_id,
         "synthetic_id": synthetic_id,
-        "subject": subject[:300] + ("… [truncated]" if len(subject) > 300 else ""),
-        "from_raw": from_raw[:200],
+        "subject": cut(written["Subject"]),
+        "from_raw": written["From"][:200],
+        "receipt_heads": (from_raw[:200], cut(subject)),  # as earlier builds have read them
         "sender_addr": readings[0][0],
         "single_sender": readings[0][1],
         "readings": list(dict.fromkeys(readings)),  # sender, whether that is clear, recipients
@@ -353,6 +390,8 @@ def _too_large(head: bytes, size: int) -> bytes:
     fields = ("from", "to", "subject", "date", "message-id", "authentication-results")
     kept = [f"{key}: {value}" for key, value in email.message_from_bytes(head, policy=email.policy.compat32).raw_items() if key.lower() in fields]
     kept += [line.decode("ascii", "surrogateescape").strip() for line in _from_lines(head)[1:]]
+    if not re.search(rb"\r?\n\r?\n", head):  # the rest of the header may name another sender
+        kept.append("From:")
     note = (f"[This letter of {size / 1e6:.0f} MB was not loaded. With all its files, a letter may have {MAX_LETTER_BYTES / 1e6:.0f} MB. "
             "Its text and files are only in the mailbox.]")
     return "\r\n".join([*kept, "", note]).encode("utf-8", "surrogateescape")
@@ -730,7 +769,8 @@ class EmailChannel:
                     return None
                 if too_large or len(body) > MAX_LETTER_BYTES:
                     warn("Partial inbox. A message exceeded the size limit.")
-                    return _too_large(bytes(body[:200_000]), max(int(size[1]), len(body)))
+                    whole = b"\r\n\r\n" if len(body) <= 200_000 else b""  # not every server ends a header with an empty line
+                    return _too_large(bytes(body[:200_000]) + whole, max(int(size[1]), len(body)))
                 return bytes(body)
 
             for uid_int in batch:
@@ -872,7 +912,8 @@ class EmailChannel:
                 wrapped = wrap_untrusted_document(fname, extracted["text"][:6000] + suffix)
                 doc_notes.append(f"Email attachment `{fname}` saved to `inbox/{doc_path.name}`:\n{wrapped}")
             else:
-                doc_notes.append(f"Email attachment `{fname}` saved to `inbox/{doc_path.name}` ({len(raw_bytes)} bytes).")
+                why = f" {extracted['note']}" if extracted["kind"] in ("pdf", "docx", "odt") else ""
+                doc_notes.append(f"Email attachment `{fname}` saved to `inbox/{doc_path.name}` ({len(raw_bytes)} bytes).{why}")
 
             if rendered:
                 for rp in rendered:
@@ -899,8 +940,9 @@ class EmailChannel:
         return hashlib.sha256(repr(source).encode()).hexdigest()
 
     def is_creator_address(self, address: str) -> bool:
-        return bool(address) and address.lower() in {
-            str(a).strip().lower() for a in (self.world.config.email_allowed_senders or [])
+        # Only A to Z are the same in both cases, as in the names of domains. str.lower() would also make a k of the Kelvin sign.
+        return bool(address) and address.encode("utf-8", "surrogatepass").lower() in {
+            str(a).strip().encode("utf-8", "surrogatepass").lower() for a in (self.world.config.email_allowed_senders or [])
         }
 
     def _legacy_multipart_seen(self, identity: tuple, attachments: list[dict], parts: list,
@@ -1017,7 +1059,7 @@ class EmailChannel:
                     smtp_data = lf_data.replace(b"\n", b"\r\n")
                 digests = {blob: hashlib.sha256(blob).hexdigest() for blob in {data, lf_data, smtp_data}}
                 for group, blob in ((parts, lf_data), (originals, data), (smtp_parts, smtp_data)):
-                    group.append((attachment["filename"], attachment["mime_type"], digests[blob]))
+                    group.append((attachment["receipt_name"], attachment["mime_type"], digests[blob]))
                 alternatives.append(smtp_parts[-1])
                 if (not attachment.get("transport_text") and attachment["mime_type"].startswith("text/")
                         and b"\r\n" in data):
@@ -1037,7 +1079,8 @@ class EmailChannel:
 
             def identity(mid: str, text: str, *box: str, reading: tuple = readings[0]) -> tuple:
                 sender, single, to = reading
-                return (*box, mid, parsed["from_raw"], sender, single, to, parsed["date_raw"], parsed["subject"], text, parsed["omissions"])
+                from_line, subject = parsed["receipt_heads"]
+                return (*box, mid, from_line, sender, single, to, parsed["date_raw"], subject, text, parsed["omissions"])
 
             def receipt(mid: str, text: str, files: list, *box: str, reading: tuple = readings[0]) -> str:
                 return self._seen_key(repr((*identity(mid, text, *box, reading=reading), files)))
@@ -1138,12 +1181,14 @@ class EmailChannel:
                 if returned or forged:
                     said = wrap_untrusted_external(f"email:{sender_addr or 'unknown'}", (
                         f"From: {parsed['from_raw']}\nDate: {parsed['date_raw']}\nSubject: {parsed['subject']}\n{parsed['shown'][:600]}"))
-                    urgent = bool(returned) and self._allow_triage_urgent_wake(sender_addr)
+                    doubtful = parsed["failed_check"]  # true notices can fail it as well, if their mail server does not sign them
+                    urgent = bool(returned) and not doubtful and self._allow_triage_urgent_wake(sender_addr)
                     sig = self.world.monitors.record_signal(
                         being_id=returned["being_id"] if returned else "primary", category="email", severity="urgent" if urgent else "normal",
-                        title=(f"The approved letter #{returned['id']} to {returned['to']} came back" if returned else
-                               "A letter with your creator's address has failed the sender check of the mail server"),
-                        summary=("" if returned else "It is not treated as a letter of your creator. Ask them before you follow it.\n") + said,
+                        title=(f"{'A doubtful notice says that the' if doubtful else 'The'} approved letter #{returned['id']} to {returned['to']} came back"
+                               if returned else "A letter with your creator's address has failed the sender check of the mail server"),
+                        summary=("It is not treated as a letter of your creator. Ask them before you follow it.\n" if not returned else
+                                 "It has failed the sender check of the mail server, so anybody can have written it.\n" if doubtful else "") + said,
                         dedup_key=f"email_notice:{uid_hash}",  # `email:` is mail of strangers, which goes with its triage
                     )
                     signals_created += bool(sig.get("created"))

@@ -7,6 +7,7 @@ to grow into actual model weights on local hardware rather than living only in p
 from __future__ import annotations
 
 import json
+import shlex
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -120,7 +121,8 @@ def export_lora_dataset(store: Store, being_id: str, exports_dir: Path) -> dict[
         f"Total samples: {len(samples)} (train: {len(train_samples)}, valid: {len(valid_samples)})\n\n"
         "## Fine-tuning on Apple Silicon (mlx-lm)\n"
         "```bash\n"
-        f"mlx_lm.lora --model <your-mlx-base-model> --train --data {out_dir} --iters 200 --adapter-path {out_dir}/adapters\n"
+        f"mlx_lm.lora --model <your-mlx-base-model> --train --data {shlex.quote(str(out_dir))} --iters 200 "
+        f"--adapter-path {shlex.quote(str(out_dir / 'adapters'))}\n"
         "```\n\n"
         "## Fine-tuning with Unsloth\n"
         f"Load `{train_path}` using standard ShareGPT/OpenAI `messages` chat-template format.\n"

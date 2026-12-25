@@ -99,7 +99,7 @@ class OutputBuffer:
         clean_label = re.sub(r"<(?=[\s/]*untrusted_)", "&lt;", str(label or tool_name).strip()[:200])
         ep_id = None if not episode_id or int(episode_id) <= 0 else int(episode_id)
         with self.store.tx() as c:
-            # Her own notes and files are read again and again, and nothing deletes their copies.
+            # Her own notes and files are read again and again.
             same = c.execute(
                 "SELECT id FROM tool_outputs WHERE being_id = ? AND tool_name = ? AND label = ? AND char_count = ? AND content = ? "
                 "ORDER BY id DESC LIMIT 1", (being_id, tool_name, clean_label, len(content), content),
@@ -173,7 +173,7 @@ class OutputBuffer:
         }
 
     def prune_web_outputs(self, *, ttl_days: int = 14, now_dt: datetime | None = None) -> dict[str, int]:
-        """Delete aged offloaded web_search/read_page rows whose episodes are done & consolidated.
+        """Delete aged offloaded web_search/read_page rows whose episodes are done & consolidated, and copies of her own notes and files.
 
         Protects running, failed, unconsolidated, and orphaned-episode outputs.
         Relies on `tool_outputs_ad` AFTER DELETE trigger to keep `tool_outputs_fts` synchronized.
@@ -195,7 +195,7 @@ class OutputBuffer:
             stats = c.execute(
                 "SELECT COUNT(*) AS cnt, COALESCE(SUM(o.char_count), 0) AS bytes "
                 "FROM tool_outputs o LEFT JOIN episodes e ON e.id = o.episode_id "
-                "WHERE o.tool_name IN ('web_search', 'read_page') AND o.created_at < ? "
+                "WHERE o.tool_name IN ('web_search', 'read_page', 'read_note', 'list_notes', 'room_file') AND o.created_at < ? "
                 "AND (o.episode_id IS NULL OR (e.status = 'done' AND e.consolidated = 1))",
                 (cutoff,),
             ).fetchone()
@@ -205,7 +205,7 @@ class OutputBuffer:
                 c.execute(
                     "DELETE FROM tool_outputs WHERE id IN ("
                     "  SELECT o.id FROM tool_outputs o LEFT JOIN episodes e ON e.id = o.episode_id "
-                    "  WHERE o.tool_name IN ('web_search', 'read_page') AND o.created_at < ? "
+                    "  WHERE o.tool_name IN ('web_search', 'read_page', 'read_note', 'list_notes', 'room_file') AND o.created_at < ? "
                     "  AND (o.episode_id IS NULL OR (e.status = 'done' AND e.consolidated = 1))"
                     ")",
                     (cutoff,),

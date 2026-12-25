@@ -287,6 +287,15 @@ a:hover { text-decoration: underline; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.being-item-sub .unread { color: var(--accent); font-family: var(--font-sans); }
+:is(.tab, .icon-pill).unread::after {  /* a letter that he has not seen */
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--accent);
+}
 
 .status-pill {
   font-size: 10.5px;
@@ -380,9 +389,10 @@ a:hover { text-decoration: underline; }
 
 .topbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
+  gap: 8px 14px;
   padding: 12px 24px;
   background: var(--surface-glass);
   backdrop-filter: blur(16px);
@@ -399,6 +409,8 @@ a:hover { text-decoration: underline; }
   gap: 10px;
   min-width: 0;
 }
+.topbar-left { flex: 1 1 240px; }  /* a longer state of hers is cut, and does not push the buttons away */
+.topbar-right { flex-wrap: wrap; }
 
 .being-identity {
   display: flex;
@@ -463,6 +475,7 @@ a:hover { text-decoration: underline; }
   background: var(--ok);
 }
 .chip-label { color: var(--muted); }
+.model-chip { max-width: 100%; }
 .model-chip strong {
   font-family: var(--font-mono);
   font-size: 12px;
@@ -840,6 +853,7 @@ a:hover { text-decoration: underline; }
   border-bottom: 1px solid var(--border);
   background: var(--surface);
 }
+.copy-box { position: fixed; top: 0; opacity: 0; font-size: 16px; }  /* a smaller one makes an iPhone zoom in */
 .md-code-pre {
   margin: 0;
   padding: 12px 14px;
@@ -1429,6 +1443,7 @@ input:focus, select:focus, .settings-group textarea:focus {
   border: 1px solid var(--border);
   object-fit: cover;
 }
+.card img { max-width: 100%; margin-top: 6px; border-radius: 10px; }
 .attach-preview { display: flex; flex-wrap: wrap; gap: 6px; }
 .attach-chip {
   display: inline-flex;
@@ -1490,6 +1505,8 @@ details summary {
 
 .mobile-only { display: none; }
 
+@media (pointer: coarse) { .composer-hint { display: none; } }
+
 @media (max-width: 900px) {
   .app-shell { grid-template-columns: 1fr; }
   .sidebar {
@@ -1503,8 +1520,7 @@ details summary {
   }
   .sidebar.open { transform: translateX(0); }
   .mobile-only { display: inline-flex; }
-  .topbar { padding: 10px 14px; flex-wrap: wrap; height: auto; gap: 8px; }
-  .topbar-right { flex-wrap: wrap; }
+  .topbar { padding: 10px 14px; gap: 8px; }
   .nav-strip { padding: 6px 14px; overflow-x: auto; }
   .tabs { flex-wrap: nowrap; }
   .tab { white-space: nowrap; }

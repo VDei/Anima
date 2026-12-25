@@ -14,11 +14,13 @@ Security guarantees:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import re
 import signal
+import sqlite3
 import subprocess
 import threading
 import time
@@ -84,6 +86,11 @@ def _ask(send: Callable[[str, dict[str, Any]], dict[str, Any]], method: str, par
         seen.add(str(cursor))
         page = send(method, {**params, "cursor": cursor})  # a failure is reported: half a list would be saved as the whole
     return {**answer, "tools": list(tools.values())}
+
+
+def _unsure(method: str) -> str:
+    """Said about a request that has gone out, but whose answer is lost. She must not simply repeat it."""
+    return " The call may have been carried out." if method == "tools/call" else ""
 
 
 def _format_mcp_result(result: dict[str, Any]) -> str:
@@ -163,11 +170,12 @@ class MCPManager:
         return out
 
     def list_servers(self, *, enabled_only: bool = False) -> list[dict[str, Any]]:
+        """All servers, but only the names of their tools: the page asks for this list at every event in the home."""
         if enabled_only:
             rows = self.store.query("SELECT * FROM mcp_servers WHERE enabled = 1 ORDER BY name ASC")
         else:
             rows = self.store.query("SELECT * FROM mcp_servers ORDER BY name ASC")
-        return [self._decode_row(r) for r in rows]
+        return [{**s, "tools_cache": [{"name": tool.get("name")} for tool in s["tools_cache"]]} for s in map(self._decode_row, rows)]
 
     def get_server(self, ref: str | int) -> dict[str, Any] | None:
         s = str(ref or "").strip()
@@ -388,6 +396,7 @@ class MCPManager:
         )
         results: list[dict[str, Any]] = []
         err_holder: list[BaseException] = []
+        unsure = ""
         log_head: list[str] = []  # Node names the reason first, Python last
         log_tail: deque[str] = deque(maxlen=2)
 
@@ -406,11 +415,12 @@ class MCPManager:
                 seq = 0
 
                 def send_rpc(method: str, params: dict[str, Any]) -> dict[str, Any]:
-                    nonlocal seq
+                    nonlocal seq, unsure
                     seq += 1
                     req_id = seq
                     proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}, ensure_ascii=False) + "\n")
                     proc.stdin.flush()
+                    unsure = _unsure(method)
                     while True:  # log lines, notes and requests of the server come in between; the time limit ends it
                         line = proc.stdout.readline(MAX_MCP_RESPONSE_BYTES + 1)
                         if not line:
@@ -470,12 +480,12 @@ class MCPManager:
                     pass
         if timed_out:
             raise TimeoutError(
-                f"MCP stdio server '{srv['name']}' gave no answer within {timeout:.0f}s. The call may have been carried out.")
+                f"MCP stdio server '{srv['name']}' gave no answer within {timeout:.0f}s.{unsure}")
         if err_holder:
             if isinstance(err_holder[0], (ConnectionError, BrokenPipeError)):
                 said = self._redact("".join([*log_head, *log_tail]).strip(), secrets)  # before it is cut
                 said = said if len(said) <= 800 else f"{said[:400]} … {said[-400:]}"
-                raise RuntimeError(f"MCP stdio server '{srv['name']}' exited early. {said}".strip())
+                raise RuntimeError(f"MCP stdio server '{srv['name']}' exited early.{unsure} {said}".strip())
             raise err_holder[0]
         return results, secrets
 
@@ -590,10 +600,15 @@ class MCPManager:
                         exc.close()
                     except Exception:
                         pass
-                raise RuntimeError(f"MCP HTTP {exc.code}: {detail or exc.reason}") from exc
+                unsure = _unsure(method) if exc.code == 408 or exc.code >= 500 else ""
+                raise RuntimeError(f"MCP HTTP {exc.code}:{unsure} {detail or exc.reason}") from exc
+            except Exception as exc:
+                if not _unsure(method) or isinstance(exc, urllib.error.URLError):  # this one has not been sent
+                    raise
+                raise RuntimeError(f"{str(exc).rstrip('.')}.{_unsure(method)}") from exc
 
             if not isinstance(msg, dict) or (msg.get("id") != req_id and msg.get("error") is None):
-                raise RuntimeError(f"MCP HTTP server gave no answer to {method}.")
+                raise RuntimeError(f"MCP HTTP server gave no answer to {method}.{_unsure(method)}")
             if msg.get("error") is not None:
                 e = msg["error"]
                 emsg = e.get("message") if isinstance(e, dict) else str(e)
@@ -710,8 +725,16 @@ class MCPManager:
                 timeout=timeout,
             )
             secrets.extend(run_secrets)
+            error = ""
         except Exception as exc:
-            said = wrap_untrusted_external(f"mcp:{srv['name']}:error", self._redact(str(exc), secrets)[:1000])
+            error = self._redact(str(exc) or type(exc).__name__, secrets)[:1000]
+        # The creator sees which servers do not work. One that refuses this call and says so works.
+        trouble = "" if error.startswith("MCP error (tools/call)") else error
+        if trouble != srv["last_error"]:
+            with contextlib.suppress(sqlite3.Error, UnicodeError):  # the call may have been carried out, so she must learn its result
+                self._note(srv, None, trouble)
+        if error:
+            said = wrap_untrusted_external(f"mcp:{srv['name']}:error", error)
             return f"MCP tool '{srv['name']}.{clean_tool}' error: {said}"
         raw_text = _format_mcp_result(res_list[0] if res_list else {})
         redacted = self._redact(raw_text[:MAX_MCP_RESULT_CHARS + 5000], secrets)[:MAX_MCP_RESULT_CHARS]  # no key is cut in half

@@ -21,7 +21,12 @@ from ..store import Store, utc_now
 def cut_short(text: str, limit: int) -> str:
     """A text that is too long ends after a word and with a mark, so that nobody takes it for the whole."""
     text = text.strip()
-    return text if len(text) <= limit else shorten(text, limit, placeholder=" …")
+    if len(text) <= limit:
+        return text
+    short = shorten(text, limit, placeholder=" …")
+    if short.endswith("…") and len(short) < limit // 2:  # it drops a word that does not fit, and in Chinese the whole text is one
+        short = " ".join(text.split())[:limit - 2].rstrip() + " …"
+    return short
 
 
 def _parse_local_hour(iso_ts: str, tz: Any = None) -> int | None:

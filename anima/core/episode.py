@@ -45,7 +45,7 @@ VISUAL_OBSERVATION = "(Visual observation attached from your tool call.)"
 
 ANSWERED_TRIGGERS = ("creator", "birth", "briefing", "urgent_signal")  # wakings in which the creator expects to hear from her
 INBOX_HEADER = "(Home) New message(s) arrived while you are awake:"
-_CUT_OFF = frozenset({"length", "max_tokens", "max_output_tokens", "incomplete"})  # why a reply ended, in the words of the services
+_CUT_OFF = frozenset({"length", "max_tokens", "max_output_tokens", "incomplete", "model_context_window_exceeded"})  # why a reply ended, in the words of the services
 LETTER_OFFER = (
     "(Home) Your previous text was recorded as private inner thought. "
     "If you want to speak to your creator, call `message_creator`. "
@@ -488,6 +488,15 @@ def _who_is_away(
     return "" if all(answers) else "some" if any(answers) else "all"
 
 
+def _without_self(system: str) -> str:
+    """The system prompt without what she has written herself, for a model that refuses every request with it."""
+    head, marker, own = system.partition("\n\n---\n# Your Self (")
+    own, title, others = own.partition("\n\n## Other Beings in This Home\n")
+    name = "\n".join(own.split("\n")[:2])
+    return (f"{head}{marker}{name}\n- (Home) The model refuses every request with your own texts about yourself, your positions and your mental models. "
+            f"So you do not see them now. Tell your creator about it, if you have not done so.{title}{others}")
+
+
 def _goes_on_later(store: Store, episode_id: int, resume: dict[str, Any], exc: Exception, *, away: str) -> bool:
     """True if a conversation that broke down should be resumed after a rest.
 
@@ -712,7 +721,7 @@ def run_episode(
             release_note_parts.append(rn_being)
         if rn_all == str(store.kv_get(rn_seen_key, "") or ""):
             rn_all = ""
-        if rn_all:
+        if rn_all and trigger != "birth":
             release_note_parts.append(rn_all)
         release_note = "\n".join(release_note_parts)
         resume = {"trigger": trigger, "voice": creator_sent_voice, "note": rn_being, "global_note": rn_all, "at": now}
@@ -861,6 +870,9 @@ def run_episode(
             "SELECT 1 FROM messages WHERE read_episode_id = ? UNION ALL "
             "SELECT 1 FROM life_signals WHERE episode_id = ? AND consumed_at IS NULL LIMIT 1", (episode_id, episode_id)))
 
+    def shown_self(system: str) -> str:
+        return _without_self(system) if resume.get("without_self") else system
+
     def turned_down_before() -> bool:
         """The same request has been turned down ten minutes ago."""
         if steps:
@@ -894,7 +906,13 @@ def run_episode(
         lighter = _lighter(store, config, being_id, episode_id, messages)
         if lighter is not None and (taken := attempt(lighter)):
             return taken
-        away = "all" if exc.status == 429 else _who_is_away(store, router, candidates, system, available_tools(config), exc)
+        away = "all" if exc.status == 429 else _who_is_away(store, router, candidates, shown_self(system), available_tools(config), exc)
+        if away == "all" and exc.status in (400, 403, 422) and not resume.get("without_self"):
+            away = _who_is_away(store, router, candidates, _without_self(system), available_tools(config), exc)
+            if away != "all":  # it objects to a text of her own, which stands in every prompt
+                resume["without_self"] = True  # for this whole waking
+                if taken := attempt(messages):
+                    return taken
         if away == "all" or not steps and compose is None:  # a prompt from before a restart is written anew after ten minutes
             raise refusal
         if steps:
@@ -904,7 +922,9 @@ def run_episode(
                 (episode_id,))
         else:
             fresh, signals = unread, [s for s in pending_signals if s["id"] in included_signal_ids]
-            since = min((entry["created_at"] for entry in [*fresh, *signals]), default=None)
+            since = store.query_one(  # a letter or a reminder can have waited before, for a pause or for this waking
+                "SELECT MIN(started_at) AS at FROM episodes WHERE being_id = ? AND id > "
+                "(SELECT COALESCE(MAX(id), 0) FROM episodes WHERE being_id = ? AND status = 'done')", (being_id, being_id))["at"]
         if away == "some" and datetime.now(timezone.utc) - datetime.fromisoformat((since or utc_now()).replace("Z", "+00:00")) < timedelta(hours=2):
             raise refusal  # the other model may take it as it is
 
@@ -943,10 +963,13 @@ def run_episode(
             if taken := attempt(version(group)):
                 return next(filter(None, (attempt(version([one])) for one in group)), None) or taken if size > 1 else taken
         if len(everything) > size and (taken := attempt(version(everything))):
-            for one in everything[:6]:  # it objects to several of them: show at least the letters that it takes
-                fewer = [other for other in everything if other != one]
+            shown = [everything[i:i + size] for i in range(0, len(everything), size)]
+            for part in shown:  # it objects to several of them: show her again all that it takes
+                fewer = [other for other in everything if other not in part]
                 if better := attempt(version(fewer)):
                     taken, everything = better, fewer
+                elif len(part) > 1:
+                    shown += [[one] for one in part]
             return taken
         if not steps:  # or it is in what she remembers
             resume["without_habits"] = True  # for this whole waking
@@ -1064,7 +1087,7 @@ def run_episode(
                     wake = turns[0]["text"] + "\n\n## Creator Rhythm & Preferences\n" + habit_hint
                     turns = [dict(turns[0], text=wake), *turns[1:]]
                 return router.complete_with_failover(
-                    candidates, system=system, messages=turns, tools=available_tools(config), **({"max_tokens": max_tokens} if max_tokens else {}),
+                    candidates, system=shown_self(system), messages=turns, tools=available_tools(config), **({"max_tokens": max_tokens} if max_tokens else {}),
                 )
 
             try:
@@ -1088,14 +1111,16 @@ def run_episode(
                     if not exc.refused:
                         raise
                     break  # the server does not allow that many
-            silent_key = f"silent:{being_id}"
-            if not reply.tool_calls and not reply.text.strip() and shown_now():
-                # What she was shown counts as read with this reply. So it goes back into the queue, but not for ever.
+            silent_key, unanswered = f"silent:{being_id}", ""
+            if not reply.tool_calls and not reply.text.strip() and (shown_now() or trigger in ANSWERED_TRIGGERS and not ctx.messaged_creator):
                 unanswered = (f"No answer: {used_model} returned nothing, also when asked again"
                               + (" (it used up its tokens with thinking)." if _was_cut(reply) else "."))
-                if not steps and store.kv_get(silent_key, 0) < 2:
-                    store.kv_set(silent_key, store.kv_get(silent_key, 0) + 1)
-                    raise ProviderError(unanswered, retryable=True)
+                if not steps and shown_now():
+                    # What she was shown counts as read with this reply. So it goes back into the queue, but not for ever.
+                    before = store.kv_get(silent_key, 0)
+                    store.kv_set(silent_key, (before + 1) % 3)  # the next letter has its own attempts
+                    if before < 2:
+                        raise ProviderError(unanswered, retryable=True)
             elif not steps and store.kv_get(silent_key, 0):
                 store.kv_set(silent_key, 0)
             if used_model != preferred and on_event:
@@ -1316,7 +1341,7 @@ def run_episode(
     except Exception as exc:
         # She must not stay marked awake. If saving that fails too, World.wake_being takes over,
         # and also if the conversation is to be resumed after the rest that it gives her.
-        away = _who_is_away(store, router, candidates, system_prompt, available_tools(config), exc) if steps else ""
+        away = _who_is_away(store, router, candidates, shown_self(system_prompt), available_tools(config), exc) if steps else ""
         goes_on = _goes_on_later(store, episode_id, resume, exc, away=away)
         if goes_on and not isinstance(exc, ProviderError):
             raise

@@ -115,6 +115,7 @@ class World:
         self.mcp = MCPManager(self.store, config)
         self.mcp.on_change = lambda: self.publish("home_status", {})
         self.monitors = MonitorEngine(self)
+        self.computer.tell = self.monitors.record_signal
         self.connectors.on_calendar_read = self.monitors.reconcile_calendar_read
         from ..channels.email_channel import EmailChannel
         from ..channels.federation import FederationHub
@@ -133,6 +134,7 @@ class World:
         self._sub_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._clock = time.time(), time.monotonic()  # at the end of the last heartbeat
+        self._opened = self._clock[1]
         self._network_from = 0.0  # monotonic time from which the network is probably there, see _look_at_the_clock()
         self._backup_from = 0.0  # monotonic time of the next attempt after a daily backup that failed
         self._bg_thread: threading.Thread | None = None
@@ -255,8 +257,12 @@ class World:
         return item
 
     def names_of(self, being_ids: list[str]) -> str:
-        """The residents who have access to the computer. An empty ID stands for all of them."""
-        return ", ".join((self.get_being(one) or {}).get("name", one) if one else "all residents" for one in being_ids)
+        """The residents who have access to the computer, with the ID if a name is not enough. An empty ID stands for all of them."""
+        def called(one: str) -> str:
+            name = (self.get_being(one) or {}).get("name", one)
+            return name if name == one or (resolve_being(self.store, name) or {}).get("id") == one else f"{name} ({one})"
+
+        return ", ".join(called(one) if one else "all residents" for one in being_ids)
 
     def is_paused(self) -> bool:
         return bool(self.store.kv_get("paused", False))
@@ -338,6 +344,7 @@ class World:
         email_seen_keys: tuple[str, ...] = (),
         delivery_current: Callable[[], bool] | None = None,
         pending_downloads: dict[Path, bytes] | None = None,
+        reply_later: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         # Eligibility belongs to the time of receipt, before a queued or
         # paused letter can reach the next heartbeat.
@@ -417,8 +424,23 @@ class World:
                 with self.store.tx():
                     check_command()
                     self.set_paused(cmd == "/pause")
-                reply = "Home paused. Everyone sleeps safely." if cmd == "/pause" else "Home resumed."
+                awake = ", ".join(b["name"] for b in self.list_beings() if b["status"] != "sleeping")
+                reply = ("Home resumed." if cmd == "/resume" else f"Home paused. {awake} will finish this waking first." if awake
+                         else "Home paused. Everyone sleeps safely.")
                 return {"ok": True, "command": cmd, "reply": reply}
+
+            if cmd == "/dream" and reply_later:  # the model can need minutes, and nothing else would come in from there meanwhile
+                with self.store.tx():
+                    check_command()
+
+                def dream() -> None:
+                    try:
+                        reply_later(self.handle_creator_input(text, being_id=bid, channel=channel)["reply"])
+                    except Exception as exc:
+                        log.exception("The result of /dream could not be told: %s", exc)
+
+                threading.Thread(target=dream, name="anima-dream", daemon=True).start()
+                return {"ok": True, "command": cmd}
 
             if cmd == "/dream":
                 try:
@@ -429,8 +451,8 @@ class World:
                     "ok": True,
                     "command": "/dream",
                     "dream": res,
-                    "reply": ("Nothing was consolidated: the model's answer was not a readable dream."
-                              if res.get("skipped") in ("unreadable_reply", "empty_reply")
+                    "reply": (f"Nothing was consolidated: {being['name']} is awake or dreaming already." if res.get("skipped") == "busy"
+                              else "Nothing was consolidated: the model's answer was not a readable dream." if res.get("skipped")
                               else f"Consolidated {res['consolidated']} episodes into {len(res['insights'])} insights."),
                 }
 
@@ -440,6 +462,8 @@ class World:
                     f"- {b['name']} (`{b['id']}`): {b['status']} | model `{b['model']}` | mood: {b['state'].get('mood', '-')}"
                     for b in beings
                 ]
+                if self.is_paused():
+                    lines.insert(0, "The home is paused. Letters wait until /resume.")
                 return {"ok": True, "command": "/status", "reply": "\n".join(lines)}
 
             if cmd == "/voice":
@@ -529,23 +553,21 @@ class World:
                             return {"ok": False, "command": cmd, "reply": "This request is no longer waiting. Look at what is asked now."}
                         if allow and announced and not asked:
                             self.store.kv_set("telegram_last_cu_req", "")
-                            return {"ok": False, "command": cmd, "reply": "Nobody is waiting for Computer Use any more. "
-                                                                          "Send the command again to give it to all residents."}
+                            return {"ok": False, "command": cmd, "asks_again": True,
+                                    "reply": "Nobody is waiting for Computer Use any more. Send the command again to give it to all residents."}
                     try:
                         if allow:
-                            grant = self.computer.grant_access(arg or 30, granted_by=channel)
+                            grant = self.computer.grant_access(arg or 30, granted_by=channel, shown=asked)
                             reply = (f"Computer Use granted for {grant['minutes']} minutes to {self.names_of([grant['granted_to']])} "
                                      f"(until {grant['until'][:16]} UTC).")
                         elif cmd == "/deny_computer":
-                            denied = self.computer.deny_access()
+                            denied = self.computer.deny_access(shown=asked)
                             reply = (f"Computer Use denied to {self.names_of([denied['being_id']])}." if denied else "Nobody is asking for Computer Use.")
                         else:
                             had = self.computer.revoke_access()
                             reply = "Computer Use access revoked." if had in ([], [""]) else f"Computer Use access revoked: {self.names_of(had)}."
                     except ValueError as exc:
                         return {"ok": False, "command": cmd, "reply": str(exc)}
-                    if claim_telegram_command:
-                        self.store.kv_set("telegram_last_cu_req", "")
                 state = self.computer.status()
                 if cmd == "/deny_computer" and state["active"] and state["mode"] == "ask":
                     reply += f" {self.names_of(state['granted_to'] or [''])} may go on until {state['granted_until'][:16]} UTC, /revoke_computer ends it."
@@ -599,7 +621,8 @@ class World:
                 if not mons:
                     return {"ok": True, "command": "/monitors", "reply": "No background monitors configured."}
                 lines = [f"- #{m['id']} [{m['kind']}] {m['name']} ({'on' if m['enabled'] else 'off'}, every {m['interval_minutes']}m)"
-                         + (f" - last look incomplete: {m['problem']}" if m["problem"] else "") for m in mons]
+                         + (f" - down: {m['last_state'].get('error') or 'not as expected'}" if m["enabled"] and m["last_state"].get("down")
+                            else f" - last look incomplete: {m['problem']}" if m["problem"] else "") for m in mons]
                 return {"ok": True, "command": "/monitors", "reply": "Monitors:\n" + "\n".join(lines)}
 
             if cmd == "/tasks":
@@ -1015,12 +1038,13 @@ class World:
 
     # ---- Queries for UI / CLI ----
 
-    def conversation(self, being_id: str, limit: int = 80) -> list[dict[str, Any]]:
+    def conversation(self, being_id: str, limit: int = 80, *, before: int = 2**63 - 1) -> list[dict[str, Any]]:
+        """The newest letters between a resident and the creator, or the newest of those that came before one of them."""
         rows = self.store.query(
-            "SELECT * FROM messages WHERE "
+            "SELECT * FROM messages WHERE id < ? AND "
             "((sender_type = 'creator' AND recipient_id = ?) OR (sender_id = ? AND recipient_type = 'creator')) "
             "ORDER BY id DESC LIMIT ?",
-            (being_id, being_id, limit),
+            (before, being_id, being_id, limit),
         )
         rows.reverse()
         for r in rows:
@@ -1044,20 +1068,21 @@ class World:
             r["attachments"] = parsed
         return rows
 
+    def note_versions(self, being_id: str, note_id: int) -> list[dict[str, Any]]:
+        """The newest earlier versions of a note. All of them together would be megabytes at every refresh of the page."""
+        return self.store.query("SELECT content, saved_at FROM note_versions WHERE being_id = ? AND note_id = ? ORDER BY id DESC LIMIT 10",
+                                (being_id, note_id))
+
     def being_overview(self, being_id: str) -> dict[str, Any]:
         being = self.get_being(being_id)
         if not being:
             raise ValueError(f"Being not found: {being_id}")
         bid = being["id"]
         notes = self.store.query(
-            "SELECT id, title, content, created_at, updated_at, episode_id FROM notes WHERE being_id = ? ORDER BY updated_at DESC",
+            "SELECT id, title, content, created_at, updated_at, episode_id, "
+            "(SELECT MIN(COUNT(*), 10) FROM note_versions WHERE note_id = notes.id) AS versions FROM notes WHERE being_id = ? ORDER BY updated_at DESC",
             (bid,),
         )
-        for n in notes:
-            n["versions"] = self.store.query(
-                "SELECT id, content, saved_at, episode_id FROM note_versions WHERE note_id = ? ORDER BY id DESC LIMIT 10",
-                (n["id"],),
-            )
         positions = self.store.query(
             "SELECT * FROM positions WHERE being_id = ? ORDER BY updated_at DESC",
             (bid,),
@@ -1074,16 +1099,15 @@ class World:
         )
         for ep in episodes:
             try:
-                ep["messages"] = json.loads(ep["messages"] or "[]")
-                for turn in ep["messages"]:
-                    turn.pop("images", None)  # megabytes that the journal does not show, at every refresh of the page
+                # Only what the journal shows. The rest would be megabytes at every refresh of the page.
+                ep["messages"] = [
+                    {"role": "tool", "tool_name": turn.get("tool_name"), "content": str(turn.get("content"))[:500]} if turn.get("role") == "tool"
+                    else {"role": "assistant", "thinking": turn.get("thinking"), "text": turn.get("text"),
+                          "tool_calls": [{"name": call.get("name"), "arguments": call.get("arguments")} for call in turn.get("tool_calls") or []]}
+                    for turn in json.loads(ep["messages"] or "[]") if turn.get("role") in ("assistant", "tool")
+                ]
             except Exception:
                 ep["messages"] = []
-        id_hist = self.store.query(
-            "SELECT id, episode_id, section, identity_snapshot, created_at FROM identity_history "
-            "WHERE being_id = ? ORDER BY id DESC LIMIT 20",
-            (bid,),
-        )
         room = BeingRoom(self.config.rooms_dir, bid)
         rels = self.store.query(
             "SELECT r.*, bf.name AS from_name, bt.name AS to_name FROM relationships r "
@@ -1094,12 +1118,15 @@ class World:
         return {
             "being": being,
             "messages": self.conversation(bid),
+            "first_letter": self.store.query_one(
+                "SELECT MIN(id) AS id FROM messages WHERE (sender_type = 'creator' AND recipient_id = ?) OR (sender_id = ? AND recipient_type = 'creator')",
+                (bid, bid),
+            )["id"],
             "notes": notes,
             "positions": positions,
             "mental_models": mental_models,
             "memories": memories,
             "episodes": episodes,
-            "identity_history": id_hist,
             "room_files": room.list_files(),
             "relationships": rels,
             "animals": self.animals.list_animals(),
@@ -1258,8 +1285,15 @@ class World:
         # Daily automatic backup
         if self.store.kv_get("last_backup_day") != today and time.monotonic() >= self._backup_from:
             try:
-                self.store.backup(self.config.backups_dir)
+                damaged = self.store.backup(self.config.backups_dir).name.endswith("-damaged.db")
                 self.store.kv_set("last_backup_day", today)
+                if damaged and not self.store.kv_get("database_damaged"):  # once, until a copy is sound again
+                    log.error("The database %s is damaged. `anima doctor` names the newest sound copy.", self.config.db_path)
+                    self.monitors.record_signal(
+                        being_id="primary", category="metric_alert", severity="urgent", title="The database of this home is damaged",
+                        summary="The daily copy has found it. All letters and memories are in this database, and it does not get well by itself. "
+                                "Tell your creator to run `anima doctor` soon: it names the newest sound copy and says how to go back to it.")
+                self.store.kv_set("database_damaged", damaged)
             except Exception as exc:
                 self._backup_from = time.monotonic() + 3600  # each attempt fills a disk that is too small
                 log.warning("Daily backup failed: %s", exc)
@@ -1406,8 +1440,9 @@ class World:
                         self.store.kv_set(f"signal_retry:{row['id']}", {key: stamp and earlier(stamp) for key, stamp in retry.items()})
         self._clock = wall, ticks
         # Nobody sleeps longer than three days. So the clock was wrong when the home was closed, and has been set right since.
+        # Or it is wrong now: a computer whose clock battery is empty starts years ago, until it has asked a time server.
         too_late = (datetime.now(timezone.utc) + timedelta(hours=max(73, self.config.default_sleep_hours + 1))).isoformat(timespec="seconds")
-        if self.store.query_one("SELECT 1 FROM beings WHERE next_wake_at > ? LIMIT 1", (too_late,)):
+        if ticks - self._opened > 600 and self.store.query_one("SELECT 1 FROM beings WHERE next_wake_at > ? LIMIT 1", (too_late,)):
             with self.store.tx() as c:
                 c.execute("UPDATE beings SET next_wake_at = ? WHERE next_wake_at > ?", (utc_now(), too_late))
         return ticks >= self._network_from
@@ -1426,9 +1461,15 @@ class World:
                 self.step_once(wake=wait)
                 due = [] if wait or self.is_paused() else self._due()
                 if due and self._waker and self._waker.is_alive():
-                    # A letter or an urgent reminder must not wait until somebody else has finished her waking.
+                    # A letter or an urgent reminder must not wait until somebody else has finished her waking. But the daily
+                    # briefing comes to all at the same minute, and a local model answers them one after the other anyway.
                     for being_id in due:
-                        if self.store.query_one("SELECT 1 FROM beings WHERE id = ? AND status = 'sleeping' AND wake_requested_at IS NOT NULL", (being_id,)):
+                        if self.store.query_one(
+                            "SELECT 1 FROM beings WHERE id = ? AND status = 'sleeping' AND wake_requested_at IS NOT NULL", (being_id,),
+                        ) and (self._pending_trigger(being_id) not in ("briefing", "life_checkin") or self.store.query_one(
+                            "SELECT 1 FROM life_signals WHERE being_id = ? AND severity = 'urgent' AND consumed_at IS NULL "
+                            "AND category NOT IN ('briefing', 'life_checkin')", (being_id,),
+                        )):
                             self.wake_being_async(being_id, "pending")
                 elif due:
                     self._waker = threading.Thread(target=self._wake_due_aside, name="anima-waker", daemon=True)

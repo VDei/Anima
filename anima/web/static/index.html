@@ -91,11 +91,18 @@
       </header>
 
       <!-- Live Attention Banners (Computer Use & Approvals) -->
-      <div id="cu-banner" class="cu-banner" hidden>
+      <div id="cu-active" class="cu-banner" hidden>
+        <div id="cu-active-text" class="cu-banner-text"></div>
+        <div class="row">
+          <button type="button" class="btn small ghost" id="btn-cu-revoke" data-i18n="cu_revoke">Revoke</button>
+        </div>
+      </div>
+
+      <div id="cu-banner" class="cu-banner pending" hidden>
         <div id="cu-banner-text" class="cu-banner-text"></div>
         <div class="row">
           <button type="button" class="btn small primary" id="btn-cu-allow" data-i18n="cu_allow">Allow 30m</button>
-          <button type="button" class="btn small ghost" id="btn-cu-revoke" data-i18n="cu_revoke">Revoke</button>
+          <button type="button" class="btn small ghost" id="btn-cu-deny" data-i18n="cu_deny">Deny</button>
         </div>
       </div>
 
@@ -133,7 +140,7 @@
             <div id="slash-menu" class="slash-menu" hidden></div>
             <form id="chat-form" class="composer">
               <div id="attach-preview" class="attach-preview" hidden></div>
-              <textarea id="chat-input" rows="1" placeholder="Write a message… or type / for commands"></textarea>
+              <textarea id="chat-input" rows="1" autocomplete="off" placeholder="Write a message… or type / for commands"></textarea>
               <div class="composer-bar">
                 <div class="composer-tools">
                   <input type="file" id="chat-image-input" accept="image/jpeg,image/png,image/webp" hidden>
@@ -204,7 +211,7 @@
       <form id="custom-model-form" class="stack mt-md">
         <label class="field-label" for="custom-model-input" data-i18n="custom_model_label">Custom model spec (provider:model@effort)</label>
         <div class="row">
-          <input id="custom-model-input" type="text" placeholder="splash:auto · unsloth:auto · chatgpt:gpt-5.4@high">
+          <input id="custom-model-input" type="text" placeholder="splash:auto · unsloth:auto · chatgpt:gpt-6.2-sol@high">
           <button type="submit" class="btn primary" data-i18n="apply">Apply</button>
           <button type="button" class="btn ghost" id="btn-clear-role" data-i18n="clear" hidden>Clear</button>
         </div>
@@ -382,7 +389,11 @@
                   <input id="key-gemini" type="password" autocomplete="off" placeholder="AIza...">
                 </div>
                 <div>
-                  <label class="field-label" for="key-openrouter">OpenRouter / OpenAI</label>
+                  <label class="field-label" for="key-openai">OpenAI</label>
+                  <input id="key-openai" type="password" autocomplete="off" placeholder="sk-proj-...">
+                </div>
+                <div>
+                  <label class="field-label" for="key-openrouter">OpenRouter</label>
                   <input id="key-openrouter" type="password" autocomplete="off" placeholder="sk-or-...">
                 </div>
                 <div>

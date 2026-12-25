@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from typing import Any
@@ -126,6 +127,10 @@ def complete_anthropic(
                 name=str(block.get("name") or ""),
                 arguments=block.get("input") if isinstance(block.get("input"), dict) else {},
             ))
+
+    if tool_calls and data["content"][-1].get("type") == "tool_use" and data.get("stop_reason") in ("max_tokens", "model_context_window_exceeded"):
+        # The reply ends in the middle of this call: half a letter or half a command stands in it.
+        tool_calls[-1].arguments = {"_raw_invalid_json": json.dumps(tool_calls[-1].arguments, ensure_ascii=False)}
 
     u = data.get("usage") or {}
     return Reply(
