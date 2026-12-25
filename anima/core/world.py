@@ -449,7 +449,7 @@ class World:
             if cmd == "/briefing":
                 res = self.proactive.trigger_briefing(bid, wake_now=True, manual=True)
                 if wake_async and not self.is_paused():
-                    self.wake_being_async(bid, "pending")
+                    self.wake_being_async(bid, "pending", signal_id=res["signal"]["id"])
                 return {"ok": True, "command": "/briefing", "reply": f"Morning briefing triggered for {being['name']} ({res['day']})."}
 
             if cmd == "/monitors":

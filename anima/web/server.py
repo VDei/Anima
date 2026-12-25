@@ -654,11 +654,11 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                             self._send_json({"ok": False, "error": f"Failed to persist settings: {exc}"}, 500)
                             return
                         for pname in urls_to_clear:
-                            world.router._resolved_urls.pop(pname, None)
+                            world.router.clear_resolved_url(pname)
                 # The dialog posts only what was changed, but Save also means: look for the local servers again,
                 # and retry a listener that could not start.
                 for pname in ("splash", "unsloth"):
-                    world.router._resolved_urls.pop(pname, None)
+                    world.router.clear_resolved_url(pname)
                 world.follow_federation_settings(retry=True)
                 if changed:
                     if {"life_partner_mode", "morning_briefing_enabled", "life_checkin_enabled",

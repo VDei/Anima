@@ -1684,3 +1684,201 @@ def test_disabled_endpoint_cannot_wake_with_a_shared_federation_token(home, sour
     assert not home.get_being()["wake_requested_at"]
     hub.add_peer(**peer, enabled=True)
     assert hub.receive_inbox(letter, wake_async=False)["turn"] == 2
+
+
+@pytest.mark.parametrize("change", ["TRANSP:TRANSPARENT", "STATUS:CANCELLED", "unavailable"])
+def test_pending_briefing_tracks_partial_scan_and_explicit_calendar_changes(home, change):
+    from pathlib import Path
+    add_calendar(home, ("demo", "Design meeting", 10, 40))
+    home.proactive.trigger_briefing(manual=True)
+    file = Path(home.config.calendar_ics_paths[0])
+    if change == "unavailable":
+        file.unlink()
+    else:
+        file.write_text(file.read_text().replace("END:VEVENT", change + "\nEND:VEVENT"))
+        home.config.calendar_ics_paths.append(str(file.parent / "missing.ics"))
+    home.monitors.run_monitor_by_id(home.monitors.list_monitors()[0]["id"])
+    assert home.step_once()[0]["ok"]
+    first = prompt(home)
+    assert "Morning Briefing Context" in first
+    if change == "unavailable":
+        assert "Calendar unavailable" in first
+    else:
+        assert "Partial calendar" in first
+        assert ("Design meeting" in first) == ("TRANSPARENT" in change)
+        assert ("(free)" in first) == ("TRANSPARENT" in change)
+        assert "meeting_prep" not in first
+
+
+@pytest.mark.parametrize("paused", [True, False])
+def test_chat_briefing_reaches_first_wake_with_creator_letter_and_report_backlog(home, paused):
+    for i in range(14):
+        home.monitors.record_signal(being_id="primary", category="subagent_done", severity="urgent",
+                                    title=f"Report {i}", summary="R" * 1875)
+    home.handle_creator_input("Unread letter", skip_wake=True)
+    home.set_paused(paused)
+    with patch.object(home, "wake_being_async", side_effect=home.wake_being) as wake:
+        assert home.handle_creator_input("/briefing", channel="telegram", wake_async=True)["ok"]
+    if paused:
+        wake.assert_not_called()
+        home.set_paused(False)
+        assert home.step_once()[0]["ok"]
+    else:
+        wake.assert_called_once()
+    assert "Morning Briefing Context" in prompt(home) and "Unread letter" in prompt(home)
+    assert "trigger: creator" in prompt(home)
+    assert not home.store.query("SELECT id FROM life_signals WHERE consumed_at IS NULL AND category='briefing'")
+
+
+@pytest.mark.parametrize("value", ["false", "true", 1, None])
+def test_invalid_config_flag_never_enables_permissions_via_unrelated_save(home, value):
+    cfg = home.config
+    flags = ("life_partner_mode", "web_enabled", "morning_briefing_enabled", "life_checkin_enabled",
+             "connectors_enabled", "email_channel_enabled", "email_triage_enabled", "federation_enabled")
+    for flag in flags:
+        setattr(cfg, flag, False)
+    cfg.save()
+    original = json.loads(cfg.config_path.read_text())
+    for flag in flags:
+        malformed = json.dumps({**original, flag: value})
+        cfg.config_path.write_text(malformed)
+        cfg.refresh()
+        assert getattr(cfg, flag) is False
+        assert not cfg.mutate(lambda c: setattr(c, "tts_voice_mode", "always"))["ok"]
+        assert cfg.config_path.read_text() == malformed
+        with pytest.raises(ValueError, match=flag):
+            Config.load(cfg.home)
+    cfg.config_path.write_text(json.dumps({**original, "life_partner_mode": True}))
+    cfg.refresh()
+    assert cfg.life_partner_mode
+
+
+@pytest.mark.parametrize("change", ["cancel", "move", "exclude"])
+def test_partial_recurrence_exception_retires_original_alert(home, change):
+    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    start = now + timedelta(minutes=18)
+    date = start.strftime("%Y%m%dT%H%M%SZ")
+    home.config.connectors_enabled = True
+    file = home.config.home / "events.ics"
+    home.config.calendar_ics_paths = [str(file)]
+    block = ("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:team\nSUMMARY:Daily sync\n"
+             f"DTSTART:{date}\nDURATION:PT30M\nRRULE:FREQ=DAILY;COUNT=3\n")
+    file.write_text(block + "END:VEVENT\nEND:VCALENDAR\n")
+    mon = home.monitors.add_monitor(kind="calendar", name="Schedule")
+    home.monitors.run_monitor(mon, now_utc=now)
+    assert home.get_being()["wake_requested_at"]
+    if change == "exclude":
+        block += f"EXDATE:{date}\n"
+    else:
+        block += f"END:VEVENT\nBEGIN:VEVENT\nUID:team\nRECURRENCE-ID:{date}\n"
+        block += "STATUS:CANCELLED\n" if change == "cancel" else f"DTSTART:{now + timedelta(hours=4):%Y%m%dT%H%M%SZ}\n"
+    file.write_text(block + "END:VEVENT\nEND:VCALENDAR\n")
+    home.config.calendar_ics_paths.append(str(file.parent / "missing.ics"))
+    home.monitors.run_monitor(mon, now_utc=now)
+    assert not home.monitors.unconsumed_signals("primary")
+    assert not home.get_being()["wake_requested_at"]
+
+
+@pytest.mark.parametrize("change", ["disable", "delete", "edit"])
+def test_slow_first_monitor_does_not_dispatch_stale_second_check(home, change):
+    monitors = home.monitors
+    monitors.add_monitor(kind="system_metric", name="One")
+    second = monitors.add_monitor(kind="system_metric", name="Two", config={"disk_pct_warn": 0.001})
+    check = monitors._check_system_metric
+
+    def slow(bid, name, cfg, cooldown):
+        if name == "One":
+            if change == "disable":
+                monitors.toggle_monitor(second["id"], False)
+            elif change == "delete":
+                monitors.remove_monitor(second["id"])
+            else:
+                monitors.add_monitor(kind="system_metric", name="Two", config={"disk_pct_warn": 101})
+            return [], {}
+        return check(bid, name, cfg, cooldown)
+
+    with patch.object(monitors, "_check_system_metric", side_effect=slow) as calls:
+        monitors.tick_due()
+    assert calls.call_count == (2 if change == "edit" else 1)
+    assert not monitors.unconsumed_signals("primary")
+    assert not home.get_being()["wake_requested_at"]
+
+
+@pytest.mark.parametrize("change", ["disable", "delete", "edit", "permission"])
+def test_http_monitor_result_cannot_outlive_its_configuration(home, change):
+    monitors = home.monitors
+    def fetch(*args, **kwargs):
+        if change == "disable":
+            monitors.toggle_monitor(mon["id"], False)
+        elif change == "delete":
+            monitors.remove_monitor(mon["id"])
+        elif change == "edit":
+            monitors.add_monitor(kind="http", name="Status", config={"url": "https://new.example.org/"})
+        else:
+            home.config.web_enabled = False
+        raise TimeoutError("old server")
+
+    with patch("anima.core.monitors._is_public_url", return_value=(True, "")), patch(
+        "anima.core.monitors.urllib.request.build_opener", return_value=Mock(open=fetch)
+    ):
+        mon = monitors.add_monitor(kind="http", name="Status", config={"url": "https://old.example.org/"})
+        monitors.tick_due()
+    assert not monitors.unconsumed_signals("primary")
+    assert not home.get_being()["wake_requested_at"]
+    assert not any(m["last_checked_at"] for m in monitors.list_monitors())
+
+
+@pytest.mark.parametrize("stage", ["probe", "tcp", "auto", "retry"])
+def test_overlapping_model_requests_cannot_mix_endpoint_and_credentials(home, stage):
+    first, second = "https://first.invalid/v1", "https://second.invalid/v1"
+    entered, release = threading.Event(), threading.Event()
+    dispatched = []
+
+    def select(endpoint, label):
+        def change(cfg):
+            cfg.providers["local"] = {"base_url": endpoint, "fallback_urls": ["https://backup.invalid/v1"]}
+            cfg.api_keys["local"] = label
+        assert home.config.mutate(change)["ok"]
+
+    def wait():
+        entered.set()
+        assert release.wait(5)
+
+    def models(url, **kwargs):
+        if url == first and kwargs["timeout"] == (2.5 if stage == "auto" else 1.5) and stage in ("probe", "auto"):
+            wait()
+        return [{"id": "test"}]
+
+    def online(url, **kwargs):
+        if stage == "tcp" and url == first:
+            wait()
+        return True
+
+    def send(**kwargs):
+        dispatched.append((kwargs["base_url"], kwargs["api_key"]))
+        if stage == "retry" and kwargs["base_url"] == first:
+            raise ProviderError("temporary", retryable=True)
+        return Reply(text="ok")
+
+    def complete():
+        try:
+            return home.router.complete("local:auto", system="", messages=[], retries=1)
+        except ProviderError:
+            return None
+
+    with patch("anima.providers.router.list_openai_compat_models", side_effect=models), patch(
+        "anima.providers.router._tcp_reachable", side_effect=online
+    ), patch("anima.providers.router.complete_openai_compat", side_effect=send), patch(
+        "anima.providers.router.time.sleep", side_effect=lambda *a: wait()
+    ), ThreadPoolExecutor(1) as pool:
+        select(first, "old")
+        slow = pool.submit(complete)
+        try:
+            assert entered.wait(5)
+            select(second, "new")
+            assert complete().text == "ok"
+        finally:
+            release.set()
+        slow.result()
+        assert complete().text == "ok"
+    assert dispatched == ([(first, "old")] if stage == "retry" else []) + [(second, "new")] * 2

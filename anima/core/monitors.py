@@ -25,7 +25,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from ..store import Store, utc_now
 from ..tools.connectors import (
@@ -455,6 +455,7 @@ class MonitorEngine:
                 "INSERT INTO monitors(being_id, name, kind, config, interval_minutes, cooldown_minutes, enabled, created_at, triage_authorized) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(being_id, name) DO UPDATE SET "
+                "  last_checked_at = CASE WHEN monitors.kind != excluded.kind OR monitors.config != excluded.config THEN NULL ELSE monitors.last_checked_at END, "
                 "  last_state = CASE WHEN monitors.kind != excluded.kind OR monitors.config != excluded.config THEN '{}' ELSE monitors.last_state END, "
                 "  kind = excluded.kind, config = excluded.config, interval_minutes = excluded.interval_minutes, "
                 "  cooldown_minutes = excluded.cooldown_minutes, enabled = excluded.enabled, triage_authorized = excluded.triage_authorized",
@@ -509,15 +510,27 @@ class MonitorEngine:
         new_state = dict(prev_state)
         emitted: list[dict[str, Any]] = []
 
+        def still_current() -> bool:
+            self.world.config.refresh()
+            if kind == "http" and not self.world.config.web_enabled:
+                return False
+            if kind == "calendar" and not self.world.config.connectors_enabled:
+                return False
+            row = self.store.query_one("SELECT * FROM monitors WHERE id=?", (mid,))
+            if not row:
+                return False
+            current = self._decode_monitor(row)
+            return all(current[k] == monitor[k] for k in ("being_id", "name", "kind", "config", "enabled"))
+
         try:
             self.world.config.refresh()
             if kind == "http" and not self.world.config.web_enabled:
                 return {"monitor_id": mid, "name": monitor["name"], "kind": kind, "signals": [],
                         "state": {"skipped": "web_disabled"}}
             if kind == "http":
-                emitted, new_state = self._check_http(bid, monitor["name"], cfg, prev_state, cooldown)
+                emitted, new_state = self._check_http(bid, monitor["name"], cfg, prev_state, cooldown, still_current)
             elif kind == "calendar":
-                emitted, new_state = self._check_calendar(bid, cfg, cooldown, now_dt)
+                emitted, new_state = self._check_calendar(bid, cfg, cooldown, now_dt, still_current)
             elif kind == "email_triage":
                 if self.world.config.email_triage_enabled:
                     res = self.world.email_channel.poll_once(being_id=bid, wake_async=False, defer_wake=True)
@@ -532,6 +545,9 @@ class MonitorEngine:
 
         last_alert = now if any(s.get("created") for s in emitted) else monitor.get("last_alert_at")
         with self.store.tx() as c:
+            if not still_current():
+                return {"monitor_id": mid, "name": monitor["name"], "kind": kind, "signals": [],
+                        "state": {"skipped": "configuration_changed"}}
             c.execute(
                 "UPDATE monitors SET last_checked_at = ?, last_state = ?, last_alert_at = ? WHERE id = ?",
                 (now, json.dumps(new_state, ensure_ascii=False), last_alert, mid),
@@ -550,11 +566,16 @@ class MonitorEngine:
     def tick_due(self, *, now_utc: datetime | None = None, being_id: str | None = None) -> list[dict[str, Any]]:
         now_dt = now_utc or datetime.now(timezone.utc)
         rows = self.store.query(
-            "SELECT * FROM monitors WHERE enabled = 1 AND (? IS NULL OR being_id = ?) ORDER BY id ASC",
+            "SELECT id FROM monitors WHERE enabled = 1 AND (? IS NULL OR being_id = ?) ORDER BY id ASC",
             (being_id, being_id),
         )
         results: list[dict[str, Any]] = []
-        for raw in rows:
+        # A previous network check may have taken seconds. Dispatch only
+        # the currently enabled definition, including its latest interval.
+        for item in rows:
+            raw = self.store.query_one("SELECT * FROM monitors WHERE id=? AND enabled=1", (item["id"],))
+            if not raw:
+                continue
             mon = self._decode_monitor(raw)
             last_dt = _parse_iso(mon.get("last_checked_at"))
             interval = timedelta(minutes=max(1, int(mon.get("interval_minutes") or 15)))
@@ -570,12 +591,15 @@ class MonitorEngine:
         cfg: dict[str, Any],
         prev_state: dict[str, Any],
         cooldown: int,
+        still_current: Callable[[], bool] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         url = str(cfg.get("url") or "").strip()
         if not cfg.get("allow_private"):
             ok, reason = _is_public_url(url)
             if not ok:
                 return [], {"error": reason}
+        if still_current and not still_current():
+            return [], {}
         expected = int(cfg.get("expected_status") or 200)
         must_contain = str(cfg.get("must_contain") or "")
         track_change = bool(cfg.get("track_change", False))
@@ -612,6 +636,8 @@ class MonitorEngine:
                 err_msg = str(exc)
         except Exception as exc:
             err_msg = str(exc)
+        if still_current and not still_current():
+            return [], {}
         ms = int((time.monotonic() - t0) * 1000)
 
         emitted: list[dict[str, Any]] = []
@@ -655,7 +681,7 @@ class MonitorEngine:
 
     def _retire_calendar_alerts(
         self, being_id: str, now: datetime, end: datetime,
-        events: list[dict[str, Any]], conflicts: list[dict[str, Any]], *, complete: bool,
+        events: list[dict[str, Any]], conflicts: list[dict[str, Any]], *, scan_warnings: list[str],
         upcoming: list[dict[str, Any]], urgent_minutes: int, cancellations: list[dict[str, Any]],
     ) -> None:
         """Withdraw only stale, unreserved alerts inside a verified calendar window."""
@@ -670,6 +696,7 @@ class MonitorEngine:
 
         # On partial scans, absence alone proves nothing. An explicit
         # cancellation or free occurrence can still supersede an alert.
+        complete = not scan_warnings
         busy = [e for e in events if not e.get("transparent") and not e.get("all_day")]
         free = {identity(e) for e in cancellations + events} - {identity(e) for e in busy}
         live = {slot(e) for e in busy}
@@ -684,11 +711,13 @@ class MonitorEngine:
         calendar = None
         for row in pending:
             detail = json.loads(row["detail"])
-            if row["category"] == "briefing" and complete and self._includes_calendar(row["summary"], detail):
+            if row["category"] == "briefing" and self._includes_calendar(row["summary"], detail):
                 if calendar is None:
                     horizon = min(end, now + timedelta(hours=24))
                     scoped = [e for e in events if datetime.fromisoformat(e["start"]) < horizon]
-                    warnings = ["Only the scanned part of the day is shown."] if horizon < now + timedelta(hours=24) else []
+                    warnings = list(scan_warnings)
+                    if horizon < now + timedelta(hours=24):
+                        warnings.insert(0, "Only the scanned part of the day is shown.")
                     calendar = self.world.connectors.summarize_calendar_events(scoped, warnings, now)
                 base = self._briefing_base(detail)
                 heading, _, notes = base.partition("\n\n")
@@ -755,6 +784,7 @@ class MonitorEngine:
         cfg: dict[str, Any],
         cooldown: int,
         now_dt: datetime,
+        still_current: Callable[[], bool],
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         if not self.world.config.connectors_enabled:
             return [], {"skipped": "connectors_disabled"}
@@ -766,11 +796,13 @@ class MonitorEngine:
         events = self.world.connectors.fetch_calendar_events(
             hours_ahead=hours_ahead, now_utc=now_dt, warnings=warnings, cancellations=cancellations,
         )
+        if not still_current():
+            return [], {}
         conflicts = detect_calendar_conflicts(events, now_utc=now_dt)
         upcoming = upcoming_meeting_prep(events, now_utc=now_dt, within_minutes=prep_mins)
         self._retire_calendar_alerts(
             being_id, now_dt, now_dt + timedelta(hours=max(1, hours_ahead)),
-            events, conflicts, complete=not warnings, upcoming=upcoming, urgent_minutes=urgent_prep_mins,
+            events, conflicts, scan_warnings=warnings, upcoming=upcoming, urgent_minutes=urgent_prep_mins,
             cancellations=cancellations,
         )
 

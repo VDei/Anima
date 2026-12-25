@@ -670,6 +670,12 @@ class Config:
                     "federation_max_per_hour", "federation_cooldown_seconds",
                     "subagent_max_concurrent", "subagent_max_steps", "subagent_wrapup_steps",
                 ):
+                    # Existing partial configurations use a null server_mode
+                    # to leave the running home's service setting unchanged.
+                    if key == "server_mode" and raw.get(key) is None:
+                        continue
+                    if key in raw and isinstance(getattr(cfg, key), bool) and not isinstance(raw[key], bool):
+                        raise ValueError(f"{key} must be a JSON boolean (true or false)")
                     if key in raw and raw[key] is not None:
                         val = raw[key]
                         if key == "tool_output_ttl_days":

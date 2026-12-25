@@ -201,6 +201,7 @@ def parse_ics_events(
     source: str = "ics",
     warnings: list[str] | None = None,
     default_tz: Any = None,
+    cancellations: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Parse RFC 5545 VEVENT blocks into normalized UTC event dicts (with DST-safe DAILY/WEEKLY RRULE expansion)."""
     events: list[dict[str, Any]] = []
@@ -228,6 +229,8 @@ def parse_ics_events(
                 # An exception replaces its original slot even if cancelled,
                 # missing DTSTART, or moved outside the requested window.
                 overrides.add((cur["uid"], cur["recurrence_id"]))
+                if cancellations is not None:
+                    cancellations.append({"uid": cur["uid"], "start": cur["recurrence_id"].isoformat(timespec="seconds")})
             if cur and cur.get("start_dt"):
                 start_dt: datetime = cur["start_dt"]
                 end_dt: datetime | None = cur.get("end_dt")
@@ -270,6 +273,8 @@ def parse_ics_events(
                     ex_dt, _, _ = _parse_ics_dt(val, params, default_tz=ev_tz)
                     if ex_dt is not None:
                         excluded.add(ex_dt)
+                        if cancellations is not None and base_ev["uid"]:
+                            cancellations.append({"uid": base_ev["uid"], "start": ex_dt.isoformat(timespec="seconds")})
                     elif warnings is not None:
                         warnings.append("Invalid calendar exclusion date.")
                 for os_dt in starts:
@@ -512,7 +517,7 @@ class ConnectorManager:
                 raise ValueError("Incomplete calendar")
             all_events.extend(parse_ics_events(
                 raw, window_start=win_start, window_end=win_end, source=source,
-                default_tz=default_tz, warnings=problems,
+                default_tz=default_tz, warnings=problems, cancellations=cancellations,
             ))
             loaded += 1
 

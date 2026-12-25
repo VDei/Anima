@@ -486,10 +486,13 @@ def run_episode(
         # Surface natural associative memories from unread letters & intention
         # Select the actual reason for waking before either the row or
         # character budget is applied. Other signals keep their queue order.
-        if signal_id is None and trigger in ("briefing", "life_checkin"):
+        if signal_id is None and monitors is not None:
+            # After pause or restart a waiting creator letter can own the
+            # trigger even though a briefing also requested the wake.
             requested = store.query_one(
-                "SELECT id FROM life_signals WHERE being_id=? AND category=? AND severity='urgent' "
-                "AND consumed_at IS NULL ORDER BY id LIMIT 1", (being_id, trigger),
+                "SELECT id FROM life_signals WHERE being_id=? AND category IN ('briefing','life_checkin') "
+                "AND severity='urgent' AND consumed_at IS NULL "
+                "ORDER BY CASE category WHEN 'briefing' THEN 0 ELSE 1 END, id LIMIT 1", (being_id,),
             )
             signal_id = requested["id"] if requested else None
         pending_signals = monitors.unconsumed_signals(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import socket
 import threading
 import time
@@ -171,8 +172,32 @@ class ModelRouter:
         assert last_err is not None
         raise last_err
 
-    def _resolve_base_url(self, provider: str, settings: dict[str, Any]) -> str:
+    def clear_resolved_url(self, provider: str) -> None:
         with self._state_lock:
+            self._resolved_for.pop(provider, None)
+            self._resolved_urls.pop(provider, None)
+
+    def _snapshot(self, provider: str) -> tuple[dict[str, Any], str]:
+        with self.config.locked():
+            self.config.refresh()
+            return copy.deepcopy(self.config.provider_settings(provider)), self.config.get_api_key(provider)
+
+    def _check_snapshot(self, provider: str, settings: dict[str, Any], api_key: str) -> None:
+        if self._snapshot(provider) != (settings, api_key):
+            raise ProviderError(f"Provider '{provider}' changed during the request. Retry with current settings.",
+                                retryable=True)
+
+    @staticmethod
+    def _route_key(settings: dict[str, Any]) -> tuple[Any, ...]:
+        return (settings.get("kind"), settings.get("local"), settings.get("base_url"),
+                *(settings.get("fallback_urls") or ()))
+
+    def _resolve_base_url(self, provider: str, settings: dict[str, Any], api_key: str) -> str:
+        route = self._route_key(settings)
+        with self._state_lock:
+            if self._resolved_for.get(provider) != route:
+                self._resolved_urls.pop(provider, None)
+                self._resolved_for[provider] = route
             cached = self._resolved_urls.get(provider)
         if cached is not None:
             return cached
@@ -180,15 +205,16 @@ class ModelRouter:
         fallbacks = list(settings.get("fallback_urls") or [])
         if not settings.get("local") or not fallbacks:
             return primary
-        api_key = self.config.get_api_key(provider)
         for url in [primary, *fallbacks]:
+            self._check_snapshot(provider, settings, api_key)
             try:
                 if settings.get("kind") == "ollama":
                     list_ollama_models(url, timeout=1.5)
                 else:
                     list_openai_compat_models(url, api_key=api_key, timeout=1.5, local=True)
                 with self._state_lock:
-                    self._resolved_urls[provider] = url
+                    if self._resolved_for.get(provider) == route:
+                        self._resolved_urls[provider] = url
                 return url
             except ProviderError:
                 continue
@@ -248,21 +274,18 @@ class ModelRouter:
         retries: int = 2,
     ) -> Reply:
         spec = parse_model_spec(model_spec)
-        settings = self.config.provider_settings(spec.provider)
+        settings, api_key = self._snapshot(spec.provider)
         kind = str(settings.get("kind") or "openai")
-        configured_urls = (settings.get("base_url"), *(settings.get("fallback_urls") or ()))
-        if self._resolved_for.get(spec.provider) != configured_urls:  # a new API key must not go to the old host
-            self._resolved_urls.pop(spec.provider, None)
-            self._resolved_for[spec.provider] = configured_urls
-        base_url = self._resolve_base_url(spec.provider, settings)
+        base_url = self._resolve_base_url(spec.provider, settings, api_key)
+        self._check_snapshot(spec.provider, settings, api_key)
         if settings.get("local") and base_url and not _tcp_reachable(base_url, timeout=1.5):
             raise ProviderError(
                 f"Local server '{spec.provider}' at {base_url} is unreachable (host offline or sleeping).",
                 retryable=True,
             )
-        api_key = self.config.get_api_key(spec.provider)
         model_id = spec.model
         if model_id.strip().lower() == "auto":
+            self._check_snapshot(spec.provider, settings, api_key)
             model_id = self._resolve_auto_model(
                 spec.provider, kind, base_url, api_key, local=bool(settings.get("local"))
             )
@@ -275,6 +298,7 @@ class ModelRouter:
 
         last_err: ProviderError | None = None
         for attempt in range(retries + 1):
+            self._check_snapshot(spec.provider, settings, api_key)
             try:
                 if kind == "chatgpt":
                     return complete_chatgpt(
@@ -353,20 +377,25 @@ class ModelRouter:
         found: list[dict[str, Any]] = []
         auth_needed: list[dict[str, Any]] = []
         for name in ("splash", "unsloth", "ollama", "lmstudio", "llamacpp"):
-            settings = self.config.provider_settings(name)
-            api_key = self.config.get_api_key(name)
+            settings, api_key = self._snapshot(name)
             urls = [str(settings.get("base_url") or ""), *list(settings.get("fallback_urls") or [])]
             for url in urls:
                 if not url:
                     continue
+                if self._snapshot(name) != (settings, api_key):
+                    break
                 try:
                     probe_timeout = 6.0 if name == "unsloth" else 2.0
                     if settings.get("kind") == "ollama":
                         rows = list_ollama_models(url, timeout=probe_timeout)
                     else:
                         rows = list_openai_compat_models(url, api_key=api_key, timeout=probe_timeout, local=True)
-                    self._resolved_urls[name] = url
-                    self._resolved_for[name] = tuple(urls)
+                    with self.config.locked():
+                        if self._snapshot(name) != (settings, api_key):
+                            break
+                        with self._state_lock:
+                            self._resolved_urls[name] = url
+                            self._resolved_for[name] = self._route_key(settings)
                     if rows:
                         loaded_row = next((r for r in rows if r.get("loaded") is True), None)
                         active_row = loaded_row or (rows[0] if not any(r.get("loaded") is False for r in rows) else None)
