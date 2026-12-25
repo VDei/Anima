@@ -111,6 +111,8 @@ def _parse_ics_dt(raw_val: str, params: str = "", default_tz: Any = None) -> tup
             return None, is_date, tz
     if is_date:
         try:
+            if len(v) != 8:
+                return None, True, tz
             d = date(int(v[0:4]), int(v[4:6]), int(v[6:8]))
             dt = datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=tz).astimezone(timezone.utc)
             return dt, True, tz
@@ -120,22 +122,23 @@ def _parse_ics_dt(raw_val: str, params: str = "", default_tz: Any = None) -> tup
         if v.endswith("Z"):
             dt = datetime.strptime(v, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
             return dt, False, timezone.utc
-        dt = datetime.strptime(v[:15], "%Y%m%dT%H%M%S").replace(tzinfo=tz).astimezone(timezone.utc)
+        dt = datetime.strptime(v, "%Y%m%dT%H%M%S").replace(tzinfo=tz).astimezone(timezone.utc)
         return dt, False, tz
     except Exception:
         return None, False, tz
 
 
-def _parse_ics_duration(raw_dur: str) -> timedelta:
-    m = re.match(r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$", raw_dur.strip().upper())
-    if not m:
-        weeks = re.fullmatch(r"P(\d+)W", raw_dur.strip().upper())
-        return timedelta(weeks=int(weeks.group(1))) if weeks else timedelta()
-    days = int(m.group(1) or 0)
-    hours = int(m.group(2) or 0)
-    mins = int(m.group(3) or 0)
-    secs = int(m.group(4) or 0)
-    return timedelta(days=days, hours=hours, minutes=mins, seconds=secs)
+def _parse_ics_duration(raw_dur: str) -> tuple[timedelta, timedelta]:
+    """Keep nominal calendar days separate from elapsed hours across DST."""
+    value = raw_dur.strip().upper().removeprefix("+")
+    weeks = re.fullmatch(r"P(\d+)W", value)
+    if weeks:
+        return timedelta(weeks=int(weeks[1])), timedelta()
+    fields = re.fullmatch(r"P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?", value)
+    if not fields or value.endswith("T") or not any(fields.groups()):
+        raise ValueError("Invalid calendar duration")
+    days, hours, mins, secs = (int(part or 0) for part in fields.groups())
+    return timedelta(days=days), timedelta(hours=hours, minutes=mins, seconds=secs)
 
 
 _WEEKDAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
@@ -231,7 +234,18 @@ def _read_components(ics_text: str, source: str, default_tz: Any, warnings: list
         if u == "END:VEVENT":
             in_valarm = 0
             if cur and not cur.get("invalid_time"):
-                components.append(cur)
+                try:
+                    if "duration_raw" in cur:
+                        cur["duration"] = _parse_ics_duration(cur["duration_raw"])
+                    if cur.get("end_dt") and cur.get("start_dt") and cur["end_dt"] < cur["start_dt"]:
+                        raise ValueError("Calendar entry ends before its start")
+                    if not cur.get("start_dt") and cur.get("status") != "CANCELLED":
+                        raise ValueError("Missing calendar start")
+                except (ValueError, OverflowError):
+                    if warnings is not None:
+                        warnings.append("Calendar entry has an invalid time or duration. Entry skipped.")
+                else:
+                    components.append(cur)
             cur = None
             continue
         if cur is None or in_valarm > 0 or ":" not in line:
@@ -242,9 +256,10 @@ def _read_components(ics_text: str, source: str, default_tz: Any, warnings: list
         else:
             prop, params = left, ""
         prop = prop.strip().upper()
-        if prop in ("DTSTART", "DTEND", "RECURRENCE-ID", "EXDATE") and "TZID=" in params.upper():
+        if prop in ("DTSTART", "DTEND", "RECURRENCE-ID", "EXDATE", "RDATE"):
             # Never guess local time for an unsupported explicit timezone.
-            if _parse_ics_dt(val.split(",")[0], params, default_tz=default_tz)[0] is None:
+            values = val.split(",") if prop in ("EXDATE", "RDATE") else [val]
+            if any(_parse_ics_dt(v, params, default_tz=default_tz)[0] is None for v in values):
                 cur["invalid_time"] = True
                 if warnings is not None:
                     warnings.append("Unknown calendar timezone or invalid local time. Entry skipped.")
@@ -272,8 +287,8 @@ def _read_components(ics_text: str, source: str, default_tz: Any, warnings: list
                 cur["invalid_time"] = True
                 if warnings is not None:
                     warnings.append("Invalid calendar recurrence identifier.")
-        elif prop == "EXDATE":
-            cur.setdefault("exdates", []).extend((v.strip(), params) for v in val.split(","))
+        elif prop in ("EXDATE", "RDATE"):
+            cur.setdefault(prop.lower() + "s", []).extend((v.strip(), params) for v in val.split(","))
         elif prop == "RRULE":
             cur["rrule"] = val.strip()
         elif prop == "ATTENDEE":
@@ -313,9 +328,11 @@ def _latest_components(
         rank = (item.get("sequence", 0), item.get("status") == "CANCELLED")
         if key not in revisions or rank > revisions[key][0]:
             revisions[key] = (rank, item)
-        elif rank == revisions[key][0] and item.get("exdates"):
-            # Mirrored feeds can omit some of the excluded dates.
-            revisions[key][1].setdefault("exdates", []).extend(item["exdates"])
+        elif rank == revisions[key][0]:
+            # Mirrored feeds can omit some of the explicit dates.
+            for field in ("exdates", "rdates"):
+                if item.get(field):
+                    revisions[key][1].setdefault(field, []).extend(item[field])
     # Resolve exclusions in the master timezone. A stale detached copy
     # must not reinstate a slot explicitly removed by a newer revision.
     excluded = {}
@@ -346,7 +363,7 @@ def _expand_components(
     replacements: list[dict[str, Any]] = []
     for cur in _latest_components(components, default_tz, cancellations):
         if (cancellations is not None and cur.get("uid") and not cur.get("recurrence_id")
-                and (cur.get("status") == "CANCELLED" or (cur.get("start_dt") and not cur.get("rrule")))):
+                and (cur.get("status") == "CANCELLED" or (cur.get("start_dt") and not cur.get("rrule") and not cur.get("rdates")))):
             # An updated standalone meeting can move entirely outside this
             # window. It still supersedes any pending alert for the old time.
             replacement = None if cur.get("status") == "CANCELLED" else cur["start_dt"].isoformat(timespec="seconds")
@@ -362,17 +379,6 @@ def _expand_components(
                     cancellations.append({"uid": cur["uid"], "start": cur["recurrence_id"].isoformat(timespec="seconds")})
             if cur and cur.get("start_dt"):
                 start_dt: datetime = cur["start_dt"]
-                end_dt: datetime | None = cur.get("end_dt")
-                if end_dt is None and cur.get("duration_raw"):
-                    end_dt = start_dt + _parse_ics_duration(str(cur["duration_raw"]))
-                if end_dt is None:
-                    # A timed VEVENT without an end is an instant. DATE
-                    # values still occupy the full local day.
-                    end_dt = start_dt + (timedelta(days=1) if cur.get("all_day") else timedelta())
-                if end_dt < start_dt:
-                    if warnings is not None:
-                        warnings.append("Calendar entry ends before its start.")
-                    end_dt = start_dt
                 base_ev = {
                     "uid": str(cur.get("uid") or ""),
                     "title": str(cur.get("summary") or "(Untitled event)"),
@@ -383,17 +389,27 @@ def _expand_components(
                     "transparent": bool(cur.get("transparent")),
                     "all_day": bool(cur.get("all_day")),
                     "source": cur["source"],
+                    "_source_id": cur.get("_source_id"),
                 }
-                dur = end_dt - start_dt
                 ev_tz = cur.get("tz") or default_tz or timezone.utc
-                # A DATE lasts calendar days, including 23/25-hour local days.
-                if cur.get("all_day") and cur.get("end_dt"):
-                    dur = end_dt.astimezone(ev_tz) - start_dt.astimezone(ev_tz)
+                # DATE spans local days. Timed DTEND specifies an exact
+                # elapsed duration, whereas P1D can be 23, 24 or 25 hours.
+                nominal = timedelta(days=int(base_ev["all_day"]))
+                elapsed = timedelta()
+                if cur.get("end_dt"):
+                    end_dt = cur["end_dt"]
+                    if base_ev["all_day"]:
+                        nominal = end_dt.astimezone(ev_tz) - start_dt.astimezone(ev_tz)
+                    else:
+                        elapsed = end_dt - start_dt
+                elif "duration" in cur:
+                    nominal, elapsed = cur["duration"]
                 rrule = str(cur.get("rrule") or "").upper()
                 starts = [start_dt]
                 if rrule and window_start and window_end:
                     try:
-                        starts = _recurring_starts(start_dt, ev_tz, rrule, window_start - dur, window_end)
+                        lookback = nominal + elapsed + (timedelta(days=1) if nominal else timedelta())
+                        starts = _recurring_starts(start_dt, ev_tz, rrule, window_start - lookback, window_end)
                     except (ValueError, OverflowError):
                         if warnings is not None:
                             warnings.append("Unsupported calendar recurrence. Some dates may be missing.")
@@ -406,11 +422,14 @@ def _expand_components(
                             cancellations.append({"uid": base_ev["uid"], "start": ex_dt.isoformat(timespec="seconds")})
                     elif warnings is not None:
                         warnings.append("Invalid calendar exclusion date.")
-                for os_dt in starts:
-                    if os_dt in excluded:
-                        continue
-                    oe_dt = ((os_dt.astimezone(ev_tz) + dur).astimezone(timezone.utc)
-                             if cur.get("all_day") else os_dt + dur)
+                for val, params in cur.get("rdates", []):
+                    extra, _, _ = _parse_ics_dt(val, params, default_tz=ev_tz)
+                    if extra is not None:
+                        starts.append(extra)
+                for os_dt in sorted(set(starts) - excluded):
+                    end_base = ((os_dt.astimezone(ev_tz) + nominal).astimezone(timezone.utc)
+                                if nominal else os_dt)
+                    oe_dt = end_base + elapsed
                     if window_start and oe_dt <= window_start and os_dt < window_start:
                         continue
                     if window_end and os_dt >= window_end:
@@ -465,6 +484,7 @@ def detect_calendar_conflicts(
                     "event_a": {"title": a["title"], "start": a["start"], "end": a["end"], "uid": a.get("uid", "")},
                     "event_b": {"title": b["title"], "start": b["start"], "end": b["end"], "uid": b.get("uid", "")},
                     "overlap_minutes": overlap_mins,
+                    "_sources": sorted({e["_source_id"] for e in (a, b) if e.get("_source_id")}),
                 })
     return conflicts
 
@@ -490,6 +510,7 @@ def upcoming_meeting_prep(
                 "start": e["start"],
                 "end": e["end"],
                 "minutes_until": mins_left,
+                "_sources": [e["_source_id"]] if e.get("_source_id") else [],
                 "location": e.get("location", ""),
                 "attendees": e.get("attendees") or [],
                 "description": e.get("description", ""),
@@ -571,6 +592,20 @@ class ConnectorManager:
             return (tuple(self.config.calendar_ics_paths or []), tuple(self.config.calendar_ics_urls or []),
                     self.config.calendar_cli_cmd, self.config.user_timezone, self.config.connectors_enabled)
 
+    @staticmethod
+    def _source_id(kind: str, value: Any) -> str:
+        return hashlib.sha256(f"{kind}:{value}".encode()).hexdigest()
+
+    def calendar_source_ids(self) -> list[str]:
+        """Opaque identities let queued alerts distinguish removal from a failed read."""
+        cfg = self.config
+        with cfg.locked():
+            result = {self._source_id("file", p) for p in (cfg.calendar_ics_paths or [])}
+            result.update(self._source_id("url", u) for u in (cfg.calendar_ics_urls or []))
+            if command := str(cfg.calendar_cli_cmd or "").strip():
+                result.add(self._source_id("cli", command))
+            return sorted(result)
+
     def _filter_stale_copies(
         self, components: list[dict[str, Any]], *, partial: bool, still_current: Callable[[], bool] | None,
     ) -> list[dict[str, Any]]:
@@ -641,7 +676,7 @@ class ConnectorManager:
         problems = warnings if warnings is not None else []
         loaded = 0
 
-        def add_ics(raw: str, source: str) -> None:
+        def add_ics(raw: str, source: str, source_id: str) -> None:
             nonlocal loaded
             upper = raw.upper()
             if (
@@ -649,7 +684,9 @@ class ConnectorManager:
                 or upper.count("BEGIN:VEVENT") != upper.count("END:VEVENT")
             ):
                 raise ValueError("Incomplete calendar")
-            components.extend(_read_components(raw, source, default_tz, problems))
+            for component in _read_components(raw, source, default_tz, problems):
+                component["_source_id"] = source_id
+                components.append(component)
             loaded += 1
 
         for index, raw_p in enumerate(sources[0], 1):
@@ -657,7 +694,7 @@ class ConnectorManager:
                 p = Path(str(raw_p)).expanduser()
                 if not p.is_file() or p.stat().st_size > 10_000_000:
                     raise ValueError("Missing or oversized calendar")
-                add_ics(p.read_text(encoding="utf-8", errors="replace"), p.name)
+                add_ics(p.read_text(encoding="utf-8", errors="replace"), p.name, self._source_id("file", raw_p))
             except (OSError, ValueError, OverflowError, RuntimeError):
                 problems.append(f"Calendar file #{index} unavailable.")
 
@@ -674,7 +711,7 @@ class ConnectorManager:
                 req = urllib.request.Request(str(url), headers={"User-Agent": "Anima/1.0 CalendarConnector"})
                 with opener.open(req, timeout=15) as resp:
                     raw = _read_bounded(resp, 5_000_000, timeout=15.0).decode("utf-8", errors="replace")
-                add_ics(raw, "ics_url")
+                add_ics(raw, "ics_url", self._source_id("url", url))
             except Exception:
                 problems.append(f"Remote calendar #{index} unavailable.")
 
@@ -687,7 +724,7 @@ class ConnectorManager:
                     if res.returncode:
                         raise ValueError("Calendar command failed")
                     if "BEGIN:VCALENDAR" in res.stdout.upper():
-                        add_ics(res.stdout, "cli")
+                        add_ics(res.stdout, "cli", self._source_id("cli", cli_cmd))
                     else:
                         loaded += 1
                         if res.stdout.strip():
@@ -790,8 +827,8 @@ class ConnectorManager:
         return {
             "warnings": list(dict.fromkeys(warnings)),
             "events": _strip_private_keys(events),
-            "conflicts": conflicts,
-            "meeting_prep": prep,
+            "conflicts": _strip_private_keys(conflicts),
+            "meeting_prep": _strip_private_keys(prep),
             "untrusted_text": wrap_untrusted_external("calendar", body),
             "notice": _UNTRUSTED_NOTICE,
         }

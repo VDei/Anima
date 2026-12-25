@@ -346,6 +346,7 @@ class ProactiveLifeEngine:
         cal_events_count = 0
         cal_conflicts_count = 0
         with_calendar = self.world.config.connectors_enabled
+        source_ids = self.world.connectors.calendar_source_ids() if with_calendar else []
         if with_calendar:
             try:
                 cal = self.world.connectors.format_calendar_summary(hours_ahead=24, now_utc=now_utc)
@@ -383,7 +384,7 @@ class ProactiveLifeEngine:
             title=f"Morning Briefing ({today_str})",
             summary=bundle,
             detail={"day": today_str, "calendar_events": cal_events_count, "calendar_conflicts": cal_conflicts_count,
-                    "manual": bool(manual), "without_calendar": no_calendar,
+                    "manual": bool(manual), "without_calendar": no_calendar, "calendar_sources": source_ids,
                     "schedule": schedule,
                     "queued_at": now_utc.isoformat(timespec="seconds")},
             dedup_key="" if manual else f"briefing:{today_str}",

@@ -530,12 +530,11 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 return
 
             if path == "/api/settings":
-                import copy
                 changed = False
                 urls_to_clear: list[str] = []
                 with world.config.locked():
                     world.config.refresh()
-                    _cfg_snapshot = copy.deepcopy(world.config.to_dict())
+                    _cfg_snapshot = world.config.mutation_snapshot()
                     if data.get("ui_language") in ("en", "uk"):
                         world.config.ui_language = data["ui_language"]
                         changed = True

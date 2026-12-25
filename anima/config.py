@@ -620,6 +620,10 @@ class Config:
             self._synced = self._settings()
             self._assigned.clear()
 
+    def mutation_snapshot(self) -> dict[str, Any]:
+        """Include explicit assignments so a failed edit cannot revive a removed key."""
+        return {**self._settings(), "_assigned": self._assigned.copy()}
+
     def mutate(self, fn: Callable[["Config"], Any]) -> dict[str, Any]:
         """Atomically apply a config mutation in RAM and on disk; roll back RAM if save fails."""
         with self._lock:
@@ -630,7 +634,7 @@ class Config:
                 # must see the latest persisted owner until the save commits.
                 with self._file_lock():
                     self.refresh()
-                    snapshot = copy.deepcopy(self.to_dict())
+                    snapshot = self.mutation_snapshot()
                     fn(self)
                     self.save()
                     return {"ok": True, "committed": True}

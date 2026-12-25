@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import socket
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ..core.being import BeingRoom, create_being_record, resolve_being, update_being_identity
@@ -42,6 +44,8 @@ class ToolContext:
     sleep_requested: dict[str, Any] | None = None
     messaged_creator: bool = False
     pending_images: list[dict[str, str]] | None = None
+    unconfirmed_writes: set[str] = field(default_factory=set)
+    attachment_pending: bool = False
 
 
 def _parse_bool(val: Any, default: bool = False) -> bool:
@@ -576,6 +580,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             file_rel = str(args.get("file_path") or "").strip()
             out_attachments: list[dict[str, Any]] = []
             if file_rel:
+                ctx.attachment_pending = True
+                if os.path.normpath(file_rel.lstrip("/")) in ctx.unconfirmed_writes:
+                    return "File not sent. The write failed. Verify the file before sending."
                 from .documents import guess_mime_type, resolve_safe_room_attachment, sanitize_filename
 
                 room = BeingRoom(ctx.rooms_dir, ctx.being_id)
@@ -591,6 +598,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     "filename": safe_fname,
                     "mime_type": guess_mime_type(resolved_f),
                     "size_bytes": resolved_f.stat().st_size,
+                    "content_sha256": hashlib.sha256(resolved_f.read_bytes()).hexdigest(),
                 })
                 if not text:
                     text = f"[Sent file: {safe_fname}]"
@@ -609,6 +617,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 )
                 msg_id = int(cur.lastrowid)
             ctx.messaged_creator = True
+            if file_rel:
+                ctx.attachment_pending = False
             if ctx.on_event:
                 publish = ctx.on_event
                 event = {"id": msg_id, "being_id": ctx.being_id, "content": text, "want_voice": bool(want_voice),
@@ -845,7 +855,6 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
 
         if name == "view_message_image":
             import base64
-            import os
             import stat
             from pathlib import Path
             from .documents import validate_static_image_bytes
@@ -945,11 +954,15 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if action == "read":
                 return room.read_file(str(args.get("path") or ""))
             if action == "write":
+                path = str(args.get("path") or "")
+                key = os.path.normpath(path.strip().lstrip("/"))
+                ctx.unconfirmed_writes.add(key)
                 saved = room.write_file(
-                    str(args.get("path") or ""),
+                    path,
                     str(args.get("content") or ""),
                     mode=str(args.get("mode") or "replace"),
                 )
+                ctx.unconfirmed_writes.discard(key)
                 return f"Saved '{saved}' in your workspace room."
             if action == "view_page":
                 import base64

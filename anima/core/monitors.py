@@ -120,6 +120,15 @@ class MonitorEngine:
         # Earlier snapshots also embedded a stale count of pending alerts.
         return re.sub(r"\n\nQueued Life Signals & Alerts: [^\n]*", "", base, count=1)
 
+    def _calendar_revoked(self, detail: dict[str, Any]) -> bool:
+        if not self.world.config.connectors_enabled:
+            return True
+        current = self.world.connectors.calendar_source_ids()
+        if "calendar_sources" not in detail:
+            # Old snapshots do not identify their individual feeds.
+            return not current
+        return not set(detail["calendar_sources"]).issubset(current)
+
     def dismiss_disabled_prompts(self, *, locked_being: str | None = None) -> None:
         """Retire automatic work only. Never interrupt a live wake."""
         rows = self.store.query(
@@ -159,12 +168,12 @@ class MonitorEngine:
                 elif not detail.get("manual") and detail.get("schedule", schedule) != schedule:
                     row["reschedule"] = detail.get("queued_at")
                     retire = True
-                elif not cfg.connectors_enabled and self._includes_calendar(row["summary"], detail):
+                elif self._includes_calendar(row["summary"], detail) and self._calendar_revoked(detail):
                     row["replacement"] = self._briefing_base(detail)
                     retire = True
             elif row["dedup_key"].startswith(("cal_prep:", "cal_conflict:")):
                 events = [detail] if category == "meeting_prep" else [detail["event_a"], detail["event_b"]]
-                retire = not cfg.connectors_enabled or any(
+                retire = self._calendar_revoked(detail) or any(
                     end is not None and end <= now for end in (_parse_iso(event.get("end")) for event in events)
                 )
             elif row["dedup_key"].startswith("email:"):
@@ -218,7 +227,9 @@ class MonitorEngine:
                     continue
                 if "replacement" in row:
                     detail = json.loads(row["detail"])
-                    detail.update(row.get("calendar_detail", dict(calendar_events=0, calendar_conflicts=0, without_calendar="")))
+                    detail.update(row.get("calendar_detail", dict(
+                        calendar_events=0, calendar_conflicts=0, without_calendar="", calendar_sources=[],
+                    )))
                     c.execute(
                         "UPDATE life_signals SET summary=?, detail=? WHERE id=? AND consumed_at IS NULL AND episode_id IS NULL",
                         (row["replacement"], json.dumps(detail), row["id"]),
@@ -388,11 +399,11 @@ class MonitorEngine:
         if signal["dedup_key"].startswith("email:"):
             if not cfg.email_triage_enabled or not self._can_receive_mail(being_id, detail):
                 return False
-        if not cfg.connectors_enabled:
-            if category in ("calendar_conflict", "meeting_prep"):
+        if category in ("calendar_conflict", "meeting_prep"):
+            if not cfg.connectors_enabled or (signal["dedup_key"].startswith("cal_") and self._calendar_revoked(detail)):
                 return False
-            if category == "briefing" and self._includes_calendar(signal["summary"], detail):
-                return False
+        if category == "briefing" and self._includes_calendar(signal["summary"], detail):
+            return not self._calendar_revoked(detail)
         return True
 
     def mark_consumed(self, signal_ids: list[int], episode_id: int) -> None:
@@ -591,6 +602,8 @@ class MonitorEngine:
         except Exception as exc:
             log.warning("Monitor #%s (%s) check error: %s", mid, monitor["name"], exc)
             new_state["last_error"] = str(exc)[:240]
+            if kind == "calendar":
+                new_state["calendar_sources"] = self.world.connectors.calendar_source_ids()
 
         last_alert = now if any(s.get("created") for s in emitted) else None
         with self.store.tx() as c:
@@ -628,6 +641,9 @@ class MonitorEngine:
             mon = self._decode_monitor(raw)
             last_dt = _parse_iso(mon.get("last_checked_at"))
             interval = timedelta(minutes=max(1, int(mon.get("interval_minutes") or 15)))
+            if mon["kind"] == "calendar" and self.world.config.connectors_enabled:
+                if mon["last_state"].get("calendar_sources") != self.world.connectors.calendar_source_ids():
+                    last_dt = None
             if last_dt is not None and (now_dt - last_dt) < interval:
                 continue
             results.append(self.run_monitor(mon, now_utc=now_dt))
@@ -798,11 +814,14 @@ class MonitorEngine:
                 replacement = "\n\n".join(filter(None, (heading, self.world.proactive.calendar_section(calendar), notes)))
                 if len(replacement) > 1900:
                     replacement = replacement[:1880].rstrip() + "\n… (truncated)"
-                if row["summary"] != replacement:
+                source_ids = self.world.connectors.calendar_source_ids()
+                if row["summary"] != replacement or detail.get("calendar_sources") != source_ids:
                     row["replacement"] = replacement
-                    row["calendar_detail"] = dict(calendar_events=len(calendar["events"]),
+                    row["calendar_detail"] = dict(calendar_sources=source_ids, calendar_events=len(calendar["events"]),
                                                   calendar_conflicts=len(calendar["conflicts"]), without_calendar=base)
                     stale.append(row)
+            elif row["category"] != "briefing" and self._calendar_revoked(detail):
+                stale.append(row)
             elif row["category"] == "meeting_prep":
                 start = datetime.fromisoformat(detail["start"])
                 current = prep.get(slot(detail))
@@ -841,17 +860,26 @@ class MonitorEngine:
                       for ev in (conflict["event_a"], conflict["event_b"]))
         return "cal_conflict:" + hashlib.sha256(json.dumps(pair).encode()).hexdigest()
 
-    def _upgrade_conflict_keys(self, being_id: str) -> None:
+    @staticmethod
+    def _prep_key(ev: dict[str, Any], severity: str) -> str:
+        # A long UID or a common title prefix must not collapse distinct meetings.
+        identity = (severity, ev.get("uid", ""), ev["start"], ev["title"])
+        return "cal_prep:" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+    def _upgrade_calendar_keys(self, being_id: str) -> None:
         # Legacy human-readable keys had a second colon, new hashes do not.
         # Keep both pending and consumed receipts and their original timestamp.
         rows = self.store.query(
-            "SELECT id, detail, dedup_key FROM life_signals WHERE being_id=? AND category='calendar_conflict' "
-            "AND dedup_key LIKE 'cal_conflict:%:%'", (being_id,),
+            "SELECT id, detail, dedup_key, severity, category FROM life_signals WHERE being_id=? AND "
+            "((category='calendar_conflict' AND dedup_key LIKE 'cal_conflict:%:%') OR "
+            "(category='meeting_prep' AND dedup_key LIKE 'cal_prep:%:%'))", (being_id,),
         )
         if rows:
             with self.store.tx() as c:
                 for row in rows:
-                    key = self._conflict_key(json.loads(row["detail"]))
+                    detail = json.loads(row["detail"])
+                    key = (self._conflict_key(detail) if row["category"] == "calendar_conflict"
+                           else self._prep_key(detail, row["severity"]))
                     c.execute("UPDATE life_signals SET dedup_key=? WHERE id=? AND dedup_key=?",
                               (key, row["id"], row["dedup_key"]))
 
@@ -897,11 +925,12 @@ class MonitorEngine:
             return f"{loc.strftime('%Y-%m-%d %H:%M')} {loc.tzname() or 'UTC'}"
 
         emitted: list[dict[str, Any]] = []
-        if conflicts:
-            self._upgrade_conflict_keys(being_id)
+        if conflicts or upcoming:
+            self._upgrade_calendar_keys(being_id)
         for conf in conflicts:
             a, b = conf["event_a"], conf["event_b"]
             dkey = self._conflict_key(conf)
+            conf["calendar_sources"] = conf.pop("_sources", [])
             sig = self.record_signal(
                 still_current=still_current,
                 being_id=being_id,
@@ -922,7 +951,8 @@ class MonitorEngine:
 
         for ev in upcoming:
             sev = "urgent" if int(ev["minutes_until"]) <= urgent_prep_mins else "normal"
-            dkey = f"cal_prep:{sev}:{ev['start']}:{ev['title'][:40]}:{ev.get('uid', '')}"
+            dkey = self._prep_key(ev, sev)
+            ev["calendar_sources"] = ev.pop("_sources", [])
             att_str = f"\nAttendees: {', '.join(ev['attendees'][:6])}" if ev.get("attendees") else ""
             loc_str = f"\nLocation: {ev['location']}" if ev.get("location") else ""
             desc_str = f"\nNotes: {ev['description'][:260]}" if ev.get("description") else ""
@@ -945,6 +975,7 @@ class MonitorEngine:
 
         return emitted, {
             "events_seen": len(events), "conflicts": len(conflicts), "upcoming": len(upcoming),
+            "calendar_sources": self.world.connectors.calendar_source_ids(),
             "warnings": list(dict.fromkeys(warnings)),
         }
 

@@ -663,6 +663,10 @@ class TelegramBridge:
                 self.world.store.kv_set(att_key, idx + 1)
                 continue
             raw_bytes = resolved.read_bytes()
+            if att.get("content_sha256") and hashlib.sha256(raw_bytes).hexdigest() != att["content_sha256"]:
+                self._send_notice(chat_id, "Attachment skipped because the file changed after it was queued.")
+                self.world.store.kv_set(att_key, idx + 1)
+                continue
             fname = sanitize_filename(str(att.get("filename") or resolved.name))
             mime = str(att.get("mime_type") or guess_mime_type(resolved))
             img_ok, canon_mime, _, _ = validate_static_image_bytes(raw_bytes, max_bytes=10 * 1024 * 1024)

@@ -685,10 +685,25 @@ def run_episode(
         except Exception:
             log.debug("Habit hint unavailable", exc_info=True)
 
-    def checkpoint_tool(index: int, call_id: str, name: str, arguments: dict[str, Any]) -> None:
+    def checkpoint_tool(
+        index: int, call_id: str, name: str, arguments: dict[str, Any], *, recovering: bool = False,
+    ) -> None:
         # Only a local delivery holds the transaction across execution.
         with store.tx() if name == "message_creator" else nullcontext():
-            result = execute_tool(ctx, name, arguments)
+            # A room path can now point at an earlier draft or a later edit.
+            # Let the resident verify it before retrying an interrupted letter.
+            attachment = name == "message_creator" and str(arguments.get("file_path") or "").strip()
+            if attachment and recovering:
+                ctx.attachment_pending = True
+                result = "File not sent. Verify the current file after restart before sending."
+            elif name == "sleep" and resume.get("attachment_pending"):
+                result = "Sleep deferred. Check the unsent attachment before resting."
+            else:
+                result = execute_tool(ctx, name, arguments)
+            if attachment and ctx.attachment_pending:
+                ctx.sleep_requested = None
+                resume.update(sleep=None, attachment_pending=True)
+                resume.pop("wake_at", None)
             resume["messaged"] = ctx.messaged_creator
             if name == "sleep" and ctx.sleep_requested is not None:
                 resume["sleep"] = ctx.sleep_requested
@@ -717,7 +732,7 @@ def run_episode(
                 call = batch[index]
                 if call["name"] not in ("message_creator", "sleep"):
                     raise ValueError("Unexpected pending local tool")
-                checkpoint_tool(index, call["id"], call["name"], call["arguments"])
+                checkpoint_tool(index, call["id"], call["name"], call["arguments"], recovering=True)
         if resume.get("pending_letter"):
             _deliver_letter(ctx, resume)
         # New mail still unread after a crash will request its own waking.
@@ -785,6 +800,8 @@ def run_episode(
             # These local operations commit atomically with the checkpoint.
             # Persist positions (IDs may repeat across turns). Never replay a
             # network tool, or infer non-delivery from a legacy missing result.
+            resume.pop("attachment_pending", None)
+            ctx.unconfirmed_writes.clear()
             resume["local_calls"] = [i for i, tc in enumerate(reply.tool_calls)
                                      if tc.name in ("message_creator", "sleep")]
             # Persist immediately after model response (crash safety)

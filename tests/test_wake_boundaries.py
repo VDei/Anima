@@ -2670,3 +2670,188 @@ def test_monitor_check_distinguishes_empty_from_unavailable(home, kind):
     state = home.monitors.run_monitor(mon)["state"]["last_poll"]
     assert bool(state.get("skipped")) == (kind == "unconfigured")
     assert bool(state.get("warnings")) == (kind == "missing")
+
+
+@pytest.mark.parametrize("stage", ["before_write", "write_failed", "after_write", "ordinary"])
+def test_file_letter_cannot_send_unconfirmed_draft_and_sleep(home, stage):
+    file = home.config.rooms_dir / "primary" / "report.txt"
+    file.parent.mkdir(exist_ok=True, parents=True)
+    file.write_text("Old draft")
+    batch = Reply(text="Prepare report", tool_calls=[
+        ToolCall(id="w", name="room_file", arguments=dict(action="write", path=file.name, content="Final")),
+        ToolCall(id="m", name="message_creator", arguments=dict(text="Report", file_path="./report.txt")),
+        sleep()[0].tool_calls[0],
+    ])
+    home.router.complete_with_failover.side_effect = [(batch, "openai:main"), sleep()]
+
+    def interrupt(kind, data):
+        if (stage == "before_write" and kind == "being_thought") or (
+                stage == "after_write" and kind == "tool_used" and data["tool"] == "room_file"):
+            raise KeyboardInterrupt
+
+    if stage == "write_failed":
+        with patch("anima.core.being.BeingRoom.write_file", side_effect=OSError("disk")):
+            home.wake_being("primary")
+    elif stage == "ordinary":
+        home.wake_being("primary")
+    else:
+        with patch.object(home, "publish", side_effect=interrupt), pytest.raises(KeyboardInterrupt):
+            home.wake_being("primary")
+        if stage == "after_write":
+            file.write_text("Different draft since restart")
+        home.wake_being("primary")
+    sent = home.store.query("SELECT content FROM messages WHERE recipient_type='creator'")
+    if stage == "ordinary":
+        assert file.read_text() == "Final" and sent == [{"content": "Report"}]
+        assert home.router.complete_with_failover.call_count == 1
+    else:
+        assert not sent and home.router.complete_with_failover.call_count == 2
+        assert "not sent" in str(home.router.complete_with_failover.call_args.kwargs["messages"]).lower()
+        assert "draft" in file.read_text()
+
+
+@pytest.mark.parametrize("broken", ["DTEND:invalid", "DURATION:invalid", "DTEND:20250101T120000Z"])
+def test_invalid_explicit_calendar_end_is_not_an_instant(home, broken):
+    from pathlib import Path
+    add_calendar(home, ("a", "One", 10, 40), ("b", "Two", 25, 50))
+    file = Path(home.config.calendar_ics_paths[0])
+    old = [s["id"] for s in home.monitors.unconsumed_signals("primary")]
+    raw = file.read_text()
+    file.write_text(raw.replace(next(line for line in raw.splitlines() if line.startswith("DTEND:")), broken))
+    result = home.monitors.run_monitor_by_id(home.monitors.list_monitors()[0]["id"])
+    assert result["state"]["warnings"]
+    assert [s["id"] for s in home.monitors.unconsumed_signals("primary")] == old
+
+
+@pytest.mark.parametrize("excluded", [False, True])
+def test_calendar_extra_dates_respect_exclusions_and_are_not_duplicated(home, excluded):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    old = (now - timedelta(days=1)).strftime("%Y%m%dT%H%M%SZ")
+    date = (now + timedelta(minutes=15)).strftime("%Y%m%dT%H%M%SZ")
+    file = home.config.home / "events.ics"
+    omit = f"EXDATE:{date}\n" if excluded else ""
+    file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Extra\n"
+                    f"DTSTART:{old}\nRDATE:{date},{date}\n{omit}DURATION:PT30M\nEND:VEVENT\n"
+                    f"BEGIN:VEVENT\nUID:b\nSUMMARY:Once\nDTSTART:{date}\nDURATION:PT20M\n"
+                    "END:VEVENT\nEND:VCALENDAR\n")
+    home.config.calendar_ics_paths = [str(file)]
+    home.config.connectors_enabled = True
+    cal = home.connectors.format_calendar_summary(now_utc=now)
+    assert len(cal["events"]) == (1 if excluded else 2)
+    assert len(cal["conflicts"]) == int(not excluded)
+    assert not cal["warnings"]
+
+
+@pytest.mark.parametrize("web", [False, True])
+def test_failed_settings_write_does_not_restore_removed_values(home, web):
+    cfg = home.config
+    cfg.telegram_bot_token = "OLD:example"
+    cfg.save()
+    settings = json.loads(cfg.config_path.read_text())
+    del settings["telegram_bot_token"]
+    cfg.config_path.write_text(json.dumps(settings))
+    cfg.refresh()
+    cfg.morning_briefing_time = "08:59"
+    with patch("anima.config.os.replace", side_effect=OSError("disk full")):
+        if web:
+            assert post_json(home, "/api/settings", {"telegram_bot_token": "NEW:example"})[0] == 500
+        else:
+            assert not cfg.mutate(lambda c: setattr(c, "telegram_bot_token", "NEW:example"))["ok"]
+    assert cfg.mutate(lambda c: setattr(c, "ui_language", "uk"))["ok"]
+    saved = json.loads(cfg.config_path.read_text())
+    assert "telegram_bot_token" not in saved
+    assert saved["morning_briefing_time"] == "08:59"
+
+
+@pytest.mark.parametrize("duration,elapsed", [("P1D", 23), ("PT24H", 24), ("P1DT2H", 25), ("P1W", 167)])
+def test_calendar_nominal_days_follow_local_clock(home, duration, elapsed):
+    now = datetime(2026, 3, 6, 16, tzinfo=timezone.utc)
+    file = home.config.home / "events.ics"
+    file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Weekend\n"
+                    "DTSTART;TZID=America/New_York:20260306T120000\nRRULE:FREQ=DAILY;COUNT=2\n"
+                    f"DURATION:{duration}\nEND:VEVENT\nEND:VCALENDAR\n")
+    home.config.calendar_ics_paths = [str(file)]
+    home.config.connectors_enabled = True
+    events = home.connectors.fetch_calendar_events(now_utc=now, hours_ahead=48)
+    assert len(events) == 2
+    assert datetime.fromisoformat(events[1]["end"]) - datetime.fromisoformat(events[1]["start"]) == timedelta(hours=elapsed)
+
+
+@pytest.mark.parametrize("change", ["remove", "remove_rescan", "replace", "missing"])
+def test_calendar_alert_follows_explicit_source_revocation(home, change):
+    from pathlib import Path
+    add_calendar(home, ("a", "Private day", 10, 40), ("b", "Private event", 25, 50))
+    home.proactive.trigger_briefing(manual=True)
+    file = Path(home.config.calendar_ics_paths[0])
+    if change == "missing":
+        file.unlink()
+    elif change == "replace":
+        new = file.with_name("new.ics")
+        new.write_text(file.read_text().replace("Private", "New"))
+        home.config.calendar_ics_paths = [str(new)]
+        home.monitors.tick_due()
+    else:
+        home.config.calendar_ics_paths = []
+    if change in ("missing", "remove_rescan"):
+        home.monitors.run_monitor_by_id(home.monitors.list_monitors()[0]["id"])
+    home.wake_being("primary", "pending")
+    first = prompt(home)
+    assert "Morning Briefing Context" in first and "Travel" in first
+    assert ("Private day" in first) == (change == "missing")
+    assert ("New day" in first) == (change == "replace")
+    assert ("calendar_conflict" in first) == (change in ("missing", "replace"))
+
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_telegram_does_not_substitute_a_new_draft_for_queued_file(home, changed):
+    file = home.config.rooms_dir / "primary" / "report.txt"
+    file.parent.mkdir(exist_ok=True, parents=True)
+    file.write_text("First")
+    home.router.complete_with_failover.side_effect = [tool("message_creator", file_path=file.name), sleep()]
+    home.wake_being("primary")
+    row = home.store.query_one("SELECT id, attachments FROM messages WHERE recipient_type='creator'")
+    if changed:
+        file.write_text("Other")
+    bridge = TelegramBridge(home)
+    with patch.object(bridge, "send_document") as send, patch.object(bridge, "_send_notice") as notice:
+        for _ in range(2):
+            bridge._send_outgoing_attachments("42", "primary", row["attachments"], row["id"])
+    assert notice.call_count == int(changed)
+    assert send.call_count == int(not changed)
+    if not changed:
+        assert send.call_args.args[1] == b"First"
+
+
+
+def test_removing_one_feed_retains_other_feed_during_outage(home):
+    from pathlib import Path
+    add_calendar(home, ("a", "Retained day", 10, 40))
+    first = Path(home.config.calendar_ics_paths[0])
+    second = first.with_name("another.ics")
+    second.write_text(first.read_text().replace("Retained", "Revoked").replace("UID:a", "UID:b"))
+    home.config.calendar_ics_paths.append(str(second))
+    mon = home.monitors.list_monitors()[0]
+    home.monitors.run_monitor(mon)
+    home.config.calendar_ics_paths = [str(first)]
+    first.unlink()
+    home.monitors.run_monitor(mon)
+    home.wake_being("primary", "pending")
+    first = prompt(home)
+    assert "Retained day" in first and "Revoked day" not in first and "calendar_conflict" not in first
+
+
+def test_prep_keys_preserve_distinct_long_uid_on_upgrade(home):
+    uid = "a" * 165
+    add_calendar(home, (uid + "1", "Standup", 10, 40))
+    start = home.monitors.unconsumed_signals("primary")[0]["detail"]["start"]
+    with home.store.tx() as c:
+        old_key = f"cal_prep:urgent:{start}:Standup:{uid}1"
+        c.execute("UPDATE life_signals SET dedup_key=? WHERE category='meeting_prep'", (old_key[:160],))
+    file = home.config.home / "test.ics"
+    raw = file.read_text()
+    event = raw[raw.index("BEGIN:VEVENT"):raw.index("END:VCALENDAR")]
+    file.write_text(raw.replace("END:VCALENDAR", event.replace(uid + "1", uid + "2") + "END:VCALENDAR"))
+    home.monitors.run_monitor(home.monitors.list_monitors()[0])
+    alerts = home.monitors.unconsumed_signals("primary")
+    assert sorted(x["detail"]["uid"] for x in alerts if x["category"] == "meeting_prep") == [uid + "1", uid + "2"]
