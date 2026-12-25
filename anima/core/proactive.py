@@ -8,7 +8,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
-from ..store import Store, utc_now
+from ..store import Store, parse_row_id, utc_now
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -133,6 +133,8 @@ class ApprovalQueue:
         return out
 
     def get(self, approval_id: int, *, being_id: str | None = None) -> dict[str, Any] | None:
+        if parse_row_id(approval_id) is None:
+            return None
         row = self.store.query_one(
             "SELECT * FROM pending_approvals WHERE id=? AND (? IS NULL OR being_id=?)",
             (int(approval_id), being_id, being_id),
@@ -155,6 +157,8 @@ class ApprovalQueue:
         note: str = "",
     ) -> dict[str, Any]:
         """Atomically approve or reject a pending request (prevents double-execution)."""
+        if parse_row_id(approval_id) is None:
+            return {"ok": False, "error": "Invalid approval ID."}
         lock = self.world.approval_lock(approval_id)
         if not lock.acquire():
             return {"ok": False, "error": f"Approval #{approval_id} is already being decided."}

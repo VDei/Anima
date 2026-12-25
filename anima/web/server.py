@@ -17,6 +17,7 @@ from typing import Any
 from ..channels.telegram import TelegramBridge
 from ..core.being import BeingRoom
 from ..core.world import World
+from ..store import parse_row_id
 
 STATIC_DIR = Path(__file__).with_name("static")
 CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'"
@@ -310,6 +311,12 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
             if any(not isinstance(data[key], bool) for key in flags & data.keys()):
                 self._send_json({"ok": False, "error": "Expected a JSON boolean."}, 400)
                 return
+
+            if path.startswith(("/api/approvals/", "/api/tasks/", "/api/monitors/")):
+                parts = [p for p in path.split("/") if p]
+                if len(parts) == 4 and parse_row_id(parts[2]) is None:
+                    self._send_json({"ok": False, "error": "Invalid record ID."}, 400)
+                    return
 
             if path.startswith("/api/approvals/"):
                 parts = [p for p in path.split("/") if p]

@@ -30,7 +30,10 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from ..store import Store, utc_now
 from ..tools.connectors import (
+    PARTIAL_CALENDAR,
+    STALE_REVISION,
     _is_public_url,
+    _revision_key,
     detect_calendar_conflicts,
     upcoming_meeting_prep,
     wrap_untrusted_external,
@@ -773,6 +776,7 @@ class MonitorEngine:
         self, being_id: str, now: datetime, end: datetime,
         events: list[dict[str, Any]], conflicts: list[dict[str, Any]], *, scan_warnings: list[str],
         upcoming: list[dict[str, Any]], urgent_minutes: int, cancellations: list[dict[str, Any]],
+        briefing_events: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
         """Withdraw only stale, unreserved alerts inside a verified calendar window."""
         def slot(event: dict[str, Any]) -> tuple[str, str, str]:
@@ -786,7 +790,16 @@ class MonitorEngine:
 
         # Missing sources cannot disprove an alert, but a known replacement
         # of its occurrence can change the title, duration or availability.
-        complete = not scan_warnings
+        stale_slots = {(e["stale_uid"], e["stale_slot"]) for e in cancellations if "stale_uid" in e}
+        complete = not (set(scan_warnings) - {PARTIAL_CALENDAR, STALE_REVISION})
+
+        def verified(event):
+            if not complete or not stale_slots:
+                return complete
+            uid = _revision_key(event.get("uid", ""))
+            stamp = _parse_iso(event.get("recurrence_id") or event["start"])
+            return (uid, "") not in stale_slots and (uid, _revision_key(stamp)) not in stale_slots
+
         busy = [e for e in events if not e.get("transparent") and not e.get("all_day")]
         revised = {e["uid"]: e["replacement_start"] for e in cancellations if e.get("master")}
         series = {e["uid"]: e["series_sequence"] for e in cancellations if "series_sequence" in e}
@@ -828,12 +841,9 @@ class MonitorEngine:
             detail = json.loads(row["detail"])
             if row["category"] == "briefing" and self._includes_calendar(row["summary"], detail):
                 if calendar is None:
-                    horizon = min(end, now + timedelta(hours=24))
-                    scoped = [e for e in events if datetime.fromisoformat(e["start"]) < horizon]
-                    warnings = list(scan_warnings)
-                    if horizon < now + timedelta(hours=24):
-                        warnings.insert(0, "Only the scanned part of the day is shown.")
-                    calendar = self.world.connectors.summarize_calendar_events(scoped, warnings, now)
+                    horizon = now + timedelta(hours=24)
+                    scoped = [e for e in briefing_events if datetime.fromisoformat(e["start"]) < horizon]
+                    calendar = self.world.connectors.summarize_calendar_events(scoped, scan_warnings, now)
                 base = self._briefing_base(detail)
                 heading, _, notes = base.partition("\n\n")
                 replacement = "\n\n".join(filter(None, (heading, self.world.proactive.calendar_section(calendar), notes)))
@@ -856,21 +866,22 @@ class MonitorEngine:
                 )
                 promoted = current and current["minutes_until"] <= urgent_minutes and row["severity"] != "urgent"
                 if (changed or promoted or start < now or superseded(detail)
-                        or (complete and start < end and slot(detail) not in live)):
+                        or (verified(detail) and start < end and slot(detail) not in live)):
                     stale.append(row)
             elif row["category"] == "calendar_conflict":
                 pair = (detail["event_a"], detail["event_b"])
                 expired = min(datetime.fromisoformat(e["end"]) for e in pair) <= now
                 in_window = max(datetime.fromisoformat(e["start"]) for e in pair) < end
                 if (expired or any(superseded(e) for e in pair)
-                        or (complete and in_window and frozenset(map(conflict_slot, pair)) not in overlaps)):
+                        or (in_window and all(map(verified, pair)) and frozenset(map(conflict_slot, pair)) not in overlaps)):
                     stale.append(row)
         self._withdraw_alerts(being_id, stale)
         return stale
 
     def reconcile_calendar_read(
         self, events: list[dict[str, Any]], cancellations: list[dict[str, Any]], warnings: list[str],
-        now: datetime, end: datetime, stamp: dict[str, str], *, except_being: str | None = None,
+        now: datetime, end: datetime, stamp: dict[str, str], *,
+        briefing_events: list[dict[str, Any]], except_being: str | None = None,
     ) -> None:
         """Correct existing notifications without subscribing anyone to new ones."""
         def occurrence(event):
@@ -895,7 +906,7 @@ class MonitorEngine:
                 bid = target["being_id"]
                 stale = self._retire_calendar_alerts(
                     bid, now, end, events, conflicts, scan_warnings=warnings, upcoming=upcoming,
-                    urgent_minutes=-1, cancellations=cancellations,
+                    urgent_minutes=-1, cancellations=cancellations, briefing_events=briefing_events,
                 )
                 # Only a replacement at a previously queued time inherits
                 # its priority. New time slots belong to the configured monitor.
@@ -1002,9 +1013,10 @@ class MonitorEngine:
             stamp = {}
             warnings: list[str] = []
             cancellations = []
+            briefing_events = []
             events = self.world.connectors.fetch_calendar_events(
                 hours_ahead=hours_ahead, now_utc=now_dt, warnings=warnings, cancellations=cancellations,
-                still_current=still_current, stamp=stamp,
+                still_current=still_current, stamp=stamp, briefing_events=briefing_events,
             )
             if not still_current():
                 return [], {}
@@ -1036,12 +1048,12 @@ class MonitorEngine:
                 self._retire_calendar_alerts(
                     being_id, now_dt, now_dt + timedelta(hours=max(1, hours_ahead)),
                     events, conflicts, scan_warnings=warnings, upcoming=upcoming, urgent_minutes=urgent_prep_mins,
-                    cancellations=cancellations,
+                    cancellations=cancellations, briefing_events=briefing_events,
                 )
 
                 self.reconcile_calendar_read(
                     events, cancellations, warnings, now_dt, now_dt + timedelta(hours=max(1, hours_ahead)),
-                    stamp, except_being=being_id,
+                    stamp, briefing_events=briefing_events, except_being=being_id,
                 )
                 # Reconcile and publish one scan together. Another monitor can
                 # cover the same event with a different threshold.

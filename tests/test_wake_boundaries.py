@@ -3971,3 +3971,133 @@ def test_encoded_forward_is_saved_as_readable_email(home):
     parsed = message_from_bytes(Path(att["path"]).read_bytes(), policy=policy.default)
     assert parsed["Subject"] == "Invitation" and "Thursday" in parsed.get_content()
     assert "Please decline." in item["content"]
+
+def test_approval_owner_and_requested_id_are_visible_across_creator_channels(home, capsys):
+    nora = companion(home)
+    home.config.telegram_bot_token = "111:first"
+    home.config.telegram_chat_id = "123"
+    home.config.save()
+    for i in range(22):
+        home.approvals.create(being_id=nora if i % 2 else "primary", action_type="external_action",
+                              summary="Same request", payload={"text": "Same message"})
+    assert nora in home.handle_creator_input("/approval 2")["reply"]
+    assert nora in home.handle_creator_input("/approve")["reply"]
+    telegram = TelegramBridge(home)
+    telegram.send_text = Mock(return_value={"ok": True})
+    telegram.deliver_pending()
+    assert any(nora in call.args[1] for call in telegram.send_text.call_args_list)
+    args = ["--home", str(home.config.home), "approvals", "list"]
+    assert cli.main(args + ["2"]) == 0
+    out = capsys.readouterr().out
+    assert nora in out and "#2 " in out and "#22 " not in out
+    assert cli.main(args + ["--all"]) == 0
+    out = capsys.readouterr().out
+    assert "#2 " in out and "#22 " in out and nora in out
+    assert cli.main(args + ["456"]) != 0
+    assert len(home.approvals.list(status="pending")) == 22
+
+
+@pytest.mark.parametrize("value", ["²", "0", "9999999999999999999999999", "2" * 5000])
+def test_bad_approval_ids_never_interrupt_delivery_or_create_locks(home, value):
+    home.approvals.create(being_id="primary", action_type="external_action", summary="Demo")
+    for command in ("/approval", "/approve", "/reject"):
+        assert not home.handle_creator_input(command + " " + value)["ok"]
+    if value.isascii():
+        for target in ("approvals/{}/approve", "tasks/{}/cancel", "monitors/{}/toggle"):
+            code, _ = post_json(home, "/api/" + target.format(value), {"enabled": True})
+            assert code in (400, 404)
+    assert not list(home.config.home.glob(".approval-*.lock"))
+    assert home.approvals.get(1)["status"] == "pending"
+
+@pytest.mark.parametrize("lookup", ["tool", "monitor", "other_monitor"])
+@pytest.mark.parametrize("change", ["unchanged", "renamed", "cancelled"])
+def test_narrow_scan_preserves_full_briefing_window(home, lookup, change):
+    from pathlib import Path
+    add_calendar(home, ("flight", "Flight", 480, 540), ("later", "Tomorrow", 1800, 1860))
+    nora = companion(home)
+    home.proactive.trigger_briefing(manual=True)
+    file = Path(home.config.calendar_ics_paths[0])
+    if change == "renamed":
+        file.write_text(file.read_text().replace("Flight", "New gate"))
+    if change == "cancelled":
+        file.write_text(file.read_text().replace("SUMMARY:Flight", "SUMMARY:Flight\nSTATUS:CANCELLED"))
+    if lookup == "tool":
+        ctx = ToolContext(home.store, home.memory, nora, None, home.config.rooms_dir, home.config,
+                          connectors=home.connectors)
+        view = execute_tool(ctx, "connectors", {"action": "meeting_prep", "within_minutes": 60})
+        assert "Flight" not in view and "New gate" not in view
+    else:
+        mon = home.monitors.add_monitor(kind="calendar", name="Brief",
+                                        being_id=nora if lookup == "other_monitor" else "primary",
+                                        config={"hours_ahead": 3})
+        assert home.monitors.run_monitor(mon)["state"]["events_seen"] == 0
+    sig, = home.monitors.unconsumed_signals("primary")
+    assert sig["detail"]["calendar_events"] == int(change != "cancelled")
+    assert home.wake_being("primary", "pending")["ok"]
+    first = prompt(home)
+    assert ("Flight" in first) == (change == "unchanged")
+    assert ("New gate" in first) == (change == "renamed")
+    assert "Tomorrow" not in first
+
+
+@pytest.mark.parametrize("kind", ["master", "exception"])
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_cached_complete_feed_does_not_restore_lower_sequence(home, kind, cancelled):
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file = cfg.home / "events.ics"
+    cfg.calendar_ics_paths = [str(file)]
+    cfg.save()
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    when = (now + timedelta(minutes=15)).strftime("%Y%m%dT%H%M%SZ")
+    def update(seq, title, cancel=False, second=False):
+        master = (f"BEGIN:VEVENT\nUID:a\nSUMMARY:Master\nDTSTART:{when}\n"
+                  "RRULE:FREQ=DAILY;COUNT=3\nDURATION:PT5M\nEND:VEVENT\n" if kind == "exception" else "")
+        instance = f"RECURRENCE-ID:{when}\n" if kind == "exception" else ""
+        removed = "STATUS:CANCELLED\n" if cancel else ""
+        unrelated = (f"BEGIN:VEVENT\nUID:b\nSUMMARY:Removed\nDTSTART:{now + timedelta(minutes=55):%Y%m%dT%H%M%SZ}\n"
+                     "DURATION:PT15M\nEND:VEVENT\n" if second else "")
+        file.write_text("BEGIN:VCALENDAR\n" + master + f"BEGIN:VEVENT\nUID:a\nSUMMARY:{title}\n"
+                        f"DTSTART:{when}\nSEQUENCE:{seq}\n{instance}{removed}DURATION:PT5M\nEND:VEVENT\n"
+                        + unrelated + "END:VCALENDAR\n")
+    update(2, "Current", cancelled, True)
+    mon = home.monitors.add_monitor(kind="calendar", name="Day")
+    home.monitors.run_monitor(mon, now_utc=now)
+    update(1, "Stale")
+    with closing(World(Config.load(cfg.home))) as again:
+        for _ in range(2):
+            state = again.monitors.run_monitor(mon, now_utc=now)["state"]
+            assert state["warnings"]
+            pending = again.monitors.unconsumed_signals("primary")
+            assert [r["detail"]["title"] for r in pending] == ([] if cancelled else ["Current"])
+            assert bool(again.get_being()["wake_requested_at"]) != cancelled
+        update(3, "Restored")
+        assert not again.monitors.run_monitor(mon, now_utc=now)["state"]["warnings"]
+        assert [r["detail"]["title"] for r in again.monitors.unconsumed_signals("primary")] == ["Restored"]
+        file.write_text("BEGIN:VCALENDAR\nEND:VCALENDAR\n")
+        again.monitors.run_monitor(mon, now_utc=now)
+        assert not again.monitors.unconsumed_signals("primary")
+
+def test_urgent_bill_reassigned_during_failed_request_wakes_new_recipient(home):
+    nora = companion(home)
+    mailbox(home, "billing@example.org", "Invoice due today")
+    mon = home.monitors.add_monitor(being_id=nora, kind="email_triage", name="Bills")
+    home.config.save()
+    home.email_channel.tick_due()
+    alert, = home.monitors.unconsumed_signals(nora)
+    assert alert["severity"] == "urgent"
+    with closing(World(Config.load(home.config.home))) as w:
+        def transfer(*args, **kwargs):
+            assert "Invoice due today" not in kwargs["messages"][0]["text"]
+            w.monitors.toggle_monitor(mon["id"], False)
+            w.monitors.dismiss_disabled_prompts()
+            assert w.get_being()["wake_requested_at"]
+            raise ProviderError("unavailable")
+        home.router.complete_with_failover.side_effect = transfer
+        assert not home.wake_being("primary")["ok"]
+    assert home.get_being()["wake_requested_at"]
+    assert not home.monitors.unconsumed_signals(nora)
+    home.router.complete_with_failover.side_effect = sleep
+    assert home.wake_being("primary", "pending")["ok"]
+    assert "Invoice due today" in prompt(home)
+    assert not home.monitors.unconsumed_signals("primary")

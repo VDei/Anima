@@ -22,7 +22,7 @@ from ..memory.lora import export_lora_dataset, run_lora_training
 from ..memory.recall import MemoryEngine
 from ..providers.base import ProviderError, parse_model_spec
 from ..providers.router import ModelRouter
-from ..store import Store, utc_now
+from ..store import Store, parse_row_id, utc_now
 from ..tools.browser import BrowserManager
 from ..tools.computer import ComputerController
 from ..tools.connectors import ConnectorManager
@@ -421,13 +421,15 @@ class World:
                 self.publish("computer_use_updated", self.computer.status())
                 return {"ok": True, "command": cmd, "reply": "Computer Use access revoked."}
 
+            if cmd in ("/approval", "/approve", "/reject") and arg and parse_row_id(arg) is None:
+                return {"ok": False, "command": cmd, "reply": "Invalid approval ID."}
             if cmd == "/approval":
-                item = self.approvals.get(int(arg)) if arg.isdigit() else None
+                item = self.approvals.get(int(arg)) if arg else None
                 if not item:
                     return {"ok": False, "command": cmd, "reply": "Use /approval <existing ID>."}
                 detail = self.approvals.format_payload_preview(item)
                 return {"ok": True, "command": cmd, "reply": (
-                    f"#{item['id']} [{item['status']}] {item['summary']}\n{detail}\n{item['result']}"
+                    f"#{item['id']} [{item['status']}] {item['being_id']} ({item['action_type']}) {item['summary']}\n{detail}\n{item['result']}"
                 ).strip()}
 
             if cmd == "/approve":
@@ -439,7 +441,7 @@ class World:
                     for p in pend:
                         preview = self.approvals.format_payload_preview(p, max_body=160)
                         extra = ("\n  " + preview.replace("\n", "\n  ")) if preview else ""
-                        lines.append(f"- #{p['id']} [{p['action_type']}]: {p['summary']}{extra}")
+                        lines.append(f"- #{p['id']} [{p['action_type']}] {p['being_id']} — {p['summary']}{extra}")
                     return {"ok": True, "command": "/approve", "reply": "Pending approvals (full details: /approval <id>):\n" + "\n".join(lines) + "\nReply `/approve <id>` or `/reject <id>`."}
                 res = self.approvals.decide(int(arg), approve=True, decided_by=channel)
                 return {"ok": bool(res.get("ok")), "command": "/approve", "reply": res.get("error") or f"Approval #{arg} → `{res['status']}`. {res.get('result', '')}".strip()}

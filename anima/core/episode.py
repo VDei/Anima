@@ -82,10 +82,10 @@ def _load_message_images(rows: list[dict[str, Any]], *, max_images: int = 4) -> 
 
 
 def _follow_up_wake(
-    c: sqlite3.Connection, being_id: str, now: str, *, backoff_after: tuple[int, int] | None = None,
+    c: sqlite3.Connection, being_id: str, now: str, *, backoff_after: tuple[int, set[int]] | None = None,
 ) -> str | None:
     """Preserve concurrent arrivals, but defer the alert backlog during provider backoff."""
-    message_id, signal_id = backoff_after or (0, 0)
+    message_id, prior_signals = backoff_after or (0, set())
     unread = c.execute(
         "SELECT 1 FROM messages WHERE recipient_type='being' AND recipient_id=? AND read_at IS NULL "
         "AND requests_wake=1 AND id>? LIMIT 1",
@@ -94,11 +94,10 @@ def _follow_up_wake(
     if unread:
         return now
     urgent = c.execute(
-        "SELECT 1 FROM life_signals WHERE being_id=? AND severity='urgent' "
-        "AND consumed_at IS NULL AND episode_id IS NULL AND id>? LIMIT 1",
-        (being_id, signal_id),
-    ).fetchone()
-    return now if urgent else None
+        "SELECT id FROM life_signals WHERE being_id=? AND severity='urgent' "
+        "AND consumed_at IS NULL AND episode_id IS NULL", (being_id,),
+    )
+    return now if any(row["id"] not in prior_signals for row in urgent) else None
 
 
 def _drain_mid_episode_messages(
@@ -397,11 +396,14 @@ def run_episode(
 
     # A concurrent request deserves a fresh wake. Snapshot both queues at
     # once so a backlog already present cannot cause an endless retry loop.
-    cutoff = store.query_one(
-        "SELECT (SELECT COALESCE(MAX(id), 0) FROM messages) AS message_id, "
-        "(SELECT COALESCE(MAX(id), 0) FROM life_signals) AS signal_id"
-    )
-    inbox_at_start = (cutoff["message_id"], cutoff["signal_id"])
+    # A returned delegation can bring an old ID into this resident's queue.
+    with store.tx() as c:
+        last_message = c.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0]
+        prior_signals = {row["id"] for row in c.execute(
+            "SELECT id FROM life_signals WHERE being_id=? AND consumed_at IS NULL AND severity='urgent'",
+            (being_id,),
+        )}
+    inbox_at_start = (last_message, prior_signals)
     rn_being_key = f"release_note:{being_id}"
     rn_seen_key = f"release_note_seen:{being_id}"
     resume = json.loads(running["resume_state"]) if running else {}

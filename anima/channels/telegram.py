@@ -823,7 +823,7 @@ class TelegramBridge:
                 try:
                     self._send_notice(
                         chat_id,
-                        f"🛡️ {bname} is asking for approval (#{aid}, {app['action_type']}):\n"
+                        f"🛡️ {bname} ({app['being_id']}) is asking for approval (#{aid}, {app['action_type']}):\n"
                         f"{app['summary']}{preview_block}\n\n"
                         f"Reply /approve {aid} to approve, or /reject {aid} to decline.",
                     )

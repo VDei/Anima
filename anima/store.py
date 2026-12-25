@@ -18,6 +18,15 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 
+def parse_row_id(value: Any) -> int | None:
+    """Parse a positive SQLite row ID before opening a file or binding a query."""
+    raw = str(value)
+    if len(raw) > 19 or not raw.isascii() or not raw.isdecimal():
+        return None
+    numeric = int(raw)
+    return numeric if 0 < numeric <= 2**63 - 1 else None
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 

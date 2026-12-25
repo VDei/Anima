@@ -682,12 +682,19 @@ def cmd_approvals(args: argparse.Namespace) -> int:
     world = _world(args)
     try:
         if args.action == "list":
-            items = world.approvals.list(status=None if args.all else "pending", limit=20)
+            if args.id is not None:
+                item = world.approvals.get(args.id)
+                if not item:
+                    print("Approval not found.", file=sys.stderr)
+                    return 1
+                items = [item]
+            else:
+                items = world.approvals.list(status=None if args.all else "pending", limit=-1)
             if not items:
                 print("No approvals found.")
                 return 0
             for a in items:
-                print(f"- #{a['id']} [{a['status']}] ({a['action_type']}) {a['summary']}")
+                print(f"- #{a['id']} [{a['status']}] {a['being_id']} ({a['action_type']}) {a['summary']}")
                 preview = world.approvals.format_payload_preview(a)
                 if preview:
                     for ln in preview.splitlines():
@@ -878,7 +885,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s_app = sub.add_parser("approvals", help="Inspect or decide Human-in-the-Loop approval requests")
     s_app.add_argument("action", choices=["list", "approve", "reject"], help="Approval action")
-    s_app.add_argument("id", nargs="?", type=int, help="Approval ID (for approve/reject)")
+    s_app.add_argument("id", nargs="?", type=int, help="Approval ID to inspect, approve or reject")
     s_app.add_argument("--all", action="store_true", help="Show decided approvals too")
     s_app.set_defaults(func=cmd_approvals)
 
