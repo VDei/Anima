@@ -98,7 +98,7 @@ class ApprovalQueue:
 
     def list(
         self, *, being_id: str | None = None, status: str | None = None,
-        limit: int = 25, telegram_after: int | None = None,
+        limit: int = 25, telegram_after: int | None = None, telegram_destination: str = "",
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -111,8 +111,9 @@ class ApprovalQueue:
         order = "id DESC"
         if telegram_after is not None:
             clauses.append(
-                "NOT EXISTS (SELECT 1 FROM kv WHERE key='tg_approval_notified:' || pending_approvals.id)"
+                "NOT EXISTS (SELECT 1 FROM kv WHERE key='tg_approval_notified:' || pending_approvals.id AND value=?)"
             )
+            params.append(json.dumps(telegram_destination) if telegram_destination else "true")
             # Rotate past failed deliveries, wrapping to retry them after
             # pending approvals that have not yet had a chance to send.
             order = "(id <= ?), id ASC"

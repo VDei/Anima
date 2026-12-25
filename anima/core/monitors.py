@@ -152,8 +152,11 @@ class MonitorEngine:
                 retire |= self.world.habits.is_quiet_hours(bid)
             elif category == "briefing" and not retire:
                 schedule = [cfg.morning_briefing_time, cfg.user_timezone]
-                if not detail.get("manual") and detail.get("schedule", schedule) != schedule:
-                    row["reschedule"] = detail["queued_at"]
+                today = now.astimezone(cfg.get_timezone()).date().isoformat()
+                if not detail.get("manual") and str(detail.get("day") or today) < today:
+                    retire = True
+                elif not detail.get("manual") and detail.get("schedule", schedule) != schedule:
+                    row["reschedule"] = detail.get("queued_at")
                     retire = True
                 elif not cfg.connectors_enabled and self._includes_calendar(row["summary"], detail):
                     row["replacement"] = self._briefing_base(detail)
@@ -231,7 +234,7 @@ class MonitorEngine:
                         self.store.kv_set(f"last_briefing_at:{bid}", "")
                         self.store.kv_set(f"last_briefing_day:{bid}", "")
             for bid in affected:
-                c.execute(
+                cleared = c.execute(
                     "UPDATE beings SET wake_requested_at=NULL WHERE id=? "
                     "AND NOT EXISTS (SELECT 1 FROM messages WHERE recipient_type='being' AND recipient_id=? "
                     "AND read_at IS NULL AND requests_wake=1) "
@@ -239,6 +242,15 @@ class MonitorEngine:
                     "AND NOT EXISTS (SELECT 1 FROM episodes WHERE being_id=? AND status='running')",
                     (bid, bid, bid, bid),
                 )
+                if cleared.rowcount:
+                    retry_key = f"signal_retry:{bid}"
+                    prior = self.store.kv_get(retry_key)
+                    if prior:
+                        c.execute(
+                            "UPDATE beings SET next_wake_at=? WHERE id=? AND next_wake_at=?",
+                            (prior["scheduled"], bid, prior["retry_at"]),
+                        )
+                        c.execute("DELETE FROM kv WHERE key=?", (retry_key,))
 
     def record_signal(
         self,

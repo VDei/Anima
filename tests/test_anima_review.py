@@ -746,7 +746,8 @@ def test_opted_out_letters_remain_in_history_but_never_become_habit_samples(worl
 
 def queue_automatic_prompts(world):
     world.config.morning_briefing_enabled = world.config.life_checkin_enabled = True
-    world.proactive.trigger_briefing(now_local=MORNING)
+    # This wake must still be due when the crash is injected.
+    assert world.proactive.trigger_briefing()["signal"]["created"]
     world.monitors.record_signal(
         being_id="primary", category="life_checkin", severity="urgent",
         title="Automatic check-in", summary="Diary prompt", dedup_key="life_checkin",

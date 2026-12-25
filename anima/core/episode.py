@@ -245,6 +245,9 @@ def _upgrade_turn(
     voice = False
     first = turns[0].get("text", "") if turns else ""
     batches = [t.get("text", "") for t in turns[1:] if t["role"] == "user"]
+    # A wrap-up instruction can follow a letter before the next response.
+    last_reply = max((i for i, t in enumerate(turns) if t["role"] == "assistant"), default=0)
+    pending_batches = [t.get("text", "") for t in turns[last_reply + 1:] if t["role"] == "user"]
     initial = []
     reservations = []
     for row in rows:
@@ -256,9 +259,7 @@ def _upgrade_turn(
         in_prompt = any(entry in first for entry in entries) or (reserved and not running["steps"])
         if in_prompt:
             initial.append(row)
-        final_batch = mid_turn and turns[-1]["role"] == "user" and any(
-            entry in turns[-1].get("text", "") for entry in entries
-        )
+        final_batch = any(entry in batch for batch in pending_batches for entry in entries)
         if (in_prompt and not running["steps"]) or final_batch:
             reservations.append(row["id"])
         if row["sender_type"] == "creator":
@@ -919,6 +920,7 @@ def run_episode(
                 "UPDATE episodes SET status = 'done', ended_at = ?, summary = ?, mood = ?, intention = ?, steps = ? WHERE id = ?",
                 (ended, summary, mood, intention, steps, episode_id),
             )
+            c.execute("DELETE FROM kv WHERE key=?", (f"signal_retry:{being_id}",))
             c.execute(
                 "UPDATE beings SET status = 'sleeping', next_wake_at = ?, state = ? WHERE id = ?",
                 (next_wake, json.dumps(latest_state, ensure_ascii=False), being_id),
@@ -950,6 +952,20 @@ def run_episode(
                 "UPDATE messages SET read_at=NULL, read_episode_id=NULL WHERE read_episode_id=?",
                 (episode_id,),
             )
+            # A failed first response to an urgent alert borrows the wake
+            # timer. Keep the resident's own schedule across retries/restarts.
+            retry_key = f"signal_retry:{being_id}"
+            prior = store.kv_get(retry_key, {})
+            scheduled = being["next_wake_at"]
+            if scheduled == prior.get("retry_at"):
+                scheduled = prior.get("scheduled")
+            if c.execute(
+                "SELECT 1 FROM life_signals WHERE episode_id=? AND consumed_at IS NULL AND severity='urgent'",
+                (episode_id,),
+            ).fetchone() and (scheduled is None or scheduled > now):
+                store.kv_set(retry_key, {"scheduled": scheduled, "retry_at": retry_at})
+            else:
+                c.execute("DELETE FROM kv WHERE key=?", (retry_key,))
             c.execute(
                 "UPDATE life_signals SET episode_id = NULL WHERE being_id = ? AND episode_id = ? AND consumed_at IS NULL",
                 (being_id, episode_id),

@@ -569,9 +569,18 @@ class ConnectorManager:
             problems.insert(0, "Calendar unavailable. The schedule could not be verified.")
         elif problems:
             problems.insert(0, "Partial calendar. Some events may be missing.")
-        all_events = [e for e in all_events if e["status"] != "CANCELLED"]
-        all_events.sort(key=lambda e: e["start"])
-        return all_events
+        # Multiple calendars may publish the same invitation. Never merge
+        # unrelated events just because their titles or times match.
+        seen = set()
+        events = []
+        for event in all_events:
+            occurrence = (event["uid"], event["start"], event["end"])
+            if event["status"] == "CANCELLED" or (event["uid"] and occurrence in seen):
+                continue
+            seen.add(occurrence)
+            events.append(event)
+        events.sort(key=lambda e: e["start"])
+        return events
 
     def local_event_time(self, iso_str: str) -> str:
         local = datetime.fromisoformat(iso_str).astimezone(self.config.get_timezone())

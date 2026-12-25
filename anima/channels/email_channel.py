@@ -304,7 +304,7 @@ class EmailChannel:
                 return [], None
             # For incremental polling, advance chronologically from oldest unseen; for recent summaries, take newest.
             parsed_uids.sort()
-            batch = parsed_uids[:max_fetch] if (only_unseen_imap and skip_seen) else parsed_uids[-max_fetch:]
+            batch = parsed_uids[:max_fetch] if (only_unseen_imap and skip_seen) else parsed_uids[-max_fetch:][::-1]
             max_seen_uid = last_uid
             for uid_int in batch:
                 uid_str = str(uid_int)

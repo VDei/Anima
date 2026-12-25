@@ -266,10 +266,12 @@ class FederationHub:
         now = utc_now()
         with self.store.tx() as c:
             existing = c.execute(
-                "SELECT id FROM federation_peers WHERE lower(name) = lower(?) LIMIT 1",
+                "SELECT * FROM federation_peers WHERE lower(name) = lower(?) LIMIT 1",
                 (clean_name,),
             ).fetchone()
             if existing:
+                if existing["url"] != clean_url or existing["token_env"] != clean_env:
+                    self._retire_endpoint(existing)
                 c.execute(
                     "UPDATE federation_peers SET name = ?, url = ?, token_env = ?, enabled = ? WHERE id = ?",
                     (clean_name, clean_url, clean_env, 1 if enabled else 0, int(existing["id"])),
@@ -293,8 +295,12 @@ class FederationHub:
 
     def remove_peer(self, name: str) -> bool:
         with self.store.tx() as c:
-            cur = c.execute("DELETE FROM federation_peers WHERE lower(name) = lower(?)", (str(name or "").strip(),))
-            return cur.rowcount > 0
+            peer = self.get_peer(name)
+            if not peer:
+                return False
+            self._retire_endpoint(peer)
+            c.execute("DELETE FROM federation_peers WHERE id=?", (peer["id"],))
+            return True
 
     def _decode_peer(self, row: dict[str, Any]) -> dict[str, Any]:
         out = dict(row)
@@ -329,19 +335,102 @@ class FederationHub:
             addresses[remote] = name
         self.store.kv_set(key, addresses)
 
+    def _thread_owners(self, local: str, tid: str) -> set[str]:
+        # A pair's latest dialog may already be on a different topic.
+        # Older addresses remain authoritative for replies to previous threads.
+        suffix = "," + json.dumps([local, tid], separators=(",", ":"))[1:]
+        owners = {
+            json.loads(row["key"].split(":", 1)[1])[0]
+            for row in self.store.query(
+                "SELECT key FROM kv WHERE key GLOB 'fed_reply:*' AND substr(key, -length(?))=?",
+                (suffix, suffix),
+            )
+        }
+        for row in self.store.query("SELECT key, value FROM kv WHERE key GLOB 'fed_dialog:*'"):
+            if json.loads(row["value"]).get("thread_id") == tid:
+                instance, resident, _ = json.loads(row["key"].split(":", 1)[1])
+                if resident == local:
+                    owners.add(instance)
+        return owners
+
+    def _retire_endpoint(self, peer: dict[str, Any]) -> None:
+        # Keep the old routing history to reject stale replies, but never let
+        # a replacement endpoint resume the last dialog under this alias.
+        self.store.kv_set(f"fed_route:{peer['name'].lower()}", "\x00" + uuid.uuid4().hex)
+        self.store.kv_set(f"fed_instance:{peer['id']}", None)
+
+    def _route(self, peer: dict[str, Any]) -> str:
+        alias = peer["name"].lower()
+        return self.store.kv_get(f"fed_route:{alias}", alias)
+
+    def _learn_instance(self, peer: dict[str, Any], response: dict[str, Any]) -> str:
+        # An instance name is a hint for inbound replies, not a unique ID.
+        name = _clean_single_line(response.get("instance"), 60).lower()
+        if not name or not response.get("ok"):
+            return ""
+        self.store.kv_set(f"fed_instance:{peer['id']}", [peer["url"], peer["token_env"], name])
+        return name
+
+    def _matching_routes(self, name: str) -> set[str]:
+        routes = set()
+        for peer in self.list_peers():
+            binding = self.store.kv_get(f"fed_instance:{peer['id']}") or []
+            instance = binding[2] if binding[:2] == [peer["url"], peer["token_env"]] else ""
+            if name in (instance, peer["name"].lower()):
+                routes.add(self._route(peer))
+        return routes
+
+    def _dialog_peer(self, peer: dict[str, Any], local: str, tid: str) -> str:
+        route = self._route(peer)
+        if not tid:
+            return route
+        owners = self._thread_owners(local, tid)
+        if not owners or route in owners:
+            return route
+        # A first inbound message can precede discovery of the remote
+        # instance name. Verify the alias before adopting that one thread.
+        if len(owners) != 1:
+            return ""
+        owner = next(iter(owners))
+        if owner.startswith("\x00") or self.get_peer(owner) or self.store.kv_get(f"fed_route:{owner}"):
+            return ""
+        if self._matching_routes(owner) - {route}:
+            return ""
+        ping = self.ping_peer(peer["name"])
+        if not ping.get("ok"):
+            return ""
+        with self.store.tx() as c:
+            if self._route(peer) != route or self._learn_instance(peer, ping["remote"]) != owner:
+                return ""
+            if self._matching_routes(owner) != {route}:
+                return ""
+            old_key = self._reply_key(owner, local, tid)
+            for remote, name in self.store.kv_get(old_key, {}).items():
+                self._remember_recipient(route, local, tid, remote, name)
+            c.execute("DELETE FROM kv WHERE key=?", (old_key,))
+            for row in self.store.query("SELECT key, value FROM kv WHERE key GLOB 'fed_dialog:*'"):
+                instance, resident, remote = json.loads(row["key"].split(":", 1)[1])
+                state = json.loads(row["value"])
+                if instance == owner and resident == local and state.get("thread_id") == tid:
+                    new_key = self._thread_key(route, local, remote)
+                    if self.store.kv_get(new_key, {}).get("updated_at", 0) <= state.get("updated_at", 0):
+                        self.store.kv_set(new_key, state)
+                    self._remember_recipient(route, local, tid, remote, remote)
+                    c.execute("DELETE FROM kv WHERE key=?", (row["key"],))
+        return route
+
     def _reply_target(self, peer: str, local: str, tid: str, requested: str) -> str:
         addresses = self.store.kv_get(self._reply_key(peer, local, tid), {}) if tid else {}
         if tid and not addresses:
             # Pre-upgrade dialogs already know their participants. Never
             # guess primary for a known thread under another peer alias.
-            known_thread = False
+            known_thread = bool(self._thread_owners(local, tid))
             for row in self.store.query("SELECT key, value FROM kv WHERE key GLOB 'fed_dialog:*'"):
                 if json.loads(row["value"]).get("thread_id") != tid:
                     continue
                 instance, resident, remote = json.loads(row["key"].split(":", 1)[1])
                 if resident != local:
                     continue
-                known_thread = True
                 if instance == peer:
                     addresses[remote] = remote
             if known_thread and not addresses:
@@ -551,11 +640,19 @@ class FederationHub:
         # Reserve both counters across processes. Never hold a SQLite write
         # transaction over HTTP, including when a peer calls us back.
         rate_key = f"fed_rl:out:{peer_key}"
+        thread_id = _clean_single_line(thread_id, 60)
+        dialog_peer = self._dialog_peer(peer, from_being_id, thread_id)
+        if not dialog_peer:
+            return {"ok": False, "error": "The selected peer does not match this thread."}
         with self.store.tx():
-            to_being = self._reply_target(peer_key, from_being_id, _clean_single_line(thread_id, 60), to_being.strip())
+            current = self.get_peer(peer["name"])
+            if (not current or not current["enabled"] or self._route(current) != dialog_peer
+                    or any(current[k] != peer[k] for k in ("id", "url", "token_env"))):
+                return {"ok": False, "error": "Peer changed before delivery."}
+            to_being = self._reply_target(dialog_peer, from_being_id, thread_id, to_being.strip())
             if not to_being:
                 return {"ok": False, "error": "Select the remote resident ID for this thread, or use a new thread."}
-            thread_key = self._thread_key(peer_key, from_being_id, to_being)
+            thread_key = self._thread_key(dialog_peer, from_being_id, to_being)
             ok_rl, err_rl = self._check_rate_limit("out", peer_key)
             if not ok_rl:
                 return {"ok": False, "error": err_rl}
@@ -632,9 +729,11 @@ class FederationHub:
         closing_tag = " (closing/FYI)" if not expect_reply else ""
         with self.store.tx() as c:
             recipient = _clean_single_line(resp.get("to_being") or to_being, 60)
-            self._remember_recipient(peer_key, from_being_id, tid, recipient, to_being)
-            if recipient != to_being and self.store.kv_get(thread_key) == reserved:
-                canonical = self._thread_key(peer_key, from_being_id, recipient)
+            if self._route(peer) == dialog_peer:
+                self._learn_instance(peer, resp)
+            self._remember_recipient(dialog_peer, from_being_id, tid, recipient, to_being)
+            canonical = self._thread_key(dialog_peer, from_being_id, recipient)
+            if canonical != thread_key and self.store.kv_get(thread_key) == reserved:
                 current = self.store.kv_get(canonical, {})
                 if current.get("updated_at", 0) <= reserved["updated_at"]:
                     self.store.kv_set(canonical, reserved)
@@ -679,6 +778,12 @@ class FederationHub:
 
         # Commit quota, turn, letter and wake request as one inbox receipt.
         with self.store.tx() as c:
+            routes = self._matching_routes(peer_key)
+            if len(routes) > 1:
+                routes &= self._thread_owners(bid, req_tid) if req_tid else set()
+                if len(routes) != 1:
+                    return {"ok": False, "status_code": 409, "error": "Ambiguous remote home. Use a unique instance name."}
+            dialog_peer = next(iter(routes), peer_key)
             raw_max = self.world.config.federation_max_per_hour
             max_per_hour = 60 if raw_max is None else int(raw_max)
             if max_per_hour > 0:
@@ -696,9 +801,9 @@ class FederationHub:
                 self.store.kv_set("fed_rl:in:_global", g_stamps)
             remote_id = _clean_single_line(payload.get("from_being_id") or payload.get("from_being_name"), 60)
             remote_id = remote_id or "primary"
-            key = self._thread_key(peer_key, bid, remote_id)
+            key = self._thread_key(dialog_peer, bid, remote_id)
             tid, turn = self._advance_thread(key, thread_id=req_tid, topic=topic)
-            self._remember_recipient(peer_key, bid, tid, remote_id, safe_name)
+            self._remember_recipient(dialog_peer, bid, tid, remote_id, safe_name)
 
             inferred_closing = (expect_reply is None) and (turn >= 2) and _looks_like_closing(text)
             # Never urgently wake a sleeping being for an explicit closing/FYI or a late inferred pleasantry
@@ -765,6 +870,7 @@ class FederationHub:
             "ok": True,
             "status_code": 200,
             "message_id": msg_id,
+            "instance": self.instance_name(),
             "to_being": bid,
             "thread_id": tid,
             "turn": turn,

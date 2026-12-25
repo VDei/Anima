@@ -24,6 +24,7 @@ import tempfile
 import threading
 import urllib.error
 import urllib.request
+import uuid
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -89,6 +90,23 @@ def _is_permanent(exc: Exception) -> bool:
     return isinstance(exc, (ValueError, LookupError, TypeError, AttributeError))
 
 
+class _PairingChanged(RuntimeError):
+    """Stop processing a batch without acknowledging another bot's update."""
+
+
+def _save_inbox_copy(inbox: Path, name: str, data: bytes, receipt: str) -> str:
+    """Keep the original name if available, without replacing an earlier delivery."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    try:
+        fd = os.open(inbox / name, flags, 0o600)
+    except FileExistsError:
+        name = f"{receipt}_{name}"
+        fd = os.open(inbox / name, flags, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+    return name
+
+
 class TelegramBridge:
     """Two-way Telegram bridge for Anima.
 
@@ -113,6 +131,7 @@ class TelegramBridge:
         self.openai_stt_url = openai_stt_url
         self._stop = threading.Event()
         self._approval_cursor = 0
+        self._destination: ContextVar[str | None] = ContextVar("telegram_destination", default=None)
         # All parts of one delivery (text, voice and files) have the same owner.
         # Service notifications have no conversational owner or quotable body.
         self._sender: ContextVar[str | None] = ContextVar("telegram_sender", default="primary")
@@ -123,8 +142,21 @@ class TelegramBridge:
     def enabled(self) -> bool:
         return bool(self.world.config.get_telegram_token())
 
+    def _current_token(self) -> str:
+        # Recheck the pairing per request, including multipart uploads and
+        # chunks after a slow send. Never hold a config lock across network I/O.
+        cfg = self.world.config
+        with cfg.locked():
+            cfg.refresh()
+            token = cfg.get_telegram_token()
+            expected = self._destination.get()
+            current = f"{token.rpartition(':')[0]}:{str(cfg.telegram_chat_id or '').strip()}"
+            if expected and (not token or current != expected):
+                raise _PairingChanged("Telegram destination changed during delivery")
+            return token
+
     def _call(self, method: str, payload: dict[str, Any] | None = None, timeout: float = 35.0) -> dict[str, Any]:
-        token = self.world.config.get_telegram_token()
+        token = self._current_token()
         if not token:
             raise RuntimeError("Telegram bot token is not configured")
         url = f"{self.api_base}/bot{token}/{method}"
@@ -145,7 +177,7 @@ class TelegramBridge:
         caption: str = "",
         timeout: float = 60.0,
     ) -> dict[str, Any]:
-        token = self.world.config.get_telegram_token()
+        token = self._current_token()
         if not token:
             raise RuntimeError("Telegram bot token is not configured")
         safe_fn = sanitize_filename(filename).replace('"', "_").replace("\r", "").replace("\n", "")
@@ -209,7 +241,7 @@ class TelegramBridge:
 
     def send_voice(self, chat_id: str, ogg_bytes: bytes, *, filename: str = "voice.ogg") -> dict[str, Any]:
         """Upload an OGG_OPUS voice note via Telegram `sendVoice` (pure stdlib multipart/form-data)."""
-        token = self.world.config.get_telegram_token()
+        token = self._current_token()
         if not token:
             raise RuntimeError("Telegram bot token is not configured")
         boundary = f"----AnimaBoundary{id(ogg_bytes):x}"
@@ -242,7 +274,7 @@ class TelegramBridge:
         # Telegram limit is 4096 chars per message
         for i in range(0, len(text), 4000):
             chunk = text[i:i + 4000]
-            bot_id = self.world.config.get_telegram_token().rpartition(":")[0]
+            bot_id = self._current_token().rpartition(":")[0]
             data = self._call("sendMessage", {"chat_id": chat_id, "text": chunk}, timeout=15.0)
             self._remember_sent(chat_id, data, chunk, bot_id)
 
@@ -307,8 +339,19 @@ class TelegramBridge:
             # Only allow auto-pairing from a private DM (never a group/supergroup/channel or negative ID)
             if (chat_type and chat_type != "private") or chat_id.startswith("-"):
                 return False, False, chat_id
-            res = self.world.config.mutate(lambda c: setattr(c, "telegram_chat_id", chat_id))
+            scope = self._destination.get()
+            bot = scope.partition(":")[0] if scope else self.world.config.get_telegram_token().rpartition(":")[0]
+
+            def claim(cfg):
+                if cfg.get_telegram_token().rpartition(":")[0] != bot or str(cfg.telegram_chat_id or "").strip():
+                    raise _PairingChanged("Pairing was already changed")
+                cfg.telegram_chat_id = chat_id
+
+            res = self.world.config.mutate(claim)
             if not res.get("ok"):
+                cfg = self.world.config
+                if cfg.get_telegram_token().rpartition(":")[0] != bot or str(cfg.telegram_chat_id or "").strip():
+                    raise _PairingChanged("Pairing was already changed")
                 raise RuntimeError(f"Failed to persist auto-paired chat_id: {res.get('error')}")
             return True, True, chat_id
 
@@ -355,6 +398,12 @@ class TelegramBridge:
             advance_telegram_offset=update_id + 1,
         )
         return not bool(res.get("duplicate"))
+
+    def _paired_download(self, file_id: str, **kwargs: Any) -> bytes | None:
+        self._current_token()
+        data = self._download_file(file_id, **kwargs)
+        self._current_token()
+        return data
 
     def _download_file(self, file_id: str, *, max_bytes: int = MAX_INCOMING_AUDIO_BYTES) -> bytes | None:
         token = self.world.config.get_telegram_token()
@@ -603,10 +652,19 @@ class TelegramBridge:
 
     def deliver_pending(self) -> int:
         with self.world.config.locked():
+            self.world.config.refresh()
             chat_id = str(self.world.config.telegram_chat_id or "").strip()
             mode = str(self.world.config.tts_voice_mode or "auto").lower()
-        if not self.enabled or not chat_id:
-            return 0
+            if not self.enabled or not chat_id:
+                return 0
+            destination = f"{self.world.config.get_telegram_token().rpartition(':')[0]}:{chat_id}"
+        scope = self._destination.set(destination)
+        try:
+            return self._deliver_to(chat_id, mode, destination)
+        finally:
+            self._destination.reset(scope)
+
+    def _deliver_to(self, chat_id: str, mode: str, destination: str) -> int:
         rows = self.world.store.query(
             "SELECT m.id, m.sender_id, m.content, m.want_voice, m.attachments, b.name AS sender_name, b.identity AS sender_identity "
             "FROM messages m LEFT JOIN beings b ON b.id = m.sender_id "
@@ -630,6 +688,11 @@ class TelegramBridge:
                 part_key = f"tg_voice_parts_sent:{mid}"
                 text_key = f"tg_text_sent:{mid}"
                 att_key = f"tg_att_sent:{mid}"
+                pair_key = f"tg_delivery_pair:{mid}"
+                with self.world.store.tx() as c:
+                    if self.world.store.kv_get(pair_key, destination) != destination:
+                        c.execute("DELETE FROM kv WHERE key IN (?, ?, ?)", (part_key, text_key, att_key))
+                    self.world.store.kv_set(pair_key, destination)
                 if mode == "auto" and want_voice and has_tts:
                     # Resume partial multi-part voice delivery without sending duplicate text after part 1 succeeded.
                     try:
@@ -671,7 +734,7 @@ class TelegramBridge:
 
                 with self.world.store.tx() as c:
                     c.execute("UPDATE messages SET delivered_telegram = 1 WHERE id = ?", (mid,))
-                    c.execute("DELETE FROM kv WHERE key IN (?, ?, ?)", (part_key, text_key, att_key))
+                    c.execute("DELETE FROM kv WHERE key IN (?, ?, ?, ?)", (part_key, text_key, att_key, pair_key))
                 # Best-effort cache cleanup strictly AFTER DB commit so unlink errors never re-send.
                 try:
                     self.world.tts.purge_message(f"msg_{mid}")
@@ -700,7 +763,7 @@ class TelegramBridge:
         # Also alert the creator in Telegram if a being requested Computer Use access
         cu_pending = (self.world.computer.status() or {}).get("pending")
         if isinstance(cu_pending, dict) and cu_pending.get("requested_at"):
-            req_ts = str(cu_pending["requested_at"])
+            req_ts = f"{destination}:{cu_pending['requested_at']}"
             last_sent = str(self.world.store.kv_get("telegram_last_cu_req", "") or "")
             if req_ts != last_sent:
                 who = cu_pending.get("being_id") or "primary"
@@ -721,12 +784,14 @@ class TelegramBridge:
 
         # Also alert the creator in Telegram for any pending Human-in-the-Loop approvals
         try:
-            pending_apps = self.world.approvals.list(status="pending", limit=5, telegram_after=self._approval_cursor)
+            pending_apps = self.world.approvals.list(
+                status="pending", limit=5, telegram_after=self._approval_cursor, telegram_destination=destination,
+            )
             for app in pending_apps:
                 aid = int(app["id"])
                 self._approval_cursor = aid
                 notified_k = f"tg_approval_notified:{aid}"
-                if self.world.store.kv_get(notified_k, False):
+                if self.world.store.kv_get(notified_k) == destination:
                     continue
                 b = self.world.get_being(str(app.get("being_id") or "primary"))
                 bname = b["name"] if b else str(app.get("being_id") or "Anima")
@@ -739,7 +804,7 @@ class TelegramBridge:
                         f"{app['summary']}{preview_block}\n\n"
                         f"Reply /approve {aid} to approve, or /reject {aid} to decline.",
                     )
-                    self.world.store.kv_set(notified_k, True)
+                    self.world.store.kv_set(notified_k, destination)
                 except Exception as exc:
                     log.debug("Failed to deliver approval #%s to Telegram: %s", aid, exc)
         except Exception as exc:
@@ -747,14 +812,26 @@ class TelegramBridge:
         return sent
 
     def poll_once(self) -> int:
-        if not self.enabled:
+        cfg = self.world.config
+        with cfg.locked():
+            cfg.refresh()
+            if not self.enabled:
+                return 0
+            bot = cfg.get_telegram_token().rpartition(":")[0]
+            destination = f"{bot}:{str(cfg.telegram_chat_id or '').strip()}"
+        # getUpdates acknowledges every earlier update. Bind the offset
+        # and the actual HTTP request to the same bot before sending it.
+        scope = self._destination.set(destination)
+        try:
+            offset, done = self._update_offset(bot)
+            data = self._call(
+                "getUpdates", {"offset": offset, "timeout": 10, "allowed_updates": ["message", "message_reaction"]},
+                timeout=20.0,
+            )
+        except _PairingChanged:
             return 0
-        bot = self.world.config.get_telegram_token().rpartition(":")[0]
-        offset, done = self._update_offset()
-        data = self._call(
-            "getUpdates", {"offset": offset, "timeout": 10, "allowed_updates": ["message", "message_reaction"]},
-            timeout=20.0,
-        )
+        finally:
+            self._destination.reset(scope)
         self.world.config.refresh()
         if self.world.config.get_telegram_token().rpartition(":")[0] != bot:
             return 0  # The old bot still owns this unacknowledged batch.
@@ -767,16 +844,21 @@ class TelegramBridge:
             if done - 100 <= uid < done:  # from the last batch, 100 at most, that Telegram has not been told about
                 self._advance_offset(done)  # over all of them at once, or an error in between would repeat the rest
                 continue
+            scope = self._destination.set(destination)
             try:
                 self.world.config.refresh()  # e.g. `anima telegram --chat-id` while this poll was waiting
                 if self.world.config.get_telegram_token().rpartition(":")[0] != bot:
                     break
                 handled += self._handle_updates([upd])
+            except _PairingChanged:
+                break
             except Exception as exc:
                 self._give_up_on_update(upd, exc)
+            finally:
+                self._destination.reset(scope)
         return handled
 
-    def _update_offset(self) -> tuple[int, int]:
+    def _update_offset(self, bot: str | None = None) -> tuple[int, int]:
         """Where to go on reading, as (offset, done).
 
         Every bot counts its own updates, and after a quiet week the count starts again at a random number. An offset
@@ -785,7 +867,8 @@ class TelegramBridge:
         is waiting; what lies just below `done` has been handled before.
         """
         store = self.world.store
-        bot = self.world.config.get_telegram_token().rpartition(":")[0]
+        if bot is None:
+            bot = self.world.config.get_telegram_token().rpartition(":")[0]
         known = store.kv_get("telegram_offset_bot")
         if known is None:
             store.kv_set("telegram_offset_bot", bot)
@@ -796,6 +879,7 @@ class TelegramBridge:
         two_days_ago = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat(timespec="seconds")
         if known != bot or (since and since < two_days_ago):
             with store.tx() as c:  # put the offset aside under the bot it belongs to
+                c.execute("DELETE FROM kv WHERE key='telegram_failed_update'")
                 c.execute("UPDATE OR REPLACE kv SET key = ? WHERE key = 'telegram_offset'", (f"telegram_offset:{known}",))
                 c.execute("UPDATE kv SET value = ? WHERE key = 'telegram_offset_bot'", (json.dumps(bot),))
                 # A new letter may get a number that an old one had, and is no duplicate then.
@@ -909,6 +993,10 @@ class TelegramBridge:
             if not allowed:
                 self._advance_offset(uid + 1)
                 continue
+            scope = self._destination.get()
+            if scope is not None:
+                self._destination.set(f"{scope.partition(':')[0]}:{chat_id}")
+            self._current_token()
             if newly_paired:
                 try:
                     self._send_notice(chat_id, "Paired with Anima home.")
@@ -944,6 +1032,8 @@ class TelegramBridge:
                     self._send_notice(chat_id, "Cannot identify a conversation. Use @<being-id> or the requested command.")
                     continue
 
+            # Update numbers can repeat across bots and after idle periods.
+            receipt = f"tg_{uid}_{uuid.uuid4().hex[:16]}"
             channel = "telegram"
             attachments: list[dict[str, Any]] = []
             if voice_obj and not text:
@@ -955,7 +1045,7 @@ class TelegramBridge:
                     self._last_stt_reason = "oversized_audio"
                 else:
                     try:
-                        raw_audio = self._download_file(str(voice_obj.get("file_id") or ""))
+                        raw_audio = self._paired_download(str(voice_obj.get("file_id") or ""))
                     except ValueError:
                         self._last_stt_reason = "oversized_audio"
                 heard = self._transcribe_voice(raw_audio) if raw_audio else ""
@@ -971,12 +1061,12 @@ class TelegramBridge:
             if photos and isinstance(photos, list):
                 best = photos[-1]
                 fid = str((best or {}).get("file_id") or "")
-                raw_img = self._download_file(fid) if fid else None
+                raw_img = self._paired_download(fid) if fid else None
                 if raw_img:
                     img_ok, canon_mime, canon_ext, img_reason = validate_static_image_bytes(raw_img)
                     if img_ok:
                         media_dir = self.world.config.home / "media"
-                        out_path = media_dir / f"tg_{uid}{canon_ext}"
+                        out_path = media_dir / f"{receipt}{canon_ext}"
                         write_private_bytes(out_path, raw_img)
                         attachments.append({"kind": "image", "mime_type": canon_mime, "path": str(out_path), "filename": out_path.name})
                         if not text:
@@ -993,14 +1083,14 @@ class TelegramBridge:
                 raw_thumb: bytes | None = None
                 if thumb_fid:
                     try:
-                        raw_thumb = self._download_file(thumb_fid, max_bytes=MAX_THUMB_BYTES)
+                        raw_thumb = self._paired_download(thumb_fid, max_bytes=MAX_THUMB_BYTES)
                     except ValueError:
                         raw_thumb = None
                 if raw_thumb:
                     img_ok, canon_mime, canon_ext, _ = validate_static_image_bytes(raw_thumb, max_bytes=MAX_THUMB_BYTES)
                     if img_ok:
                         media_dir = self.world.config.home / "media"
-                        out_path = media_dir / f"tg_{uid}_gif_preview{canon_ext}"
+                        out_path = media_dir / f"{receipt}_gif_preview{canon_ext}"
                         write_private_bytes(out_path, raw_thumb)
                         attachments.append({"kind": "image", "mime_type": canon_mime, "path": str(out_path), "filename": out_path.name})
                         note = "[GIF/Animation attached — showing static Telegram preview frame only; raw animation was not decoded locally for security]"
@@ -1011,12 +1101,12 @@ class TelegramBridge:
                 text = f"{text}\n\n{note}".strip() if text else note
             elif is_static_img_doc and isinstance(doc_obj, dict):
                 fid = str(doc_obj.get("file_id") or "")
-                raw_img = self._download_file(fid) if fid else None
+                raw_img = self._paired_download(fid) if fid else None
                 if raw_img:
                     img_ok, canon_mime, canon_ext, img_reason = validate_static_image_bytes(raw_img)
                     if img_ok:
                         media_dir = self.world.config.home / "media"
-                        out_path = media_dir / f"tg_{uid}{canon_ext}"
+                        out_path = media_dir / f"{receipt}{canon_ext}"
                         write_private_bytes(out_path, raw_img)
                         attachments.append({"kind": "image", "mime_type": canon_mime, "path": str(out_path), "filename": out_path.name})
                         if not text:
@@ -1046,7 +1136,7 @@ class TelegramBridge:
                     doc_oversized = True
                 else:
                     try:
-                        raw_doc = self._download_file(fid, max_bytes=MAX_DOC_BYTES)
+                        raw_doc = self._paired_download(fid, max_bytes=MAX_DOC_BYTES)
                     except ValueError:
                         doc_oversized = True
                 if doc_oversized:
@@ -1057,16 +1147,14 @@ class TelegramBridge:
                     text = f"{text}\n\n{note}".strip() if text else note
                 else:
                     media_dir = self.world.config.home / "media"
-                    media_path = media_dir / f"tg_{uid}_{safe_name}"
+                    media_path = media_dir / f"{receipt}_{safe_name}"
                     write_private_bytes(media_path, raw_doc)
 
                     # Copy into the target being's personal room/inbox so she can inspect it via room_file
                     room = BeingRoom(self.world.config.rooms_dir, being_id)
                     inbox_dir = room.root / "inbox"
                     inbox_dir.mkdir(parents=True, exist_ok=True)
-                    room_name = safe_name if not (inbox_dir / safe_name).exists() else f"tg_{uid}_{safe_name}"
-                    room_file_path = inbox_dir / room_name
-                    write_private_bytes(room_file_path, raw_doc)
+                    room_name = _save_inbox_copy(inbox_dir, safe_name, raw_doc, receipt)
                     rel_room_path = f"inbox/{room_name}"
 
                     extracted = extract_document_text(media_path, mime_type=mime)
@@ -1084,11 +1172,10 @@ class TelegramBridge:
                             )
                         else:
                             # Save full extracted UTF-8 text alongside so she can read/search the entire document
-                            txt_stem = Path(room_name).stem
-                            txt_name = f"{txt_stem}.extracted.txt"
-                            if (inbox_dir / txt_name).exists():
-                                txt_name = f"tg_{uid}_{txt_stem}.extracted.txt"
-                            write_private_bytes(inbox_dir / txt_name, extracted_text.encode("utf-8")[:BeingRoom.MAX_FILE_BYTES])
+                            txt_name = _save_inbox_copy(
+                                inbox_dir, f"{Path(safe_name).stem}.extracted.txt",
+                                extracted_text.encode("utf-8")[:BeingRoom.MAX_FILE_BYTES], receipt,
+                            )
                             extracted_rel = f"inbox/{txt_name}"
                             doc_lines.append(
                                 f"Extracted preview ({len(extracted_text):,} chars total{pages_info}; "
@@ -1119,7 +1206,7 @@ class TelegramBridge:
                             shown_nums: list[str] = []
                             for rpage in rendered_pages[:4]:
                                 pno = int(rpage["page"])
-                                img_out = media_dir / f"tg_{uid}_pdf_p{pno}{rpage['ext']}"
+                                img_out = media_dir / f"{receipt}_pdf_p{pno}{rpage['ext']}"
                                 write_private_bytes(img_out, rpage["bytes"])
                                 attachments.append({
                                     "kind": "image",
@@ -1159,6 +1246,7 @@ class TelegramBridge:
                 else:
                     reply_context = "(original message has no text or caption)"
 
+            self._current_token()
             res = self.world.handle_creator_input(
                 text,
                 reply_context=reply_context,

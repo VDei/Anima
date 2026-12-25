@@ -1116,3 +1116,345 @@ def test_slow_mail_poll_never_rewinds_another_cursor(home, concurrent):
     with patch.object(home.email_channel, "_fetch_entries", side_effect=raced):
         home.email_channel.poll_once(defer_wake=True)
     assert home.store.kv_get(cursor["key"]) == concurrent
+
+
+@pytest.mark.parametrize("kind", ["photo", "document"])
+def test_telegram_reused_update_number_preserves_earlier_media(home, kind):
+    from pathlib import Path
+    nora = companion(home)
+    home.config.telegram_chat_id = "123"
+    home.set_paused(True)
+    bridge = TelegramBridge(home)
+    stored = []
+    for bot in ("111", "222", "333", "444"):
+        home.config.telegram_bot_token = bot + ":token"
+        recipient = "primary" if bot == "111" else nora
+        payload = b"\x89PNG\r\n\x1a\n" + bot.encode() if kind == "photo" else bot.encode()
+        message = {"chat": {"type": "private", "id": 123}, "caption": "@" + recipient + " file"}
+        message[kind] = [{"file_id": bot}] if kind == "photo" else {
+            "file_id": bot, "file_name": "same.txt", "mime_type": "text/plain"}
+        bridge._call = Mock(return_value={"result": [{"update_id": 678, "message": message}]})
+        bridge._download_file = Mock(return_value=payload)
+        assert bridge.poll_once() == 1
+        att = home.conversation(recipient)[-1]["attachments"][0]
+        stored.append((Path(att["path"]), payload))
+        if kind == "document":
+            stored.append((home.config.rooms_dir / recipient / att["room_path"], payload))
+    assert all(path.read_bytes() == data for path, data in stored)
+
+
+def test_older_federation_thread_cannot_silently_change_peer(home):
+    home.config.federation_enabled = True
+    home.config.federation_token = "test"
+    home.config.federation_cooldown_seconds = 0
+    hub = home.federation
+    hub.add_peer(name="Other", url="http://127.0.0.1:1")
+    hub.add_peer(name="Unrelated", url="http://127.0.0.1:2")
+    hub._signed_request = Mock(return_value={"ok": True})
+    for thread in ("first", "second"):
+        assert hub.receive_inbox(dict(from_instance="Other", from_being_id="guest", thread_id=thread, text="Hi"),
+                                 wake_async=False)["ok"]
+    for thread in ("first", "second"):
+        result = hub.send_to_peer(from_being_id="primary", peer_name="Unrelated", thread_id=thread, text="Private")
+        assert not result["ok"]
+    hub._signed_request.assert_not_called()
+
+
+@pytest.mark.parametrize("recipient", ["primary", "companion"])
+def test_alias_matches_peer_instance_for_both_sides_of_dialog(home, recipient):
+    sender = companion(home) if recipient == "companion" else "primary"
+    with closing(World(Config(home=home.config.home / "other", default_model="openai:main"))) as other:
+        other.ensure_initialized(primary_name="Lane")
+        for a, b, name, alias in ((home, other, "Contabo-Mica", "Lane"), (other, home, "Redmi-Lane", "Mica")):
+            a.config.federation_enabled = True
+            a.config.federation_instance_name = name
+            a.config.federation_token = "test"
+            a.config.federation_cooldown_seconds = 0
+            a.federation.add_peer(name=alias, url="http://127.0.0.1:1")
+
+            def transport(*args, target=b, **kwargs):
+                if kwargs.get("method") == "GET":
+                    return {"ok": True, "instance": target.federation.instance_name()}
+                return target.federation.receive_inbox(kwargs["payload"], wake_async=False)
+
+            a.federation._signed_request = transport
+        tid = ""
+        for turn, (a, who, alias, target) in enumerate(
+            ((home, sender, "Lane", "primary"), (other, "primary", "Mica", sender),
+             (home, sender, "Lane", "primary"), (other, "primary", "Mica", sender)), 1
+        ):
+            result = a.federation.send_to_peer(from_being_id=who, peer_name=alias, text="Hello", thread_id=tid)
+            assert result["ok"] and result["remote"]["to_being"] == target
+            assert result["turn"] == result["remote"]["turn"] == turn
+            tid = result["thread_id"]
+
+
+def test_imap_preview_shows_newest_messages_without_consuming_inbox(home):
+    cfg = home.config
+    cfg.connectors_enabled = cfg.email_channel_enabled = True
+    cfg.email_imap_host = "imap.example.org"
+    cfg.email_username = "person"
+    conn = Mock()
+    conn.response.return_value = ("UIDVALIDITY", [b"1"])
+
+    def fetch(op, *args):
+        if op == "SEARCH":
+            return "OK", [b" ".join(str(i).encode() for i in range(1, 16))]
+        if args[1] == "(RFC822.SIZE)":
+            return "OK", [b"RFC822.SIZE 122"]
+        raw = f"From: sender@example.org\r\nSubject: Invoice {int(args[0]):02d}\r\n\r\nDue today"
+        return "OK", [(b"", raw.encode())]
+
+    conn.uid.side_effect = fetch
+    ctx = ToolContext(home.store, home.memory, "primary", None, cfg.rooms_dir, cfg,
+                      connectors=home.connectors, monitors=home.monitors)
+    with patch("anima.channels.email_channel.imaplib.IMAP4_SSL", return_value=conn), patch.object(
+        cfg, "get_email_password", return_value="dummy"
+    ):
+        for action in ("email_inbox", "email_bills"):
+            view = execute_tool(ctx, "connectors", {"action": action})
+            assert "Invoice 15" in view and "Invoice 01" not in view
+            assert view.index("Invoice 15") < view.index("Invoice 04")
+    assert not home.store.query("SELECT * FROM kv WHERE key LIKE 'email_imap_cursor:%'")
+
+
+@pytest.mark.parametrize("change", ["chat", "bot"])
+def test_approval_previews_follow_current_pairing_only(home, change):
+    cfg = home.config
+    cfg.telegram_bot_token = "111:test"
+    cfg.telegram_chat_id = "123"
+    for i in range(2):
+        home.approvals.create(being_id="primary", action_type="send_email", summary=f"Message {i}",
+                              payload={"to": "test@example.org", "subject": "Yes", "body": "Hello"})
+    bridge = TelegramBridge(home)
+    deliveries = []
+
+    def send(method, data, **kwargs):
+        deliveries.append((cfg.telegram_bot_token, data["chat_id"], data["text"]))
+        if change == "chat":
+            cfg.mutate(lambda c: setattr(c, "telegram_chat_id", "456"))
+        else:
+            cfg.mutate(lambda c: setattr(c, "telegram_bot_token", "222:test"))
+        return {"result": {}}
+
+    bridge._call = send
+    bridge.deliver_pending()
+    assert len(deliveries) == 1
+    bridge.deliver_pending()
+    bridge.deliver_pending()
+    assert [r[:2] for r in deliveries[1:]] == [(cfg.telegram_bot_token, cfg.telegram_chat_id)] * 2
+    assert all(f"Message {i}" in deliveries[i+1][2] for i in range(2))
+
+
+def test_calendar_duplicate_sources_do_not_conflict_with_same_occurrence(home):
+    from pathlib import Path
+    add_calendar(home, ("invite@example.org", "Meeting", 10, 40))
+    copy = home.config.home / "other.ics"
+    copy.write_bytes(Path(home.config.calendar_ics_paths[0]).read_bytes())
+    home.config.calendar_ics_paths.append(str(copy))
+    home.monitors.run_monitor_by_id(home.monitors.list_monitors()[0]["id"])
+    assert not [s for s in home.monitors.unconsumed_signals("primary") if s["category"] == "calendar_conflict"]
+    assert len(home.connectors.fetch_calendar_events()) == 1
+
+
+def test_offline_morning_briefing_expires_but_manual_request_survives(home):
+    home.config.morning_briefing_enabled = True
+    home.config.morning_briefing_time = "08:00"
+    today = datetime.now(timezone.utc).replace(hour=8, minute=0)
+    yesterday = today - timedelta(days=1)
+    home.proactive.tick_due(now_local=yesterday)
+    home.proactive.trigger_briefing(manual=True, now_local=yesterday)
+    home.monitors.dismiss_disabled_prompts()
+    home.proactive.tick_due(now_local=today)
+    home.monitors.dismiss_disabled_prompts()
+    pending = home.monitors.unconsumed_signals("primary")
+    assert sorted((r["detail"]["manual"], r["detail"]["day"]) for r in pending) == [
+        (False, today.date().isoformat()), (True, yesterday.date().isoformat())]
+
+
+@pytest.mark.parametrize("change", ["chat", "bot"])
+def test_pairing_changes_during_download_cannot_deliver_old_caption(home, change):
+    cfg = home.config
+    cfg.telegram_bot_token = "111:test"
+    cfg.telegram_chat_id = "123"
+    home.set_paused(True)
+    bridge = TelegramBridge(home)
+    msg = {"chat": {"id": 123}, "caption": "Private", "document": {
+        "file_id": "one", "file_name": "secret.txt", "mime_type": "text/plain"}}
+    bridge._call = Mock(return_value={"result": [{"update_id": 42, "message": msg}]})
+
+    def download(*args, **kwargs):
+        if change == "chat":
+            cfg.telegram_chat_id = "456"
+        else:
+            cfg.telegram_bot_token = "222:test"
+        return b"Private"
+
+    bridge._download_file = download
+    assert bridge.poll_once() == 0
+    assert not home.conversation("primary")
+    assert not (cfg.rooms_dir / "primary/inbox/secret.txt").exists()
+    assert not home.store.kv_get("telegram_offset")
+
+
+def test_unknown_federation_alias_must_match_before_reply(home):
+    home.config.federation_enabled = True
+    home.config.federation_token = "test"
+    hub = home.federation
+    hub.add_peer(name="Remote", url="http://127.0.0.1:1")
+    hub.receive_inbox(dict(from_instance="Lane House", from_being_id="guest", thread_id="project", text="Hello"),
+                      wake_async=False)
+    hub._signed_request = Mock(return_value={"ok": True, "instance": "Different"})
+    result = hub.send_to_peer(from_being_id="primary", peer_name="Remote", thread_id="project", text="Private")
+    assert not result["ok"]
+    assert [call.kwargs["method"] for call in hub._signed_request.call_args_list] == ["GET"]
+    assert not hub._signed_request.call_args.kwargs["payload"]
+
+
+@pytest.mark.parametrize("when", ["before_poll", "after_offset"])
+def test_get_updates_never_acknowledges_with_previous_bot_offset(home, when):
+    cfg = home.config
+    cfg.telegram_bot_token = "111:first"
+    cfg.telegram_chat_id = "123"
+    cfg.save()
+    bridge = TelegramBridge(home)
+    home.store.kv_set("telegram_offset_bot", "111")
+    home.store.kv_set("telegram_offset", 502)
+    other = Config.load(cfg.home)
+    requests = []
+
+    def switch():
+        assert other.mutate(lambda c: setattr(c, "telegram_bot_token", "222:another"))["ok"]
+
+    def receive(req, **kwargs):
+        from io import BytesIO
+        requests.append((req.full_url.split("/bot")[1].split(":")[0], json.loads(req.data)["offset"]))
+        return BytesIO(b'{"result":[]}')
+
+    original = bridge._call
+
+    def request(*args, **kwargs):
+        if when == "after_offset" and cfg.telegram_bot_token == "111:first":
+            switch()
+        return original(*args, **kwargs)
+
+    bridge._call = request
+    if when == "before_poll":
+        switch()
+    with patch("anima.channels.telegram._secure_opener", return_value=Mock(open=receive)):
+        assert bridge.poll_once() == 0
+        assert bridge.poll_once() == 0
+    assert requests and set(requests) == {("222", 0)}
+
+
+@pytest.mark.parametrize("remaining", ["quiet", "urgent", "creator", "rescheduled"])
+def test_failed_briefing_withdrawal_restores_only_displaced_sleep(home, remaining):
+    chosen = home.wake_being("primary")["next_wake_at"]
+    home.config.morning_briefing_enabled = True
+    home.proactive.trigger_briefing()
+    home.federation.receive_inbox(dict(text="FYI", expect_reply=False), wake_async=False)
+    if remaining == "urgent":
+        home.monitors.record_signal(being_id="primary", category="other", title="Urgent", summary="Important",
+                                    severity="urgent")
+    elif remaining == "creator":
+        home.handle_creator_input("Please reply", skip_wake=True)
+    home.router.complete_with_failover.side_effect = ProviderError("offline")
+    assert not home.step_once()[0]["ok"]
+    retry = home.get_being()["next_wake_at"]
+    assert retry < chosen
+    assert home.step_once() == []
+    if remaining == "rescheduled":
+        with home.store.tx() as c:
+            c.execute("UPDATE beings SET next_wake_at='2099-12-01T10:00:00+00:00'")
+    with closing(World(Config.load(home.config.home))) as again:
+        again.config.morning_briefing_enabled = False
+        again.monitors.dismiss_disabled_prompts()
+        assert not again.get_being()["wake_requested_at"]
+        expected = {"quiet": chosen, "rescheduled": "2099-12-01T10:00:00+00:00"}.get(remaining, retry)
+        assert again.get_being()["next_wake_at"] == expected
+        assert again.store.query_one("SELECT id FROM messages WHERE sender_type='peer' AND read_at IS NULL")
+
+
+def test_legacy_injection_before_wrapup_requeues_only_unanswered_letter(home):
+    def interrupted(*a, **k):
+        home.handle_creator_input("Newest", skip_wake=True)
+        home.router.complete_with_failover.side_effect = KeyboardInterrupt
+        return tool("list_notes")
+
+    home.router.complete_with_failover.side_effect = interrupted
+    with pytest.raises(KeyboardInterrupt):
+        home.handle_creator_input("Already answered", wake_async=False)
+    with home.store.tx() as c:
+        messages = json.loads(c.execute("SELECT messages FROM episodes").fetchone()["messages"])
+        assert "Newest" in messages[-1]["text"]
+        messages.append({"role": "user", "text": "(Home) You have reached 1 steps. Please wrap up."})
+        c.execute("UPDATE episodes SET resume_state='{}', messages=?", (json.dumps(messages),))
+        c.execute("UPDATE messages SET read_episode_id=NULL")
+    home.router.complete_with_failover.side_effect = ProviderError("retry later")
+    assert not home.wake_being("primary")["ok"]
+    assert home.store.query("SELECT content FROM messages WHERE read_at IS NULL") == [{"content": "Newest"}]
+
+
+def test_two_federation_endpoints_with_same_instance_keep_threads_separate(home):
+    home.config.federation_enabled = True
+    home.config.federation_token = "test"
+    home.config.federation_cooldown_seconds = 0
+    hub = home.federation
+    hub._signed_request = Mock(return_value={"ok": True, "instance": "Anima", "to_being": "primary"})
+
+    def send(alias, **kwargs):
+        return hub.send_to_peer(from_being_id="primary", peer_name=alias, text="Hello", **kwargs)
+
+    for i, peer in enumerate(("left", "right"), 1):
+        hub.add_peer(name=peer, url=f"http://127.0.0.1:{i}")
+    first = send("left", topic="private")
+    second = send("right", topic="separate")
+    assert first["thread_id"] != second["thread_id"]
+    assert send("left")["thread_id"] == first["thread_id"]
+    assert not send("right", thread_id=first["thread_id"])["ok"]
+    assert hub._signed_request.call_count == 3
+    reply = hub.receive_inbox(dict(from_instance="Anima", thread_id=second["thread_id"], text="Reply"),
+                              wake_async=False)
+    assert reply["turn"] == 2
+
+
+@pytest.mark.parametrize("remove", [False, True])
+def test_replacing_federation_endpoint_cannot_inherit_old_dialog(home, remove):
+    home.config.federation_enabled = True
+    home.config.federation_token = "test"
+    home.config.federation_cooldown_seconds = 0
+    hub = home.federation
+    hub.add_peer(name="Other", url="http://127.0.0.1:1")
+    hub.receive_inbox(dict(from_instance="Other", thread_id="private", text="Hello"), wake_async=False)
+    if remove:
+        hub.remove_peer("Other")
+    hub.add_peer(name="Other", url="http://127.0.0.1:2")
+    hub._signed_request = Mock(return_value={"ok": True, "instance": "Different"})
+    result = hub.send_to_peer(from_being_id="primary", peer_name="Other", thread_id="private", text="Reply")
+    assert not result["ok"]
+    assert not [r for r in hub._signed_request.call_args_list if r.kwargs.get("payload")]
+    result = hub.send_to_peer(from_being_id="primary", peer_name="Other", text="Hello")
+    assert result["thread_id"] != "private" and result["turn"] == 1
+
+
+def test_first_telegram_contact_cannot_replace_concurrent_explicit_pair(home):
+    cfg = home.config
+    cfg.telegram_bot_token = "111:first"
+    cfg.save()
+    bridge = TelegramBridge(home)
+    bridge._call = Mock(return_value={"result": [
+        {"update_id": 42, "message": {"chat": {"type": "private", "id": 123}, "text": "Hi"}}]})
+    mutate = cfg.mutate
+
+    def before_claim(fn):
+        other = Config.load(cfg.home)
+        other.telegram_bot_token = "222:another"
+        other.telegram_chat_id = "456"
+        other.save()
+        return mutate(fn)
+
+    with patch.object(cfg, "mutate", side_effect=before_claim):
+        assert bridge.poll_once() == 0
+    assert Config.load(cfg.home).telegram_chat_id == "456"
+    assert not home.conversation("primary")
+    assert not home.store.kv_get("telegram_offset")

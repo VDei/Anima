@@ -509,7 +509,8 @@ class Config:
     @contextmanager
     def _file_lock(self) -> Iterator[None]:
         """Keep two processes (CLI vs running home) from saving over each other, where the file system can lock."""
-        if fcntl is None:
+        # mutate() calls save() under the same thread's reentrant _lock.
+        if fcntl is None or getattr(self, "_file_locked", False):
             yield
             return
         fd = os.open(self.home / ".config.lock", os.O_CREAT | os.O_RDONLY, 0o644)
@@ -518,8 +519,10 @@ class Config:
                 fcntl.flock(fd, fcntl.LOCK_EX)
             except OSError:  # e.g. some network shares
                 pass
+            self._file_locked = True
             yield
         finally:
+            self._file_locked = False
             os.close(fd)  # also releases the lock
 
     def _read_changes(self) -> tuple[dict[str, Any], dict[str, Any], set[str]]:
@@ -620,14 +623,20 @@ class Config:
     def mutate(self, fn: Callable[["Config"], Any]) -> dict[str, Any]:
         """Atomically apply a config mutation in RAM and on disk; roll back RAM if save fails."""
         with self._lock:
-            self.refresh()  # so that setting a value back to what we remember still counts as a change
-            snapshot = copy.deepcopy(self.to_dict())
+            snapshot = None
             try:
-                fn(self)
-                self.save()
-                return {"ok": True, "committed": True}
+                self.home.mkdir(parents=True, exist_ok=True)
+                # Compare-and-set callbacks (e.g. first Telegram pairing)
+                # must see the latest persisted owner until the save commits.
+                with self._file_lock():
+                    self.refresh()
+                    snapshot = copy.deepcopy(self.to_dict())
+                    fn(self)
+                    self.save()
+                    return {"ok": True, "committed": True}
             except BaseException as exc:
-                vars(self).update(snapshot)
+                if snapshot is not None:
+                    vars(self).update(snapshot)
                 return {"ok": False, "committed": False, "error": str(exc)}
 
     @classmethod
