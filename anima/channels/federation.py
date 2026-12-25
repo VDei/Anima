@@ -778,12 +778,15 @@ class FederationHub:
 
         # Commit quota, turn, letter and wake request as one inbox receipt.
         with self.store.tx() as c:
-            routes = self._matching_routes(peer_key)
-            if len(routes) > 1:
-                routes &= self._thread_owners(bid, req_tid) if req_tid else set()
-                if len(routes) != 1:
-                    return {"ok": False, "status_code": 409, "error": "Ambiguous remote home. Use a unique instance name."}
-            dialog_peer = next(iter(routes), peer_key)
+            routes = self._matching_routes(peer_key) or {peer_key}
+            # A late reply may outlive removal or replacement of a peer.
+            # Even a single matching alias must still own this thread.
+            owners = self._thread_owners(bid, req_tid) if req_tid else set()
+            if owners:
+                routes &= owners
+            if len(routes) != 1:
+                return {"ok": False, "status_code": 409, "error": "Ambiguous or stale peer thread. Start a new thread with a unique instance name."}
+            dialog_peer = next(iter(routes))
             raw_max = self.world.config.federation_max_per_hour
             max_per_hour = 60 if raw_max is None else int(raw_max)
             if max_per_hour > 0:

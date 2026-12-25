@@ -642,7 +642,10 @@ def cmd_monitor(args: argparse.Namespace) -> int:
     world = _world(args)
     try:
         b = world.get_being(args.being)
-        bid = b["id"] if b else args.being
+        if not b:
+            print("Unknown or ambiguous resident. Use the resident ID.", file=sys.stderr)
+            return 2
+        bid = b["id"]
         if args.action == "list":
             mons = world.monitors.list_monitors(bid)
             if not mons:
@@ -661,7 +664,7 @@ def cmd_monitor(args: argparse.Namespace) -> int:
                 print(f"- #{s['id']} [{s['severity']}/{s['category']}] ({state}) {s['title']}: {s['summary'][:140]}")
             return 0
         if args.action == "tick":
-            res = world.monitors.tick_due()
+            res = world.monitors.tick_due(being_id=bid)
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
         return 2

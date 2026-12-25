@@ -1458,3 +1458,72 @@ def test_first_telegram_contact_cannot_replace_concurrent_explicit_pair(home):
     assert Config.load(cfg.home).telegram_chat_id == "456"
     assert not home.conversation("primary")
     assert not home.store.kv_get("telegram_offset")
+
+
+@pytest.mark.parametrize("target", ["Nora", "primary", "missing"])
+def test_cli_monitor_tick_only_runs_selected_resident(home, target, capsys):
+    nora = companion(home)
+    for bid in ("primary", nora):
+        home.monitors.add_monitor(being_id=bid, kind="system_metric", name="Disk", config={"disk_pct_warn": 0.001})
+    rc = cli.main(["--home", str(home.config.home), "monitor", "tick", "--being", target])
+    assert rc == (2 if target == "missing" else 0)
+    expected = {"Nora": [nora], "primary": ["primary"], "missing": []}[target]
+    assert [m["being_id"] for m in home.monitors.list_monitors() if m["last_checked_at"]] == expected
+    assert [row["being_id"] for row in home.store.query("SELECT being_id FROM life_signals")] == expected
+    home.monitors.tick_due()
+    assert all(m["last_checked_at"] for m in home.monitors.list_monitors())
+
+
+@pytest.mark.parametrize("duration", ["", "DURATION:PT0S\n", "TRANSP:TRANSPARENT\nDURATION:PT1H\n"])
+def test_calendar_free_and_point_events_remain_visible_without_false_conflict(home, duration):
+    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    cal = home.config.home / "events.ics"
+    cal.write_text(
+        "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Reminder\n"
+        f"DTSTART:{now + timedelta(minutes=80):%Y%m%dT%H%M%SZ}\n{duration}END:VEVENT\n"
+        "BEGIN:VEVENT\nUID:b\nSUMMARY:Standup\n"
+        f"DTSTART:{now + timedelta(minutes=95):%Y%m%dT%H%M%SZ}\nDURATION:PT30M\nEND:VEVENT\nEND:VCALENDAR\n"
+    )
+    home.config.connectors_enabled = True
+    home.config.calendar_ics_paths = [str(cal)]
+    monitor = home.monitors.add_monitor(kind="calendar", name="Schedule")
+    home.monitors.run_monitor(monitor, now_utc=now)
+    summary = home.connectors.format_calendar_summary(now_utc=now)
+    assert "Reminder" in summary["untrusted_text"] and len(summary["events"]) == 2
+    assert not summary["conflicts"]
+    assert not home.monitors.unconsumed_signals("primary")
+    if not duration:
+        assert summary["events"][0]["start"] == summary["events"][0]["end"]
+
+
+@pytest.mark.parametrize("old", ["Work", "Anima"])
+def test_late_federation_reply_never_rebinds_retired_thread(home, old):
+    cfg = home.config
+    cfg.federation_enabled = True
+    cfg.federation_token = "test"
+    cfg.federation_cooldown_seconds = 0
+    hub = home.federation
+    hub.add_peer(name="Work", url="http://127.0.0.1:1")
+    hub._signed_request = Mock(return_value={"ok": True, "instance": old, "to_being": "primary"})
+    sent = hub.send_to_peer(from_being_id="primary", peer_name="Work", text="Hello")
+    tid = sent["thread_id"]
+    hub.add_peer(name="Work", url="http://127.0.0.1:2")
+    inbound = hub.receive_inbox(dict(from_instance=old, from_being_id="primary", thread_id=tid, text="Late"),
+                                wake_async=False)
+    assert inbound["status_code"] == 409 and not inbound["ok"]
+    assert not home.get_being()["wake_requested_at"]
+    assert not home.store.query("SELECT id FROM messages WHERE sender_type='peer'")
+    assert not hub.send_to_peer(from_being_id="primary", peer_name="Work", thread_id=tid, text="Private")["ok"]
+    assert hub._signed_request.call_count == 1
+
+
+def test_rescan_with_transparent_calendar_entry_cancels_pending_prep(home):
+    from pathlib import Path
+    add_calendar(home, ("invite", "Calendar hold", 15, 55))
+    assert home.get_being()["wake_requested_at"]
+    cal = Path(home.config.calendar_ics_paths[0])
+    cal.write_text(cal.read_text().replace("END:VEVENT", "TRANSP:TRANSPARENT\nEND:VEVENT"))
+    home.monitors.run_monitor_by_id(home.monitors.list_monitors()[0]["id"])
+    assert not home.monitors.unconsumed_signals("primary")
+    assert not home.get_being()["wake_requested_at"]
+    assert "Calendar hold" in home.connectors.format_calendar_summary()["untrusted_text"]

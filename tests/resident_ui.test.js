@@ -7,6 +7,7 @@ async function checkUI(page, base) {
   const people = [{ id: "primary", name: "Mica", model: "openai:mica" },
     { id: "nora", name: "Nora", model: "openai:nora" }];
   const modelChanges = [];
+  const residentActions = [];
   const settings = { life_partner_mode: true, morning_briefing_time: "08:30" };
   const saves = [];
   const mail = { id: 42, being_id: "nora", action_type: "send_email", summary: "Letter",
@@ -34,6 +35,9 @@ async function checkUI(page, base) {
     }
     if (url === "/api/monitors/5/toggle") triageEnabled = request.postDataJSON().enabled;
     if (url === "/api/message") sent.push(request.postDataJSON());
+    if (["/api/wake", "/api/dream", "/api/train-lora", "/api/export-lora", "/api/briefing"].includes(url)) {
+      residentActions.push([url, request.postDataJSON().being_id]);
+    }
     if (url === "/api/models") json = { local: [], cloud: [], chatgpt: {} };
     if (url === "/api/model") {
       const change = request.postDataJSON();
@@ -93,6 +97,12 @@ async function checkUI(page, base) {
   await select("Nora");
   await started;
   check(await page.isDisabled("#btn-send"), "send enabled during switch");
+  const controls = ["#btn-wake", "#btn-dream", "#btn-train-lora", "#btn-lora"];
+  const briefing = page.locator("#panel-activity button").filter({ hasText: /Briefing|брифінг/ });
+  for (const selector of controls) {
+    check(await page.isDisabled(selector), selector + " enabled during switch");
+  }
+  check(await briefing.isDisabled(), "briefing enabled during switch");
   check(await page.isDisabled("#open-model-modal"), "model selector enabled during switch");
   await page.evaluate(() => document.getElementById("open-model-modal").click());
   check(!await page.locator("#model-dialog").isVisible(), "stale model dialog opened");
@@ -111,6 +121,12 @@ async function checkUI(page, base) {
   await select("Nora");
   await page.waitForFunction(() => document.querySelector("#being-name").textContent === "Nora");
   check(await input.inputValue() === "", "draft crossed chats");
+  for (const selector of controls) check(await page.isEnabled(selector), selector + " stuck after switch");
+  check(await briefing.isEnabled(), "briefing stuck after switch");
+  const wake = page.waitForResponse(base + "/api/wake");
+  await page.evaluate(() => document.getElementById("btn-wake").click());
+  await wake;
+  check(residentActions.length === 1 && residentActions[0][1] === "nora", "wake targeted the wrong resident");
   const toggled = page.waitForResponse(base + "/api/monitors/5/toggle");
   await page.evaluate(() => document.querySelector("[data-triage-id='5']").click());
   await toggled;

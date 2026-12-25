@@ -127,13 +127,13 @@ def _parse_ics_dt(raw_val: str, params: str = "", default_tz: Any = None) -> tup
 def _parse_ics_duration(raw_dur: str) -> timedelta:
     m = re.match(r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$", raw_dur.strip().upper())
     if not m:
-        return timedelta(hours=1)
+        weeks = re.fullmatch(r"P(\d+)W", raw_dur.strip().upper())
+        return timedelta(weeks=int(weeks.group(1))) if weeks else timedelta()
     days = int(m.group(1) or 0)
     hours = int(m.group(2) or 0)
     mins = int(m.group(3) or 0)
     secs = int(m.group(4) or 0)
-    td = timedelta(days=days, hours=hours, minutes=mins, seconds=secs)
-    return td if td.total_seconds() > 0 else timedelta(hours=1)
+    return timedelta(days=days, hours=hours, minutes=mins, seconds=secs)
 
 
 _WEEKDAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
@@ -234,9 +234,13 @@ def parse_ics_events(
                 if end_dt is None and cur.get("duration_raw"):
                     end_dt = start_dt + _parse_ics_duration(str(cur["duration_raw"]))
                 if end_dt is None:
-                    end_dt = start_dt + (timedelta(days=1) if cur.get("all_day") else timedelta(hours=1))
+                    # A timed VEVENT without an end is an instant. DATE
+                    # values still occupy the full local day.
+                    end_dt = start_dt + (timedelta(days=1) if cur.get("all_day") else timedelta())
                 if end_dt < start_dt:
-                    end_dt = start_dt + timedelta(minutes=30)
+                    if warnings is not None:
+                        warnings.append("Calendar entry ends before its start.")
+                    end_dt = start_dt
                 base_ev = {
                     "uid": str(cur.get("uid") or ""),
                     "title": str(cur.get("summary") or "(Untitled event)"),
@@ -244,6 +248,7 @@ def parse_ics_events(
                     "location": str(cur.get("location") or "")[:200],
                     "status": str(cur.get("status") or "CONFIRMED").upper(),
                     "attendees": list(cur.get("attendees") or [])[:12],
+                    "transparent": bool(cur.get("transparent")),
                     "all_day": bool(cur.get("all_day")),
                     "source": source,
                 }
@@ -305,6 +310,8 @@ def parse_ics_events(
             cur["description"] = _unescape_ics(val)
         elif prop == "LOCATION":
             cur["location"] = _unescape_ics(val)
+        elif prop == "TRANSP":
+            cur["transparent"] = val.strip().upper() == "TRANSPARENT"
         elif prop == "STATUS":
             cur["status"] = val.strip().upper()
         elif prop == "RECURRENCE-ID":
@@ -349,7 +356,7 @@ def detect_calendar_conflicts(
     """Detect overlapping timed, non-cancelled events."""
     timed = [
         e for e in events
-        if not e.get("all_day") and str(e.get("status") or "").upper() != "CANCELLED"
+        if not e.get("all_day") and not e.get("transparent") and str(e.get("status") or "").upper() != "CANCELLED"
     ]
     timed.sort(key=lambda e: e["start"])
     conflicts: list[dict[str, Any]] = []
@@ -385,7 +392,7 @@ def upcoming_meeting_prep(
     cutoff = now + timedelta(minutes=max(5, within_minutes))
     out: list[dict[str, Any]] = []
     for e in events:
-        if e.get("all_day") or str(e.get("status") or "").upper() == "CANCELLED":
+        if e.get("all_day") or e.get("transparent") or str(e.get("status") or "").upper() == "CANCELLED":
             continue
         s_dt = e.get("_start_dt") or datetime.fromisoformat(e["start"])
         if now <= s_dt <= cutoff:
@@ -618,10 +625,14 @@ class ConnectorManager:
             e_str, _ = _fmt_dt(e["end"], e.get("_end_dt"))
             if e.get("all_day"):
                 time_part = f"{s_str[:10]} (all day)"
+            elif e["start"] == e["end"]:
+                time_part = f"{s_str} {tz_lbl}"
             elif s_str[:10] == e_str[:10]:
                 time_part = f"{s_str}..{e_str[11:16]} {tz_lbl}"
             else:
                 time_part = f"{s_str}..{e_str} {tz_lbl}"
+            if e.get("transparent"):
+                time_part += " (free)"
             loc = f" @ {e['location']}" if e.get("location") else ""
             att = f" [with {', '.join(e['attendees'][:4])}]" if e.get("attendees") else ""
             lines.append(f"- {time_part}: {e['title']}{loc}{att}")

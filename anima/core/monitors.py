@@ -539,9 +539,12 @@ class MonitorEngine:
             raise ValueError(f"Monitor #{monitor_id} not found.")
         return self.run_monitor(self._decode_monitor(row))
 
-    def tick_due(self, *, now_utc: datetime | None = None) -> list[dict[str, Any]]:
+    def tick_due(self, *, now_utc: datetime | None = None, being_id: str | None = None) -> list[dict[str, Any]]:
         now_dt = now_utc or datetime.now(timezone.utc)
-        rows = self.store.query("SELECT * FROM monitors WHERE enabled = 1 ORDER BY id ASC")
+        rows = self.store.query(
+            "SELECT * FROM monitors WHERE enabled = 1 AND (? IS NULL OR being_id = ?) ORDER BY id ASC",
+            (being_id, being_id),
+        )
         results: list[dict[str, Any]] = []
         for raw in rows:
             mon = self._decode_monitor(raw)
@@ -654,7 +657,7 @@ class MonitorEngine:
         def conflict_slot(event: dict[str, Any]) -> tuple[str, str, str, str]:
             return (*slot(event), event["end"])
 
-        live = {slot(e) for e in events}
+        live = {slot(e) for e in events if not e.get("transparent") and not e.get("all_day")}
         prep = {slot(e): e for e in upcoming}
         overlaps = {frozenset((conflict_slot(c["event_a"]), conflict_slot(c["event_b"]))) for c in conflicts}
         pending = self.store.query(

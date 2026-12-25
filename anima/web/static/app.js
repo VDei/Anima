@@ -899,9 +899,12 @@
         el("button", {
           type: "button",
           class: "btn small ghost",
+          id: "btn-briefing",
           text: t("trigger_briefing"),
+          disabled: requestedBeingId !== act.being_id ? "" : null,
           onclick: (ev) => runButtonAction(ev, async () => {
-            const r = await api("/api/briefing", { method: "POST", body: JSON.stringify({ being_id: activeBeingId, async: true }) });
+            if (act.being_id !== requestedBeingId || act.being_id !== activeBeingId) return;
+            const r = await api("/api/briefing", { method: "POST", body: JSON.stringify({ being_id: act.being_id, async: true }) });
             showToast(`Briefing queued (${r.day || "today"})`);
             await loadState();
           }),
@@ -1131,16 +1134,22 @@
     if (id) await loadBeing(id);
   }
 
-  function updateComposer() {
+  function updateResidentControls() {
     const blocked = !overview || activeBeingId !== requestedBeingId;
-    for (const id of ["chat-input", "btn-send", "btn-attach-image", "open-model-modal"]) $(id).disabled = blocked;
+    for (const id of ["chat-input", "btn-send", "btn-attach-image", "open-model-modal",
+      "btn-wake", "btn-dream", "btn-lora", "btn-train-lora", "btn-briefing"]) {
+      const control = $(id);
+      if (control) control.disabled = blocked;
+    }
+    const actions = document.querySelector("#panel-activity .activity-grid");
+    if (actions) actions.inert = blocked;
     if (blocked && $("model-dialog").open) $("model-dialog").close();
   }
 
   async function loadBeing(id = requestedBeingId) {
     const version = ++viewVersion;
     requestedBeingId = id;
-    updateComposer();
+    updateResidentControls();
     try {
       const key = encodeURIComponent(id);
       const [next, activity] = await Promise.all([
@@ -1167,7 +1176,7 @@
       requestedBeingId = activeBeingId;
       throw err;
     } finally {
-      if (version === viewVersion) updateComposer();
+      if (version === viewVersion) updateResidentControls();
     }
   }
 
@@ -1654,6 +1663,6 @@
     });
   }
 
-  updateComposer();
+  updateResidentControls();
   loadState().then(connectEvents).catch((err) => showToast(err.message));
 })();
