@@ -537,6 +537,7 @@ class MonitorEngine:
         bid = str(monitor["being_id"])
         kind = str(monitor["kind"])
         cfg = monitor.get("config") or {}
+        sources = self.world.connectors.calendar_sources() if kind == "calendar" else None
         # A manual check and a daemon tick can overlap across processes.
         # Reserve a generation without holding SQLite over network IO.
         scan_key = f"monitor_scan:{mid}"
@@ -559,7 +560,7 @@ class MonitorEngine:
             self.world.config.refresh()
             if kind == "http" and not self.world.config.web_enabled:
                 return False
-            if kind == "calendar" and not self.world.config.connectors_enabled:
+            if kind == "calendar" and sources != self.world.connectors.calendar_sources():
                 return False
             row = self.store.query_one("SELECT * FROM monitors WHERE id=?", (mid,))
             if not row:
@@ -569,6 +570,9 @@ class MonitorEngine:
 
         try:
             self.world.config.refresh()
+            if kind == "calendar" and not self.world.config.connectors_enabled:
+                return {"monitor_id": mid, "name": monitor["name"], "kind": kind, "signals": [],
+                        "state": {"skipped": "connectors_disabled"}}
             if kind == "http" and not self.world.config.web_enabled:
                 return {"monitor_id": mid, "name": monitor["name"], "kind": kind, "signals": [],
                         "state": {"skipped": "web_disabled"}}

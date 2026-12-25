@@ -29,6 +29,7 @@ from .charter import (
     _image_attachment_hints,
     _wake_time,
     build_system_prompt,
+    home_guidance,
     build_wake_message,
     delivered_creator_messages,
 )
@@ -387,7 +388,6 @@ def run_episode(
     now = utc_now()
     state = json.loads(being["state"])
     identity = json.loads(being["identity"])
-    tools = available_tools(config)
 
     # Check for an interrupted running episode to resume
     running = store.query_one(
@@ -730,18 +730,27 @@ def run_episode(
             candidates = _model_candidates(cur_being or being, config, trigger)
             preferred = candidates[0] if candidates else model_spec
 
-            system = system_prompt
+            # Keep the original identity, positions and memory snapshot.
+            # Permissions and peer routing can change while a tool runs.
+            _, marker, snapshot = system_prompt.partition("\n\n---\n# Your Self (")
+            if marker:
+                peers = federation.list_peers() if federation is not None and config.federation_enabled else []
+                system = home_guidance(
+                    server_mode=bool(config.server_mode), web_enabled=config.web_enabled,
+                    life_partner_mode=config.life_partner_mode, federation_peers=peers,
+                    has_housemates="\n## Other Beings in This Home" in snapshot,
+                ) + marker + snapshot
+            else:
+                system = system_prompt if config.life_partner_mode else system_prompt.replace(LIFE_PARTNER_GUIDANCE, "", 1)
             turns = messages
-            if not config.life_partner_mode:
-                system = system_prompt.replace(LIFE_PARTNER_GUIDANCE, "", 1)
-            elif habit_hint and messages:
+            if config.life_partner_mode and habit_hint and messages:
                 wake = messages[0]["text"] + "\n\n## Creator Rhythm & Preferences\n" + habit_hint
                 turns = [dict(messages[0], text=wake), *messages[1:]]
             reply, used_model = router.complete_with_failover(
                 candidates,
                 system=system,
                 messages=turns,
-                tools=tools,
+                tools=available_tools(config),
             )
             if used_model != preferred and on_event:
                 on_event("model_failover", {

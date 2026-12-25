@@ -117,6 +117,14 @@
       reject: "Reject",
       cancel: "Cancel",
       check_now: "Check now",
+      check_ok: "Checked",
+      check_issue: "Check incomplete",
+      check_down: "Service unavailable",
+      check_web_disabled: "Web access is off",
+      check_connectors_disabled: "Connectors are off",
+      check_triage_disabled: "Email triage is off",
+      check_disabled: "Inbox is not configured",
+      check_configuration_changed: "This check was superseded",
       triage_on: "Allow email alerts for",
       triage_off: "Stop email alerts for",
       trigger_briefing: "Morning Briefing Now",
@@ -254,6 +262,14 @@
       reject: "Відхилити",
       cancel: "Скасувати",
       check_now: "Перевірити",
+      check_ok: "Перевірено",
+      check_issue: "Перевірку не завершено",
+      check_down: "Сервіс недоступний",
+      check_web_disabled: "Вебдоступ вимкнено",
+      check_connectors_disabled: "Конектори вимкнено",
+      check_triage_disabled: "Аналіз пошти вимкнено",
+      check_disabled: "Поштову скриньку не налаштовано",
+      check_configuration_changed: "Результат перевірки вже застарів",
       triage_on: "Дозволити поштові сповіщення для",
       triage_off: "Припинити поштові сповіщення для",
       trigger_briefing: "Ранковий брифінг зараз",
@@ -1051,10 +1067,16 @@
             el("button", {
               type: "button",
               class: "btn small ghost",
+              "data-check-id": m.id,
               text: t("check_now"),
               onclick: (ev) => runButtonAction(ev, async () => {
-                await api(`/api/monitors/${m.id}/check`, { method: "POST", body: "{}" });
-                showToast(`Checked '${m.name}'`);
+                const result = await api('/api/monitors/' + m.id + '/check', { method: "POST", body: "{}" });
+                const state = result.state || {};
+                const skipped = state.skipped || state.last_poll?.skipped;
+                const issue = state.last_error || state.error || state.warnings?.[0] || state.last_poll?.warnings?.[0];
+                const outcome = skipped ? t("check_" + skipped) : state.down ? t("check_down")
+                  : issue ? t("check_issue") : t("check_ok");
+                showToast([m.name, outcome, issue].filter(Boolean).join(" · "));
                 await loadState();
               }),
             }),

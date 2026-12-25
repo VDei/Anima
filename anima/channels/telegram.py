@@ -302,9 +302,12 @@ class TelegramBridge:
         finally:
             self._sender.reset(token)
 
-    def _reply_target(self, chat_id: str, message_id: int) -> tuple[str | None, str]:
+    def _reply_target(self, chat_id: str, message_id: int, *, include_creator: bool = False) -> tuple[str | None, str]:
         recent = self.world.store.kv_get("telegram_sent_context", {})
-        entry = recent.get(self._sent_key(chat_id, message_id))
+        key = self._sent_key(chat_id, message_id)
+        entry = recent.get(key)
+        if entry is None and include_creator:
+            entry = self.world.store.kv_get("telegram_inbound_context", {}).get(key)
         if isinstance(entry, dict):
             sender = entry.get("sender")
             if sender and self.world.store.query_one("SELECT id FROM beings WHERE id=?", (sender,)):
@@ -399,6 +402,33 @@ class TelegramBridge:
             advance_telegram_offset=update_id + 1,
         )
         return not bool(res.get("duplicate"))
+
+    def _legacy_media_replay(self, uid: int, bid: str, data: bytes, caption: str, *, filename: str = "") -> bool:
+        """Check ambiguous pre-upgrade IDs before saving a second room copy."""
+        store = self.world.store
+        cutoff = store.kv_get("telegram_unscoped_through", 0)
+        if not cutoff:
+            return False
+        previous = store.query_one(
+            "SELECT content, attachments FROM messages WHERE telegram_update_id=? AND id<=? AND recipient_id=?",
+            (uid, cutoff, bid),
+        )
+        if not previous:
+            return False
+        try:
+            first = json.loads(previous["attachments"])[0]
+            text = previous["content"].partition("\n\n[Telegram reply context")[0]
+            if filename:
+                if first.get("filename") != filename or text.partition("[Document attached:")[0].strip() != caption:
+                    return False
+            elif first.get("kind") != "image" or text != (caption or "[Image attached]"):
+                return False
+            path = Path(first["path"]).resolve()
+            if path.parent != (self.world.config.home / "media").resolve() or path.stat().st_size != len(data):
+                return False
+            return path.read_bytes() == data
+        except (IndexError, ValueError, OSError, TypeError, KeyError):
+            return False
 
     def _paired_download(self, file_id: str, **kwargs: Any) -> bytes | None:
         self._current_token()
@@ -893,6 +923,9 @@ class TelegramBridge:
             if known is None:
                 # A legacy cursor may belong to a different bot. Asking for
                 # pending updates at zero cannot acknowledge unseen letters.
+                old = c.execute("SELECT MAX(id) AS last FROM messages WHERE telegram_update_id IS NOT NULL").fetchone()
+                if old["last"] is not None:
+                    store.kv_set("telegram_unscoped_through", old["last"])
                 c.execute("DELETE FROM kv WHERE key IN ('telegram_offset', 'telegram_failed_update')")
                 store.kv_set("telegram_offset_bot", bot)
                 known = bot
@@ -1035,7 +1068,7 @@ class TelegramBridge:
             replied = msg.get("reply_to_message")
             reply_target, quoted = None, ""
             if isinstance(replied, dict):
-                reply_target, quoted = self._reply_target(chat_id, replied.get("message_id", 0))
+                reply_target, quoted = self._reply_target(chat_id, replied.get("message_id", 0), include_creator=True)
             if text.startswith("@"):
                 parts = text[1:].split(None, 1)
                 found = self.world.get_being(parts[0]) if parts else None
@@ -1058,6 +1091,11 @@ class TelegramBridge:
                     self._advance_offset(uid + 1)
                     self._send_notice(chat_id, "Cannot identify a conversation. Use @<being-id> or the requested command.")
                     continue
+
+            telegram_context = None
+            if isinstance(msg.get("message_id"), int) and msg["message_id"] > 0:
+                bot_id = self._current_token().rpartition(":")[0]
+                telegram_context = (self._sent_key(chat_id, msg["message_id"], bot_id), text)
 
             # Update numbers can repeat across bots and after idle periods.
             receipt = f"tg_{uid}_{uuid.uuid4().hex[:16]}"
@@ -1092,6 +1130,9 @@ class TelegramBridge:
                 if raw_img:
                     img_ok, canon_mime, canon_ext, img_reason = validate_static_image_bytes(raw_img)
                     if img_ok:
+                        if self._legacy_media_replay(uid, being_id, raw_img, text):
+                            self._advance_offset(uid + 1)
+                            continue
                         media_dir = self.world.config.home / "media"
                         out_path = media_dir / f"{receipt}{canon_ext}"
                         write_private_bytes(out_path, raw_img)
@@ -1132,6 +1173,9 @@ class TelegramBridge:
                 if raw_img:
                     img_ok, canon_mime, canon_ext, img_reason = validate_static_image_bytes(raw_img)
                     if img_ok:
+                        if self._legacy_media_replay(uid, being_id, raw_img, text):
+                            self._advance_offset(uid + 1)
+                            continue
                         media_dir = self.world.config.home / "media"
                         out_path = media_dir / f"{receipt}{canon_ext}"
                         write_private_bytes(out_path, raw_img)
@@ -1174,6 +1218,9 @@ class TelegramBridge:
                     text = f"{text}\n\n{note}".strip() if text else note
                 else:
                     media_dir = self.world.config.home / "media"
+                    if self._legacy_media_replay(uid, being_id, raw_doc, text, filename=safe_name):
+                        self._advance_offset(uid + 1)
+                        continue
                     media_path = media_dir / f"{receipt}_{safe_name}"
                     write_private_bytes(media_path, raw_doc)
 
@@ -1282,6 +1329,7 @@ class TelegramBridge:
                 wake_async=True,
                 attachments=attachments or None,
                 telegram_update_id=uid,
+                telegram_context=telegram_context,
                 advance_telegram_offset=uid + 1,
             )
             if res.get("command") or not res.get("ok"):

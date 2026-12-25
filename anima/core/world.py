@@ -255,6 +255,7 @@ class World:
         reply_context: str | None = None,
         telegram_update_id: int | None = None,
         advance_telegram_offset: int | None = None,
+        telegram_context: tuple[str, str] | None = None,
         skip_wake: bool = False,
         email_seen_keys: tuple[str, ...] = (),
     ) -> dict[str, Any]:
@@ -492,11 +493,17 @@ class World:
                 return {"ok": True, "duplicate": True, "being_id": bid}
             if telegram_update_id is not None:
                 dup = c.execute(
-                    "SELECT id FROM messages WHERE telegram_update_id = ? LIMIT 1",
+                    "SELECT id, recipient_id, content FROM messages WHERE telegram_update_id = ? LIMIT 1",
                     (int(telegram_update_id),),
                 ).fetchone()
                 if dup is not None:
-                    duplicate_id = int(dup["id"])
+                    # A pre-upgrade receipt with no bot identity cannot
+                    # acknowledge a different letter from the new bot.
+                    legacy = int(dup["id"]) <= self.store.kv_get("telegram_unscoped_through", 0)
+                    if legacy and (atts or dup["recipient_id"] != bid or dup["content"] != cleaned):
+                        c.execute("UPDATE messages SET telegram_update_id=NULL WHERE id=?", (dup["id"],))
+                    else:
+                        duplicate_id = int(dup["id"])
             if duplicate_id is None:
                 cur = c.execute(
                     "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at, attachments, telegram_update_id, habit_eligible) "
@@ -518,6 +525,13 @@ class World:
             else:
                 msg_id = duplicate_id
 
+            if telegram_context and telegram_update_id is not None and duplicate_id is None:
+                # Bind replies to the actual recipient in the letter transaction.
+                # Commands never reach this point.
+                key, quote = telegram_context
+                recent = self.store.kv_get("telegram_inbound_context", {})
+                recent[key] = {"sender": bid, "text": quote[:1600]}
+                self.store.kv_set("telegram_inbound_context", dict(list(recent.items())[-256:]))
             if advance_telegram_offset is not None and int(advance_telegram_offset) > 0:
                 next_off = int(advance_telegram_offset)
                 off_row = c.execute("SELECT value FROM kv WHERE key = 'telegram_offset'").fetchone()

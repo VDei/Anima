@@ -30,6 +30,9 @@ def cmd_init(args: argparse.Namespace) -> int:
         if args.wake:
             print("Running first waking...")
             res = w.wake_being(being["id"], "birth")
+            if res.get("skipped"):
+                print(f"First waking skipped ({res['skipped']}).")
+                return 0 if res["skipped"] == "already_awake" else 1
             if res.get("ok"):
                 print(f"First waking complete ({res['steps']} steps). Summary: {res['summary']}")
                 msgs = w.conversation(being["id"], limit=5)
@@ -588,7 +591,10 @@ def cmd_skills(args: argparse.Namespace) -> int:
     world = _world(args)
     try:
         b = world.get_being(args.being)
-        bid = b["id"] if b else args.being
+        if not b:
+            print("Unknown or ambiguous resident. Use the resident ID.", file=sys.stderr)
+            return 2
+        bid = b["id"]
         sm = SkillManager(world.config.rooms_dir, bid)
         items = sm.list_skills(include_archived=bool(args.all))
         if not items:
@@ -703,7 +709,10 @@ def cmd_briefing(args: argparse.Namespace) -> int:
     world = _world(args)
     try:
         b = world.get_being(args.being)
-        bid = b["id"] if b else args.being
+        if not b:
+            print("Unknown or ambiguous resident. Use the resident ID.", file=sys.stderr)
+            return 2
+        bid = b["id"]
         res = world.proactive.trigger_briefing(bid, wake_now=True, manual=True)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         if args.wake:

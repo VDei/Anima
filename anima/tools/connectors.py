@@ -107,8 +107,8 @@ def _parse_ics_dt(raw_val: str, params: str = "", default_tz: Any = None) -> tup
         tz_name = tz_m.group(1).strip().strip('"')
         try:
             tz = ZoneInfo(tz_name)
-        except Exception:
-            pass
+        except (KeyError, ValueError):
+            return None, is_date, tz
     if is_date:
         try:
             d = date(int(v[0:4]), int(v[4:6]), int(v[6:8]))
@@ -230,7 +230,7 @@ def _read_components(ics_text: str, source: str, default_tz: Any, warnings: list
             continue
         if u == "END:VEVENT":
             in_valarm = 0
-            if cur:
+            if cur and not cur.get("invalid_time"):
                 components.append(cur)
             cur = None
             continue
@@ -242,6 +242,13 @@ def _read_components(ics_text: str, source: str, default_tz: Any, warnings: list
         else:
             prop, params = left, ""
         prop = prop.strip().upper()
+        if prop in ("DTSTART", "DTEND", "RECURRENCE-ID", "EXDATE") and "TZID=" in params.upper():
+            # Never guess local time for an unsupported explicit timezone.
+            if _parse_ics_dt(val.split(",")[0], params, default_tz=default_tz)[0] is None:
+                cur["invalid_time"] = True
+                if warnings is not None:
+                    warnings.append("Unknown calendar timezone or invalid local time. Entry skipped.")
+                continue
         if prop == "UID":
             cur["uid"] = val.strip()
         elif prop == "SEQUENCE":
@@ -261,8 +268,10 @@ def _read_components(ics_text: str, source: str, default_tz: Any, warnings: list
             original, _, _ = _parse_ics_dt(val, params, default_tz=default_tz)
             if original:
                 cur["recurrence_id"] = original
-            elif warnings is not None:
-                warnings.append("Invalid calendar recurrence identifier.")
+            else:
+                cur["invalid_time"] = True
+                if warnings is not None:
+                    warnings.append("Invalid calendar recurrence identifier.")
         elif prop == "EXDATE":
             cur.setdefault("exdates", []).extend((v.strip(), params) for v in val.split(","))
         elif prop == "RRULE":
@@ -556,6 +565,12 @@ class ConnectorManager:
                 "They can enable them via Web UI Settings or `connectors_enabled = true` in config.json."
             )
 
+    def calendar_sources(self) -> tuple:
+        with self.config.locked():
+            self.config.refresh()
+            return (tuple(self.config.calendar_ics_paths or []), tuple(self.config.calendar_ics_urls or []),
+                    self.config.calendar_cli_cmd, self.config.user_timezone, self.config.connectors_enabled)
+
     def _filter_stale_copies(
         self, components: list[dict[str, Any]], *, partial: bool, still_current: Callable[[], bool] | None,
     ) -> list[dict[str, Any]]:
@@ -566,9 +581,8 @@ class ConnectorManager:
         def digest(value: Any) -> str:
             return hashlib.sha256(str(value).encode()).hexdigest()
 
-        cfg = self.config
-        sources = digest((sorted(map(str, cfg.calendar_ics_paths or [])),
-                          sorted(map(str, cfg.calendar_ics_urls or [])), cfg.calendar_cli_cmd))
+        paths, urls, command, zone, _ = self.calendar_sources()
+        sources = digest((sorted(map(str, paths)), sorted(map(str, urls)), command, zone))
         ranks = {}
         for item in components:
             if not item.get("uid"):
@@ -610,6 +624,7 @@ class ConnectorManager:
         now_utc: datetime | None = None,
         still_current: Callable[[], bool] | None = None,
     ) -> list[dict[str, Any]]:
+        sources = self.calendar_sources()
         self._require_enabled()
         now = now_utc or datetime.now(timezone.utc)
         default_tz = self.config.get_timezone()
@@ -637,7 +652,7 @@ class ConnectorManager:
             components.extend(_read_components(raw, source, default_tz, problems))
             loaded += 1
 
-        for index, raw_p in enumerate(self.config.calendar_ics_paths or [], 1):
+        for index, raw_p in enumerate(sources[0], 1):
             try:
                 p = Path(str(raw_p)).expanduser()
                 if not p.is_file() or p.stat().st_size > 10_000_000:
@@ -651,7 +666,7 @@ class ConnectorManager:
             _NoRedirectHandler(),
             urllib.request.HTTPSHandler(context=ssl.create_default_context()),
         )
-        for index, url in enumerate(self.config.calendar_ics_urls or [], 1):
+        for index, url in enumerate(sources[1], 1):
             try:
                 ok, _ = _is_public_url(str(url))
                 if not ok:
@@ -663,7 +678,7 @@ class ConnectorManager:
             except Exception:
                 problems.append(f"Remote calendar #{index} unavailable.")
 
-        cli_cmd = str(self.config.calendar_cli_cmd or "").strip()
+        cli_cmd = str(sources[2] or "").strip()
         if cli_cmd:
             try:
                 argv = shlex.split(cli_cmd)
@@ -694,6 +709,9 @@ class ConnectorManager:
             except Exception:
                 problems.append("Calendar command unavailable.")
 
+        if self.calendar_sources() != sources:
+            problems.append("Calendar unavailable. Settings changed during the scan.")
+            return []
         components = self._filter_stale_copies(
             components, partial=bool(problems) or not loaded, still_current=still_current,
         )

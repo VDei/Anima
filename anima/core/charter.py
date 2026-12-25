@@ -98,20 +98,11 @@ LIFE_PARTNER_GUIDANCE = (
 )
 
 
-def build_system_prompt(
-    being: dict[str, Any],
-    *,
-    positions: list[dict[str, Any]],
-    other_beings: list[dict[str, Any]],
-    mental_models: list[dict[str, Any]] | None = None,
-    server_mode: bool = False,
-    web_enabled: bool = False,
-    life_partner_mode: bool = False,
-    federation_peers: list[dict[str, Any]] | None = None,
+def home_guidance(
+    *, server_mode: bool, web_enabled: bool, life_partner_mode: bool,
+    federation_peers: list[dict[str, Any]] | None, has_housemates: bool,
 ) -> str:
-    identity = json.loads(being["identity"])
-    state = json.loads(being["state"])
-
+    """The live capabilities are separate from the episode's identity snapshot."""
     lines: list[str] = [CHARTER.strip()]
     if server_mode:
         lines.append(
@@ -142,7 +133,7 @@ def build_system_prompt(
     )
     if life_partner_mode:
         lines.append(LIFE_PARTNER_GUIDANCE)
-    if federation_peers or other_beings:
+    if federation_peers or has_housemates:
         peer_lines = [
             "\n## Peer & Multi-Being Dialogue Norm",
             "- In dialogue with another AI being or external agent, you never need to have the last word.",
@@ -155,6 +146,27 @@ def build_system_prompt(
             if peer_str:
                 peer_lines.append(f"- Federated remote peers reachable via `message_peer`: {peer_str}.")
         lines.append("\n".join(peer_lines))
+    return "\n".join(lines)
+
+
+def build_system_prompt(
+    being: dict[str, Any],
+    *,
+    positions: list[dict[str, Any]],
+    other_beings: list[dict[str, Any]],
+    mental_models: list[dict[str, Any]] | None = None,
+    server_mode: bool = False,
+    web_enabled: bool = False,
+    life_partner_mode: bool = False,
+    federation_peers: list[dict[str, Any]] | None = None,
+) -> str:
+    identity = json.loads(being["identity"])
+    state = json.loads(being["state"])
+
+    lines = [home_guidance(
+        server_mode=server_mode, web_enabled=web_enabled, life_partner_mode=life_partner_mode,
+        federation_peers=federation_peers, has_housemates=bool(other_beings),
+    )]
     lines.extend(["", "---", f"# Your Self ({being['name']})"])
     lines.append(f"- ID: `{being['id']}` | Role: {being['kind']} | Born: {being['created_at'][:10]}")
     if identity.get("inclinations"):

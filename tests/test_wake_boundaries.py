@@ -2490,3 +2490,183 @@ def test_telegram_failure_on_first_update_with_restarted_counter_stays_retryable
             bridge.poll_once()
     bridge.poll_once()
     assert home.store.query("SELECT content FROM messages") == [{"content": "retry"}]
+
+
+@pytest.mark.parametrize("text", ["Original", "New letter"])
+def test_legacy_telegram_receipt_cannot_hide_different_letter_with_reused_id(home, text):
+    home.set_paused(True)
+    home.config.telegram_bot_token, home.config.telegram_chat_id = "222:second", "123"
+    home.config.save()
+    home.handle_creator_input("Original", channel="telegram", telegram_update_id=900, advance_telegram_offset=901)
+    bridge = TelegramBridge(home)
+    update = {"update_id": 900, "message": {"chat": {"type": "private", "id": 123}, "text": text}}
+    bridge._call = Mock(return_value={"result": [update]})
+    bridge.poll_once()
+    bridge.poll_once()
+    letters = [r["content"] for r in home.store.query("SELECT content FROM messages ORDER BY id")]
+    assert letters == (["Original", text] if text != "Original" else ["Original"])
+
+
+@pytest.mark.parametrize("kind", ["photo", "document"])
+@pytest.mark.parametrize("changed", [True, False])
+def test_legacy_telegram_replay_compares_actual_media_before_writing(home, kind, changed):
+    home.config.telegram_bot_token, home.config.telegram_chat_id = "111:first", "123"
+    home.set_paused(True)
+    bridge = TelegramBridge(home)
+    message = {"chat": {"type": "private", "id": 123}}
+    message[kind] = [{"file_id": "img"}] if kind == "photo" else {
+        "file_id": "note", "file_name": "note.txt", "mime_type": "text/plain"}
+    prefix = b"\x89PNG\r\n\x1a\n" if kind == "photo" else b""
+    bridge._call = Mock(return_value={"result": [{"update_id": 678, "message": message}]})
+    bridge._download_file = Mock(return_value=prefix + b"old")
+    assert bridge.poll_once() == 1
+    with home.store.tx() as c:
+        c.execute("DELETE FROM kv WHERE key LIKE 'telegram_offset_bot' OR key LIKE 'telegram_batch:%'")
+    if changed:
+        home.config.telegram_bot_token = "222:another"
+        bridge._download_file = Mock(return_value=prefix + b"new")
+    assert bridge.poll_once() == int(changed)
+    assert len(home.conversation("primary")) == 1 + int(changed)
+    assert len(list((home.config.home / "media").iterdir())) == 1 + int(changed)
+
+
+@pytest.mark.parametrize("recipient", ["primary", "companion"])
+def test_telegram_reply_to_creator_letter_keeps_original_resident(home, recipient):
+    home.config.telegram_bot_token, home.config.telegram_chat_id = "111:first", "123"
+    home.set_paused(True)
+    bid = companion(home) if recipient == "companion" else "primary"
+    original = {"chat": {"type": "private", "id": 123}, "message_id": 15,
+                "text": ("@Nora " if recipient == "companion" else "") + "Move old meeting"}
+    reply = dict(original, message_id=16, reply_to_message=dict(original, text="Incorrect quote"),
+                 text="Actually keep this one")
+    for uid, msg in enumerate((original, reply), 100):
+        bridge = TelegramBridge(home)
+        bridge._call = Mock(return_value={"result": [{"update_id": uid, "message": msg}]})
+        bridge.poll_once()
+    rows = home.store.query("SELECT content, recipient_id FROM messages ORDER BY id")
+    assert [r["recipient_id"] for r in rows] == [bid, bid]
+    assert "Move old meeting" in rows[-1]["content"] and "Incorrect quote" not in rows[-1]["content"]
+
+
+@pytest.mark.parametrize("field", ["DTSTART", "DTEND", "RECURRENCE-ID", "EXDATE"])
+def test_unknown_explicit_calendar_timezone_warns_and_preserves_known_slot(home, field):
+    dt = datetime.now(timezone.utc).replace(microsecond=0)
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file = cfg.home / "events.ics"
+    cfg.calendar_ics_paths = [str(file)]
+    mon = home.monitors.add_monitor(kind="calendar", name="Day")
+    block = ("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:team\nSUMMARY:Sync\n"
+             f"DTSTART:{dt + timedelta(minutes=45):%Y%m%dT%H%M%SZ}\n"
+             f"DTEND:{dt + timedelta(minutes=55):%Y%m%dT%H%M%SZ}\n")
+    file.write_text(block + "END:VEVENT\nEND:VCALENDAR\n")
+    home.monitors.run_monitor(mon, now_utc=dt)
+    old = home.monitors.unconsumed_signals("primary")[0]["id"]
+    date = (dt + timedelta(minutes=10)).strftime("%Y%m%dT%H%M%S")
+    other = f"BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:team\nSUMMARY:Sync\nDTSTART:{date}Z\n"
+    if field == "DTSTART":
+        other = other.replace(f"DTSTART:{date}Z\n", "")
+    other += f"{field};TZID=Unknown/Zone:{date}\nEND:VEVENT\nEND:VCALENDAR\n"
+    file.write_text(other)
+    result = home.monitors.run_monitor(mon, now_utc=dt)
+    assert result["state"]["warnings"] and not result["signals"]
+    assert [s["id"] for s in home.monitors.unconsumed_signals("primary")] == [old]
+    assert not home.get_being()["wake_requested_at"]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_wake_refreshes_tools_and_guidance_after_external_settings_change(home, enabled):
+    def apply(cfg, value):
+        cfg.server_mode = cfg.web_enabled = cfg.connectors_enabled = cfg.federation_enabled = value
+        cfg.life_partner_mode = value
+        cfg.save()
+
+    apply(home.config, not enabled)
+    home.federation.add_peer(name="Test Home", url="http://127.0.0.1:1")
+    turns = []
+
+    def step(*args, system, tools, **kwargs):
+        turns.append(({item["name"] for item in tools}, system))
+        if len(turns) == 1:
+            apply(Config.load(home.config.home), enabled)
+            return tool("list_notes")
+        return sleep()
+
+    home.router.complete_with_failover.side_effect = step
+    assert home.wake_being("primary")["ok"]
+    assert len(turns) == 2
+    for (tools, system), expected in zip(turns, [not enabled, enabled]):
+        for name in ("run_shell", "web_search", "connectors", "message_peer"):
+            assert (name in tools) == expected
+        for heading in ("Server Mode (Active)", "Proactive Personal Life Partner", "Test Home"):
+            assert (heading in system) == expected
+        assert "Mica" in system and "Travel" in system
+
+
+@pytest.mark.parametrize("change", ["calendar_ics_paths", "calendar_ics_urls", "calendar_cli_cmd", "user_timezone"])
+def test_removed_calendar_source_cannot_publish_in_flight(home, change):
+    from pathlib import Path
+    cfg = home.config
+    now = datetime.now(timezone.utc)
+    cfg.connectors_enabled = True
+    file = cfg.home / "events.ics"
+    file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Old event\n"
+                    f"DTSTART:{now + timedelta(minutes=10):%Y%m%dT%H%M%SZ}\n"
+                    "DURATION:PT30M\nEND:VEVENT\nEND:VCALENDAR\n")
+    cfg.calendar_ics_paths = [str(file)]
+    cfg.save()
+    other = Config.load(cfg.home)
+    mon = home.monitors.add_monitor(kind="calendar", name="Day")
+    read = Path.read_text
+
+    def change_source(path, *args, **kwargs):
+        result = read(path, *args, **kwargs)
+        if path == file:
+            settings = dict(calendar_ics_paths=[], calendar_ics_urls=["https://example.invalid/"],
+                            calendar_cli_cmd="new-calendar-command", user_timezone="Europe/Madrid")
+            setattr(other, change, settings[change])
+            other.save()
+        return result
+
+    with patch.object(Path, "read_text", change_source), patch("anima.tools.connectors._is_public_url",
+            return_value=(False, "")), patch("anima.tools.connectors.subprocess.run", side_effect=OSError):
+        result = home.monitors.run_monitor(mon)
+    assert result["state"].get("skipped") and not result["signals"]
+    assert not home.monitors.list_monitors()[0]["last_checked_at"]
+    assert not home.monitors.unconsumed_signals("primary") and not home.get_being()["wake_requested_at"]
+
+
+@pytest.mark.parametrize("cmd", ["skills", "briefing"])
+def test_resident_cli_diagnoses_unknown_recipient(home, capsys, cmd):
+    assert cli.main(["--home", str(home.config.home), cmd, "--being", "Nobody"]) == 2
+    assert "Unknown or ambiguous" in capsys.readouterr().err
+    assert not home.store.query("SELECT id FROM life_signals")
+
+
+def test_init_wake_handles_occupied_resident(home, capsys):
+    lock = home._lock_for("primary")
+    assert lock.acquire()
+    try:
+        assert cli.main(["--home", str(home.config.home), "init", "--wake"]) == 0
+    finally:
+        lock.release()
+    result = capsys.readouterr().out
+    assert "already_awake" in result and "First waking complete" not in result
+
+
+@pytest.mark.parametrize("kind", ["calendar", "unconfigured", "missing", "empty"])
+def test_monitor_check_distinguishes_empty_from_unavailable(home, kind):
+    if kind == "calendar":
+        mon = home.monitors.add_monitor(kind=kind, name="Day")
+        assert home.monitors.run_monitor(mon)["state"]["skipped"] == "connectors_disabled"
+        return
+    home.config.email_triage_enabled = True
+    inbox = home.config.home / "mail"
+    if kind != "unconfigured":
+        home.config.email_maildir_path = str(inbox)
+    if kind == "empty":
+        inbox.mkdir()
+    mon = home.monitors.add_monitor(kind="email_triage", name="Inbox")
+    state = home.monitors.run_monitor(mon)["state"]["last_poll"]
+    assert bool(state.get("skipped")) == (kind == "unconfigured")
+    assert bool(state.get("warnings")) == (kind == "missing")

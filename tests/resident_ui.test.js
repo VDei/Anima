@@ -16,6 +16,8 @@ async function checkUI(page, base) {
   let approvals = [mail];
   const decisions = [];
   let triageEnabled = false;
+  const checks = [{ skipped: "web_disabled" }, { warnings: ["Partial calendar"] },
+    { last_poll: { warnings: ["Inbox unavailable"] } }, { last_error: "Read failed" }, {}];
   let release;
   const delayed = new Promise((resolve) => { release = resolve; });
   let first = true;
@@ -33,6 +35,7 @@ async function checkUI(page, base) {
       decisions.push(url);
       approvals = [];
     }
+    if (url === "/api/monitors/5/check") json = { ok: true, state: checks.shift() };
     if (url === "/api/monitors/5/toggle") triageEnabled = request.postDataJSON().enabled;
     if (url === "/api/message") sent.push(request.postDataJSON());
     if (["/api/wake", "/api/dream", "/api/train-lora", "/api/export-lora", "/api/briefing"].includes(url)) {
@@ -132,6 +135,11 @@ async function checkUI(page, base) {
   await toggled;
   await page.waitForFunction(() => document.querySelector("[data-triage-id='5']")?.dataset.enabled === "true");
   check(triageEnabled, "creator cannot reauthorize mail routing");
+  for (const expected of ["Web access is off", "Partial calendar", "Inbox unavailable", "Read failed", "Checked"]) {
+    await page.evaluate(() => document.querySelector("[data-check-id='5']").click());
+    await page.waitForFunction(text => document.querySelector("#toast").textContent.includes(text), expected);
+    await page.waitForFunction(() => !document.querySelector("[data-check-id='5']")?.disabled);
+  }
   await page.click("#open-model-modal");
   check(await page.inputValue("#custom-model-input") === "openai:nora", "wrong model displayed");
   await page.fill("#custom-model-input", "openai:updated");

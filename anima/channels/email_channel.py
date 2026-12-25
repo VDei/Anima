@@ -336,10 +336,10 @@ class EmailChannel:
                     if m_sz:
                         msg_size = int(m_sz.group(1))
                 if msg_size is None:
+                    warn("Partial inbox. Message size unavailable.")
                     if only_unseen_imap and skip_seen:
                         log.warning("IMAP size unavailable at UID %s, retrying next poll", uid_int)
                         break
-                    warn("Partial inbox. Message size unavailable.")
                     continue
                 if msg_size == 0:
                     # An explicitly empty message has no body to retry.
@@ -507,10 +507,11 @@ class EmailChannel:
         cfg = self.world.config
         cfg.refresh()
         if not self.enabled:
-            return {"creator_delivered": 0, "signals_created": 0, "urgent_wakes": 0}
+            return {"skipped": "disabled", "creator_delivered": 0, "signals_created": 0, "urgent_wakes": 0}
 
         source = self.mailbox_key()
-        entries, cursor_update = self._fetch_entries(max_fetch=15, only_unseen_imap=True, skip_seen=True)
+        warnings = []
+        entries, cursor_update = self._fetch_entries(max_fetch=15, only_unseen_imap=True, skip_seen=True, warnings=warnings)
 
         creator_delivered = 0
         signals_created = 0
@@ -636,6 +637,8 @@ class EmailChannel:
             "creator_delivered": creator_delivered,
             "signals_created": signals_created,
             "urgent_wakes": urgent_wakes,
+            **({"warnings": warnings} if warnings else {}),
+            **({"skipped": "configuration_changed"} if not still_current() else {}),
         }
 
     def send_approved_email(self, *, to_addr: str, subject: str, body: str) -> dict[str, Any]:
