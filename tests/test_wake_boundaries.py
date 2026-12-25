@@ -8605,3 +8605,171 @@ def test_reconcile_elapsed_meeting_after_downtime_before_clearing_last_wake(home
             verify(w)
     else:
         verify(home)
+
+
+@pytest.mark.parametrize("count", [33, 80])
+@pytest.mark.parametrize("remote", ["prune", "add", "both"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_dense_revisions_ignore_separate_groups_of_dates(home, count, remote, legacy):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file = cfg.home / "events.ics"
+    cfg.calendar_ics_paths = [str(file)]
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda", interval_minutes=60,
+                                    config={"meeting_prep_minutes": 15, "urgent_prep_minutes": 15})
+    for seq in (1, 2):
+        minutes = [6 + i * 10 + (7 if seq == 2 else 0) for i in range(count)]
+        if seq == 1 and remote in ("prune", "both"):
+            minutes.insert(0, -1440)
+        if seq == 2 and remote in ("add", "both"):
+            minutes.insert(0, -2880)
+        dates = ",".join(f"{now+timedelta(minutes=i):%Y%m%dT%H%M%SZ}" for i in minutes)
+        file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Plan\n"
+                        f"DTSTART:{now-timedelta(days=5):%Y%m%dT%H%M%SZ}\nRDATE:{dates}\nSEQUENCE:{seq}\n"
+                        "DURATION:PT1M\nEND:VEVENT\nEND:VCALENDAR\n")
+        if seq == 1:
+            home.monitors.run_monitor(mon)
+            alert, = home.monitors.unconsumed_signals("primary")
+            if legacy:
+                data = alert["detail"]
+                data["series_slot"] = f"date:{minutes.index(6)}/{len(minutes)}"
+                with home.store.tx() as c:
+                    c.execute("UPDATE life_signals SET detail=? WHERE id=?", (json.dumps(data), alert["id"]))
+        else:
+            home.connectors.fetch_calendar_events()
+    assert home.step_once()[0]["ok"]
+    assert prompt(home).count("Event: Plan") == 1
+    assert f"Starts at {now+timedelta(minutes=13):%Y-%m-%d %H:%M}" in prompt(home)
+    assert not home.step_once()
+
+
+@pytest.mark.parametrize("change", ["conflicts_only", "normal", "disable", "replace", "delete"])
+@pytest.mark.parametrize("other", ["none", "creator", "normal", "urgent"])
+def test_calendar_settings_apply_to_pending_meetings_without_losing_other_work(home, change, other):
+    add_calendar(home, ("a", "Travel meeting", 6, 25))
+    engine = home.monitors
+    original, = engine.list_monitors()
+    assert home.get_being()["wake_requested_at"]
+    if other == "creator":
+        home.handle_creator_input("Please check the map", skip_wake=True)
+    if other in ("urgent", "normal"):
+        engine.add_monitor(name="Trips", kind="calendar",
+                           config={"urgent_prep_minutes": 0 if other == "normal" else 15})
+    if change == "disable":
+        engine.toggle_monitor(original["id"], False)
+    elif change == "delete":
+        engine.remove_monitor(original["id"])
+    elif change == "replace":
+        engine.add_monitor(name="Schedule", kind="system_metric", config={"disk_pct_warn": 101})
+    else:
+        key = "meeting_prep_minutes" if change == "conflicts_only" else "urgent_prep_minutes"
+        engine.add_monitor(name="Schedule", kind="calendar", config={key: 0})
+    due = other in ("urgent", "creator")
+    covered = change == "normal" or other in ("urgent", "normal")
+    assert len(home.step_once()) == int(due)
+    if not due:
+        assert not home.get_being()["wake_requested_at"]
+        assert home.wake_being("primary", "schedule")["ok"]
+    assert ("Please check the map" in prompt(home)) == (other == "creator")
+    assert prompt(home).count("Event: Travel meeting") == int(covered)
+    assert not engine.unconsumed_signals("primary")
+    assert not home.step_once()
+
+
+@pytest.mark.parametrize("newer", ["withdrawn", "normal", "delivered"])
+def test_pending_wake_reason_is_visible_before_history_in_activity_and_cli(home, capsys, newer):
+    engine = home.monitors
+    engine.record_signal(being_id="primary", category="metric_alert", severity="urgent",
+                         title="Check storage", summary="Disk")
+    for i in range(25):
+        engine.record_signal(being_id="primary", category="metric_alert", severity="normal",
+                             title=f"Later check {i}", summary="Routine")
+    if newer != "normal":
+        with home.store.tx() as c:
+            c.execute("UPDATE life_signals SET consumed_at=?, episode_id=? WHERE severity='normal'",
+                      (datetime.now(timezone.utc).isoformat(), 1 if newer == "delivered" else None))
+    assert home.activity_snapshot("primary")["life_signals"][0]["title"] == "Check storage"
+    with patch.object(cli, "_world", return_value=home), patch.object(home, "close"):
+        assert cli.cmd_monitor(argparse.Namespace(being="primary", action="signals")) == 0
+    assert "(pending) Check storage" in capsys.readouterr().out.splitlines()[0]
+
+
+@pytest.mark.parametrize("command", ["disable", "narrow", "normal", "keep"])
+@pytest.mark.parametrize("other", [True, False])
+def test_calendar_conflicts_respect_surviving_monitor_windows(home, command, other):
+    add_calendar(home, ("a", "Travel meeting", 90, 150), ("b", "Team", 120, 160))
+    engine = home.monitors
+    original, = engine.list_monitors()
+    if other:
+        engine.add_monitor(name="Backup", kind="calendar", config={"hours_ahead": 8})
+    if command == "disable":
+        engine.toggle_monitor(original["id"], False)
+    else:
+        cfg = {"narrow": {"hours_ahead": 1}, "normal": {"urgent_prep_minutes": 0},
+               "keep": {"meeting_prep_minutes": 0}}[command]
+        engine.add_monitor(name="Schedule", kind="calendar", config=cfg)
+    keep = other or command in ("normal", "keep")
+    assert len(home.step_once()) == int(keep)
+    if keep:
+        assert prompt(home).count("overlaps with") == 1
+    assert not home.step_once()
+
+
+@pytest.mark.parametrize("exit_mode", ["failure", "interrupt", "success"])
+@pytest.mark.parametrize("choice", ["disable", "normal"])
+def test_calendar_edits_during_live_response_do_not_replay_stale_wake(home, exit_mode, choice):
+    add_calendar(home, ("a", "Travel meeting", 6, 25))
+    home.config.save()
+    original, = home.monitors.list_monitors()
+
+    def model(*args, **kwargs):
+        assert "Travel meeting" in kwargs["messages"][0]["text"]
+        with closing(World(Config.load(home.config.home))) as w:
+            if choice == "disable":
+                w.monitors.toggle_monitor(original["id"], False)
+            else:
+                w.monitors.add_monitor(name="Schedule", kind="calendar", config={"urgent_prep_minutes": 0})
+            w.connectors.fetch_calendar_events()
+        if exit_mode == "failure":
+            raise ProviderError("offline")
+        if exit_mode == "interrupt":
+            raise KeyboardInterrupt
+        return sleep()
+
+    home.router.complete_with_failover.side_effect = model
+    if exit_mode == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            home.step_once()
+        home.start_daemon()
+    else:
+        assert home.step_once()[0]["ok"] == (exit_mode == "success")
+    home.router.complete_with_failover = Mock(side_effect=sleep)
+    assert not home.step_once()
+    assert not home.get_being()["wake_requested_at"]
+    pending = home.monitors.unconsumed_signals("primary")
+    assert [r["severity"] for r in pending] == (["normal"] if choice == "normal" and exit_mode != "success" else [])
+
+
+@pytest.mark.parametrize("flow", ["heartbeat", "pending"])
+@pytest.mark.parametrize("restored", [False, True])
+def test_unavailable_calendar_when_reminder_elapsed_gets_a_bounded_retry(home, flow, restored):
+    from pathlib import Path
+    add_calendar(home, ("a", "Original plan", -3, -1), scan=-6)
+    cal = Path(home.config.calendar_ics_paths[0])
+    cal.unlink()
+    if flow == "pending":
+        assert home.wake_being("primary", "pending").get("skipped")
+    else:
+        assert not home.step_once()
+    if restored:
+        start = datetime.now(timezone.utc) + timedelta(minutes=6)
+        cal.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Updated plan\nSEQUENCE:2\n"
+                       f"DTSTART:{start:%Y%m%dT%H%M%SZ}\nDURATION:PT10M\nEND:VEVENT\nEND:VCALENDAR\n")
+    assert len(home.step_once()) == int(restored)
+    if restored:
+        assert "Updated plan" in prompt(home) and "Original plan" not in prompt(home)
+    with patch.object(home.connectors, "fetch_calendar_events", wraps=home.connectors.fetch_calendar_events) as scan:
+        for i in range(4):
+            assert not home.step_once()
+        assert scan.call_count == 0

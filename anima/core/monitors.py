@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from ..store import Store, utc_now
 from ..tools.connectors import (
     PARTIAL_CALENDAR,
+    RDATE_GROUP_GAP,
     STALE_REVISION,
     _is_public_url,
     _revision_key,
@@ -122,18 +123,12 @@ def _same_explicit_date(before: dict, after: dict) -> bool:
     if not left or not right:
         return False
 
-    def position(event):
-        rank = re.fullmatch(r"date:([0-9]+)/([0-9]+)", event.get("series_slot") or "")
-        return tuple(map(int, rank.groups())) if rank else (None, None)
-
-    i, n = position(before)
-    j, m = position(after)
     # A distant insertion and removal must not steal a local edit just
     # because the overall count is unchanged. Match nearby edits first.
     group = {}
     previous = None
     for stamp in sorted(left + right):
-        if previous is None or stamp - previous > 12 * 3600:
+        if previous is None or stamp - previous > RDATE_GROUP_GAP:
             anchor = stamp
         group[stamp] = anchor
         previous = stamp
@@ -146,28 +141,30 @@ def _same_explicit_date(before: dict, after: dict) -> bool:
         groups = set(group.values()) - paired
     left = [t for t in left if group[t] in groups]
     right = [t for t in right if group[t] in groups]
-    # The parser keeps a bounded window around each explicit date.
-    # Equal-sized windows need not mean equal-sized series. In a dense
-    # shift, first remove fixed dates from both absolute rank sequences.
-    # Then compare the same range of possible ranks on both sides,
-    # allowing for inserted or removed slots.
-    def clipped(times, position, total, target, candidates):
-        if not total or total <= len(times):
-            return False
-        start = position - sorted(times).index(target)
-        return ((start > 0 and min(candidates) - min(times) < 12 * 3600)
-                or (start + len(times) < total and max(times) - max(candidates) < 12 * 3600))
 
-    def nearest():
-        return (min(right, key=lambda t: (abs(t - old), t)) == new and
-                min(left, key=lambda t: (abs(t - new), t)) == old)
+    def ranks(event, times, target, candidates):
+        # Remove unchanged dates and unrelated groups before comparing
+        # ranks. The current format counts dates outside the window. Old
+        # receipts recorded only the absolute position and total size.
+        slot = event.get("series_slot") or ""
+        prefix = suffix = 0
+        window = re.fullmatch(r"date:window:([0-9]+)/([0-9]+)", slot)
+        legacy = re.fullmatch(r"date:([0-9]+)/([0-9]+)", slot)
+        if window:
+            prefix, suffix = map(int, window.groups())
+        elif legacy:
+            position, total = map(int, legacy.groups())
+            prefix = max(0, position - sorted(times).index(target))
+            suffix = max(0, total - prefix - len(times))
+            if min(candidates) - min(times) > RDATE_GROUP_GAP:
+                prefix = 0
+            if max(times) - max(candidates) > RDATE_GROUP_GAP:
+                suffix = 0
+        return prefix + candidates.index(target), prefix + len(candidates) + suffix
 
-    if clipped(first, i, n, old, left) or clipped(second, j, m, new, right):
-        fixed = first & second
-        if not (n and m and len(left) + len(fixed) == len(first) and len(right) + len(fixed) == len(second)):
-            return nearest()
-        i -= sum(t < old for t in fixed)
-        j -= sum(t < new for t in fixed)
+    i, n = ranks(before, first, old, left)
+    j, m = ranks(after, second, new, right)
+    if n > len(left) or m > len(right):
         if n == m:
             return i == j
         if n > m:
@@ -182,7 +179,8 @@ def _same_explicit_date(before: dict, after: dict) -> bool:
         if not begin <= i < end:
             # A large insertion leaves no complete common rank window.
             # Only carry forward unambiguous mutual nearest neighbours.
-            return nearest()
+            return (min(right, key=lambda t: (abs(t - old), t)) == new and
+                    min(left, key=lambda t: (abs(t - new), t)) == old)
         left = left[begin - start_a:end - start_a]
         right = right[begin - start_b:end + extra - start_b]
     if len(left) == len(right):
@@ -545,7 +543,7 @@ class MonitorEngine:
                         self.store.kv_set(f"last_briefing_at:{bid}", "")
                         self.store.kv_set(f"last_briefing_day:{bid}", "")
             for bid in rescan:
-                self._request_calendar_scan(bid)
+                self._request_calendar_scan(bid, retry_incomplete=True)
             if affected:
                 self.store.after_commit(lambda: self.world.publish("home_status", {}))
             for bid in affected:
@@ -669,7 +667,9 @@ class MonitorEngine:
 
     def recent_signals(self, being_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
         rows = self.store.query(
-            "SELECT * FROM life_signals WHERE being_id = ? ORDER BY id DESC LIMIT ?",
+            "SELECT * FROM life_signals WHERE being_id = ? "
+            "ORDER BY CASE WHEN consumed_at IS NOT NULL THEN 3 WHEN severity='urgent' THEN 0 "
+            "WHEN severity='normal' THEN 1 ELSE 2 END, id DESC LIMIT ?",
             (being_id, limit),
         )
         for r in rows:
@@ -771,6 +771,50 @@ class MonitorEngine:
         with self.store.tx() as c:
             c.executemany("UPDATE life_signals SET dedup_key='' WHERE id=?", [(r["id"],) for r in matching])
 
+    def _calendar_monitor_windows(self, bid: str, now: datetime) -> list[tuple[datetime, int, int, int]]:
+        windows = []
+        for monitor in self.list_monitors(bid):
+            if monitor["kind"] == "calendar" and monitor["enabled"]:
+                try:
+                    hours, prep, urgent = _calendar_windows(monitor["config"], saved=True)
+                    windows.append((now + timedelta(hours=hours), prep, urgent, monitor["cooldown_minutes"]))
+                except (ValueError, OverflowError):
+                    continue
+        return windows
+
+    def _calendar_settings_changed(self, bid: str) -> None:
+        """Reconcile the shared queue against all remaining subscriptions."""
+        self._request_calendar_scan(bid)
+        now = datetime.now(timezone.utc)
+        windows = self._calendar_monitor_windows(bid, now)
+        stale, routine = [], []
+        for row in self.store.query(
+            "SELECT id, being_id, category, detail, severity, episode_id FROM life_signals "
+            "WHERE being_id=? AND consumed_at IS NULL "
+            "AND (dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%')", (bid,),
+        ):
+            detail = json.loads(row["detail"])
+            if row["category"] == "calendar_conflict":
+                start = max(datetime.fromisoformat(detail[k]["start"]) for k in ("event_a", "event_b"))
+                if any(start < end for end, _, _, _ in windows):
+                    continue
+            else:
+                start = datetime.fromisoformat(detail["start"])
+                minutes = math.ceil((start - now).total_seconds() / 60)
+                eligible = [(urgent, cooldown) for end, prep, urgent, cooldown in windows
+                            if now <= start < end and prep > 0 and minutes <= prep]
+                if eligible:
+                    if row["severity"] != "urgent" or any(u > 0 and minutes <= u for u, _ in eligible):
+                        continue
+                    detail.update(minutes_until=minutes, _sources=detail.get("calendar_sources", []))
+                    routine.append((detail, max(cooldown for _, cooldown in eligible)))
+            row["settings_change"] = True
+            stale.append(row)
+        if stale:
+            self._withdraw_alerts(bid, stale)
+        for event, cooldown in routine:
+            self._calendar_signals(bid, [], [event], -1, cooldown, lambda: True)
+
     def add_monitor(
         self,
         *,
@@ -834,6 +878,10 @@ class MonitorEngine:
                 (being_id, clean_name, k, encoded, interval, cooldown, int(enabled), now, int(enabled)),
             )
             row = c.execute("SELECT * FROM monitors WHERE being_id = ? AND name = ?", (being_id, clean_name)).fetchone()
+            if previous and previous["kind"] == "calendar" and (
+                k != "calendar" or previous["config"] != encoded or previous["enabled"] != int(enabled)
+            ):
+                self._calendar_settings_changed(being_id)
             self.store.after_commit(lambda: self.world.publish("home_status", {}))
         return self._decode_monitor(dict(row))
 
@@ -846,10 +894,13 @@ class MonitorEngine:
 
     def toggle_monitor(self, monitor_id: int, enabled: bool) -> dict[str, Any] | None:
         with self.store.tx() as c:
+            previous = c.execute("SELECT enabled FROM monitors WHERE id=?", (int(monitor_id),)).fetchone()
             c.execute("UPDATE monitors SET enabled = ?, triage_authorized = ? WHERE id = ?",
                       (int(enabled), int(enabled), int(monitor_id)))
             row = c.execute("SELECT * FROM monitors WHERE id = ?", (int(monitor_id),)).fetchone()
             if row:
+                if row["kind"] == "calendar" and previous["enabled"] != int(enabled):
+                    self._calendar_settings_changed(row["being_id"])
                 self.store.after_commit(lambda: self.world.publish("home_status", {}))
         return self._decode_monitor(dict(row)) if row else None
 
@@ -863,6 +914,8 @@ class MonitorEngine:
             if removed:
                 c.execute("DELETE FROM kv WHERE key=?", (f"monitor_scan:{monitor_id}",))
                 self._retire_monitor_receipts(removed)
+                if removed["kind"] == "calendar":
+                    self._calendar_settings_changed(removed["being_id"])
                 self.store.after_commit(lambda: self.world.publish("home_status", {}))
             return removed is not None
 
@@ -899,6 +952,7 @@ class MonitorEngine:
                         "state": {"skipped": "configuration_changed"}}
             self.store.kv_set(scan_key, generation)
         prev_state = current["last_state"]
+        retry_incomplete = kind == "calendar" and prev_state.pop("retry_incomplete", False)
         cooldown = int(current.get("cooldown_minutes") or 60)
         new_state = dict(prev_state)
         emitted: list[dict[str, Any]] = []
@@ -950,7 +1004,8 @@ class MonitorEngine:
                         "state": {"skipped": "configuration_changed"}}
             c.execute(
                 "UPDATE monitors SET last_checked_at = ?, last_state = ?, last_alert_at = COALESCE(?, last_alert_at) WHERE id = ?",
-                (now, json.dumps(new_state, ensure_ascii=False), last_alert, mid),
+                (None if retry_incomplete and (new_state.get("warnings") or new_state.get("last_error")) else now,
+                 json.dumps(new_state, ensure_ascii=False), last_alert, mid),
             )
             self.store.after_commit(lambda: self.world.publish("home_status", {}))
         return {"monitor_id": mid, "name": monitor["name"], "kind": kind, "signals": emitted, "state": new_state}
@@ -1244,6 +1299,10 @@ class MonitorEngine:
         deferred = self.store.kv_get(deferred_key, {})
         restored = False
         for row in pending:
+            # A matching feed alone cannot restore a disabled subscription
+            # while a model is still processing the earlier prompt.
+            if deferred.get(str(row["id"]), {}).get("settings_change"):
+                continue
             detail = json.loads(row["detail"])
             retained = ()
             if row["category"] == "briefing" and self._includes_calendar(row["summary"], detail):
@@ -1353,6 +1412,11 @@ class MonitorEngine:
                     urgent_minutes=urgent_minutes, cancellations=cancellations,
                     promote={self._prep_key(ev, "urgent") for ev in selected.values()},
                 )
+                # A pre-wake read may itself discover that a reminder
+                # elapsed while its feed was unavailable. Check again on
+                # the next heartbeat without reviving the old wake.
+                if warnings and monitor_being is None and any(r["category"] != "briefing" for r in stale):
+                    self._request_calendar_scan(bid)
                 # Only a replacement at a previously queued time inherits
                 # its priority. For a move, re-evaluate the resident's own
                 # monitor windows before withdrawing the pending wake.
@@ -1408,14 +1472,7 @@ class MonitorEngine:
         self, bid, now, stale, upcoming, conflicts, occurrence, pair, selected, selected_pairs,
     ) -> None:
         """A moved event can start before the next monitor tick."""
-        windows = []
-        for monitor in self.list_monitors(bid):
-            if monitor["kind"] == "calendar" and monitor["enabled"]:
-                try:
-                    hours, prep, urgent = _calendar_windows(monitor["config"], saved=True)
-                    windows.append((now + timedelta(hours=hours), prep, urgent, monitor["cooldown_minutes"]))
-                except (ValueError, OverflowError):
-                    continue
+        windows = self._calendar_monitor_windows(bid, now)
         if not windows:
             return
 
@@ -1469,6 +1526,8 @@ class MonitorEngine:
                     (int(sid), being_id, change["episode_id"]),
                 )
                 if row:
+                    if change.get("settings_change"):
+                        row["rescan_calendar"] = True
                     if "replacement" in change:
                         row.update(replacement=change["replacement"], calendar_detail=change["calendar_detail"])
                     pending.append(row)
@@ -1497,7 +1556,8 @@ class MonitorEngine:
                 for row in stale:
                     if row["episode_id"] is None:
                         continue
-                    changes[str(row["id"])] = {k: row[k] for k in ("episode_id", "replacement", "calendar_detail") if k in row}
+                    fields = ("episode_id", "replacement", "calendar_detail", "settings_change")
+                    changes[str(row["id"])] = {k: row[k] for k in fields if k in row}
                 self.store.kv_set(key, changes)
         self._dismiss_pending(stale)
 
@@ -1602,12 +1662,22 @@ class MonitorEngine:
             }
         return [], {"warnings": ["Calendar changed during both scans. Check again."]}
 
-    def _request_calendar_scan(self, being_id: str) -> None:
+    def _request_calendar_scan(self, being_id: str, *, retry_incomplete: bool = False) -> None:
         """Invalidate an in-flight result as well as the saved interval."""
         with self.store.tx() as c:
             self.store.kv_set(f"calendar_scan:{being_id}", uuid.uuid4().hex)
-            c.execute("UPDATE monitors SET last_checked_at=NULL WHERE being_id=? AND kind='calendar' AND enabled=1",
-                      (being_id,))
+            rows = c.execute(
+                "UPDATE monitors SET last_checked_at=NULL WHERE being_id=? AND kind='calendar' AND enabled=1 "
+                "RETURNING id, last_state", (being_id,),
+            ).fetchall()
+            # If downtime outlasted the notification, allow one extra
+            # attempt after a transient failure. The first check consumes
+            # this flag even if the source remains unavailable.
+            if retry_incomplete:
+                for row in rows:
+                    state = self._decode_monitor(row)["last_state"]
+                    state["retry_incomplete"] = True
+                    c.execute("UPDATE monitors SET last_state=? WHERE id=?", (json.dumps(state), row["id"]))
 
     def acknowledge_calendar(self, being_id: str, episode_id: int) -> None:
         """Only delivered revisions supersede earlier cooldowns.

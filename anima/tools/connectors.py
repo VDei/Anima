@@ -20,6 +20,7 @@ import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
+from bisect import bisect_right
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -29,6 +30,7 @@ from ..config import Config
 from ..store import Store
 from .web import _NoRedirectHandler, _is_public_url as _web_is_public_url, _read_bounded
 
+RDATE_GROUP_GAP = 12 * 3600
 STALE_REVISION = "Older calendar revisions were ignored."
 PARTIAL_CALENDAR = "Partial calendar. Some events may be missing."
 
@@ -608,6 +610,11 @@ def _expand_components(
                 # and removals. Bound per-event metadata even for long lists.
                 positions = {dt: i for i, dt in enumerate(sorted(extra_dates))}
                 timestamps = [int(dt.timestamp()) for dt in positions]
+                # Count omitted neighbours in the same run only. Adding
+                # or deleting last week's dates must not shift today's
+                # ranks even if the boundary falls outside this window.
+                boundaries = [0] + [i for i in range(1, len(timestamps))
+                                    if timestamps[i] - timestamps[i - 1] > RDATE_GROUP_GAP] + [len(timestamps)]
                 for os_dt in sorted((generated | extra_dates) - excluded):
                     if cur.get("_range_cutoff") and os_dt >= cur["_range_cutoff"]:
                         continue
@@ -642,9 +649,12 @@ def _expand_components(
                                 ev["series_slot"] = f"day:{offset}"
                             else:
                                 i = positions[os_dt]
-                                ev["series_slot"] = f"date:{i}/{len(timestamps)}"
                                 begin = max(0, min(i - 16, len(timestamps) - 33))
                                 ev["extra_starts"] = timestamps[begin:begin + 33]
+                                block = bisect_right(boundaries, i)
+                                earlier = max(0, begin - boundaries[block - 1])
+                                later = max(0, boundaries[block] - begin - 33)
+                                ev["series_slot"] = f"date:window:{earlier}/{later}"
                         events.append(ev)
                 if (valid_series and cancellations is not None and base_ev["uid"]
                         and not cur.get("recurrence_id") and base_ev["status"] != "CANCELLED"):
