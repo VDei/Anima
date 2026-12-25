@@ -174,8 +174,11 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
             if path == "/" or path == "/index.html":
                 self._serve_static("index.html")
                 return
-            if path in ("/style.css", "/app.js"):
+            if path in ("/style.css", "/app.js", "/favicon.svg"):
                 self._serve_static(path.lstrip("/"))
+                return
+            if path == "/favicon.ico":
+                self._send_headers(204, "image/x-icon", 0)
                 return
 
             if path == "/api/state":
@@ -198,6 +201,10 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     "lora_base_model": world.config.lora_base_model,
                     "lora_auto_monthly": world.config.lora_auto_monthly,
                     "jev_configured": bool(world.config.get_typesafe_key()),
+                    "github_configured": bool(world.config.get_github_token()),
+                    "tavily_configured": bool(world.config.get_tavily_api_key()),
+                    "groq_configured": bool(world.config.get_groq_api_key()),
+                    "federation_token_configured": bool(world.config.get_federation_token()),
                     "tts": world.tts.status(),
                     "chatgpt": world.router.chatgpt.status(),
                     "telegram_configured": bool(world.config.get_telegram_token()),
@@ -209,15 +216,41 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     "beings": beings,
                     "animals": world.animals.list_animals(),
                     "life_partner_mode": bool(world.config.life_partner_mode),
+                    "user_timezone": str(world.config.user_timezone or ""),
                     "morning_briefing_enabled": bool(world.config.morning_briefing_enabled),
                     "morning_briefing_time": world.config.morning_briefing_time,
+                    "quiet_hours_start": int(world.config.quiet_hours_start),
+                    "quiet_hours_end": int(world.config.quiet_hours_end),
                     "life_checkin_enabled": bool(world.config.life_checkin_enabled),
+                    "life_checkin_min_hours": float(world.config.life_checkin_min_hours),
                     "connectors_enabled": bool(world.config.connectors_enabled),
+                    "calendar_ics_paths": list(world.config.calendar_ics_paths or []),
+                    "calendar_ics_urls": list(world.config.calendar_ics_urls or []),
+                    "calendar_cli_cmd": str(world.config.calendar_cli_cmd or ""),
                     "email_channel_enabled": bool(world.config.email_channel_enabled),
+                    "email_imap_host": str(world.config.email_imap_host or ""),
+                    "email_imap_port": int(world.config.email_imap_port or 993),
+                    "email_smtp_host": str(world.config.email_smtp_host or ""),
+                    "email_smtp_port": int(world.config.email_smtp_port or 587),
+                    "email_address": str(world.config.email_address or ""),
+                    "email_username": str(world.config.email_username or ""),
+                    "email_allowed_senders": list(world.config.email_allowed_senders or []),
+                    "email_maildir_path": str(world.config.email_maildir_path or ""),
                     "email_triage_enabled": bool(world.config.email_triage_enabled),
+                    "email_password_configured": bool(world.config.get_email_password()),
                     "federation_enabled": bool(world.config.federation_enabled),
+                    "federation_instance_name": str(world.config.federation_instance_name or ""),
+                    "federation_listen_host": str(world.config.federation_listen_host or "127.0.0.1"),
+                    "federation_listen_port": int(world.config.federation_listen_port or 8427),
+                    "connectors": world.connectors.status(),
+                    "peers": world.federation.list_peers(),
+                    "mcp_servers": world.mcp.list_servers(),
                     "pending_approvals": world.approvals.list(status="pending", limit=10),
                 })
+                return
+
+            if path == "/api/mcp":
+                self._send_json({"servers": world.mcp.list_servers()})
                 return
 
             if path == "/api/activity":
@@ -364,7 +397,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
 
             # Reject malformed flags before applying any part of an edit.
             # In particular the JSON string "false" is truthy in Python.
-            flags = {"enabled", "async", "paused", "apply_all", "open_browser", "require_all_images"}
+            flags = {"enabled", "async", "paused", "apply_all", "open_browser", "require_all_images", "allow_private", "sync"}
             if path == "/api/settings":
                 flags.update({"web_enabled", "server_mode", "lora_auto_monthly", "life_partner_mode",
                               "morning_briefing_enabled", "life_checkin_enabled", "connectors_enabled",
@@ -434,6 +467,54 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         except Exception as exc:
                             self._send_json({"ok": False, "error": str(exc)}, 400)
                         return
+                    if parts[3] == "delete":
+                        ok_del = world.monitors.remove_monitor(mid)
+                        self._send_json({"ok": ok_del}, 200 if ok_del else 404)
+                        return
+
+            if path == "/api/mcp":
+                try:
+                    srv = world.mcp.add_server(
+                        name=str(data.get("name") or ""),
+                        transport=str(data.get("transport") or "stdio"),
+                        command=str(data.get("command") or ""),
+                        args=data.get("args"),
+                        url=str(data.get("url") or ""),
+                        env_keys=data.get("env_keys"),
+                        headers=data.get("headers") if isinstance(data.get("headers"), dict) else None,
+                        allow_private=bool(data.get("allow_private", False)),
+                        enabled=bool(data.get("enabled", True)),
+                    )
+                    sync = world.mcp.sync_tools(srv["id"]) if (data.get("sync", True) and srv.get("enabled")) else None
+                    srv_now = world.mcp.get_server(srv["id"]) or srv
+                    self._send_json({"ok": True, "server": srv_now, "sync": sync})
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 400)
+                return
+
+            if path.startswith("/api/mcp/"):
+                parts = [p for p in path.split("/") if p]
+                if len(parts) == 4:
+                    ref = urllib.parse.unquote(parts[2])
+                    act = parts[3]
+                    if act == "toggle":
+                        if "enabled" not in data:
+                            self._send_json({"ok": False, "error": "Missing enabled flag."}, 400)
+                            return
+                        srv = world.mcp.toggle_server(ref, data["enabled"])
+                        self._send_json({"ok": bool(srv), "server": srv}, 200 if srv else 404)
+                        return
+                    if act == "sync":
+                        try:
+                            res = world.mcp.sync_tools(ref, allow_disabled=True)
+                            self._send_json(res, 200 if res.get("ok") else 400)
+                        except Exception as exc:
+                            self._send_json({"ok": False, "error": str(exc)}, 404)
+                        return
+                    if act == "delete":
+                        ok_del = world.mcp.remove_server(ref)
+                        self._send_json({"ok": ok_del}, 200 if ok_del else 404)
+                        return
 
             if path == "/api/peers":
                 try:
@@ -447,6 +528,20 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 except Exception as exc:
                     self._send_json({"ok": False, "error": str(exc)}, 400)
                 return
+
+            if path.startswith("/api/peers/"):
+                parts = [p for p in path.split("/") if p]
+                if len(parts) == 4:
+                    pname = urllib.parse.unquote(parts[2])
+                    act = parts[3]
+                    if act == "ping":
+                        res = world.federation.ping_peer(pname)
+                        self._send_json(res, 200 if res.get("ok") else 400)
+                        return
+                    if act == "delete":
+                        ok_del = world.federation.remove_peer(pname)
+                        self._send_json({"ok": ok_del}, 200 if ok_del else 404)
+                        return
 
             if path == "/api/briefing":
                 bid = str(data.get("being_id") or "primary")
@@ -680,6 +775,9 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     if isinstance(data.get("groq_api_key"), str):
                         world.config.groq_api_key = data["groq_api_key"].strip()
                         changed = True
+                    if isinstance(data.get("github_token"), str) and data["github_token"].strip():
+                        world.config.github_token = data["github_token"].strip()
+                        changed = True
                     if isinstance(data.get("typesafe_api_key"), str):
                         world.config.typesafe_api_key = data["typesafe_api_key"].strip()
                         changed = True
@@ -716,11 +814,68 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     if "life_checkin_enabled" in data:
                         world.config.life_checkin_enabled = bool(data["life_checkin_enabled"])
                         changed = True
+                    if "life_checkin_min_hours" in data and data["life_checkin_min_hours"] is not None:
+                        try:
+                            world.config.life_checkin_min_hours = max(4.0, min(168.0, float(data["life_checkin_min_hours"])))
+                            changed = True
+                        except (TypeError, ValueError):
+                            pass
+                    if "quiet_hours_start" in data and data["quiet_hours_start"] is not None:
+                        try:
+                            world.config.quiet_hours_start = int(data["quiet_hours_start"]) % 24
+                            changed = True
+                        except (TypeError, ValueError):
+                            pass
+                    if "quiet_hours_end" in data and data["quiet_hours_end"] is not None:
+                        try:
+                            world.config.quiet_hours_end = int(data["quiet_hours_end"]) % 24
+                            changed = True
+                        except (TypeError, ValueError):
+                            pass
                     if "connectors_enabled" in data:
                         world.config.connectors_enabled = bool(data["connectors_enabled"])
                         changed = True
+                    if isinstance(data.get("calendar_ics_paths"), list):
+                        world.config.calendar_ics_paths = [str(x).strip() for x in data["calendar_ics_paths"] if str(x).strip()][:20]
+                        changed = True
+                    if isinstance(data.get("calendar_ics_urls"), list):
+                        world.config.calendar_ics_urls = [str(x).strip() for x in data["calendar_ics_urls"] if str(x).strip()][:20]
+                        changed = True
+                    if isinstance(data.get("calendar_cli_cmd"), str):
+                        world.config.calendar_cli_cmd = data["calendar_cli_cmd"].strip()[:300]
+                        changed = True
                     if "email_channel_enabled" in data:
                         world.config.email_channel_enabled = bool(data["email_channel_enabled"])
+                        changed = True
+                    if isinstance(data.get("email_imap_host"), str):
+                        world.config.email_imap_host = data["email_imap_host"].strip()[:200]
+                        changed = True
+                    if "email_imap_port" in data and data["email_imap_port"] is not None:
+                        try:
+                            world.config.email_imap_port = max(1, min(65535, int(data["email_imap_port"])))
+                            changed = True
+                        except (TypeError, ValueError):
+                            pass
+                    if isinstance(data.get("email_smtp_host"), str):
+                        world.config.email_smtp_host = data["email_smtp_host"].strip()[:200]
+                        changed = True
+                    if "email_smtp_port" in data and data["email_smtp_port"] is not None:
+                        try:
+                            world.config.email_smtp_port = max(1, min(65535, int(data["email_smtp_port"])))
+                            changed = True
+                        except (TypeError, ValueError):
+                            pass
+                    if isinstance(data.get("email_address"), str):
+                        world.config.email_address = data["email_address"].strip()[:200]
+                        changed = True
+                    if isinstance(data.get("email_username"), str):
+                        world.config.email_username = data["email_username"].strip()[:200]
+                        changed = True
+                    if isinstance(data.get("email_allowed_senders"), list):
+                        world.config.email_allowed_senders = [str(x).strip() for x in data["email_allowed_senders"] if str(x).strip()][:30]
+                        changed = True
+                    if isinstance(data.get("email_maildir_path"), str):
+                        world.config.email_maildir_path = data["email_maildir_path"].strip()[:300]
                         changed = True
                     if "email_triage_enabled" in data:
                         world.config.email_triage_enabled = bool(data["email_triage_enabled"])
@@ -728,6 +883,21 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     if "federation_enabled" in data:
                         world.config.federation_enabled = bool(data["federation_enabled"])
                         changed = True
+                    if isinstance(data.get("federation_instance_name"), str):
+                        world.config.federation_instance_name = data["federation_instance_name"].strip()[:60]
+                        changed = True
+                    if isinstance(data.get("federation_token"), str) and data["federation_token"].strip():
+                        world.config.federation_token = data["federation_token"].strip()[:200]
+                        changed = True
+                    if isinstance(data.get("federation_listen_host"), str) and data["federation_listen_host"].strip():
+                        world.config.federation_listen_host = data["federation_listen_host"].strip()[:100]
+                        changed = True
+                    if "federation_listen_port" in data and data["federation_listen_port"] is not None:
+                        try:
+                            world.config.federation_listen_port = max(1, min(65535, int(data["federation_listen_port"])))
+                            changed = True
+                        except (TypeError, ValueError):
+                            pass
                     if isinstance(data.get("api_keys"), dict):
                         for k, v in data["api_keys"].items():
                             if isinstance(v, str) and v.strip():

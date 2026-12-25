@@ -252,6 +252,7 @@ def test_audit_hardening_regressions(tmp_path: Path) -> None:
         default_model="openai:test",
         federation_enabled=True,
         federation_token=token,
+        morning_briefing_enabled=False,  # it would add a wake between 08:30 and 11:00
         connectors_enabled=True,
         email_channel_enabled=True,
         email_maildir_path=str(tmp_path / "mail"),

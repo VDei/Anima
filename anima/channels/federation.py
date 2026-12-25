@@ -226,9 +226,15 @@ class FederationHub:
         self._http_thread: threading.Thread | None = None
         self.listen_error = ""
 
+    def can_listen(self) -> bool:
+        """Without a token every request would be turned away, so there is no reason to open a port."""
+        return bool(self.world.config.federation_enabled and self._candidate_inbound_tokens())
+
     def start_server(self, *, host: str | None = None, port: int | None = None) -> tuple[str, int] | None:
-        """Start the dedicated auth-only federation listener if federation is enabled."""
+        """Start the dedicated auth-only federation listener if federation is enabled and a token is configured."""
         if not self.world.config.federation_enabled:
+            return None
+        if host is None and port is None and not self.can_listen():
             return None
         with self._srv_lock:
             if self._http_server is not None:

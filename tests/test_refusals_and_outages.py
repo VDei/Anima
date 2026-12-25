@@ -20,6 +20,8 @@ from anima.providers.router import ModelRouter
 from anima.tools.registry import ToolContext, execute_tool
 from anima.web.server import create_server
 
+from homes import SILENT
+
 
 def tool(name, **args):
     return Reply(tool_calls=[ToolCall(id=name, name=name, arguments=args)]), "openai:main"
@@ -35,7 +37,7 @@ def answer(*args, messages, **kwargs):
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setattr(Config, "_lookup_env_or_dotenv", lambda *args: "")
-    with closing(World(Config(home=tmp_path, default_model="openai:main", user_timezone="UTC"))) as world:
+    with closing(World(Config(home=tmp_path, default_model="openai:main", user_timezone="UTC", **SILENT))) as world:
         world.ensure_initialized(primary_name="Mica")
         with world.store.tx() as c:
             c.execute("UPDATE beings SET state=?, next_wake_at='2099-12-31T23:59:00+00:00'",

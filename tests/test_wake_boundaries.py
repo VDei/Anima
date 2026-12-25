@@ -21,6 +21,8 @@ from anima.providers.base import ProviderError, Reply, ToolCall
 from anima.store import Store
 from anima.tools.registry import ToolContext, execute_tool
 
+from homes import SILENT
+
 
 def tool(name, **args):
     return Reply(tool_calls=[ToolCall(id=name, name=name, arguments=args)]), "openai:main"
@@ -34,7 +36,7 @@ def sleep(*args, **kwargs):
 def home(tmp_path, monkeypatch):
     monkeypatch.setattr(Config, "_lookup_env_or_dotenv", lambda *args: "")
     config = Config(home=tmp_path, default_model="openai:main", background_model="openai:bg",
-                    user_timezone="UTC", quiet_hours_start=0, quiet_hours_end=0)
+                    user_timezone="UTC", quiet_hours_start=0, quiet_hours_end=0, **SILENT)
     with closing(World(config)) as world:
         world.ensure_initialized(primary_name="Mica")
         with world.store.tx() as c:
@@ -2611,7 +2613,7 @@ def test_wake_refreshes_tools_and_guidance_after_external_settings_change(home, 
     for (tools, system), expected in zip(turns, [not enabled, enabled]):
         for name in ("run_shell", "web_search", "connectors", "message_peer"):
             assert (name in tools) == expected
-        for heading in ("Server Mode (Active)", "Proactive Personal Life Partner", "Test Home"):
+        for heading in ("Server Mode (Active)", "Proactive Life Partner & Resourcefulness", "Test Home"):
             assert (heading in system) == expected
         assert "Mica" in system and "Travel" in system
 

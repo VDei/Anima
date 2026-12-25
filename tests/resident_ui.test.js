@@ -8,7 +8,8 @@ async function checkUI(page, base) {
     { id: "nora", name: "Nora", model: "openai:nora" }];
   const modelChanges = [];
   const residentActions = [];
-  const settings = { life_partner_mode: true, morning_briefing_time: "08:30" };
+  const settings = { life_partner_mode: true, morning_briefing_time: "08:30",
+    calendar_ics_urls: ["https://example.org/a,b.ics"], connectors: { email_configured: false } };
   const saves = [];
   const mail = { id: 42, being_id: "nora", action_type: "send_email", summary: "Letter",
     payload: { from: "owner@example.org", to: "test@example.org", subject: "Hello", body: "Test email" } };
@@ -74,7 +75,9 @@ async function checkUI(page, base) {
       const signal = { category: "meeting_prep", severity: "urgent", title: "Lunch" };
       json = { being_id: id, background_tasks, beings: people,
         email_triage: { enabled: true, configured: true, owner: triageEnabled ? "nora" : "primary" },
-        recent_deliveries: [{ id: 33, status: "sending", result: "Please wait" }],
+        recent_deliveries: [{ id: 33, action_type: "send_email", status: "sending", result: "Please wait" }],
+        recent_approvals: [{ id: 34, action_type: "register_mcp", status: "executed", result: "2 tools" },
+          { id: 33, action_type: "send_email", status: "sending", result: "Please wait" }],
         life_signals: [signal, { ...signal, consumed_at: "today", episode_id: 2 },
           { ...signal, consumed_at: "today", episode_id: null }], monitors: id === "nora" ? [
         { id: 5, name: "Invoices", kind: "email_triage", enabled: triageEnabled, interval_minutes: 15 },
@@ -122,8 +125,16 @@ async function checkUI(page, base) {
   check(!await page.getAttribute("#btn-app-approve", "data-id"), "stale approval ID");
 
   const panel = await page.textContent("#panel-activity");
-  for (const caption of ["#33 · sending", "Pending · urgent", "Delivered · urgent", "Withdrawn · urgent"]) {
+  for (const caption of ["#33 [send_email] · sending", "#34 [register_mcp] · executed", "Pending · urgent", "Delivered · urgent", "Withdrawn · urgent"]) {
     check(panel.includes(caption), "missing delivery state " + caption);
+  }
+  check(panel.split("#33 [send_email]").length === 2, "delivery listed twice");
+  // The creator sees everything that an approval of an MCP server allows.
+  approvals = [{ id: 45, being_id: "nora", action_type: "register_mcp", summary: "Notes", payload: { name: "notes",
+    transport: "http", url: "http://127.0.0.1:9/mcp", env_keys: ["NOTES_KEY"], headers: { "X-Key": "NOTES_KEY" }, allow_private: true } }];
+  await refreshBanner();
+  for (const part of ["http://127.0.0.1:9/mcp", "allow_private=true", "Env keys: NOTES_KEY", "X-Key<-$NOTES_KEY"]) {
+    check((await banner.textContent()).includes(part), "approval hides " + part);
   }
   approvals = [{ ...mail, id: 44 }];
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
@@ -148,7 +159,7 @@ async function checkUI(page, base) {
   await select("Nora");
   await started;
   check(await page.isDisabled("#btn-send"), "send enabled during switch");
-  const controls = ["#btn-wake", "#btn-dream", "#btn-train-lora", "#btn-lora"];
+  const controls = ["#btn-wake", "#btn-quick-briefing", "#btn-dream", "#btn-train-lora", "#btn-lora"];
   const briefing = page.locator("#panel-activity button").filter({ hasText: /Briefing|брифінг/ });
   for (const selector of controls) {
     check(await page.isDisabled(selector), selector + " enabled during switch");
@@ -178,6 +189,10 @@ async function checkUI(page, base) {
   await page.evaluate(() => document.getElementById("btn-wake").click());
   await wake;
   check(residentActions.length === 1 && residentActions[0][1] === "nora", "wake targeted the wrong resident");
+  const briefed = page.waitForResponse(base + "/api/briefing");
+  await page.evaluate(() => document.getElementById("btn-quick-briefing").click());
+  await briefed;
+  check(residentActions[1].join() === "/api/briefing,nora", "briefing targeted the wrong resident");
   const pendingJob = page.locator("#panel-activity .act-item").filter({ hasText: "#1 queued" });
   check(await pendingJob.locator("button").count() === 1, "old queued job cannot be cancelled");
   const cancelled = page.waitForResponse(base + "/api/tasks/1/cancel");
@@ -270,13 +285,18 @@ async function checkUI(page, base) {
     await page.click("#settings-form button[type=submit]");
     check(await page.isVisible("#settings-dialog[open]") && !saves.length, "invalid schedule accepted");
   }
+  // A wrong value in a section that is not shown must not block saving without a word.
+  await page.click('[data-section="integrations"]');
+  await page.click("#settings-form button[type=submit]");
+  check(await page.isVisible("#set-briefing-time") && !saves.length, "wrong value not shown");
+  check((await page.textContent("#badge-email")).includes("not configured"), "mailbox shown as ready");
   // The other tab saves its privacy setting while this form is open.
   settings.life_partner_mode = false;
   await page.fill("#set-briefing-time", "10:53");
   const saved = page.waitForResponse(base + "/api/settings");
   await page.click("#settings-form button[type=submit]");
   await saved;
-  check(saves.length === 1 && !("life_partner_mode" in saves[0]), "stale privacy setting submitted");
+  check(saves.length === 1 && Object.keys(saves[0]).join() === "morning_briefing_time", "stale settings submitted");
   check(!settings.life_partner_mode && settings.morning_briefing_time === "10:53", "concurrent edit lost");
   if (errors.length) throw Error(errors.join(", "));
   return "Recipient, models, drafts, activity, settings and approval state OK";

@@ -11,12 +11,13 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ..store import Store, utc_now
+from .connectors import wrap_untrusted_external
 from .web import redact_all_secrets, wrap_untrusted_web
 
 OFFLOAD_THRESHOLD = 4000
 PREVIEW_HEAD = 1400
 PREVIEW_TAIL = 300
-OFFLOAD_TOOLS = {"read_page", "run_shell", "web_search", "feeds", "browser"}
+OFFLOAD_TOOLS = {"read_page", "run_shell", "web_search", "feeds", "browser", "mcp"}
 WEB_UNTRUSTED_TOOLS = frozenset({"read_page", "web_search", "feeds"})
 
 
@@ -187,6 +188,8 @@ class OutputBuffer:
             return header + "(end of output)"
         if row["tool_name"] in WEB_UNTRUSTED_TOOLS:
             return header + wrap_untrusted_web(str(row["tool_name"]), chunk, source_url=safe_label, secret=secret)
+        if row["tool_name"] == "mcp":
+            return header + wrap_untrusted_external(f"mcp:{safe_label}", chunk)
         return header + chunk
 
     def search(self, being_id: str, query: str, *, output_id: int | None = None, limit: int = 5, secret: str = "") -> str:
@@ -223,6 +226,8 @@ class OutputBuffer:
                     f"Matches in output #{output_id} ({safe_label}):\n\n"
                     + wrap_untrusted_web(str(row["tool_name"]), joined, source_url=safe_label, secret=secret)
                 )
+            if row["tool_name"] == "mcp":
+                joined = wrap_untrusted_external(f"mcp:{safe_label}", joined)
             return f"Matches in output #{output_id} ({safe_label}):\n\n" + joined
 
         fts_q = _safe_fts_query(q)
@@ -249,5 +254,7 @@ class OutputBuffer:
                     + wrap_untrusted_web(f"{r['tool_name']}_fts", safe_snip, source_url=safe_label, secret=secret)
                 )
             else:
+                if r["tool_name"] == "mcp":
+                    safe_snip = "\n" + wrap_untrusted_external(f"mcp:{safe_label}", safe_snip)
                 out_lines.append(f"- #{r['id']} [{r['tool_name']} · {safe_label} ({r['char_count']} chars)]: {safe_snip}")
         return "\n".join(out_lines)

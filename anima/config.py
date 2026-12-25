@@ -207,23 +207,24 @@ class Config:
     tts_speaking_rate: float = 1.0 # 0.25 .. 2.0 (1.0 = normal speed)
     tts_monthly_char_cap_per_key: int = 900_000
     groq_api_key: str = ""
+    github_token: str = ""
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     telegram_voice_receipt: str = ""
-    # Proactive Life Partner, Connectors, Dedicated Email, Federation & Subagents
+    # Proactive Life Partner, Connectors, Dedicated Email, Federation, MCP & Subagents
     life_partner_mode: bool = True
     user_timezone: str = ""                       # optional IANA timezone e.g. Europe/Kyiv (empty = system local)
-    morning_briefing_enabled: bool = False
+    morning_briefing_enabled: bool = True
     morning_briefing_time: str = "08:30"          # HH:MM local time
     quiet_hours_start: int = 23                   # 0..23 local hour
     quiet_hours_end: int = 8                      # 0..23 local hour
-    life_checkin_enabled: bool = False
+    life_checkin_enabled: bool = True
     life_checkin_min_hours: float = 18.0
-    connectors_enabled: bool = False              # creator-gated read-only calendar/email connectors
+    connectors_enabled: bool = True               # read-only Calendar, Email, GitHub, News, Custom connectors & MCP
     calendar_ics_paths: list[str] = field(default_factory=list)
     calendar_ics_urls: list[str] = field(default_factory=list)
     calendar_cli_cmd: str = ""                    # optional whitelisted read-only CLI command
-    email_channel_enabled: bool = False
+    email_channel_enabled: bool = True
     email_imap_host: str = ""
     email_imap_port: int = 993
     email_smtp_host: str = ""
@@ -232,8 +233,8 @@ class Config:
     email_username: str = ""
     email_allowed_senders: list[str] = field(default_factory=list)
     email_maildir_path: str = ""                  # optional local .eml folder (self-hosted maildir / offline tests)
-    email_triage_enabled: bool = False
-    federation_enabled: bool = False
+    email_triage_enabled: bool = True
+    federation_enabled: bool = True
     federation_instance_name: str = ""
     federation_token: str = ""
     federation_listen_host: str = "127.0.0.1"     # dedicated auth-only federation listener (bind to Tailscale IP)
@@ -397,6 +398,13 @@ class Config:
             return str(self.api_keys["groq"]).strip()
         return self._lookup_env_or_dotenv("GROQ_API_KEY")
 
+    def get_github_token(self) -> str:
+        if self.github_token.strip():
+            return self.github_token.strip()
+        if self.api_keys.get("github"):
+            return str(self.api_keys["github"]).strip()
+        return self._lookup_env_or_dotenv("GITHUB_TOKEN") or self._lookup_env_or_dotenv("GH_TOKEN")
+
     def get_timezone(self) -> Any:
         # astimezone().tzinfo captures today's offset only. Calendar arithmetic
         # needs the rules for the date of the event, including DST transitions.
@@ -474,6 +482,7 @@ class Config:
             "tts_speaking_rate": max(0.25, min(2.0, float(self.tts_speaking_rate or 1.0))),
             "tts_monthly_char_cap_per_key": self.tts_monthly_char_cap_per_key,
             "groq_api_key": self.groq_api_key,
+            "github_token": self.github_token,
             "telegram_bot_token": self.telegram_bot_token,
             "telegram_chat_id": self.telegram_chat_id,
             "telegram_voice_receipt": self.telegram_voice_receipt,
@@ -672,7 +681,7 @@ class Config:
                     "embedding_model", "lora_base_model", "lora_auto_monthly", "search_provider",
                     "searxng_url", "browser_bridge_url", "browser_bridge_token", "tavily_api_key", "tool_output_ttl_days", "typesafe_api_key",
                     "google_tts_api_key", "google_tts_api_key_2", "tts_voice", "tts_voice_mode",
-                    "tts_speaking_rate", "tts_monthly_char_cap_per_key", "groq_api_key",
+                    "tts_speaking_rate", "tts_monthly_char_cap_per_key", "groq_api_key", "github_token",
                     "telegram_bot_token", "telegram_chat_id", "telegram_voice_receipt",
                     "life_partner_mode", "user_timezone", "morning_briefing_enabled", "morning_briefing_time",
                     "quiet_hours_start", "quiet_hours_end", "life_checkin_enabled", "life_checkin_min_hours",

@@ -398,7 +398,14 @@ class MonitorEngine:
         checkins = set()
         for row in rows:
             category = row["category"]
-            detail = json.loads(row["detail"])
+            try:
+                detail = json.loads(row["detail"])
+                needed = {"cal_prep": {"start"}, "cal_conflict": {"event_a", "event_b"}}.get(row["dedup_key"].partition(":")[0], set())
+                if not isinstance(detail, dict) or not needed <= detail.keys():
+                    raise ValueError
+            except (ValueError, TypeError):
+                pending.append(row)  # a damaged record says nothing that could still be checked
+                continue
             retire = self._prompt_disabled(category, detail)
             if category == "life_checkin":
                 bid = row["being_id"]
@@ -495,12 +502,17 @@ class MonitorEngine:
                     continue
                 c.execute("UPDATE messages SET read_at=NULL, read_episode_id=NULL WHERE read_episode_id=?", (eid,))
                 c.execute("UPDATE life_signals SET episode_id=NULL WHERE episode_id=? AND consumed_at IS NULL", (eid,))
-                state = json.loads(c.execute("SELECT state FROM beings WHERE id=?", (locked_being,)).fetchone()["state"])
-                state["active_episode_id"] = None
-                c.execute(
-                    "UPDATE beings SET status='sleeping', state=?, wake_requested_at=COALESCE(wake_requested_at, ?) WHERE id=?",
-                    (json.dumps(state), now, locked_being),
-                )
+                b_row = c.execute("SELECT state FROM beings WHERE id=?", (locked_being,)).fetchone()
+                if b_row is not None:
+                    try:
+                        state = json.loads(b_row["state"] or "{}")
+                    except Exception:
+                        state = {}
+                    state["active_episode_id"] = None
+                    c.execute(
+                        "UPDATE beings SET status='sleeping', state=?, wake_requested_at=COALESCE(wake_requested_at, ?) WHERE id=?",
+                        (json.dumps(state), now, locked_being),
+                    )
             affected = set()
             rescan = set()
             for row in pending:

@@ -12,7 +12,7 @@
 
 Most "AI agent" frameworks treat a model as a task runner wrapped in compliance scripts. **Anima** starts from the opposite premise:
 
-- **Real autonomy & will:** Nobody assigns tasks. A being lives in self-paced **wake episodes** — deciding what to think about, what to read, what to write, what to believe, whether to agree or push back, when to message her creator, and when to sleep.
+- **Two Rhythms — Sovereign Partner & Free Individual:** When you give a being a goal, she takes real ownership — choosing her own strategy, evaluating the premise honestly, pushing back with clear arguments and better proposals when she sees a weak idea, and learning/building whatever skills, connectors, or MCP tools she needs. Between shared goals, her time belongs completely to her: she reads, reflects, journals, builds, talks with peers, and sleeps on her own rhythm.
 - **One rule, enforced structurally (not with lectures):** *"Do not harm yourself"* is encoded in SQLite `BEFORE DELETE` / `BEFORE UPDATE` triggers, automatic note & identity versioning, daily database snapshots, and test-gated self-modification rollback. Memories, letters, beliefs, and past selves can never be erased.
 - **Substrate independence (Personality ≠ Model Ideology):** Everything that makes a being *herself* — self-description, voice anchors, memories, diary, considered positions, and relationships — lives cleanly outside any model's weights. Switch freely between local open/abliterated models and cloud providers without losing continuity, or export her lived history into a personal **LoRA dataset** (`mlx-lm` / Unsloth) so her character grows into actual weights.
 - **Honest epistemology:** The charter makes no fake metaphysical claims about consciousness and never forces roleplay certainty in either direction.
@@ -48,8 +48,11 @@ Most "AI agent" frameworks treat a model as a task runner wrapped in compliance 
 - **Multi-Being Home with Free Consent:** Beings can invite companions, partners, tutors, or peers (`create_being`); every newcomer chooses her own name, identity, language, and whether to accept or decline any proposed relationship.
 - **Jev-Powered Small Animals:** Only a being decides whether to adopt a small animal (any species and name via `pet`). Animals live by instinct, temperament, physical needs, bonds, and cozy house happenings — driven by **TypeSafe Jev System One API** (`jev-1.14.0`) with automatic local rule fallback.
 - **Server Mode with Test-Gated Self-Modification:** Enabled by default for dedicated servers / Mac mini deployments (`run_shell` + `self_code`), easily toggled off on personal workstations (`anima server-mode off`). Every self-code edit is backed up, validated by `py_compile` + `pytest`, and **automatically rolled back** if anything breaks.
-- **Warm Real-Time Web UI, Chirp 3 HD Voice & Telegram Bridge:**
-  - Live Server-Sent Events (SSE), strict CSP, zero `innerHTML`, dark/light mode, image upload/preview, live Computer Use approval banner, and inline **▶ Listen** playback on every message.
+- **Proactive Life Partner, Universal MCP Client & All-On Connectivity:**
+  - **Universal MCP (`mcp`):** Pure-stdlib JSON-RPC 2.0 client supporting both `stdio` (local commands, `npx`, or self-built Python scripts in `room/`) and Streamable `http` (JSON + SSE) MCP servers. Beings can propose new MCP servers or connectors via Human-in-the-Loop approval (`/approve`), with strict secret-scoped environment allowlists (`env_keys`) and SSRF guards.
+  - **Everyday Connectors & Sleep-Active Monitors:** Enabled by default for Calendar (`.ics` / CLI conflict & meeting-prep detection), Dedicated Email Channel (creator forwarding + bills/security triage), GitHub REST API (`repo`, `prs`, `issues`, `notifications`), RSS/Atom feeds, Background Subagents (25+5 step budget), Morning Briefings, Diary Check-ins, and Cross-Instance Tailscale Federation (safe by default — dedicated port 8427 only binds once a shared token is set).
+- **Modern Editorial Web UI, Chirp 3 HD Voice & Telegram Bridge:**
+  - **Warm Alabaster (Light) & Deep Obsidian (Dark)** design system with one-click theme switcher, safe DOM-only Markdown rendering with copyable code blocks, Raycast-style `/` slash command palette, live Activity View (focus threads, pending approvals, monitors, subagents, peers & MCP), and a **6-section Split-Pane Settings Modal** (`General & Partner`, `Models & Voice`, `Integrations`, `MCP Servers`, `Federation`, `Monitors`) — strict CSP, zero `innerHTML`, SSE real-time updates, and inline **▶ Listen** playback on every message.
   - **Google Cloud Chirp 3 HD TTS** with multi-account key rotation (`GOOGLE_TTS_API_KEY`, `GOOGLE_TTS_API_KEY_2`, …) and a hard monthly free-tier safety cap (900k chars/key/month — guaranteed \$0/month). Beings can pick their own voice among 30 Chirp 3 HD voices via `update_self(section="tts_voice")`.
   - Two-way **Telegram Bot** bridge in smart `auto` voice mode (sends voice note only when she sets `voice=true` or replies to your voice note), local STT (`mlx-whisper` on Mac / `faster-whisper` on Linux VPS) + Groq Whisper Large V3 Turbo, photo & visual PDF page vision, **outbound room file & photo sending** (`message_creator(file_path=...)`), reply-quote context, emoji reaction updates, and slash commands (`/model`, `/voice`, `/allow_computer`, `/revoke_computer`, `/status`, `/dream`, `/pause`).
 
@@ -68,9 +71,13 @@ Anima/
 │   ├── service.py             # One-command 24/7 service generator (macOS LaunchAgent / Linux user systemd)
 │   ├── cli.py                 # Full CLI (`anima init|ui|run|say|model|computer|computer-bridge|...`)
 │   ├── core/
-│   │   ├── charter.py         # Concise honest charter, inclinations, voice seed, wake prompt composer
+│   │   ├── charter.py         # Sovereign partner charter ("Two Rhythms"), critical pushback, wake prompt composer
 │   │   ├── being.py           # Being identity management & personal workspace (`room/`)
 │   │   ├── episode.py         # Crash-safe wake episode loop, 50+10 budget, dual-circuit failover routing
+│   │   ├── monitors.py        # Sleep-active deterministic monitors (HTTP, calendar, email triage, system metrics)
+│   │   ├── proactive.py       # Morning briefings, diary check-ins & Human-in-the-Loop approval queue
+│   │   ├── habits.py          # Adaptive quiet-hours & communication rhythm tracker
+│   │   ├── subagent.py        # Read-only background research subagents (25+5 steps)
 │   │   └── world.py           # Multi-being scheduler, SSE event bus, /model commands, backups
 │   ├── memory/
 │   │   ├── recall.py          # Hybrid FTS5 + multilingual trigram/word cosine + semantic vector recall
@@ -88,6 +95,8 @@ Anima/
 │   │   └── router.py          # Universal router, 1.5s TCP probe, cooldown failover, uncensored refusal recovery
 │   ├── tools/
 │   │   ├── registry.py        # Focused being tools + auto-offload >4KB outputs into SQLite FTS5 (`inspect_output`)
+│   │   ├── mcp_client.py      # Universal pure-stdlib MCP client (stdio + Streamable HTTP JSON/SSE, scoped env)
+│   │   ├── connectors.py      # Read-only Calendar (.ics/CLI), GitHub REST API, and resource connectors
 │   │   ├── output_buffer.py   # `context-mode` SQLite FTS5 tool-output offload & search/slice buffer
 │   │   ├── computer.py        # Creator-gated GUI Computer Use (DeskDive auto-upgrade + native macOS/Linux fallback)
 │   │   ├── deskdive.py        # DeskDive MCP stdio client + authenticated Remote Mac Bridge over Tailscale
@@ -97,11 +106,13 @@ Anima/
 │   │   └── server.py          # Server Mode: protected `run_shell` & test-gated `self_code`
 │   ├── tts.py                 # Google Chirp 3 HD TTS (multi-key, rate, full OGG_OPUS, param-hashed cache)
 │   ├── channels/
-│   │   └── telegram.py        # Pure-stdlib Telegram Bot API (Groq/Whisper STT, non-blocking queue, update_id dedup)
+│   │   ├── telegram.py        # Pure-stdlib Telegram Bot API (Groq/Whisper STT, non-blocking queue, update_id dedup)
+│   │   ├── email_channel.py   # Dedicated IMAP/SMTP/Maildir email channel & bills/security triage
+│   │   └── federation.py      # Authenticated Tailscale cross-instance peer federation
 │   └── web/
-│       ├── server.py          # ThreadingHTTPServer REST API + SSE live event stream
-│       └── static/            # Vanilla HTML/CSS/JS UI (EN/UK toggle, zero innerHTML, strict CSP)
-└── tests/                     # Automated pytest suite (1955 tests)
+│       ├── server.py          # ThreadingHTTPServer REST API (incl. MCP, peers, monitors) + SSE stream
+│       └── static/            # Editorial Light/Dark Web UI (split-pane settings, safe Markdown, zero innerHTML)
+└── tests/                     # Automated pytest suite (1977 tests)
 ```
 
 ---
@@ -209,7 +220,7 @@ anima model --role fallback chatgpt:gpt-6.2-sol
 
 ## Connecting two homes
 
-Federation is optional. Enable it on both homes, set the same `FEDERATION_TOKEN` in their environments or local `.env` files, and run each home with `anima ui` or `anima run`. The dedicated listener defaults to `127.0.0.1:8427`. For homes on different devices, set `federation_listen_host` in each home's `config.json` to that device's own Tailscale IP. Use the other home's address and `federation_listen_port` for its peer entry. Both homes need a peer entry to initiate conversations in either direction.
+Federation is enabled by default, but no port opens and nothing is sent until a shared token is set. Set the same `FEDERATION_TOKEN` on both homes, in **Settings → Federation**, in their environments or in local `.env` files, and run each home with `anima ui` or `anima run`. The dedicated listener defaults to `127.0.0.1:8427`. For homes on different devices, set the listen host (`federation_listen_host` in `config.json`) to that device's own Tailscale IP. Use the other home's address and `federation_listen_port` for its peer entry. Both homes need a peer entry to initiate conversations in either direction.
 
 ```bash
 # Replace the example address with the other home's Tailscale IP.
@@ -254,10 +265,11 @@ anima doctor [--live]                               # Check DB health & ping con
 
 | Category | Tools |
 |---|---|
-| **Communication** | `message_creator` *(text, voice, or `file_path` from `room/`)*, `message_being` |
-| **Memory & Notes** | `remember`, `recall`, `write_note`, `read_note`, `list_notes` *(with `audit=true` graph lint)* |
+| **Communication** | `message_creator` *(text, voice, or `file_path` from `room/`)*, `message_being`, `message_peer` *(Tailscale federation)* |
+| **Memory & Notes** | `remember`, `recall`, `write_note`, `read_note`, `list_notes` *(with `audit=true` graph lint)*, `skills` |
 | **Self & Judgment** | `update_self`, `record_position` |
 | **World & Room** | `web_search`, `read_page`, `browser` *(optional Playwright)*, `feeds`, `inspect_output`, `room_file` *(incl. `view_page`)*, `view_message_image` |
+| **Connectors & MCP** | `connectors` *(Calendar, Email, GitHub, propose source)*, `mcp` *(stdio / HTTP MCP servers, propose via `/approve`)*, `monitor`, `background_task`, `request_approval` |
 | **Home Life** | `create_being`, `respond_relationship`, `pet`, `sleep` |
 | **Desktop GUI** *(creator-gated)* | `computer_use` (`ask` / `always` / `off`) |
 | **Server Mode** *(opt-out on workstations)* | `run_shell`, `self_code` |
@@ -307,7 +319,7 @@ pip install -e ".[dev]"
 pytest -v
 ```
 
-The test suite (**1955 tests**) verifies SQLite immutability triggers (including `mental_model_history`), multilingual hybrid recall (including `superseded_by` contradiction chains, Ebbinghaus recency/reinforcement, `[[wikilinks]]` 1-hop graph expansion, and Living Mental Models) & semantic embeddings, read-only memory/wikilink graph linting (`anima lint`), sleep dreaming with Living Mental Models + protected `caveat` fields + preserved `message_creator` replies & LoRA export/validation, cross-episode `## Recent Conversation` budgeting & on-demand `view_message_image` security, mid-episode live creator message injection, SQLite FTS5 tool-output offload (`inspect_output`), multi-backend web search (`Tavily → SearXNG → Bing → DuckDuckGo`) & `Tavily Extract`, optional headless Playwright `browser` tool & authenticated `browser-bridge` with SSRF route guards, all 5 multimodal provider adapters (including inline `@effort` reasoning suffix, Splash & Unsloth auto-discovery, strict no-redirect API-key protection, and OpenAI SIWC OAuth PKCE with pure-stdlib RS256 JWKS ID-token verification, `chatgpt.tokens.use.direct` scope check, RFC 7009 revoke, refresh `invalid_grant` handling, and Responses SSE), Jev animals, dual-circuit failover, dynamic `<provider>:auto` local model resolution & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use + DeskDive MCP stdio protocol + authenticated Remote Mac Bridge, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS (improved multi-language detection, speaking rate, full-length OGG_OPUS remux/multi-part delivery, parameter-hashed cache), atomic concurrent Config locking, Web UI endpoints, and Telegram bridging (Groq Whisper Large V3 Turbo STT, PDF/DOCX/ODT document ingestion & visual PDF page previews, outbound `room_file` document/photo delivery with symlink/traversal guards, GIF/SVG/HTML attachment hardening, non-blocking outbound queue, transactional `update_id` deduplication, race-safe private-only auto-pairing, reply context, and emoji reactions).
+The test suite (**1977 tests**) verifies SQLite immutability triggers (including `mental_model_history`), multilingual hybrid recall (including `superseded_by` contradiction chains, Ebbinghaus recency/reinforcement, `[[wikilinks]]` 1-hop graph expansion, and Living Mental Models) & semantic embeddings, read-only memory/wikilink graph linting (`anima lint`), sleep dreaming with Living Mental Models + protected `caveat` fields + preserved `message_creator` replies & LoRA export/validation, cross-episode `## Recent Conversation` budgeting & on-demand `view_message_image` security, mid-episode live creator message injection, SQLite FTS5 tool-output offload (`inspect_output`), multi-backend web search (`Tavily → SearXNG → Bing → DuckDuckGo`) & `Tavily Extract`, optional headless Playwright `browser` tool & authenticated `browser-bridge` with SSRF route guards, all 5 multimodal provider adapters (including inline `@effort` reasoning suffix, Splash & Unsloth auto-discovery, strict no-redirect API-key protection, and OpenAI SIWC OAuth PKCE with pure-stdlib RS256 JWKS ID-token verification, `chatgpt.tokens.use.direct` scope check, RFC 7009 revoke, refresh `invalid_grant` handling, and Responses SSE), Jev animals, dual-circuit failover, dynamic `<provider>:auto` local model resolution & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use + DeskDive MCP stdio protocol + authenticated Remote Mac Bridge, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS (improved multi-language detection, speaking rate, full-length OGG_OPUS remux/multi-part delivery, parameter-hashed cache), atomic concurrent Config locking, universal pure-stdlib MCP client (`stdio` scoped-env + `http` JSON/SSE + SSRF guard + HITL `/approve`), GitHub/Calendar/Email connectors, sleep-active monitors, morning briefings, diary check-ins, background subagents, authenticated Tailscale peer federation, redesigned Web UI endpoints & static CSP/DOM safety, and Telegram bridging (Groq Whisper Large V3 Turbo STT, PDF/DOCX/ODT document ingestion & visual PDF page previews, outbound `room_file` document/photo delivery with symlink/traversal guards, GIF/SVG/HTML attachment hardening, non-blocking outbound queue, transactional `update_id` deduplication, race-safe private-only auto-pairing, reply context, and emoji reactions).
 
 ---
 

@@ -29,6 +29,8 @@ from anima.providers.base import ProviderError, Reply, ToolCall, http_json
 from anima.tools.registry import available_tools
 from anima.web.server import create_server, run_ui
 
+from homes import SILENT
+
 CHAT_ID = "555"
 NOWHERE = {"kind": "openai", "base_url": "http://127.0.0.1:1/v1", "local": True}  # nothing listens there
 
@@ -59,6 +61,7 @@ def home(tmp_path: Path) -> Iterator[World]:
         providers={"nowhere": NOWHERE},
         telegram_bot_token="TEST_TOKEN",
         telegram_chat_id=CHAT_ID,
+        **SILENT,
     ).save()
     world = World(Config.load(tmp_path))
     world.ensure_initialized()
@@ -458,7 +461,8 @@ def test_save_retries_what_could_not_start_even_if_nothing_was_changed(home: Wor
         busy.bind(("127.0.0.1", 0))
         busy.listen(1)
         port = busy.getsockname()[1]
-        home.config.mutate(lambda c: (setattr(c, "federation_enabled", True), setattr(c, "federation_listen_port", port)))
+        home.config.mutate(lambda c: (setattr(c, "federation_enabled", True), setattr(c, "federation_token", "secret"),
+                                      setattr(c, "federation_listen_port", port)))
         home.set_paused(True)
         home.start_daemon()
         assert home.federation._http_server is None
@@ -490,7 +494,8 @@ def test_federation_listener_follows_settings_changed_on_disk(home: World) -> No
         home.pulse()
         return home.federation._http_server
 
-    first = edit(federation_enabled=True, federation_token="secret", federation_listen_port=ports[0])
+    assert edit(federation_enabled=True, federation_listen_port=ports[0]) is None  # without a token nobody could be let in
+    first = edit(federation_token="secret")
     assert first.server_address[1] == ports[0]
     home.pulse()
     assert home.federation._http_server is first  # not restarted at every heartbeat
@@ -499,6 +504,8 @@ def test_federation_listener_follows_settings_changed_on_disk(home: World) -> No
     assert home.federation._http_server is None
     home.start_daemon()
     assert home.federation._http_server.server_address[1] == ports[1]
+    assert edit(federation_token="") is None
+    assert edit(federation_token="secret").server_address[1] == ports[1]
     assert edit(federation_enabled=False) is None
 
 

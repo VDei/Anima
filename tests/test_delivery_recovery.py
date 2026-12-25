@@ -16,6 +16,8 @@ from anima.core.world import World
 from anima.providers.base import ProviderError, Reply, ToolCall
 from anima.tools.connectors import parse_ics_events
 
+from homes import SILENT
+
 
 def sleep(*args, **kwargs):
     return Reply(tool_calls=[ToolCall(id="s", name="sleep", arguments={"summary": "Finished."})]), "openai:main"
@@ -25,7 +27,7 @@ def sleep(*args, **kwargs):
 def home(tmp_path, monkeypatch):
     monkeypatch.setattr(Config, "_lookup_env_or_dotenv", lambda *args: "")
     world = World(Config(home=tmp_path, default_model="openai:main", background_model="openai:background",
-                         user_timezone="UTC", quiet_hours_start=0, quiet_hours_end=0))
+                         user_timezone="UTC", quiet_hours_start=0, quiet_hours_end=0, **SILENT))
     try:
         world.ensure_initialized(primary_name="Mica")
         with world.store.tx() as c:

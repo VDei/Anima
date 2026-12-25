@@ -18,6 +18,8 @@ from anima.providers.base import Reply, ToolCall
 from anima.tools.registry import ToolContext, execute_tool
 from anima.web.server import create_server
 
+from homes import SILENT
+
 
 def rest():
     return Reply(tool_calls=[ToolCall(id="s", name="sleep", arguments={"summary": "Finished."})])
@@ -26,7 +28,7 @@ def rest():
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setattr(Config, "_lookup_env_or_dotenv", lambda *a: "")
-    world = World(Config(home=tmp_path, default_model="openai:mica", server_mode=False))
+    world = World(Config(home=tmp_path, default_model="openai:mica", server_mode=False, **SILENT))
     try:
         world.ensure_initialized(primary_name="Mica")
         create_being_record(world.store, name="Nora", kind="companion", parent_id="primary", model="openai:nora")

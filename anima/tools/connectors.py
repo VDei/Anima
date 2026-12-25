@@ -27,7 +27,7 @@ from zoneinfo import ZoneInfo
 
 from ..config import Config
 from ..store import Store
-from .web import _NoRedirectHandler, _is_public_url as _web_is_public_url, _read_bounded, deadline_handlers
+from .web import _NoRedirectHandler, _is_public_url as _web_is_public_url, _read_bounded, deadline_handlers, redact_all_secrets
 
 RDATE_GROUP_GAP = 12 * 3600
 STALE_REVISION = "Older calendar revisions were ignored."
@@ -808,6 +808,100 @@ class ConnectorManager:
             "calendar_ics_urls": len(self.config.calendar_ics_urls),
             "calendar_cli_configured": bool(str(self.config.calendar_cli_cmd or "").strip()),
             "email_configured": self.config.inbox_configured(),
+            "github_configured": bool(self.config.get_github_token()),
+            "telegram_configured": bool(self.config.get_telegram_token()),
+        }
+
+    def fetch_github(self, action: str, *, repo: str = "", limit: int = 10) -> dict[str, Any]:
+        """Read-only GitHub REST API connector (repos, PRs, issues, notifications; pure stdlib)."""
+        self._require_enabled()
+        act = str(action or "github_repo").strip().lower()
+        lim = max(1, min(25, int(limit or 10)))
+        token = self.config.get_github_token()
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "Anima/1.0 GitHubConnector",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        clean_repo = str(repo or "").strip().strip("/")
+        if act != "github_notifications":
+            if not re.match(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$", clean_repo):
+                raise ValueError("Provide 'repo' in 'owner/name' format (e.g. 'VDei/Anima').")
+
+        if act == "github_repo":
+            url = f"https://api.github.com/repos/{clean_repo}"
+        elif act == "github_prs":
+            url = f"https://api.github.com/repos/{clean_repo}/pulls?state=open&per_page={lim}"
+        elif act == "github_issues":
+            url = f"https://api.github.com/repos/{clean_repo}/issues?state=open&per_page={lim}"
+        elif act == "github_notifications":
+            if not token:
+                raise PermissionError("GITHUB_TOKEN is required to read private GitHub notifications (set it in Settings → Integrations or .env).")
+            url = f"https://api.github.com/notifications?per_page={lim}"
+        else:
+            raise ValueError(f"Unsupported GitHub connector action '{act}'.")
+
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+            *deadline_handlers(15.0),
+        )
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with opener.open(req, timeout=15) as resp:
+                raw = _read_bounded(resp, 1_000_000, timeout=15.0).decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = exc.read(300).decode("utf-8", errors="replace")
+            except Exception:
+                detail = ""
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            raise RuntimeError(f"GitHub HTTP {exc.code}: {redact_all_secrets(detail or str(exc.reason), token)}") from exc
+
+        data = json.loads(raw)
+        lines: list[str] = []
+        if act == "github_repo" and isinstance(data, dict):
+            lines.append(
+                f"{data.get('full_name', clean_repo)} — {data.get('description') or '(no description)'}\n"
+                f"Default branch: {data.get('default_branch', 'main')} | Stars: {data.get('stargazers_count', 0)} | "
+                f"Open issues/PRs: {data.get('open_issues_count', 0)} | Updated: {str(data.get('updated_at') or '')[:16]}"
+            )
+        elif act == "github_prs" and isinstance(data, list):
+            for pr in data[:lim]:
+                user = (pr.get("user") or {}).get("login") or "?"
+                head = (pr.get("head") or {}).get("ref") or ""
+                draft = " [DRAFT]" if pr.get("draft") else ""
+                lines.append(f"- PR #{pr.get('number')}{draft}: {pr.get('title')} (by {user}, branch `{head}`) — {pr.get('html_url')}")
+        elif act == "github_issues" and isinstance(data, list):
+            for iss in data[:lim]:
+                if "pull_request" in iss:
+                    continue
+                user = (iss.get("user") or {}).get("login") or "?"
+                labels = ", ".join(str(lb.get("name") or "") for lb in (iss.get("labels") or []) if isinstance(lb, dict))
+                lbl = f" [{labels}]" if labels else ""
+                lines.append(f"- Issue #{iss.get('number')}{lbl}: {iss.get('title')} (by {user}) — {iss.get('html_url')}")
+        elif act == "github_notifications" and isinstance(data, list):
+            for n in data[:lim]:
+                subj = n.get("subject") or {}
+                rp = (n.get("repository") or {}).get("full_name") or ""
+                lines.append(f"- [{n.get('reason', 'update')}] {rp}: {subj.get('type', '')} — {subj.get('title', '')}")
+
+        body = redact_all_secrets("\n".join(lines) if lines else "(No matching items found.)", token)
+        return {
+            "ok": True,
+            "action": act,
+            "repo": clean_repo,
+            "count": len(lines),
+            "lines": [redact_all_secrets(line, token) for line in lines],
+            "notice": _UNTRUSTED_NOTICE,
+            "untrusted_text": wrap_untrusted_external(f"github:{clean_repo or 'notifications'}", body),
         }
 
     def _require_enabled(self) -> None:

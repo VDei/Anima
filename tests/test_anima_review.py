@@ -17,6 +17,8 @@ from anima.config import Config
 from anima.core.world import World
 from anima.providers.base import ProviderError, Reply, ToolCall
 
+from homes import SILENT
+
 MODEL = "openai:test"
 MORNING = datetime(2026, 12, 21, 8, 35, tzinfo=timezone.utc)
 
@@ -34,7 +36,7 @@ def offline(monkeypatch):
 
 
 def initialized(home):
-    config = Config(home=home, default_model=MODEL, server_mode=False)
+    config = Config(home=home, default_model=MODEL, server_mode=False, **SILENT)
     config.user_timezone = "UTC"
     world = World(config)
     world.ensure_initialized(primary_name="Mica")

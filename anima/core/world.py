@@ -28,6 +28,7 @@ from ..tools.computer import ComputerController
 from ..tools.connectors import ConnectorManager
 from ..tools.documents import delivery_transaction, publish_downloads, recover_downloads
 from ..tools.feeds import FeedManager
+from ..tools.mcp_client import MCPManager
 from ..tools.skills import SkillManager
 from ..tts import CHIRP3_VOICES, TTSEngine, clamp_speaking_rate, normalize_voice_name
 from .being import BeingRoom, create_being_record, recover_model_default, resolve_being, save_model_default
@@ -111,6 +112,7 @@ class World:
         self.tts = TTSEngine(self.store, config)
         self.habits = HabitTracker(self.store, config)
         self.connectors = ConnectorManager(config, store=self.store)
+        self.mcp = MCPManager(self.store, config)
         self.monitors = MonitorEngine(self)
         self.connectors.on_calendar_read = self.monitors.reconcile_calendar_read
         from ..channels.email_channel import EmailChannel
@@ -833,7 +835,8 @@ class World:
                 # A manual briefing can be due solely through retry backoff.
                 trigger = pending
             elif trigger in ("briefing", "life_checkin") and not self.config.life_partner_mode:
-                if not self.get_being(being_id)["wake_requested_at"]:
+                being_now = self.get_being(being_id)
+                if not being_now or not being_now.get("wake_requested_at"):
                     return {"ok": True, "skipped": "automatic_prompt_disabled", "being_id": being_id}
             res = run_episode(
                 store=self.store,
@@ -849,6 +852,7 @@ class World:
                 computer=self.computer,
                 browser=self.browser,
                 connectors=self.connectors,
+                mcp=self.mcp,
                 monitors=self.monitors,
                 approvals=self.approvals,
                 subagents=self.subagents,
@@ -1108,6 +1112,7 @@ class World:
             "life_signals": self.monitors.recent_signals(bid, limit=20) if bid else [],
             "skills": skills_list,
             "peers": self.federation.list_peers(),
+            "mcp_servers": self.mcp.list_servers(),
             "habits": habits_snap,
             "connectors": connectors,
             "proactive_config": {
@@ -1302,7 +1307,7 @@ class World:
     def follow_federation_settings(self, *, retry: bool = False) -> None:
         """Start, move or stop the listener if its settings have changed, maybe by hand or in another process."""
         cfg = self.config
-        settings = (cfg.federation_enabled, cfg.federation_listen_host, cfg.federation_listen_port)
+        settings = (self.federation.can_listen(), cfg.federation_listen_host, cfg.federation_listen_port)
         if settings != self._federation_settings:
             self._federation_settings = settings
             self.federation.stop_server()

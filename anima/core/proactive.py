@@ -46,6 +46,19 @@ class ApprovalQueue:
                 body_v = body_v[:max_body].rstrip() + "…"
             sender = payload.get("from") or "(unverified)"
             return f"From: {sender}\nTo: {to_v}\nSubject: {subj_v}\nBody: {body_v}"
+        if atype == "register_mcp":
+            name = str(payload.get("name") or "")
+            trans = str(payload.get("transport") or "stdio")
+            target = f"{payload.get('command', '')} {' '.join(payload.get('args') or [])}".strip() if trans == "stdio" else str(payload.get("url") or "")
+            envs = ", ".join(payload.get("env_keys") or []) or "(none)"
+            priv = " | allow_private=true" if payload.get("allow_private") else ""
+            hdrs = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
+            hdr_line = f"\nHeaders: {', '.join(f'{k}<-${v}' for k, v in hdrs.items())}" if hdrs else ""
+            return f"MCP Server: {name} ({trans}{priv})\nTarget: {target}\nEnv keys: {envs}{hdr_line}"
+        if atype == "add_connector":
+            kind = str(payload.get("kind") or "")
+            val = str(payload.get("value") or "")
+            return f"Connector ({kind}): {val}"
         raw_j = json.dumps(payload, ensure_ascii=False)
         if max_body is not None and len(raw_j) > max_body:
             raw_j = raw_j[:max_body].rstrip() + "…"
@@ -78,6 +91,27 @@ class ApprovalQueue:
             if len(to_addr) > 200 or len(subj) > 200 or len(body) > 10_000:
                 raise ValueError("Email exceeds the recipient, subject or body limit (200/200/10000 characters).")
             clean_payload = {"to": to_addr, "subject": subj, "body": body, **self.world.email_channel.smtp_identity()}
+        elif atype == "register_mcp":
+            clean_payload = self.world.mcp.validate_spec(
+                name=str(clean_payload.get("name") or ""),
+                transport=str(clean_payload.get("transport") or "stdio"),
+                command=str(clean_payload.get("command") or ""),
+                args=clean_payload.get("args"),
+                url=str(clean_payload.get("url") or ""),
+                env_keys=clean_payload.get("env_keys"),
+                headers=clean_payload.get("headers") if isinstance(clean_payload.get("headers"), dict) else None,
+                allow_private=bool(clean_payload.get("allow_private", False)),
+            )
+        elif atype == "add_connector":
+            kind = str(clean_payload.get("kind") or "").strip().lower()
+            val = str(clean_payload.get("value") or "").strip()
+            if kind not in ("calendar_ics_url", "calendar_ics_path", "calendar_cli_cmd"):
+                raise ValueError("add_connector kind must be calendar_ics_url, calendar_ics_path, or calendar_cli_cmd.")
+            if not val or any(ch in val for ch in ("\r", "\n", "\x00")):
+                raise ValueError("add_connector requires a valid non-empty value.")
+            if kind == "calendar_ics_url" and not val.startswith(("http://", "https://")):
+                raise ValueError("calendar_ics_url must start with http:// or https://.")
+            clean_payload = {"kind": kind, "value": val[:1000]}
         now = utc_now()
         with self.store.tx() as c:
             cur = c.execute(
@@ -270,6 +304,60 @@ class ApprovalQueue:
                     (final_status, result_text[:600], int(approval_id)),
                 )
                 c.execute("INSERT INTO email_delivery_order(approval_id) VALUES (?)", (approval_id,))
+        elif approve and item["action_type"] == "register_mcp":
+            try:
+                srv = self.world.mcp.add_server(
+                    name=str(payload.get("name") or ""),
+                    transport=str(payload.get("transport") or "stdio"),
+                    command=str(payload.get("command") or ""),
+                    args=payload.get("args"),
+                    url=str(payload.get("url") or ""),
+                    env_keys=payload.get("env_keys"),
+                    headers=payload.get("headers") if isinstance(payload.get("headers"), dict) else None,
+                    allow_private=bool(payload.get("allow_private", False)),
+                    enabled=True,
+                )
+                sync = self.world.mcp.sync_tools(srv["id"])
+                final_status = "executed"
+                if sync.get("ok"):
+                    result_text = f"MCP server '{srv['name']}' connected ({sync['tools_count']} tools discovered)."
+                else:
+                    result_text = f"MCP server '{srv['name']}' registered (initial tool sync warning: {sync.get('error', 'unavailable')})."
+            except Exception as exc:
+                final_status = "failed"
+                result_text = f"MCP registration failed: {exc}"
+            with self.store.tx() as c:
+                c.execute(
+                    "UPDATE pending_approvals SET status = ?, result = ? WHERE id = ?",
+                    (final_status, result_text[:600], int(approval_id)),
+                )
+        elif approve and item["action_type"] == "add_connector":
+            try:
+                ckind = str(payload.get("kind") or "").strip().lower()
+                cval = str(payload.get("value") or "").strip()
+
+                def add_source(cfg: Any) -> None:
+                    if ckind == "calendar_ics_url" and cval not in cfg.calendar_ics_urls:
+                        cfg.calendar_ics_urls = [*cfg.calendar_ics_urls, cval]
+                    elif ckind == "calendar_ics_path" and cval not in cfg.calendar_ics_paths:
+                        cfg.calendar_ics_paths = [*cfg.calendar_ics_paths, cval]
+                    elif ckind == "calendar_cli_cmd":
+                        cfg.calendar_cli_cmd = cval
+                    cfg.connectors_enabled = True
+
+                saved = self.world.config.mutate(add_source)
+                if not saved["ok"]:
+                    raise RuntimeError(saved["error"])
+                final_status = "executed"
+                result_text = f"Connector added ({ckind}: {cval[:160]})."
+            except Exception as exc:
+                final_status = "failed"
+                result_text = f"Connector setup failed: {exc}"
+            with self.store.tx() as c:
+                c.execute(
+                    "UPDATE pending_approvals SET status = ?, result = ? WHERE id = ?",
+                    (final_status, result_text[:600], int(approval_id)),
+                )
 
         self.store.log_event(
             "approval_decided",

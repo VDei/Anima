@@ -10,22 +10,23 @@
       residents: "Residents",
       actions: "Actions",
       wake_now: "Wake Now",
-      dream_now: "Consolidate Sleep (Dream)",
+      dream_now: "Consolidate Sleep",
       export_lora: "Export LoRA Dataset",
       train_lora: "Train LoRA Adapter",
-      attach_image: "📎 Image",
+      nav_integrations_mcp: "Integrations & MCP",
+      attach_image: "+ Image",
       image_limit: "Attach up to four images per letter.",
       image_read_error: "Could not read the image. Remove it or try attaching it again.",
       cu_allow: "Allow 30m",
       cu_revoke: "Revoke",
       cu_deny: "Deny",
-      cu_mode_label: "Computer Use (GUI screen & input control)",
-      cu_mode_ask: "Ask permission — she requests access; you approve for N minutes",
-      cu_mode_always: "Always allowed — for a dedicated Mac mini or desktop VM",
+      cu_mode_label: "Computer Use (GUI Control)",
+      cu_mode_ask: "Ask permission — timed approval",
+      cu_mode_always: "Always allowed — dedicated Mac/VM",
       cu_mode_off: "Off — GUI control disabled",
-      embedding_model_label: "Semantic Embedding Model (optional)",
-      lora_base_label: "LoRA Base Model (optional, mlx-lm)",
-      lora_auto_label: "Auto-train personal LoRA adapter monthly",
+      embedding_model_label: "Semantic Embedding Model",
+      lora_base_label: "LoRA Base Model (mlx-lm)",
+      lora_auto_label: "Auto-train personal LoRA monthly",
       self_feeds: "Subscribed RSS Feeds",
       lora_train_started: "Training LoRA adapter…",
       lora_train_done: "LoRA adapter trained: ",
@@ -54,44 +55,74 @@
       animals_engine_jev: "Jev API connected",
       animals_engine_rule: "Local instinct rules (add TypeSafe Jev key in Settings to enable Jev API)",
       send: "Send",
-      composer_placeholder: "Write a letter… or type /model provider:model",
-      composer_hint: "Tip: /model provider:model · /status · /dream · Enter to send (Shift+Enter newline)",
+      composer_placeholder: "Write a message… or type / for commands",
+      composer_hint: "Enter to send · Shift+Enter newline · /model · /briefing",
       model_dialog_title: "Switch Language Model",
-      model_dialog_desc: "The being's personality, memory, and identity remain intact when switching models.",
-      local_models: "Local Models (Unsloth / Ollama / LM Studio / llama.cpp)",
-      cloud_presets: "Cloud Presets",
+      model_dialog_desc: "Personality, memory, and identity remain intact when switching models.",
+      local_models: "Local Models (Splash / Unsloth / Ollama / LM Studio)",
+      cloud_presets: "Cloud Providers",
       refresh: "Refresh",
-      custom_model_label: "Custom model spec (provider:model)",
+      custom_model_label: "Custom model spec (provider:model@effort)",
       apply: "Apply",
       apply_all_beings: "Apply to all beings in this home",
       settings_title: "Home Settings & Connections",
-      enable_web: "Allow web search & reading public pages",
-      enable_server_mode: "Server Mode (allow shell commands & test-gated self-code edits)",
-      tts_mode_label: "Telegram Voice Mode (Chirp 3 HD, free-tier capped)",
-      tts_mode_auto: "Auto — only when she chooses voice or replies to your voice note",
-      tts_mode_always: "Always — send voice note with every message",
-      tts_mode_off: "Off — text only in Telegram (Web UI Listen stays available)",
+      settings_subtitle: "Configure autonomy, models, integrations, MCP servers, Tailscale peers, and monitors.",
+      settings_local_note: "Saved atomically to local config.json",
+      snav_general: "General & Partner",
+      snav_models: "Models & Voice",
+      snav_integrations: "Integrations",
+      snav_mcp: "MCP Servers",
+      snav_federation: "Federation",
+      snav_monitors: "Monitors",
+      capabilities_heading: "Core Capabilities & Appearance",
+      voice_memory_heading: "Voice, Speech & Memory Growth",
+      int_calendar_title: "Calendar & External Connectors",
+      int_email_title: "Dedicated Email Channel & Triage",
+      int_github_tg_title: "GitHub, Telegram & Animals",
+      mcp_connected_title: "Connected MCP Servers",
+      mcp_hint: "Beings can also propose new MCP servers via /approve",
+      mcp_add_title: "Add MCP Server (stdio or HTTP)",
+      mcp_connect_btn: "Add & Sync Tools",
+      fed_heading: "Cross-Instance Federation (Mica ↔ Tess)",
+      theme_label: "Appearance Theme",
+      theme_auto: "Auto (System)",
+      theme_light: "Warm Alabaster (Light)",
+      theme_dark: "Deep Obsidian (Dark)",
+      user_timezone_label: "Timezone (IANA)",
+      quiet_start_label: "Quiet Hours Start (0–23)",
+      quiet_end_label: "Quiet Hours End (0–23)",
+      cal_urls_label: "Calendar ICS URLs (one per line)",
+      cal_paths_label: "Local .ics Files (comma or newline)",
+      cal_cli_label: "Optional Calendar CLI Command",
+      enable_email_channel: "Creator Email Forwarding",
+      enable_email_triage: "Bills & Security Triage",
+      enable_web: "Web Search & Public Page Reading",
+      enable_server_mode: "Server Mode (Shell & Test-Gated Self-Code)",
+      tts_mode_label: "Telegram Voice Mode (Chirp 3 HD)",
+      tts_mode_auto: "Auto — her choice or voice replies",
+      tts_mode_always: "Always — voice on every reply",
+      tts_mode_off: "Off — text only in Telegram",
       tts_rate_label: "Speaking Rate (0.25–2.0)",
       listen: "▶ Listen",
       playing: "■ Stop",
-      tavily_key: "Tavily API Key (optional; DuckDuckGo works keyless)",
-      groq_key: "Groq API Key (optional, Whisper v3 Turbo STT)",
-      api_keys_heading: "Provider API Keys (optional, stored locally)",
-      telegram_heading: "Telegram Bot (optional)",
-      tg_token: "Bot Token",
-      tg_chat: "Chat ID (auto-pairs on first message if blank)",
-      save: "Save",
+      tavily_key: "Tavily API Key",
+      groq_key: "Groq API Key (Whisper v3 Turbo STT)",
+      api_keys_heading: "Local Servers & Cloud Provider Keys",
+      telegram_heading: "Telegram Bot",
+      tg_token: "Telegram Bot Token",
+      tg_chat: "Telegram Chat ID",
+      save: "Save Changes",
       status_sleeping: "sleeping",
       status_awake: "awake",
       status_dreaming: "dreaming",
       status_paused: "paused",
-      no_messages: "No letters yet. Say hello — or wake her to start her first waking.",
+      no_messages: "No letters yet. Start a conversation, pitch an idea to stress-test, or trigger a morning briefing.",
       no_notes: "No personal notes written yet.",
       no_positions: "No recorded beliefs yet.",
       no_memories: "No saved memories yet.",
       no_episodes: "No wake episodes yet.",
       no_room_files: "Her personal room has no files yet.",
-      no_local_models: "No running local server detected right now (start Unsloth Studio, Ollama, or LM Studio and click Refresh).",
+      no_local_models: "No running local server detected right now (start Splash, Unsloth Studio, Ollama, or LM Studio and click Refresh).",
       creator: "You",
       system: "Home",
       self_who: "Who I Am",
@@ -109,8 +140,8 @@
       versions: "Previous versions",
       inner_thought: "Inner thought",
       tool_call: "Tool",
-      connected: "Home alive · listening for events",
-      waking_now: "Waking up…",
+      connected: "Home alive · listening",
+      waking_now: "Thinking…",
       model_switched: "Model switched to ",
       saved: "Settings saved",
       lora_done: "Exported LoRA dataset: ",
@@ -131,27 +162,34 @@
       triage_off: "Disable this email monitor for",
       triage_route: "Default recipient for email alerts",
       triage_rule: "The oldest enabled monitor sets the recipient. Without one, alerts go to the primary resident.",
-      trigger_briefing: "Morning Briefing Now",
+      trigger_briefing: "Morning Briefing",
       act_focus: "Active Focus Threads",
       act_approvals: "Pending Approvals",
-      act_email_results: "Recent email delivery results",
+      act_email_results: "Recent action results",
       act_tasks: "Background Subagent Tasks",
       act_monitors: "Sleep-Active Monitors",
       act_signals: "Recent Life Signals",
       signal_pending: "Pending", signal_delivered: "Delivered", signal_withdrawn: "Withdrawn",
       act_skills: "Saved Playbooks (room/skills)",
-      act_peers: "Federated Peers (Tailscale)",
+      act_peers: "Federated Peers & MCP",
       act_episodes: "Recent Wakings",
       act_habits: "Creator Rhythm & Habits",
       act_none: "Nothing here yet.",
-      proactive_heading: "Proactive Life Partner & Connections",
-      enable_life_partner: "Proactive Personal Life Partner mode (automatic briefings, check-ins, habit profile). Tools, monitors, background tasks and mail alerts do not depend on it.",
+      proactive_heading: "Sovereign Life Partner",
+      enable_life_partner: "Proactive Personal Life Partner mode",
+      enable_life_partner_desc: "Automatic briefings, check-ins and habit profile. Tools, monitors, background tasks and mail alerts do not depend on it",
       enable_briefing: "Daily Morning Briefing",
       briefing_time: "Briefing Time (HH:MM)",
-      enable_life_checkin: "Gentle diary-based life check-ins (respects quiet hours)",
-      enable_connectors: "Enable read-only Calendar & Email connectors (creator-gated)",
-      federation_hint: "The listener defaults to 127.0.0.1:8427. Set FEDERATION_TOKEN on both homes. For Tailscale, set federation_listen_host to this device’s Tailscale IP in config.json.",
-      enable_federation: "Enable Tailscale peer federation (Mica ↔ Tess)",
+      enable_life_checkin: "Diary-based Life Check-ins",
+      enable_connectors: "Enable Calendar, Email, GitHub & Resource Connectors",
+      enable_federation: "Enable Authenticated Tailscale Peer Federation",
+      federation_hint: "The listener opens once a token is set, by default on 127.0.0.1:8427. Use the same token in both homes. For Tailscale, set the listen host to this device’s Tailscale IP.",
+      starter_briefing: "Run Morning Briefing",
+      starter_critique: "Stress-test my idea",
+      starter_status: "Status & active threads",
+      starter_mcp: "Connect a new resource",
+      copy: "Copy",
+      copied: "Copied",
     },
     uk: {
       model: "Модель",
@@ -161,22 +199,23 @@
       residents: "Мешканці",
       actions: "Дії",
       wake_now: "Розбудити зараз",
-      dream_now: "Осмислити сон (Dream)",
+      dream_now: "Осмислити сон",
       export_lora: "Експорт LoRA датасету",
       train_lora: "Навчити LoRA адаптер",
-      attach_image: "📎 Фото",
+      nav_integrations_mcp: "Інтеграції та MCP",
+      attach_image: "+ Фото",
       image_limit: "До листа можна додати до чотирьох зображень.",
       image_read_error: "Не вдалося прочитати зображення. Прибери його або додай ще раз.",
       cu_allow: "Дозволити 30 хв",
       cu_revoke: "Забрати доступ",
       cu_deny: "Відхилити",
-      cu_mode_label: "Computer Use (керування екраном і GUI)",
-      cu_mode_ask: "Питати дозвіл — вона просить доступ, ти даєш на N хвилин",
-      cu_mode_always: "Завжди дозволено — для окремого Mac mini або VM",
+      cu_mode_label: "Computer Use (керування GUI)",
+      cu_mode_ask: "Питати дозвіл — тимчасовий доступ",
+      cu_mode_always: "Завжди дозволено — окремий Mac/VM",
       cu_mode_off: "Вимкнено — без доступу до GUI",
-      embedding_model_label: "Модель семантичних ембедингів (необов'язково)",
-      lora_base_label: "Базова модель для LoRA (необов'язково, mlx-lm)",
-      lora_auto_label: "Автоматично донавчати персональну LoRA раз на місяць",
+      embedding_model_label: "Модель семантичних ембедингів",
+      lora_base_label: "Базова модель LoRA (mlx-lm)",
+      lora_auto_label: "Автоматично донавчати LoRA щомісяця",
       self_feeds: "Підписки RSS",
       lora_train_started: "Навчання LoRA адаптера…",
       lora_train_done: "LoRA адаптер навчено: ",
@@ -205,44 +244,74 @@
       animals_engine_jev: "Jev API підключено",
       animals_engine_rule: "Локальні інстинкти (додай ключ TypeSafe Jev у Налаштуваннях, щоб увімкнути Jev API)",
       send: "Надіслати",
-      composer_placeholder: "Напиши лист… або команду /model provider:model",
-      composer_hint: "Підказка: /model provider:model · /status · /dream · Enter — надіслати (Shift+Enter — новий рядок)",
+      composer_placeholder: "Напиши повідомлення… або / для команд",
+      composer_hint: "Enter — надіслати · Shift+Enter — новий рядок · /model · /briefing",
       model_dialog_title: "Перемкнути мовну модель",
       model_dialog_desc: "Особистість, пам'ять і самоопис істоти лишаються незмінними при зміні моделі.",
-      local_models: "Локальні моделі (Unsloth / Ollama / LM Studio / llama.cpp)",
+      local_models: "Локальні моделі (Splash / Unsloth / Ollama / LM Studio)",
       cloud_presets: "Хмарні провайдери",
       refresh: "Оновити",
-      custom_model_label: "Власна модель (provider:model)",
+      custom_model_label: "Власна модель (provider:model@effort)",
       apply: "Застосувати",
       apply_all_beings: "Застосувати для всіх істот у домі",
-      settings_title: "Налаштування дому та підключення",
-      enable_web: "Дозволити пошук і читання публічних веб-сторінок",
-      enable_server_mode: "Режим сервера (shell-команди та безпечна самомодифікація коду з перевіркою тестами)",
-      tts_mode_label: "Режим голосу в Telegram (Chirp 3 HD, у межах безкоштовного ліміту)",
-      tts_mode_auto: "Авто — лише коли вона сама захоче надіслати голосове або у відповідь на твоє голосове",
-      tts_mode_always: "Завжди — дублювати кожне повідомлення голосом",
-      tts_mode_off: "Вимкнено — тільки текст у Telegram (у Web UI кнопка Слухати лишається)",
+      settings_title: "Налаштування та Підключення",
+      settings_subtitle: "Автономність, моделі, інтеграції, MCP-сервери, піри Tailscale та монітори.",
+      settings_local_note: "Зберігається атомарно в локальний config.json",
+      snav_general: "Загальні та Партнер",
+      snav_models: "Моделі та Голос",
+      snav_integrations: "Інтеграції",
+      snav_mcp: "MCP-сервери",
+      snav_federation: "Федерація",
+      snav_monitors: "Монітори",
+      capabilities_heading: "Базові можливості та Тема",
+      voice_memory_heading: "Голос, Розпізнавання та Пам'ять",
+      int_calendar_title: "Календар і Зовнішні Конектори",
+      int_email_title: "Власна Пошта та Тріаж",
+      int_github_tg_title: "GitHub, Telegram і Тваринки",
+      mcp_connected_title: "Підключені MCP-сервери",
+      mcp_hint: "Істота також може сама запропонувати новий MCP через /approve",
+      mcp_add_title: "Додати MCP-сервер (stdio або HTTP)",
+      mcp_connect_btn: "Додати і Синхронізувати",
+      fed_heading: "Федерація між інстансами (Міка ↔ Тес)",
+      theme_label: "Тема інтерфейсу",
+      theme_auto: "Авто (Система)",
+      theme_light: "Теплий алебастр (Світла)",
+      theme_dark: "Глибокий обсидіан (Темна)",
+      user_timezone_label: "Часовий пояс (IANA)",
+      quiet_start_label: "Початок тихих годин (0–23)",
+      quiet_end_label: "Кінець тихих годин (0–23)",
+      cal_urls_label: "ICS-посилання календаря (по одному на рядок)",
+      cal_paths_label: "Локальні .ics файли (через кому або рядок)",
+      cal_cli_label: "Команда CLI календаря (необов'язково)",
+      enable_email_channel: "Пересилання листів творця",
+      enable_email_triage: "Тріаж рахунків і безпеки",
+      enable_web: "Веб-пошук і читання публічних сторінок",
+      enable_server_mode: "Режим сервера (shell і тест-перевірений self-code)",
+      tts_mode_label: "Режим голосу в Telegram (Chirp 3 HD)",
+      tts_mode_auto: "Авто — її вибір або відповідь на голос",
+      tts_mode_always: "Завжди — голосове до кожної відповіді",
+      tts_mode_off: "Вимкнено — тільки текст у Telegram",
       tts_rate_label: "Швидкість мовлення (0.25–2.0)",
       listen: "▶ Слухати",
       playing: "■ Стоп",
-      tavily_key: "Ключ Tavily API (необов'язково; DuckDuckGo працює без ключа)",
-      groq_key: "Ключ Groq API (необов'язково, Whisper v3 Turbo STT)",
-      api_keys_heading: "API-ключі провайдерів (необов'язково, зберігаються локально)",
-      telegram_heading: "Telegram-бот (необов'язково)",
-      tg_token: "Токен бота",
-      tg_chat: "Chat ID (прив'яжеться автоматично при першому повідомленні)",
-      save: "Зберегти",
+      tavily_key: "Ключ Tavily API",
+      groq_key: "Ключ Groq API (Whisper v3 Turbo STT)",
+      api_keys_heading: "Локальні сервери та API-ключі",
+      telegram_heading: "Telegram-бот",
+      tg_token: "Токен Telegram-бота",
+      tg_chat: "Telegram Chat ID",
+      save: "Зберегти зміни",
       status_sleeping: "спить",
       status_awake: "не спить",
       status_dreaming: "снить",
       status_paused: "на паузі",
-      no_messages: "Листів ще немає. Напиши перше повідомлення або розбуди її.",
+      no_messages: "Листів ще немає. Напиши перше повідомлення, підкинь ідею на критичний розбір або запусти ранковий брифінг.",
       no_notes: "Особистих нотаток ще немає.",
       no_positions: "Записаних переконань ще немає.",
       no_memories: "Збережених спогадів ще немає.",
       no_episodes: "Неспань ще не було.",
       no_room_files: "У її кімнаті ще немає файлів.",
-      no_local_models: "Локальний сервер моделей не знайдено (запусти Unsloth Studio, Ollama або LM Studio і натисни Оновити).",
+      no_local_models: "Локальний сервер моделей не знайдено (запусти Splash, Unsloth Studio, Ollama або LM Studio і натисни Оновити).",
       creator: "Ти",
       system: "Дім",
       self_who: "Хто я",
@@ -261,7 +330,7 @@
       inner_thought: "Внутрішня думка",
       tool_call: "Інструмент",
       connected: "Дім працює · на зв'язку",
-      waking_now: "Прокидається…",
+      waking_now: "Думає…",
       model_switched: "Модель змінено на ",
       saved: "Налаштування збережено",
       lora_done: "Експортовано LoRA датасет: ",
@@ -282,31 +351,58 @@
       triage_off: "Вимкнути цей поштовий монітор для",
       triage_route: "Основний одержувач поштових сповіщень",
       triage_rule: "Одержувача визначає найстаріший увімкнений монітор. Якщо таких немає, сповіщення отримує основний мешканець.",
-      trigger_briefing: "Ранковий брифінг зараз",
+      trigger_briefing: "Ранковий брифінг",
       act_focus: "Активні нитки уваги (Focus Threads)",
       act_approvals: "Черга підтверджень",
-      act_email_results: "Останні результати надсилання листів",
+      act_email_results: "Останні результати дій",
       act_tasks: "Фонові задачі суб-агентів",
       act_monitors: "Фонові монітори (працюють уві сні)",
       act_signals: "Останні життєві сигнали",
       signal_pending: "У черзі", signal_delivered: "Доставлено", signal_withdrawn: "Відкликано",
       act_skills: "Збережені скіли (room/skills)",
-      act_peers: "Федерація (Tailscale-піри)",
+      act_peers: "Федерація та MCP",
       act_episodes: "Останні пробудження",
       act_habits: "Ритм і звички творця",
       act_none: "Поки що порожньо.",
-      proactive_heading: "Проактивний партнер і підключення",
-      enable_life_partner: "Режим особистого проактивного партнера (автоматичні брифінги, check-in, профіль звичок). Інструменти, монітори, фонові задачі й поштові сповіщення від нього не залежать.",
+      proactive_heading: "Суверенний особистий партнер",
+      enable_life_partner: "Режим проактивного особистого партнера",
+      enable_life_partner_desc: "Автоматичні брифінги, check-in і профіль звичок. Інструменти, монітори, фонові задачі й поштові сповіщення від нього не залежать",
       enable_briefing: "Щоденний ранковий брифінг",
       briefing_time: "Час брифінгу (HH:MM)",
-      enable_life_checkin: "М'які життєві check-in за щоденником (з повагою до тихих годин)",
-      enable_connectors: "Дозволити read-only конектори календаря та пошти",
-      federation_hint: "Типова адреса федерації — 127.0.0.1:8427. Задайте однаковий FEDERATION_TOKEN в обох домівках. Для Tailscale вкажіть IP цього пристрою в мережі Tailscale у полі federation_listen_host у config.json.",
-      enable_federation: "Увімкнути федерацію між інстансами по Tailscale (Міка ↔ Тес)",
+      enable_life_checkin: "М'які життєві check-in за щоденником",
+      enable_connectors: "Увімкнути конектори Календаря, Пошти, GitHub та ресурсів",
+      enable_federation: "Увімкнути захищену федерацію по Tailscale (Міка ↔ Тес)",
+      federation_hint: "Порт відкривається, щойно задано токен, типово 127.0.0.1:8427. В обох домівках потрібен однаковий токен. Для Tailscale вкажи як адресу IP цього пристрою в мережі Tailscale.",
+      starter_briefing: "Запустити ранковий брифінг",
+      starter_critique: "Розбери мою ідею критично",
+      starter_status: "Статус і активні думки",
+      starter_mcp: "Підключити новий ресурс / MCP",
+      copy: "Копіювати",
+      copied: "Скопійовано",
     },
   };
 
+  const SLASH_COMMANDS = [
+    { cmd: "/briefing", desc: "Trigger Morning Briefing now" },
+    { cmd: "/model ", desc: "Switch model (e.g. /model splash:auto)" },
+    { cmd: "/status", desc: "Inspect home & resident status" },
+    { cmd: "/approve", desc: "List pending creator approvals" },
+    { cmd: "/monitors", desc: "List active sleep monitors" },
+    { cmd: "/tasks", desc: "Inspect background subagent tasks" },
+    { cmd: "/skills", desc: "List saved playbooks in room/skills" },
+    { cmd: "/peers", desc: "List federated Tailscale peers" },
+    { cmd: "/dream", desc: "Consolidate sleep memories now" },
+  ];
+
+  const MCP_PRESETS = {
+    github: { name: "github", transport: "stdio", command: "npx", args: "-y, @modelcontextprotocol/server-github", env_keys: "GITHUB_TOKEN", url: "", allow_private: false },
+    fetch: { name: "fetch", transport: "stdio", command: "uvx", args: "mcp-server-fetch", env_keys: "", url: "", allow_private: false },
+    filesystem: { name: "workspace", transport: "stdio", command: "npx", args: "-y, @modelcontextprotocol/server-filesystem, /tmp", env_keys: "", url: "", allow_private: false },
+    http: { name: "custom-http", transport: "http", command: "", args: "", env_keys: "", url: "http://127.0.0.1:8080/mcp", allow_private: true },
+  };
+
   let lang = localStorage.getItem("anima_ui_lang") || "en";
+  let themePref = localStorage.getItem("anima_ui_theme") || "auto";
   let homeState = null;
   // Only commit the visible recipient together with the corresponding data.
   let activeBeingId = "primary";
@@ -321,6 +417,7 @@
   let activeModelRole = "primary";
   let modelTarget = null;
   let catalogVersion = 0;
+  let activeSettingsSection = "general";
   let commandReplies = [];
   let pendingImages = [];
 
@@ -342,13 +439,29 @@
     return node;
   }
 
+  function applyTheme(pref) {
+    themePref = ["auto", "light", "dark"].includes(pref) ? pref : "auto";
+    localStorage.setItem("anima_ui_theme", themePref);
+    if (themePref === "auto") {
+      document.documentElement.removeAttribute("data-theme");
+    } else {
+      document.documentElement.setAttribute("data-theme", themePref);
+    }
+    const btn = $("btn-theme");
+    if (btn) {
+      btn.textContent = themePref === "dark" ? "☾" : (themePref === "light" ? "☀" : "◐");
+      btn.title = `Theme: ${themePref}`;
+    }
+    if ($("set-theme-select")) $("set-theme-select").value = themePref;
+  }
+
   let toastTimer = null;
   function showToast(msg) {
     const node = $("toast");
-    node.textContent = msg;
+    node.textContent = String(msg || "");
     node.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { node.hidden = true; }, 3500);
+    toastTimer = setTimeout(() => { node.hidden = true; }, 3600);
   }
 
   async function api(path, opts = {}) {
@@ -365,20 +478,172 @@
     return data;
   }
 
+  /* ---- Safe DOM-only Markdown renderer (pure DOM nodes) ---- */
+  function appendInlineMarkdown(parent, text) {
+    const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s<]+)/g;
+    let last = 0;
+    let m;
+    while ((m = tokenRe.exec(text)) !== null) {
+      if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+      const tok = m[0];
+      if (tok.startsWith("`")) {
+        parent.appendChild(el("code", { class: "md-inline-code", text: tok.slice(1, -1) }));
+      } else if (tok.startsWith("**")) {
+        parent.appendChild(el("strong", { text: tok.slice(2, -2) }));
+      } else if (tok.startsWith("*")) {
+        parent.appendChild(el("em", { text: tok.slice(1, -1) }));
+      } else if (tok.startsWith("[")) {
+        const a = el("a", { href: m[3], target: "_blank", rel: "noopener noreferrer", text: m[2] });
+        parent.appendChild(a);
+      } else if (tok.startsWith("http://") || tok.startsWith("https://")) {
+        const cleanUrl = tok.replace(/[.,;:!?)]+$/, "");
+        const trailing = tok.slice(cleanUrl.length);
+        parent.appendChild(el("a", { href: cleanUrl, target: "_blank", rel: "noopener noreferrer", text: cleanUrl }));
+        if (trailing) parent.appendChild(document.createTextNode(trailing));
+      }
+      last = m.index + tok.length;
+    }
+    if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+  }
+
+  function renderMarkdown(rawText) {
+    const root = el("div", { class: "md-body" });
+    const src = String(rawText || "");
+    const fenceRe = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
+    const segments = [];
+    let pos = 0;
+    let fm;
+    while ((fm = fenceRe.exec(src)) !== null) {
+      if (fm.index > pos) segments.push({ type: "text", content: src.slice(pos, fm.index) });
+      segments.push({ type: "code", lang: fm[1] || "text", content: fm[2].replace(/\n$/, "") });
+      pos = fm.index + fm[0].length;
+    }
+    if (pos < src.length) segments.push({ type: "text", content: src.slice(pos) });
+
+    for (const seg of segments) {
+      if (seg.type === "code") {
+        const copyBtn = el("button", {
+          type: "button",
+          class: "btn small ghost",
+          text: t("copy"),
+          onclick: async () => {
+            try {
+              await navigator.clipboard.writeText(seg.content);
+              copyBtn.textContent = t("copied");
+              setTimeout(() => { copyBtn.textContent = t("copy"); }, 1500);
+            } catch (_) {
+              showToast("Copy unavailable");
+            }
+          },
+        });
+        root.appendChild(
+          el(
+            "div",
+            { class: "md-code-wrap" },
+            el("div", { class: "md-code-head" }, el("span", { text: seg.lang }), copyBtn),
+            el("pre", { class: "md-code-pre", text: seg.content }),
+          ),
+        );
+        continue;
+      }
+
+      const lines = seg.content.split("\n");
+      let para = [];
+      let listEl = null;
+      let listTag = "";
+
+      const flushPara = () => {
+        if (!para.length) return;
+        const p = el("p");
+        appendInlineMarkdown(p, para.join("\n"));
+        root.appendChild(p);
+        para = [];
+      };
+      const flushList = () => {
+        if (listEl) {
+          root.appendChild(listEl);
+          listEl = null;
+          listTag = "";
+        }
+      };
+
+      for (const ln of lines) {
+        const trim = ln.trim();
+        if (!trim) {
+          flushPara();
+          flushList();
+          continue;
+        }
+        const hMatch = trim.match(/^(#{1,3})\s+(.+)$/);
+        if (hMatch) {
+          flushPara();
+          flushList();
+          const tag = hMatch[1].length === 1 ? "h2" : (hMatch[1].length === 2 ? "h3" : "h4");
+          const h = el(tag);
+          appendInlineMarkdown(h, hMatch[2]);
+          root.appendChild(h);
+          continue;
+        }
+        if (trim.startsWith("> ")) {
+          flushPara();
+          flushList();
+          const bq = el("blockquote");
+          appendInlineMarkdown(bq, trim.slice(2));
+          root.appendChild(bq);
+          continue;
+        }
+        const ulMatch = trim.match(/^[-*•]\s+(.+)$/);
+        const olMatch = trim.match(/^\d+\.\s+(.+)$/);
+        if (ulMatch || olMatch) {
+          flushPara();
+          const wanted = ulMatch ? "ul" : "ol";
+          if (!listEl || listTag !== wanted) {
+            flushList();
+            listEl = el(wanted);
+            listTag = wanted;
+          }
+          const li = el("li");
+          appendInlineMarkdown(li, (ulMatch || olMatch)[1]);
+          listEl.appendChild(li);
+          continue;
+        }
+        flushList();
+        para.push(ln);
+      }
+      flushPara();
+      flushList();
+    }
+    return root;
+  }
+
   function applyI18n() {
     document.documentElement.lang = lang;
     document.querySelectorAll("[data-i18n]").forEach((node) => {
       const k = node.getAttribute("data-i18n");
       if (k) node.textContent = t(k);
     });
-    $("chat-input").placeholder = t("composer_placeholder");
+    if ($("chat-input")) $("chat-input").placeholder = t("composer_placeholder");
     document.querySelectorAll(".lang-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.lang === lang);
     });
-    if (homeState) {
+    if (homeState && $("btn-pause")) {
       $("btn-pause").textContent = homeState.paused ? t("resume") : t("pause");
     }
     if (overview) renderAll();
+  }
+
+  function greetingForHour() {
+    const h = new Date().getHours();
+    if (lang === "uk") {
+      if (h < 6) return "Тихої ночі";
+      if (h < 12) return "Доброго ранку";
+      if (h < 18) return "Доброго дня";
+      return "Доброго вечора";
+    }
+    if (h < 6) return "Quiet night";
+    if (h < 12) return "Good morning";
+    if (h < 18) return "Good afternoon";
+    return "Good evening";
   }
 
   function renderBeings() {
@@ -386,6 +651,7 @@
     list.replaceChildren();
     for (const b of (homeState?.beings || [])) {
       const st = b.status || "sleeping";
+      const initial = String(b.name || "A").trim().slice(0, 1).toUpperCase();
       const item = el(
         "li",
         {},
@@ -394,15 +660,23 @@
           {
             type: "button",
             class: "being-item" + (b.id === activeBeingId ? " active" : ""),
-            onclick: () => loadBeing(b.id).catch(err => showToast(err.message)),
+            onclick: () => {
+              $("sidebar")?.classList.remove("open");
+              loadBeing(b.id).catch((err) => showToast(err.message));
+            },
           },
+          el("div", { class: "resident-orb " + st, text: initial }),
           el(
             "div",
-            { class: "being-item-top" },
-            el("span", { class: "being-item-name", text: b.name }),
-            el("span", { class: "status-pill " + st, text: t("status_" + st) || st }),
+            { class: "being-item-body" },
+            el(
+              "div",
+              { class: "being-item-top" },
+              el("span", { class: "being-item-name", text: b.name || b.id }),
+              el("span", { class: "status-pill " + st, text: t("status_" + st) || st }),
+            ),
+            el("span", { class: "being-item-sub", text: b.model || "" }),
           ),
-          el("span", { class: "being-item-sub", text: b.model }),
         ),
       );
       list.appendChild(item);
@@ -474,34 +748,83 @@
   }
 
   function renderHeader() {
-    const b = overview?.being;
+    const b = overview?.being || (homeState?.beings || []).find((x) => x.id === activeBeingId);
     if (!b) return;
-    $("being-name").textContent = b.name;
-    $("active-model-label").textContent = b.model;
+    const name = b.name || activeBeingId || "Anima";
+    const kind = b.kind || "being";
+    const status = b.status || "sleeping";
+    const statusLabel = t("status_" + status) || status;
+    $("being-name").textContent = name;
+    if ($("being-avatar")) $("being-avatar").textContent = name.trim().slice(0, 1).toUpperCase();
+    $("active-model-label").textContent = b.model || homeState?.default_model || "—";
     const mood = b.state?.mood ? ` · ${b.state.mood}` : "";
-    const next = b.next_wake_at ? ` · next wake ${b.next_wake_at.slice(0, 16).replace("T", " ")} UTC` : "";
-    $("being-meta").textContent = `${b.kind} · ${t("status_" + b.status) || b.status}${mood}${next}`;
+    const next = b.next_wake_at ? ` · next wake ${String(b.next_wake_at).slice(0, 16).replace("T", " ")} UTC` : "";
+    $("being-meta").textContent = `${kind} · ${statusLabel}${mood}${next}`;
     $("home-pulse").classList.toggle("paused", Boolean(homeState?.paused));
     $("btn-pause").textContent = homeState?.paused ? t("resume") : t("pause");
+
+    const pendCount = (homeState?.pending_approvals || []).length;
+    const badge = $("activity-badge");
+    if (badge) {
+      badge.hidden = pendCount === 0;
+      badge.textContent = String(pendCount);
+    }
     renderComputerUseBanner();
   }
 
   let activeAudio = null;
 
+  function sendQuickPrompt(text) {
+    const input = $("chat-input");
+    if (!input) return;
+    input.value = text;
+    autoSizeTextarea(input);
+    input.focus();
+    if (text.startsWith("/")) {
+      $("chat-form").requestSubmit();
+    }
+  }
+
   function renderLetters() {
     const feed = $("chat-feed");
     feed.replaceChildren();
+    const b = overview?.being || { name: "Anima", status: "sleeping" };
+    const bName = b.name || "Anima";
+    const initial = bName.trim().slice(0, 1).toUpperCase();
     const msgs = [...(overview?.messages || []), ...commandReplies.filter((r) => r.being_id === activeBeingId)];
+
     if (!msgs.length) {
-      feed.appendChild(el("p", { class: "muted", text: t("no_messages") }));
+      const empty = el(
+        "div",
+        { class: "chat-empty" },
+        el("div", { class: "empty-orb", text: initial }),
+        el("h2", { text: `${greetingForHour()} — ${bName}` }),
+        el("p", { text: t("no_messages") }),
+        el(
+          "div",
+          { class: "starter-grid" },
+          el("button", { type: "button", class: "starter-chip", text: `◈ ${t("starter_briefing")}`, onclick: () => sendQuickPrompt("/briefing") }),
+          el("button", {
+            type: "button",
+            class: "starter-chip",
+            text: `✦ ${t("starter_critique")}`,
+            onclick: () => sendQuickPrompt(lang === "uk" ? "Ось моя ідея — розбери її критично і скажи прямо, де слабкі місця: " : "Here is an idea — stress-test it honestly and tell me where it's weak: "),
+          }),
+          el("button", { type: "button", class: "starter-chip", text: `◉ ${t("starter_status")}`, onclick: () => sendQuickPrompt("/status") }),
+          el("button", { type: "button", class: "starter-chip", text: `⬡ ${t("starter_mcp")}`, onclick: () => openSettings("mcp") }),
+        ),
+      );
+      feed.appendChild(empty);
       return;
     }
+
     const ttsReady = Boolean(homeState?.tts?.configured);
     for (const m of msgs) {
       const role = m.sender_type === "creator" ? "creator" : (m.sender_type === "system" ? "system" : "being");
-      const who = role === "creator" ? t("creator") : (role === "system" ? t("system") : overview.being.name);
-      const when = m.created_at ? m.created_at.slice(0, 16).replace("T", " ") : "";
+      const who = role === "creator" ? t("creator") : (role === "system" ? t("system") : bName);
+      const when = m.created_at ? String(m.created_at).slice(0, 16).replace("T", " ") : "";
       const meta = el("div", { class: "msg-meta" }, el("strong", { text: who }), el("span", { text: when }));
+
       if (role === "being" && m.id && ttsReady) {
         const playBtn = el("button", {
           type: "button",
@@ -535,11 +858,13 @@
         });
         meta.appendChild(playBtn);
       }
-      const children = [meta, el("div", { text: m.content })];
+
+      const contentNode = role === "being" ? renderMarkdown(m.content) : el("div", { class: "md-body", text: m.content });
       const atts = Array.isArray(m.attachments) ? m.attachments : [];
       const imgAtts = atts.filter((a) => a && a.kind === "image" && a.filename);
+      let imgBox = null;
       if (imgAtts.length) {
-        const imgBox = el("div", { class: "msg-images" });
+        imgBox = el("div", { class: "msg-images" });
         for (const a of imgAtts) {
           imgBox.appendChild(el("img", {
             class: "msg-img",
@@ -547,10 +872,33 @@
             alt: a.filename,
           }));
         }
-        children.push(imgBox);
       }
-      feed.appendChild(el("div", { class: "msg " + role }, ...children));
+
+      let bubble;
+      if (role === "being") {
+        bubble = el(
+          "div",
+          { class: "msg being" },
+          el("div", { class: "msg-avatar", text: initial }),
+          el("div", { class: "msg-content-col" }, meta, contentNode, imgBox),
+        );
+      } else {
+        bubble = el("div", { class: "msg " + role }, meta, contentNode, imgBox);
+      }
+      feed.appendChild(el("div", { class: "msg-row " + role }, bubble));
     }
+
+    if (b.status === "awake" || b.status === "dreaming") {
+      feed.appendChild(
+        el(
+          "div",
+          { class: "thinking-pill" },
+          el("div", { class: "thinking-dots" }, el("span"), el("span"), el("span")),
+          el("span", { text: `${bName}: ${t("waking_now")}` }),
+        ),
+      );
+    }
+
     feed.scrollTop = feed.scrollHeight;
   }
 
@@ -602,13 +950,13 @@
         "div",
         { class: "card" },
         el("h3", { text: n.title }),
-        el("p", { class: "muted", text: n.updated_at.slice(0, 16).replace("T", " ") }),
-        el("p", { class: "card-text", text: n.content }),
+        el("p", { class: "muted", text: String(n.updated_at || "").slice(0, 16).replace("T", " ") }),
+        renderMarkdown(n.content),
       );
       if (n.versions?.length) {
         const det = el("details", {}, el("summary", { text: `${t("versions")} (${n.versions.length})` }));
         for (const v of n.versions) {
-          det.appendChild(el("pre", { class: "code-view", text: `[${v.saved_at.slice(0, 16)}]\n${v.content}` }));
+          det.appendChild(el("pre", { class: "code-view", text: `[${String(v.saved_at || "").slice(0, 16)}]\n${v.content}` }));
         }
         card.appendChild(det);
       }
@@ -629,12 +977,7 @@
         const pct = Math.round((p.confidence || 0) * 100);
         const body = `${p.stance}\n\n${p.reasoning}${p.counterargument ? `\n\nCounterargument: ${p.counterargument}` : ""}`;
         panel.appendChild(
-          el(
-            "div",
-            { class: "card" },
-            el("h3", { text: `${p.topic} (${pct}%)` }),
-            el("p", { class: "card-text", text: body }),
-          ),
+          el("div", { class: "card" }, el("h3", { text: `${p.topic} (${pct}%)` }), el("p", { class: "card-text", text: body })),
         );
       }
     }
@@ -652,9 +995,10 @@
               "div",
               {},
               el("strong", { text: mm.subject }),
+              " ",
               el("span", { class: "badge", text: `${pct}%` }),
               el("span", { class: "badge", text: `${mm.evidence_count || 1}x` }),
-              el("span", { class: "muted", text: (mm.updated_at || "").slice(0, 16).replace("T", " ") }),
+              el("span", { class: "muted", text: String(mm.updated_at || "").slice(0, 16).replace("T", " ") }),
             ),
             el("p", { class: "card-text", text: mm.summary }),
             mm.caveat ? el("p", { class: "muted", text: `Open check: ${mm.caveat}` }) : null,
@@ -679,7 +1023,7 @@
               el("span", { class: "badge", text: m.kind }),
               el("span", { class: "badge", text: `★ ${m.importance}` }),
               m.superseded_by ? el("span", { class: "badge", text: `superseded → #${m.superseded_by}` }) : null,
-              el("span", { class: "muted", text: m.created_at.slice(0, 16).replace("T", " ") }),
+              el("span", { class: "muted", text: String(m.created_at || "").slice(0, 16).replace("T", " ") }),
             ),
             el("p", { class: "card-text", text: m.content }),
           ),
@@ -704,9 +1048,10 @@
           "div",
           {},
           el("strong", { text: `#${ep.id} · ${ep.trigger}` }),
+          " ",
           el("span", { class: "badge", text: ep.status }),
           el("span", { class: "badge", text: ep.model }),
-          el("span", { class: "muted", text: ep.started_at.slice(0, 16).replace("T", " ") }),
+          el("span", { class: "muted", text: String(ep.started_at || "").slice(0, 16).replace("T", " ") }),
         ),
         el("p", { class: "card-text", text: ep.summary || "(in progress)" }),
       );
@@ -754,12 +1099,7 @@
         },
       });
       panel.appendChild(
-        el(
-          "div",
-          { class: "card" },
-          el("div", { class: "section-row" }, el("strong", { text: `${f.path} (${f.size} B)` }), btn),
-          pre,
-        ),
+        el("div", { class: "card" }, el("div", { class: "section-row" }, el("strong", { text: `${f.path} (${f.size} B)` }), btn), pre),
       );
     }
   }
@@ -800,7 +1140,7 @@
       if (a.recent_events?.length) {
         const det = el("details", {}, el("summary", { text: `Recent activity (${a.recent_events.length})` }));
         for (const ev of a.recent_events) {
-          det.appendChild(el("pre", { class: "code-view", text: `[${ev.created_at.slice(0, 16)} · ${ev.by}] ${ev.summary}` }));
+          det.appendChild(el("pre", { class: "code-view", text: `[${String(ev.created_at || "").slice(0, 16)} · ${ev.by}] ${ev.summary}` }));
         }
         card.appendChild(det);
       }
@@ -820,6 +1160,9 @@
     renderAnimals();
     renderRoom();
     renderApprovalBanner();
+    if ($("settings-dialog")?.open) {
+      renderSettingsDynamicLists();
+    }
   }
 
   function formatApprovalPayload(item) {
@@ -831,6 +1174,16 @@
       const subj = String(p.subject || "(no subject)");
       const body = String(p.body || "");
       return `From: ${sender} | To: ${to} | Subject: ${subj}\n${body}`;
+    }
+    if (item.action_type === "register_mcp") {
+      const tgt = p.transport === "http" ? String(p.url || "") : `${p.command || ""} ${(p.args || []).join(" ")}`.trim();
+      const envs = (p.env_keys || []).join(", ") || "(none)";
+      const priv = p.allow_private ? " | allow_private=true" : "";
+      const headers = Object.entries(p.headers || {}).map(([name, key]) => `${name}<-$${key}`).join(", ");
+      return `MCP: ${p.name || "?"} (${p.transport || "stdio"}${priv})\nTarget: ${tgt}\nEnv keys: ${envs}${headers ? `\nHeaders: ${headers}` : ""}`;
+    }
+    if (item.action_type === "add_connector") {
+      return `Connector (${p.kind || "?"}): ${p.value || ""}`;
     }
     try {
       return "Payload: " + JSON.stringify(p);
@@ -857,7 +1210,6 @@
       const result = await api(`/api/approvals/${id}/approve`, { method: "POST", body: "{}" });
       showToast("#" + id + " · " + (result.result || result.status));
     } finally {
-      // A failed SMTP attempt is terminal too. Never leave a stale Approve button.
       await loadState();
     }
   }
@@ -908,6 +1260,24 @@
     banner.hidden = false;
   }
 
+  async function requestBriefing(id) {
+    if (!id || id !== requestedBeingId || id !== activeBeingId) return;
+    const r = await api("/api/briefing", { method: "POST", body: JSON.stringify({ being_id: id, async: true }) });
+    showToast(`Briefing queued (${r.day || "today"})`);
+    await loadState();
+  }
+
+  async function checkMonitor(m) {
+    const result = await api(`/api/monitors/${m.id}/check`, { method: "POST", body: "{}" });
+    const state = result.state || {};
+    const skipped = state.skipped || state.last_poll?.skipped;
+    const issue = state.last_error || state.error || state.warnings?.[0] || state.last_poll?.warnings?.[0];
+    const outcome = skipped ? t("check_" + skipped) : state.down ? t("check_down")
+      : issue ? t("check_issue") : t("check_ok");
+    showToast([m.name, outcome, issue].filter(Boolean).join(" · "));
+    await loadState();
+  }
+
   function renderActivity() {
     const panel = $("panel-activity");
     if (!panel) return;
@@ -947,12 +1317,7 @@
           id: "btn-briefing",
           text: t("trigger_briefing"),
           disabled: requestedBeingId !== act.being_id ? "" : null,
-          onclick: (ev) => runButtonAction(ev, async () => {
-            if (act.being_id !== requestedBeingId || act.being_id !== activeBeingId) return;
-            const r = await api("/api/briefing", { method: "POST", body: JSON.stringify({ being_id: act.being_id, async: true }) });
-            showToast(`Briefing queued (${r.day || "today"})`);
-            await loadState();
-          }),
+          onclick: (ev) => runButtonAction(ev, () => requestBriefing(act.being_id)),
         }),
       ),
     );
@@ -984,7 +1349,7 @@
     }
     grid.appendChild(focusCard);
 
-    // 2. Pending Approvals
+    // 2. Pending Approvals & Action Results
     const appCard = el("div", { class: "card" }, el("h3", { text: t("act_approvals") }));
     const apps = act.pending_approvals || [];
     if (!apps.length) {
@@ -1008,9 +1373,7 @@
               type: "button",
               class: "btn small primary",
               text: t("approve"),
-              onclick: (ev) => runButtonAction(ev, async () => {
-                await approveAction(a.id);
-              }),
+              onclick: (ev) => runButtonAction(ev, () => approveAction(a.id)),
             }),
             el("button", {
               type: "button",
@@ -1023,13 +1386,18 @@
         appCard.appendChild(itemEl);
       }
     }
-    const deliveries = act.recent_deliveries ?? (act.recent_approvals || []).filter(
+    // Mail has its own list, in the order in which the deliveries ended.
+    const others = (act.recent_approvals || []).filter(
+      (a) => a.action_type !== "send_email" && ["executed", "failed"].includes(a.status) && a.result,
+    );
+    const mailed = act.recent_deliveries ?? (act.recent_approvals || []).filter(
       (a) => a.action_type === "send_email" && ["sending", "executed", "failed", "delivery_unknown"].includes(a.status),
     );
+    const deliveries = [...mailed, ...others.slice(0, 5)];
     if (deliveries.length) {
       appCard.appendChild(el("h4", { class: "subhead", text: t("act_email_results") }));
       for (const a of deliveries) {
-        appCard.appendChild(el("p", { class: "act-item", text: "#" + a.id + " · " + a.status + " · " + a.result }));
+        appCard.appendChild(el("p", { class: "act-item muted", text: `#${a.id} [${a.action_type}] · ${a.status} · ${a.result}` }));
       }
     }
     grid.appendChild(appCard);
@@ -1068,8 +1436,8 @@
     const monCard = el("div", { class: "card" }, el("h3", { text: t("act_monitors") }));
     const mons = act.monitors || [];
     const mail = act.email_triage;
-    if (mail && (mail.enabled || mons.some(m => m.kind === "email_triage"))) {
-      const owner = act.beings?.find(b => b.id === mail.owner);
+    if (mail && ((mail.enabled && mail.configured) || mons.some((m) => m.kind === "email_triage"))) {
+      const owner = act.beings?.find((b) => b.id === mail.owner);
       const recipient = owner ? owner.name + " (" + owner.id + ")" : mail.owner;
       const route = !mail.enabled ? t("check_triage_disabled") : !mail.configured ? t("check_disabled")
         : t("triage_route") + " · " + recipient;
@@ -1091,10 +1459,8 @@
               "data-triage-id": m.id,
               "data-enabled": !!m.enabled,
               text: t(m.enabled ? "triage_off" : "triage_on") + " " + act.being_id,
-              onclick: ev => runButtonAction(ev, async () => {
-                await api('/api/monitors/' + m.id + '/toggle', {
-                  method: "POST", body: JSON.stringify({ enabled: !m.enabled }),
-                });
+              onclick: (ev) => runButtonAction(ev, async () => {
+                await api(`/api/monitors/${m.id}/toggle`, { method: "POST", body: JSON.stringify({ enabled: !m.enabled }) });
                 await loadState();
               }),
             }) : null,
@@ -1103,16 +1469,7 @@
               class: "btn small ghost",
               "data-check-id": m.id,
               text: t("check_now"),
-              onclick: (ev) => runButtonAction(ev, async () => {
-                const result = await api('/api/monitors/' + m.id + '/check', { method: "POST", body: "{}" });
-                const state = result.state || {};
-                const skipped = state.skipped || state.last_poll?.skipped;
-                const issue = state.last_error || state.error || state.warnings?.[0] || state.last_poll?.warnings?.[0];
-                const outcome = skipped ? t("check_" + skipped) : state.down ? t("check_down")
-                  : issue ? t("check_issue") : t("check_ok");
-                showToast([m.name, outcome, issue].filter(Boolean).join(" · "));
-                await loadState();
-              }),
+              onclick: (ev) => runButtonAction(ev, () => checkMonitor(m)),
             }),
           ),
         );
@@ -1136,7 +1493,7 @@
     }
     grid.appendChild(monCard);
 
-    // 5. Skills & Federation Peers
+    // 5. Skills, MCP Servers & Federation Peers
     const skCard = el("div", { class: "card" }, el("h3", { text: t("act_skills") }));
     const skills = act.skills || [];
     if (!skills.length) {
@@ -1148,11 +1505,15 @@
     }
     skCard.appendChild(el("h4", { class: "subhead", text: t("act_peers") }));
     const peers = act.peers || [];
-    if (!peers.length) {
+    const mcps = act.mcp_servers || [];
+    if (!peers.length && !mcps.length) {
       skCard.appendChild(el("p", { class: "muted", text: t("act_none") }));
     } else {
       for (const p of peers) {
-        skCard.appendChild(el("div", { class: "act-item" }, el("strong", { text: p.name }), el("span", { class: "muted", text: ` · ${p.url}` })));
+        skCard.appendChild(el("div", { class: "act-item" }, el("strong", { text: `⇄ ${p.name}` }), el("span", { class: "muted", text: p.url })));
+      }
+      for (const s of mcps) {
+        skCard.appendChild(el("div", { class: "act-item" }, el("strong", { text: `⬡ MCP: ${s.name}` }), el("span", { class: "muted", text: `${s.transport} · ${(s.tools_cache || []).length} tools` })));
       }
     }
     grid.appendChild(skCard);
@@ -1195,7 +1556,8 @@
   function updateResidentControls() {
     const blocked = !overview || activeBeingId !== requestedBeingId;
     for (const id of ["chat-input", "btn-send", "btn-attach-image", "open-model-modal",
-      "btn-wake", "btn-dream", "btn-lora", "btn-train-lora", "btn-briefing"]) {
+      "btn-slash-trigger", "btn-wake", "btn-quick-briefing", "btn-dream", "btn-lora", "btn-train-lora",
+      "btn-briefing", "btn-add-monitor"]) {
       const control = $(id);
       if (control) control.disabled = blocked;
     }
@@ -1228,6 +1590,8 @@
         input.value = draft?.text || "";
         pendingImages = draft?.images || [];
         renderAttachPreview();
+        autoSizeTextarea(input);
+        updateSlashMenu();
       }
       activeBeingId = id;
       overview = next;
@@ -1242,6 +1606,7 @@
     }
   }
 
+  /* ---- Model Switcher ---- */
   function currentRoleModel() {
     const b = overview?.being;
     if (activeModelRole === "background") return b?.background_model || "";
@@ -1384,6 +1749,290 @@
     }
   }
 
+  /* ---- Split-Pane Settings & Dynamic Resource Lists ---- */
+  function setSettingsSection(sec) {
+    activeSettingsSection = sec || "general";
+    document.querySelectorAll("#settings-nav .settings-nav-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.section === activeSettingsSection);
+    });
+    document.querySelectorAll(".settings-pane").forEach((pane) => {
+      pane.classList.toggle("active", pane.dataset.pane === activeSettingsSection);
+    });
+  }
+
+  function setStatusTag(id, ok, okText, offText) {
+    const node = $(id);
+    if (!node) return;
+    node.textContent = ok ? okText : offText;
+    node.classList.toggle("ok", Boolean(ok));
+  }
+
+  function renderSettingsDynamicLists(hs = homeState) {
+    const mcps = hs?.mcp_servers || [];
+    const peers = hs?.peers || [];
+    const mons = activityData?.monitors || [];
+    if ($("snav-mcp-count")) $("snav-mcp-count").textContent = String(mcps.length);
+    if ($("snav-peers-count")) $("snav-peers-count").textContent = String(peers.length);
+
+    setStatusTag("badge-connectors", hs?.connectors_enabled, "Enabled", "Off");
+    setStatusTag("badge-email", hs?.connectors?.email_configured, "Configured", t("check_disabled"));
+    setStatusTag("badge-github", hs?.github_configured, "Token set", "Public keyless");
+    setStatusTag("badge-federation", hs?.federation_enabled && hs?.federation_token_configured, "Active", hs?.federation_enabled ? "Needs token" : "Off");
+
+    // MCP list
+    const mcpBox = $("settings-mcp-list");
+    if (mcpBox) {
+      mcpBox.replaceChildren();
+      if (!mcps.length) {
+        mcpBox.appendChild(el("p", { class: "muted", text: t("act_none") }));
+      } else {
+        for (const s of mcps) {
+          const target = s.transport === "http" ? s.url : `${s.command} ${(s.args || []).join(" ")}`.trim();
+          const toolCount = (s.tools_cache || []).length;
+          const errStr = s.last_error ? ` · ⚠ ${s.last_error.slice(0, 70)}` : "";
+          mcpBox.appendChild(
+            el(
+              "div",
+              { class: "resource-row" },
+              el(
+                "div",
+                { class: "resource-meta" },
+                el("strong", { text: `${s.name} (${s.transport} · ${toolCount} tools)` }),
+                el("span", { text: target + errStr }),
+              ),
+              el(
+                "div",
+                { class: "row" },
+                el("button", {
+                  type: "button",
+                  class: "btn small ghost",
+                  text: "Sync",
+                  onclick: (ev) => runButtonAction(ev, async () => {
+                    const r = await api(`/api/mcp/${encodeURIComponent(s.id)}/sync`, { method: "POST", body: "{}" });
+                    showToast(`${s.name}: ${r.tools_count || 0} tools`);
+                    await loadState();
+                  }),
+                }),
+                el("button", {
+                  type: "button",
+                  class: "btn small ghost",
+                  text: s.enabled ? "Disable" : "Enable",
+                  onclick: (ev) => runButtonAction(ev, async () => {
+                    await api(`/api/mcp/${encodeURIComponent(s.id)}/toggle`, { method: "POST", body: JSON.stringify({ enabled: !s.enabled }) });
+                    await loadState();
+                  }),
+                }),
+                el("button", {
+                  type: "button",
+                  class: "btn small danger",
+                  text: "×",
+                  onclick: (ev) => runButtonAction(ev, async () => {
+                    await api(`/api/mcp/${encodeURIComponent(s.id)}/delete`, { method: "POST", body: "{}" });
+                    showToast(`Removed MCP '${s.name}'`);
+                    await loadState();
+                  }),
+                }),
+              ),
+            ),
+          );
+        }
+      }
+    }
+
+    // Peers list
+    const peersBox = $("settings-peers-list");
+    if (peersBox) {
+      peersBox.replaceChildren();
+      if (!peers.length) {
+        peersBox.appendChild(el("p", { class: "muted", text: t("act_none") }));
+      } else {
+        for (const p of peers) {
+          peersBox.appendChild(
+            el(
+              "div",
+              { class: "resource-row" },
+              el("div", { class: "resource-meta" }, el("strong", { text: p.name }), el("span", { text: p.url })),
+              el(
+                "div",
+                { class: "row" },
+                el("button", {
+                  type: "button",
+                  class: "btn small ghost",
+                  text: "Ping",
+                  onclick: (ev) => runButtonAction(ev, async () => {
+                    const r = await api(`/api/peers/${encodeURIComponent(p.name)}/ping`, { method: "POST", body: "{}" });
+                    showToast(`Peer '${p.name}' online (${r.remote?.instance || "ok"})`);
+                  }),
+                }),
+                el("button", {
+                  type: "button",
+                  class: "btn small danger",
+                  text: "×",
+                  onclick: (ev) => runButtonAction(ev, async () => {
+                    await api(`/api/peers/${encodeURIComponent(p.name)}/delete`, { method: "POST", body: "{}" });
+                    showToast(`Removed peer '${p.name}'`);
+                    await loadState();
+                  }),
+                }),
+              ),
+            ),
+          );
+        }
+      }
+    }
+
+    // Monitors list
+    const monsBox = $("settings-monitors-list");
+    if (monsBox) {
+      monsBox.replaceChildren();
+      if (!mons.length) {
+        monsBox.appendChild(el("p", { class: "muted", text: t("act_none") }));
+      } else {
+        for (const m of mons) {
+          monsBox.appendChild(
+            el(
+              "div",
+              { class: "resource-row" },
+              el(
+                "div",
+                { class: "resource-meta" },
+                el("strong", { text: `${m.name} [${m.kind}]` }),
+                el("span", { text: `every ${m.interval_minutes}m · ${m.enabled ? "on" : "off"}` }),
+              ),
+              el(
+                "div",
+                { class: "row" },
+                el("button", {
+                  type: "button",
+                  class: "btn small ghost",
+                  text: t("check_now"),
+                  onclick: (ev) => runButtonAction(ev, () => checkMonitor(m)),
+                }),
+                el("button", {
+                  type: "button",
+                  class: "btn small ghost",
+                  text: m.enabled ? "Off" : "On",
+                  onclick: (ev) => runButtonAction(ev, async () => {
+                    await api(`/api/monitors/${m.id}/toggle`, { method: "POST", body: JSON.stringify({ enabled: !m.enabled }) });
+                    await loadState();
+                  }),
+                }),
+                el("button", {
+                  type: "button",
+                  class: "btn small danger",
+                  text: "×",
+                  onclick: (ev) => runButtonAction(ev, async () => {
+                    await api(`/api/monitors/${m.id}/delete`, { method: "POST", body: "{}" });
+                    showToast(`Removed monitor '${m.name}'`);
+                    await loadState();
+                  }),
+                }),
+              ),
+            ),
+          );
+        }
+      }
+    }
+  }
+
+  let settingsShown = {};
+  async function openSettings(section = "general") {
+    // The CLI may have changed settings since this tab last looked.
+    const hs = (await api("/api/state").catch(() => homeState)) || {};
+    if ($("settings-dialog").open) return;  // clicked twice on a slow line
+    for (const secret of document.querySelectorAll("#settings-form input[type=password]")) secret.value = "";
+    $("set-web-enabled").checked = Boolean(hs.web_enabled ?? true);
+    $("set-server-mode").checked = Boolean(hs.server_mode ?? true);
+    $("set-cu-mode").value = hs.computer_use_mode || "ask";
+    $("set-embedding-model").value = hs.embedding_model || "";
+    $("set-lora-base").value = hs.lora_base_model || "";
+    $("set-lora-auto").checked = Boolean(hs.lora_auto_monthly);
+    $("set-tts-mode").value = hs.tts?.voice_mode || "auto";
+    if ($("set-tts-rate")) $("set-tts-rate").value = String(hs.tts?.speaking_rate ?? 1.0);
+    const tts = hs.tts;
+    $("tts-status-line").textContent = tts?.configured
+      ? `Chirp 3 HD: ${tts.keys_count} key(s) · ${Number(tts.total_remaining_chars).toLocaleString()} free chars left this month (voice: ${tts.voice_default}, rate: ${Number(tts.speaking_rate ?? 1.0).toFixed(2)}x)`
+      : "Chirp 3 HD: no GOOGLE_TTS_API_KEY configured yet";
+    $("set-tg-chat").value = hs.telegram_chat_id || "";
+    if ($("set-life-partner")) $("set-life-partner").checked = Boolean(hs.life_partner_mode ?? true);
+    if ($("set-briefing-enabled")) $("set-briefing-enabled").checked = Boolean(hs.morning_briefing_enabled ?? true);
+    if ($("set-briefing-time")) $("set-briefing-time").value = hs.morning_briefing_time || "08:30";
+    if ($("set-life-checkin")) $("set-life-checkin").checked = Boolean(hs.life_checkin_enabled ?? true);
+    if ($("set-user-timezone")) $("set-user-timezone").value = hs.user_timezone || "";
+    if ($("set-quiet-start")) $("set-quiet-start").value = String(hs.quiet_hours_start ?? 23);
+    if ($("set-quiet-end")) $("set-quiet-end").value = String(hs.quiet_hours_end ?? 8);
+    if ($("set-connectors-enabled")) $("set-connectors-enabled").checked = Boolean(hs.connectors_enabled ?? true);
+    if ($("set-cal-urls")) $("set-cal-urls").value = (hs.calendar_ics_urls || []).join("\n");
+    if ($("set-cal-paths")) $("set-cal-paths").value = (hs.calendar_ics_paths || []).join(", ");
+    if ($("set-cal-cli")) $("set-cal-cli").value = hs.calendar_cli_cmd || "";
+    if ($("set-email-channel")) $("set-email-channel").checked = Boolean(hs.email_channel_enabled ?? true);
+    if ($("set-email-triage")) $("set-email-triage").checked = Boolean(hs.email_triage_enabled ?? true);
+    if ($("set-email-address")) $("set-email-address").value = hs.email_address || "";
+    if ($("set-email-senders")) $("set-email-senders").value = (hs.email_allowed_senders || []).join(", ");
+    if ($("set-email-imap")) $("set-email-imap").value = hs.email_imap_host || "";
+    if ($("set-email-smtp")) $("set-email-smtp").value = hs.email_smtp_host || "";
+    if ($("set-email-maildir")) $("set-email-maildir").value = hs.email_maildir_path || "";
+    if ($("set-federation-enabled")) $("set-federation-enabled").checked = Boolean(hs.federation_enabled ?? true);
+    if ($("set-fed-instance")) $("set-fed-instance").value = hs.federation_instance_name || "";
+    if ($("set-fed-host")) $("set-fed-host").value = hs.federation_listen_host || "127.0.0.1";
+    if ($("set-fed-port")) $("set-fed-port").value = String(hs.federation_listen_port ?? 8427);
+    if ($("set-splash-url")) $("set-splash-url").value = hs.provider_urls?.splash || "";
+    if ($("set-unsloth-url")) $("set-unsloth-url").value = hs.provider_urls?.unsloth || "";
+    if ($("set-theme-select")) $("set-theme-select").value = themePref;
+    settingsShown = readSettingsForm();
+    renderSettingsDynamicLists(hs);
+    setSettingsSection(section);
+    $("settings-dialog").showModal();
+  }
+
+  /* ---- Slash Command Autocomplete & Auto-Growing Composer ---- */
+  function autoSizeTextarea(ta) {
+    if (!ta) return;
+    ta.style.height = "auto";
+    ta.style.height = Math.min(200, Math.max(36, ta.scrollHeight)) + "px";
+  }
+
+  function updateSlashMenu() {
+    const menu = $("slash-menu");
+    const input = $("chat-input");
+    if (!menu || !input) return;
+    const val = input.value;
+    if (!val.startsWith("/") || val.includes("\n")) {
+      menu.hidden = true;
+      return;
+    }
+    const q = val.toLowerCase();
+    const matches = SLASH_COMMANDS.filter((c) => c.cmd.toLowerCase().startsWith(q) || q === "/");
+    if (!matches.length) {
+      menu.hidden = true;
+      return;
+    }
+    menu.replaceChildren();
+    for (const item of matches) {
+      menu.appendChild(
+        el(
+          "button",
+          {
+            type: "button",
+            class: "slash-item",
+            onclick: () => {
+              input.value = item.cmd;
+              menu.hidden = true;
+              input.focus();
+              if (!item.cmd.endsWith(" ")) {
+                $("chat-form").requestSubmit();
+              }
+            },
+          },
+          el("strong", { text: item.cmd.trim() }),
+          el("span", { text: item.desc }),
+        ),
+      );
+    }
+    menu.hidden = false;
+  }
+
+  /* ---- SSE Live Event Bus (Debounced) ---- */
   function connectEvents() {
     const es = new EventSource("/api/events");
     $("live-status").textContent = t("connected");
@@ -1421,24 +2070,44 @@
     // A sender may exit after claiming the letter with no further DB write.
     setInterval(() => {
       if (!document.hidden && (es.readyState !== EventSource.OPEN ||
-          activityData?.recent_deliveries?.some(item => item.status === "sending"))) scheduleRefresh();
+          activityData?.recent_deliveries?.some((item) => item.status === "sending"))) scheduleRefresh();
     }, 5000);
-    ["episode_started", "being_thought", "tool_used", "message_to_creator", "message_from_creator", "episode_done", "episode_failed", "model_changed", "model_failover", "dream_done", "being_created", "animal_updated", "settings_updated", "home_status", "computer_use_requested", "computer_use_updated", "life_signal", "approval_requested", "approval_sending", "approval_decided", "subagent_updated", "peer_message_received"]
-      .forEach((evt) => {
-        es.addEventListener(evt, (e) => {
-          try {
-            const payload = JSON.parse(e.data);
-            if (evt === "episode_started") $("live-status").textContent = t("waking_now");
-            else if (evt === "tool_used") $("live-status").textContent = `${t("tool_call")}: ${payload.data.tool}`;
-            else if (evt === "episode_done") $("live-status").textContent = t("connected");
-            else if (evt === "episode_failed") $("live-status").textContent = payload.data.error || "Error";
-          } catch (_) {}
-          scheduleRefresh();
-        });
+    [
+      "episode_started", "being_thought", "tool_used", "message_to_creator", "message_from_creator",
+      "episode_done", "episode_failed", "model_changed", "model_failover", "dream_done", "being_created",
+      "animal_updated", "settings_updated", "home_status", "computer_use_requested", "computer_use_updated",
+      "life_signal", "approval_requested", "approval_sending", "approval_decided", "subagent_updated", "peer_message_received",
+    ].forEach((evt) => {
+      es.addEventListener(evt, (e) => {
+        try {
+          const payload = JSON.parse(e.data);
+          if (evt === "episode_started") $("live-status").textContent = t("waking_now");
+          else if (evt === "tool_used") $("live-status").textContent = `${t("tool_call")}: ${payload.data.tool}`;
+          else if (evt === "episode_done") $("live-status").textContent = t("connected");
+          else if (evt === "episode_failed") $("live-status").textContent = payload.data.error || "Error";
+        } catch (_) {}
+        scheduleRefresh();
       });
+    });
   }
 
-  // Event listeners
+  /* ---- Event Listeners ---- */
+  applyTheme(themePref);
+
+  $("btn-theme")?.addEventListener("click", () => {
+    const next = themePref === "auto" ? "dark" : (themePref === "dark" ? "light" : "auto");
+    applyTheme(next);
+  });
+  $("set-theme-select")?.addEventListener("change", (e) => applyTheme(e.target.value));
+  $("btn-toggle-sidebar")?.addEventListener("click", () => $("sidebar")?.classList.toggle("open"));
+
+  document.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+      e.preventDefault();
+      openSettings("general");
+    }
+  });
+
   document.querySelectorAll(".lang-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
       lang = btn.dataset.lang;
@@ -1459,6 +2128,13 @@
   });
 
   $("btn-attach-image").addEventListener("click", () => $("chat-image-input").click());
+  $("btn-slash-trigger")?.addEventListener("click", () => {
+    const input = $("chat-input");
+    if (!input.value.startsWith("/")) input.value = "/";
+    input.focus();
+    updateSlashMenu();
+  });
+
   $("chat-image-input").addEventListener("change", (e) => {
     const images = pendingImages;
     const files = Array.from(e.target.files || []);
@@ -1484,6 +2160,23 @@
     updateResidentControls();
   });
 
+  $("chat-input").addEventListener("input", (e) => {
+    autoSizeTextarea(e.target);
+    updateSlashMenu();
+  });
+
+  $("chat-input").addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && $("slash-menu") && !$("slash-menu").hidden) {
+      $("slash-menu").hidden = true;
+      return;
+    }
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      if ($("slash-menu")) $("slash-menu").hidden = true;
+      $("chat-form").requestSubmit();
+    }
+  });
+
   $("chat-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const recipient = overview?.being?.id;
@@ -1494,6 +2187,7 @@
     if (sending.has(recipient) || pendingImages.some(img => !img.data_b64)) return;
     const imgs = pendingImages.map((im) => ({ mime_type: im.mime_type, data_b64: im.data_b64 }));
     const typing = document.activeElement === input;
+    if ($("slash-menu")) $("slash-menu").hidden = true;
     sending.add(recipient);
     updateResidentControls();
     try {
@@ -1503,6 +2197,7 @@
       });
       if (recipient === activeBeingId) {
         input.value = "";
+        autoSizeTextarea(input);
         pendingImages = [];
         renderAttachPreview();
       } else {
@@ -1523,13 +2218,6 @@
       sending.delete(recipient);
       updateResidentControls();
       if (typing && document.activeElement === document.body && !input.disabled) input.focus();
-    }
-  });
-
-  $("chat-input").addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      $("chat-form").requestSubmit();
     }
   });
 
@@ -1596,46 +2284,96 @@
     if (spec || activeModelRole !== "primary") applyModel(spec || "off");
   });
 
-  let settingsShown = null;
-  $("btn-settings").addEventListener("click", async () => {
-    // The CLI may have changed settings since this tab last looked.
-    showSettings(await api("/api/state").catch(() => homeState));
-  });
-  function showSettings(homeState) {  // the fresh answer, not the state the rest of the page was drawn from
-    if ($("settings-dialog").open) return;  // clicked twice on a slow line
-    settingsShown = homeState;
-    for (const secret of document.querySelectorAll("#settings-form input[type=password]")) secret.value = "";
-    $("set-web-enabled").checked = Boolean(homeState?.web_enabled);
-    $("set-server-mode").checked = Boolean(homeState?.server_mode);
-    $("set-cu-mode").value = homeState?.computer_use_mode || "ask";
-    $("set-embedding-model").value = homeState?.embedding_model || "";
-    $("set-lora-base").value = homeState?.lora_base_model || "";
-    $("set-lora-auto").checked = Boolean(homeState?.lora_auto_monthly);
-    $("set-tts-mode").value = homeState?.tts?.voice_mode || "auto";
-    if ($("set-tts-rate")) $("set-tts-rate").value = String(homeState?.tts?.speaking_rate ?? 1.0);
-    const tts = homeState?.tts;
-    $("tts-status-line").textContent = tts?.configured
-      ? `Chirp 3 HD: ${tts.keys_count} key(s) · ${Number(tts.total_remaining_chars).toLocaleString()} free chars left this month (voice: ${tts.voice_default}, rate: ${Number(tts.speaking_rate ?? 1.0).toFixed(2)}x)`
-      : "Chirp 3 HD: no GOOGLE_TTS_API_KEY configured yet";
-    $("set-tg-chat").value = homeState?.telegram_chat_id || "";
-    if ($("set-life-partner")) $("set-life-partner").checked = Boolean(homeState?.life_partner_mode ?? true);
-    if ($("set-briefing-enabled")) $("set-briefing-enabled").checked = Boolean(homeState?.morning_briefing_enabled);
-    if ($("set-briefing-time")) $("set-briefing-time").value = homeState?.morning_briefing_time || "08:30";
-    if ($("set-life-checkin")) $("set-life-checkin").checked = Boolean(homeState?.life_checkin_enabled);
-    if ($("set-connectors-enabled")) $("set-connectors-enabled").checked = Boolean(homeState?.connectors_enabled);
-    if ($("set-federation-enabled")) $("set-federation-enabled").checked = Boolean(homeState?.federation_enabled);
-    if ($("set-splash-url")) $("set-splash-url").value = homeState?.provider_urls?.splash || "";
-    if ($("set-unsloth-url")) $("set-unsloth-url").value = homeState?.provider_urls?.unsloth || "";
-    $("settings-dialog").showModal();
-  }
+  /* ---- Settings Navigation & Resource Actions ---- */
+  $("btn-settings").addEventListener("click", () => openSettings("general"));
+  $("btn-open-integrations")?.addEventListener("click", () => openSettings("mcp"));
   $("close-settings-modal").addEventListener("click", () => $("settings-dialog").close());
-  $("settings-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
+  document.querySelectorAll("#settings-nav .settings-nav-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setSettingsSection(btn.dataset.section));
+  });
+
+  $("mcp-transport")?.addEventListener("change", (e) => {
+    const isHttp = e.target.value === "http";
+    if ($("mcp-stdio-fields")) $("mcp-stdio-fields").hidden = isHttp;
+    if ($("mcp-http-fields")) $("mcp-http-fields").hidden = !isHttp;
+  });
+
+  document.querySelectorAll("#mcp-presets [data-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const p = MCP_PRESETS[btn.dataset.preset];
+      if (!p) return;
+      $("mcp-name").value = p.name;
+      $("mcp-transport").value = p.transport;
+      $("mcp-command").value = p.command;
+      $("mcp-args").value = p.args;
+      $("mcp-url").value = p.url;
+      $("mcp-env-keys").value = p.env_keys;
+      $("mcp-allow-private").checked = Boolean(p.allow_private);
+      $("mcp-transport").dispatchEvent(new Event("change"));
+    });
+  });
+
+  $("btn-add-mcp")?.addEventListener("click", (ev) => runButtonAction(ev, async () => {
+    const transport = $("mcp-transport").value;
+    const argsList = $("mcp-args").value.split(",").map((x) => x.trim()).filter(Boolean);
+    const envList = $("mcp-env-keys").value.split(",").map((x) => x.trim()).filter(Boolean);
+    const res = await api("/api/mcp", {
+      method: "POST",
+      body: JSON.stringify({
+        name: $("mcp-name").value.trim(),
+        transport,
+        command: $("mcp-command").value.trim(),
+        args: argsList,
+        url: $("mcp-url").value.trim(),
+        env_keys: envList,
+        allow_private: $("mcp-allow-private").checked,
+        sync: true,
+      }),
+    });
+    const tcnt = res.sync?.tools_count ?? 0;
+    showToast(res.sync?.ok ? `MCP '${res.server.name}' connected (${tcnt} tools)` : `MCP '${res.server.name}' saved (${res.sync?.error || "sync pending"})`);
+    $("mcp-name").value = "";
+    await loadState();
+  }));
+
+  $("btn-add-peer")?.addEventListener("click", (ev) => runButtonAction(ev, async () => {
+    const res = await api("/api/peers", {
+      method: "POST",
+      body: JSON.stringify({ name: $("peer-name").value.trim(), url: $("peer-url").value.trim() }),
+    });
+    showToast(`Peer '${res.peer.name}' added`);
+    $("peer-name").value = "";
+    $("peer-url").value = "";
+    await loadState();
+  }));
+
+  $("btn-add-monitor")?.addEventListener("click", (ev) => runButtonAction(ev, async () => {
+    const kind = $("mon-kind").value;
+    const cfg = kind === "http" ? { url: $("mon-url").value.trim() } : {};
+    const res = await api("/api/monitors", {
+      method: "POST",
+      body: JSON.stringify({
+        being_id: activeBeingId,
+        name: $("mon-name").value.trim(),
+        kind,
+        config: cfg,
+        interval_minutes: Number($("mon-interval").value || 15),
+      }),
+    });
+    showToast(`Monitor '${res.monitor.name}' added`);
+    $("mon-name").value = "";
+    $("mon-url").value = "";
+    await loadState();
+  }));
+
+  function readSettingsForm() {
     const apiKeys = {};
     for (const [id, prov] of [["key-splash", "splash"], ["key-unsloth", "unsloth"], ["key-anthropic", "anthropic"], ["key-gemini", "gemini"], ["key-openrouter", "openrouter"]]) {
       const val = $(id).value.trim();
       if (val) apiKeys[prov] = val;
     }
+    const splitLines = (raw) => String(raw || "").split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
+
     const payload = {
       web_enabled: $("set-web-enabled").checked,
       server_mode: $("set-server-mode").checked,
@@ -1649,35 +2387,66 @@
     };
     const providerUrls = {};
     const splashUrl = $("set-splash-url") ? $("set-splash-url").value.trim() : "";
-    if (splashUrl && splashUrl !== settingsShown?.provider_urls?.splash) providerUrls.splash = splashUrl;
+    if (splashUrl) providerUrls.splash = splashUrl;
     const unslothUrl = $("set-unsloth-url").value.trim();
-    if (unslothUrl && unslothUrl !== settingsShown?.provider_urls?.unsloth) providerUrls.unsloth = unslothUrl;
+    if (unslothUrl) providerUrls.unsloth = unslothUrl;
     if (Object.keys(providerUrls).length) payload.provider_urls = providerUrls;
+
     const tav = $("set-tavily").value.trim();
     if (tav) payload.tavily_api_key = tav;
     const groq = $("set-groq") ? $("set-groq").value.trim() : "";
     if (groq) payload.groq_api_key = groq;
+    const gh = $("set-github-token") ? $("set-github-token").value.trim() : "";
+    if (gh) payload.github_token = gh;
     const tsKey = $("set-typesafe").value.trim();
     if (tsKey) payload.typesafe_api_key = tsKey;
     const tgToken = $("set-tg-token").value.trim();
     if (tgToken) payload.telegram_bot_token = tgToken;
     const tgChat = $("set-tg-chat").value.trim();
     if (tgChat) payload.telegram_chat_id = tgChat;
+
     if ($("set-life-partner")) payload.life_partner_mode = $("set-life-partner").checked;
     if ($("set-briefing-enabled")) payload.morning_briefing_enabled = $("set-briefing-enabled").checked;
     if ($("set-briefing-time") && $("set-briefing-time").value.trim()) payload.morning_briefing_time = $("set-briefing-time").value.trim();
     if ($("set-life-checkin")) payload.life_checkin_enabled = $("set-life-checkin").checked;
-    if ($("set-connectors-enabled")) payload.connectors_enabled = $("set-connectors-enabled").checked;
-    if ($("set-federation-enabled")) payload.federation_enabled = $("set-federation-enabled").checked;
+    if ($("set-user-timezone")) payload.user_timezone = $("set-user-timezone").value.trim();
+    if ($("set-quiet-start")?.value) payload.quiet_hours_start = Number($("set-quiet-start").value);
+    if ($("set-quiet-end")?.value) payload.quiet_hours_end = Number($("set-quiet-end").value);
 
+    if ($("set-connectors-enabled")) payload.connectors_enabled = $("set-connectors-enabled").checked;
+    if ($("set-cal-urls")) payload.calendar_ics_urls = splitLines($("set-cal-urls").value);
+    if ($("set-cal-paths")) payload.calendar_ics_paths = splitLines($("set-cal-paths").value);
+    if ($("set-cal-cli")) payload.calendar_cli_cmd = $("set-cal-cli").value.trim();
+
+    if ($("set-email-channel")) payload.email_channel_enabled = $("set-email-channel").checked;
+    if ($("set-email-triage")) payload.email_triage_enabled = $("set-email-triage").checked;
+    if ($("set-email-address")) payload.email_address = $("set-email-address").value.trim();
+    if ($("set-email-senders")) payload.email_allowed_senders = splitLines($("set-email-senders").value);
+    if ($("set-email-imap")) payload.email_imap_host = $("set-email-imap").value.trim();
+    if ($("set-email-smtp")) payload.email_smtp_host = $("set-email-smtp").value.trim();
+    if ($("set-email-maildir")) payload.email_maildir_path = $("set-email-maildir").value.trim();
+
+    if ($("set-federation-enabled")) payload.federation_enabled = $("set-federation-enabled").checked;
+    if ($("set-fed-instance")) payload.federation_instance_name = $("set-fed-instance").value.trim();
+    if ($("set-fed-token") && $("set-fed-token").value.trim()) payload.federation_token = $("set-fed-token").value.trim();
+    if ($("set-fed-host") && $("set-fed-host").value.trim()) payload.federation_listen_host = $("set-fed-host").value.trim();
+    if ($("set-fed-port")) payload.federation_listen_port = Number($("set-fed-port").value || 8427);
+    return payload;
+  }
+
+  // The browser cannot point at a wrong value in a section that is not shown.
+  $("settings-form").addEventListener("invalid", (e) => {
+    const pane = e.target.closest(".settings-pane");
+    if (pane && !document.querySelector(".settings-pane.active :invalid")) setSettingsSection(pane.dataset.pane);
+  }, true);
+
+  $("settings-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
     // Post only what was changed here: the CLI may have changed the rest while the dialog was open.
-    const shown = {
-      ...settingsShown,
-      telegram_chat_id: String(settingsShown?.telegram_chat_id),  // a number after a hand edit
-      tts_voice_mode: settingsShown?.tts?.voice_mode,
-      tts_speaking_rate: settingsShown?.tts?.speaking_rate,
-    };
-    for (const key of Object.keys(payload)) if (payload[key] === shown[key]) delete payload[key];
+    const payload = readSettingsForm();
+    for (const key of Object.keys(payload)) {
+      if (JSON.stringify(payload[key]) === JSON.stringify(settingsShown[key])) delete payload[key];
+    }
     try {
       await api("/api/settings", { method: "POST", body: JSON.stringify(payload) });
       $("settings-dialog").close();
@@ -1688,6 +2457,7 @@
     }
   });
 
+  /* ---- Sidebar & Topbar Actions ---- */
   $("btn-pause").addEventListener("click", async () => {
     await api("/api/pause", { method: "POST", body: JSON.stringify({ paused: !homeState?.paused }) });
     await loadState();
@@ -1697,6 +2467,8 @@
     await api("/api/wake", { method: "POST", body: JSON.stringify({ being_id: activeBeingId }) });
     showToast(t("waking_now"));
   });
+
+  $("btn-quick-briefing")?.addEventListener("click", (ev) => runButtonAction(ev, () => requestBriefing(activeBeingId)));
 
   $("btn-dream").addEventListener("click", async () => {
     try {
@@ -1748,7 +2520,6 @@
     }
   });
 
-  // Light-dismiss dialogs when clicking backdrop
   for (const dlg of [$("model-dialog"), $("settings-dialog")]) {
     dlg.addEventListener("click", (e) => {
       if (e.target === dlg) dlg.close();

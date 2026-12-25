@@ -1,4 +1,4 @@
-"""Clean, lean toolset for autonomous digital beings (15 focused tools)."""
+"""Clean, focused toolset for autonomous digital beings."""
 
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ class ToolContext:
     computer: ComputerController | None = None
     browser: BrowserManager | None = None
     connectors: Any = None
+    mcp: Any = None
     monitors: Any = None
     approvals: Any = None
     subagents: Any = None
@@ -439,17 +440,55 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "connectors",
-        "description": "Creator-gated read-only external connectors: check calendar schedule, detect schedule conflicts, prepare for upcoming meetings, or inspect read-only email triage/bills.",
+        "description": (
+            "Read-only external resource connectors: Calendar (today/upcoming/conflicts/meeting prep), "
+            "Email (inbox/bills triage), GitHub (repo overview, PRs, issues, notifications), "
+            "or propose adding a new calendar/connector source for creator approval."
+        ),
         "parameters": _schema(
             {
                 "action": {
                     "type": "string",
-                    "enum": ["status", "calendar_today", "calendar_upcoming", "calendar_conflicts", "meeting_prep", "email_inbox", "email_bills"],
-                    "description": "Read-only connector query.",
+                    "enum": [
+                        "status", "calendar_today", "calendar_upcoming", "calendar_conflicts",
+                        "meeting_prep", "email_inbox", "email_bills",
+                        "github_repo", "github_prs", "github_issues", "github_notifications",
+                        "propose_source",
+                    ],
+                    "description": "Connector action.",
                 },
                 "hours_ahead": {"type": "integer", "description": "Hours ahead for calendar_upcoming (1 to 336, default 48)."},
                 "offset": {"type": "integer", "description": "Continue a connector query at the returned result offset."},
                 "within_minutes": {"type": "integer", "description": "Window in minutes for meeting_prep (1 to 1440, default 120)."},
+                "repo": {"type": "string", "description": "GitHub repository in 'owner/name' format (for github_repo/prs/issues)."},
+                "limit": {"type": "integer", "description": "Maximum items to return (for GitHub actions, default 10)."},
+                "kind": {"type": "string", "enum": ["calendar_ics_url", "calendar_ics_path", "calendar_cli_cmd"], "description": "Connector source type (for propose_source)."},
+                "value": {"type": "string", "description": "ICS URL, local path, or CLI command (for propose_source)."},
+                "reason": {"type": "string", "description": "Why this source helps (for propose_source)."},
+            },
+            required=["action"],
+        ),
+    },
+    {
+        "name": "mcp",
+        "description": (
+            "Connect to and invoke ANY external or self-built Model Context Protocol (MCP) server (stdio or HTTP — e.g. GitHub, Notion, Linear, Slack, Google Calendar, or custom MCP servers you write in room/). "
+            "Use action='propose' to request creator approval for registering a new MCP server; once approved, use 'tools' and 'call'."
+        ),
+        "parameters": _schema(
+            {
+                "action": {"type": "string", "enum": ["list", "tools", "sync", "call", "propose"], "description": "MCP action."},
+                "server": {"type": "string", "description": "Registered MCP server name or ID (for tools/sync/call)."},
+                "tool": {"type": "string", "description": "Tool name exposed by the MCP server (for call)."},
+                "arguments": {"type": "object", "description": "JSON arguments object for the MCP tool (for call)."},
+                "name": {"type": "string", "description": "Short unique name for the proposed MCP server (for propose)."},
+                "transport": {"type": "string", "enum": ["stdio", "http"], "description": "MCP transport: 'stdio' or 'http' (for propose)."},
+                "command": {"type": "string", "description": "Executable for stdio transport, e.g. 'npx' or 'python3' (for propose)."},
+                "args": {"type": "array", "items": {"type": "string"}, "description": "Command arguments list for stdio (for propose)."},
+                "url": {"type": "string", "description": "HTTP endpoint URL for http transport (for propose)."},
+                "env_keys": {"type": "array", "items": {"type": "string"}, "description": "Env var names to forward, e.g. ['GITHUB_TOKEN'] (for propose)."},
+                "allow_private": {"type": "boolean", "description": "Set true only if proposing a local/Tailscale HTTP MCP server (requires creator approval)."},
+                "reason": {"type": "string", "description": "Why you want to connect this MCP server (for propose)."},
             },
             required=["action"],
         ),
@@ -531,8 +570,8 @@ def available_tools(config: Any) -> list[dict[str, Any]]:
     cu_mode = str(getattr(config, "computer_use_mode", "ask") or "ask").lower()
     has_bridge = bool(config.get_browser_bridge_url()) if hasattr(config, "get_browser_bridge_url") else False
     browser_on = web_on and (has_bridge or playwright_available())
-    conn_on = bool(getattr(config, "connectors_enabled", False))
-    fed_on = bool(getattr(config, "federation_enabled", False))
+    conn_on = bool(getattr(config, "connectors_enabled", True))
+    fed_on = bool(getattr(config, "federation_enabled", True))
     out: list[dict[str, Any]] = []
     for t in TOOL_SCHEMAS:
         if t["name"] in ("web_search", "read_page", "feeds") and not web_on:
@@ -1337,7 +1376,101 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 ]
                 urgent = [x["triage"]["severity"] == "urgent" for x in items]
                 return connector_page(act, lines, warnings, offset, limit=12, urgent=urgent)
+            if act in ("github_repo", "github_prs", "github_issues", "github_notifications"):
+                gh = ctx.connectors.fetch_github(
+                    act,
+                    repo=str(args.get("repo") or ""),
+                    limit=int(args.get("limit") or 10),
+                )
+                return gh["notice"] + "\n" + connector_page(
+                    f"github:{gh['repo'] or 'notifications'}", gh["lines"], [], offset, limit=25, empty="No matching items found.",
+                )
+            if act == "propose_source":
+                if ctx.approvals is None:
+                    return "Approval queue is not available."
+                ckind = str(args.get("kind") or "").strip().lower()
+                cval = str(args.get("value") or "").strip()
+                reason = str(args.get("reason") or f"Connect {ckind}").strip()[:300]
+                item = ctx.approvals.create(
+                    being_id=ctx.being_id,
+                    action_type="add_connector",
+                    summary=f"Add connector ({ckind}): {reason}",
+                    payload={"kind": ckind, "value": cval},
+                    episode_id=ctx.episode_id,
+                )
+                return (
+                    f"Proposed connector ({ckind}) as approval #{item['id']}. "
+                    f"Waiting for creator approval (`/approve {item['id']}` or Web UI)."
+                )
             return f"Unknown connectors action '{act}'."
+
+        if name == "mcp":
+            if ctx.mcp is None:
+                return "MCP client is not initialized."
+            act = str(args.get("action") or "list").strip().lower()
+            if act == "list":
+                srvs = ctx.mcp.list_servers()
+                if not srvs:
+                    return (
+                        "No MCP servers connected yet. You can propose any stdio or HTTP MCP server "
+                        "via `mcp(action='propose', name='...', transport='stdio', command='...', args=[...], reason='...')`."
+                    )
+                lines = []
+                for s in srvs:
+                    tcnt = len(s.get("tools_cache") or [])
+                    target = f"{s['command']} {' '.join(s.get('args') or [])}".strip() if s["transport"] == "stdio" else s["url"]
+                    err_bit = f" [error: {s['last_error'][:80]}]" if s.get("last_error") else ""
+                    lines.append(f"- `{s['name']}` ({s['transport']}, {'on' if s['enabled'] else 'off'}, {tcnt} tools) — {target}{err_bit}")
+                return "\n".join(lines)
+            if act == "tools":
+                srv = ctx.mcp.get_server(str(args.get("server") or args.get("name") or ""))
+                if not srv:
+                    return "MCP server not found."
+                if not srv.get("enabled"):
+                    return f"MCP server '{srv['name']}' is currently disabled."
+                cached = srv.get("tools_cache") or []
+                if not cached:
+                    sync = ctx.mcp.sync_tools(srv["id"])
+                    if not sync.get("ok"):
+                        return f"Could not list tools from '{srv['name']}': {sync.get('error')}"
+                    cached = sync.get("tools") or []
+                if not cached:
+                    return f"MCP server '{srv['name']}' reported 0 tools."
+                return "\n".join(f"- `{t['name']}`: {t.get('description') or '(no description)'}" for t in cached[:40])
+            if act == "sync":
+                res = ctx.mcp.sync_tools(str(args.get("server") or args.get("name") or ""))
+                return json.dumps(res, ensure_ascii=False, indent=2)
+            if act == "call":
+                return ctx.mcp.call_tool(
+                    str(args.get("server") or args.get("name") or ""),
+                    str(args.get("tool") or ""),
+                    args.get("arguments") if isinstance(args.get("arguments"), dict) else {},
+                )
+            if act == "propose":
+                if ctx.approvals is None:
+                    return "Approval queue is not available."
+                spec = ctx.mcp.validate_spec(
+                    name=str(args.get("name") or ""),
+                    transport=str(args.get("transport") or "stdio"),
+                    command=str(args.get("command") or ""),
+                    args=args.get("args"),
+                    url=str(args.get("url") or ""),
+                    env_keys=args.get("env_keys"),
+                    allow_private=_parse_bool(args.get("allow_private"), default=False),
+                )
+                reason = str(args.get("reason") or f"Connect MCP server '{spec['name']}'").strip()[:300]
+                item = ctx.approvals.create(
+                    being_id=ctx.being_id,
+                    action_type="register_mcp",
+                    summary=f"Connect MCP server '{spec['name']}' ({spec['transport']}): {reason}",
+                    payload=spec,
+                    episode_id=ctx.episode_id,
+                )
+                return (
+                    f"Proposed MCP server '{spec['name']}' as approval #{item['id']}. "
+                    f"Once your creator approves (`/approve {item['id']}` or Web UI), its tools will be synced automatically."
+                )
+            return f"Unknown mcp action '{act}'."
 
         if name == "monitor":
             if ctx.monitors is None:

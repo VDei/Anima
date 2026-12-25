@@ -521,6 +521,23 @@ CREATE TABLE IF NOT EXISTS creator_habits (
     profile TEXT NOT NULL DEFAULT '{}',          -- JSON: dialectical synthesis, routines, open_hypotheses
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS mcp_servers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    transport TEXT NOT NULL DEFAULT 'stdio',     -- stdio | http
+    command TEXT NOT NULL DEFAULT '',
+    args TEXT NOT NULL DEFAULT '[]',             -- JSON list of strings
+    url TEXT NOT NULL DEFAULT '',
+    env_keys TEXT NOT NULL DEFAULT '[]',         -- JSON allowlist of env var names
+    headers TEXT NOT NULL DEFAULT '{}',          -- JSON header_name -> env_var_name
+    allow_private INTEGER NOT NULL DEFAULT 0,    -- creator-approved local/Tailscale HTTP servers
+    enabled INTEGER NOT NULL DEFAULT 1,
+    tools_cache TEXT NOT NULL DEFAULT '[]',      -- JSON cached list of {name, description, inputSchema}
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
