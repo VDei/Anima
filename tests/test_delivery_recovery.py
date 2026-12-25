@@ -16,7 +16,7 @@ from anima.core.world import World
 from anima.providers.base import ProviderError, Reply, ToolCall
 from anima.tools.connectors import parse_ics_events
 
-from homes import SILENT
+from homes import SILENT, write_as_earlier_build
 
 
 def sleep(*args, **kwargs):
@@ -109,7 +109,7 @@ def test_resuming_letter_rechecks_life_partner_profile(home, after_response):
         sent = reopened.router.complete_with_failover.call_args.kwargs
         assert "Dear Mica" in str(sent["messages"])
         assert "PRIVATE_ROUTINE" not in str(sent)
-        assert "Proactive Personal Life Partner" not in sent["system"]
+        assert "Proactive Life Partner" not in sent["system"]
         assert reopened.step_once() == []
         assert not reopened.store.query_one("SELECT habit_eligible FROM episodes WHERE status='done'")["habit_eligible"]
     finally:
@@ -376,10 +376,11 @@ def test_pre_migration_prompt_does_not_replay_old_profile(home):
     turns[0]["text"] += "\n\n## Creator Rhythm & Preferences\n- Routines: Old routine\n\n## Recent Memories\n- A memory"
     with home.store.tx() as c:
         c.execute("UPDATE episodes SET messages=?, resume_state='{}' WHERE id=?", (json.dumps(turns), saved["id"]))
+    write_as_earlier_build(home)
     home.config.life_partner_mode = False
     home.router.complete_with_failover.side_effect = sleep
     home.start_daemon()
     assert home.step_once()[0]["ok"]
     sent = home.router.complete_with_failover.call_args.kwargs
-    assert "Old routine" not in str(sent) and "Proactive Personal Life Partner" not in sent["system"]
+    assert "Old routine" not in str(sent) and "Life Partner" not in sent["system"].partition("# Your Self (")[0]
     assert "A memory" in str(sent["messages"]) and "Dear Mica" in str(sent["messages"])

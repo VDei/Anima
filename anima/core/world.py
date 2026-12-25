@@ -35,7 +35,7 @@ from .being import BeingRoom, create_being_record, recover_model_default, resolv
 from .episode import run_episode
 from .habits import HabitTracker
 from .monitors import MonitorEngine
-from .proactive import ApprovalQueue, ProactiveLifeEngine
+from .proactive import HOME_ACTIONS, ApprovalQueue, ProactiveLifeEngine
 from .subagent import SubagentRunner
 
 log = logging.getLogger("anima.world")
@@ -113,6 +113,7 @@ class World:
         self.habits = HabitTracker(self.store, config)
         self.connectors = ConnectorManager(config, store=self.store)
         self.mcp = MCPManager(self.store, config)
+        self.mcp.on_change = lambda: self.publish("home_status", {})
         self.monitors = MonitorEngine(self)
         self.connectors.on_calendar_read = self.monitors.reconcile_calendar_read
         from ..channels.email_channel import EmailChannel
@@ -743,6 +744,9 @@ class World:
                 for mail in self.approvals.recent_deliveries(row["id"], limit=0):
                     if mail["status"] == "sending":
                         active.append(f"email #{mail['id']} (sending)")
+            for row in c.execute(f"SELECT id FROM pending_approvals WHERE status='approved' AND action_type IN {HOME_ACTIONS}"):
+                if owned(self.approval_lock(row["id"])):
+                    active.append(f"approval #{row['id']} (connecting)")
             # The daemon recovers orphaned records. Only a live worker
             # owns the task lock from queue admission to completion.
             for row in c.execute("SELECT id, status FROM background_tasks WHERE status IN ('queued','running')"):

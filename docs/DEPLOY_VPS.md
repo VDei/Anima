@@ -123,6 +123,9 @@ ANTHROPIC_API_KEY=sk-ant-...
 OPENAI_API_KEY=sk-...
 OPENROUTER_API_KEY=sk-or-...
 
+# --- Optional: Password of the mailbox from Settings -> Integrations (for Gmail an app password) ---
+ANIMA_EMAIL_PASSWORD=...
+
 # --- Optional: Web Search (Private SearXNG + Tavily AI Search/Extract) ---
 SEARXNG_URL=http://127.0.0.1:8880
 TAVILY_API_KEY=tvly-...
@@ -271,6 +274,8 @@ User=anima
 WorkingDirectory=/home/anima/Anima
 Environment=ANIMA_HOME=/home/anima/anima-home
 Environment=HF_HUB_DISABLE_XET=1
+# Where MCP servers (npx, uvx), ffmpeg and pdftotext are found: the output of `echo $PATH` in a shell of this user
+Environment=PATH=/home/anima/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/home/anima/Anima/.venv/bin/anima run
 Restart=always
 RestartSec=5
@@ -307,6 +312,8 @@ Save `~/Library/LaunchAgents/com.anima.home.plist`:
   <key>EnvironmentVariables</key>
   <dict>
     <key>HF_HUB_DISABLE_XET</key><string>1</string>
+    <!-- where MCP servers (npx, uvx), ffmpeg and pdftotext are found: the output of `echo $PATH` in the terminal -->
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>

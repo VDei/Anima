@@ -26,7 +26,7 @@ from ..tools.registry import ToolContext, available_tools, execute_tool, sleep_d
 from ..tools.web import contains_likely_secret, redact_all_secrets, scrub_url_credentials
 from .being import BeingRoom
 from .charter import (
-    LIFE_PARTNER_GUIDANCE,
+    FORMER_LIFE_PARTNER_GUIDANCE,
     RECENT_CONVERSATION_LIMIT,
     _format_elapsed,
     _image_attachment_hints,
@@ -319,7 +319,7 @@ def _upgrade_turn(
     # Legacy profiles and letters both contain unrestricted Markdown. There
     # is no safe delimiter. Recompose only this ambiguous first turn from
     # durable inputs, retaining images and all later calls and tool results.
-    if "\n\n## Creator Rhythm & Preferences\n" in first and LIFE_PARTNER_GUIDANCE in running["system_prompt"]:
+    if "\n\n## Creator Rhythm & Preferences\n" in first and FORMER_LIFE_PARTNER_GUIDANCE in running["system_prompt"]:
         signals = store.query(
             "SELECT * FROM life_signals WHERE being_id=? AND episode_id=? "
             "ORDER BY CASE severity WHEN 'urgent' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, id",
@@ -892,10 +892,10 @@ def run_episode(
                 system = home_guidance(
                     server_mode=bool(config.server_mode), web_enabled=config.web_enabled,
                     life_partner_mode=config.life_partner_mode, federation_peers=peers,
-                    has_housemates="\n## Other Beings in This Home" in snapshot,
+                    has_housemates="\n## Other Beings in This Home" in snapshot, connectors_enabled=config.connectors_enabled,
                 ) + marker + snapshot
             else:
-                system = system_prompt if config.life_partner_mode else system_prompt.replace(LIFE_PARTNER_GUIDANCE, "", 1)
+                system = system_prompt if config.life_partner_mode else system_prompt.replace(FORMER_LIFE_PARTNER_GUIDANCE, "", 1)
             # Never bake a mutable preference profile into a resumable conversation.
             habit_hint = ""
             if habits is not None and config.life_partner_mode:

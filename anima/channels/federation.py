@@ -226,6 +226,14 @@ class FederationHub:
         self._http_thread: threading.Thread | None = None
         self.listen_error = ""
 
+    def listener_state(self) -> str:
+        """'open', 'off', 'token' (there is none yet) or why the port could not be opened."""
+        if self._http_server is not None:
+            return "open"
+        if not self.world.config.federation_enabled:
+            return "off"
+        return (self.listen_error or "closed") if self.can_listen() else "token"
+
     def can_listen(self) -> bool:
         """Without a token every request would be turned away, so there is no reason to open a port."""
         return bool(self.world.config.federation_enabled and self._candidate_inbound_tokens())

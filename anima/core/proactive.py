@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
-import smtplib
 import logging
+import re
+import shlex
+import smtplib
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..store import Store, parse_row_id, utc_now
+from ..tools.connectors import ROOM_NEEDS_SERVER_MODE, names_a_room
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -16,6 +19,7 @@ if TYPE_CHECKING:
 log = logging.getLogger("anima.proactive")
 
 
+HOME_ACTIONS = ("register_mcp", "add_connector")  # approved, they are carried out by the home and not by the resident
 _SMTP_CLAIM = "Approved. Delivery unconfirmed. Verify the sent mailbox before retrying."
 
 
@@ -49,16 +53,20 @@ class ApprovalQueue:
         if atype == "register_mcp":
             name = str(payload.get("name") or "")
             trans = str(payload.get("transport") or "stdio")
-            target = f"{payload.get('command', '')} {' '.join(payload.get('args') or [])}".strip() if trans == "stdio" else str(payload.get("url") or "")
+            command = [str(payload.get("command") or ""), *map(str, payload.get("args") or [])]
+            # Quoted, an argument with spaces or line breaks cannot pass for something else.
+            target = (" ".join(part if re.fullmatch(r"[\w@%+=:,./~-]+", part) else json.dumps(part, ensure_ascii=False) for part in command)
+                      if trans == "stdio" else str(payload.get("url") or ""))
             envs = ", ".join(payload.get("env_keys") or []) or "(none)"
             priv = " | allow_private=true" if payload.get("allow_private") else ""
+            priv += " | replaces the existing server of this name" if payload.get("replaces") else ""
             hdrs = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
             hdr_line = f"\nHeaders: {', '.join(f'{k}<-${v}' for k, v in hdrs.items())}" if hdrs else ""
-            return f"MCP Server: {name} ({trans}{priv})\nTarget: {target}\nEnv keys: {envs}{hdr_line}"
+            return f"MCP Server for all residents: {name} ({trans}{priv})\nTarget: {target}\nEnv keys: {envs}{hdr_line}"
         if atype == "add_connector":
             kind = str(payload.get("kind") or "")
             val = str(payload.get("value") or "")
-            return f"Connector ({kind}): {val}"
+            return f"Connector ({kind}): {val}" + (f"\nReplaces: {payload['replaces']}" if payload.get("replaces") else "")
         raw_j = json.dumps(payload, ensure_ascii=False)
         if max_body is not None and len(raw_j) > max_body:
             raw_j = raw_j[:max_body].rstrip() + "…"
@@ -102,6 +110,7 @@ class ApprovalQueue:
                 headers=clean_payload.get("headers") if isinstance(clean_payload.get("headers"), dict) else None,
                 allow_private=bool(clean_payload.get("allow_private", False)),
             )
+            self._keep_out_of_rooms([clean_payload["command"], *clean_payload["args"]])
         elif atype == "add_connector":
             kind = str(clean_payload.get("kind") or "").strip().lower()
             val = str(clean_payload.get("value") or "").strip()
@@ -111,7 +120,11 @@ class ApprovalQueue:
                 raise ValueError("add_connector requires a valid non-empty value.")
             if kind == "calendar_ics_url" and not val.startswith(("http://", "https://")):
                 raise ValueError("calendar_ics_url must start with http:// or https://.")
-            clean_payload = {"kind": kind, "value": val[:1000]}
+            if len(val) > 1000:
+                raise ValueError("add_connector value is too long (at most 1000 characters).")
+            clean_payload = {"kind": kind, "value": val}
+            if kind == "calendar_cli_cmd":
+                self._keep_out_of_rooms(shlex.split(val))
         now = utc_now()
         with self.store.tx() as c:
             cur = c.execute(
@@ -120,6 +133,7 @@ class ApprovalQueue:
                 (being_id, episode_id, atype, summ, json.dumps(clean_payload, ensure_ascii=False), now),
             )
             aid = int(cur.lastrowid)
+        self._name_replaced(atype, clean_payload)
         item = {
             "id": aid,
             "being_id": being_id,
@@ -214,7 +228,21 @@ class ApprovalQueue:
             item["payload"] = json.loads(item.get("payload") or "{}")
         except Exception:
             item["payload"] = {}
+        if item["status"] == "pending":
+            self._name_replaced(item["action_type"], item["payload"])
         return item
+
+    def _name_replaced(self, action: str, payload: dict[str, Any]) -> None:
+        """What an approval would replace now. It may have been added after the request."""
+        command = self.world.config.calendar_cli_cmd
+        if action == "register_mcp" and self.world.mcp.get_server(str(payload.get("name") or "")):
+            payload["replaces"] = True
+        elif action == "add_connector" and payload.get("kind") == "calendar_cli_cmd" and command not in ("", payload.get("value")):
+            payload["replaces"] = command
+
+    def _keep_out_of_rooms(self, command: list[str]) -> None:
+        if not self.world.config.server_mode and names_a_room(self.world.config, command):
+            raise ValueError(ROOM_NEEDS_SERVER_MODE)
 
     def decide(
         self,
@@ -304,60 +332,8 @@ class ApprovalQueue:
                     (final_status, result_text[:600], int(approval_id)),
                 )
                 c.execute("INSERT INTO email_delivery_order(approval_id) VALUES (?)", (approval_id,))
-        elif approve and item["action_type"] == "register_mcp":
-            try:
-                srv = self.world.mcp.add_server(
-                    name=str(payload.get("name") or ""),
-                    transport=str(payload.get("transport") or "stdio"),
-                    command=str(payload.get("command") or ""),
-                    args=payload.get("args"),
-                    url=str(payload.get("url") or ""),
-                    env_keys=payload.get("env_keys"),
-                    headers=payload.get("headers") if isinstance(payload.get("headers"), dict) else None,
-                    allow_private=bool(payload.get("allow_private", False)),
-                    enabled=True,
-                )
-                sync = self.world.mcp.sync_tools(srv["id"])
-                final_status = "executed"
-                if sync.get("ok"):
-                    result_text = f"MCP server '{srv['name']}' connected ({sync['tools_count']} tools discovered)."
-                else:
-                    result_text = f"MCP server '{srv['name']}' registered (initial tool sync warning: {sync.get('error', 'unavailable')})."
-            except Exception as exc:
-                final_status = "failed"
-                result_text = f"MCP registration failed: {exc}"
-            with self.store.tx() as c:
-                c.execute(
-                    "UPDATE pending_approvals SET status = ?, result = ? WHERE id = ?",
-                    (final_status, result_text[:600], int(approval_id)),
-                )
-        elif approve and item["action_type"] == "add_connector":
-            try:
-                ckind = str(payload.get("kind") or "").strip().lower()
-                cval = str(payload.get("value") or "").strip()
-
-                def add_source(cfg: Any) -> None:
-                    if ckind == "calendar_ics_url" and cval not in cfg.calendar_ics_urls:
-                        cfg.calendar_ics_urls = [*cfg.calendar_ics_urls, cval]
-                    elif ckind == "calendar_ics_path" and cval not in cfg.calendar_ics_paths:
-                        cfg.calendar_ics_paths = [*cfg.calendar_ics_paths, cval]
-                    elif ckind == "calendar_cli_cmd":
-                        cfg.calendar_cli_cmd = cval
-                    cfg.connectors_enabled = True
-
-                saved = self.world.config.mutate(add_source)
-                if not saved["ok"]:
-                    raise RuntimeError(saved["error"])
-                final_status = "executed"
-                result_text = f"Connector added ({ckind}: {cval[:160]})."
-            except Exception as exc:
-                final_status = "failed"
-                result_text = f"Connector setup failed: {exc}"
-            with self.store.tx() as c:
-                c.execute(
-                    "UPDATE pending_approvals SET status = ?, result = ? WHERE id = ?",
-                    (final_status, result_text[:600], int(approval_id)),
-                )
+        elif approve and item["action_type"] in HOME_ACTIONS:
+            final_status, result_text = self._carry_out(approval_id, item["action_type"], payload)
 
         self.store.log_event(
             "approval_decided",
@@ -373,6 +349,42 @@ class ApprovalQueue:
         if final_status in ("failed", "delivery_unknown"):
             return {"ok": False, "error": result_text, **outcome}
         return {"ok": True, **outcome}
+
+    def _carry_out(self, approval_id: int, action: str, payload: dict[str, Any], *, connect: bool = True) -> tuple[str, str]:
+        """Do what the creator has approved. Doing it a second time changes nothing, so an interrupted one is simply repeated."""
+        status = "executed"
+        try:
+            if action == "register_mcp":
+                srv = self.world.mcp.add_server(**{key: payload[key] for key in (
+                    "name", "transport", "command", "args", "url", "env_keys", "headers", "allow_private") if key in payload},
+                    resolve_dns=connect)  # right after a start the network may not be up yet, and every contact checks the address again
+                sync = self.world.mcp.sync_tools(srv["id"]) if connect else {}
+                if sync.get("ok"):
+                    result = f"MCP server '{srv['name']}' connected ({sync['tools_count']} tools discovered)."
+                elif connect:  # what the server has said is no part of the creator's decision
+                    result = f"MCP server '{srv['name']}' registered, but its tools could not be read yet. The error is in the list of servers."
+                else:
+                    result = f"MCP server '{srv['name']}' registered after an interruption. Its tools are read when they are first needed."
+            else:
+                kind, value = str(payload.get("kind") or ""), str(payload.get("value") or "")
+
+                def add_source(cfg: Any) -> None:
+                    if kind == "calendar_cli_cmd":
+                        cfg.calendar_cli_cmd = value
+                    elif value not in (known := getattr(cfg, f"{kind}s")):
+                        setattr(cfg, f"{kind}s", [*known, value])
+
+                saved = self.world.config.mutate(add_source)
+                if not saved["ok"]:
+                    raise RuntimeError(saved["error"])
+                result = f"Connector added ({kind}: {value[:160]})."
+            if not self.world.config.connectors_enabled:
+                result += " Connectors are switched off in Settings, so it is not used yet."
+        except Exception as exc:
+            status, result = "failed", f"{'MCP registration' if action == 'register_mcp' else 'Connector setup'} failed: {exc}"
+        with self.store.tx() as c:
+            c.execute("UPDATE pending_approvals SET status = ?, result = ? WHERE id = ?", (status, result[:600], int(approval_id)))
+        return status, result
 
     def recover_legacy_notices(self) -> None:
         # A previous build left the pre-SMTP claim without a notification.
@@ -394,12 +406,17 @@ class ApprovalQueue:
             self.store.kv_set("upgrade:smtp_notices", True)
 
     def deliver_pending_notices(self) -> None:
+        unfinished = ("SELECT a.* FROM pending_approvals a JOIN pending_approval_notices n ON n.approval_id=a.id "
+                      f"WHERE a.id=? AND a.status='approved' AND a.action_type IN {HOME_ACTIONS}")
         for row in self.store.query("SELECT approval_id FROM pending_approval_notices ORDER BY approval_id"):
             lock = self.world.approval_lock(row["approval_id"])
             # Recovery readers can coexist. The notice transaction itself
             # serializes consumption, while SMTP still needs exclusive access.
-            if lock.acquire(shared=True):
+            if lock.acquire(shared=not self.store.query_one(unfinished, (row["approval_id"],))):
                 try:
+                    if item := self.store.query_one(unfinished, (row["approval_id"],)):
+                        # The process that was at it has stopped. Do not make the heartbeat wait for a server.
+                        self._carry_out(item["id"], item["action_type"], json.loads(item["payload"]), connect=False)
                     self._deliver_notice(row["approval_id"])
                 finally:
                     lock.release()
@@ -504,8 +521,8 @@ class ProactiveLifeEngine:
         # 1. Read-only Calendar (today + conflicts + imminent prep) if creator enabled connectors
         cal_events_count = 0
         cal_conflicts_count = 0
-        with_calendar = self.world.config.connectors_enabled
-        source_ids = self.world.connectors.calendar_source_ids() if with_calendar else []
+        source_ids = self.world.connectors.calendar_source_ids() if self.world.config.connectors_enabled else []
+        with_calendar = bool(source_ids)
         stamp = {}
         pause_generation = self.store.kv_get("pause_generation", 0)
         if with_calendar and _attempt >= 2:
@@ -603,6 +620,8 @@ class ProactiveLifeEngine:
                     bh, bm = _parse_hhmm(schedule[0])
                     target_dt = now_l.replace(hour=bh, minute=bm, second=0, microsecond=0)
                     delta_mins = (now_l - target_dt).total_seconds() / 60.0
+                    if -240.0 <= delta_mins < 0.0:  # it will be here soon, a check-in now would be the second prompt
+                        continue
                     if 0.0 <= delta_mins <= 150.0:
                         result = self.trigger_briefing(bid, now_local=now_l, wake_now=True, schedule=schedule)
                         if result["signal"].get("created"):

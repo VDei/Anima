@@ -398,14 +398,18 @@ class MonitorEngine:
         checkins = set()
         for row in rows:
             category = row["category"]
+            needed = {"cal_prep": {"start"}, "cal_conflict": {"event_a", "event_b"}}.get(row["dedup_key"].partition(":")[0], set())
             try:
                 detail = json.loads(row["detail"])
-                needed = {"cal_prep": {"start"}, "cal_conflict": {"event_a", "event_b"}}.get(row["dedup_key"].partition(":")[0], set())
                 if not isinstance(detail, dict) or not needed <= detail.keys():
                     raise ValueError
             except (ValueError, TypeError):
-                pending.append(row)  # a damaged record says nothing that could still be checked
-                continue
+                if needed:  # a reminder that can no longer be checked against the calendar
+                    pending.append(row)
+                    continue
+                detail, row["detail"] = {}, "{}"
+                with self.store.tx() as c:  # its text is intact and still arrives
+                    c.execute("UPDATE life_signals SET detail='{}' WHERE id=?", (row["id"],))
             retire = self._prompt_disabled(category, detail)
             if category == "life_checkin":
                 bid = row["being_id"]
@@ -711,7 +715,11 @@ class MonitorEngine:
                 break
             scanned += len(rows)
             for signal in rows:
-                signal["detail"] = json.loads(signal["detail"] or "{}")
+                try:
+                    detail = json.loads(signal["detail"] or "{}")
+                except ValueError:  # one damaged record must not hide all others
+                    detail = {}
+                signal["detail"] = detail if isinstance(detail, dict) else {}
                 if not self._model_visible(being_id, signal):
                     continue
                 if offset:

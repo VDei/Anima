@@ -7,6 +7,7 @@ import json
 import os
 import socket
 import sqlite3
+import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -16,6 +17,8 @@ from ..memory.recall import MemoryEngine
 from ..store import Store, utc_now
 from .browser import BrowserManager, playwright_available
 from .computer import ComputerController
+from .connectors import wrap_untrusted_external
+from .mcp_client import MAX_MCP_TOOLS
 from .feeds import FeedManager
 from .output_buffer import OFFLOAD_TOOLS, OutputBuffer
 from .server import run_shell_command, self_code_action
@@ -461,7 +464,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "offset": {"type": "integer", "description": "Continue a connector query at the returned result offset."},
                 "within_minutes": {"type": "integer", "description": "Window in minutes for meeting_prep (1 to 1440, default 120)."},
                 "repo": {"type": "string", "description": "GitHub repository in 'owner/name' format (for github_repo/prs/issues)."},
-                "limit": {"type": "integer", "description": "Maximum items to return (for GitHub actions, default 10)."},
+                "limit": {"type": "integer", "description": "Maximum items per page (for GitHub actions, default 10, at most 25)."},
                 "kind": {"type": "string", "enum": ["calendar_ics_url", "calendar_ics_path", "calendar_cli_cmd"], "description": "Connector source type (for propose_source)."},
                 "value": {"type": "string", "description": "ICS URL, local path, or CLI command (for propose_source)."},
                 "reason": {"type": "string", "description": "Why this source helps (for propose_source)."},
@@ -473,20 +476,21 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "mcp",
         "description": (
             "Connect to and invoke ANY external or self-built Model Context Protocol (MCP) server (stdio or HTTP — e.g. GitHub, Notion, Linear, Slack, Google Calendar, or custom MCP servers you write in room/). "
-            "Use action='propose' to request creator approval for registering a new MCP server; once approved, use 'tools' and 'call'."
+            "Use action='propose' to request creator approval for registering a new MCP server; once approved, use 'tools' and 'call'. "
+            "Every call is a session of its own, so a server does not remember an open page or a login from the call before."
         ),
         "parameters": _schema(
             {
                 "action": {"type": "string", "enum": ["list", "tools", "sync", "call", "propose"], "description": "MCP action."},
                 "server": {"type": "string", "description": "Registered MCP server name or ID (for tools/sync/call)."},
-                "tool": {"type": "string", "description": "Tool name exposed by the MCP server (for call)."},
+                "tool": {"type": "string", "description": "Tool name exposed by the MCP server (for call, or for tools to see the types of its arguments)."},
                 "arguments": {"type": "object", "description": "JSON arguments object for the MCP tool (for call)."},
                 "name": {"type": "string", "description": "Short unique name for the proposed MCP server (for propose)."},
                 "transport": {"type": "string", "enum": ["stdio", "http"], "description": "MCP transport: 'stdio' or 'http' (for propose)."},
                 "command": {"type": "string", "description": "Executable for stdio transport, e.g. 'npx' or 'python3' (for propose)."},
                 "args": {"type": "array", "items": {"type": "string"}, "description": "Command arguments list for stdio (for propose)."},
                 "url": {"type": "string", "description": "HTTP endpoint URL for http transport (for propose)."},
-                "env_keys": {"type": "array", "items": {"type": "string"}, "description": "Env var names to forward, e.g. ['GITHUB_TOKEN'] (for propose)."},
+                "env_keys": {"type": "array", "items": {"type": "string"}, "description": "Env var names to forward, e.g. ['GITHUB_PERSONAL_ACCESS_TOKEN'] (for propose)."},
                 "allow_private": {"type": "boolean", "description": "Set true only if proposing a local/Tailscale HTTP MCP server (requires creator approval)."},
                 "reason": {"type": "string", "description": "Why you want to connect this MCP server (for propose)."},
             },
@@ -582,7 +586,7 @@ def available_tools(config: Any) -> list[dict[str, Any]]:
             continue
         if t["name"] == "computer_use" and cu_mode == "off":
             continue
-        if t["name"] == "connectors" and not conn_on:
+        if t["name"] in ("connectors", "mcp") and not conn_on:
             continue
         if t["name"] == "message_peer" and not fed_on:
             continue
@@ -617,7 +621,8 @@ def execute_tool(ctx: ToolContext, name: str, args: dict[str, Any]) -> str:
         )
     ):
         label = str(
-            args.get("path")
+            (name == "mcp" and args.get("tool") and f"{args.get('server')}.{args['tool']}")
+            or args.get("path")
             or args.get("url")
             or args.get("command")
             or args.get("query")
@@ -633,6 +638,19 @@ def execute_tool(ctx: ToolContext, name: str, args: dict[str, Any]) -> str:
             force=(name == "room_file"),
         )
     return result
+
+
+def _room_paths(ctx: ToolContext, args: Any) -> Any:
+    """A file that she names as in `room_file` is meant to be found from anywhere."""
+    if not isinstance(args, list):
+        return args
+    room = BeingRoom(ctx.rooms_dir, ctx.being_id).root.resolve()
+
+    def absolute(arg: Any) -> Any:
+        path = (room / str(arg)).resolve() if str(arg) and len(str(arg)) < 300 and "\x00" not in str(arg) else room
+        return str(path) if room in path.parents and os.path.isfile(path) else arg  # `is_file` fails for a long text
+
+    return [absolute(arg) for arg in args]
 
 
 def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> str:
@@ -1381,10 +1399,13 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     act,
                     repo=str(args.get("repo") or ""),
                     limit=int(args.get("limit") or 10),
+                    offset=offset,
                 )
-                return gh["notice"] + "\n" + connector_page(
-                    f"github:{gh['repo'] or 'notifications'}", gh["lines"], [], offset, limit=25, empty="No matching items found.",
-                )
+                page = connector_page(f"github:{gh['repo'] or 'notifications'}", gh["lines"], [], offset, limit=25,
+                                      empty="No matching items found.")
+                if gh["more"] and "Repeat this connector action" not in page:
+                    page += f"\nMore results. Repeat this connector action with offset={len(gh['lines'])}."
+                return gh["notice"] + "\n" + page
             if act == "propose_source":
                 if ctx.approvals is None:
                     return "Approval queue is not available."
@@ -1407,7 +1428,10 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
         if name == "mcp":
             if ctx.mcp is None:
                 return "MCP client is not initialized."
+            if not ctx.config.connectors_enabled:
+                return "Connectors are currently disabled by your creator, and MCP servers with them."
             act = str(args.get("action") or "list").strip().lower()
+            ref = str(args.get("server") or args.get("name") or "")
             if act == "list":
                 srvs = ctx.mcp.list_servers()
                 if not srvs:
@@ -1415,37 +1439,52 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                         "No MCP servers connected yet. You can propose any stdio or HTTP MCP server "
                         "via `mcp(action='propose', name='...', transport='stdio', command='...', args=[...], reason='...')`."
                     )
-                lines = []
+                lines, errors = [], []
                 for s in srvs:
-                    tcnt = len(s.get("tools_cache") or [])
-                    target = f"{s['command']} {' '.join(s.get('args') or [])}".strip() if s["transport"] == "stdio" else s["url"]
-                    err_bit = f" [error: {s['last_error'][:80]}]" if s.get("last_error") else ""
-                    lines.append(f"- `{s['name']}` ({s['transport']}, {'on' if s['enabled'] else 'off'}, {tcnt} tools) — {target}{err_bit}")
-                return "\n".join(lines)
-            if act == "tools":
-                srv = ctx.mcp.get_server(str(args.get("server") or args.get("name") or ""))
+                    # Arguments and addresses may contain passwords. The creator sees them in Settings.
+                    target = os.path.basename(s["command"]) if s["transport"] == "stdio" else urllib.parse.urlsplit(s["url"]).hostname
+                    failed = ", last contact failed" if s.get("last_error") else ""
+                    lines.append(f"- `{s['name']}` ({s['transport']}, {'on' if s['enabled'] else 'off'}, "
+                                 f"{len(s.get('tools_cache') or [])} tools{failed}) — {target}")
+                    if failed:
+                        errors.append(f"{s['name']}: {s['last_error']}")
+                return "\n".join(lines) + ("\n" + wrap_untrusted_external("mcp:errors", "\n".join(errors)) if errors else "")
+            if act in ("tools", "sync"):
+                srv = ctx.mcp.get_server(ref)
                 if not srv:
                     return "MCP server not found."
                 if not srv.get("enabled"):
                     return f"MCP server '{srv['name']}' is currently disabled."
-                cached = srv.get("tools_cache") or []
-                if not cached:
+                tools = srv.get("tools_cache") or []
+                if act == "sync" or not tools:
                     sync = ctx.mcp.sync_tools(srv["id"])
                     if not sync.get("ok"):
-                        return f"Could not list tools from '{srv['name']}': {sync.get('error')}"
-                    cached = sync.get("tools") or []
-                if not cached:
+                        return f"Could not list tools from '{srv['name']}': " + wrap_untrusted_external(f"mcp:{srv['name']}:error", sync["error"])
+                    tools = sync["tools"]
+                if not tools:
                     return f"MCP server '{srv['name']}' reported 0 tools."
-                return "\n".join(f"- `{t['name']}`: {t.get('description') or '(no description)'}" for t in cached[:40])
-            if act == "sync":
-                res = ctx.mcp.sync_tools(str(args.get("server") or args.get("name") or ""))
-                return json.dumps(res, ensure_ascii=False, indent=2)
+                if wanted := str(args.get("tool") or "").strip():
+                    one = next((t for t in tools if t["name"] == wanted), None)
+                    return (wrap_untrusted_external(f"mcp:{srv['name']}:tools", json.dumps(one, ensure_ascii=False)) if one
+                            else f"MCP server '{srv['name']}' has no tool '{wanted}'.")
+                lines = []
+                for t in tools:
+                    schema = t.get("inputSchema") or {}
+                    required = schema.get("required") if isinstance(schema.get("required"), list) else []
+                    names = [n if n in required else f"{n}?" for n in (schema.get("properties") or {})]
+                    lines.append(f"- `{t['name']}`({', '.join(names)}): {t.get('description') or '(no description)'}")
+                return (f"{'The first ' if len(tools) >= MAX_MCP_TOOLS else ''}{len(tools)} tools of '{srv['name']}' (? marks optional arguments, tool='name' shows one with its types):\n"
+                        + wrap_untrusted_external(f"mcp:{srv['name']}:tools", "\n".join(lines)))
             if act == "call":
-                return ctx.mcp.call_tool(
-                    str(args.get("server") or args.get("name") or ""),
-                    str(args.get("tool") or ""),
-                    args.get("arguments") if isinstance(args.get("arguments"), dict) else {},
-                )
+                arguments = args.get("arguments")
+                if isinstance(arguments, str) and arguments.strip():  # some models send JSON as text
+                    try:
+                        arguments = json.loads(arguments)
+                    except ValueError:
+                        return "The arguments must be a JSON object."
+                if arguments and not isinstance(arguments, dict):
+                    return "The arguments must be a JSON object."
+                return ctx.mcp.call_tool(ref, str(args.get("tool") or ""), arguments or {})
             if act == "propose":
                 if ctx.approvals is None:
                     return "Approval queue is not available."
@@ -1453,7 +1492,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     name=str(args.get("name") or ""),
                     transport=str(args.get("transport") or "stdio"),
                     command=str(args.get("command") or ""),
-                    args=args.get("args"),
+                    args=_room_paths(ctx, args.get("args")),
                     url=str(args.get("url") or ""),
                     env_keys=args.get("env_keys"),
                     allow_private=_parse_bool(args.get("allow_private"), default=False),

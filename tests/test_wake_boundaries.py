@@ -21,7 +21,7 @@ from anima.providers.base import ProviderError, Reply, ToolCall
 from anima.store import Store
 from anima.tools.registry import ToolContext, execute_tool
 
-from homes import SILENT
+from homes import SILENT, write_as_earlier_build
 
 
 def tool(name, **args):
@@ -74,6 +74,7 @@ def test_upgrading_habits_keeps_the_literal_letter(home):
     assert private in old[0]["text"]
     with home.store.tx() as c:
         c.execute("UPDATE episodes SET messages=?, resume_state='{}'", (json.dumps(old),))
+    write_as_earlier_build(home)
     home.config.life_partner_mode = False
     home.router.complete_with_failover.side_effect = sleep
     assert home.wake_being("primary")["ok"]
@@ -557,6 +558,7 @@ def test_legacy_recovery_keeps_notes_conversation_and_excludes_profile(home):
         home.store.kv_set("release_note:primary", "")
         home.store.kv_set("release_note_seen:primary", "Global notice")
         c.execute("UPDATE episodes SET messages=?, resume_state='{}' WHERE status='running'", (json.dumps(turns),))
+    write_as_earlier_build(home)
     home.config.life_partner_mode = False
     home.router.complete_with_failover.side_effect = sleep
     assert home.wake_being("primary")["ok"]
@@ -903,6 +905,7 @@ def test_bot_rotation_isolates_sent_context_but_preserves_token_refresh(home):
 def test_schedule_change_during_calendar_read_does_not_consume_new_slot(home):
     home.config.morning_briefing_enabled = True
     home.config.connectors_enabled = True
+    home.config.calendar_ics_paths = [str(home.config.home / "events.ics")]
     home.config.morning_briefing_time = "08:00"
     now = datetime.now(timezone.utc).replace(hour=8, minute=0)
 

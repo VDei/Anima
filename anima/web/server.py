@@ -242,6 +242,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     "federation_instance_name": str(world.config.federation_instance_name or ""),
                     "federation_listen_host": str(world.config.federation_listen_host or "127.0.0.1"),
                     "federation_listen_port": int(world.config.federation_listen_port or 8427),
+                    "federation_listener": world.federation.listener_state(),
                     "connectors": world.connectors.status(),
                     "peers": world.federation.list_peers(),
                     "mcp_servers": world.mcp.list_servers(),

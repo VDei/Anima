@@ -16,6 +16,72 @@
       nav_integrations_mcp: "Integrations & MCP",
       attach_image: "+ Image",
       image_limit: "Attach up to four images per letter.",
+      letter_first: "Send or clear your letter first.",
+      email_password_missing: "Password missing: set ANIMA_EMAIL_PASSWORD in .env",
+      not_added: "One entry is filled in but not added. Add it or clear its fields.",
+      slash_commands: "/ Commands",
+      chatgpt_title: "ChatGPT or Codex Subscription",
+      splash_url: "Splash Base URL",
+      splash_key: "Splash Key",
+      unsloth_url: "Unsloth Base URL",
+      unsloth_key: "Unsloth Key",
+      email_address: "Being Email Address",
+      email_senders: "Allowed Creator Senders (comma-separated)",
+      email_imap: "IMAP Host",
+      email_smtp: "SMTP Host",
+      email_maildir: "Local Maildir Path (optional offline inbox)",
+      github_token: "GitHub Personal Access Token (optional)",
+      typesafe_key: "TypeSafe Jev Key (Animals API)",
+      mcp_name: "Server Name",
+      mcp_transport: "Transport",
+      mcp_stdio: "stdio (local command / npx / python3)",
+      mcp_command: "Command",
+      mcp_args: "Arguments (comma-separated)",
+      mcp_url: "Endpoint URL",
+      mcp_private: "Allow localhost / Tailscale private network URL",
+      mcp_env: "Allowed Env Var Keys (comma-separated, never leaks other secrets)",
+      fed_instance: "This Instance Name",
+      fed_shared_token: "Shared Federation Token",
+      fed_host: "Dedicated Listen Host (Tailscale IP)",
+      fed_port: "Dedicated Listen Port",
+      peers_connected: "Connected Peers",
+      peer_name: "New Peer Name",
+      peer_url: "Peer Federation URL",
+      peer_add: "Add Peer",
+      mon_add: "Add Monitor",
+      mon_name: "Monitor Name",
+      mon_kind: "Kind",
+      mon_http: "HTTP Endpoint / Price Watch",
+      mon_calendar: "Calendar Conflicts & Prep",
+      mon_mail: "Email Bills & Security Triage",
+      mon_system: "System Disk / RAM / Load",
+      mon_url: "URL (for HTTP monitor)",
+      mon_interval: "Interval (minutes)",
+      tag_enabled: "Enabled",
+      tag_configured: "Configured",
+      tag_token: "Token set",
+      tag_keyless: "Public keyless",
+      mcp_tools: "# tools",
+      mcp_sync: "Sync",
+      enable: "Enable",
+      disable: "Disable",
+      removed: "Removed",
+      added: "Added",
+      peer_ping: "Ping",
+      peer_online: "online",
+      mon_every: "every # min",
+      chatgpt_open: "Open the sign-in page",
+      mcp_connectors_off: "Connectors are off, so no resident can use these servers. The switch is under Integrations.",
+      tts_missing: "Chirp 3 HD: no GOOGLE_TTS_API_KEY configured yet",
+      tts_keys: "keys",
+      tts_left: "free characters left this month",
+      tts_voice: "voice",
+      tts_speed: "speed",
+      ph_optional: "optional",
+      ph_keep: "set or keep existing",
+      ph_pairs: "auto-pairs on first message",
+      fed_open: "Active", fed_token: "Needs token", fed_off: "Off", fed_closed: "Port not open",
+      monitors_of: "Monitors of",
       image_read_error: "Could not read the image. Remove it or try attaching it again.",
       cu_allow: "Allow 30m",
       cu_revoke: "Revoke",
@@ -92,7 +158,7 @@
       quiet_start_label: "Quiet Hours Start (0–23)",
       quiet_end_label: "Quiet Hours End (0–23)",
       cal_urls_label: "Calendar ICS URLs (one per line)",
-      cal_paths_label: "Local .ics Files (comma or newline)",
+      cal_paths_label: "Local .ics Files (one per line)",
       cal_cli_label: "Optional Calendar CLI Command",
       enable_email_channel: "Creator Email Forwarding",
       enable_email_triage: "Bills & Security Triage",
@@ -181,7 +247,7 @@
       enable_briefing: "Daily Morning Briefing",
       briefing_time: "Briefing Time (HH:MM)",
       enable_life_checkin: "Diary-based Life Check-ins",
-      enable_connectors: "Enable Calendar, Email, GitHub & Resource Connectors",
+      enable_connectors: "Enable Calendar, Email, GitHub Connectors & MCP Servers",
       enable_federation: "Enable Authenticated Tailscale Peer Federation",
       federation_hint: "The listener opens once a token is set, by default on 127.0.0.1:8427. Use the same token in both homes. For Tailscale, set the listen host to this device’s Tailscale IP.",
       starter_briefing: "Run Morning Briefing",
@@ -205,6 +271,72 @@
       nav_integrations_mcp: "Інтеграції та MCP",
       attach_image: "+ Фото",
       image_limit: "До листа можна додати до чотирьох зображень.",
+      letter_first: "Спершу надішли або прибери свій лист.",
+      email_password_missing: "Немає пароля: задай ANIMA_EMAIL_PASSWORD у .env",
+      not_added: "Один запис заповнено, але не додано. Додай його або очисти поля.",
+      slash_commands: "/ Команди",
+      chatgpt_title: "Підписка ChatGPT або Codex",
+      splash_url: "Адреса Splash",
+      splash_key: "Ключ Splash",
+      unsloth_url: "Адреса Unsloth",
+      unsloth_key: "Ключ Unsloth",
+      email_address: "Поштова адреса істоти",
+      email_senders: "Твої адреси, з яких приймати листи (через кому)",
+      email_imap: "Сервер IMAP",
+      email_smtp: "Сервер SMTP",
+      email_maildir: "Локальна папка Maildir (необов'язково)",
+      github_token: "Токен GitHub (необов'язково)",
+      typesafe_key: "Ключ TypeSafe Jev (API тваринок)",
+      mcp_name: "Назва сервера",
+      mcp_transport: "Спосіб підключення",
+      mcp_stdio: "stdio (локальна команда / npx / python3)",
+      mcp_command: "Команда",
+      mcp_args: "Аргументи (через кому)",
+      mcp_url: "Адреса сервера (URL)",
+      mcp_private: "Дозволити localhost і приватні адреси Tailscale",
+      mcp_env: "Дозволені змінні середовища (через кому, інші секрети не передаються)",
+      fed_instance: "Назва цієї домівки",
+      fed_shared_token: "Спільний токен федерації",
+      fed_host: "Адреса, на якій слухати (Tailscale IP)",
+      fed_port: "Порт, на якому слухати",
+      peers_connected: "Підключені піри",
+      peer_name: "Назва нового піра",
+      peer_url: "Адреса піра (URL)",
+      peer_add: "Додати піра",
+      mon_add: "Додати монітор",
+      mon_name: "Назва монітора",
+      mon_kind: "Вид",
+      mon_http: "HTTP-адреса або ціна",
+      mon_calendar: "Накладки в календарі та підготовка до зустрічей",
+      mon_mail: "Рахунки та безпека в пошті",
+      mon_system: "Диск, пам'ять і навантаження",
+      mon_url: "URL (для монітора HTTP)",
+      mon_interval: "Інтервал (хвилини)",
+      tag_enabled: "Увімкнено",
+      tag_configured: "Налаштовано",
+      tag_token: "Токен задано",
+      tag_keyless: "Без токена, лише публічне",
+      mcp_tools: "інструментів: #",
+      mcp_sync: "Синхронізувати",
+      enable: "Увімкнути",
+      disable: "Вимкнути",
+      removed: "Прибрано",
+      added: "Додано",
+      peer_ping: "Перевірити зв'язок",
+      peer_online: "на зв'язку",
+      mon_every: "що # хв",
+      chatgpt_open: "Відкрити сторінку входу",
+      mcp_connectors_off: "Конектори вимкнено, тож жодна істота не може користуватися цими серверами. Перемикач у розділі «Інтеграції».",
+      tts_missing: "Chirp 3 HD: ключ GOOGLE_TTS_API_KEY ще не задано",
+      tts_keys: "ключів",
+      tts_left: "безкоштовних символів до кінця місяця",
+      tts_voice: "голос",
+      tts_speed: "швидкість",
+      ph_optional: "необов'язково",
+      ph_keep: "задай або лиши наявний",
+      ph_pairs: "заповниться після першого повідомлення",
+      fed_open: "Працює", fed_token: "Потрібен токен", fed_off: "Вимкнено", fed_closed: "Порт не відкрито",
+      monitors_of: "Монітори істоти",
       image_read_error: "Не вдалося прочитати зображення. Прибери його або додай ще раз.",
       cu_allow: "Дозволити 30 хв",
       cu_revoke: "Забрати доступ",
@@ -281,7 +413,7 @@
       quiet_start_label: "Початок тихих годин (0–23)",
       quiet_end_label: "Кінець тихих годин (0–23)",
       cal_urls_label: "ICS-посилання календаря (по одному на рядок)",
-      cal_paths_label: "Локальні .ics файли (через кому або рядок)",
+      cal_paths_label: "Локальні .ics файли (по одному на рядок)",
       cal_cli_label: "Команда CLI календаря (необов'язково)",
       enable_email_channel: "Пересилання листів творця",
       enable_email_triage: "Тріаж рахунків і безпеки",
@@ -299,7 +431,7 @@
       api_keys_heading: "Локальні сервери та API-ключі",
       telegram_heading: "Telegram-бот",
       tg_token: "Токен Telegram-бота",
-      tg_chat: "Telegram Chat ID",
+      tg_chat: "ID чату в Telegram",
       save: "Зберегти зміни",
       status_sleeping: "спить",
       status_awake: "не спить",
@@ -370,7 +502,7 @@
       enable_briefing: "Щоденний ранковий брифінг",
       briefing_time: "Час брифінгу (HH:MM)",
       enable_life_checkin: "М'які життєві check-in за щоденником",
-      enable_connectors: "Увімкнути конектори Календаря, Пошти, GitHub та ресурсів",
+      enable_connectors: "Увімкнути конектори Календаря, Пошти, GitHub і MCP-сервери",
       enable_federation: "Увімкнути захищену федерацію по Tailscale (Міка ↔ Тес)",
       federation_hint: "Порт відкривається, щойно задано токен, типово 127.0.0.1:8427. В обох домівках потрібен однаковий токен. Для Tailscale вкажи як адресу IP цього пристрою в мережі Tailscale.",
       starter_briefing: "Запустити ранковий брифінг",
@@ -395,7 +527,7 @@
   ];
 
   const MCP_PRESETS = {
-    github: { name: "github", transport: "stdio", command: "npx", args: "-y, @modelcontextprotocol/server-github", env_keys: "GITHUB_TOKEN", url: "", allow_private: false },
+    github: { name: "github", transport: "stdio", command: "npx", args: "-y, @modelcontextprotocol/server-github", env_keys: "GITHUB_PERSONAL_ACCESS_TOKEN", url: "", allow_private: false },
     fetch: { name: "fetch", transport: "stdio", command: "uvx", args: "mcp-server-fetch", env_keys: "", url: "", allow_private: false },
     filesystem: { name: "workspace", transport: "stdio", command: "npx", args: "-y, @modelcontextprotocol/server-filesystem, /tmp", env_keys: "", url: "", allow_private: false },
     http: { name: "custom-http", transport: "http", command: "", args: "", env_keys: "", url: "http://127.0.0.1:8080/mcp", allow_private: true },
@@ -458,6 +590,7 @@
   let toastTimer = null;
   function showToast(msg) {
     const node = $("toast");
+    ([...document.querySelectorAll("dialog[open]")].pop() || document.body).append(node);  // a dialog covers everything else
     node.textContent = String(msg || "");
     node.hidden = false;
     clearTimeout(toastTimer);
@@ -480,7 +613,9 @@
 
   /* ---- Safe DOM-only Markdown renderer (pure DOM nodes) ---- */
   function appendInlineMarkdown(parent, text) {
-    const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s<]+)/g;
+    // Asterisks with a space inside are multiplication or file patterns, not emphasis.
+    const tokenRe = /(`[^`]+`|\*\*(?!\s)[^*]*[^*\s]\*\*|\*(?!\s)[^*\n]*[^*\s]\*|\[([^\]]+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)|https?:\/\/[^\s<]+)/g;
+    const inWord = (ch) => /[\p{L}\p{N}]/u.test(ch || "");
     let last = 0;
     let m;
     while ((m = tokenRe.exec(text)) !== null) {
@@ -488,6 +623,9 @@
       const tok = m[0];
       if (tok.startsWith("`")) {
         parent.appendChild(el("code", { class: "md-inline-code", text: tok.slice(1, -1) }));
+      } else if (tok.startsWith("*") && (inWord(text[m.index - 1])
+        || (tok.startsWith("**") ? /[([{]\*\*$/.test(tok) : inWord(text[m.index + tok.length])))) {
+        parent.appendChild(document.createTextNode(tok));  // 2*3*4, 10**-3
       } else if (tok.startsWith("**")) {
         parent.appendChild(el("strong", { text: tok.slice(2, -2) }));
       } else if (tok.startsWith("*")) {
@@ -496,7 +634,10 @@
         const a = el("a", { href: m[3], target: "_blank", rel: "noopener noreferrer", text: m[2] });
         parent.appendChild(a);
       } else if (tok.startsWith("http://") || tok.startsWith("https://")) {
-        const cleanUrl = tok.replace(/[.,;:!?)]+$/, "");
+        let cleanUrl = tok.replace(/[.,;:!?"»”]+$/, "");
+        while (cleanUrl.endsWith(")") && cleanUrl.split(")").length > cleanUrl.split("(").length) {
+          cleanUrl = cleanUrl.slice(0, -1).replace(/[.,;:!?"»”]+$/, "");
+        }
         const trailing = tok.slice(cleanUrl.length);
         parent.appendChild(el("a", { href: cleanUrl, target: "_blank", rel: "noopener noreferrer", text: cleanUrl }));
         if (trailing) parent.appendChild(document.createTextNode(trailing));
@@ -551,6 +692,7 @@
       let para = [];
       let listEl = null;
       let listTag = "";
+      let lastNumber;
 
       const flushPara = () => {
         if (!para.length) return;
@@ -565,6 +707,7 @@
           listEl = null;
           listTag = "";
         }
+        lastNumber = undefined;
       };
 
       for (const ln of lines) {
@@ -593,7 +736,7 @@
           continue;
         }
         const ulMatch = trim.match(/^[-*•]\s+(.+)$/);
-        const olMatch = trim.match(/^\d+\.\s+(.+)$/);
+        const olMatch = trim.match(/^(\d+)\.\s+(.+)$/);
         if (ulMatch || olMatch) {
           flushPara();
           const wanted = ulMatch ? "ul" : "ol";
@@ -602,8 +745,11 @@
             listEl = el(wanted);
             listTag = wanted;
           }
-          const li = el("li");
-          appendInlineMarkdown(li, (ulMatch || olMatch)[1]);
+          // The numbers of the author, except in a list that is written as 1. 1. 1. at one indentation
+          const number = olMatch && ln.search(/\S/) + ":" + olMatch[1];
+          const li = el("li", olMatch && number !== lastNumber ? { value: olMatch[1] } : {});
+          lastNumber = number;
+          appendInlineMarkdown(li, ulMatch ? ulMatch[1] : olMatch[2]);
           listEl.appendChild(li);
           continue;
         }
@@ -622,6 +768,7 @@
       const k = node.getAttribute("data-i18n");
       if (k) node.textContent = t(k);
     });
+    document.querySelectorAll("[data-i18n-placeholder]").forEach((node) => { node.placeholder = t(node.dataset.i18nPlaceholder); });
     if ($("chat-input")) $("chat-input").placeholder = t("composer_placeholder");
     document.querySelectorAll(".lang-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.lang === lang);
@@ -777,6 +924,7 @@
   function sendQuickPrompt(text) {
     const input = $("chat-input");
     if (!input) return;
+    if (input.value.trim()) return showToast(t("letter_first"));
     input.value = text;
     autoSizeTextarea(input);
     input.focus();
@@ -1176,14 +1324,16 @@
       return `From: ${sender} | To: ${to} | Subject: ${subj}\n${body}`;
     }
     if (item.action_type === "register_mcp") {
-      const tgt = p.transport === "http" ? String(p.url || "") : `${p.command || ""} ${(p.args || []).join(" ")}`.trim();
+      // Quoted, an argument with spaces or line breaks cannot pass for something else.
+      const shown = (part) => (/^[\w@%+=:,./~-]+$/.test(part) ? part : JSON.stringify(part));
+      const tgt = p.transport === "http" ? String(p.url || "") : [p.command || "", ...(p.args || [])].map((x) => shown(String(x))).join(" ");
       const envs = (p.env_keys || []).join(", ") || "(none)";
-      const priv = p.allow_private ? " | allow_private=true" : "";
+      const priv = (p.allow_private ? " | allow_private=true" : "") + (p.replaces ? " | replaces the existing server of this name" : "");
       const headers = Object.entries(p.headers || {}).map(([name, key]) => `${name}<-$${key}`).join(", ");
-      return `MCP: ${p.name || "?"} (${p.transport || "stdio"}${priv})\nTarget: ${tgt}\nEnv keys: ${envs}${headers ? `\nHeaders: ${headers}` : ""}`;
+      return `MCP for all residents: ${p.name || "?"} (${p.transport || "stdio"}${priv})\nTarget: ${tgt}\nEnv keys: ${envs}${headers ? `\nHeaders: ${headers}` : ""}`;
     }
     if (item.action_type === "add_connector") {
-      return `Connector (${p.kind || "?"}): ${p.value || ""}`;
+      return `Connector (${p.kind || "?"}): ${p.value || ""}${p.replaces ? `\nReplaces: ${p.replaces}` : ""}`;
     }
     try {
       return "Payload: " + JSON.stringify(p);
@@ -1258,6 +1408,16 @@
       }
     }
     banner.hidden = false;
+  }
+
+  /* Who receives the creator's mail alerts. Empty while there is neither a mailbox nor a mail monitor. */
+  function triageRoute(act) {
+    const mail = act?.email_triage;
+    if (!mail || !((mail.enabled && mail.configured) || act.monitors?.some((m) => m.kind === "email_triage"))) return "";
+    if (!mail.enabled) return t("check_triage_disabled");
+    if (!mail.configured) return t("check_disabled");
+    const owner = act.beings?.find((b) => b.id === mail.owner);
+    return `${t("triage_route")} · ${owner ? `${owner.name} (${owner.id})` : mail.owner}`;
   }
 
   async function requestBriefing(id) {
@@ -1435,12 +1595,8 @@
     // 4. Monitors & Life Signals
     const monCard = el("div", { class: "card" }, el("h3", { text: t("act_monitors") }));
     const mons = act.monitors || [];
-    const mail = act.email_triage;
-    if (mail && ((mail.enabled && mail.configured) || mons.some((m) => m.kind === "email_triage"))) {
-      const owner = act.beings?.find((b) => b.id === mail.owner);
-      const recipient = owner ? owner.name + " (" + owner.id + ")" : mail.owner;
-      const route = !mail.enabled ? t("check_triage_disabled") : !mail.configured ? t("check_disabled")
-        : t("triage_route") + " · " + recipient;
+    const route = triageRoute(act);
+    if (route) {
       monCard.appendChild(el("p", { class: "triage-route", text: route }));
       monCard.appendChild(el("p", { class: "muted", text: t("triage_rule") }));
     }
@@ -1656,7 +1812,9 @@
       btnConn.hidden = false;
       btnDisc.hidden = true;
     } else if (st.pending && st.pending.state === "waiting") {
-      textEl.textContent = t("chatgpt_waiting");
+      textEl.textContent = `${t("chatgpt_waiting")} `;
+      const url = String(st.pending.url || "");
+      if (url.startsWith("https://")) textEl.append(el("a", { href: url, target: "_blank", rel: "noopener noreferrer", text: t("chatgpt_open") }));
       btnConn.hidden = false;
       btnDisc.hidden = true;
     } else if (st.pending && st.pending.state === "error") {
@@ -1774,12 +1932,16 @@
     if ($("snav-mcp-count")) $("snav-mcp-count").textContent = String(mcps.length);
     if ($("snav-peers-count")) $("snav-peers-count").textContent = String(peers.length);
 
-    setStatusTag("badge-connectors", hs?.connectors_enabled, "Enabled", "Off");
-    setStatusTag("badge-email", hs?.connectors?.email_configured, "Configured", t("check_disabled"));
-    setStatusTag("badge-github", hs?.github_configured, "Token set", "Public keyless");
-    setStatusTag("badge-federation", hs?.federation_enabled && hs?.federation_token_configured, "Active", hs?.federation_enabled ? "Needs token" : "Off");
+    setStatusTag("badge-connectors", hs?.connectors_enabled, t("tag_enabled"), t("fed_off"));
+    const mailbox = (hs?.email_imap_host || hs?.email_address) && !hs?.email_password_configured && !hs?.email_maildir_path;
+    setStatusTag("badge-email", hs?.connectors?.email_configured, t("tag_configured"), t(mailbox ? "email_password_missing" : "check_disabled"));
+    setStatusTag("badge-github", hs?.github_configured, t("tag_token"), t("tag_keyless"));
+    const listener = hs?.federation_listener || "off";
+    setStatusTag("badge-federation", listener === "open", t("fed_open"),
+      ["off", "token"].includes(listener) ? t("fed_" + listener) : `${t("fed_closed")}: ${listener}`);
 
     // MCP list
+    $("mcp-connectors-off").hidden = Boolean(hs?.connectors_enabled ?? true);
     const mcpBox = $("settings-mcp-list");
     if (mcpBox) {
       mcpBox.replaceChildren();
@@ -1789,7 +1951,7 @@
         for (const s of mcps) {
           const target = s.transport === "http" ? s.url : `${s.command} ${(s.args || []).join(" ")}`.trim();
           const toolCount = (s.tools_cache || []).length;
-          const errStr = s.last_error ? ` · ⚠ ${s.last_error.slice(0, 70)}` : "";
+          const errStr = s.last_error ? ` · ⚠ ${s.last_error}` : "";
           mcpBox.appendChild(
             el(
               "div",
@@ -1797,7 +1959,7 @@
               el(
                 "div",
                 { class: "resource-meta" },
-                el("strong", { text: `${s.name} (${s.transport} · ${toolCount} tools)` }),
+                el("strong", { text: `${s.name} (${s.transport} · ${t("mcp_tools").replace("#", toolCount)})` }),
                 el("span", { text: target + errStr }),
               ),
               el(
@@ -1806,17 +1968,20 @@
                 el("button", {
                   type: "button",
                   class: "btn small ghost",
-                  text: "Sync",
+                  text: t("mcp_sync"),
                   onclick: (ev) => runButtonAction(ev, async () => {
-                    const r = await api(`/api/mcp/${encodeURIComponent(s.id)}/sync`, { method: "POST", body: "{}" });
-                    showToast(`${s.name}: ${r.tools_count || 0} tools`);
-                    await loadState();
+                    try {
+                      const r = await api(`/api/mcp/${encodeURIComponent(s.id)}/sync`, { method: "POST", body: "{}" });
+                      showToast(`${s.name}: ${t("mcp_tools").replace("#", r.tools_count || 0)}`);
+                    } finally {
+                      await loadState();
+                    }
                   }),
                 }),
                 el("button", {
                   type: "button",
                   class: "btn small ghost",
-                  text: s.enabled ? "Disable" : "Enable",
+                  text: t(s.enabled ? "disable" : "enable"),
                   onclick: (ev) => runButtonAction(ev, async () => {
                     await api(`/api/mcp/${encodeURIComponent(s.id)}/toggle`, { method: "POST", body: JSON.stringify({ enabled: !s.enabled }) });
                     await loadState();
@@ -1828,7 +1993,7 @@
                   text: "×",
                   onclick: (ev) => runButtonAction(ev, async () => {
                     await api(`/api/mcp/${encodeURIComponent(s.id)}/delete`, { method: "POST", body: "{}" });
-                    showToast(`Removed MCP '${s.name}'`);
+                    showToast(`${t("removed")}: ${s.name}`);
                     await loadState();
                   }),
                 }),
@@ -1858,10 +2023,10 @@
                 el("button", {
                   type: "button",
                   class: "btn small ghost",
-                  text: "Ping",
+                  text: t("peer_ping"),
                   onclick: (ev) => runButtonAction(ev, async () => {
                     const r = await api(`/api/peers/${encodeURIComponent(p.name)}/ping`, { method: "POST", body: "{}" });
-                    showToast(`Peer '${p.name}' online (${r.remote?.instance || "ok"})`);
+                    showToast(`${p.name}: ${t("peer_online")} (${r.remote?.instance || "ok"})`);
                   }),
                 }),
                 el("button", {
@@ -1870,7 +2035,7 @@
                   text: "×",
                   onclick: (ev) => runButtonAction(ev, async () => {
                     await api(`/api/peers/${encodeURIComponent(p.name)}/delete`, { method: "POST", body: "{}" });
-                    showToast(`Removed peer '${p.name}'`);
+                    showToast(`${t("removed")}: ${p.name}`);
                     await loadState();
                   }),
                 }),
@@ -1884,6 +2049,9 @@
     // Monitors list
     const monsBox = $("settings-monitors-list");
     if (monsBox) {
+      $("settings-monitors-title").textContent = `${t("monitors_of")} ${overview?.being?.name || activeBeingId} (${activeBeingId})`;
+      const route = triageRoute(activityData);
+      $("settings-triage-route").textContent = route && `${route}. ${t("triage_rule")}`;
       monsBox.replaceChildren();
       if (!mons.length) {
         monsBox.appendChild(el("p", { class: "muted", text: t("act_none") }));
@@ -1897,7 +2065,7 @@
                 "div",
                 { class: "resource-meta" },
                 el("strong", { text: `${m.name} [${m.kind}]` }),
-                el("span", { text: `every ${m.interval_minutes}m · ${m.enabled ? "on" : "off"}` }),
+                el("span", { text: `${t("mon_every").replace("#", m.interval_minutes)} · ${t(m.enabled ? "tag_enabled" : "fed_off").toLowerCase()}` }),
               ),
               el(
                 "div",
@@ -1911,7 +2079,7 @@
                 el("button", {
                   type: "button",
                   class: "btn small ghost",
-                  text: m.enabled ? "Off" : "On",
+                  text: m.kind === "email_triage" ? `${t(m.enabled ? "triage_off" : "triage_on")} ${activeBeingId}` : t(m.enabled ? "disable" : "enable"),
                   onclick: (ev) => runButtonAction(ev, async () => {
                     await api(`/api/monitors/${m.id}/toggle`, { method: "POST", body: JSON.stringify({ enabled: !m.enabled }) });
                     await loadState();
@@ -1923,7 +2091,7 @@
                   text: "×",
                   onclick: (ev) => runButtonAction(ev, async () => {
                     await api(`/api/monitors/${m.id}/delete`, { method: "POST", body: "{}" });
-                    showToast(`Removed monitor '${m.name}'`);
+                    showToast(`${t("removed")}: ${m.name}`);
                     await loadState();
                   }),
                 }),
@@ -1935,12 +2103,30 @@
     }
   }
 
+  // The fields of an entry that is not added yet
+  const NEW_ENTRY = { mcp: ["mcp-name", "mcp-command", "mcp-args", "mcp-url", "mcp-env-keys"], federation: ["peer-name", "peer-url"],
+    monitors: ["mon-name", "mon-url"] };
+  const clearNewEntry = (section) => NEW_ENTRY[section].forEach((id) => { $(id).value = ""; });
+  const newEntry = (section) => NEW_ENTRY[section].filter((id) => !$(id).closest("[hidden]")).map((id) => $(id).value.trim()).join("\n");
+  const adding = {};
+  async function addEntry(section, path, entry) {
+    const sent = adding[section] = newEntry(section);
+    try {
+      const res = await api(path, { method: "POST", body: JSON.stringify(entry) });
+      if (newEntry(section) === sent) clearNewEntry(section);  // the next one may be typed in already
+      return res;
+    } finally {
+      delete adding[section];
+    }
+  }
+
   let settingsShown = {};
   async function openSettings(section = "general") {
     // The CLI may have changed settings since this tab last looked.
     const hs = (await api("/api/state").catch(() => homeState)) || {};
     if ($("settings-dialog").open) return;  // clicked twice on a slow line
     for (const secret of document.querySelectorAll("#settings-form input[type=password]")) secret.value = "";
+    Object.keys(NEW_ENTRY).forEach(clearNewEntry);
     $("set-web-enabled").checked = Boolean(hs.web_enabled ?? true);
     $("set-server-mode").checked = Boolean(hs.server_mode ?? true);
     $("set-cu-mode").value = hs.computer_use_mode || "ask";
@@ -1951,8 +2137,9 @@
     if ($("set-tts-rate")) $("set-tts-rate").value = String(hs.tts?.speaking_rate ?? 1.0);
     const tts = hs.tts;
     $("tts-status-line").textContent = tts?.configured
-      ? `Chirp 3 HD: ${tts.keys_count} key(s) · ${Number(tts.total_remaining_chars).toLocaleString()} free chars left this month (voice: ${tts.voice_default}, rate: ${Number(tts.speaking_rate ?? 1.0).toFixed(2)}x)`
-      : "Chirp 3 HD: no GOOGLE_TTS_API_KEY configured yet";
+      ? ["Chirp 3 HD", `${t("tts_keys")}: ${tts.keys_count}`, `${t("tts_left")}: ${Number(tts.total_remaining_chars).toLocaleString()}`,
+        `${t("tts_voice")}: ${tts.voice_default}`, `${t("tts_speed")}: ${Number(tts.speaking_rate ?? 1.0).toFixed(2)}×`].join(" · ")
+      : t("tts_missing");
     $("set-tg-chat").value = hs.telegram_chat_id || "";
     if ($("set-life-partner")) $("set-life-partner").checked = Boolean(hs.life_partner_mode ?? true);
     if ($("set-briefing-enabled")) $("set-briefing-enabled").checked = Boolean(hs.morning_briefing_enabled ?? true);
@@ -1963,7 +2150,7 @@
     if ($("set-quiet-end")) $("set-quiet-end").value = String(hs.quiet_hours_end ?? 8);
     if ($("set-connectors-enabled")) $("set-connectors-enabled").checked = Boolean(hs.connectors_enabled ?? true);
     if ($("set-cal-urls")) $("set-cal-urls").value = (hs.calendar_ics_urls || []).join("\n");
-    if ($("set-cal-paths")) $("set-cal-paths").value = (hs.calendar_ics_paths || []).join(", ");
+    if ($("set-cal-paths")) $("set-cal-paths").value = (hs.calendar_ics_paths || []).join("\n");
     if ($("set-cal-cli")) $("set-cal-cli").value = hs.calendar_cli_cmd || "";
     if ($("set-email-channel")) $("set-email-channel").checked = Boolean(hs.email_channel_enabled ?? true);
     if ($("set-email-triage")) $("set-email-triage").checked = Boolean(hs.email_triage_enabled ?? true);
@@ -2124,12 +2311,14 @@
       activeTab = btn.dataset.tab;
       document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b === btn));
       document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${activeTab}`));
+      if (activeTab === "letters") autoSizeTextarea($("chat-input"));
     });
   });
 
   $("btn-attach-image").addEventListener("click", () => $("chat-image-input").click());
   $("btn-slash-trigger")?.addEventListener("click", () => {
     const input = $("chat-input");
+    if (input.value.trim() && !input.value.startsWith("/")) return showToast(t("letter_first"));
     if (!input.value.startsWith("/")) input.value = "/";
     input.focus();
     updateSlashMenu();
@@ -2172,6 +2361,10 @@
     }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
+      const typed = e.target.value.trim().toLowerCase();
+      if (typed === "/") return;  // no command yet, and nothing to send
+      const first = !$("slash-menu").hidden && !SLASH_COMMANDS.some((c) => c.cmd.trim() === typed) && $("slash-menu").querySelector(".slash-item");
+      if (first) return first.click();
       if ($("slash-menu")) $("slash-menu").hidden = true;
       $("chat-form").requestSubmit();
     }
@@ -2317,52 +2510,38 @@
     const transport = $("mcp-transport").value;
     const argsList = $("mcp-args").value.split(",").map((x) => x.trim()).filter(Boolean);
     const envList = $("mcp-env-keys").value.split(",").map((x) => x.trim()).filter(Boolean);
-    const res = await api("/api/mcp", {
-      method: "POST",
-      body: JSON.stringify({
-        name: $("mcp-name").value.trim(),
-        transport,
-        command: $("mcp-command").value.trim(),
-        args: argsList,
-        url: $("mcp-url").value.trim(),
-        env_keys: envList,
-        allow_private: $("mcp-allow-private").checked,
-        sync: true,
-      }),
+    const res = await addEntry("mcp", "/api/mcp", {
+      name: $("mcp-name").value.trim(),
+      transport,
+      command: $("mcp-command").value.trim(),
+      args: argsList,
+      url: $("mcp-url").value.trim(),
+      env_keys: envList,
+      allow_private: $("mcp-allow-private").checked,
+      sync: true,
     });
-    const tcnt = res.sync?.tools_count ?? 0;
-    showToast(res.sync?.ok ? `MCP '${res.server.name}' connected (${tcnt} tools)` : `MCP '${res.server.name}' saved (${res.sync?.error || "sync pending"})`);
-    $("mcp-name").value = "";
     await loadState();
+    showToast([`${t("added")}: ${res.server.name}`, res.sync?.ok ? t("mcp_tools").replace("#", res.sync.tools_count) : `⚠ ${res.sync?.error || ""}`,
+      (homeState?.connectors_enabled ?? true) ? "" : t("mcp_connectors_off")].filter(Boolean).join(" · "));
   }));
 
   $("btn-add-peer")?.addEventListener("click", (ev) => runButtonAction(ev, async () => {
-    const res = await api("/api/peers", {
-      method: "POST",
-      body: JSON.stringify({ name: $("peer-name").value.trim(), url: $("peer-url").value.trim() }),
-    });
-    showToast(`Peer '${res.peer.name}' added`);
-    $("peer-name").value = "";
-    $("peer-url").value = "";
+    const res = await addEntry("federation", "/api/peers", { name: $("peer-name").value.trim(), url: $("peer-url").value.trim() });
+    showToast(`${t("added")}: ${res.peer.name}`);
     await loadState();
   }));
 
   $("btn-add-monitor")?.addEventListener("click", (ev) => runButtonAction(ev, async () => {
     const kind = $("mon-kind").value;
     const cfg = kind === "http" ? { url: $("mon-url").value.trim() } : {};
-    const res = await api("/api/monitors", {
-      method: "POST",
-      body: JSON.stringify({
-        being_id: activeBeingId,
-        name: $("mon-name").value.trim(),
-        kind,
-        config: cfg,
-        interval_minutes: Number($("mon-interval").value || 15),
-      }),
+    const res = await addEntry("monitors", "/api/monitors", {
+      being_id: activeBeingId,
+      name: $("mon-name").value.trim(),
+      kind,
+      config: cfg,
+      interval_minutes: Number($("mon-interval").value || 15),
     });
-    showToast(`Monitor '${res.monitor.name}' added`);
-    $("mon-name").value = "";
-    $("mon-url").value = "";
+    showToast(`${t("added")}: ${res.monitor.name}`);
     await loadState();
   }));
 
@@ -2372,7 +2551,7 @@
       const val = $(id).value.trim();
       if (val) apiKeys[prov] = val;
     }
-    const splitLines = (raw) => String(raw || "").split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
+    const split = (raw, at) => String(raw || "").split(at).map((s) => s.trim()).filter(Boolean);
 
     const payload = {
       web_enabled: $("set-web-enabled").checked,
@@ -2414,14 +2593,14 @@
     if ($("set-quiet-end")?.value) payload.quiet_hours_end = Number($("set-quiet-end").value);
 
     if ($("set-connectors-enabled")) payload.connectors_enabled = $("set-connectors-enabled").checked;
-    if ($("set-cal-urls")) payload.calendar_ics_urls = splitLines($("set-cal-urls").value);
-    if ($("set-cal-paths")) payload.calendar_ics_paths = splitLines($("set-cal-paths").value);
+    if ($("set-cal-urls")) payload.calendar_ics_urls = split($("set-cal-urls").value, "\n");
+    if ($("set-cal-paths")) payload.calendar_ics_paths = split($("set-cal-paths").value, "\n");
     if ($("set-cal-cli")) payload.calendar_cli_cmd = $("set-cal-cli").value.trim();
 
     if ($("set-email-channel")) payload.email_channel_enabled = $("set-email-channel").checked;
     if ($("set-email-triage")) payload.email_triage_enabled = $("set-email-triage").checked;
     if ($("set-email-address")) payload.email_address = $("set-email-address").value.trim();
-    if ($("set-email-senders")) payload.email_allowed_senders = splitLines($("set-email-senders").value);
+    if ($("set-email-senders")) payload.email_allowed_senders = split($("set-email-senders").value, /[\n,]+/);
     if ($("set-email-imap")) payload.email_imap_host = $("set-email-imap").value.trim();
     if ($("set-email-smtp")) payload.email_smtp_host = $("set-email-smtp").value.trim();
     if ($("set-email-maildir")) payload.email_maildir_path = $("set-email-maildir").value.trim();
@@ -2434,6 +2613,17 @@
     return payload;
   }
 
+  // Enter in the fields of a new entry adds it. The form around them would save the settings and close.
+  for (const [prefix, button] of [["mcp", "btn-add-mcp"], ["peer", "btn-add-peer"], ["mon", "btn-add-monitor"]]) {
+    for (const field of document.querySelectorAll(`#settings-form input[id^="${prefix}-"]`)) {
+      field.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter") return;
+        e.preventDefault();
+        $(button).click();
+      });
+    }
+  }
+
   // The browser cannot point at a wrong value in a section that is not shown.
   $("settings-form").addEventListener("invalid", (e) => {
     const pane = e.target.closest(".settings-pane");
@@ -2444,6 +2634,15 @@
     e.preventDefault();
     // Post only what was changed here: the CLI may have changed the rest while the dialog was open.
     const payload = readSettingsForm();
+    const unfinished = Object.keys(NEW_ENTRY).find((section) => newEntry(section).trim() && newEntry(section) !== adding[section]);
+    if (unfinished) {
+      setSettingsSection(unfinished);
+      return showToast(t("not_added"));
+    }
+    for (const [name, url] of Object.entries(settingsShown.provider_urls || {})) {
+      if (payload.provider_urls?.[name] === url) delete payload.provider_urls[name];
+    }
+    if (payload.provider_urls && !Object.keys(payload.provider_urls).length) delete payload.provider_urls;
     for (const key of Object.keys(payload)) {
       if (JSON.stringify(payload[key]) === JSON.stringify(settingsShown[key])) delete payload[key];
     }
@@ -2521,8 +2720,10 @@
   });
 
   for (const dlg of [$("model-dialog"), $("settings-dialog")]) {
+    let pressed = null;  // text selected with the mouse may end outside of the dialog
+    dlg.addEventListener("pointerdown", (e) => { pressed = e.target; });
     dlg.addEventListener("click", (e) => {
-      if (e.target === dlg) dlg.close();
+      if (e.target === dlg && pressed === dlg) dlg.close();
     });
   }
 

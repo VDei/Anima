@@ -66,7 +66,9 @@ _KV_SECRET_RE = re.compile(
     r"id[_-]?token|client[_-]?secret|auth[_-]?token|session[_-]?id|csrf[_-]?token|cookie|signature)\b"
     r"['\"]?\s*[:=]\s*['\"]?)([^'\"\s&,;}\r\n]+)"
 )
-_OPAQUE_TOKEN_RE = re.compile(r"\b(?=[A-Za-z0-9_-]{40,}\b)(?=.*[A-Z])(?=.*[a-z])(?=.*\d)[A-Za-z0-9_-]+\b")
+_OPAQUE_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]{40})(?=[a-z0-9_-]*[A-Z])(?=[A-Z0-9_-]*[a-z])(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]+"
+)
 _UNTRUSTED_TAG_RE = re.compile(r"<\s*(/?)\s*untrusted_web_content\b", re.IGNORECASE)
 
 
@@ -83,6 +85,12 @@ def redact_all_secrets(text: str, secret: str = "") -> str:
     out = _KV_SECRET_RE.sub(lambda m: f"{m.group(1)}[REDACTED]", out)
     out = _OPAQUE_TOKEN_RE.sub("[REDACTED_TOKEN]", out)
     return out
+
+
+def redact_known_secrets(text: str) -> str:
+    """Scrub only what has the shape of a key. For answers whose long identifiers are needed for the next request."""
+    out = _BEARER_RE.sub("Bearer [REDACTED]", text)
+    return _KNOWN_KEY_RE.sub("[REDACTED_KEY]", _JWT_RE.sub("[REDACTED_JWT]", out))
 
 
 def _has_credential_params(parsed: urllib.parse.SplitResult | urllib.parse.ParseResult) -> bool:

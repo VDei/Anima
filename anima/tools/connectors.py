@@ -13,9 +13,11 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import shlex
 import subprocess
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -32,6 +34,7 @@ from .web import _NoRedirectHandler, _is_public_url as _web_is_public_url, _read
 RDATE_GROUP_GAP = 12 * 3600
 STALE_REVISION = "Older calendar revisions were ignored."
 PARTIAL_CALENDAR = "Partial calendar. Some events may be missing."
+NO_CALENDAR = "No calendar is connected yet. Propose one with connectors(action='propose_source')."
 
 _UNTRUSTED_NOTICE = (
     "External connector data below comes from outside sources (calendar/email/web). "
@@ -77,6 +80,26 @@ def wrap_untrusted_external(source: str, text: str) -> str:
     safe_src = re.sub(r'[^a-zA-Z0-9_.:/-]+', "_", str(source or "external"))[:80]
     cleaned = _UNTRUSTED_EXT_TAG_RE.sub(lambda m: f"[{m.group(1)}untrusted_external_content]", str(text or ""))
     return f'<untrusted_external_content source="{safe_src}">\n{cleaned}\n</untrusted_external_content>'
+
+
+ROOM_NEEDS_SERVER_MODE = "This command names a file or folder in a resident's room, which she can change. It runs only with Server Mode on."
+
+
+def names_a_room(config: Config, cmd: list[str]) -> bool:
+    """The creator approves a command, not the file behind it, and a resident can change the files of her room."""
+    def bare(said: Any) -> str:
+        return re.sub(r"[\\'\"]", "", str(said)).casefold()
+
+    names = {bare(name) for name in (config.rooms_dir, config.rooms_dir.resolve())}
+    for part in cmd:
+        text = os.path.expandvars(part).replace("~", os.path.expanduser("~"))  # a shell line may have it in the middle
+        try:
+            path = Path(text).resolve()
+        except (OSError, RuntimeError, ValueError):  # no path at all
+            path = Path()
+        if any(name in bare(said) for name in names for said in (text, path)):
+            return True
+    return False
 
 
 def connector_page(
@@ -792,6 +815,20 @@ def _strip_private_keys(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{k: v for k, v in e.items() if not k.startswith("_")} for e in events]
 
 
+def _github_line(act: str, item: dict[str, Any]) -> str:
+    if act == "github_notifications":
+        subj = item.get("subject") or {}
+        return (f"- [{item.get('reason', 'update')}] {(item.get('repository') or {}).get('full_name') or ''}: "
+                f"{subj.get('type', '')} — {subj.get('title', '')}")
+    user = (item.get("user") or {}).get("login") or "?"
+    if act == "github_prs":
+        head = (item.get("head") or {}).get("ref") or ""
+        draft = " [DRAFT]" if item.get("draft") else ""
+        return f"- PR #{item.get('number')}{draft}: {item.get('title')} (by {user}, branch `{head}`) — {item.get('html_url')}"
+    labels = ", ".join(str(lb.get("name") or "") for lb in (item.get("labels") or []) if isinstance(lb, dict))
+    return f"- Issue #{item.get('number')}{f' [{labels}]' if labels else ''}: {item.get('title')} (by {user}) — {item.get('html_url')}"
+
+
 class ConnectorManager:
     """Creator-gated read-only access to Calendar and Email triage sources."""
 
@@ -812,8 +849,11 @@ class ConnectorManager:
             "telegram_configured": bool(self.config.get_telegram_token()),
         }
 
-    def fetch_github(self, action: str, *, repo: str = "", limit: int = 10) -> dict[str, Any]:
-        """Read-only GitHub REST API connector (repos, PRs, issues, notifications; pure stdlib)."""
+    def fetch_github(self, action: str, *, repo: str = "", limit: int = 10, offset: int = 0) -> dict[str, Any]:
+        """Read-only GitHub REST API connector (repos, PRs, issues, notifications; pure stdlib).
+
+        `lines` holds everything up to `offset + limit`, `more` says whether GitHub has further items.
+        """
         self._require_enabled()
         act = str(action or "github_repo").strip().lower()
         lim = max(1, min(25, int(limit or 10)))
@@ -827,81 +867,83 @@ class ConnectorManager:
             headers["Authorization"] = f"Bearer {token}"
 
         clean_repo = str(repo or "").strip().strip("/")
-        if act != "github_notifications":
-            if not re.match(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$", clean_repo):
-                raise ValueError("Provide 'repo' in 'owner/name' format (e.g. 'VDei/Anima').")
-
-        if act == "github_repo":
-            url = f"https://api.github.com/repos/{clean_repo}"
-        elif act == "github_prs":
-            url = f"https://api.github.com/repos/{clean_repo}/pulls?state=open&per_page={lim}"
-        elif act == "github_issues":
-            url = f"https://api.github.com/repos/{clean_repo}/issues?state=open&per_page={lim}"
-        elif act == "github_notifications":
+        if act not in ("github_repo", "github_prs", "github_issues", "github_notifications"):
+            raise ValueError(f"Unsupported GitHub connector action '{act}'.")
+        if act == "github_notifications":
+            clean_repo = ""
             if not token:
                 raise PermissionError("GITHUB_TOKEN is required to read private GitHub notifications (set it in Settings → Integrations or .env).")
-            url = f"https://api.github.com/notifications?per_page={lim}"
-        else:
-            raise ValueError(f"Unsupported GitHub connector action '{act}'.")
+        elif not re.match(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$", clean_repo):
+            raise ValueError("Provide 'repo' in 'owner/name' format (e.g. 'VDei/Anima').")
+        path = {
+            "github_repo": f"repos/{clean_repo}",
+            "github_prs": f"repos/{clean_repo}/pulls?state=open&per_page=50&page=",
+            "github_issues": f"repos/{clean_repo}/issues?state=open&per_page=50&page=",
+            "github_notifications": "notifications?per_page=50&page=",
+        }[act]
+        deadline = time.monotonic() + 25  # for all pages together
 
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
-            _NoRedirectHandler(),
-            *deadline_handlers(15.0),
-        )
-        req = urllib.request.Request(url, headers=headers)
-        try:
-            with opener.open(req, timeout=15) as resp:
-                raw = _read_bounded(resp, 1_000_000, timeout=15.0).decode("utf-8", errors="replace")
-        except urllib.error.HTTPError as exc:
+        def read(address: str) -> Any:
+            left = max(1.0, min(15.0, deadline - time.monotonic()))
+            opener = urllib.request.build_opener(_NoRedirectHandler(), *deadline_handlers(left))
+            req = urllib.request.Request(f"https://api.github.com/{address}", headers=headers)
             try:
-                detail = exc.read(300).decode("utf-8", errors="replace")
-            except Exception:
-                detail = ""
-            finally:
+                with opener.open(req, timeout=left) as resp:
+                    return json.loads(_read_bounded(resp, 10_000_000, timeout=left).decode("utf-8", errors="replace"))
+            except urllib.error.HTTPError as exc:
                 try:
-                    exc.close()
+                    detail = exc.read(300).decode("utf-8", errors="replace")
                 except Exception:
-                    pass
-            raise RuntimeError(f"GitHub HTTP {exc.code}: {redact_all_secrets(detail or str(exc.reason), token)}") from exc
+                    detail = ""
+                finally:
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
+                raise RuntimeError(f"GitHub HTTP {exc.code}: {redact_all_secrets(detail or str(exc.reason), token)}") from exc
 
-        data = json.loads(raw)
         lines: list[str] = []
-        if act == "github_repo" and isinstance(data, dict):
+        more = False
+        if act == "github_repo":
+            data = read(path)
             lines.append(
                 f"{data.get('full_name', clean_repo)} — {data.get('description') or '(no description)'}\n"
                 f"Default branch: {data.get('default_branch', 'main')} | Stars: {data.get('stargazers_count', 0)} | "
                 f"Open issues/PRs: {data.get('open_issues_count', 0)} | Updated: {str(data.get('updated_at') or '')[:16]}"
             )
-        elif act == "github_prs" and isinstance(data, list):
-            for pr in data[:lim]:
-                user = (pr.get("user") or {}).get("login") or "?"
-                head = (pr.get("head") or {}).get("ref") or ""
-                draft = " [DRAFT]" if pr.get("draft") else ""
-                lines.append(f"- PR #{pr.get('number')}{draft}: {pr.get('title')} (by {user}, branch `{head}`) — {pr.get('html_url')}")
-        elif act == "github_issues" and isinstance(data, list):
-            for iss in data[:lim]:
-                if "pull_request" in iss:
-                    continue
-                user = (iss.get("user") or {}).get("login") or "?"
-                labels = ", ".join(str(lb.get("name") or "") for lb in (iss.get("labels") or []) if isinstance(lb, dict))
-                lbl = f" [{labels}]" if labels else ""
-                lines.append(f"- Issue #{iss.get('number')}{lbl}: {iss.get('title')} (by {user}) — {iss.get('html_url')}")
-        elif act == "github_notifications" and isinstance(data, list):
-            for n in data[:lim]:
-                subj = n.get("subject") or {}
-                rp = (n.get("repository") or {}).get("full_name") or ""
-                lines.append(f"- [{n.get('reason', 'update')}] {rp}: {subj.get('type', '')} — {subj.get('title', '')}")
+        else:
+            for number in range(1, 11):
+                try:
+                    rows = read(f"{path}{number}")
+                except (OSError, RuntimeError, ValueError) as exc:
+                    if not lines:
+                        raise
+                    lines, more = lines[:offset + lim], False
+                    lines.append(f"- (The list goes on at GitHub, but page {number} could not be read: {str(exc)[:200]})")
+                    break
+                rows = rows if isinstance(rows, list) else []
+                # GitHub counts pull requests among the issues.
+                lines += [_github_line(act, row) for row in rows if act != "github_issues" or "pull_request" not in row]
+                more = len(rows) == 50
+                if not more or len(lines) > offset + lim or time.monotonic() > deadline:
+                    break
+            if more and number == 10 and len(lines) <= offset + lim:
+                more = False
+                lines.append("- (The list goes on at GitHub. Only its newest 500 entries can be read here.)")
+            more = more or len(lines) > offset + lim
+            lines = lines[:offset + lim]
 
-        body = redact_all_secrets("\n".join(lines) if lines else "(No matching items found.)", token)
+        lines = [redact_all_secrets(line, token) for line in lines]
         return {
             "ok": True,
             "action": act,
             "repo": clean_repo,
             "count": len(lines),
-            "lines": [redact_all_secrets(line, token) for line in lines],
+            "lines": lines,
+            "more": more,
             "notice": _UNTRUSTED_NOTICE,
-            "untrusted_text": wrap_untrusted_external(f"github:{clean_repo or 'notifications'}", body),
+            "untrusted_text": wrap_untrusted_external(
+                f"github:{clean_repo or 'notifications'}", "\n".join(lines) if lines else "(No matching items found.)"),
         }
 
     def _require_enabled(self) -> None:
@@ -1309,7 +1351,9 @@ class ConnectorManager:
         if cli_cmd:
             try:
                 argv = shlex.split(cli_cmd)
-                if argv:
+                if argv and not self.config.server_mode and names_a_room(self.config, argv):
+                    problems.append(f"Calendar command: {ROOM_NEEDS_SERVER_MODE}")
+                elif argv:
                     res = subprocess.run(argv, capture_output=True, text=True, timeout=15, shell=False)
                     if res.returncode:
                         raise ValueError("Calendar command failed")
@@ -1359,7 +1403,9 @@ class ConnectorManager:
         if components is None or not self.calendar_read_current(proof) or self.calendar_sources() != sources:
             problems.append("Calendar unavailable. A newer scan or settings change superseded this result.")
             return []
-        if not loaded:
+        if not loaded and not self.calendar_source_ids():
+            problems.insert(0, NO_CALENDAR)
+        elif not loaded:
             problems.insert(0, "Calendar unavailable. The schedule could not be verified.")
         elif problems:
             problems.insert(0, PARTIAL_CALENDAR)

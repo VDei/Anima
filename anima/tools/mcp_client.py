@@ -18,36 +18,64 @@ import json
 import logging
 import os
 import re
+import signal
 import subprocess
 import threading
 import time
 import urllib.error
 import urllib.request
-from typing import Any
+from collections import deque
+from pathlib import Path
+from typing import Any, Callable
 
 from ..config import Config
 from ..store import Store, parse_row_id, utc_now
-from .connectors import wrap_untrusted_external
-from .web import _NoRedirectHandler, _is_public_url, _read_bounded, deadline_handlers, redact_all_secrets
+from .connectors import ROOM_NEEDS_SERVER_MODE, names_a_room, wrap_untrusted_external
+from .web import (
+    _NoRedirectHandler, _is_public_url, _read_bounded, deadline_handlers, plain_http_to_internet, proxy_handlers,
+    redact_known_secrets,
+)
 
 log = logging.getLogger("anima.mcp")
 
 _NAME_RE = re.compile(r"^[a-zA-Z0-9._-]{1,60}$")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,79}$")
+_HEADER_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+_PLAIN_HTTP_ERROR = "Plain http would show the keys to anyone on the way. Use https://, or the IP address of a device in your own network."
 _SAFE_BASE_ENV_KEYS = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TEMP", "TMP", "USER", "TERM", "SSL_CERT_FILE", "SSL_CERT_DIR")
-MAX_MCP_RESPONSE_BYTES = 1_000_000
+MAX_MCP_RESPONSE_BYTES = 20_000_000  # a screenshot is sent as text
+MAX_MCP_RESULT_CHARS = 200_000
+MAX_MCP_TOOLS = 200
 
 
-def _clean_str_list(val: Any, *, max_items: int = 32, max_len: int = 300) -> list[str]:
-    if not val:
-        return []
+def _clean_str_list(val: Any, what: str, *, max_items: int, max_len: int) -> list[str]:
+    """A list as it is, or text with commas. Too much is refused: the creator must approve exactly what was proposed."""
     if isinstance(val, str):
         items = [x.strip() for x in val.split(",") if x.strip()]
     elif isinstance(val, list):
-        items = [str(x).strip() for x in val if str(x).strip()]
+        items = [str(x) for x in val]
     else:
-        return []
-    return [x[:max_len] for x in items[:max_items]]
+        items = []
+    if len(items) > max_items or any(len(x) > max_len for x in items):
+        raise ValueError(f"MCP {what}: at most {max_items} of up to {max_len} characters each.")
+    return items
+
+
+def _ask(send: Callable[[str, dict[str, Any]], dict[str, Any]], method: str, params: dict[str, Any]) -> dict[str, Any]:
+    """One answer. A server may hand out its tools in pages."""
+    answer = send(method, params)
+    if method != "tools/list":
+        return answer
+    tools: dict[str, Any] = {}
+    page, seen = answer, set()
+    while True:
+        tools.update((str(t["name"]), t) for t in page.get("tools") or [] if isinstance(t, dict) and t.get("name"))
+        cursor = page.get("nextCursor")
+        if not cursor or str(cursor) in seen or len(tools) >= MAX_MCP_TOOLS:
+            break
+        seen.add(str(cursor))
+        page = send(method, {**params, "cursor": cursor})  # a failure is reported: half a list would be saved as the whole
+    return {**answer, "tools": list(tools.values())}
 
 
 def _format_mcp_result(result: dict[str, Any]) -> str:
@@ -82,22 +110,28 @@ def _format_mcp_result(result: dict[str, Any]) -> str:
     return f"[MCP tool reported error]\n{text}" if is_err else text
 
 
-def _parse_sse_jsonrpc(raw_text: str, expected_id: int) -> dict[str, Any]:
-    """Extract the matching JSON-RPC response object from a Streamable HTTP SSE body."""
-    for line in raw_text.splitlines():
-        s = line.strip()
-        if not s.startswith("data:"):
-            continue
-        payload = s[5:].strip()
-        if not payload or payload == "[DONE]":
-            continue
-        try:
-            obj = json.loads(payload)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict) and obj.get("id") == expected_id:
-            return obj
-    raise RuntimeError("MCP HTTP SSE stream ended without an answer.")  # progress notes are not one
+def _read_sse_answer(resp: Any, expected_id: int) -> dict[str, Any]:
+    """The JSON-RPC answer from an event stream, without waiting for the end of the stream."""
+    data: list[str] = []
+    size = 0
+    while True:
+        raw = resp.readline(MAX_MCP_RESPONSE_BYTES + 1)
+        size += len(raw)
+        if size > MAX_MCP_RESPONSE_BYTES:
+            raise ValueError("MCP HTTP server sent an answer that is too large.")
+        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+        if line.startswith("data:"):
+            data.append(line[5:].removeprefix(" "))
+        elif not line and data:  # the end of an event
+            try:
+                msg = json.loads("\n".join(data))
+            except ValueError:
+                msg = None
+            if isinstance(msg, dict) and msg.get("id") == expected_id and "method" not in msg:
+                return msg
+            data = []
+        if not raw:
+            raise RuntimeError("MCP HTTP SSE stream ended without an answer.")  # progress notes are not one
 
 
 class MCPManager:
@@ -106,6 +140,7 @@ class MCPManager:
     def __init__(self, store: Store, config: Config) -> None:
         self.store = store
         self.config = config
+        self.on_change: Callable[[], None] = lambda: None
 
     def _decode_row(self, row: dict[str, Any]) -> dict[str, Any]:
         out = dict(row)
@@ -149,6 +184,7 @@ class MCPManager:
         env_keys: list[str] | str | None = None,
         headers: dict[str, str] | None = None,
         allow_private: bool = False,
+        resolve_dns: bool = True,
     ) -> dict[str, Any]:
         clean_name = str(name or "").strip()
         if not _NAME_RE.match(clean_name):
@@ -156,31 +192,34 @@ class MCPManager:
         trans = str(transport or "stdio").strip().lower()
         if trans not in ("stdio", "http"):
             raise ValueError("MCP transport must be 'stdio' or 'http'.")
-        clean_cmd = str(command or "").strip()[:300]
-        clean_args = _clean_str_list(args, max_items=40, max_len=400)
-        clean_url = str(url or "").strip()[:1000]
-        clean_env = [k for k in _clean_str_list(env_keys, max_items=24, max_len=80) if _ENV_KEY_RE.match(k)]
-        clean_headers: dict[str, str] = {}
-        if isinstance(headers, dict):
-            for hk, hv in list(headers.items())[:12]:
-                k = re.sub(r"[\r\n:]+", "", str(hk or "").strip())[:80]
-                v = str(hv or "").strip()[:80]
-                if k and _ENV_KEY_RE.match(v):
-                    clean_headers[k] = v
+        clean_cmd = str(command or "").strip()
+        clean_args = _clean_str_list(args, "arguments", max_items=40, max_len=1000)
+        clean_url = str(url or "").strip()
+        if len(clean_cmd) > 300 or len(clean_url) > 1000:
+            raise ValueError("MCP command or URL is too long (at most 300 and 1000 characters).")
+        clean_env = _clean_str_list(env_keys, "env_keys", max_items=24, max_len=80)
+        clean_headers = {str(k).strip(): str(v).strip() for k, v in (headers if isinstance(headers, dict) else {}).items()}
+        for name_ in (*clean_env, *clean_headers.values()):
+            if not _ENV_KEY_RE.match(name_):
+                raise ValueError(f"'{name_[:80]}' is not the name of an environment variable.")
+        if len(clean_headers) > 12 or not all(_HEADER_RE.match(k) for k in clean_headers):
+            raise ValueError("MCP headers: at most 12, each a plain header name with the name of an environment variable.")
 
         if trans == "stdio":
             if not clean_cmd:
                 raise ValueError("stdio MCP server requires a non-empty 'command' (e.g. 'npx' or 'python3').")
-            if any(ch in clean_cmd for ch in ("\r", "\n", "\x00")):
+            if any(ord(ch) < 32 for ch in clean_cmd) or any("\x00" in arg for arg in clean_args):
                 raise ValueError("MCP command contains forbidden control characters.")
             clean_url = ""
         else:
             if not clean_url.startswith(("http://", "https://")) or any(ch in clean_url for ch in ("\r", "\n", "\x00")):
                 raise ValueError("http MCP server requires a valid http:// or https:// URL.")
             if not allow_private:
-                ok, reason = _is_public_url(clean_url, resolve_dns=True, check_query_secrets=False)
+                ok, reason = _is_public_url(clean_url, resolve_dns=resolve_dns, check_query_secrets=False)
                 if not ok:
                     raise ValueError(f"MCP HTTP URL blocked by SSRF guard: {reason} (creator can enable allow_private for local/Tailscale servers).")
+            if resolve_dns and (clean_env or clean_headers) and plain_http_to_internet(clean_url):
+                raise ValueError(_PLAIN_HTTP_ERROR)
             clean_cmd = ""
             clean_args = []
 
@@ -207,6 +246,7 @@ class MCPManager:
         headers: dict[str, str] | None = None,
         allow_private: bool = False,
         enabled: bool = True,
+        resolve_dns: bool = True,
     ) -> dict[str, Any]:
         spec = self.validate_spec(
             name=name,
@@ -217,6 +257,7 @@ class MCPManager:
             env_keys=env_keys,
             headers=headers,
             allow_private=allow_private,
+            resolve_dns=resolve_dns,
         )
         now = utc_now()
         with self.store.tx() as c:
@@ -225,7 +266,7 @@ class MCPManager:
                 sid = int(existing["id"])
                 c.execute(
                     "UPDATE mcp_servers SET name=?, transport=?, command=?, args=?, url=?, env_keys=?, headers=?, "
-                    "allow_private=?, enabled=?, last_error='', updated_at=? WHERE id=?",
+                    "allow_private=?, enabled=?, last_error='', updated_at=?, tools_cache='[]' WHERE id=?",
                     (
                         spec["name"],
                         spec["transport"],
@@ -260,6 +301,7 @@ class MCPManager:
                 )
                 sid = int(cur.lastrowid)
             row = c.execute("SELECT * FROM mcp_servers WHERE id = ?", (sid,)).fetchone()
+            self.store.after_commit(self.on_change)
         return self._decode_row(dict(row))
 
     def toggle_server(self, ref: str | int, enabled: bool) -> dict[str, Any] | None:
@@ -269,6 +311,7 @@ class MCPManager:
         with self.store.tx() as c:
             c.execute("UPDATE mcp_servers SET enabled = ?, updated_at = ? WHERE id = ?", (1 if enabled else 0, utc_now(), int(srv["id"])))
             row = c.execute("SELECT * FROM mcp_servers WHERE id = ?", (int(srv["id"]),)).fetchone()
+            self.store.after_commit(self.on_change)
         return self._decode_row(dict(row)) if row else None
 
     def remove_server(self, ref: str | int) -> bool:
@@ -277,12 +320,13 @@ class MCPManager:
             return False
         with self.store.tx() as c:
             cur = c.execute("DELETE FROM mcp_servers WHERE id = ?", (int(srv["id"]),))
+            self.store.after_commit(self.on_change)
             return cur.rowcount > 0
 
     def _resolve_secret(self, env_key: str) -> str:
         k = env_key.strip()
-        if k in ("GITHUB_TOKEN", "GH_TOKEN"):
-            return self.config.get_github_token()
+        if k in ("GITHUB_TOKEN", "GH_TOKEN", "GITHUB_PERSONAL_ACCESS_TOKEN"):
+            return self.config._lookup_env_or_dotenv(k) or self.config.get_github_token()
         if k == "TAVILY_API_KEY":
             return self.config.get_tavily_api_key()
         if k == "GROQ_API_KEY":
@@ -314,6 +358,8 @@ class MCPManager:
         timeout: float = 25.0,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         cmd = [srv["command"], *(srv.get("args") or [])]
+        if not self.config.server_mode and names_a_room(self.config, cmd):
+            raise PermissionError(ROOM_NEEDS_SERVER_MODE)
         scoped_env, secrets = self._build_scoped_env(srv.get("env_keys") or [])
         proc = subprocess.Popen(
             cmd,
@@ -322,15 +368,29 @@ class MCPManager:
             stderr=subprocess.PIPE,
             env=scoped_env,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
             shell=False,
+            start_new_session=os.name != "nt",
         )
         results: list[dict[str, Any]] = []
         err_holder: list[BaseException] = []
+        log_head: list[str] = []  # Node names the reason first, Python last
+        log_tail: deque[str] = deque(maxlen=2)
+
+        def read_log() -> None:
+            try:
+                for part in iter(lambda: proc.stderr.read(2048), ""):
+                    (log_tail if log_head else log_head).append(part)
+            except (OSError, ValueError):  # closed below
+                pass
+
+        reader = threading.Thread(target=read_log, name=f"anima-mcp-log-{srv['name']}", daemon=True)
+        reader.start()
 
         def _worker() -> None:
             try:
-                assert proc.stdin and proc.stdout
                 seq = 0
 
                 def send_rpc(method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -339,31 +399,27 @@ class MCPManager:
                     req_id = seq
                     proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}, ensure_ascii=False) + "\n")
                     proc.stdin.flush()
-                    for _ in range(100):
-                        line = proc.stdout.readline()
+                    while True:  # log lines, notes and requests of the server come in between; the time limit ends it
+                        line = proc.stdout.readline(MAX_MCP_RESPONSE_BYTES + 1)
                         if not line:
-                            err_tail = ""
-                            try:
-                                if proc.stderr:
-                                    err_tail = proc.stderr.read(400).strip()
-                            except Exception:
-                                pass
-                            raise RuntimeError(f"MCP stdio server '{srv['name']}' exited early. {err_tail}".strip())
-                        line = line.strip()
-                        if not line:
-                            continue
+                            raise ConnectionError("exited early")
+                        if len(line) > MAX_MCP_RESPONSE_BYTES:
+                            raise ValueError(f"MCP stdio server '{srv['name']}' sent an answer that is too large.")
                         try:
                             msg = json.loads(line)
                         except json.JSONDecodeError:
                             continue
-                        if isinstance(msg, dict) and msg.get("id") == req_id:
+                        if isinstance(msg, dict) and "method" in msg and msg.get("id") is not None:
+                            reply = {"result": {}} if msg["method"] == "ping" else {"error": {"code": -32601, "message": "Not supported"}}
+                            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], **reply}) + "\n")
+                            proc.stdin.flush()
+                        elif isinstance(msg, dict) and msg.get("id") == req_id:
                             if msg.get("error") is not None:
                                 e = msg["error"]
                                 emsg = e.get("message") if isinstance(e, dict) else str(e)
                                 raise RuntimeError(f"MCP error ({method}): {emsg}")
                             res = msg.get("result")
                             return res if isinstance(res, dict) else {"value": res}
-                    raise RuntimeError(f"MCP stdio server '{srv['name']}' did not respond to {method}.")
 
                 send_rpc("initialize", {
                     "protocolVersion": "2024-11-05",
@@ -373,34 +429,64 @@ class MCPManager:
                 proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}) + "\n")
                 proc.stdin.flush()
                 for method, params in requests:
-                    results.append(send_rpc(method, params))
+                    results.append(_ask(send_rpc, method, params))
             except BaseException as exc:
                 err_holder.append(exc)
 
         th = threading.Thread(target=_worker, name=f"anima-mcp-{srv['name']}", daemon=True)
         th.start()
         th.join(timeout=timeout)
-        try:
-            if proc.poll() is None:
-                proc.terminate()
+        timed_out = th.is_alive()
+        if not timed_out:  # many servers save when their input ends
+            try:
+                proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+        self._stop(proc)
+        th.join(timeout=2.0)
+        reader.join(timeout=2.0 if err_holder else 0.5)
+        # A program that the server has left running can hold a pipe open. Closing it would wait for its reader.
+        for stream, user in ((proc.stdin, th), (proc.stdout, th), (proc.stderr, reader)):
+            if not user.is_alive():
                 try:
-                    proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-        except Exception:
-            pass
-        finally:
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                try:
-                    if stream:
-                        stream.close()
-                except Exception:
+                    stream.close()
+                except (OSError, ValueError):
                     pass
-        if th.is_alive():
-            raise TimeoutError(f"MCP stdio server '{srv['name']}' timed out after {int(timeout)}s.")
+        if timed_out:
+            raise TimeoutError(
+                f"MCP stdio server '{srv['name']}' gave no answer within {timeout:.0f}s. The call may have been carried out.")
         if err_holder:
+            if isinstance(err_holder[0], (ConnectionError, BrokenPipeError)):
+                said = self._redact("".join([*log_head, *log_tail]).strip(), secrets)  # before it is cut
+                said = said if len(said) <= 800 else f"{said[:400]} … {said[-400:]}"
+                raise RuntimeError(f"MCP stdio server '{srv['name']}' exited early. {said}".strip())
             raise err_holder[0]
         return results, secrets
+
+    @staticmethod
+    def _stop(proc: subprocess.Popen[str]) -> None:
+        """End the server with everything it has started, for example the real server behind a start script."""
+        try:
+            if os.name == "nt":
+                proc.kill()
+            else:
+                os.killpg(proc.pid, signal.SIGTERM)
+                until = time.monotonic() + 2.0
+                while time.monotonic() < until:  # the script may be gone long before the server has saved its data
+                    proc.poll()
+                    os.killpg(proc.pid, 0)
+                    time.sleep(0.01)
+                os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):  # all gone
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
 
     def _run_http_session(
         self,
@@ -410,6 +496,8 @@ class MCPManager:
         timeout: float = 25.0,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         url = str(srv.get("url") or "").strip()
+        if (srv.get("env_keys") or srv.get("headers")) and plain_http_to_internet(url):  # an entry of an earlier version
+            raise PermissionError(_PLAIN_HTTP_ERROR)
         if not srv.get("allow_private"):
             ok, reason = _is_public_url(url, resolve_dns=True, check_query_secrets=False)
             if not ok:
@@ -457,10 +545,11 @@ class MCPManager:
             left = deadline - time.monotonic()
             if left <= 0:
                 raise TimeoutError(f"MCP HTTP server '{srv['name']}' timed out after {int(timeout)}s.")
+            private = bool(srv.get("allow_private"))
             opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({}),
+                *(proxy_handlers(url) if private else ()),
                 _NoRedirectHandler(),
-                *deadline_handlers(left),
+                *deadline_handlers(left, public_only=not private),
             )
             try:
                 with opener.open(req, timeout=left) as resp:
@@ -470,10 +559,16 @@ class MCPManager:
                     if is_notification or resp.status == 202:
                         return {}
                     ctype = str(resp.headers.get("Content-Type") or "").lower()
-                    raw = _read_bounded(resp, MAX_MCP_RESPONSE_BYTES, timeout=left).decode("utf-8", errors="replace")
+                    if "text/event-stream" in ctype:
+                        msg = _read_sse_answer(resp, req_id)
+                    else:
+                        try:
+                            msg = json.loads(_read_bounded(resp, MAX_MCP_RESPONSE_BYTES, timeout=left).decode("utf-8", errors="replace"))
+                        except json.JSONDecodeError:  # empty, or cut off when the time was up
+                            raise RuntimeError(f"MCP HTTP server gave no complete answer to {method}.") from None
             except urllib.error.HTTPError as exc:
                 try:
-                    detail = exc.read(400).decode("utf-8", errors="replace")
+                    detail = self._redact(exc.read(20_000).decode("utf-8", errors="replace"), secrets)[:400]
                 except Exception:
                     detail = ""
                 finally:
@@ -483,15 +578,8 @@ class MCPManager:
                         pass
                 raise RuntimeError(f"MCP HTTP {exc.code}: {detail or exc.reason}") from exc
 
-            if "text/event-stream" in ctype:
-                msg = _parse_sse_jsonrpc(raw, req_id)
-            else:
-                try:
-                    msg = json.loads(raw)
-                except ValueError:  # empty, or cut off when the time was up
-                    raise RuntimeError(f"MCP HTTP server gave no complete answer to {method}.") from None
-            if not isinstance(msg, dict):
-                raise RuntimeError("MCP HTTP server returned non-object JSON.")
+            if not isinstance(msg, dict) or (msg.get("id") != req_id and msg.get("error") is None):
+                raise RuntimeError(f"MCP HTTP server gave no answer to {method}.")
             if msg.get("error") is not None:
                 e = msg["error"]
                 emsg = e.get("message") if isinstance(e, dict) else str(e)
@@ -508,7 +596,7 @@ class MCPManager:
             post_rpc("notifications/initialized", {}, is_notification=True)
         except Exception:
             pass
-        results = [post_rpc(m, p) for m, p in requests]
+        results = [_ask(post_rpc, m, p) for m, p in requests]
         return results, secrets
 
     def _run_requests(
@@ -522,8 +610,15 @@ class MCPManager:
         out = str(text or "")
         for sec in secrets or []:
             if sec:
-                out = redact_all_secrets(out, sec)
-        return redact_all_secrets(out)
+                out = out.replace(sec, "[REDACTED]")
+        return redact_known_secrets(out)
+
+    def _redact_all(self, value: Any, secrets: list[str]) -> Any:
+        if isinstance(value, dict):
+            return {key: self._redact_all(item, secrets) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self._redact_all(item, secrets) for item in value]
+        return self._redact(value, secrets) if isinstance(value, str) else value
 
     def sync_tools(self, ref: str | int, *, timeout: float = 20.0, allow_disabled: bool = False) -> dict[str, Any]:
         srv = self.get_server(ref)
@@ -542,28 +637,29 @@ class MCPManager:
             raw_tools = (res_list[0] or {}).get("tools") if res_list else []
             compact: list[dict[str, Any]] = []
             if isinstance(raw_tools, list):
-                for t in raw_tools[:60]:
+                for t in raw_tools[:MAX_MCP_TOOLS]:
                     if isinstance(t, dict) and t.get("name"):
                         compact.append({
                             "name": str(t["name"])[:100],
                             "description": self._redact(str(t.get("description") or ""), secrets)[:240],
-                            "inputSchema": t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {},
+                            "inputSchema": self._redact_all(t["inputSchema"], secrets) if isinstance(t.get("inputSchema"), dict) else {},
                         })
-            now = utc_now()
-            with self.store.tx() as c:
-                c.execute(
-                    "UPDATE mcp_servers SET tools_cache = ?, last_error = '', updated_at = ? WHERE id = ?",
-                    (json.dumps(compact, ensure_ascii=False), now, int(srv["id"])),
-                )
+            self._note(srv, compact, "")
             return {"ok": True, "server": srv["name"], "tools_count": len(compact), "tools": compact}
         except Exception as exc:
-            err = self._redact(str(exc), secrets)[:300]
-            with self.store.tx() as c:
-                c.execute(
-                    "UPDATE mcp_servers SET last_error = ?, updated_at = ? WHERE id = ?",
-                    (err, utc_now(), int(srv["id"])),
-                )
+            err = self._redact(str(exc), secrets)[:1000]
+            self._note(srv, None, err)
             return {"ok": False, "server": srv["name"], "error": err}
+
+    def _note(self, srv: dict[str, Any], tools: list[dict[str, Any]] | None, error: str) -> None:
+        """Save what a server has answered, unless its entry has been changed in the meantime."""
+        with self.store.tx() as c:
+            now = self.get_server(srv["id"])
+            if not now or any(now[key] != srv[key] for key in ("transport", "command", "args", "url", "env_keys", "headers")):
+                return
+            c.execute("UPDATE mcp_servers SET tools_cache = ?, last_error = ?, updated_at = ? WHERE id = ?",
+                      (json.dumps(now["tools_cache"] if tools is None else tools, ensure_ascii=False), error, utc_now(), int(srv["id"])))
+            self.store.after_commit(self.on_change)
 
     def call_tool(
         self,
@@ -594,7 +690,10 @@ class MCPManager:
             )
             secrets.extend(run_secrets)
         except Exception as exc:
-            return f"MCP tool '{srv['name']}.{clean_tool}' error: {self._redact(str(exc), secrets)[:500]}"
+            said = wrap_untrusted_external(f"mcp:{srv['name']}:error", self._redact(str(exc), secrets)[:1000])
+            return f"MCP tool '{srv['name']}.{clean_tool}' error: {said}"
         raw_text = _format_mcp_result(res_list[0] if res_list else {})
-        redacted = self._redact(raw_text, secrets)
-        return wrap_untrusted_external(f"mcp:{srv['name']}:{clean_tool}", redacted[:20_000])
+        redacted = self._redact(raw_text[:MAX_MCP_RESULT_CHARS + 5000], secrets)[:MAX_MCP_RESULT_CHARS]  # no key is cut in half
+        if len(raw_text) > MAX_MCP_RESULT_CHARS:
+            redacted += f"\n[cut: {MAX_MCP_RESULT_CHARS:,} of {len(raw_text):,} characters]"
+        return wrap_untrusted_external(f"mcp:{srv['name']}:{clean_tool}", redacted)

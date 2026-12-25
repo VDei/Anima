@@ -299,7 +299,7 @@ def test_the_page_opens_only_under_names_that_belong_to_the_home(home, host, kno
 
 
 @pytest.mark.parametrize("switch,tools", [
-    ("web_enabled", {"web_search", "read_page", "feeds"}), ("connectors_enabled", {"connectors"}),
+    ("web_enabled", {"web_search", "read_page", "feeds"}), ("connectors_enabled", {"connectors", "mcp"}),
     ("federation_enabled", {"message_peer"}), ("server_mode", {"run_shell", "self_code"}), ("life_partner_mode", set()),
 ])
 def test_each_switch_hides_its_own_tools_and_the_mode_hides_none(home, switch, tools):

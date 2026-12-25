@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import platform
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from xml.sax.saxutils import escape
 
 from .config import Config
 
@@ -38,6 +40,8 @@ def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False) 
     else:
         args.append("run")
 
+    # Programs such as npx for MCP servers are found as in the terminal that installs the service.
+    path = os.environ.get("PATH") or os.defpath
     if sys_name == "Darwin":
         plist_dir = Path.home() / "Library" / "LaunchAgents"
         plist_path = plist_dir / f"{MAC_LABEL}.plist"
@@ -53,6 +57,7 @@ def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False) 
             f'  <key>EnvironmentVariables</key>\n  <dict>\n'
             f'    <key>ANIMA_HOME</key><string>{config.home}</string>\n'
             f'    <key>HF_HUB_DISABLE_XET</key><string>1</string>\n'
+            f'    <key>PATH</key><string>{escape(path)}</string>\n'
             f'  </dict>\n'
             f'  <key>StandardOutPath</key><string>{log_out}</string>\n'
             f'  <key>StandardErrorPath</key><string>{log_out}</string>\n'
@@ -80,6 +85,7 @@ def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False) 
         f"WorkingDirectory={repo}\n"
         f"Environment=ANIMA_HOME={config.home}\n"
         "Environment=HF_HUB_DISABLE_XET=1\n"
+        f'Environment="PATH={path.replace("%", "%%")}"\n'
         f"ExecStart={exec_line}\n"
         "Restart=always\n"
         "RestartSec=5\n\n"

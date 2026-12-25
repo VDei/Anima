@@ -138,7 +138,7 @@
                 <div class="composer-tools">
                   <input type="file" id="chat-image-input" accept="image/jpeg,image/png,image/webp" hidden>
                   <button type="button" class="composer-pill" id="btn-attach-image" data-i18n="attach_image">+ Image</button>
-                  <button type="button" class="composer-pill" id="btn-slash-trigger" title="Commands">/ Commands</button>
+                  <button type="button" class="composer-pill" id="btn-slash-trigger" title="Commands" data-i18n="slash_commands">/ Commands</button>
                   <span class="hint composer-hint" data-i18n="composer_hint">Enter to send · Shift+Enter newline · /model · /briefing</span>
                 </div>
                 <button type="submit" class="send-btn" id="btn-send" aria-label="Send" title="Send (Enter)">
@@ -190,7 +190,7 @@
       <div id="chatgpt-banner" class="card card-subtle">
         <div class="section-row">
           <div>
-            <strong>ChatGPT or Codex Subscription</strong>
+            <strong data-i18n="chatgpt_title">ChatGPT or Codex Subscription</strong>
             <div class="muted" id="chatgpt-status-text">Opens a verification page in your browser — Anima connects automatically</div>
           </div>
           <div class="row">
@@ -358,19 +358,19 @@
               <div class="settings-group-title" data-i18n="api_keys_heading">Local Servers & Cloud Provider Keys</div>
               <div class="two-col">
                 <div>
-                  <label class="field-label" for="set-splash-url">Splash Base URL</label>
+                  <label class="field-label" for="set-splash-url" data-i18n="splash_url">Splash Base URL</label>
                   <input id="set-splash-url" type="text" placeholder="http://127.0.0.1:8000/v1">
                 </div>
                 <div>
-                  <label class="field-label" for="key-splash">Splash Key</label>
-                  <input id="key-splash" type="password" autocomplete="off" placeholder="optional">
+                  <label class="field-label" for="key-splash" data-i18n="splash_key">Splash Key</label>
+                  <input id="key-splash" type="password" autocomplete="off" placeholder="optional" data-i18n-placeholder="ph_optional">
                 </div>
                 <div>
-                  <label class="field-label" for="set-unsloth-url">Unsloth Base URL</label>
+                  <label class="field-label" for="set-unsloth-url" data-i18n="unsloth_url">Unsloth Base URL</label>
                   <input id="set-unsloth-url" type="text" placeholder="http://127.0.0.1:8888/v1">
                 </div>
                 <div>
-                  <label class="field-label" for="key-unsloth">Unsloth Key</label>
+                  <label class="field-label" for="key-unsloth" data-i18n="unsloth_key">Unsloth Key</label>
                   <input id="key-unsloth" type="password" autocomplete="off" placeholder="sk-unsloth-...">
                 </div>
                 <div>
@@ -445,7 +445,7 @@
                 <input type="checkbox" class="switch-input" id="set-connectors-enabled">
                 <span class="switch-track" aria-hidden="true"></span>
                 <div class="switch-copy">
-                  <strong data-i18n="enable_connectors">Enable Calendar, Email, GitHub & Resource Connectors</strong>
+                  <strong data-i18n="enable_connectors">Enable Calendar, Email, GitHub Connectors & MCP Servers</strong>
                 </div>
               </label>
               <div>
@@ -455,7 +455,7 @@
               <div class="two-col">
                 <div>
                   <label class="field-label" for="set-cal-paths" data-i18n="cal_paths_label">Local .ics Files (one per line)</label>
-                  <input id="set-cal-paths" type="text" placeholder="/path/to/personal.ics">
+                  <textarea id="set-cal-paths" rows="2" placeholder="/path/to/personal.ics"></textarea>
                 </div>
                 <div>
                   <label class="field-label" for="set-cal-cli" data-i18n="cal_cli_label">Optional Calendar CLI Command</label>
@@ -483,24 +483,24 @@
               </div>
               <div class="two-col">
                 <div>
-                  <label class="field-label" for="set-email-address">Being Email Address</label>
+                  <label class="field-label" for="set-email-address" data-i18n="email_address">Being Email Address</label>
                   <input id="set-email-address" type="text" placeholder="mica@yourdomain.com">
                 </div>
                 <div>
-                  <label class="field-label" for="set-email-senders">Allowed Creator Senders (comma-separated)</label>
+                  <label class="field-label" for="set-email-senders" data-i18n="email_senders">Allowed Creator Senders (comma-separated)</label>
                   <input id="set-email-senders" type="text" placeholder="you@gmail.com">
                 </div>
                 <div>
-                  <label class="field-label" for="set-email-imap">IMAP Host</label>
+                  <label class="field-label" for="set-email-imap" data-i18n="email_imap">IMAP Host</label>
                   <input id="set-email-imap" type="text" placeholder="imap.gmail.com">
                 </div>
                 <div>
-                  <label class="field-label" for="set-email-smtp">SMTP Host</label>
+                  <label class="field-label" for="set-email-smtp" data-i18n="email_smtp">SMTP Host</label>
                   <input id="set-email-smtp" type="text" placeholder="smtp.gmail.com">
                 </div>
               </div>
               <div>
-                <label class="field-label" for="set-email-maildir">Local Maildir Path (optional offline inbox)</label>
+                <label class="field-label" for="set-email-maildir" data-i18n="email_maildir">Local Maildir Path (optional offline inbox)</label>
                 <input id="set-email-maildir" type="text" placeholder="/home/anima/maildir">
               </div>
             </div>
@@ -512,11 +512,11 @@
               </div>
               <div class="two-col">
                 <div>
-                  <label class="field-label" for="set-github-token">GitHub Personal Access Token (optional)</label>
+                  <label class="field-label" for="set-github-token" data-i18n="github_token">GitHub Personal Access Token (optional)</label>
                   <input id="set-github-token" type="password" autocomplete="off" placeholder="ghp_... or github_pat_...">
                 </div>
                 <div>
-                  <label class="field-label" for="set-typesafe">TypeSafe Jev Key (Animals API)</label>
+                  <label class="field-label" for="set-typesafe" data-i18n="typesafe_key">TypeSafe Jev Key (Animals API)</label>
                   <input id="set-typesafe" type="password" autocomplete="off" placeholder="ts_...">
                 </div>
                 <div>
@@ -525,7 +525,7 @@
                 </div>
                 <div>
                   <label class="field-label" for="set-tg-chat" data-i18n="tg_chat">Telegram Chat ID</label>
-                  <input id="set-tg-chat" type="text" placeholder="auto-pairs on first message">
+                  <input id="set-tg-chat" type="text" placeholder="auto-pairs on first message" data-i18n-placeholder="ph_pairs">
                 </div>
               </div>
             </div>
@@ -538,6 +538,7 @@
                 <div class="settings-group-title" data-i18n="mcp_connected_title">Connected MCP Servers</div>
                 <span class="muted" data-i18n="mcp_hint">Beings can also propose new MCP servers via /approve</span>
               </div>
+              <p class="muted" id="mcp-connectors-off" data-i18n="mcp_connectors_off" hidden></p>
               <div id="settings-mcp-list" class="stack"></div>
             </div>
 
@@ -551,39 +552,39 @@
               </div>
               <div class="two-col">
                 <div>
-                  <label class="field-label" for="mcp-name">Server Name</label>
+                  <label class="field-label" for="mcp-name" data-i18n="mcp_name">Server Name</label>
                   <input id="mcp-name" type="text" placeholder="github">
                 </div>
                 <div>
-                  <label class="field-label" for="mcp-transport">Transport</label>
+                  <label class="field-label" for="mcp-transport" data-i18n="mcp_transport">Transport</label>
                   <select id="mcp-transport">
-                    <option value="stdio">stdio (local command / npx / python3)</option>
+                    <option value="stdio" data-i18n="mcp_stdio">stdio (local command / npx / python3)</option>
                     <option value="http">http (Streamable HTTP JSON-RPC)</option>
                   </select>
                 </div>
               </div>
               <div id="mcp-stdio-fields" class="two-col">
                 <div>
-                  <label class="field-label" for="mcp-command">Command</label>
+                  <label class="field-label" for="mcp-command" data-i18n="mcp_command">Command</label>
                   <input id="mcp-command" type="text" placeholder="npx">
                 </div>
                 <div>
-                  <label class="field-label" for="mcp-args">Arguments (comma-separated)</label>
+                  <label class="field-label" for="mcp-args" data-i18n="mcp_args">Arguments (comma-separated)</label>
                   <input id="mcp-args" type="text" placeholder="-y, @modelcontextprotocol/server-github">
                 </div>
               </div>
               <div id="mcp-http-fields" hidden>
-                <label class="field-label" for="mcp-url">Endpoint URL</label>
+                <label class="field-label" for="mcp-url" data-i18n="mcp_url">Endpoint URL</label>
                 <input id="mcp-url" type="text" placeholder="https://mcp.example.com/mcp">
                 <label class="switch-row compact mt-sm">
                   <input type="checkbox" class="switch-input" id="mcp-allow-private">
                   <span class="switch-track" aria-hidden="true"></span>
-                  <span class="switch-label">Allow localhost / Tailscale private network URL</span>
+                  <span class="switch-label" data-i18n="mcp_private">Allow localhost / Tailscale private network URL</span>
                 </label>
               </div>
               <div>
-                <label class="field-label" for="mcp-env-keys">Allowed Env Var Keys (comma-separated, never leaks other secrets)</label>
-                <input id="mcp-env-keys" type="text" placeholder="GITHUB_TOKEN">
+                <label class="field-label" for="mcp-env-keys" data-i18n="mcp_env">Allowed Env Var Keys (comma-separated, never leaks other secrets)</label>
+                <input id="mcp-env-keys" type="text" placeholder="GITHUB_PERSONAL_ACCESS_TOKEN">
               </div>
               <div class="row">
                 <button type="button" class="btn primary small" id="btn-add-mcp" data-i18n="mcp_connect_btn">Add & Sync Tools</button>
@@ -607,19 +608,19 @@
               </label>
               <div class="two-col">
                 <div>
-                  <label class="field-label" for="set-fed-instance">This Instance Name</label>
+                  <label class="field-label" for="set-fed-instance" data-i18n="fed_instance">This Instance Name</label>
                   <input id="set-fed-instance" type="text" placeholder="Contabo-Mica">
                 </div>
                 <div>
-                  <label class="field-label" for="set-fed-token">Shared Federation Token</label>
-                  <input id="set-fed-token" type="password" autocomplete="off" placeholder="set or keep existing">
+                  <label class="field-label" for="set-fed-token" data-i18n="fed_shared_token">Shared Federation Token</label>
+                  <input id="set-fed-token" type="password" autocomplete="off" placeholder="set or keep existing" data-i18n-placeholder="ph_keep">
                 </div>
                 <div>
-                  <label class="field-label" for="set-fed-host">Dedicated Listen Host (Tailscale IP)</label>
+                  <label class="field-label" for="set-fed-host" data-i18n="fed_host">Dedicated Listen Host (Tailscale IP)</label>
                   <input id="set-fed-host" type="text" placeholder="127.0.0.1">
                 </div>
                 <div>
-                  <label class="field-label" for="set-fed-port">Dedicated Listen Port</label>
+                  <label class="field-label" for="set-fed-port" data-i18n="fed_port">Dedicated Listen Port</label>
                   <input id="set-fed-port" type="number" min="1" max="65535" value="8427">
                 </div>
               </div>
@@ -627,20 +628,20 @@
             </div>
 
             <div class="settings-group">
-              <div class="settings-group-title">Connected Peers</div>
+              <div class="settings-group-title" data-i18n="peers_connected">Connected Peers</div>
               <div id="settings-peers-list" class="stack"></div>
               <div class="two-col mt-sm">
                 <div>
-                  <label class="field-label" for="peer-name">New Peer Name</label>
+                  <label class="field-label" for="peer-name" data-i18n="peer_name">New Peer Name</label>
                   <input id="peer-name" type="text" placeholder="tess">
                 </div>
                 <div>
-                  <label class="field-label" for="peer-url">Peer Federation URL</label>
+                  <label class="field-label" for="peer-url" data-i18n="peer_url">Peer Federation URL</label>
                   <input id="peer-url" type="text" placeholder="http://100.x.y.z:8427">
                 </div>
               </div>
               <div class="row mt-sm">
-                <button type="button" class="btn primary small" id="btn-add-peer">Add Peer</button>
+                <button type="button" class="btn primary small" id="btn-add-peer" data-i18n="peer_add">Add Peer</button>
               </div>
             </div>
           </div>
@@ -648,38 +649,39 @@
           <!-- Section 6: Sleep-Active Monitors -->
           <div class="settings-pane" data-pane="monitors">
             <div class="settings-group">
-              <div class="settings-group-title" data-i18n="act_monitors">Sleep-Active Monitors</div>
+              <div class="settings-group-title" id="settings-monitors-title">Sleep-Active Monitors</div>
+              <p class="muted" id="settings-triage-route"></p>
               <div id="settings-monitors-list" class="stack"></div>
             </div>
             <div class="settings-group">
-              <div class="settings-group-title">Add Monitor</div>
+              <div class="settings-group-title" data-i18n="mon_add">Add Monitor</div>
               <div class="two-col">
                 <div>
-                  <label class="field-label" for="mon-name">Monitor Name</label>
+                  <label class="field-label" for="mon-name" data-i18n="mon_name">Monitor Name</label>
                   <input id="mon-name" type="text" placeholder="api-health">
                 </div>
                 <div>
-                  <label class="field-label" for="mon-kind">Kind</label>
+                  <label class="field-label" for="mon-kind" data-i18n="mon_kind">Kind</label>
                   <select id="mon-kind">
-                    <option value="http">HTTP Endpoint / Price Watch</option>
-                    <option value="calendar">Calendar Conflicts & Prep</option>
-                    <option value="email_triage">Email Bills & Security Triage</option>
-                    <option value="system_metric">System Disk / RAM / Load</option>
+                    <option value="http" data-i18n="mon_http">HTTP Endpoint / Price Watch</option>
+                    <option value="calendar" data-i18n="mon_calendar">Calendar Conflicts & Prep</option>
+                    <option value="email_triage" data-i18n="mon_mail">Email Bills & Security Triage</option>
+                    <option value="system_metric" data-i18n="mon_system">System Disk / RAM / Load</option>
                   </select>
                 </div>
               </div>
               <div class="two-col">
                 <div>
-                  <label class="field-label" for="mon-url">URL (for HTTP monitor)</label>
+                  <label class="field-label" for="mon-url" data-i18n="mon_url">URL (for HTTP monitor)</label>
                   <input id="mon-url" type="text" placeholder="https://example.com/health">
                 </div>
                 <div>
-                  <label class="field-label" for="mon-interval">Interval (minutes)</label>
+                  <label class="field-label" for="mon-interval" data-i18n="mon_interval">Interval (minutes)</label>
                   <input id="mon-interval" type="number" min="1" max="1440" value="15">
                 </div>
               </div>
               <div class="row mt-sm">
-                <button type="button" class="btn primary small" id="btn-add-monitor">Add Monitor</button>
+                <button type="button" class="btn primary small" id="btn-add-monitor" data-i18n="mon_add">Add Monitor</button>
               </div>
             </div>
           </div>
