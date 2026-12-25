@@ -957,6 +957,10 @@ class MonitorEngine:
 
         # Missing sources cannot disprove an alert, but a known replacement
         # of its occurrence can change the title, duration or availability.
+        cancelled = {(e["cancelled_uid"], e["cancelled_slot"]) for e in cancellations if "cancelled_uid" in e}
+        cached_exclusions = {(e["excluded_uid"], e["excluded_slot"]): e["rank"]
+                             for e in cancellations if "excluded_uid" in e}
+        verified_series = {e["uid"] for e in cancellations if e.get("verified_series")}
         removed = {(e["removed_uid"], e["removed_slot"]) for e in cancellations if "removed_uid" in e}
         stale_slots = {(e["stale_uid"], e["stale_slot"]) for e in cancellations if "stale_uid" in e}
         complete = not (set(scan_warnings) - {PARTIAL_CALENDAR, STALE_REVISION})
@@ -991,11 +995,18 @@ class MonitorEngine:
                 key = (_revision_key(uid), _revision_key(_parse_iso(original)) if original else "")
                 if key in removed and conflict_slot(event) not in active:
                     return True
-            # A newer master replaces generated occurrences in the scanned
-            # window even during an unrelated outage. Detached exceptions
-            # have their own revisions and can be on the unavailable feed.
             revision = (event.get("sequence", 0), event.get("revision_time", ""))
-            if (not original and series.get(uid, (-1, "")) > revision
+            if uid and (cancelled or cached_exclusions):
+                series_id = _revision_key(uid)
+                key = (series_id, _revision_key(_parse_iso(original or event["start"])))
+                if (series_id, "") in cancelled or key in cancelled:
+                    return True
+                if key in cached_exclusions and (not original or cached_exclusions[key] > revision):
+                    return True
+            # A complete read of the series replaces its generated slots
+            # even if the publisher did not increment the revision. Detached
+            # occurrences have their own revisions and source histories.
+            if (not original and (uid in verified_series or series.get(uid, (-1, "")) > revision)
                     and datetime.fromisoformat(event["start"]) < end):
                 moved = True
             if not original and (uid, event["start"]) in exclusions:

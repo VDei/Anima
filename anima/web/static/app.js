@@ -147,6 +147,7 @@
       briefing_time: "Briefing Time (HH:MM)",
       enable_life_checkin: "Gentle diary-based life check-ins (respects quiet hours)",
       enable_connectors: "Enable read-only Calendar & Email connectors (creator-gated)",
+      federation_hint: "The listener defaults to 127.0.0.1:8427. Set FEDERATION_TOKEN on both homes. For Tailscale, set federation_listen_host to this device’s Tailscale IP in config.json.",
       enable_federation: "Enable Tailscale peer federation (Mica ↔ Tess)",
     },
     uk: {
@@ -294,6 +295,7 @@
       briefing_time: "Час брифінгу (HH:MM)",
       enable_life_checkin: "М'які життєві check-in за щоденником (з повагою до тихих годин)",
       enable_connectors: "Дозволити read-only конектори календаря та пошти",
+      federation_hint: "Типова адреса федерації — 127.0.0.1:8427. Задайте однаковий FEDERATION_TOKEN в обох домівках. Для Tailscale вкажіть IP цього пристрою в мережі Tailscale у полі federation_listen_host у config.json.",
       enable_federation: "Увімкнути федерацію між інстансами по Tailscale (Міка ↔ Тес)",
     },
   };

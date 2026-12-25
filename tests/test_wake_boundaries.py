@@ -6822,3 +6822,179 @@ def test_listener_rechecks_live_home_setting_before_recording_a_letter(home):
     assert not home.get_being()["wake_requested_at"]
     assert other.mutate(lambda c: setattr(c, "federation_enabled", True))["ok"]
     assert home.federation.receive_inbox(incoming, wake_async=False, from_listener=True)["ok"]
+
+
+@pytest.mark.parametrize("rule", ["RRULE:FREQ=DAILY;COUNT=3", "RDATE:20380101T000000Z"])
+@pytest.mark.parametrize("change", ["move", "out_of_window", "shorten"])
+@pytest.mark.parametrize("revision", ["same", "unspecified"])
+def test_unchanged_rank_series_replaces_generated_slots_when_all_owners_are_online(home, rule, change, revision):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file, other = cfg.home / "events.ics", cfg.home / "unavailable.ics"
+    cfg.calendar_ics_paths = [str(file), str(other)]
+    cfg.save()
+
+    def schedule(offset):
+        seq = "SEQUENCE:2\nDTSTAMP:20261010T010000Z\n" if revision == "same" else ""
+        file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:team\nSUMMARY:Plan\n" + seq
+                        + f"DTSTART:{now + timedelta(minutes=offset):%Y%m%dT%H%M%SZ}\n"
+                        + f"DURATION:PT20M\n{rule}\nEND:VEVENT\nBEGIN:VEVENT\nUID:b\nSUMMARY:Review\n"
+                        + f"DTSTART:{now + timedelta(minutes=14):%Y%m%dT%H%M%SZ}\n"
+                        + "DURATION:PT20M\nEND:VEVENT\nEND:VCALENDAR\n")
+
+    schedule(15)
+    other.write_text("BEGIN:VCALENDAR\nEND:VCALENDAR\n")
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda")
+    home.monitors.run_monitor(mon, now_utc=now)
+    assert len(home.monitors.unconsumed_signals("primary")) == 3
+    other.unlink()
+    new_time = {"move": 20, "out_of_window": 3000, "shorten": 39}[change]
+    schedule(new_time)
+    with closing(World(Config.load(cfg.home))) as again:
+        again.router.complete_with_failover = Mock(side_effect=sleep)
+        again.monitors.run_monitor(mon, now_utc=now)
+        pending = again.monitors.unconsumed_signals("primary")
+        slots = [s["detail"]["start"] for s in pending
+                 if s["category"] == "meeting_prep" and s["detail"]["title"] == "Plan"]
+        assert slots == ([] if change == "out_of_window" else [(now + timedelta(minutes=new_time)).isoformat()])
+        assert sum(s["category"] == "calendar_conflict" for s in pending) == int(change == "move")
+        assert again.step_once()[0]["ok"]
+        assert "Review" in prompt(again)
+        assert f"Starts at {now + timedelta(minutes=15):%Y-%m-%d %H:%M}" not in prompt(again)
+
+
+@pytest.mark.parametrize("kind", ["master", "detached", "exdate"])
+@pytest.mark.parametrize("stage", ["race", "restart"])
+def test_cached_cancellation_survives_same_raw_feeds_after_interruption(home, stage, kind):
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file, mirror = cfg.home / "events.ics", cfg.home / "mirror.ics"
+    cfg.calendar_ics_paths = [str(file), str(mirror)]
+    cfg.save()
+    date = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y%m%dT%H%M%SZ")
+    series = "RRULE:FREQ=DAILY;COUNT=3\n" if kind != "master" else ""
+    event = ("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:team\nSUMMARY:Lunch\nSEQUENCE:2\n"
+             f"DTSTART:{date}\nDURATION:PT30M\n" + series)
+    end = "END:VEVENT\nEND:VCALENDAR\n"
+    file.write_text(event + end)
+    cancel = {"master": event.replace("SEQUENCE:2", "SEQUENCE:3\nSTATUS:CANCELLED") + end,
+              "detached": f"BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:team\nRECURRENCE-ID:{date}\nSEQUENCE:3\nSTATUS:CANCELLED\n" + end,
+              "exdate": event + f"EXDATE:{date}\n" + end}[kind]
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda")
+    if stage == "restart":
+        home.monitors.run_monitor(mon)
+        assert home.get_being()["wake_requested_at"]
+        mirror.write_text(cancel)
+        with patch.object(home.connectors, "on_calendar_read", side_effect=KeyboardInterrupt):
+            with pytest.raises(KeyboardInterrupt):
+                home.connectors.fetch_calendar_events()
+        mirror.unlink()
+    else:
+        fetch = home.connectors.fetch_calendar_events
+        with closing(World(Config.load(cfg.home))) as again:
+            def interleave(**kwargs):
+                events = fetch(**kwargs)
+                if events:
+                    mirror.write_text(cancel)
+                    assert not again.connectors.fetch_calendar_events(hours_ahead=4)
+                    mirror.unlink()
+                    assert not again.connectors.fetch_calendar_events(hours_ahead=4)
+                return events
+            with patch.object(home.connectors, "fetch_calendar_events", side_effect=interleave):
+                home.monitors.run_monitor(mon)
+        assert not home.monitors.unconsumed_signals("primary")
+    with closing(World(Config.load(cfg.home))) as again:
+        again.router.complete_with_failover = Mock(side_effect=sleep)
+        again.start_daemon()
+        assert not again.connectors.fetch_calendar_events(hours_ahead=4)
+        assert not again.monitors.unconsumed_signals("primary")
+        assert not again.step_once()
+        again.router.complete_with_failover.assert_not_called()
+
+
+@pytest.mark.parametrize("folder", ["new", "cur", "root"])
+def test_maildir_indexes_do_not_block_real_mail(home, folder):
+    import os
+    from pathlib import Path
+    mailbox(home, "creator@example.org", "Original")
+    inbox = Path(home.config.email_maildir_path)
+    for sub in ("new", "cur"):
+        (inbox / sub).mkdir()
+    if folder != "root":
+        (inbox / "test.eml").rename(inbox / folder / "first:2,S")
+    metadata = inbox / "dovecot.index.log"
+    metadata.write_bytes(b"index")
+    os.utime(metadata, (1, 1))
+    read = Path.read_bytes
+    def load(file):
+        if file == metadata:
+            raise PermissionError("Busy")
+        return read(file)
+    with patch.object(Path, "read_bytes", load):
+        assert home.email_channel.poll_once(defer_wake=True)["creator_delivered"] == 1
+        assert len(home.email_channel.read_recent_summaries()) == 1
+    assert len(home.conversation("primary")) == 1
+
+
+@pytest.mark.parametrize("channel", ["email_channel_enabled", "email_triage_enabled"])
+@pytest.mark.parametrize("cursor", [False, True])
+def test_mail_route_transition_during_fetch_never_consumes_the_letter(home, channel, cursor):
+    creator = channel == "email_channel_enabled"
+    mailbox(home, "creator@example.org" if creator else "merchant@example.org", "Bill")
+    cfg = home.config
+    cfg.save()
+    read = home.email_channel._fetch_entries
+
+    def change(**kwargs):
+        entries, _ = read(**kwargs)
+        assert Config.load(cfg.home).mutate(lambda c: setattr(c, channel, False))["ok"]
+        return entries, ({"key": "email_imap_cursor:test", "previous": {}, "uidvalidity": "3", "last_uid": 7}
+                         if cursor else None)
+
+    with patch.object(home.email_channel, "_fetch_entries", side_effect=change):
+        result = home.email_channel.poll_once(defer_wake=True)
+    assert result.get("skipped") == "configuration_changed"
+    assert not home.store.query("SELECT key FROM kv WHERE key LIKE 'email%seen:%' OR key LIKE 'email_imap_cursor:%'")
+    assert Config.load(cfg.home).mutate(lambda c: setattr(c, channel, True))["ok"]
+    retried = home.email_channel.poll_once(defer_wake=True)
+    assert retried["creator_delivered"] == int(creator)
+    assert retried["signals_created"] == int(not creator)
+
+
+@pytest.mark.parametrize("folder", ["cur", "new"])
+def test_maildir_temporary_directory_error_cannot_reverse_corrections(home, folder):
+    import os
+    from pathlib import Path
+    mailbox(home, "creator@example.org", "Send the draft")
+    inbox = Path(home.config.email_maildir_path)
+    for name in ("new", "cur"):
+        (inbox / name).mkdir()
+    first = inbox / folder / "first"
+    (inbox / "test.eml").rename(first)
+    os.utime(first, (1, 1))
+    other = inbox / ("cur" if folder == "new" else "new")
+    (other / "second").write_bytes(first.read_bytes().replace(b"Send the draft", b"Cancel the draft"))
+    stat = os.stat
+    failures = []
+    def busy(path, *args, **kwargs):
+        if not failures and str(path) == str(inbox / folder):
+            failures.append(True)
+            raise PermissionError("Temporary directory failure")
+        return stat(path, *args, **kwargs)
+    with patch.object(os, "stat", busy):
+        result = home.email_channel.poll_once(defer_wake=True)
+    assert failures
+    assert result["creator_delivered"] == 0 and result["warnings"]
+    assert home.email_channel.poll_once(defer_wake=True)["creator_delivered"] == 2
+    assert home.step_once()[0]["ok"]
+    assert prompt(home).index("Send the draft") < prompt(home).index("Cancel the draft")
+
+
+def test_peer_cli_example_uses_dedicated_listener(home, capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        cli.build_parser().parse_args(["peer", "--help"])
+    assert exit_info.value.code == 0
+    help_text = capsys.readouterr().out
+    assert f":{home.config.federation_listen_port}" in help_text
+    assert f":{home.config.ui_port}" not in help_text

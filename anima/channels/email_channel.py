@@ -283,33 +283,52 @@ class EmailChannel:
             incremental = only_unseen_imap and skip_seen
             candidates: list[tuple[float, str, Path, int, int]] = []
             seen_paths: set[Path] = set()
-            if not root.is_dir():
+            try:
+                root_files = list(root.iterdir())
+            except OSError:
                 warn("Mailbox folder unavailable.")
                 return [], None
+            maildir = False
             for sub in (root / "new", root / "cur", root):
-                if sub.exists() and sub.is_dir():
-                    for fp in sub.iterdir():
-                        if fp.name.startswith("."):
+                try:
+                    if sub == root:
+                        paths = root_files
+                    else:
+                        # Optional folders absent from the initial listing are
+                        # normal. Losing a listed folder midway is a read gap.
+                        if sub not in root_files or not stat.S_ISDIR(sub.stat().st_mode):
                             continue
-                        try:
-                            st = fp.stat()
-                            if not stat.S_ISREG(st.st_mode):
-                                continue
-                            rp = fp.resolve()
-                            if rp in seen_paths:
-                                continue
-                        except OSError as exc:
-                            warn("Partial inbox. Some files could not be checked.")
-                            # We do not know this item's position. A client
-                            # may just have moved it between new/ and cur/.
-                            if incremental and not (isinstance(exc, FileNotFoundError) and os.path.islink(fp)):
-                                return [], None
+                        maildir = True
+                        paths = list(sub.iterdir())
+                except OSError:
+                    warn("Partial inbox. A mailbox folder could not be checked.")
+                    if incremental:
+                        return [], None
+                    continue
+                for fp in paths:
+                    # Maildir indexes live beside new/ and cur/. Only .eml
+                    # imports are letters at the root of a structured mailbox.
+                    if fp.name.startswith(".") or (maildir and sub == root and fp.suffix.lower() != ".eml"):
+                        continue
+                    try:
+                        st = fp.stat()
+                        if not stat.S_ISREG(st.st_mode):
                             continue
-                        if st.st_size > max_raw_bytes:
-                            warn("Partial inbox. A message exceeded the size limit.")
+                        rp = fp.resolve()
+                        if rp in seen_paths:
                             continue
-                        seen_paths.add(rp)
-                        candidates.append((st.st_mtime, fp.name, rp, st.st_size, st.st_mtime_ns))
+                    except OSError as exc:
+                        warn("Partial inbox. Some files could not be checked.")
+                        # We do not know this item's position. A client
+                        # may just have moved it between new/ and cur/.
+                        if incremental and not (isinstance(exc, FileNotFoundError) and os.path.islink(fp)):
+                            return [], None
+                        continue
+                    if st.st_size > max_raw_bytes:
+                        warn("Partial inbox. A message exceeded the size limit.")
+                        continue
+                    seen_paths.add(rp)
+                    candidates.append((st.st_mtime, fp.name, rp, st.st_size, st.st_mtime_ns))
             # Deliver corrections after the instructions they amend, across
             # batch boundaries too. Read-only previews show newest mail first.
             candidates.sort(key=lambda item: (item[4], item[1], str(item[2])), reverse=not incremental)
@@ -598,6 +617,7 @@ class EmailChannel:
             return {"skipped": "disabled", "creator_delivered": 0, "signals_created": 0, "urgent_wakes": 0}
 
         source = self.mailbox_key()
+        channels = (cfg.email_channel_enabled, cfg.email_triage_enabled)
         warnings = []
         entries, cursor_update = self._fetch_entries(max_fetch=15, only_unseen_imap=True, skip_seen=True, warnings=warnings)
 
@@ -607,7 +627,8 @@ class EmailChannel:
 
         def still_current() -> bool:
             cfg.refresh()
-            return self.enabled and source == self.mailbox_key()
+            return (self.enabled and source == self.mailbox_key()
+                    and channels == (cfg.email_channel_enabled, cfg.email_triage_enabled))
 
         route_changed = False
         for raw, fkey in entries:

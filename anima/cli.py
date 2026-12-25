@@ -881,7 +881,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_peer = sub.add_parser("peer", help="Manage federated Tailscale Anima peers (Mica <-> Tess)")
     s_peer.add_argument("action", choices=["list", "add", "remove", "ping"], help="Peer action")
     s_peer.add_argument("--name", help="Peer name (e.g. 'tess')")
-    s_peer.add_argument("--url", help="Peer base URL (e.g. http://100.x.y.z:8420)")
+    s_peer.add_argument("--url", help="Peer federation listener URL (e.g. http://100.x.y.z:8427)")
     s_peer.add_argument("--token-env", default="FEDERATION_TOKEN", help="Env var holding shared federation token")
     s_peer.set_defaults(func=cmd_peer)
 

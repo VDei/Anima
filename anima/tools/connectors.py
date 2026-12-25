@@ -535,7 +535,8 @@ def _expand_components(
                         events.append(ev)
                 if (valid_series and cancellations is not None and base_ev["uid"]
                         and not cur.get("recurrence_id") and base_ev["status"] != "CANCELLED"):
-                    cancellations.append({"uid": base_ev["uid"], "series_revision": _revision_rank(cur)[:2]})
+                    cancellations.append({"uid": base_ev["uid"], "series_revision": _revision_rank(cur)[:2],
+                                          "verified_series": bool(cur.get("_verified_series"))})
             elif cur and cur.get("status") != "CANCELLED" and warnings is not None:
                 warnings.append("Calendar entry has no valid start time.")
         except (OverflowError, ValueError):
@@ -726,7 +727,7 @@ class ConnectorManager:
         return slots
 
     def _filter_stale_copies(
-        self, components: list[dict[str, Any]], *, partial: bool, order: int, snapshot: str,
+        self, components: list[dict[str, Any]], *, partial: bool, order: int, proof: dict[str, str],
         changes: list[dict[str, Any]], verified_sources: set[str],
         still_current: Callable[[], bool] | None,
     ) -> list[dict[str, Any]] | None:
@@ -792,6 +793,7 @@ class ConnectorManager:
                 # Compare each detached occurrence with its own last revision.
                 # A missing exception must suppress the corresponding generated
                 # slot, not the entire series or newly observed cancellations.
+                verified_series: set[str] = set()
                 missing: dict[str, set[str]] = {}
                 for uid, older in known.items():
                     if not partial and uid not in ranks:
@@ -851,6 +853,9 @@ class ConnectorManager:
                         missing.setdefault(uid, set()).add(slot)
                         series[slot] = value
                         origins.setdefault(uid, {})[slot] = witnesses
+                    master_sources = origins.get(uid, {}).get("", set())
+                    if master_sources and master_sources <= verified:
+                        verified_series.add(uid)
                     # Equal-rank mirrors need not contain the same EXDATEs.
                     # Never inherit an exclusion solely from a removed feed.
                     if "" in older and not advanced and (partial or outdated_master or rolled_back):
@@ -885,6 +890,7 @@ class ConnectorManager:
                         if "" in absent and excluded.get(slot, (-1, "")) > _revision_rank(item)[:2]:
                             continue
                     else:
+                        item["_verified_series"] = uid in verified_series
                         item["_cached_exdates"] = excluded
                         item["_excluded_slots"] = excluded.keys() | set(absent)
                     retained.append(item)
@@ -896,23 +902,36 @@ class ConnectorManager:
                 removed.intersection_update(self._queued_calendar_slots())
                 removed = {(uid, slot) for uid, slot in removed if slot not in ranks.get(uid, {})}
                 changes.extend({"removed_uid": uid, "removed_slot": slot} for uid, slot in removed)
-            # All residents and direct reads share the same revision history.
-            # Don't let an older read overwrite a newer completed scan.
+            # A mirror may report a cancellation and disappear before
+            # reconciliation commits. Cached winners still apply to the queue.
+            for uid, slots in ranks.items():
+                for slot, rank in slots.items():
+                    if rank[-1]:
+                        changes.append({"cancelled_uid": uid, "cancelled_slot": slot})
+            for uid, slots in exclusions.items():
+                for slot, rank in slots.items():
+                    changes.append({"excluded_uid": uid, "excluded_slot": slot, "rank": rank})
+
+            # A feed can cycle back to identical bytes after another feed
+            # updated the effective revision history. Include both in the
+            # publication proof. Identical concurrent reads can still agree.
+            current = {
+                "sources": sources, "ranks": {uid: slots for uid, slots in ranks.items() if slots},
+                "exclusions": exclusions,
+                "masters": {uid: values for uid, values in masters.items() if values},
+                "removed": sorted(removed),
+                "origins": {uid: {slot: sorted(ids) for slot, ids in series.items()}
+                            for uid, series in origins.items()},
+                "exclusion_origins": {uid: {slot: sorted(ids) for slot, ids in series.items()}
+                                      for uid, series in exclusion_origins.items()},
+            }
+            proof["digest"] = digest((proof["digest"], json.dumps(current, sort_keys=True)))
             if order < previous.get("order", 0):
-                if not same_sources or snapshot != self.store.kv_get("calendar_snapshot"):
+                if not same_sources or not self.calendar_read_current(proof):
                     return None
             else:
-                current = {
-                    "sources": sources, "ranks": ranks, "exclusions": exclusions, "order": order,
-                    "masters": {uid: values for uid, values in masters.items() if values},
-                    "removed": sorted(removed),
-                    "origins": {uid: {slot: sorted(ids) for slot, ids in series.items()}
-                                for uid, series in origins.items()},
-                    "exclusion_origins": {uid: {slot: sorted(ids) for slot, ids in series.items()}
-                                          for uid, series in exclusion_origins.items()},
-                }
-                self.store.kv_set("calendar_revisions", current)
-                self.store.kv_set("calendar_snapshot", snapshot)
+                self.store.kv_set("calendar_revisions", dict(current, order=order))
+                self.store.kv_set("calendar_snapshot", proof["digest"])
         return components
 
     def fetch_calendar_events(
@@ -1037,7 +1056,7 @@ class ConnectorManager:
         proof["digest"] = _revision_key((sources, fingerprints, problems))
         changes = []
         components = self._filter_stale_copies(
-            components, partial=bool(problems) or not loaded, order=order, snapshot=proof["digest"],
+            components, partial=bool(problems) or not loaded, order=order, proof=proof,
             still_current=still_current, changes=changes, verified_sources=verified_sources,
         )
         if any("stale_uid" in change for change in changes):
