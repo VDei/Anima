@@ -14,7 +14,7 @@ async function checkUI(page, base) {
     payload: { from: "owner@example.org", to: "test@example.org", subject: "Hello", body: "Test email" } };
   const sent = [];
   let rejectNext = false;
-  let approvals = [mail];
+  let approvals = [mail], queue = [];
   const decisions = [];
   let triageEnabled = false;
   const checks = [{ skipped: "web_disabled" }, { warnings: ["Partial calendar"] },
@@ -34,7 +34,7 @@ async function checkUI(page, base) {
     }
     if (url.startsWith("/api/approvals/")) {
       decisions.push(url);
-      approvals = [];
+      approvals = queue;
       if (url.endsWith("/44/reject")) {
         return route.fulfill({ status: 400, json: { error: "Already decided" } });
       }
@@ -131,6 +131,16 @@ async function checkUI(page, base) {
   await page.click("#btn-app-reject");
   await page.waitForFunction(() => document.querySelector("#approval-banner").hidden);
   check(decisions[1] === "/api/approvals/44/reject", "stale decision not refreshed");
+  // The second half of a double click must not decide a request that has just taken the place of the first.
+  queue = [{ ...mail, id: 47 }];
+  approvals = [{ ...mail, id: 46 }];
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await page.waitForFunction(() => document.querySelector("#btn-app-reject").dataset.id === "46");
+  await page.dblclick("#btn-app-reject", { delay: 150 });
+  await page.waitForFunction(() => document.querySelector("#btn-app-reject").dataset.id === "47");
+  check(decisions.length === 3 && decisions[2] === "/api/approvals/46/reject", "double click decided an unread request");
+  approvals = queue = [];
+  await refreshBanner();
 
   const input = page.locator("#chat-input");
   await input.fill("Only for Mica");
@@ -200,9 +210,11 @@ async function checkUI(page, base) {
   await page.click("#close-model-modal");
   await input.fill("Only for Nora");
   const posted = page.waitForResponse(base + "/api/message");
-  await page.click("#btn-send");
+  await input.press("Enter");
   await posted;
   check(sent.length === 1 && sent[0].being_id === "nora", "wrong recipient");
+  await page.waitForFunction(() => document.activeElement === document.getElementById("chat-input"), null, { timeout: 3000 })
+    .catch(() => errors.push("cannot go on typing after a letter"));
   await select("Mica");
   await page.waitForFunction(() => document.querySelector("#being-name").textContent === "Mica");
   check(await input.inputValue() === "Only for Mica", "draft not restored");

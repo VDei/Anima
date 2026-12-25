@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import mimetypes
 import queue
@@ -22,6 +23,7 @@ from ..channels.telegram import TelegramBridge
 from ..core.being import BeingRoom
 from ..core.world import World, is_creator_command
 from ..store import parse_row_id
+from ..tools.web import _LOCAL_SUFFIXES
 
 STATIC_DIR = Path(__file__).with_name("static")
 CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'"
@@ -78,6 +80,37 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
             if length > 15_000_000:
                 return None, 413, "Request payload exceeds 15 MB limit."
             return (self.rfile.read(length) if length > 0 else b""), 200, ""
+
+        def parse_request(self) -> bool:
+            if not super().parse_request():
+                return False
+            if self._known_host():
+                return True
+            self._turn_away("Unknown host name. To open the home under this name, add it to config.json, for example \"ui_allowed_hosts\": [\"anima.example.org\"].", 421)
+            return False
+
+        def _known_host(self) -> bool:
+            """A page of another site can make its own name lead to this computer, but it cannot take one of these."""
+            def host_of(text: Any) -> str | None:  # without a port, and in the settings also without https://
+                text = str(text or "").strip().lower()
+                try:
+                    return (urllib.parse.urlsplit(text if "//" in text else f"//{text}").hostname or "").rstrip(".")
+                except ValueError:
+                    return None
+
+            name = host_of(self.headers.get("Host"))
+            if name is None:
+                return False
+            try:
+                ipaddress.ip_address(name)
+                return True
+            except ValueError:
+                pass
+            if "." not in name or name.endswith((*_LOCAL_SUFFIXES, ".ts.net")):
+                return True
+            own = world.config.ui_allowed_hosts
+            own = own if isinstance(own, list) else [own]  # written by hand as a single text
+            return name in map(host_of, (world.config.ui_host, *own))
 
         def _check_csrf(self) -> tuple[bool, int, str]:
             """Block cross-origin and simple-form/text-plain CSRF POSTs against the local Web UI."""

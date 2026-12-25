@@ -2,8 +2,9 @@
 
 Security & anti-loop guarantees:
 - Disabled unless `federation_enabled = True`
-- Constant-time Bearer token authentication + HMAC-SHA256 body signature + ±300s timestamp replay guard
-- Outbound HTTP blocks redirects (`_NoRedirectHandler`) so federation tokens can never leak
+- HMAC-SHA256 signature made with the shared token + ±300s timestamp replay guard. The token itself is never sent
+- The signature does not hide the text, so plain http to an internet address is refused
+- Outbound HTTP blocks redirects (`_NoRedirectHandler`)
 - Per-peer hourly rate limit and minimum cooldown prevent runaway agent-to-agent ping-pong loops
 - Incoming peer messages are clearly framed as `<untrusted_peer_message>` (never creator authority)
 """
@@ -28,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
 
 from ..store import Store, utc_now
+from ..tools.web import plain_http_to_internet, proxy_handlers
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -37,6 +39,8 @@ log = logging.getLogger("anima.federation")
 _REPLAY_WINDOW_SECS = 300
 _THREAD_IDLE_RESET_SECS = 7200  # reset auto thread turn counter after 2h silence
 _MAX_FED_BODY_BYTES = 64 * 1024
+_PLAIN_HTTP_ERROR = ("Plain http would show the letters to anyone on the way. "
+                     "Use https://, or the other home's Tailscale or local IP address.")
 _UNTRUSTED_PEER_TAG_RE = re.compile(r"<\s*(/?)\s*untrusted_peer_message\b[^>]*>", re.IGNORECASE)
 
 _CLOSING_RE = re.compile(
@@ -220,6 +224,7 @@ class FederationHub:
         self._srv_lock = threading.Lock()
         self._http_server: ThreadingHTTPServer | None = None
         self._http_thread: threading.Thread | None = None
+        self.listen_error = ""
 
     def start_server(self, *, host: str | None = None, port: int | None = None) -> tuple[str, int] | None:
         """Start the dedicated auth-only federation listener if federation is enabled."""
@@ -231,9 +236,12 @@ class FederationHub:
                 return (str(addr[0]), int(addr[1]))
             try:
                 srv = create_federation_server(self.world, host=host, port=port)
-            except OSError as exc:
-                log.warning("Could not start dedicated federation server: %s", exc)
+            except (OSError, OverflowError, ValueError) as exc:  # also a mistyped port
+                if str(exc) != self.listen_error:  # tried again every minute, but reported once
+                    log.warning("Could not start dedicated federation server: %s", exc)
+                self.listen_error = str(exc)
                 return None
+            self.listen_error = ""
             thr = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.5}, name="anima-federation-http", daemon=True)
             thr.start()
             self._http_server = srv
@@ -278,6 +286,8 @@ class FederationHub:
             raise ValueError("Peer name is required.")
         if not clean_url.startswith(("http://", "https://")):
             raise ValueError("Peer URL must start with http:// or https://.")
+        if plain_http_to_internet(clean_url):
+            raise ValueError(_PLAIN_HTTP_ERROR)
         clean_env = str(token_env or "FEDERATION_TOKEN").strip() or "FEDERATION_TOKEN"
         now = utc_now()
         with self.store.tx() as c:
@@ -577,17 +587,6 @@ class FederationHub:
         candidates = self._candidate_inbound_tokens()
         if not candidates:
             return False, 403, "FEDERATION_TOKEN is not configured on this instance."
-        auth = str(headers.get("Authorization") or "").strip()
-        if not auth.startswith("Bearer "):
-            return False, 401, "Missing Bearer token."
-        given_tok = auth[7:].strip()
-        matched_tok = ""
-        for cand in candidates:
-            if hmac.compare_digest(given_tok, cand):
-                matched_tok = cand
-        if not matched_tok:
-            return False, 401, "Invalid federation token."
-
         ts_raw = str(headers.get("X-Anima-Timestamp") or "").strip()
         sig_raw = str(headers.get("X-Anima-Signature") or "").strip()
         if not ts_raw or not sig_raw:
@@ -599,8 +598,8 @@ class FederationHub:
         now_i = int(time.time())
         if abs(now_i - ts_val) > _REPLAY_WINDOW_SECS:
             return False, 401, "Stale federation timestamp (replay protection)."
-        expected_sig = _sign_body(matched_tok, ts_raw, body)
-        if not hmac.compare_digest(sig_raw, expected_sig):
+        # The token is never sent. The signature shows that the sender has it.
+        if not any(hmac.compare_digest(sig_raw.encode(), _sign_body(tok, ts_raw, body).encode()) for tok in candidates):
             return False, 401, "Invalid HMAC signature."
         # Nonce replay guard for non-empty POST payloads (prevents replaying a captured inbox POST within 300s)
         if body:
@@ -624,9 +623,10 @@ class FederationHub:
 
     def _signed_request(self, url: str, token: str, payload: dict[str, Any] | None = None, method: str = "POST") -> dict[str, Any]:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else b""
+        if plain_http_to_internet(url):  # a peer saved by an earlier version
+            raise PermissionError(_PLAIN_HTTP_ERROR)
         ts = str(int(time.time()))
         headers = {
-            "Authorization": f"Bearer {token}",
             "X-Anima-Timestamp": ts,
             "X-Anima-Signature": _sign_body(token, ts, body),
             "User-Agent": "Anima/1.0 Federation",
@@ -634,8 +634,10 @@ class FederationHub:
         if payload is not None:
             headers["Content-Type"] = "application/json; charset=utf-8"
         req = urllib.request.Request(url, data=body if method == "POST" else None, headers=headers, method=method)
+        # A proxy could read plain http. Of https it sees only the peer's address.
+        proxy = proxy_handlers(url) if url.startswith("https://") else [urllib.request.ProxyHandler({})]
         opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
+            *proxy,
             _NoRedirectHandler(),
             urllib.request.HTTPSHandler(context=ssl.create_default_context()),
         )
@@ -830,7 +832,8 @@ class FederationHub:
             return {"ok": False, "error": f"Peer HTTP {exc.code}: {detail or exc.reason}"}
         except Exception as exc:
             reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-            if isinstance(reason, (ConnectionRefusedError, PermissionError, socket.gaierror, ssl.SSLCertVerificationError)):
+            if (isinstance(reason, (ConnectionRefusedError, PermissionError, socket.gaierror, ssl.SSLCertVerificationError))
+                    or str(reason).startswith("Tunnel connection failed")):  # the proxy could not reach the peer
                 release_reservation()
                 return {"ok": False, "error": f"Peer unreachable: {exc}"}
             return unconfirmed()

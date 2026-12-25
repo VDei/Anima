@@ -61,7 +61,7 @@ class ApprovalQueue:
         episode_id: int | None = None,
     ) -> dict[str, Any]:
         atype = str(action_type or "external_action").strip()[:40]
-        summ = str(summary or "").strip()[:500]
+        summ = " ".join(str(summary or "").split())[:500]  # on one line it cannot imitate the preview below it
         if not summ:
             raise ValueError("Approval summary is required.")
         clean_payload = dict(payload or {})

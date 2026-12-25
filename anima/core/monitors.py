@@ -40,7 +40,7 @@ from ..tools.connectors import (
     upcoming_meeting_prep,
     wrap_untrusted_external,
 )
-from ..tools.web import _NoRedirectHandler, _read_bounded, deadline_handlers
+from ..tools.web import NotPublicError, _NoRedirectHandler, _read_bounded, deadline_handlers, proxy_handlers
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -1121,9 +1121,10 @@ class MonitorEngine:
         if not err_msg:
             try:
                 opener = urllib.request.build_opener(
-                    urllib.request.ProxyHandler({}),
+                    # A URL without allow_private has just passed the address check.
+                    *(proxy_handlers(url) if cfg.get("allow_private") else ()),
                     _NoRedirectHandler(),
-                    *deadline_handlers(PAGE_SECONDS),
+                    *deadline_handlers(PAGE_SECONDS, public_only=not cfg.get("allow_private")),
                 )
                 req = urllib.request.Request(url, headers={"User-Agent": "Anima/1.0 Monitor"})
                 asked = time.monotonic()
@@ -1142,6 +1143,8 @@ class MonitorEngine:
                 if status != expected:
                     err_msg = str(exc)
             except Exception as exc:
+                if isinstance(getattr(exc, "reason", None), NotPublicError):  # a blocked address, not an outage
+                    return [], {"error": str(exc.reason), "content_hash": prev_state.get("content_hash", "")}
                 err_msg = str(exc)
                 if time.monotonic() - asked >= PAGE_SECONDS:
                     err_msg = f"No complete answer within {PAGE_SECONDS:.0f} seconds"

@@ -27,6 +27,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from .web import proxy_handlers
+
 log = logging.getLogger("anima.deskdive")
 
 
@@ -248,12 +250,7 @@ class RemoteComputerClient:
         self.timeout = timeout
 
     def _opener(self, url: str) -> urllib.request.OpenerDirector:
-        handlers: list[Any] = []
-        p = urllib.parse.urlparse(url)
-        host = (p.hostname or "").lower()
-        # Bypass HTTP proxy for loopback and private Tailscale/LAN hosts
-        if host in ("127.0.0.1", "localhost", "::1") or host.startswith(("100.", "192.168.", "10.")):
-            handlers.append(urllib.request.ProxyHandler({}))
+        handlers: list[Any] = proxy_handlers(url)  # a local or Tailscale host is asked directly
         if url.startswith("https://"):
             handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
         return urllib.request.build_opener(*handlers)

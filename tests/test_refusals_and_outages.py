@@ -44,6 +44,45 @@ def home(tmp_path, monkeypatch):
         yield world
 
 
+@pytest.mark.parametrize("cleaned", [True, False])
+def test_a_tool_answer_that_cannot_be_saved_is_not_fetched_for_ever(home, monkeypatch, cleaned):
+    from anima.core import episode
+    from anima.tools import registry
+    asked = []
+
+    def search(ctx, name, args):
+        if name != "web_search":
+            return inner(ctx, name, args)
+        asked.append(name)
+        return "Sunny \ud83d"  # a server cut an emoji in two
+
+    # `cleaned` is the home as it is. Without the cleaning any other reason why a result cannot be saved is meant.
+    module, attribute = (registry, "_execute_tool_inner") if cleaned else (episode, "execute_tool")
+    inner = getattr(module, attribute)
+    monkeypatch.setattr(module, attribute, search)
+
+    def model(*args, messages, **kwargs):
+        last = messages[-1]
+        if last["role"] == "tool" and last["tool_name"] == "message_creator":
+            return tool("sleep", summary="Answered", wake_in_hours=8)
+        if last["role"] == "tool" and "Sunny" in last["content"]:
+            return tool("message_creator", text="It is sunny")
+        return tool("web_search", query="weather")
+
+    home.router.complete_with_failover.side_effect = model
+    home.handle_creator_input("What is the weather?", wake_async=False)
+    for _ in range(20):
+        if not home.store.query("SELECT id FROM episodes WHERE status='running'"):
+            break
+        home._resting.clear()
+        with home.store.tx() as c:
+            c.execute("UPDATE beings SET next_wake_at='2001-01-01T00:00:00+00:00'")
+        home.step_once()
+    assert len(asked) == (1 if cleaned else 11)
+    assert letters_to_creator(home) == (["It is sunny"] if cleaned else [])
+    assert home.store.query("SELECT status FROM episodes ORDER BY id LIMIT 1") == [{"status": "done" if cleaned else "failed"}]
+
+
 def letters_to_creator(home):
     return [r["content"] for r in home.store.query("SELECT content FROM messages WHERE recipient_type='creator' ORDER BY id")]
 
@@ -231,6 +270,25 @@ def test_a_letter_survives_an_outage_after_the_first_step(home, error, attempts)
     assert "When does the train leave?" in resumed[0]["text"]
     assert sum(m["role"] == "tool" and m["tool_name"] == "list_notes" for m in resumed) == 1
     assert [e["status"] for e in home.store.query("SELECT status FROM episodes")] == ["done"]
+
+
+def test_long_work_survives_a_provider_that_fails_at_every_second_request(home):
+    asked = []
+
+    def model(*args, messages, **kwargs):
+        asked.append(len(asked))
+        if len(asked) % 2 == 0:
+            raise BROKEN
+        if sum(m["role"] == "tool" for m in messages) < 14:
+            return tool("list_notes")
+        return answer(messages=messages)
+
+    home.router.complete_with_failover.side_effect = model
+    home.handle_creator_input("Please compare all trains.", wake_async=False)
+    for _ in range(20):
+        ten_minutes_later(home)
+    assert letters_to_creator(home) == ["Here is my answer"]
+    assert home.store.query("SELECT status FROM episodes ORDER BY id LIMIT 1") == [{"status": "done"}]
 
 
 @pytest.mark.parametrize("status", [None, 403, 404, 429, 503])  # none of them has to be about everybody

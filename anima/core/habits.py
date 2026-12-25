@@ -222,8 +222,7 @@ class HabitTracker:
             return {}
         if not self.config.life_partner_mode:
             return {}
-        snap = self.get_snapshot(being_id)
-        prof = dict(snap.get("profile") or {})
+        prof: dict[str, Any] = {}
 
         def _merge_list(key: str, cap: int = 8, *, allow_clear: bool = False) -> None:
             if key not in updates:
@@ -235,11 +234,14 @@ class HabitTracker:
             if cleaned or allow_clear:
                 prof[key] = list(dict.fromkeys(cleaned))[:cap]
 
-        _merge_list("routines", 6)
-        _merge_list("preferences", 6)
-        _merge_list("life_priorities", 6)
-        _merge_list("open_hypotheses", 4, allow_clear=True)
-        self._save_part(being_id, profile=prof)
+        # Read and write under one lock, or the slower of two writers undoes the other.
+        with self.store.tx():
+            prof.update(self.get_snapshot(being_id).get("profile") or {})
+            _merge_list("routines", 6)
+            _merge_list("preferences", 6)
+            _merge_list("life_priorities", 6)
+            _merge_list("open_hypotheses", 4, allow_clear=True)
+            self._save_part(being_id, profile=prof)
         return prof
 
     def is_quiet_hours(self, being_id: str, *, now_local: datetime | None = None) -> bool:

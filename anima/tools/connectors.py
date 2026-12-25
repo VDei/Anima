@@ -1196,9 +1196,8 @@ class ConnectorManager:
                 problems.append(f"Calendar file #{index} unavailable.")
 
         opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
             _NoRedirectHandler(),
-            *deadline_handlers(15.0),
+            *deadline_handlers(15.0, public_only=True),
         )
         for index, url in enumerate(sources[1], 1):
             try:

@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import html
 import re
-import ssl
 import urllib.request
 import xml.etree.ElementTree as ET
 from typing import Any
 
 from ..store import Store, utc_now
-from .web import USER_AGENT, _is_public_url
+from .web import USER_AGENT, _is_public_url, _read_bounded, deadline_handlers
 
 MAX_FEED_BYTES = 1_000_000
 
@@ -87,8 +86,9 @@ def fetch_feed(url: str, *, limit: int = 8, timeout: float = 15.0) -> dict[str, 
         headers={"User-Agent": USER_AGENT, "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ssl.create_default_context()) as resp:
-            raw = resp.read(MAX_FEED_BYTES).decode(resp.headers.get_content_charset() or "utf-8", errors="replace")
+        # Feeds often move, so redirects are followed, but every hop has to lead to a public address.
+        with urllib.request.build_opener(*deadline_handlers(2 * timeout, public_only=True)).open(req, timeout=timeout) as resp:
+            raw = _read_bounded(resp, MAX_FEED_BYTES, 2 * timeout).decode(resp.headers.get_content_charset() or "utf-8", errors="replace")
         parsed = parse_feed_xml(raw, limit=limit)
         return {"ok": True, "url": url, **parsed}
     except Exception as exc:

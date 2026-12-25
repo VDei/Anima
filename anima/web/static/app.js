@@ -145,7 +145,7 @@
       act_habits: "Creator Rhythm & Habits",
       act_none: "Nothing here yet.",
       proactive_heading: "Proactive Life Partner & Connections",
-      enable_life_partner: "Proactive Personal Life Partner mode (signals, habits, briefings)",
+      enable_life_partner: "Proactive Personal Life Partner mode (automatic briefings, check-ins, habit profile). Tools, monitors, background tasks and mail alerts do not depend on it.",
       enable_briefing: "Daily Morning Briefing",
       briefing_time: "Briefing Time (HH:MM)",
       enable_life_checkin: "Gentle diary-based life check-ins (respects quiet hours)",
@@ -296,7 +296,7 @@
       act_habits: "Ритм і звички творця",
       act_none: "Поки що порожньо.",
       proactive_heading: "Проактивний партнер і підключення",
-      enable_life_partner: "Режим особистого проактивного партнера (сигнали, звички, брифінги)",
+      enable_life_partner: "Режим особистого проактивного партнера (автоматичні брифінги, check-in, профіль звичок). Інструменти, монітори, фонові задачі й поштові сповіщення від нього не залежать.",
       enable_briefing: "Щоденний ранковий брифінг",
       briefing_time: "Час брифінгу (HH:MM)",
       enable_life_checkin: "М'які життєві check-in за щоденником (з повагою до тихих годин)",
@@ -840,6 +840,7 @@
   }
 
   async function runButtonAction(ev, fn) {
+    if (ev?.detail > 1) return;  // the second half of a double click may hit a button that has just appeared
     const btn = ev?.currentTarget;
     if (btn) btn.disabled = true;
     try {
@@ -1492,6 +1493,7 @@
     if (!text && !pendingImages.length) return;
     if (sending.has(recipient) || pendingImages.some(img => !img.data_b64)) return;
     const imgs = pendingImages.map((im) => ({ mime_type: im.mime_type, data_b64: im.data_b64 }));
+    const typing = document.activeElement === input;
     sending.add(recipient);
     updateResidentControls();
     try {
@@ -1520,6 +1522,7 @@
     } finally {
       sending.delete(recipient);
       updateResidentControls();
+      if (typing && document.activeElement === document.body && !input.disabled) input.focus();
     }
   });
 

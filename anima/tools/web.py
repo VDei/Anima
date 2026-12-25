@@ -7,6 +7,7 @@ import html
 import http.client
 import ipaddress
 import json
+import os
 import re
 import socket
 import ssl
@@ -15,8 +16,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 from html.parser import HTMLParser
-from typing import Any
+from typing import Any, Callable
 
 USER_AGENT = "Anima/1.0 (+autonomous-being; local-reader)"
 BROWSER_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36"
@@ -46,6 +48,8 @@ _REBINDING_SUFFIXES = (
     ".localhost.direct",
 )
 _LOCAL_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa")
+_LOCAL_NETS = tuple(map(ipaddress.ip_network, (  # this computer, its own network and Tailscale
+    "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "::1/128", "fe80::/10", "fc00::/7")))
 _IPV4_PREFIX_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}(?:\.|$)")
 _CRED_KEY_NAMES = frozenset({
     "api_key", "apikey", "key", "token", "access_token", "refresh_token",
@@ -152,6 +156,8 @@ def _read_bounded(resp: Any, max_bytes: int, timeout: float) -> bytes:
         if time.monotonic() > deadline:
             raise TimeoutError("Response exceeded wall-clock timeout")
         chunk = resp.read1(min(MAX_READ_CHUNK, max_bytes + 1 - len(buf)))  # read(n) would wait for all n bytes
+        if not chunk and time.monotonic() >= getattr(resp, "hangs_up_at", float("inf")):
+            raise TimeoutError("Response exceeded wall-clock timeout")  # we have hung up, which looks like the end of the page
         if not chunk:
             # http.client.read(n) can silently return EOF for a short body.
             remaining = getattr(resp, "length", None)
@@ -169,30 +175,87 @@ def _hang_up(sock: socket.socket) -> None:
         sock.shutdown(socket.SHUT_RDWR)
     except OSError:  # closed long ago
         pass
+    sock.close()
 
 
-def deadline_handlers(seconds: float) -> list[urllib.request.BaseHandler]:
-    """HTTP and HTTPS handlers that hang up `seconds` after connecting, for calls on the heartbeat thread.
+class NotPublicError(ConnectionError):
+    """The name leads to this computer or a private network."""
+
+
+def _dial(address: tuple[str, int], until: float, public_only: bool) -> socket.socket:
+    """`socket.create_connection` with one deadline for all addresses together.
+
+    With `public_only` it uses the very addresses it has checked. `_is_public_url` looks a name up before the request,
+    and a second look-up for the connection can bring another answer.
+    """
+    host, port = address
+    found = [info[4] for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)]
+    if public_only and not (found and all(_is_public_ip(ipaddress.ip_address(where[0])) for where in found)):
+        raise NotPublicError(f"{host} does not lead to a public address.")
+    error: OSError = TimeoutError(f"{host} did not answer in time.")
+    for n, (ip, _, *zone) in enumerate(found):
+        if zone and zone[-1] and "%" not in ip:
+            ip = f"{ip}%{zone[-1]}"
+        left = until - time.monotonic()
+        if left <= 0:
+            break
+        try:  # often the first address is a silent IPv6 one, so each gets its share of the time
+            sock = socket.create_connection((ip, port), left / (len(found) - n))
+            sock.settimeout(max(0.1, until - time.monotonic()))
+            return sock
+        except OSError as exc:
+            error = exc
+    raise error
+
+
+def deadline_handlers(seconds: float, *, public_only: bool = False) -> list[urllib.request.BaseHandler]:
+    """HTTP and HTTPS handlers that hang up after `seconds`, for calls on the heartbeat thread.
 
     A socket timeout starts over with every byte, so a server that trickles its headers could hold the home for hours.
+    With `public_only` they connect to public addresses alone, also after a redirect. A proxy makes its own connections.
     """
-    def timed(base: Any) -> Any:
+    def opened(base: Any, proxied: bool) -> Any:
         class Connection(base):
             def connect(self) -> None:
-                super().connect()
-                timer = threading.Timer(seconds, _hang_up, (self.sock,))
-                timer.daemon = True
-                timer.start()
+                self.until = until = time.monotonic() + seconds
+                self.release = lambda: None
+
+                def dial(address: tuple[str, int], *_: Any) -> socket.socket:
+                    sock = _dial(address, until, public_only and not proxied)
+                    # TLS takes `sock` over, also during its handshake. This second handle stays with us.
+                    handle = sock.dup()
+                    timer = threading.Timer(max(0.0, until - time.monotonic()), _hang_up, (handle,))
+                    timer.daemon = True
+                    timer.start()
+                    self.release = lambda: (timer.cancel(), handle.close())
+                    return sock
+
+                self._create_connection = dial
+                self._or_release(super().connect)
+                del self._create_connection  # it refers to `self`, and the connection would live on with its response
+
+            def _or_release(self, step: Callable[[], Any]) -> Any:
+                try:
+                    return step()
+                except BaseException:
+                    self.release()
+                    raise
+
+            def getresponse(self) -> Any:
+                response = self._or_release(super().getresponse)
+                response.hangs_up_at = self.until
+                weakref.finalize(response, self.release)
+                return response
 
         return Connection
 
     class Http(urllib.request.HTTPHandler):
         def http_open(self, req: Any) -> Any:
-            return self.do_open(timed(http.client.HTTPConnection), req)
+            return self.do_open(opened(http.client.HTTPConnection, req.has_proxy()), req)
 
     class Https(urllib.request.HTTPSHandler):
         def https_open(self, req: Any) -> Any:
-            return self.do_open(timed(http.client.HTTPSConnection), req)
+            return self.do_open(opened(http.client.HTTPSConnection, bool(req._tunnel_host)), req)
 
     return [Http(), Https()]
 
@@ -211,11 +274,8 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _http_opener(url: str, *, block_redirects: bool = False) -> urllib.request.OpenerDirector:
-    handlers: list[Any] = [_NoRedirectHandler()] if block_redirects else []
-    parsed = urllib.parse.urlparse(url)
-    host = (parsed.hostname or "").lower()
-    if host in ("127.0.0.1", "localhost", "::1") or host.startswith(("100.", "192.168.", "10.")):
-        handlers.append(urllib.request.ProxyHandler({}))
+    # The search services are on the internet, whatever the local DNS says. Only SearXNG can be a local one.
+    handlers: list[Any] = [_NoRedirectHandler()] if block_redirects else proxy_handlers(url)
     if url.startswith("https://"):
         handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
     return urllib.request.build_opener(*handlers)
@@ -235,6 +295,12 @@ def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
             or ip.is_unspecified
         )
     )
+
+
+def _left_to_proxy(parsed: urllib.parse.ParseResult) -> bool:
+    """Opt-in for networks where only the proxy can look up outside names. The proxy then connects, never this computer."""
+    return (os.environ.get("ANIMA_PROXY_DNS") == "1" and parsed.scheme in urllib.request.getproxies()
+            and not urllib.request.proxy_bypass(parsed.netloc))
 
 
 def _is_public_url(
@@ -285,6 +351,8 @@ def _is_public_url(
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
+        if _left_to_proxy(parsed):
+            return True, ""
         reason = f"DNS resolution failed for {host}: {exc}"
         if raise_dns_error:
             raise ConnectionError(reason) from exc
@@ -307,6 +375,34 @@ def _is_public_url(
     if checked == 0:
         return False, f"DNS resolution returned no valid IP addresses for {host}."
     return True, ""
+
+
+def proxy_handlers(url: str) -> list[urllib.request.BaseHandler]:
+    """Let the configured proxy carry requests to public hosts, as it does for models, Telegram and web pages.
+
+    Loopback, LAN and Tailscale hosts are reached directly: a proxy elsewhere cannot get there.
+    """
+    if not urllib.request.getproxies():
+        return []
+    parts = urllib.parse.urlsplit(url)
+    try:
+        public, _ = _is_public_url(f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}/", raise_dns_error=True)
+    except ConnectionError:  # unknown here, so only the proxy can find it, or Tailscale is off
+        public = parts.scheme == "https" or not (parts.hostname or "").rstrip(".").endswith(".ts.net")
+    return [] if public else [urllib.request.ProxyHandler({})]
+
+
+def plain_http_to_internet(url: str) -> bool:
+    """Would this URL send readable text over the internet? An unknown name counts as one, unless its form says that it is local."""
+    parts = urllib.parse.urlsplit(url)
+    host = (parts.hostname or "").rstrip(".")
+    if parts.scheme != "http" or "." not in host and ":" not in host or host.endswith((*_LOCAL_SUFFIXES, ".ts.net")):
+        return False
+    try:  # routers give out names like nas.fritz.box, so a dot says little
+        found = [ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(host, None)]
+    except OSError:
+        return True
+    return not all(any((getattr(ip, "ipv4_mapped", None) or ip) in net for net in _LOCAL_NETS) for ip in found)
 
 
 class _HTMLTextExtractor(HTMLParser):
@@ -427,7 +523,8 @@ def read_webpage(
     final_url = safe_in_url
     try:
         # Block HTTP redirects so a public URL cannot 302-bounce into localhost or link-local metadata IPs.
-        with _http_opener(url, block_redirects=True).open(req, timeout=timeout) as resp:
+        opener = urllib.request.build_opener(_NoRedirectHandler(), *deadline_handlers(2 * timeout, public_only=True))
+        with opener.open(req, timeout=timeout) as resp:
             ctype = (resp.headers.get("Content-Type") or "").lower()
             raw = _read_bounded(resp, MAX_PAGE_BYTES, timeout)
             charset = resp.headers.get_content_charset() or "utf-8"

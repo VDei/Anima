@@ -4,7 +4,7 @@ import argparse
 import json
 import sqlite3
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -5768,6 +5768,37 @@ def test_slower_telemetry_writer_cannot_undo_newer_observations(home, prior):
         assert "Observed rhythm" in home.habits.format_wake_hint("primary")
         assert expected == again.habits.compute_telemetry("primary")
         assert home.habits.get_snapshot("primary")["profile"] == {"routines": ["Exercise"]}
+
+
+def test_overlapping_profile_updates_keep_both(home):
+    home.config.save()
+    save = home.habits._save_part
+    with closing(World(Config.load(home.config.home))) as again, ThreadPoolExecutor(max_workers=1) as pool:
+        other = []
+
+        def delayed(*args, **kwargs):
+            other.append(pool.submit(again.habits.update_dialectical_profile, "primary", {"preferences": ["Tea"]}))
+            wait(other, timeout=0.5)  # it can finish now only if nothing is locked between our read and our write
+            return save(*args, **kwargs)
+
+        with patch.object(home.habits, "_save_part", side_effect=delayed):
+            home.habits.update_dialectical_profile("primary", {"routines": ["Walk"]})
+        other[0].result(timeout=5)
+    assert home.habits.get_snapshot("primary")["profile"] == {"routines": ["Walk"], "preferences": ["Tea"]}
+
+
+def test_dream_keeps_a_profile_change_made_meanwhile(home):
+    with home.store.tx() as c:
+        c.execute("INSERT INTO episodes(being_id,trigger,status,started_at,ended_at,model,system_prompt,summary) VALUES "
+                  "('primary','schedule','done','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00','m','s','Talk')")
+
+    def dream(*args, **kwargs):
+        home.habits.update_dialectical_profile("primary", {"preferences": ["Tea"]})
+        return Reply(text='{"insights": ["Calm"], "creator_profile": {"routines": ["Walk"]}}'), "openai:bg"
+
+    home.router.complete_with_failover = Mock(side_effect=dream)
+    assert home.dream_being("primary")["consolidated"] == 1
+    assert home.habits.get_snapshot("primary")["profile"] == {"preferences": ["Tea"], "routines": ["Walk"]}
 
 
 @pytest.mark.parametrize("paused", [True, False])

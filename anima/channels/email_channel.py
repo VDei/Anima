@@ -772,8 +772,11 @@ class EmailChannel:
             if not seen and alternatives != parts:
                 seen = any(self._legacy_multipart_seen(identity(mid, body_lf), parsed["attachments"], parts,
                                                        alternatives, reencoded) for mid in set(ids))
-            if seen:
-                with self.world.store.tx():
+            # Earlier builds remembered only the Message-ID. Such a receipt stands for one letter.
+            former = self._seen_key(msg_id)
+            if seen or self.world.store.kv_get(former, False):
+                with self.world.store.tx() as c:
+                    c.execute("DELETE FROM kv WHERE key=?", (former,))
                     for key in keys:
                         if not self.world.store.kv_get(key, False):
                             self.world.store.kv_set(key, True)

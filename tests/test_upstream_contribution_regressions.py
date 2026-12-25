@@ -567,7 +567,8 @@ class TestPatch05WebResearchSecurityAndTTL(unittest.TestCase):
                 self.assertIsNone(_extract_tavily("https://example.com/", "tvly-syn-secret-99999"))
 
             # Verify read_webpage refuses HTTP 302 redirect
-            with mock.patch("anima.tools.web._is_public_url", return_value=(True, "")):
+            with mock.patch("anima.tools.web._is_public_url", return_value=(True, "")), \
+                    mock.patch("anima.tools.web._is_public_ip", return_value=True):
                 res = read_webpage(f"http://127.0.0.1:{port}/start")
             self.assertFalse(res["ok"])
             self.assertIn("302", res["error"])

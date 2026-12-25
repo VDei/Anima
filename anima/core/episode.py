@@ -468,7 +468,7 @@ def _goes_on_later(store: Store, episode_id: int, resume: dict[str, Any], exc: E
     The letters and signals she has read by then exist only in this conversation, so ending it would lose them.
     While the provider is away there is no limit. Otherwise the conversation itself may be the reason, and it must
     not keep newer letters waiting for ever: it gets three more attempts at each step, or one if it is likely to be
-    too large.
+    too large. If the reason is not the provider, a tool can be repeated each time, so there are ten attempts in all.
     """
     limit = 1 if getattr(exc, "status", None) in (400, 408, 413, 422) else 3
     with store.tx() as c:
@@ -481,12 +481,14 @@ def _goes_on_later(store: Store, episode_id: int, resume: dict[str, Any], exc: E
             return False
         again = resume.get("broke_at") == saved["steps"]
         breaks = resume.get("breaks", 1) if again else 0
+        in_all = resume.get("breaks_in_all", breaks)
         if not away:
             breaks += 1
-            if breaks > limit:
+            in_all += not isinstance(exc, ProviderError)
+            if breaks > limit or in_all > 10:
                 return False
         since = resume.get("broke_since") if again else None
-        resume = {**resume, "broke_at": saved["steps"], "breaks": breaks, "broke_since": since or utc_now()}
+        resume = {**resume, "broke_at": saved["steps"], "breaks": breaks, "breaks_in_all": in_all, "broke_since": since or utc_now()}
         c.execute("UPDATE episodes SET resume_state = ? WHERE id = ?", (json.dumps(resume), episode_id))
         return True
 

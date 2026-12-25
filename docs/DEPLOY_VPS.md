@@ -139,6 +139,8 @@ COMPUTER_USE_TOKEN=your-random-hex-token
 # ANIMA_HOME=/var/lib/anima
 ```
 
+**Behind a proxy:** set `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` in the environment of the process (in the service unit, see section 6). In `.env` they have no effect. Local, LAN and Tailscale addresses are always reached directly. If only the proxy can look up outside names, add `ANIMA_PROXY_DNS=1` next to them.
+
 ---
 
 ## 4. Connecting ChatGPT / Codex Subscription on a Headless VPS

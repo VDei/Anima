@@ -133,6 +133,7 @@ class World:
         self._unsettled: dict[str, tuple[str, str]] = {}  # being_id -> (failed at, wake again at), see _rest()
         self._resting: dict[str, float] = {}  # being_id -> monotonic time until which the heartbeat lets her be
         self._federation_settings: tuple[Any, ...] = ()  # what the listener was started with
+        self._federation_retry = 0.0
         self.monitors.upgrade_calendar_subscriptions()
         self._keep_shared_models()
 
@@ -1305,8 +1306,9 @@ class World:
         if settings != self._federation_settings:
             self._federation_settings = settings
             self.federation.stop_server()
-        elif not retry:
+        elif not retry and time.monotonic() < self._federation_retry:  # an address may appear later, like that of a VPN
             return
+        self._federation_retry = time.monotonic() + 60
         self.federation.start_server()  # does nothing if it runs already, or if federation is off
 
     def pulse(self) -> None:

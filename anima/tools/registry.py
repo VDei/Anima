@@ -568,6 +568,8 @@ def sleep_decision(args: dict[str, Any], default_hours: float) -> dict[str, Any]
 def execute_tool(ctx: ToolContext, name: str, args: dict[str, Any]) -> str:
     ctx.config.refresh()  # `anima server-mode off` must also reach a waking that is already under way
     result = _execute_tool_inner(ctx, name, args)
+    if isinstance(result, str):  # half an emoji, cut off by a server, can be neither saved nor sent
+        result = result.encode("utf-8", "replace").decode("utf-8")
     if (
         isinstance(result, str)
         and (

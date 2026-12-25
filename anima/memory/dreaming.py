@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from ..core.charter import delivered_creator_messages
+from ..core.habits import HabitTracker
 from ..providers.router import ModelRouter
 from ..store import Store, utc_now
 from .lint import format_lint_report, lint_memory_graph
@@ -283,24 +284,7 @@ def consolidate_sleep(
         cfg.refresh()
     if life_partner_mode and creator_profile_in and cfg is not None and cfg.life_partner_mode:
         try:
-            merged_prof = dict(existing_habit_profile)
-            for k, cap in (("routines", 6), ("preferences", 6), ("life_priorities", 6), ("open_hypotheses", 4)):
-                if k not in creator_profile_in:
-                    continue
-                raw_v = creator_profile_in.get(k)
-                if isinstance(raw_v, list):
-                    cleaned = [str(x).strip()[:200] for x in raw_v if str(x).strip()]
-                    if cleaned or k == "open_hypotheses":
-                        merged_prof[k] = list(dict.fromkeys(cleaned))[:cap]
-            if merged_prof:
-                with store.tx() as c:
-                    cfg.refresh()
-                    if cfg.life_partner_mode:
-                        c.execute(
-                            "INSERT INTO creator_habits(being_id, telemetry, profile, updated_at) VALUES (?, '{}', ?, ?) "
-                            "ON CONFLICT(being_id) DO UPDATE SET profile = excluded.profile, updated_at = excluded.updated_at",
-                            (being_id, json.dumps(merged_prof, ensure_ascii=False), now),
-                        )
+            HabitTracker(store, cfg).update_dialectical_profile(being_id, creator_profile_in)
         except Exception:
             pass
 

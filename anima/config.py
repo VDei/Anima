@@ -174,6 +174,7 @@ class Config:
     fallback_model: str = ""
     ui_language: str = "en"
     ui_host: str = "127.0.0.1"
+    ui_allowed_hosts: list[str] = field(default_factory=list)  # further names of the page, e.g. behind a reverse proxy
     ui_port: int = 8420
     max_steps_per_wake: int = 50
     wrapup_steps_per_wake: int = 10
@@ -440,6 +441,7 @@ class Config:
             "fallback_model": self.fallback_model,
             "ui_language": self.ui_language,
             "ui_host": self.ui_host,
+            "ui_allowed_hosts": self.ui_allowed_hosts,
             "ui_port": self.ui_port,
             "max_steps_per_wake": self.max_steps_per_wake,
             "wrapup_steps_per_wake": self.wrapup_steps_per_wake,
@@ -662,7 +664,7 @@ class Config:
                 cfg._raw = raw
                 for key in (
                     "default_model", "background_model", "fallback_model",
-                    "ui_language", "ui_host", "ui_port",
+                    "ui_language", "ui_host", "ui_allowed_hosts", "ui_port",
                     "max_steps_per_wake", "wrapup_steps_per_wake", "default_sleep_hours", "dream_every_episodes",
                     "max_beings", "max_animals", "animal_tick_minutes",
                     "web_enabled", "server_mode", "computer_use_mode", "computer_use_backend",

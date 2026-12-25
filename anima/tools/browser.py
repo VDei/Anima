@@ -29,7 +29,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-from .web import _is_public_url
+from .web import _is_public_url, proxy_handlers
 
 log = logging.getLogger("anima.browser")
 
@@ -391,11 +391,7 @@ class RemoteBrowserClient:
         self.timeout = float(timeout)
 
     def _opener(self) -> urllib.request.OpenerDirector:
-        handlers: list[Any] = []
-        parsed = urllib.parse.urlparse(self.base_url)
-        host = (parsed.hostname or "").lower()
-        if host in ("127.0.0.1", "localhost", "::1") or host.startswith(("100.", "192.168.", "10.")):
-            handlers.append(urllib.request.ProxyHandler({}))
+        handlers: list[Any] = proxy_handlers(self.base_url)  # a local or Tailscale host is asked directly
         if self.base_url.startswith("https://"):
             handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
         return urllib.request.build_opener(*handlers)

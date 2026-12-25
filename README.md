@@ -101,7 +101,7 @@ Anima/
 │   └── web/
 │       ├── server.py          # ThreadingHTTPServer REST API + SSE live event stream
 │       └── static/            # Vanilla HTML/CSS/JS UI (EN/UK toggle, zero innerHTML, strict CSP)
-└── tests/                     # Automated pytest suite (1876 tests)
+└── tests/                     # Automated pytest suite (1955 tests)
 ```
 
 ---
@@ -217,6 +217,8 @@ anima peer add --name tess --url http://100.64.0.2:8427
 anima peer ping --name tess
 ```
 
+The token is never sent. It signs each letter, so use a long random one, for example from `python3 -c "import secrets; print(secrets.token_hex(32))"`. The signature shows that a letter comes from a home with this token. It does not hide the text. Tailscale encrypts the connection, plain `http://` does not, so Anima refuses `http://` to an internet address. Without Tailscale, keep the listener on `127.0.0.1` and use an SSH tunnel (the peer address is then `http://127.0.0.1:<port>`) or a reverse proxy with a certificate (`https://...`). Homes that sent the token in earlier builds still get through to a new one, but not the other way round: update both.
+
 ## CLI Reference
 
 ```bash
@@ -260,12 +262,16 @@ anima doctor [--live]                               # Check DB health & ping con
 | **Desktop GUI** *(creator-gated)* | `computer_use` (`ask` / `always` / `off`) |
 | **Server Mode** *(opt-out on workstations)* | `run_shell`, `self_code` |
 
+Five switches decide which of these a resident has: web access, connectors, federation, Computer Use and Server Mode. A tool that is switched off is hidden from her and refused if she calls it anyway. Life Partner mode is not one of them: it only turns automatic briefings, check-ins and the habit profile on and off.
+
+With Server Mode on, which is the default, she has a shell under your user account. It can reach everything you can, so she could change the other switches or decide her own approval requests. Turn Server Mode off (`anima server-mode off`) if the switches and approvals have to bind her.
+
 ---
 
 ## Security & Structural Self-Preservation
 
 - **Immutable history:** SQLite triggers prevent deleting or rewriting memories, messages, identity history, position history, mental model history (`mental_model_history`), note versions, episodes, animals, or animal events.
-- **Safe Web UI & Remote Bridge:** Web UI binds to `127.0.0.1` by default, enforces a strict Content-Security-Policy, and never injects untrusted text via `innerHTML`. Remote Computer Use (`anima computer-bridge`) binds to `127.0.0.1:8425`, requires a constant-time Bearer token, stays strictly inside your private Tailnet, and still enforces creator `ask` approval before any GUI action runs.
+- **Safe Web UI & Remote Bridge:** Web UI binds to `127.0.0.1` by default, enforces a strict Content-Security-Policy, and never injects untrusted text via `innerHTML`. It opens only under IP addresses, `localhost`, Tailscale names, names without a dot, and names ending in `.local`, `.lan`, `.home.arpa` or `.internal`. Add any other name, for example that of a reverse proxy, to `config.json`: `"ui_allowed_hosts": ["anima.example.org"]`. Remote Computer Use (`anima computer-bridge`) binds to `127.0.0.1:8425`, requires a constant-time Bearer token, stays strictly inside your private Tailnet, and still enforces creator `ask` approval before any GUI action runs.
 - **Safe self-modification:** `self_code` backs up every modified file to `<home>/self-backups/`, validates syntax (`py_compile`) and unit tests (`pytest`), and automatically reverts any broken change before committing.
 - **Attachment, Media & Outbound File Hardening:** Raw GIF/MP4 animations are **never** downloaded or decoded (static JPEG Telegram preview thumbnail only); incoming images are verified by magic bytes (JPEG/PNG/WebP — rejecting GIF/SVG/HTML polyglots) and saved with `0600` non-executable permissions; extracted documents are wrapped in `<untrusted_document_content>` prompt-injection framing; outbound `message_creator(file_path=...)` and on-demand `view_message_image` enforce strict containment (`os.lstat`, zero symlinks, blocked credentials/DBs, size caps) and block HTTP redirects so bot/API tokens never leak.
 - **No secret leaks:** `.env`, `chatgpt_auth.json`, databases, and backups are excluded from git and stored locally with `0600` permissions.
@@ -301,7 +307,7 @@ pip install -e ".[dev]"
 pytest -v
 ```
 
-The test suite (**1876 tests**) verifies SQLite immutability triggers (including `mental_model_history`), multilingual hybrid recall (including `superseded_by` contradiction chains, Ebbinghaus recency/reinforcement, `[[wikilinks]]` 1-hop graph expansion, and Living Mental Models) & semantic embeddings, read-only memory/wikilink graph linting (`anima lint`), sleep dreaming with Living Mental Models + protected `caveat` fields + preserved `message_creator` replies & LoRA export/validation, cross-episode `## Recent Conversation` budgeting & on-demand `view_message_image` security, mid-episode live creator message injection, SQLite FTS5 tool-output offload (`inspect_output`), multi-backend web search (`Tavily → SearXNG → Bing → DuckDuckGo`) & `Tavily Extract`, optional headless Playwright `browser` tool & authenticated `browser-bridge` with SSRF route guards, all 5 multimodal provider adapters (including inline `@effort` reasoning suffix, Splash & Unsloth auto-discovery, strict no-redirect API-key protection, and OpenAI SIWC OAuth PKCE with pure-stdlib RS256 JWKS ID-token verification, `chatgpt.tokens.use.direct` scope check, RFC 7009 revoke, refresh `invalid_grant` handling, and Responses SSE), Jev animals, dual-circuit failover, dynamic `<provider>:auto` local model resolution & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use + DeskDive MCP stdio protocol + authenticated Remote Mac Bridge, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS (improved multi-language detection, speaking rate, full-length OGG_OPUS remux/multi-part delivery, parameter-hashed cache), atomic concurrent Config locking, Web UI endpoints, and Telegram bridging (Groq Whisper Large V3 Turbo STT, PDF/DOCX/ODT document ingestion & visual PDF page previews, outbound `room_file` document/photo delivery with symlink/traversal guards, GIF/SVG/HTML attachment hardening, non-blocking outbound queue, transactional `update_id` deduplication, race-safe private-only auto-pairing, reply context, and emoji reactions).
+The test suite (**1955 tests**) verifies SQLite immutability triggers (including `mental_model_history`), multilingual hybrid recall (including `superseded_by` contradiction chains, Ebbinghaus recency/reinforcement, `[[wikilinks]]` 1-hop graph expansion, and Living Mental Models) & semantic embeddings, read-only memory/wikilink graph linting (`anima lint`), sleep dreaming with Living Mental Models + protected `caveat` fields + preserved `message_creator` replies & LoRA export/validation, cross-episode `## Recent Conversation` budgeting & on-demand `view_message_image` security, mid-episode live creator message injection, SQLite FTS5 tool-output offload (`inspect_output`), multi-backend web search (`Tavily → SearXNG → Bing → DuckDuckGo`) & `Tavily Extract`, optional headless Playwright `browser` tool & authenticated `browser-bridge` with SSRF route guards, all 5 multimodal provider adapters (including inline `@effort` reasoning suffix, Splash & Unsloth auto-discovery, strict no-redirect API-key protection, and OpenAI SIWC OAuth PKCE with pure-stdlib RS256 JWKS ID-token verification, `chatgpt.tokens.use.direct` scope check, RFC 7009 revoke, refresh `invalid_grant` handling, and Responses SSE), Jev animals, dual-circuit failover, dynamic `<provider>:auto` local model resolution & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use + DeskDive MCP stdio protocol + authenticated Remote Mac Bridge, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS (improved multi-language detection, speaking rate, full-length OGG_OPUS remux/multi-part delivery, parameter-hashed cache), atomic concurrent Config locking, Web UI endpoints, and Telegram bridging (Groq Whisper Large V3 Turbo STT, PDF/DOCX/ODT document ingestion & visual PDF page previews, outbound `room_file` document/photo delivery with symlink/traversal guards, GIF/SVG/HTML attachment hardening, non-blocking outbound queue, transactional `update_id` deduplication, race-safe private-only auto-pairing, reply context, and emoji reactions).
 
 ---
 
