@@ -5805,3 +5805,151 @@ def test_malformed_grant_cannot_silently_extend_access(home, channel, value):
         response = home.handle_creator_input("/allow_computer " + value)
         assert not response["ok"] and "minutes" in response["reply"]
     assert home.store.kv_get("computer_use_grant") == original
+
+
+@pytest.mark.parametrize("kind", ["document", "photo"])
+@pytest.mark.parametrize("binding", ["caption", "reply", "last", "split", "retry", "unknown", "conflict", "none"])
+def test_album_uses_one_verified_recipient_across_poll_boundaries(home, binding, kind):
+    home.config.telegram_chat_id = "123"
+    home.config.telegram_bot_token = "111:first"
+    home.config.save()
+    home.set_paused(True)
+    nora = companion(home)
+    home.store.kv_set("telegram_sent_context", {"111:123:9": {"sender": nora, "text": "My files"}})
+    def member(n):
+        msg = {"chat": {"type": "private", "id": 123}, "message_id": n, "media_group_id": "album"}
+        msg[kind] = ({"file_id": str(n), "file_name": f"{n}.txt", "mime_type": "text/plain"}
+                     if kind == "document" else [{"file_id": str(n)}])
+        return {"update_id": n, "message": msg}
+    first, second = member(21), member(22)
+    if binding in ("reply", "split"):
+        first["message"]["reply_to_message"] = {"message_id": 9}
+    elif binding == "last":
+        second["message"]["caption"] = "@Nora My notes"
+    elif binding != "none":
+        first["message"]["caption"] = "@Nobody no" if binding == "unknown" else "@Nora My notes"
+    if binding == "conflict":
+        second["message"]["caption"] = "@Mica Other"
+    def poll(world, batch):
+        bridge = TelegramBridge(world)
+        bridge._call = Mock(return_value={"result": batch})
+        bridge._send_notice = Mock()
+        bridge._download_file = Mock(return_value=b"demo" if kind == "document" else b"\x89PNG\r\n\x1a\nabc")
+        count = bridge.poll_once()
+        if binding in ("unknown", "conflict", "none"):
+            bridge._download_file.assert_not_called()
+            assert bridge._send_notice.called
+        return count
+    if binding == "split":
+        assert poll(home, [first]) == 1
+        with closing(World(Config.load(home.config.home))) as again:
+            assert poll(again, [second]) == 1
+    elif binding == "retry":
+        with patch.object(home, "handle_creator_input", side_effect=sqlite3.OperationalError("locked")):
+            with pytest.raises(sqlite3.OperationalError):
+                poll(home, [first, second])
+        with home.store.tx() as c:
+            c.execute("UPDATE beings SET name='Anne' WHERE id=?", (nora,))
+        renamed = companion(home)
+        assert poll(home, [first, second]) == 2
+        assert not home.conversation(renamed)
+    else:
+        poll(home, [first, second])
+    assert home.store.kv_get("telegram_offset") == 23
+    assert not list((home.config.rooms_dir / "primary" / "inbox").glob("*"))
+    assert not home.conversation("primary")
+    expected = 0 if binding in ("unknown", "conflict", "none") else 2
+    assert len(home.conversation(nora)) == expected
+    assert len(list((home.config.home / "media").glob("*"))) == expected
+
+
+@pytest.mark.parametrize("filename", ["Travel.md", "travel.MD"])
+def test_skill_exact_case_preserves_ordinary_notes_on_case_insensitive_volumes(home, filename):
+    from anima.tools.skills import SkillManager
+    manager = SkillManager(home.config.rooms_dir, "primary")
+    manager.skills_dir.mkdir(parents=True, exist_ok=True)
+    note = manager.skills_dir / filename
+    note.write_text("Personal note")
+    assert not manager.list_skills()
+    if (manager.skills_dir / "travel.md").exists():
+        for action in (manager.read_skill, manager.archive_skill, lambda slug: manager.save_skill(slug, content="Other")):
+            with pytest.raises(ValueError):
+                action("travel")
+    else:
+        with pytest.raises(FileNotFoundError):
+            manager.read_skill("travel")
+        manager.save_skill("travel", content="Other")
+        assert manager.read_skill("travel")["content"] == "Other"
+    assert note.read_text() == "Personal note"
+
+
+@pytest.mark.parametrize("command", ["/approve 1", "/reject 1", "/briefing", "/model openai:new"])
+@pytest.mark.parametrize("album", [False, True])
+def test_caption_reply_to_service_notice_requires_global_command_or_verified_owner(home, command, album):
+    companion(home)
+    home.set_paused(True)
+    home.config.telegram_chat_id = "123"
+    home.config.telegram_bot_token = "111:first"
+    home.approvals.create(being_id="primary", action_type="external_action", summary="Choice", payload={})
+    home.store.kv_set("telegram_sent_context", {"111:123:9": {"sender": None, "text": ""}})
+    bridge = TelegramBridge(home)
+    msg = {"chat": {"type": "private", "id": 123}, "caption": command, "reply_to_message": {"message_id": 9},
+           "document": {"file_id": "d", "file_name": "note.txt", "mime_type": "text/plain"}}
+    if album:
+        msg["media_group_id"] = "reply"
+    bridge._call = Mock(return_value={"result": [{"update_id": 45, "message": msg}]})
+    bridge._download_file = Mock(return_value=b"demo")
+    bridge._send_notice = Mock()
+    global_decision = command in ("/approve 1", "/reject 1")
+    assert bridge.poll_once() == int(global_decision)
+    bridge._download_file.assert_not_called()
+    if global_decision:
+        assert home.approvals.get(1)["status"] == ("approved" if command.startswith("/approve") else "rejected")
+        assert "attachment" in bridge._send_notice.call_args.args[1].lower()
+    else:
+        assert "Cannot identify" in bridge._send_notice.call_args.args[1]
+    assert not home.conversation("primary") and home.get_being()["model"] == "openai:main"
+    assert not home.monitors.unconsumed_signals("primary") or global_decision
+
+
+@pytest.mark.parametrize("mode", ["scheduled", "later", "rescheduled"])
+def test_manual_briefing_does_not_replace_daily_schedule(home, mode):
+    morning = datetime.now(timezone.utc).replace(hour=8, minute=31, second=0, microsecond=0)
+    cfg = home.config
+    cfg.morning_briefing_enabled = mode != "later"
+    cfg.morning_briefing_time = "00:30" if mode == "rescheduled" else "08:30"
+    if mode == "rescheduled":
+        assert home.proactive.tick_due(now_local=morning - timedelta(hours=8))["briefings"] == ["primary"]
+    home.proactive.trigger_briefing(now_local=morning - timedelta(hours=7), manual=True)
+    cfg.morning_briefing_enabled = True
+    cfg.morning_briefing_time = "08:30"
+    home.monitors.dismiss_disabled_prompts()
+    assert home.wake_being("primary", "pending")["ok"]
+    assert not home.monitors.unconsumed_signals("primary")
+    assert home.proactive.tick_due(now_local=morning)["briefings"] == ["primary"]
+    assert not home.proactive.tick_due(now_local=morning)["briefings"]
+    scheduled, = home.monitors.unconsumed_signals("primary")
+    assert not scheduled["detail"]["manual"]
+
+
+@pytest.mark.parametrize("switch", ["bot", "chat"])
+def test_single_resident_album_default_is_not_inherited_by_other_telegram_pairing(home, switch):
+    home.config.telegram_chat_id = "123"
+    home.config.telegram_bot_token = "111:first"
+    home.set_paused(True)
+    def poll(n):
+        bridge = TelegramBridge(home)
+        msg = {"chat": {"type": "private", "id": int(home.config.telegram_chat_id)}, "message_id": n,
+               "media_group_id": "test", "photo": [{"file_id": str(n)}]}
+        bridge._call = Mock(return_value={"result": [{"update_id": n, "message": msg}]})
+        bridge._send_notice = Mock()
+        bridge._download_file = Mock(return_value=b"\x89PNG\r\n\x1a\nabc")
+        return bridge.poll_once()
+    assert poll(2) == 1
+    companion(home)
+    if switch == "bot":
+        home.config.telegram_bot_token = "222:second"
+    else:
+        home.config.telegram_chat_id = "456"
+    assert poll(3) == 0
+    assert len(home.conversation("primary")) == 1

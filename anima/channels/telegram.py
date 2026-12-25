@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from ..core.being import BeingRoom
-from ..core.world import World, is_creator_command
+from ..core.world import HOME_COMMANDS, World, is_creator_command
 from ..tools.documents import (
     MAX_DOC_BYTES,
     extract_document_text,
@@ -922,7 +922,10 @@ class TelegramBridge:
                 self.world.config.refresh()  # e.g. `anima telegram --chat-id` while this poll was waiting
                 if self.world.config.get_telegram_token().rpartition(":")[0] != bot:
                     break
-                handled += self._handle_updates([upd])
+                if (upd.get("message") or {}).get("media_group_id"):
+                    handled += self._handle_updates([upd], batch=updates)
+                else:
+                    handled += self._handle_updates([upd])
             except _PairingChanged:
                 break
             except sqlite3.OperationalError:
@@ -1043,7 +1046,52 @@ class TelegramBridge:
                 return ""  # else it was handled, and only the reply was not sent
         return kind
 
-    def _handle_updates(self, updates: list[dict[str, Any]], *, original: dict[str, Any] | None = None) -> int:
+    def _album_recipient(
+        self, chat_id: str, album: str, batch: list[dict[str, Any]],
+    ) -> str | None:
+        """Pin the whole group before its first download, even across polls and restarts."""
+        store = self.world.store
+        with store.tx():
+            bot = self._current_token().rpartition(":")[0]
+            key = json.dumps([bot, chat_id, album])
+            albums = store.kv_get("telegram_albums", {})
+            owners = {albums[key]} if key in albums else set()
+            bindings = store.kv_get("telegram_recipients", {})
+            routes = []
+            for item in batch:
+                message = item.get("message") or {}
+                if (message.get("media_group_id") != album
+                        or str((message.get("chat") or {}).get("id")) != chat_id):
+                    continue
+                route = hashlib.sha256(json.dumps([bot, chat_id, item], sort_keys=True).encode()).hexdigest()
+                routes.append(route)
+                caption = str(message.get("text") or message.get("caption") or "").strip()
+                reply = message.get("reply_to_message")
+                if route in bindings:
+                    owners.add(bindings[route])
+                elif caption.startswith("@"):
+                    parts = caption[1:].split(None, 1)
+                    found = self.world.get_being(parts[0]) if parts else None
+                    owners.add(found["id"] if found else "")
+                elif isinstance(reply, dict):
+                    recipient, _ = self._reply_target(chat_id, reply.get("message_id", 0), include_creator=True)
+                    owners.add(recipient or "")
+            if not owners and not store.query_one("SELECT id FROM beings WHERE id!='primary' LIMIT 1"):
+                owners.add("primary")
+            # An ambiguous first batch must not fall through to primary
+            # when Telegram supplies the caption only on a later update.
+            owner = owners.pop() if len(owners) == 1 else ""
+            albums[key] = owner
+            store.kv_set("telegram_albums", dict(list(albums.items())[-256:]))
+            if owner:
+                bindings.update(dict.fromkeys(routes, owner))
+                store.kv_set("telegram_recipients", dict(list(bindings.items())[-256:]))
+            return owner or None
+
+    def _handle_updates(
+        self, updates: list[dict[str, Any]], *, original: dict[str, Any] | None = None,
+        batch: list[dict[str, Any]] | None = None,
+    ) -> int:
         handled = 0
 
         for upd in updates:
@@ -1107,6 +1155,15 @@ class TelegramBridge:
             route_id = hashlib.sha256(json.dumps(route, sort_keys=True).encode()).hexdigest()
             store = self.world.store
             pinned = store.kv_get("telegram_recipients", {}).get(route_id)
+            album = msg.get("media_group_id")
+            home_command = bool(text) and text.split(maxsplit=1)[0].lower() in HOME_COMMANDS
+            if album and not home_command:
+                pinned = self._album_recipient(chat_id, album, batch or ([original] if original else updates))
+                if not pinned:
+                    self._advance_offset(uid + 1)
+                    self._send_notice(chat_id, "Cannot identify one album recipient. Please resend using @<being-id>.")
+                    continue
+                being_id = pinned
             if address:
                 parts = text[1:].split(None, 1)
                 found = self.world.get_being(pinned or parts[0]) if parts else None
@@ -1119,18 +1176,14 @@ class TelegramBridge:
                 being_id = found["id"]
                 text = parts[1].strip() if len(parts) == 2 else ""
             elif isinstance(replied, dict):
-                command = text.split(maxsplit=1)[0].lower() if text else ""
                 if pinned or reply_target:
                     being_id = pinned or reply_target
-                elif voice_obj or photos or has_doc or has_anim or command not in {
-                    "/approve", "/approval", "/reject", "/allow_computer", "/approve_computer",
-                    "/revoke_computer", "/deny_computer", "/pause", "/resume", "/status", "/voice", "/peers",
-                }:
+                elif not home_command:
                     self._advance_offset(uid + 1)
                     self._send_notice(chat_id, "Cannot identify a conversation. Use @<being-id> or the requested command.")
                     continue
 
-            if address or isinstance(replied, dict):
+            if not home_command and (address or album or isinstance(replied, dict)):
                 with store.tx():
                     bindings = store.kv_get("telegram_recipients", {})
                     being_id = bindings.setdefault(route_id, being_id)
@@ -1176,7 +1229,11 @@ class TelegramBridge:
                 else:
                     text = "[Creator sent a voice message, but no speech-to-text backend (mlx_whisper / Groq / faster-whisper / Gemini / OpenAI key) is configured yet to transcribe it.]"
 
-            if photos and isinstance(photos, list):
+            if caption_command and (isinstance(replied, dict) or album):
+                # Global commands can reply to service notices. No resident
+                # is authorized to receive the accompanying file that way.
+                pass
+            elif photos and isinstance(photos, list):
                 best = photos[-1]
                 fid = str((best or {}).get("file_id") or "")
                 raw_img = self._paired_download(fid) if fid else None

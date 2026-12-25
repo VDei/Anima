@@ -40,14 +40,17 @@ from .subagent import SubagentRunner
 log = logging.getLogger("anima.world")
 
 
+HOME_COMMANDS = frozenset({
+    "/approve", "/approval", "/reject", "/allow_computer", "/approve_computer",
+    "/revoke_computer", "/deny_computer", "/pause", "/resume", "/status", "/voice", "/peers",
+})
+_CREATOR_COMMANDS = HOME_COMMANDS | {"/model", "/dream", "/briefing", "/monitors", "/tasks", "/skills"}
+
+
 def is_creator_command(text: str) -> bool:
     """Identify a command before any attachment annotation is appended."""
     parts = text.split(None, 1)
-    return bool(parts) and parts[0].lower() in {
-        "/model", "/pause", "/resume", "/dream", "/status", "/voice", "/allow_computer",
-        "/approve_computer", "/revoke_computer", "/deny_computer", "/approval", "/approve",
-        "/reject", "/briefing", "/monitors", "/tasks", "/skills", "/peers",
-    }
+    return bool(parts) and parts[0].lower() in _CREATOR_COMMANDS
 
 
 class _HomeLock:

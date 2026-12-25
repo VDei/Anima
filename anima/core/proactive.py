@@ -413,6 +413,12 @@ class ProactiveLifeEngine:
                 check_command()
             return True
 
+        # A requested briefing delays a check-in but leaves the daily
+        # schedule and any rescheduling of an automatic issue intact.
+        queued = now_utc.isoformat(timespec="seconds")
+        checkpoint = ({f"last_manual_briefing_at:{bid}": queued} if manual else {
+            f"last_briefing_day:{bid}": today_str, f"last_briefing_at:{bid}": queued,
+        })
         sig = self.world.monitors.record_signal(
             being_id=bid,
             category="briefing",
@@ -423,14 +429,11 @@ class ProactiveLifeEngine:
             detail={"day": today_str, "calendar_events": cal_events_count, "calendar_conflicts": cal_conflicts_count,
                     "manual": bool(manual), "without_calendar": no_calendar, "calendar_sources": source_ids,
                     "schedule": schedule,
-                    "queued_at": now_utc.isoformat(timespec="seconds")},
+                    "queued_at": queued},
             dedup_key="" if manual else f"briefing:{today_str}",
             cooldown_minutes=0 if manual else 720,
             wake_if_urgent=wake_now,
-            checkpoint={
-                f"last_briefing_day:{bid}": today_str,
-                f"last_briefing_at:{bid}": now_utc.isoformat(timespec="seconds"),
-            },
+            checkpoint=checkpoint,
         )
         if sig.get("skipped") == "configuration_changed" and _attempt < 2:
             return self.trigger_briefing(bid, now_local=now_l, wake_now=wake_now, manual=manual,
@@ -465,7 +468,8 @@ class ProactiveLifeEngine:
             if self.world.config.life_checkin_enabled:
                 if self.world.habits.is_quiet_hours(bid, now_local=now_l):
                     continue
-                last_br_at = str(self.store.kv_get(f"last_briefing_at:{bid}", "") or "")
+                last_br_at = max(str(self.store.kv_get(f"{key}:{bid}", "") or "")
+                                 for key in ("last_briefing_at", "last_manual_briefing_at"))
                 if last_br_at:
                     try:
                         br_dt = datetime.fromisoformat(last_br_at.replace("Z", "+00:00"))

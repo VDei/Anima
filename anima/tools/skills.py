@@ -138,6 +138,10 @@ class SkillManager:
             raise FileNotFoundError(f"No skill named '{clean}'.")
         target = self.skills_dir / f"{clean}.md"
         if target.exists() or target.is_symlink():
+            # On case-insensitive volumes travel.md may resolve to an
+            # ordinary note named Travel.md. Compare the stored spelling.
+            if target.name not in os.listdir(self.skills_dir):
+                raise ValueError("Skill filename must match its slug and extension exactly.")
             st = os.lstat(str(target))
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                 raise ValueError("Skill file cannot be a symlink or non-regular file.")
@@ -248,7 +252,7 @@ class SkillManager:
             return []
         out: list[dict[str, Any]] = []
         for path in sorted(self.skills_dir.glob("*.md")):
-            if not _SLUG_RE.fullmatch(path.stem):
+            if path.suffix != ".md" or not _SLUG_RE.fullmatch(path.stem):
                 continue
             try:
                 st = os.lstat(str(path))
