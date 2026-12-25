@@ -8128,3 +8128,143 @@ def test_moved_rdate_survives_other_insertions_in_same_update(home, queued, new_
                     ev.pop(key, None)
             with home.store.tx() as c:
                 c.execute("UPDATE life_signals SET detail=? WHERE id=?", (json.dumps(detail), alerts[0]["id"]))
+
+
+@pytest.mark.parametrize("old,new,expected", [
+    ([6, 16], [13, 23], [13, 23]),
+    ([13, 23], [6, 16], [6, 16]),
+    ([6, 16], [13, 23, 45], [13, 23]),
+    ([6, 16, 38], [13, 23], [13, 23]),
+    ([6, 16, 20], [13, 20, 23, 48], [13, 20, 23]),
+    ([6, 16, 23], [6, 22, 23], [6, 22, 23]),
+])
+@pytest.mark.parametrize("reader", ["tool", "wake", "delivered"])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_rdate_moves_assign_each_reminder_at_most_once(home, old, new, expected, reader, legacy):
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file = cfg.home / "events.ics"
+    cfg.calendar_ics_paths = [str(file)]
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda", interval_minutes=60,
+                                    config={"urgent_prep_minutes": 60})
+
+    def write(rev, minutes):
+        dates = ",".join(f"{now+timedelta(minutes=i):%Y%m%dT%H%M%SZ}" for i in minutes)
+        file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Plan\n"
+                        f"DTSTART:{now-timedelta(days=1):%Y%m%dT%H%M%SZ}\nRDATE:{dates}\nSEQUENCE:{rev}\n"
+                        "DURATION:PT1M\nEND:VEVENT\nEND:VCALENDAR\n")
+
+    def shown(minutes):
+        assert home.step_once()[0]["ok"]
+        actual = prompt(home)
+        assert actual.count("Event: Plan") == len(minutes)
+        assert all(f"Starts at {now+timedelta(minutes=i):%Y-%m-%d %H:%M}" in actual for i in minutes)
+        assert not home.step_once()
+
+    write(1, old)
+    home.monitors.run_monitor(mon)
+    if reader == "delivered":
+        shown(old)
+    if legacy:
+        with home.store.tx() as c:
+            for i, row in enumerate(c.execute("SELECT id, detail FROM life_signals ORDER BY id").fetchall()):
+                detail = json.loads(row["detail"])
+                detail.pop("extra_starts", None)
+                detail["series_slot"] = f"date:{i}/{len(old)}"
+                c.execute("UPDATE life_signals SET detail=? WHERE id=?", (json.dumps(detail), row["id"]))
+    write(2, new)
+    if reader == "tool":
+        home.connectors.fetch_calendar_events()
+    if reader != "delivered":
+        shown(expected)
+        return
+    home.monitors.run_monitor(mon)
+    shown(sorted(set(new) - set(old)))
+    write(3, old)
+    home.monitors.run_monitor(mon)
+    # A date removed completely, rather than moved, has no acknowledged
+    # replacement. Its original receipt still applies.
+    matched = sorted(set(old) - set(new))[:len(set(new) - set(old))]
+    shown(matched)
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+@pytest.mark.parametrize("payload", [
+    {"photo": [{"file_id": "unavailable"}]},
+    {"document": {"file_id": "unavailable", "file_name": "note.txt"}},
+])
+def test_command_fallback_waits_for_busy_decision_without_skipping_batch(home, decision, payload):
+    home.config.telegram_bot_token, home.config.telegram_chat_id = "111:first", "123"
+    home.set_paused(True)
+    home.approvals.create(being_id="primary", action_type="external_action", summary="Plan", payload={})
+    chat = {"type": "private", "id": 123}
+    first = {"update_id": 60, "message": dict(payload, chat=chat, caption=f"/{decision} 1")}
+    after = {"update_id": 61, "message": {"chat": chat, "text": "Also keep the receipt"}}
+    bridge = TelegramBridge(home)
+    bridge._call = Mock(return_value={"result": [first, after]})
+    bridge._send_notice = Mock()
+    bridge._download_file = Mock(side_effect=RuntimeError("gone"))
+    lock = home.approval_lock(1)
+    assert lock.acquire()
+    try:
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="gone"):
+                bridge.poll_once()
+        for _ in range(2):
+            assert not bridge.poll_once()
+            assert home.store.kv_get("telegram_offset", 0) <= 60
+            assert not home.conversation("primary")
+        bridge._send_notice.assert_not_called()
+    finally:
+        lock.release()
+    bridge.poll_once()
+    assert home.store.kv_get("telegram_offset") == 62
+    assert home.approvals.get(1)["status"] == ("approved" if decision == "approve" else "rejected")
+    assert len(home.store.query("SELECT id FROM events WHERE kind='approval_decided'")) == 1
+    assert len(home.conversation("primary")) == 1
+
+
+@pytest.mark.parametrize("creator", [False, True])
+@pytest.mark.parametrize("encodings", [
+    ("7bit", "base64"), ("base64", "7bit"), ("quoted-printable", "base64"), ("8bit", "base64"),
+])
+def test_mail_receipts_recognize_identical_decoded_attachments(home, creator, encodings):
+    from email import policy
+    sender = "creator@example.org" if creator else "merchant@example.org"
+    mailbox(home, sender, "Payment due today")
+    file = home.config.home / "inbox/test.eml"
+    metric = "creator_delivered" if creator else "signals_created"
+    for i, encoding in enumerate((*encodings, "base64")):
+        msg = EmailMessage()
+        msg["From"] = sender
+        msg["Subject"] = "Payment due today"
+        msg["Message-ID"] = "<import@example.org>"
+        msg.set_content("See invitation")
+        version = "Meeting" if i < 2 else "Revised meeting"
+        data = f"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nSUMMARY:{version}\r\nEND:VCALENDAR\r\n".encode()
+        msg.add_attachment(data, maintype="text", subtype="calendar", filename="event.ics", cte=encoding)
+        file.write_bytes(msg.as_bytes(policy=policy.SMTP))
+        assert home.email_channel.poll_once(defer_wake=True)[metric] == int(i != 1)
+
+
+@pytest.mark.parametrize("count", [16, 20, 33, 40, 100])
+def test_uniform_rdate_moves_pair_once_even_when_neighbour_lists_are_bounded(count):
+    from anima.tools.connectors import parse_ics_events
+    from anima.core.monitors import MonitorEngine
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+
+    def series(seq, offset):
+        values = [offset + i * 10 for i in range(count)]
+        dates = ",".join(f"{now+timedelta(minutes=i):%Y%m%dT%H%M%SZ}" for i in values)
+        return parse_ics_events(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Plan\n"
+            f"DTSTART:{now-timedelta(days=1):%Y%m%dT%H%M%SZ}\nRDATE:{dates}\nSEQUENCE:{seq}\n"
+            "DURATION:PT1M\nEND:VEVENT\nEND:VCALENDAR\n",
+            window_start=now, window_end=now+timedelta(days=1),
+        )
+
+    old, new = series(1, 6), series(2, 13)
+    assert len(old) == len(new) == count
+    for i, original in enumerate(old):
+        assert [j for j, candidate in enumerate(new) if MonitorEngine._same_occurrence(original, candidate)] == [i]

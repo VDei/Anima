@@ -688,17 +688,24 @@ class EmailChannel:
                 return self._seen_key(repr(identity))
 
             seen_k = receipt(ids[0], body_lf, parts)
+            # A mail client can re-encode an identical decoded attachment
+            # as base64. Save both its exact and transport-normalized receipt
+            # atomically so concurrent readers agree in either order.
+            keys = (seen_k,)
+            if originals != parts:
+                keys += (receipt(ids[0], body_lf, originals),)
+            if fkey:
+                keys += (fkey,)
             variants = {body_lf, parsed["body"], parsed.get("smtp_body", body_lf), body_lf.replace("\n", "\r\n")}
             canonical = tuple(parts)
             file_variants = {canonical, tuple(originals), tuple(smtp_parts)}
             legacy = (receipt(mid, text, list(files)) for mid in set(ids) for text in variants
                       for files in file_variants if mid != ids[0] or text != body_lf or files != canonical)
-            known = self.world.store.kv_get(seen_k, False)
-            if known or any(self.world.store.kv_get(key, False) for key in legacy):
-                if not known:
-                    self.world.store.kv_set(seen_k, True)
-                if fkey:
-                    self.world.store.kv_set(fkey, True)
+            if self.world.store.kv_get(seen_k, False) or any(self.world.store.kv_get(key, False) for key in legacy):
+                with self.world.store.tx():
+                    for key in keys:
+                        if not self.world.store.kv_get(key, False):
+                            self.world.store.kv_set(key, True)
                 continue
 
             uid_hash = seen_k.split(":", 1)[1][:12]
@@ -733,7 +740,7 @@ class EmailChannel:
                     pending_downloads=pending,
                     wake_async=wake_async,
                     skip_wake=defer_wake,
-                    email_seen_keys=(seen_k, fkey) if fkey else (seen_k,),
+                    email_seen_keys=keys,
                     delivery_current=lambda: (still_current() and cfg.email_channel_enabled
                                               and self.is_creator_address(sender_addr)),
                 )
@@ -750,9 +757,9 @@ class EmailChannel:
             # committed this message. Reserve the rate limit, signal and
             # mailbox checkpoints in a single transaction.
             with self.world.store.tx():
-                if self.world.store.kv_get(seen_k, False):
-                    if fkey:
-                        self.world.store.kv_set(fkey, True)
+                if any(self.world.store.kv_get(key, False) for key in keys):
+                    for key in keys:
+                        self.world.store.kv_set(key, True)
                     continue
                 if (not still_current() or is_creator_sender != bool(
                         parsed.get("single_sender") and self.is_creator_address(sender_addr))
@@ -797,9 +804,8 @@ class EmailChannel:
                         if sig.get("woke_being"):
                             urgent_wakes += 1
                 # Always mark processed mail seen (even when triage is disabled) so it is never re-parsed every tick.
-                self.world.store.kv_set(seen_k, True)
-                if fkey:
-                    self.world.store.kv_set(fkey, True)
+                for key in keys:
+                    self.world.store.kv_set(key, True)
 
         if cursor_update and not route_changed and still_current():
             with self.world.store.tx():

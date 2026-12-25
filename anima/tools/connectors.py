@@ -641,9 +641,10 @@ def _expand_components(
                             if os_dt in generated:
                                 ev["series_slot"] = f"day:{offset}"
                             else:
-                                ev["series_slot"] = "date:" + ev["start"]
                                 i = positions[os_dt]
-                                ev["extra_starts"] = timestamps[max(0, i - 16):i + 17]
+                                ev["series_slot"] = f"date:{i}/{len(timestamps)}"
+                                begin = max(0, min(i - 16, len(timestamps) - 33))
+                                ev["extra_starts"] = timestamps[begin:begin + 33]
                         events.append(ev)
                 if (valid_series and cancellations is not None and base_ev["uid"]
                         and not cur.get("recurrence_id") and base_ev["status"] != "CANCELLED"):

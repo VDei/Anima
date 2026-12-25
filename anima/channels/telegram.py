@@ -952,7 +952,12 @@ class TelegramBridge:
                 # message transaction cannot. Never count that as bad input.
                 raise
             except Exception as exc:
-                self._give_up_on_update(upd, exc)
+                try:
+                    self._give_up_on_update(upd, exc)
+                except (_PairingChanged, ApprovalBusy):
+                    # Falling back to the caption can hit the same locked
+                    # decision or changed pairing as the original update.
+                    break
             finally:
                 self._destination.reset(scope)
         return handled
@@ -1057,8 +1062,8 @@ class TelegramBridge:
         rest = {k: v for k, v in msg.items() if k not in _ATTACHMENTS}
         try:
             self._handle_updates([{**upd, "message": {**rest, "text": text}}], original=upd)
-        except sqlite3.OperationalError:
-            raise  # nothing can be stored right now, so wait instead of losing it
+        except (sqlite3.OperationalError, _PairingChanged, ApprovalBusy):
+            raise  # Keep the whole batch until the caption can be committed.
         except Exception as exc:
             log.warning("Telegram update %s failed without its %s, too: %s", upd.get("update_id"), kind, type(exc).__name__)
             if int(self.world.store.kv_get("telegram_offset", 0) or 0) <= int(upd["update_id"]):

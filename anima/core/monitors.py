@@ -78,6 +78,82 @@ def _metric_thresholds(cfg: dict[str, Any], *, saved: bool = False) -> tuple[flo
     return threshold("disk_pct_warn", 90), threshold("mem_pct_warn", 90), threshold("load_warn", 0)
 
 
+def _calendar_versions(rows: list[dict]) -> list[tuple[dict, dict]]:
+    """Reconstruct missing RDATE neighbours from pre-upgrade sibling receipts."""
+    versions = []
+    groups = {}
+    for row in rows:
+        if row["category"] not in ("meeting_prep", "calendar_conflict"):
+            continue
+        detail = row.get("_before_scan") or json.loads(row["detail"])
+        versions.append((row, detail))
+        events = (detail,) if row["category"] == "meeting_prep" else (detail["event_a"], detail["event_b"])
+        for event in events:
+            if (event.get("extra_starts") or event.get("recurrence_id") or not event.get("uid")
+                    or ("series_slot" in event and not str(event["series_slot"]).startswith("date:"))):
+                continue
+            key = (event["uid"], event.get("sequence"), event.get("revision_time"))
+            groups.setdefault(key, []).append(event)
+    for events in groups.values():
+        dated = [(int(datetime.fromisoformat(event["start"]).timestamp()), event) for event in events]
+        times = sorted({t for t, _ in dated})
+        indices = {t: i for i, t in enumerate(times)}
+        for stamp, event in dated:
+            i = indices[stamp]
+            begin = max(0, min(i - 16, len(times) - 33))
+            event["extra_starts"] = times[begin:begin + 33]
+    return versions
+
+
+def _same_explicit_date(before: dict, after: dict) -> bool:
+    """Match edited RDATEs once each, preserving unchanged instants first.
+
+    Explicit dates have no individual ID. With equal numbers of additions
+    and removals, match by time order. Otherwise use the ordered subset with
+    the least total displacement. Both windows are bounded by the parser.
+    """
+    old = int(datetime.fromisoformat(before["start"]).timestamp())
+    new = int(datetime.fromisoformat(after["start"]).timestamp())
+    first = set(before.get("extra_starts") or [old])
+    second = set(after.get("extra_starts") or [new])
+    if old in second or new in first:
+        return False
+    left, right = sorted(first - second), sorted(second - first)
+    if not left or not right:
+        return False
+
+    def position(event):
+        rank = re.fullmatch(r"date:([0-9]+)/([0-9]+)", event.get("series_slot") or "")
+        return tuple(map(int, rank.groups())) if rank else (None, None)
+
+    i, n = position(before)
+    j, m = position(after)
+    if (n and n > len(first)) or (m and m > len(second)):
+        # The centres of two truncated windows do not have a common
+        # origin. For a uniform shift, use absolute positions instead.
+        if n == m:
+            return i == j
+        # With insertions or removals only pair local candidates that
+        # select one another, never the centres of unrelated windows.
+        return (min(left, key=lambda dt: abs(dt - new)) == old
+                and min(right, key=lambda dt: abs(dt - old)) == new)
+    if len(left) == len(right):
+        return (old, new) in zip(left, right)
+    if len(left) > len(right):
+        left, right = right, left
+        old, new = new, old
+    # best[i] pairs the first i starts on the shorter side with a
+    # subsequence of the longer side, breaking ties by earlier date.
+    best = [(0, ())] + [None] * len(left)
+    for count, candidate in enumerate(right, 1):
+        for i in range(min(count, len(left)), 0, -1):
+            cost, chosen = best[i - 1]
+            option = (cost + abs(left[i - 1] - candidate), chosen + (candidate,))
+            if best[i] is None or option < best[i]:
+                best[i] = option
+    return (old, new) in zip(left, best[-1][1])
+
+
 def _same_config(left: Any, right: Any) -> bool:
     # Python equates False with 0 and 60.0 with 60. Their validation and
     # behavior as monitor settings differ, while JSON key order never matters.
@@ -1095,6 +1171,10 @@ class MonitorEngine:
             "WHERE being_id=? AND consumed_at IS NULL "
             "AND (dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%' OR category='briefing')", (being_id,),
         )
+        # Include retained neighbours when reconstructing old schedules.
+        # Otherwise a date that stayed put could absorb a different move.
+        for item, version in _calendar_versions(pending):
+            item["_before_scan"] = version
         stale = []
         calendar = None
         deferred_key = f"deferred_scan:{being_id}"
@@ -1246,21 +1326,7 @@ class MonitorEngine:
         if previous.startswith("date:") or current.startswith("date:"):
             if not (previous.startswith("date:") and current.startswith("date:")):
                 return False
-            # RDATE has no stable ID for an individual edit. Keep all
-            # unchanged timestamps, then match the nearest unmatched
-            # starts in both directions. An unrelated insertion must not
-            # take the place of the moved alert.
-            old = int(datetime.fromisoformat(before["start"]).timestamp())
-            new = int(datetime.fromisoformat(after["start"]).timestamp())
-            first = set(before.get("extra_starts") or [old])
-            second = set(after.get("extra_starts") or [new])
-            if old in second or new in first:
-                return False
-
-            def nearest(choices, target):
-                return min(choices, key=lambda dt: (abs(dt - target), dt), default=None)
-
-            return nearest(first - second, new) == old and nearest(second - first, old) == new
+            return _same_explicit_date(before, after)
         # A series may be rebased to today or converted to a standalone
         # meeting. Daily/weekly rules generate at most one start per local
         # day. Also recognize a nearby edit that crossed local midnight.
@@ -1293,8 +1359,9 @@ class MonitorEngine:
         moved = self._same_occurrence
         same_pair = self._same_conflict
 
-        old = [json.loads(row["detail"]) for row in stale if row["category"] == "meeting_prep"]
-        old_pairs = [json.loads(row["detail"]) for row in stale if row["category"] == "calendar_conflict"]
+        versions = _calendar_versions(stale)
+        old = [data for row, data in versions if row["category"] == "meeting_prep"]
+        old_pairs = [data for row, data in versions if row["category"] == "calendar_conflict"]
         unchanged_times = {occurrence(ev) for ev in old}
         unchanged_pairs = {pair(conflict) for conflict in old_pairs}
         for event in upcoming:
@@ -1511,8 +1578,7 @@ class MonitorEngine:
             (being_id, episode_id),
         )
         obsolete = []
-        for receipt in receipts:
-            old = json.loads(receipt["detail"])
+        for receipt, old in _calendar_versions(receipts):
             if receipt["category"] == "meeting_prep":
                 versions = [ev for ev in meetings.get(old.get("uid", ""), ()) if self._same_occurrence(old, ev)]
                 changed = versions and all(self._prep_key(ev, "") != self._prep_key(old, "") for ev in versions)

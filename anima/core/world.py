@@ -572,7 +572,9 @@ class World:
             self.config.refresh()
             if delivery_current and not delivery_current():
                 return {"ok": False, "skipped": "configuration_changed"}
-            if email_seen_keys and self.store.kv_get(email_seen_keys[0], False):
+            if any(self.store.kv_get(key, False) for key in email_seen_keys):
+                for key in email_seen_keys:
+                    self.store.kv_set(key, True)
                 return {"ok": True, "duplicate": True, "being_id": bid}
             if telegram_update_id is not None:
                 dup = c.execute(
