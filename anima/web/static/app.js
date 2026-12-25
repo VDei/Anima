@@ -814,10 +814,11 @@
     const p = item?.payload;
     if (!p || typeof p !== "object" || !Object.keys(p).length) return "";
     if (item.action_type === "send_email") {
+      const sender = String(p.from || "(unverified)");
       const to = String(p.to || "(missing)");
       const subj = String(p.subject || "(no subject)");
       const body = String(p.body || "");
-      return `To: ${to} | Subject: ${subj}\n${body}`;
+      return `From: ${sender} | To: ${to} | Subject: ${subj}\n${body}`;
     }
     try {
       return "Payload: " + JSON.stringify(p);
@@ -1460,7 +1461,7 @@
     try {
       const res = await api("/api/message", {
         method: "POST",
-        body: JSON.stringify({ text: text || "[Image attached]", being_id: recipient, async: true, images: imgs }),
+        body: JSON.stringify({ text: text || "[Image attached]", being_id: recipient, async: true, images: imgs, require_all_images: true }),
       });
       if (recipient === activeBeingId) {
         input.value = "";

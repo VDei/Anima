@@ -265,10 +265,10 @@ class FederationHub:
         clean_env = str(token_env or "FEDERATION_TOKEN").strip() or "FEDERATION_TOKEN"
         now = utc_now()
         with self.store.tx() as c:
-            existing = c.execute(
-                "SELECT * FROM federation_peers WHERE lower(name) = lower(?) LIMIT 1",
-                (clean_name,),
-            ).fetchone()
+            matches = self._named_peers(clean_name)
+            if len(matches) > 1:
+                raise ValueError("Ambiguous peer name. Remove the duplicate alias first.")
+            existing = matches[0] if matches else None
             if enabled is None:
                 enabled = existing is None or bool(existing["enabled"])
             if existing:
@@ -292,13 +292,19 @@ class FederationHub:
         rows = self.store.query("SELECT * FROM federation_peers ORDER BY name ASC")
         return [self._decode_peer(r) for r in rows]
 
+    def _named_peers(self, name: str) -> list[dict[str, Any]]:
+        # Use the same Unicode key as the route and thread registries.
+        alias = str(name or "").strip().lower()
+        return [peer for peer in self.list_peers() if peer["name"].lower() == alias]
+
     def get_peer(self, name: str) -> dict[str, Any] | None:
-        row = self.store.query_one("SELECT * FROM federation_peers WHERE lower(name) = lower(?) LIMIT 1", (str(name or "").strip(),))
-        return self._decode_peer(row) if row else None
+        matches = self._named_peers(name)
+        return matches[0] if len(matches) == 1 else None
 
     def remove_peer(self, name: str) -> bool:
         with self.store.tx() as c:
-            peer = self.get_peer(name)
+            matches = self._named_peers(name)
+            peer = matches[0] if len(matches) == 1 else next((p for p in matches if p["name"] == name), None)
             if not peer:
                 return False
             self._retire_endpoint(peer)

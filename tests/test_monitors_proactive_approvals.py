@@ -166,7 +166,8 @@ def test_human_in_the_loop_approval_queue_and_telegram_alert(tmp_path: Path, mon
     monkeypatch.setattr(
         world.email_channel,
         "send_approved_email",
-        lambda *, to_addr, subject, body: (sent_emails.append({"to": to_addr, "subject": subject, "body": body}) or {"ok": True, "to": to_addr, "subject": subject}),
+        lambda *, to_addr, subject, body, expected_account: (sent_emails.append(
+            {"to": to_addr, "subject": subject, "body": body, "account": expected_account}) or {"ok": True, "to": to_addr, "subject": subject}),
     )
     try:
         ctx = ToolContext(
@@ -203,6 +204,7 @@ def test_human_in_the_loop_approval_queue_and_telegram_alert(tmp_path: Path, mon
         r_ok = world.handle_creator_input("/approve 1", channel="telegram", wake_async=False)
         assert r_ok["ok"] and "executed" in r_ok["reply"]
         assert len(sent_emails) == 1 and sent_emails[0]["to"] == "landlord@example.com"
+        assert sent_emails[0]["account"] == world.email_channel.smtp_identity()["smtp_account"]
 
         r_dup = world.handle_creator_input("/approve 1", channel="telegram", wake_async=False)
         assert not r_dup["ok"] and "already" in r_dup["reply"]

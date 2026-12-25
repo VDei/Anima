@@ -3105,3 +3105,172 @@ def test_failed_telegram_storage_reuses_only_its_own_downloads(home, kind):
             assert att["room_path"] != "inbox/note.txt"
             assert file.read_bytes() == (payload if kind == "existing" else b"edited")
         assert len(list(inbox.iterdir())) == (3 if kind in ("existing", "edited") else 2)
+
+
+@pytest.mark.parametrize("order", ["normal_first", "urgent_first", "delivered"])
+def test_overlapping_monitors_use_strongest_prep_for_one_meeting(home, order):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    file = home.config.home / "events.ics"
+    file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:One meeting\n"
+                    f"DTSTART:{now + timedelta(minutes=15):%Y%m%dT%H%M%SZ}\n"
+                    "DURATION:PT30M\nEND:VEVENT\nEND:VCALENDAR\n")
+    home.config.calendar_ics_paths = [str(file)]
+    home.config.connectors_enabled = True
+    normal = home.monitors.add_monitor(kind="calendar", name="Normal", config={"urgent_prep_minutes": 5})
+    urgent = home.monitors.add_monitor(kind="calendar", name="Urgent")
+    for mon in ([normal, urgent] if order == "normal_first" else [urgent, normal]):
+        home.monitors.run_monitor(mon, now_utc=now)
+        if order == "delivered" and mon == urgent:
+            home.wake_being("primary", "pending")
+    if order != "delivered":
+        home.wake_being("primary", "pending")
+    assert prompt(home).count("One meeting") == 1
+    assert "URGENT" in prompt(home)
+    assert not home.monitors.unconsumed_signals("primary")
+
+
+@pytest.mark.parametrize("case", ["unsupported", "mixed", "malformed"])
+def test_web_rejected_attachment_cannot_become_a_successful_empty_letter(home, case):
+    import base64
+    home.set_paused(True)
+    images = [{"data_b64": base64.b64encode(b"GIF89atest").decode()}]
+    if case == "mixed":
+        images.insert(0, {"data_b64": base64.b64encode(b"\x89PNG\r\n\x1a\nimage").decode()})
+    if case == "malformed":
+        images = [{"data_b64":"!!!"}]
+    status, data = post_json(home, "/api/message", {"text": "[Image attached]", "images": images,
+                                                     "require_all_images": case == "mixed"})
+    assert status == 400 and not data["ok"]
+    assert not home.conversation("primary") and not list((home.config.home / "media").glob("*"))
+
+
+def test_cyrillic_display_names_resolve_without_ambiguous_delivery(home):
+    first = create_being_record(home.store, kind="companion", name="Нора", model="openai:main")
+    assert home.get_being("НОРА")["id"] == first["id"]
+    create_being_record(home.store, kind="companion", name="нора", model="openai:main")
+    assert home.get_being("Нора") is None
+    assert home.get_being(first["id"])["id"] == first["id"]
+
+
+def test_cyrillic_peer_edit_cannot_create_a_second_route_or_reenable(home):
+    hub = home.federation
+    a = hub.add_peer(name="Київ", url="http://127.0.0.1:12", enabled=False)
+    b = hub.add_peer(name="КИЇВ", url=a["url"])
+    assert b["id"] == a["id"] and not b["enabled"]
+    assert hub.get_peer("київ")["id"] == a["id"] and len(hub.list_peers()) == 1
+
+
+@pytest.mark.parametrize("kind", ["document", "fallback", "text"])
+def test_telegram_retry_stays_bound_to_original_named_resident(home, kind):
+    import sqlite3
+    initial = companion(home)
+    home.set_paused(True)
+    home.config.telegram_chat_id = "123"
+    home.config.telegram_bot_token = "111:token"
+    message = {"chat": {"type": "private", "id": 123}, "caption": "@Nora Confidential"}
+    if kind != "text":
+        message["document"] = {"file_id": "doc", "file_name": "note.txt", "mime_type": "text/plain"}
+    else:
+        message["text"] = message.pop("caption")
+    update = {"update_id": 678, "message": message}
+    def start():
+        bridge = TelegramBridge(home)
+        bridge._call = Mock(return_value={"result": [update]})
+        bridge._download_file = Mock(return_value=b"private")
+        return bridge
+    with patch.object(home, "handle_creator_input", side_effect=sqlite3.OperationalError("locked")):
+        with pytest.raises(sqlite3.OperationalError):
+            start().poll_once()
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET name='New name' WHERE id=?", (initial,))
+    second = companion(home)
+    if kind == "fallback":
+        assert start()._deliver_without_attachment(update, "unavailable")
+    else:
+        assert start().poll_once() == 1
+    assert not home.conversation(second)
+    assert not list((home.config.rooms_dir / second).rglob("note.txt"))
+    assert "Confidential" in home.conversation(initial)[0]["content"]
+
+
+@pytest.mark.parametrize("floating", [True, False])
+def test_timezone_change_recalculates_pending_alert_before_heartbeat(home, floating):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    file = home.config.home / "events.ics"
+    suffix = "" if floating else "Z"
+    file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Meeting\n"
+                    f"DTSTART:{now + timedelta(minutes=15):%Y%m%dT%H%M%S}{suffix}\n"
+                    "DURATION:PT30M\nEND:VEVENT\nEND:VCALENDAR\n")
+    home.config.calendar_ics_paths = [str(file)]
+    home.config.connectors_enabled = True
+    home.config.save()
+    mon = home.monitors.add_monitor(kind="calendar", name="Calendar", interval_minutes=60)
+    home.monitors.run_monitor(mon, now_utc=now)
+    assert home.get_being()["wake_requested_at"]
+    other = Config.load(home.config.home)
+    other.user_timezone = "America/Los_Angeles"
+    other.save()
+    result = home.step_once()
+    assert len(result) == int(not floating)
+    if not floating:
+        from zoneinfo import ZoneInfo
+        local = (now + timedelta(minutes=15)).astimezone(ZoneInfo(other.user_timezone))
+        assert local.strftime("%Y-%m-%d %H:%M %Z") in prompt(home)
+    assert not home.monitors.unconsumed_signals("primary")
+
+
+@pytest.mark.parametrize("change", ["disabled", "sender", "server", "user", "port", "unchanged", "mid_login", "legacy"])
+def test_email_approval_bound_to_reviewed_sender(home, change):
+    cfg = home.config
+    cfg.email_smtp_host = "smtp.example.org"
+    cfg.email_address = "old@example.org"
+    cfg.email_username = "work"
+    cfg.save()
+    payload = {"to": "to@example.org", "subject": "Draft", "body": "Hello", "from": "spoofed@example.org"}
+    item = home.approvals.create(being_id="primary", action_type="send_email", summary="Letter", payload=payload)
+    other = Config.load(cfg.home)
+    if change == "sender":
+        other.email_address = "new@example.org"
+    elif change == "server":
+        other.email_smtp_host = "smtp.other.example.org"
+    elif change == "disabled":
+        other.email_smtp_host = ""
+        other.email_address = ""
+    elif change == "user":
+        other.email_username = "other"
+    elif change == "port":
+        other.email_smtp_port = 2525
+    elif change == "legacy":
+        del payload["from"]
+        with home.store.tx() as c:
+            c.execute("UPDATE pending_approvals SET payload=?", (json.dumps(payload),))
+    other.save()
+    def login(*args):
+        if change == "mid_login":
+            other.email_address = "new@example.org"
+            other.save()
+    with patch("smtplib.SMTP") as smtp, patch.object(Config, "get_email_password", return_value="hidden"):
+        smtp.return_value.login.side_effect = login
+        status, response = post_json(home, f"/api/approvals/{item['id']}/approve", {})
+        assert smtp.return_value.send_message.call_count == int(change == "unchanged")
+        assert smtp.call_count == int(change in ("unchanged", "mid_login"))
+        assert status == (200 if change == "unchanged" else 400)
+        assert response["status"] == ("executed" if change == "unchanged" else "failed")
+        assert "hidden" not in str(response)
+    preview = home.approvals.format_payload_preview(item)
+    assert "old@example.org" in preview and "spoofed" not in preview and "hidden" not in preview
+
+
+def test_web_image_accepted_at_limit_reaches_initial_and_later_views(home):
+    import base64
+    from anima.tools.documents import MAX_STATIC_IMAGE_BYTES
+    payload = b"\x89PNG\r\n\x1a\n".ljust(MAX_STATIC_IMAGE_BYTES, b"x")
+    encoded = base64.b64encode(payload).decode("ascii")
+    status, result = post_json(home, "/api/message", {"text": "See", "async": False, "require_all_images": True,
+                                                     "images": [{"data_b64": encoded}]})
+    assert status == 200 and result["ok"]
+    first = home.router.complete_with_failover.call_args.kwargs["messages"][0]
+    assert len(first.get("images", [])) == 1
+    ctx = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config)
+    execute_tool(ctx, "view_message_image", {"message_id": result["message_id"]})
+    assert ctx.pending_images and ctx.pending_images[0]["data_b64"] == encoded

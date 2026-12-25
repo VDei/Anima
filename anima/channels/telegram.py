@@ -1029,7 +1029,7 @@ class TelegramBridge:
             text = f"{text}\n\n[Creator sent a {kind}, but it could not be received: {error}]".strip()
         rest = {k: v for k, v in msg.items() if k not in _ATTACHMENTS}
         try:
-            self._handle_updates([{**upd, "message": {**rest, "text": text}}])
+            self._handle_updates([{**upd, "message": {**rest, "text": text}}], original=upd)
         except sqlite3.OperationalError:
             raise  # nothing can be stored right now, so wait instead of losing it
         except Exception as exc:
@@ -1038,7 +1038,7 @@ class TelegramBridge:
                 return ""  # else it was handled, and only the reply was not sent
         return kind
 
-    def _handle_updates(self, updates: list[dict[str, Any]]) -> int:
+    def _handle_updates(self, updates: list[dict[str, Any]], *, original: dict[str, Any] | None = None) -> int:
         handled = 0
 
         for upd in updates:
@@ -1095,9 +1095,16 @@ class TelegramBridge:
             reply_target, quoted = None, ""
             if isinstance(replied, dict):
                 reply_target, quoted = self._reply_target(chat_id, replied.get("message_id", 0), include_creator=True)
-            if text.startswith("@"):
+            # A temporary download or storage error may outlive a rename.
+            # Bind retries and text-only fallbacks to the first recipient.
+            address = text.startswith("@")
+            route = [self._current_token().rpartition(":")[0], chat_id, original or upd]
+            route_id = hashlib.sha256(json.dumps(route, sort_keys=True).encode()).hexdigest()
+            store = self.world.store
+            pinned = store.kv_get("telegram_recipients", {}).get(route_id)
+            if address:
                 parts = text[1:].split(None, 1)
-                found = self.world.get_being(parts[0]) if parts else None
+                found = self.world.get_being(pinned or parts[0]) if parts else None
                 if not found:
                     # Reject before downloading any media. A missing or ambiguous
                     # address never grants permission to deliver to primary.
@@ -1108,8 +1115,8 @@ class TelegramBridge:
                 text = parts[1].strip() if len(parts) == 2 else ""
             elif isinstance(replied, dict):
                 command = text.split(maxsplit=1)[0].lower() if text else ""
-                if reply_target:
-                    being_id = reply_target
+                if pinned or reply_target:
+                    being_id = pinned or reply_target
                 elif voice_obj or photos or has_doc or has_anim or command not in {
                     "/approve", "/approval", "/reject", "/allow_computer", "/approve_computer",
                     "/revoke_computer", "/deny_computer", "/pause", "/resume", "/status", "/voice", "/peers",
@@ -1118,6 +1125,15 @@ class TelegramBridge:
                     self._send_notice(chat_id, "Cannot identify a conversation. Use @<being-id> or the requested command.")
                     continue
 
+            if address or isinstance(replied, dict):
+                with store.tx():
+                    bindings = store.kv_get("telegram_recipients", {})
+                    being_id = bindings.setdefault(route_id, being_id)
+                    store.kv_set("telegram_recipients", dict(list(bindings.items())[-256:]))
+                if not store.query_one("SELECT id FROM beings WHERE id=?", (being_id,)):
+                    self._advance_offset(uid + 1)
+                    self._send_notice(chat_id, "The original recipient is unavailable. Please resend using @<being-id>.")
+                    continue
             telegram_context = None
             if isinstance(msg.get("message_id"), int) and msg["message_id"] > 0:
                 bot_id = self._current_token().rpartition(":")[0]

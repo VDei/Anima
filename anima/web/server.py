@@ -302,7 +302,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
 
             # Reject malformed flags before applying any part of an edit.
             # In particular the JSON string "false" is truthy in Python.
-            flags = {"enabled", "async", "paused", "apply_all", "open_browser"}
+            flags = {"enabled", "async", "paused", "apply_all", "open_browser", "require_all_images"}
             if path == "/api/settings":
                 flags.update({"web_enabled", "server_mode", "lora_auto_monthly", "life_partner_mode",
                               "morning_briefing_enabled", "life_checkin_enabled", "connectors_enabled",
@@ -407,6 +407,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     from ..tools.documents import validate_static_image_bytes, write_private_bytes
 
                     media_dir = world.config.home / "media"
+                    valid_images = []
                     for item in raw_imgs[:4]:
                         if not isinstance(item, dict) or not item.get("data_b64"):
                             continue
@@ -414,12 +415,21 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         if "," in b64 and b64.startswith("data:"):
                             b64 = b64.split(",", 1)[1]
                         try:
-                            raw = base64.b64decode(b64)
+                            raw = base64.b64decode(b64, validate=True)
                         except Exception:
                             continue
                         img_ok, canon_mime, canon_ext, _ = validate_static_image_bytes(raw)
                         if not img_ok:
                             continue
+                        valid_images.append((raw, canon_mime, canon_ext))
+                    # The composer retains the full draft on a rejected upload.
+                    # Older clients may still request partial batch delivery.
+                    if not valid_images or (data.get("require_all_images") and len(valid_images) != len(raw_imgs)):
+                        error = ("Вибери до чотирьох зображень JPEG, PNG або WebP." if world.config.ui_language == "uk"
+                                 else "Choose up to four valid JPEG, PNG or WebP images.")
+                        self._send_json({"ok": False, "error": error}, 400)
+                        return
+                    for raw, canon_mime, canon_ext in valid_images:
                         fname = f"web_{uuid.uuid4().hex[:12]}{canon_ext}"
                         out_path = media_dir / fname
                         write_private_bytes(out_path, raw)

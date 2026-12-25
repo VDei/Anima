@@ -21,6 +21,7 @@ from ..memory.recall import MemoryEngine
 from ..providers.base import ProviderError
 from ..providers.router import ModelRouter
 from ..store import Store, utc_now
+from ..tools.documents import MAX_STATIC_IMAGE_BYTES
 from ..tools.registry import ToolContext, available_tools, execute_tool, sleep_decision
 from ..tools.web import contains_likely_secret, redact_all_secrets, scrub_url_credentials
 from .charter import (
@@ -72,7 +73,7 @@ def _load_message_images(rows: list[dict[str, Any]], *, max_images: int = 4) -> 
                 return images
             if isinstance(att, dict) and str(att.get("mime_type", "")).startswith("image/") and att.get("path"):
                 p = Path(att["path"])
-                if p.exists() and p.is_file() and p.stat().st_size <= 8_000_000:
+                if p.exists() and p.is_file() and p.stat().st_size <= MAX_STATIC_IMAGE_BYTES:
                     images.append({
                         "mime_type": att["mime_type"],
                         "data_b64": base64.b64encode(p.read_bytes()).decode("ascii"),
@@ -587,7 +588,7 @@ def run_episode(
             for att in atts:
                 if isinstance(att, dict) and str(att.get("mime_type", "")).startswith("image/") and att.get("path"):
                     p = Path(att["path"])
-                    if p.exists() and p.is_file() and p.stat().st_size <= 8_000_000:
+                    if p.exists() and p.is_file() and p.stat().st_size <= MAX_STATIC_IMAGE_BYTES:
                         wake_images.append({
                             "mime_type": att["mime_type"],
                             "data_b64": base64.b64encode(p.read_bytes()).decode("ascii"),

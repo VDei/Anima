@@ -873,7 +873,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             import base64
             import stat
             from pathlib import Path
-            from .documents import validate_static_image_bytes
+            from .documents import MAX_STATIC_IMAGE_BYTES, validate_static_image_bytes
 
             raw_mid = args.get("message_id")
             try:
@@ -936,7 +936,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 if not resolved.is_relative_to(media_root):
                     skipped_reasons.append("path outside media directory")
                     continue
-                if st.st_size > 8_000_000:
+                if st.st_size > MAX_STATIC_IMAGE_BYTES:
                     skipped_reasons.append("exceeds 8 MB limit")
                     continue
                 raw_bytes = resolved.read_bytes()

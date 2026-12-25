@@ -633,6 +633,7 @@ class MonitorEngine:
         return self.run_monitor(self._decode_monitor(row))
 
     def tick_due(self, *, now_utc: datetime | None = None, being_id: str | None = None) -> list[dict[str, Any]]:
+        self.world.config.refresh()
         now_dt = now_utc or datetime.now(timezone.utc)
         rows = self.store.query(
             "SELECT id FROM monitors WHERE enabled = 1 AND (? IS NULL OR being_id = ?) ORDER BY id ASC",
@@ -967,6 +968,19 @@ class MonitorEngine:
                 cancellations=cancellations,
             )
 
+            # Reconcile and publish one scan together. Another monitor can
+            # cover the same event with a different threshold.
+            emitted = self._calendar_signals(being_id, conflicts, upcoming, urgent_prep_mins, cooldown, still_current)
+        return emitted, {
+            "events_seen": len(events), "conflicts": len(conflicts), "upcoming": len(upcoming),
+            "calendar_sources": self.world.connectors.calendar_source_ids(),
+            "warnings": list(dict.fromkeys(warnings)),
+        }
+
+    def _calendar_signals(
+        self, being_id: str, conflicts: list[dict[str, Any]], upcoming: list[dict[str, Any]],
+        urgent_prep_mins: int, cooldown: int, still_current: Callable[[], bool],
+    ) -> list[dict[str, Any]]:
         display_tz = self.world.config.get_timezone()
 
         def _fmt_ev_time(iso_str: str) -> str:
@@ -1004,6 +1018,11 @@ class MonitorEngine:
         for ev in upcoming:
             sev = "urgent" if int(ev["minutes_until"]) <= urgent_prep_mins else "normal"
             dkey = self._prep_key(ev, sev)
+            if sev == "normal" and self.store.query_one(
+                "SELECT 1 FROM life_signals WHERE being_id=? AND dedup_key=? LIMIT 1",
+                (being_id, self._prep_key(ev, "urgent")),
+            ):
+                continue
             ev["calendar_sources"] = ev.pop("_sources", [])
             att_str = f"\nAttendees: {', '.join(ev['attendees'][:6])}" if ev.get("attendees") else ""
             loc_str = f"\nLocation: {ev['location']}" if ev.get("location") else ""
@@ -1025,11 +1044,7 @@ class MonitorEngine:
             )
             emitted.append(sig)
 
-        return emitted, {
-            "events_seen": len(events), "conflicts": len(conflicts), "upcoming": len(upcoming),
-            "calendar_sources": self.world.connectors.calendar_source_ids(),
-            "warnings": list(dict.fromkeys(warnings)),
-        }
+        return emitted
 
     def _check_system_metric(
         self,

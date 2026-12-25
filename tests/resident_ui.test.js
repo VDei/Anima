@@ -11,7 +11,7 @@ async function checkUI(page, base) {
   const settings = { life_partner_mode: true, morning_briefing_time: "08:30" };
   const saves = [];
   const mail = { id: 42, being_id: "nora", action_type: "send_email", summary: "Letter",
-    payload: { to: "test@example.org", subject: "Hello", body: "Test email" } };
+    payload: { from: "owner@example.org", to: "test@example.org", subject: "Hello", body: "Test email" } };
   const sent = [];
   let rejectNext = false;
   let approvals = [mail];
@@ -79,6 +79,7 @@ async function checkUI(page, base) {
   await page.waitForFunction(() => document.querySelector("#being-name").textContent === "Mica");
   const banner = page.locator("#approval-banner");
   check((await banner.textContent()).includes("Nora"), "requester missing");
+  check((await banner.textContent()).includes("owner@example.org"), "sender missing");
   async function refreshBanner() {
     const loaded = page.waitForResponse(base + "/api/beings/primary");
     await page.evaluate(() => document.getElementById("btn-pause").click());
@@ -196,7 +197,7 @@ async function checkUI(page, base) {
   await page.click("#btn-send");
   await retried;
   await page.waitForFunction(() => document.getElementById("chat-input").value === "");
-  check(sent.length === 2 && sent[1].being_id === "primary" && sent[1].images.length === 1,
+  check(sent.length === 2 && sent[1].being_id === "primary" && sent[1].images.length === 1 && sent[1].require_all_images,
     "retried draft lost its recipient or attachment");
   await page.click("#open-model-modal");
   check(await page.inputValue("#custom-model-input") === "openai:mica", "other model changed");

@@ -642,13 +642,31 @@ class EmailChannel:
             **({"skipped": "configuration_changed"} if not still_current() else {}),
         }
 
-    def send_approved_email(self, *, to_addr: str, subject: str, body: str) -> dict[str, Any]:
+    def _smtp_settings(self) -> tuple[str, int, str, str]:
+        cfg = self.world.config
+        with cfg.locked():
+            cfg.refresh()
+            host = str(cfg.email_smtp_host or "").strip()
+            user = str(cfg.email_username or cfg.email_address or "").strip()
+            return host, int(cfg.email_smtp_port or 587), user, str(cfg.email_address or user).strip()
+
+    def smtp_identity(self) -> dict[str, str]:
+        # Bind the review to the actual mailbox and endpoint. Never store
+        # credentials in an approval, even indirectly via a password digest.
+        settings = self._smtp_settings()
+        return {"from": settings[3], "smtp_account": hashlib.sha256(repr(settings).encode()).hexdigest()}
+
+    def send_approved_email(
+        self, *, to_addr: str, subject: str, body: str, expected_account: str | None = None,
+    ) -> dict[str, Any]:
         """Send an email via SMTP ONLY after explicit creator approval."""
         cfg = self.world.config
-        host = str(cfg.email_smtp_host or "").strip()
-        user = str(cfg.email_username or cfg.email_address or "").strip()
-        from_addr = str(cfg.email_address or user).strip()
-        pwd = cfg.get_email_password()
+        with cfg.locked():
+            settings = self._smtp_settings()
+            host, port, user, from_addr = settings
+            if expected_account is not None and expected_account != hashlib.sha256(repr(settings).encode()).hexdigest():
+                raise RuntimeError("Sender account changed or unverified. Please request a new approval.")
+            pwd = cfg.get_email_password()
         if not (host and from_addr and pwd):
             raise RuntimeError("SMTP is not configured (set email_smtp_host, email_address, and ANIMA_EMAIL_PASSWORD).")
         if not to_addr or "@" not in to_addr or "\r" in to_addr or "\n" in to_addr:
@@ -661,14 +679,17 @@ class EmailChannel:
         msg["To"] = clean_to
         msg["Subject"] = str(subject or "(no subject)").replace("\r", "").replace("\n", " ")[:200]
         msg.set_content(str(body or ""))
-        port = int(cfg.email_smtp_port or 587)
         tls_ctx = ssl.create_default_context()
         smtp = (smtplib.SMTP_SSL(host, port, context=tls_ctx, timeout=20) if port == 465
                 else smtplib.SMTP(host, port, timeout=20))
         try:
             if port != 465:
                 smtp.starttls(context=tls_ctx)
+            if self._smtp_settings() != settings:
+                raise RuntimeError("Sender account changed before login. Please request a new approval.")
             smtp.login(user, pwd)
+            if self._smtp_settings() != settings:
+                raise RuntimeError("Sender account changed before sending. Please request a new approval.")
             smtp.send_message(msg)
         finally:
             # SMTP.__exit__ can raise on QUIT even after a successful DATA, or

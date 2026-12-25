@@ -596,9 +596,9 @@ class ConnectorManager:
             return (tuple(self.config.calendar_ics_paths or []), tuple(self.config.calendar_ics_urls or []),
                     self.config.calendar_cli_cmd, self.config.user_timezone, self.config.connectors_enabled)
 
-    @staticmethod
-    def _source_id(kind: str, value: Any) -> str:
-        return hashlib.sha256(f"{kind}:{value}".encode()).hexdigest()
+    def _source_id(self, kind: str, value: Any) -> str:
+        # A floating event's instant and every event's display label depend on this zone.
+        return hashlib.sha256(f"{kind}:{self.config.user_timezone}:{value}".encode()).hexdigest()
 
     def calendar_source_ids(self) -> list[str]:
         """Opaque identities let queued alerts distinguish removal from a failed read."""

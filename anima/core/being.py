@@ -20,13 +20,13 @@ def make_being_id(prefix: str = "being") -> str:
 
 def resolve_being(store: Store, ref: str) -> dict[str, Any] | None:
     """An exact ID always wins. A display name is usable only if unambiguous."""
-    matches = store.query(
-        "SELECT * FROM beings WHERE id=? OR lower(name)=lower(?) ORDER BY id=? DESC LIMIT 2",
-        (ref, ref, ref),
-    )
-    if not matches or (len(matches) > 1 and matches[0]["id"] != ref):
-        return None
-    return matches[0]
+    exact = store.query_one("SELECT * FROM beings WHERE id=?", (ref,))
+    if exact:
+        return exact
+    # SQLite's built-in lower() only handles ASCII.
+    key = str(ref or "").casefold()
+    matches = [row for row in store.query("SELECT * FROM beings") if row["name"].casefold() == key]
+    return matches[0] if len(matches) == 1 else None
 
 
 def create_being_record(

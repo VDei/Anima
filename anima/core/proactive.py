@@ -41,7 +41,8 @@ class ApprovalQueue:
             body_v = str(payload.get("body") or "").strip()
             if max_body is not None and len(body_v) > max_body:
                 body_v = body_v[:max_body].rstrip() + "…"
-            return f"To: {to_v}\nSubject: {subj_v}\nBody: {body_v}"
+            sender = payload.get("from") or "(unverified)"
+            return f"From: {sender}\nTo: {to_v}\nSubject: {subj_v}\nBody: {body_v}"
         raw_j = json.dumps(payload, ensure_ascii=False)
         if max_body is not None and len(raw_j) > max_body:
             raw_j = raw_j[:max_body].rstrip() + "…"
@@ -73,7 +74,7 @@ class ApprovalQueue:
                 raise ValueError("send_email approval requires a non-empty payload.body.")
             if len(to_addr) > 200 or len(subj) > 200 or len(body) > 10_000:
                 raise ValueError("Email exceeds the recipient, subject or body limit (200/200/10000 characters).")
-            clean_payload = {"to": to_addr, "subject": subj, "body": body}
+            clean_payload = {"to": to_addr, "subject": subj, "body": body, **self.world.email_channel.smtp_identity()}
         now = utc_now()
         with self.store.tx() as c:
             cur = c.execute(
@@ -203,6 +204,7 @@ class ApprovalQueue:
                     to_addr=str(payload.get("to") or ""),
                     subject=str(payload.get("subject") or ""),
                     body=str(payload.get("body") or ""),
+                    expected_account=str(payload.get("smtp_account") or ""),
                 )
                 if not res.get("ok", True):
                     raise RuntimeError(res.get("error") or "SMTP rejected the message")
