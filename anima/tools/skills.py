@@ -18,17 +18,18 @@ from typing import Any
 
 from ..store import utc_now
 
-_SLUG_RE = re.compile(r"[^a-z0-9_-]+")
+_SLUG_RE = re.compile(r"[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?")
 _WORD_RE = re.compile(r"[a-zA-Z0-9\u0400-\u04ff]{2,}")
 MAX_SKILL_BYTES = 64_000
 
 
-def _sanitize_slug(raw: str) -> str:
-    slug = _SLUG_RE.sub("-", str(raw or "").strip().lower()).strip("-_")
+def _validate_slug(slug: str) -> str:
+    # Slugs identify files. Normalizing a room filename could instead
+    # read, replace or archive a different playbook.
     if len(slug) > 64:
         raise ValueError("Skill slug exceeds 64 characters.")
-    if not slug or slug in (".", ".."):
-        raise ValueError("Skill slug must contain alphanumeric characters.")
+    if not _SLUG_RE.fullmatch(slug):
+        raise ValueError("Use lowercase ASCII letters and digits, with optional internal '-' or '_'.")
     return slug
 
 
@@ -130,7 +131,7 @@ class SkillManager:
         return True
 
     def _safe_skill_path(self, clean: str, *, create: bool = True) -> Path:
-        if not re.fullmatch(r"[a-z0-9_-]{1,64}", clean):
+        if not _SLUG_RE.fullmatch(clean):
             raise ValueError("Invalid skill slug.")
         exists = self._assert_safe_dir(self.skills_dir, create=create)
         if not exists:
@@ -188,7 +189,7 @@ class SkillManager:
         triggers: list[str] | str | None = None,
         tags: list[str] | str | None = None,
     ) -> dict[str, Any]:
-        clean = _sanitize_slug(slug)
+        clean = _validate_slug(slug)
         body = str(content or "").strip()
         if not body:
             raise ValueError("Skill content cannot be empty.")
@@ -227,7 +228,7 @@ class SkillManager:
         }
 
     def archive_skill(self, slug: str) -> dict[str, Any]:
-        clean = _sanitize_slug(slug)
+        clean = _validate_slug(slug)
         target = self._safe_skill_path(clean)
         if not target.exists():
             raise FileNotFoundError(f"No skill named '{clean}'.")
@@ -247,6 +248,8 @@ class SkillManager:
             return []
         out: list[dict[str, Any]] = []
         for path in sorted(self.skills_dir.glob("*.md")):
+            if not _SLUG_RE.fullmatch(path.stem):
+                continue
             try:
                 st = os.lstat(str(path))
                 if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
@@ -276,7 +279,7 @@ class SkillManager:
         return out
 
     def read_skill(self, slug: str) -> dict[str, Any]:
-        clean = _sanitize_slug(slug)
+        clean = _validate_slug(slug)
         target = self._safe_skill_path(clean, create=False)
         if not target.exists():
             raise FileNotFoundError(f"No skill named '{clean}'.")

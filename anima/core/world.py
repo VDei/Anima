@@ -485,7 +485,8 @@ class World:
                         lines.append(f"- #{p['id']} [{p['action_type']}] {p['being_id']} — {p['summary']}{extra}")
                     return {"ok": True, "command": "/approve", "reply": "Pending approvals (full details: /approval <id>):\n" + "\n".join(lines) + "\nReply `/approve <id>` or `/reject <id>`."}
                 res = self.approvals.decide(int(arg), approve=True, decided_by=channel, check_command=check_command)
-                return {"ok": bool(res.get("ok")), "command": "/approve", "reply": res.get("error") or f"Approval #{arg} → `{res['status']}`. {res.get('result', '')}".strip()}
+                return {"ok": bool(res.get("ok")), "command": "/approve", "status": res.get("status"),
+                        "reply": res.get("error") or f"Approval #{arg} → `{res['status']}`. {res.get('result', '')}".strip()}
 
             if cmd == "/reject":
                 if not arg.isdigit():

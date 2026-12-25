@@ -1216,6 +1216,11 @@ class MonitorEngine:
                 load_1m = None
 
         issues: list[str] = []
+        warnings = []
+        if "mem_pct_warn" in cfg and mem_pct is None:
+            warnings.append("RAM usage unavailable on this host.")
+        if load_warn > 0 and load_1m is None:
+            warnings.append("CPU load unavailable on this host.")
         if disk_pct >= disk_warn:
             issues.append(f"Disk usage {disk_pct}% >= {disk_warn}% on {disk_path}")
         if mem_pct is not None and mem_pct >= mem_warn:
@@ -1224,7 +1229,8 @@ class MonitorEngine:
             issues.append(f"CPU load {load_1m} >= {load_warn}")
 
         emitted: list[dict[str, Any]] = []
-        state = {"disk_pct": disk_pct, "mem_pct": mem_pct, "load_1m": load_1m, "issues": issues}
+        state = {"disk_pct": disk_pct, "mem_pct": mem_pct, "load_1m": load_1m, "issues": issues,
+                 "warnings": warnings}
         if issues:
             sig = self.record_signal(
                 still_current=still_current,

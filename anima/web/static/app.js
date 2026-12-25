@@ -349,7 +349,11 @@
       ...opts,
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    // A terminal decision consumed the command. Keep its result in Letters
+    // and refresh pending approvals even when SMTP could not confirm delivery.
+    const decided = path === "/api/message" && data.command === "/approve" && data.reply
+      && ["failed", "delivery_unknown"].includes(data.status);
+    if (!res.ok && !decided) throw new Error(data.error || data.reply || `HTTP ${res.status}`);
     return data;
   }
 

@@ -408,7 +408,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "parameters": _schema(
             {
                 "action": {"type": "string", "enum": ["save", "list", "read", "search", "archive"], "description": "Action to perform."},
-                "slug": {"type": "string", "description": "Filename slug up to 64 characters (e.g. 'vps-health-check') for save/read/archive."},
+                "slug": {"type": "string", "description": "Exact slug up to 64 lowercase ASCII letters/digits with internal '-' or '_' (e.g. 'vps-health-check') for save/read/archive."},
                 "name": {"type": "string", "description": "Human-friendly skill title (for save)."},
                 "summary": {"type": "string", "description": "One-sentence summary of when/why to use this skill (for save)."},
                 "triggers": {"type": "array", "items": {"type": "string"}, "description": "Keywords/triggers that should surface this skill."},

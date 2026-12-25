@@ -39,6 +39,14 @@ async function checkUI(page, base) {
     if (url === "/api/monitors/5/check") json = { ok: true, state: checks.shift() };
     if (url === "/api/monitors/5/toggle") triageEnabled = request.postDataJSON().enabled;
     if (url === "/api/message") {
+      const cmd = request.postDataJSON().text;
+      if (cmd === "/approve 42") return route.fulfill({ status: 400, json: {
+        ok: false, command: "/approve", status: "delivery_unknown",
+        reply: "Delivery unconfirmed. Verify the sent mailbox before retrying.",
+      } });
+      if (cmd === "/reject abc") return route.fulfill({ status: 400, json: {
+        ok: false, command: "/reject", reply: "Invalid approval ID.",
+      } });
       if (rejectNext) {
         rejectNext = false;
         return route.fulfill({ status: 413, json: { error: "Request too large" } });
@@ -199,6 +207,14 @@ async function checkUI(page, base) {
   await page.waitForFunction(() => document.getElementById("chat-input").value === "");
   check(sent.length === 2 && sent[1].being_id === "primary" && sent[1].images.length === 1 && sent[1].require_all_images,
     "retried draft lost its recipient or attachment");
+  await input.fill("/reject abc");
+  await page.click("#btn-send");
+  await page.waitForFunction(() => document.getElementById("toast").textContent === "Invalid approval ID.");
+  check(await input.inputValue() === "/reject abc", "invalid command erased before correction");
+  await input.fill("/approve 42");
+  await page.click("#btn-send");
+  await page.waitForFunction(() => document.getElementById("chat-feed").textContent.includes("Verify the sent mailbox"));
+  check(await input.inputValue() === "", "terminal email decision left for resubmission");
   await page.click("#open-model-modal");
   check(await page.inputValue("#custom-model-input") === "openai:mica", "other model changed");
   await page.click("#close-model-modal");

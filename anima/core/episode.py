@@ -260,10 +260,26 @@ def _upgrade_turn(
     initial = []
     reservations = []
     zones = (None, config.get_timezone())
+    aliases: dict[str, set[str]] = {}
     for row in reversed(rows):
+        variants = [row]
+        if row["sender_type"] == "being":
+            # The legacy prompt used the display name at delivery. Only
+            # accept names from this sender's own identity history.
+            sender_id = row["sender_id"]
+            if sender_id not in aliases:
+                aliases[sender_id] = {sender_id}
+                for past in store.query(
+                    "SELECT identity_snapshot FROM identity_history WHERE being_id=? AND section IN ('birth','name')",
+                    (sender_id,),
+                ):
+                    name = json.loads(past["identity_snapshot"]).get("name")
+                    if name:
+                        aliases[sender_id].add(name)
+            variants.extend(dict(row, sender_name=name) for name in aliases[sender_id] if name != row["sender_name"])
         entries = {
-            _format_mid_episode_inbox([row], zone, include_image_hints=hints).removeprefix(header)
-            for zone in zones for hints in (True, False)
+            _format_mid_episode_inbox([variant], zone, include_image_hints=hints).removeprefix(header)
+            for variant in variants for zone in zones for hints in (True, False)
         }
         matched = None
         for index in order:
@@ -275,7 +291,7 @@ def _upgrade_turn(
                 if pos < 0:
                     continue
                 suffix = batch[pos + len(entry):]
-                if not suffix or (index == 0 and suffix.startswith("\n\n## ")):
+                if not suffix or suffix.startswith("\n- From **") or (index == 0 and suffix.startswith("\n\n## ")):
                     batches[index] = batch[:pos]
                     matched = index
                     break

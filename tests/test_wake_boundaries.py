@@ -5546,3 +5546,101 @@ def test_upgrading_same_minute_letters_retries_only_the_last_batch(home, old, ne
     home.router.complete_with_failover.side_effect = sleep
     assert home.wake_being("primary")["ok"]
     assert prompt(home).split("## Unread Messages")[1].count("From **Creator**") == copies
+
+
+@pytest.mark.parametrize("middle", [True, False])
+@pytest.mark.parametrize("local_first", [False, True])
+@pytest.mark.parametrize("rename", ["recorded", "unknown_format"])
+def test_legacy_recovery_after_housemate_rename(home, middle, local_first, rename):
+    from anima.core.being import update_being_identity
+    from anima.store import utc_now
+    bid = companion(home)
+    def arrive():
+        if not local_first:
+            home.handle_creator_input("Please check", channel="telegram_voice", skip_wake=True)
+        with home.store.tx() as c:
+            c.execute("INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at) "
+                      "VALUES ('being', ?, 'being', 'primary', 'Local note', 'internal', ?)", (bid, utc_now()))
+        if local_first:
+            home.handle_creator_input("Please check", channel="telegram_voice", skip_wake=True)
+    def interrupted(*a, **k):
+        arrive()
+        home.router.complete_with_failover.side_effect = KeyboardInterrupt
+        return tool("list_notes")
+    home.router.complete_with_failover.side_effect = interrupted if middle else KeyboardInterrupt
+    if not middle:
+        arrive()
+    with pytest.raises(KeyboardInterrupt):
+        home.wake_being("primary", "schedule" if middle else "creator")
+    update_being_identity(home.store, bid, section="name", value="Renée")
+    with home.store.tx() as c:
+        messages = json.loads(c.execute("SELECT messages FROM episodes").fetchone()["messages"])
+        rows = home.store.query("SELECT * FROM messages ORDER BY id")
+        header = "(Home) New message(s) arrived while you are awake:" if middle else "## Unread Messages"
+        for row in rows:
+            sender = "Creator" if row["sender_type"] == "creator" else "Being (Nora)"
+            clock = row["created_at"][:16]
+            if rename == "unknown_format" and row["sender_type"] == "being":
+                clock = "unknown"
+            header += f"\n- From **{sender}** ({clock}, via {row['channel']}):\n  {row['content']}"
+        messages[-1]["text"] = header
+        c.execute("UPDATE episodes SET resume_state='{}',messages=?", (json.dumps(messages),))
+        c.execute("UPDATE messages SET read_episode_id=NULL")
+    home.router.complete_with_failover.side_effect = ProviderError("retry later")
+    assert not home.wake_being("primary")["ok"]
+    assert home.router.complete_with_failover.call_args.args[0][0] == "openai:main"
+    missing = home.store.query("SELECT sender_type FROM messages WHERE read_at IS NULL")
+    assert {"sender_type": "creator"} in missing
+    if rename == "recorded":
+        assert {"sender_type": "being"} in missing
+    home.router.complete_with_failover.side_effect = [tool("message_creator", text="Checked"), sleep()]
+    assert home.wake_being("primary")["ok"]
+    assert home.store.query_one("SELECT want_voice FROM messages WHERE recipient_type='creator'")["want_voice"] == 1
+
+
+@pytest.mark.parametrize("exc,outcome,detail", [
+    (TimeoutError(), "delivery_unknown", "Verify the sent mailbox"),
+    (ValueError("Account changed"), "failed", "Account changed"),
+])
+def test_web_command_reports_terminal_approval_outcome(home, exc, outcome, detail):
+    item = home.approvals.create(being_id="primary", action_type="send_email", summary="Mail",
+                                 payload={"to": "test@example.org", "subject": "Yes", "body": "Hello"})
+    home.email_channel.send_approved_email = Mock(side_effect=exc)
+    cmd = {"text": f"/approve {item['id']}", "async": False}
+    status, data = post_json(home, "/api/message", cmd)
+    assert status == 400 and not data["ok"] and data["command"] == "/approve"
+    assert detail in data["reply"] and data["status"] == outcome == home.approvals.get(item["id"])["status"]
+    assert "already" in post_json(home, "/api/message", cmd)[1]["reply"]
+    home.email_channel.send_approved_email.assert_called_once()
+
+
+@pytest.mark.parametrize("cfg,expected", [
+    ({"mem_pct_warn": 70}, ["RAM"]), ({"load_warn": 2}, ["CPU"]),
+    ({"mem_pct_warn": 70, "load_warn": 2}, ["RAM", "CPU"]), ({"load_warn": 0}, []),
+])
+def test_unavailable_requested_metrics_warn_without_hiding_disk_alerts(home, cfg, expected):
+    monitor = home.monitors.add_monitor(kind="system_metric", name="Host", config=dict(cfg, disk_pct_warn=0))
+    with patch("anima.core.monitors._read_linux_mem_pct", return_value=None), \
+            patch("os.getloadavg", side_effect=OSError, create=True):
+        status, result = post_json(home, f"/api/monitors/{monitor['id']}/check", {})
+    assert status == 200 and result["signals"][0]["created"]
+    assert "Disk usage" in result["state"]["issues"][0]
+    warnings = result["state"].get("warnings", [])
+    assert len(warnings) == len(expected) and all(any(term in w for w in warnings) for term in expected)
+
+
+@pytest.mark.parametrize("alias", ["travel plan", "_travel-plan", "travel-plan!", "travel-plan-", "travel.plan"])
+def test_skill_identifiers_do_not_redirect_to_other_room_files(home, alias):
+    from anima.tools.skills import SkillManager
+    manager = SkillManager(home.config.rooms_dir, "primary")
+    manager.save_skill("travel-plan", content="Use the train")
+    other = manager.skills_dir / f"{alias}.md"
+    other.write_text("Use the bus")
+    assert [s["slug"] for s in manager.list_skills()] == ["travel-plan"]
+    assert not manager.find_relevant("bus")
+    for action in (manager.read_skill, manager.archive_skill, lambda slug: manager.save_skill(slug, content="Walk")):
+        with pytest.raises(ValueError):
+            action(alias)
+    assert manager.read_skill("travel-plan")["content"] == "Use the train"
+    assert manager.read_skill("travel-plan")["status"] == "active"
+    assert other.read_text() == "Use the bus"
