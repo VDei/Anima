@@ -61,7 +61,7 @@ class _HomeLock:
         self._file: BinaryIO | None = None
         self._local = threading.Lock()
 
-    def acquire(self) -> bool:
+    def acquire(self, *, shared: bool = False) -> bool:
         if not self._local.acquire(blocking=False):
             return False
         try:
@@ -69,10 +69,11 @@ class _HomeLock:
             if os.name == "nt":
                 import msvcrt
                 self._file.seek(0)
-                msvcrt.locking(self._file.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(self._file.fileno(), msvcrt.LK_NBRLCK if shared else msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
-                fcntl.flock(self._file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+                fcntl.flock(self._file, mode | fcntl.LOCK_NB)
             return True
         except OSError as exc:
             self.release()
@@ -1030,6 +1031,7 @@ class World:
             "background_tasks": self.subagents.list_tasks(bid, limit=15) if bid else [],
             "pending_approvals": self.approvals.list(being_id=bid, status="pending", limit=15) if bid else [],
             "recent_approvals": self.approvals.list(being_id=bid, limit=15) if bid else [],
+            "recent_deliveries": self.approvals.recent_deliveries(bid) if bid else [],
             "monitors": self.monitors.list_monitors(bid) if bid else [],
             "life_signals": self.monitors.recent_signals(bid, limit=20) if bid else [],
             "skills": skills_list,

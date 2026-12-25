@@ -35,6 +35,9 @@ async function checkUI(page, base) {
     if (url.startsWith("/api/approvals/")) {
       decisions.push(url);
       approvals = [];
+      if (url.endsWith("/44/reject")) {
+        return route.fulfill({ status: 400, json: { error: "Already decided" } });
+      }
     }
     if (url === "/api/monitors/5/check") json = { ok: true, state: checks.shift() };
     if (url === "/api/monitors/5/toggle") triageEnabled = request.postDataJSON().enabled;
@@ -68,7 +71,11 @@ async function checkUI(page, base) {
       const background_tasks = Array.from({ length: 10 }, (_, i) => ({
         id: 10 - i, status: i === 9 ? "queued" : "running", goal: "Work " + (10 - i), steps: 0, max_steps: 3,
       }));
-      json = { being_id: id, background_tasks, monitors: id === "nora" ? [
+      const signal = { category: "meeting_prep", severity: "urgent", title: "Lunch" };
+      json = { being_id: id, background_tasks,
+        recent_deliveries: [{ id: 33, status: "sending", result: "Please wait" }],
+        life_signals: [signal, { ...signal, consumed_at: "today", episode_id: 2 },
+          { ...signal, consumed_at: "today", episode_id: null }], monitors: id === "nora" ? [
         { id: 5, name: "Invoices", kind: "email_triage", enabled: triageEnabled, interval_minutes: 15 },
       ] : [], recent_episodes: [{ id: 1, summary: "activity-" + id }] };
     }
@@ -112,6 +119,17 @@ async function checkUI(page, base) {
   check(!await page.locator("#cu-banner").isVisible(), "stale computer access visible");
   check(!(await banner.textContent()).includes("Test email"), "stale approval body");
   check(!await page.getAttribute("#btn-app-approve", "data-id"), "stale approval ID");
+
+  const panel = await page.textContent("#panel-activity");
+  for (const caption of ["#33 · sending", "Pending · urgent", "Delivered · urgent", "Withdrawn · urgent"]) {
+    check(panel.includes(caption), "missing delivery state " + caption);
+  }
+  approvals = [{ ...mail, id: 44 }];
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await page.waitForFunction(() => document.querySelector("#btn-app-reject").dataset.id === "44");
+  await page.click("#btn-app-reject");
+  await page.waitForFunction(() => document.querySelector("#approval-banner").hidden);
+  check(decisions[1] === "/api/approvals/44/reject", "stale decision not refreshed");
 
   const input = page.locator("#chat-input");
   await input.fill("Only for Mica");

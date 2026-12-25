@@ -16,6 +16,9 @@ if TYPE_CHECKING:
 log = logging.getLogger("anima.proactive")
 
 
+_SMTP_CLAIM = "Approved. Delivery unconfirmed. Verify the sent mailbox before retrying."
+
+
 class ApprovalQueue:
     """Universal Human-in-the-Loop approval queue for sensitive external actions."""
 
@@ -122,15 +125,40 @@ class ApprovalQueue:
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         params.append(limit)
         rows = self.store.query(f"SELECT * FROM pending_approvals {where} ORDER BY {order} LIMIT ?", tuple(params))
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            item = dict(r)
-            try:
-                item["payload"] = json.loads(item.get("payload") or "{}")
-            except Exception:
-                item["payload"] = {}
-            out.append(item)
-        return out
+        return [self._present(row) for row in rows]
+
+    def recent_deliveries(self, being_id: str, *, limit: int = 15) -> list[dict[str, Any]]:
+        # An old request can be the latest decision, regardless of the size
+        # of the pending queue. Keep active deliveries visible while it grows.
+        rows = self.store.query(
+            "WITH mail AS (SELECT id, action_type, status, result, decided_at FROM pending_approvals "
+            "WHERE being_id=? AND action_type='send_email' AND status IN ('executed','failed','delivery_unknown')) "
+            "SELECT * FROM mail WHERE id IN (SELECT id FROM mail ORDER BY decided_at DESC, id DESC LIMIT ?) "
+            "OR (result=? AND id IN (SELECT approval_id FROM pending_approval_notices)) "
+            "ORDER BY decided_at DESC, id DESC", (being_id, limit, _SMTP_CLAIM),
+        )
+        for row in rows:
+            self._delivery_state(row)
+        return rows
+
+    def _delivery_state(self, item: dict[str, Any]) -> None:
+        # Keep the durable unknown-outcome marker for crash recovery. While
+        # the deciding process is alive it is too early to suggest a retry.
+        if item["status"] != "delivery_unknown" or item["result"] != _SMTP_CLAIM:
+            return
+        lock = self.world.approval_lock(item["id"])
+        # Multiple readers must not impersonate an active sender. Release
+        # the shared probe before reading the result of a possible race.
+        acquired = lock.acquire(shared=True)
+        if acquired:
+            lock.release()
+        latest = self.store.query_one(
+            "SELECT status,result FROM pending_approvals WHERE id=?", (item["id"],),
+        )
+        if latest:
+            item.update(latest)
+        if not acquired and item["status"] == "delivery_unknown" and item["result"] == _SMTP_CLAIM:
+            item.update(status="sending", result="Sending email. Wait for the final delivery status.")
 
     def get(self, approval_id: int, *, being_id: str | None = None) -> dict[str, Any] | None:
         if parse_row_id(approval_id) is None:
@@ -141,7 +169,11 @@ class ApprovalQueue:
         )
         if not row:
             return None
+        return self._present(row)
+
+    def _present(self, row: dict[str, Any]) -> dict[str, Any]:
         item = dict(row)
+        self._delivery_state(item)
         try:
             item["payload"] = json.loads(item.get("payload") or "{}")
         except Exception:
@@ -194,7 +226,7 @@ class ApprovalQueue:
             if approve and row["action_type"] == "send_email":
                 c.execute(
                     "UPDATE pending_approvals SET status='delivery_unknown', result=? WHERE id=?",
-                    ("Approved. Delivery unconfirmed. Verify the sent mailbox before retrying.", approval_id),
+                    (_SMTP_CLAIM, approval_id),
                 )
             else:
                 c.execute("UPDATE pending_approvals SET result=? WHERE id=?", (note.strip()[:600], approval_id))
@@ -212,6 +244,7 @@ class ApprovalQueue:
         result_text = note.strip()
 
         if approve and item["action_type"] == "send_email":
+            self.world.publish("approval_sending", {"id": int(approval_id), "being_id": bid})
             try:
                 res = self.world.email_channel.send_approved_email(
                     to_addr=str(payload.get("to") or ""),
@@ -272,7 +305,9 @@ class ApprovalQueue:
     def deliver_pending_notices(self) -> None:
         for row in self.store.query("SELECT approval_id FROM pending_approval_notices ORDER BY approval_id"):
             lock = self.world.approval_lock(row["approval_id"])
-            if lock.acquire():
+            # Recovery readers can coexist. The notice transaction itself
+            # serializes consumption, while SMTP still needs exclusive access.
+            if lock.acquire(shared=True):
                 try:
                     self._deliver_notice(row["approval_id"])
                 finally:
@@ -289,6 +324,9 @@ class ApprovalQueue:
                 if not item:
                     return
                 status = item["status"]
+                if status == "delivery_unknown" and item["result"] == _SMTP_CLAIM:
+                    c.execute("UPDATE pending_approvals SET result=? WHERE id=?",
+                              ("Delivery unconfirmed. Verify the sent mailbox before retrying.", approval_id))
                 notify = status != "rejected"
                 action = item["action_type"]
                 decision = f"Action type: {action}\nStatus: {status}"

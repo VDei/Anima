@@ -6998,3 +6998,327 @@ def test_peer_cli_example_uses_dedicated_listener(home, capsys):
     help_text = capsys.readouterr().out
     assert f":{home.config.federation_listen_port}" in help_text
     assert f":{home.config.ui_port}" not in help_text
+
+
+@pytest.mark.parametrize("outcome", ["sent", "crash", "timeout"])
+def test_active_smtp_claim_is_not_a_terminal_status(home, outcome):
+    item = home.approvals.create(being_id="primary", action_type="send_email", summary="Letter",
+                                 payload={"to": "b@example.org", "subject": "Hello", "body": "Hi"})
+    aid = item["id"]
+    seen = []
+    with closing(World(Config.load(home.config.home))) as again:
+        def observe():
+            seen.append((again.approvals.get(aid), again.activity_snapshot()["recent_approvals"][0],
+                         again.handle_creator_input(f"/approval {aid}", channel="telegram")["reply"]))
+
+        def send(**kwargs):
+            observe()
+            if outcome == "crash":
+                raise KeyboardInterrupt
+            if outcome == "timeout":
+                raise TimeoutError
+            return {"ok": True, "to": kwargs["to_addr"], "subject": kwargs["subject"]}
+
+        with patch.object(home.email_channel, "send_approved_email", side_effect=send) as smtp:
+            if outcome == "crash":
+                with pytest.raises(KeyboardInterrupt):
+                    home.approvals.decide(aid, approve=True)
+            else:
+                home.approvals.decide(aid, approve=True)
+            observe()
+            again.approvals.deliver_pending_notices()
+            observe()
+            assert not again.approvals.decide(aid, approve=True)["ok"]
+            smtp.assert_called_once()
+        expected = "executed" if outcome == "sent" else "delivery_unknown"
+        assert len(seen) == 3
+        for (detail, activity, reply), state in zip(seen, ["sending", expected, expected]):
+            assert detail["status"] == activity["status"] == state
+            assert f"[{state}]" in reply
+            assert ("Verify the sent mailbox" in reply) == (state == "delivery_unknown")
+            assert detail["result"] == activity["result"]
+
+
+@pytest.mark.parametrize("outcome", ["sent", "timeout", "failed"])
+def test_activity_shows_decisions_before_newer_unrelated_requests(home, outcome):
+    nora = companion(home)
+    item = home.approvals.create(being_id="primary", action_type="send_email", summary="Letter",
+                                 payload={"to": "b@example.org", "subject": "Hello", "body": "Hi"})
+    for i in range(18):
+        home.approvals.create(being_id="primary", action_type="action", summary=str(i))
+    result = {"sent": {"to": "b@example.org", "subject": "Hello"},
+              "timeout": TimeoutError(), "failed": ValueError()}[outcome]
+    with patch.object(home.email_channel, "send_approved_email", side_effect=[result]):
+        home.approvals.decide(item["id"], approve=True)
+    view = home.activity_snapshot()
+    assert len(view["pending_approvals"]) == 15
+    delivery, = view["recent_deliveries"]
+    assert delivery["id"] == item["id"]
+    assert delivery["status"] == {"sent": "executed", "timeout": "delivery_unknown", "failed": "failed"}[outcome]
+    assert not home.activity_snapshot(nora)["recent_deliveries"]
+
+
+def test_event_stream_refreshes_after_other_process_rejects_an_approval(home):
+    import queue
+    from anima.web.server import _make_handler
+    home.set_paused(True)
+    item = home.approvals.create(being_id="primary", action_type="action", summary="Question")
+    handler = _make_handler(home, None)
+    request = object.__new__(handler)
+    request.path = "/api/events"
+    request.send_response = request.send_header = request.end_headers = Mock()
+    request.wfile = Mock()
+    q = Mock()
+    with closing(World(Config.load(home.config.home))) as again:
+        def idle(timeout):
+            if q.get.call_count == 2:
+                assert again.approvals.decide(item["id"], approve=False)["ok"]
+            if q.get.call_count == 4:
+                raise BrokenPipeError
+            raise queue.Empty
+        q.get.side_effect = idle
+        with patch.object(home, "subscribe", return_value=q):
+            request.do_GET()
+    writes = [call.args[0] for call in request.wfile.write.call_args_list]
+    assert len(writes) == 4
+    assert writes[1] == writes[3] == b": ping\n\n"
+    assert b"event: home_status\n" in writes[2]
+    assert not home.activity_snapshot()["pending_approvals"]
+
+
+@pytest.mark.parametrize("kind", ["weekly", "daily", "extra"])
+@pytest.mark.parametrize("operation", ["cancel", "move"])
+@pytest.mark.parametrize("restart", [False, True])
+def test_range_exception_outside_window_reconciles_future_alarms(home, kind, operation, restart):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file, mirror = cfg.home / "events.ics", cfg.home / "mirror.ics"
+    cfg.calendar_ics_paths = [str(file), str(mirror)]
+    cfg.save()
+    date = now + timedelta(minutes=10)
+    step = timedelta(days=1 if kind == "daily" else 7)
+    repeat = (f"RDATE:{date-step:%Y%m%dT%H%M%SZ},{date:%Y%m%dT%H%M%SZ}" if kind == "extra"
+              else f"RRULE:FREQ={kind.upper()};COUNT=3")
+    start = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:team\n"
+    end = "END:VEVENT\nEND:VCALENDAR\n"
+    file.write_text(start + f"SUMMARY:Lunch\nDTSTART:{date - step * 2:%Y%m%dT%H%M%SZ}\n"
+                    f"DURATION:PT30M\n{repeat}\n" + end)
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda")
+    home.monitors.run_monitor(mon, now_utc=now)
+    assert home.get_being()["wake_requested_at"]
+    moved = date + timedelta(minutes=5)
+    change = ("STATUS:CANCELLED\n" if operation == "cancel" else
+              f"SUMMARY:Later\nDTSTART:{moved - step:%Y%m%dT%H%M%SZ}\nDURATION:PT45M\n")
+    mirror.write_text(start + f"SEQUENCE:2\nRECURRENCE-ID;RANGE=THISANDFUTURE:{date-step:%Y%m%dT%H%M%SZ}\n"
+                      + change + end)
+    if restart:
+        with patch.object(home.connectors, "on_calendar_read", side_effect=KeyboardInterrupt):
+            with pytest.raises(KeyboardInterrupt):
+                home.connectors.fetch_calendar_events()
+        mirror.unlink()
+    with closing(World(Config.load(cfg.home))) as again:
+        for _ in range(2):
+            again.monitors.run_monitor(mon, now_utc=now)
+            pending = again.monitors.unconsumed_signals("primary")
+            if operation == "cancel" or restart:
+                assert not pending
+                assert not again.get_being()["wake_requested_at"]
+            else:
+                signal, = pending
+                assert signal["detail"]["start"] == moved.isoformat()
+                assert signal["detail"]["end"] == (moved + timedelta(minutes=45)).isoformat()
+                assert signal["detail"]["title"] == "Later"
+        mirror.write_text("BEGIN:VCALENDAR\nEND:VCALENDAR\n")
+        again.monitors.run_monitor(mon, now_utc=now)
+        signal, = again.monitors.unconsumed_signals("primary")
+        assert signal["detail"]["start"] == date.isoformat()
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_range_keeps_earlier_slots_and_single_exceptions_across_dst(reverse):
+    from anima.tools.connectors import parse_ics_events
+    blocks = [
+        "DTSTART;TZID=Europe/Madrid:20260320T090000\nRRULE:FREQ=WEEKLY;COUNT=7\nSUMMARY:Weekly",
+        "RECURRENCE-ID;RANGE=THISANDFUTURE;TZID=Europe/Madrid:20260327T090000\n"
+        "DTSTART;TZID=Europe/Madrid:20260327T100000\nSUMMARY:Later\nDURATION:PT1H",
+        "RECURRENCE-ID;TZID=Europe/Madrid:20260403T090000\n"
+        "DTSTART;TZID=Europe/Madrid:20260403T120000\nSUMMARY:Once",
+        'RECURRENCE-ID;TZID=Europe/Madrid;range="THISANDFUTURE":20260417T090000\nSTATUS:CANCELLED',
+    ]
+    text = "".join(f"BEGIN:VEVENT\nUID:A\n{body}\nEND:VEVENT\n" for body in blocks[::(-1 if reverse else 1)])
+    warnings = []
+    events = parse_ics_events(text, window_start=datetime(2026, 3, 1, tzinfo=timezone.utc),
+                              window_end=datetime(2026, 6, 1, tzinfo=timezone.utc), warnings=warnings)
+    assert not warnings
+    assert [(e["title"], e["start"][:13]) for e in events] == [
+        ("Weekly", "2026-03-20T08"), ("Later", "2026-03-27T09"),
+        ("Once", "2026-04-03T10"), ("Later", "2026-04-10T08"),
+    ]
+
+
+@pytest.mark.parametrize("old_move", [True, False])
+def test_stale_range_cannot_replace_newer_one_off_exception(home, old_move):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file, mirror = cfg.home / "events.ics", cfg.home / "mirror.ics"
+    cfg.calendar_ics_paths = [str(file), str(mirror)]
+    cfg.save()
+    date = now + timedelta(minutes=10)
+    before = date - timedelta(days=1)
+    start = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:team\n"
+    end = "END:VEVENT\nEND:VCALENDAR\n"
+    file.write_text(start + f"SUMMARY:Usual\nDTSTART:{before:%Y%m%dT%H%M%SZ}\n"
+                    f"DURATION:PT30M\nRRULE:FREQ=DAILY;COUNT=2\n" + end)
+    mirror.write_text(start + f"SEQUENCE:3\nRECURRENCE-ID:{before:%Y%m%dT%H%M%SZ}\nSTATUS:CANCELLED\n" + end)
+    assert len(home.connectors.fetch_calendar_events()) == 1
+    change = f"DTSTART:{before+timedelta(minutes=30):%Y%m%dT%H%M%SZ}\n" if old_move else "STATUS:CANCELLED\n"
+    mirror.write_text(start + f"SEQUENCE:2\nRECURRENCE-ID;RANGE=THISANDFUTURE:{before:%Y%m%dT%H%M%SZ}\n"
+                      + change + end)
+    for _ in range(2):
+        event, = home.connectors.fetch_calendar_events()
+        assert event["title"] == "Usual"
+
+
+@pytest.mark.parametrize("change", ["shorten", "exclude", "remove_master", "remove_range", "move_range",
+                                    "one_off", "one_off_same_rank", "shorten_offline", "same_rank_offline",
+                                    "shift_master_offline", "valid_offline", "same", "offline_master", "offline_range",
+                                    "only_offline"])
+@pytest.mark.parametrize("interrupt", [True, False])
+def test_shifted_future_slot_depends_on_both_sources(home, change, interrupt):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file, edits, other = (cfg.home / name for name in ("master.ics", "exceptions.ics", "other.ics"))
+    cfg.calendar_ics_paths = list(map(str, (file, edits, other)))
+    cfg.save()
+    date = now + timedelta(minutes=5)
+    step = timedelta(days=1)
+    start = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:team\n"
+    end = "END:VEVENT\nEND:VCALENDAR\n"
+    empty = "BEGIN:VCALENDAR\nEND:VCALENDAR\n"
+    schedule = (start + f"SUMMARY:Usual\nDTSTART:{date - step * 2:%Y%m%dT%H%M%SZ}\n"
+                "DURATION:PT30M\nRRULE:FREQ=DAILY;COUNT=3\n")
+    file.write_text(schedule + end)
+    edit = start + f"SEQUENCE:2\nRECURRENCE-ID;RANGE=THISANDFUTURE:{date-step:%Y%m%dT%H%M%SZ}\n"
+    moved = date + timedelta(minutes=5)
+    edits.write_text(edit + f"SUMMARY:Moved\nDTSTART:{moved-step:%Y%m%dT%H%M%SZ}\nDURATION:PT30M\n" + end)
+    other.write_text(empty)
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda")
+    home.monitors.run_monitor(mon, now_utc=now)
+    assert home.get_being()["wake_requested_at"]
+    first, = home.monitors.unconsumed_signals("primary")
+    assert first["detail"]["start"] == moved.isoformat()
+    other.unlink()
+    if change in ("shorten_offline", "same_rank_offline", "shift_master_offline", "valid_offline"):
+        edits.unlink()
+        if change in ("shorten_offline", "same_rank_offline"):
+            schedule = schedule.replace("COUNT=3", "COUNT=2")
+        if change == "shift_master_offline":
+            schedule = schedule.replace(f"{date - step * 2:%Y%m%dT%H%M%SZ}",
+                                        f"{date - step * 2 + timedelta(minutes=45):%Y%m%dT%H%M%SZ}")
+        file.write_text(schedule + ("" if change == "same_rank_offline" else "SEQUENCE:3\n") + end)
+    if change == "shorten":
+        file.write_text(schedule.replace("COUNT=3", "COUNT=2") + "SEQUENCE:3\n" + end)
+    if change == "exclude":
+        file.write_text(schedule + f"EXDATE:{date:%Y%m%dT%H%M%SZ}\n" + end)
+    if change == "remove_master":
+        file.write_text(empty)
+        edits.unlink()
+    if change == "remove_range":
+        edits.write_text(empty)
+        file.unlink()
+    if change.startswith("one_off"):
+        plain = edits.read_text().replace(";RANGE=THISANDFUTURE", "")
+        if change == "one_off":
+            plain = plain.replace("SEQUENCE:2", "SEQUENCE:3")
+        edits.write_text(plain)
+        file.unlink()
+    if change == "move_range":
+        edits.write_text(edit + f"SUMMARY:Moved\nDTSTART:{moved-step+timedelta(days=4):%Y%m%dT%H%M%SZ}\n" + end)
+    if change in ("offline_master", "only_offline"):
+        file.unlink()
+    if change in ("offline_range", "only_offline"):
+        edits.unlink()
+    if interrupt:
+        with patch.object(home.connectors, "on_calendar_read", side_effect=KeyboardInterrupt):
+            with pytest.raises(KeyboardInterrupt):
+                home.connectors.fetch_calendar_events()
+    keep = change in ("same", "offline_master", "offline_range", "only_offline", "valid_offline")
+    with closing(World(Config.load(cfg.home))) as again:
+        for _ in range(2):
+            again.monitors.run_monitor(mon, now_utc=now)
+            assert [s["id"] for s in again.monitors.unconsumed_signals("primary")] == ([first["id"]] if keep else [])
+            assert bool(again.get_being()["wake_requested_at"]) == keep
+
+
+@pytest.mark.parametrize("kind", ["email_triage", "calendar", "peer"])
+def test_open_activity_windows_learn_only_committed_monitor_and_peer_changes(home, kind):
+    home.set_paused(True)
+    nora = companion(home)
+    if kind == "peer":
+        path, key = "/api/peers", "peer"
+        item = {"name": "Other", "url": "http://127.0.0.1:1"}
+    else:
+        path, key = "/api/monitors", "monitor"
+        item = {"being_id": nora, "name": "Alerts", "kind": kind}
+    clients = [home.subscribe(), home.subscribe()]
+    def check():
+        for q in clients:
+            assert q.get_nowait()["type"] == "home_status"
+            assert q.empty()
+    with pytest.raises(RuntimeError):
+        with home.store.tx():
+            assert post_json(home, path, item)[0] == 200
+            assert all(q.empty() for q in clients)
+            raise RuntimeError
+    assert all(q.empty() for q in clients)
+    status, data = post_json(home, path, dict(item, enabled=False))
+    assert status == 200
+    mid = data[key]["id"]
+    check()
+    for enabled in (True, False):
+        if kind == "peer":
+            assert post_json(home, path, dict(item, enabled=enabled))[0] == 200
+        else:
+            assert post_json(home, f"/api/monitors/{mid}/toggle", {"enabled": enabled})[0] == 200
+        check()
+        assert home.monitors.triage_owner() == (nora if enabled and kind == "email_triage" else "primary")
+    if kind == "peer":
+        assert home.federation.remove_peer(item["name"])
+    else:
+        assert home.monitors.remove_monitor(mid)
+    check()
+
+
+@pytest.mark.parametrize("stage", ["before", "during", "after"])
+def test_concurrent_readers_never_mistake_recovery_for_smtp(home, stage):
+    item = home.approvals.create(being_id="primary", action_type="send_email", summary="Letter",
+                                 payload={"to": "b@example.org", "subject": "Hello", "body": "Hi"})
+    aid = item["id"]
+    with patch.object(home.email_channel, "send_approved_email", side_effect=KeyboardInterrupt):
+        with pytest.raises(KeyboardInterrupt):
+            home.approvals.decide(aid, approve=True)
+    with closing(World(Config.load(home.config.home))) as again:
+        query = home.store.query_one
+        seen = []
+        def check(sql, *args, **kwargs):
+            if "SELECT status,result" in sql:
+                seen.append(again.approvals.get(aid)["status"])
+            return query(sql, *args, **kwargs)
+        deliver = home.approvals._deliver_notice
+        def interleave(approval_id):
+            seen.append(again.approvals.get(approval_id)["status"])
+            deliver(approval_id)
+        if stage == "during":
+            with patch.object(home.approvals, "_deliver_notice", side_effect=interleave):
+                home.approvals.deliver_pending_notices()
+        if stage == "after":
+            home.approvals.deliver_pending_notices()
+        with patch.object(home.store, "query_one", side_effect=check):
+            assert home.approvals.get(aid)["status"] == "delivery_unknown"
+        if stage != "after":
+            assert seen
+        assert all(status == "delivery_unknown" for status in seen)
+        assert "[delivery_unknown]" in again.handle_creator_input(f"/approval {aid}", channel="telegram")["reply"]

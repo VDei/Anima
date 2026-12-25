@@ -332,6 +332,8 @@ def _read_components(ics_text: str, source: str, default_tz: Any, warnings: list
             original, _, _ = _parse_ics_dt(val, params, default_tz=default_tz)
             if original:
                 cur["recurrence_id"] = original
+                if re.search(r'(?:^|;)RANGE="?THISANDFUTURE"?(?:;|$)', params, re.I):
+                    cur["future"] = True
             else:
                 cur["invalid_time"] = True
                 if warnings is not None:
@@ -406,6 +408,8 @@ def _latest_components(
         if key not in revisions or rank > revisions[key][0]:
             revisions[key] = (rank, item)
         elif rank == revisions[key][0]:
+            if item.get("future"):
+                revisions[key][1]["future"] = True
             # Mirrored feeds can omit some of the explicit dates.
             for field in ("exdates", "rdates"):
                 if item.get(field):
@@ -434,6 +438,75 @@ def _latest_components(
     return selected
 
 
+def _range_instances(
+    selected: list[dict[str, Any]], window_start: datetime | None, window_end: datetime | None,
+    default_tz: Any, warnings: list[str] | None,
+) -> list[dict[str, Any]]:
+    """Apply THISANDFUTURE to generated slots, leaving explicit exceptions independent."""
+    masters = {c["uid"]: c for c in selected if c.get("uid") and not c.get("recurrence_id")}
+    detached = {(c["uid"], c["recurrence_id"]) for c in selected if c.get("uid") and c.get("recurrence_id")}
+    ranges: dict[str, dict[datetime, dict[str, Any]]] = {}
+    for item in selected:
+        if item.get("future") and item.get("uid"):
+            ranges.setdefault(item["uid"], {})[item["recurrence_id"]] = item
+    extra = []
+    for uid, master in masters.items():
+        boundaries = set(master.get("_range_boundaries", ())) | ranges.get(uid, {}).keys()
+        if not boundaries or master.get("status") == "CANCELLED":
+            continue
+        master["_range_cutoff"] = min(boundaries)
+        tz = master.get("tz") or default_tz or timezone.utc
+        excluded = set(master.get("_excluded_slots", ()))
+        for raw, params in master.get("exdates", []):
+            value, _, _ = _parse_ics_dt(raw, params, default_tz=tz)
+            if value:
+                excluded.add(_revision_key(value))
+        dates = [_parse_ics_dt(raw, params, default_tz=tz)[0] for raw, params in master.get("rdates", [])]
+        ordered = sorted(boundaries)
+        for index, anchor in enumerate(ordered):
+            change = ranges.get(uid, {}).get(anchor)
+            # A missing mirror can prove that the old series is no longer
+            # valid without supplying enough information to rebuild the edit.
+            if not change or change.get("status") == "CANCELLED":
+                continue
+            until = ordered[index + 1] if index + 1 < len(ordered) else None
+            try:
+                # Shifts are relative to the original local recurrence, not
+                # to the previous override. Expand the inverse window so an
+                # occurrence moved into view from either side is not lost.
+                delta = change["start_dt"].astimezone(tz) - anchor.astimezone(tz)
+                slots = {d for d in dates if d is not None}
+                duration = change.get("end_dt", change["start_dt"]) - change["start_dt"]
+                if "duration" in change:
+                    duration = sum(change["duration"], timedelta())
+                if master.get("rrule") and window_start and window_end:
+                    margin = timedelta(days=2)
+                    left = max(anchor, window_start - delta - duration - margin)
+                    right = window_end - delta + margin
+                    slots.update(_recurring_starts(master["start_dt"], tz, master["rrule"].upper(),
+                                                   left, min(right, until) if until else right))
+                for slot in slots:
+                    if (slot <= anchor or (until and slot >= until) or (uid, slot) in detached
+                            or _revision_key(slot) in excluded):
+                        continue
+                    local = slot.astimezone(tz) + delta
+                    start = local.astimezone(timezone.utc)
+                    if start.astimezone(tz) != local:
+                        continue
+                    instance = dict(change, recurrence_id=slot, start_dt=start, range_start=anchor.isoformat())
+                    if "end_dt" in change:
+                        if change.get("all_day"):
+                            days = change["end_dt"].astimezone(tz) - change["start_dt"].astimezone(tz)
+                            instance["end_dt"] = (local + days).astimezone(timezone.utc)
+                        else:
+                            instance["end_dt"] = start + duration
+                    extra.append(instance)
+            except (ValueError, OverflowError):
+                if warnings is not None:
+                    warnings.append("Cannot expand a calendar range change. Some dates may be missing.")
+    return selected + extra
+
+
 def _expand_components(
     components: list[dict[str, Any]], window_start: datetime | None, window_end: datetime | None,
     default_tz: Any, warnings: list[str] | None, cancellations: list[dict[str, Any]] | None,
@@ -441,7 +514,10 @@ def _expand_components(
     events: list[dict[str, Any]] = []
     overrides: set[tuple[str, datetime]] = set()
     replacements: list[dict[str, Any]] = []
-    for cur in _latest_components(components, default_tz, cancellations):
+    selected = _latest_components(components, default_tz, cancellations)
+    for cur in _range_instances(selected, window_start, window_end, default_tz, warnings):
+        if cancellations is not None and cur.get("future") and not cur.get("range_start") and cur.get("uid"):
+            cancellations.append({"uid": cur["uid"], "observed_range": cur["recurrence_id"].isoformat()})
         if (cancellations is not None and cur.get("uid") and not cur.get("recurrence_id")
                 and (cur.get("status") == "CANCELLED" or (cur.get("start_dt") and not cur.get("rrule") and not cur.get("rdates")))):
             # An updated standalone meeting can move entirely outside this
@@ -514,6 +590,8 @@ def _expand_components(
                     if extra is not None:
                         starts.append(extra)
                 for os_dt in sorted(set(starts) - excluded):
+                    if cur.get("_range_cutoff") and os_dt >= cur["_range_cutoff"]:
+                        continue
                     if cur.get("_excluded_slots") and _revision_key(os_dt) in cur["_excluded_slots"]:
                         continue
                     end_base = ((os_dt.astimezone(ev_tz) + nominal).astimezone(timezone.utc)
@@ -530,6 +608,8 @@ def _expand_components(
                     ev["_end_dt"] = oe_dt
                     if cur.get("recurrence_id"):
                         ev["recurrence_id"] = cur["recurrence_id"].isoformat(timespec="seconds")
+                        if cur.get("range_start"):
+                            ev["range_start"] = cur["range_start"]
                         replacements.append(ev)
                     else:
                         events.append(ev)
@@ -575,8 +655,8 @@ def detect_calendar_conflicts(
             overlap_mins = int((overlap_end - b_start).total_seconds() // 60)
             if overlap_mins > 0:
                 conflicts.append({
-                    "event_a": {k: a[k] for k in ("title", "start", "end", "uid", "recurrence_id", "sequence", "revision_time") if k in a},
-                    "event_b": {k: b[k] for k in ("title", "start", "end", "uid", "recurrence_id", "sequence", "revision_time") if k in b},
+                    "event_a": {k: a[k] for k in ("title", "start", "end", "uid", "recurrence_id", "range_start", "sequence", "revision_time") if k in a},
+                    "event_b": {k: b[k] for k in ("title", "start", "end", "uid", "recurrence_id", "range_start", "sequence", "revision_time") if k in b},
                     "overlap_minutes": overlap_mins,
                     "_sources": sorted({e["_source_id"] for e in (a, b) if e.get("_source_id")}),
                 })
@@ -607,6 +687,7 @@ def upcoming_meeting_prep(
                 "end": e["end"],
                 "minutes_until": mins_left,
                 "recurrence_id": e.get("recurrence_id"),
+                "range_start": e.get("range_start"),
                 "sequence": e.get("sequence", 0),
                 "revision_time": e.get("revision_time", ""),
                 "_sources": [e["_source_id"]] if e.get("_source_id") else [],
@@ -710,7 +791,7 @@ class ConnectorManager:
         """Check again inside the transaction that publishes a reminder or briefing."""
         return not stamp or self.store is None or self.store.kv_get("calendar_snapshot") == stamp["digest"]
 
-    def _queued_calendar_slots(self) -> set[tuple[str, str]]:
+    def _queued_calendar_slots(self, shifted: dict[str, set[datetime]]) -> set[tuple[str, str]]:
         """Only unacknowledged calendar alerts need durable removal evidence."""
         slots = set()
         for row in self.store.query(
@@ -723,8 +804,42 @@ class ConnectorManager:
                 if event.get("uid"):
                     original = event.get("recurrence_id")
                     slot = _revision_key(datetime.fromisoformat(original)) if original else ""
-                    slots.add((_revision_key(event["uid"]), slot))
+                    uid = _revision_key(event["uid"])
+                    slots.add((uid, slot))
+                    if anchor := event.get("range_start"):
+                        shifted.setdefault(uid, set()).add(datetime.fromisoformat(original))
+                        # A shifted slot depends on both its generating
+                        # series and the range override at an earlier date.
+                        slots.update(((uid, ""), (uid, _revision_key(datetime.fromisoformat(anchor)))))
         return slots
+
+    def _check_range_membership(
+        self, components: list[dict[str, Any]], shifted: dict[str, set[datetime]], removed: set[tuple[str, str]],
+    ) -> None:
+        # Even if the override is offline, a complete master can prove a
+        # shifted occurrence no longer exists. Check its *original* instant,
+        # independent of today's lookup window and any offset of the move.
+        if not shifted:
+            return
+        masters = [dict(item, rdates=list(item.get("rdates", ()))) for item in components
+                   if item.get("_verified_series") and _revision_key(item["uid"]) in shifted]
+        for item in _latest_components(masters, self.config.get_timezone(), None):
+            if item.get("status") == "CANCELLED":
+                continue
+            uid = _revision_key(item["uid"])
+            tz = item.get("tz") or self.config.get_timezone()
+            explicit = {_parse_ics_dt(raw, params, default_tz=tz)[0] for raw, params in item["rdates"]}
+            for slot in shifted[uid]:
+                try:
+                    valid = slot in explicit or (slot == item["start_dt"] if not item.get("rrule") else
+                        bool(_recurring_starts(item["start_dt"], tz, item["rrule"].upper(), slot, slot)))
+                except (ValueError, OverflowError):
+                    continue  # Unsupported recurrence is not a verified deletion.
+                key = (uid, _revision_key(slot))
+                if valid:
+                    removed.discard(key)
+                else:
+                    removed.add(key)
 
     def _filter_stale_copies(
         self, components: list[dict[str, Any]], *, partial: bool, order: int, proof: dict[str, str],
@@ -734,7 +849,7 @@ class ConnectorManager:
         """A missing source must not let an older mirror roll back a known revision."""
         if self.store is None:
             return components
-        # Store only opaque IDs and revision ranks, never calendar text.
+        # Store opaque IDs, revision ranks and range boundaries, never calendar text.
         digest = _revision_key
         paths, urls, command, zone, _ = self.calendar_sources()
         sources = digest((sorted(map(str, paths)), sorted(map(str, urls)), command, zone))
@@ -761,6 +876,14 @@ class ConnectorManager:
                 series[slot] = observed
             if observed == series[slot] and item.get("_source_id"):
                 witnesses.add(item["_source_id"])
+
+        ranges: dict[str, dict[str, str]] = {}
+        for item in components:
+            if item.get("future") and item.get("uid"):
+                uid = digest(item["uid"])
+                slot = digest(item["recurrence_id"])
+                if _revision_rank(item) == ranks[uid][slot]:
+                    ranges.setdefault(uid, {})[slot] = item["recurrence_id"].isoformat()
 
         # Mirrors of the same revision may each omit some EXDATEs. Remember
         # only those slots, so a failed mirror does not hide the rest of the week.
@@ -831,7 +954,10 @@ class ConnectorManager:
                     for slot, raw in older.items():
                         value = _saved_rank(raw)
                         witnesses = authorized.intersection(owners.get(slot, ()))
+                        boundary = previous.get("ranges", {}).get(uid, {}).get(slot)
                         if series.get(slot, unseen) >= value:
+                            if boundary and series[slot] == value and witnesses - verified:
+                                ranges.setdefault(uid, {})[slot] = boundary
                             if series[slot] == value:
                                 origins.setdefault(uid, {}).setdefault(slot, set()).update(witnesses - verified)
                             continue
@@ -850,6 +976,12 @@ class ConnectorManager:
                                 continue
                         if not partial or witnesses & rolled_back:
                             changes.append({"stale_uid": uid, "stale_slot": slot})
+                        if boundary:
+                            ranges.setdefault(uid, {})[slot] = boundary
+                        elif uid in ranges:
+                            # The rejected older copy may itself have a
+                            # broader scope than the last verified exception.
+                            ranges[uid].pop(slot, None)
                         missing.setdefault(uid, set()).add(slot)
                         series[slot] = value
                         origins.setdefault(uid, {})[slot] = witnesses
@@ -895,11 +1027,25 @@ class ConnectorManager:
                         item["_excluded_slots"] = excluded.keys() | set(absent)
                     retained.append(item)
                 components = retained
+            for uid, boundaries in ranges.items():
+                for slot, boundary in list(boundaries.items()):
+                    if exclusions.get(uid, {}).get(slot, (-1, "")) > ranks[uid][slot][:2]:
+                        del boundaries[slot]
+                        continue
+                    changes.append({"range_uid": uid, "boundary": boundary, "rank": ranks[uid][slot]})
+            if ranges:
+                for item in components:
+                    if item.get("uid") and not item.get("recurrence_id"):
+                        boundaries = ranges.get(digest(item["uid"]), {})
+                        item["_range_boundaries"] = [datetime.fromisoformat(t) for t in boundaries.values()]
             # Expansion and queue reconciliation occur after this transaction.
             # Replay confirmed removals through a crash or a superseding scan
             # until delivered, withdrawn, or replaced by an actual occurrence.
-            if removed:
-                removed.intersection_update(self._queued_calendar_slots())
+            if removed or ranges:
+                shifted: dict[str, set[datetime]] = {}
+                queued = self._queued_calendar_slots(shifted)
+                self._check_range_membership(components, shifted, removed)
+                removed.intersection_update(queued)
                 removed = {(uid, slot) for uid, slot in removed if slot not in ranks.get(uid, {})}
                 changes.extend({"removed_uid": uid, "removed_slot": slot} for uid, slot in removed)
             # A mirror may report a cancellation and disappear before
@@ -918,6 +1064,7 @@ class ConnectorManager:
             current = {
                 "sources": sources, "ranks": {uid: slots for uid, slots in ranks.items() if slots},
                 "exclusions": exclusions,
+                "ranges": ranges,
                 "masters": {uid: values for uid, values in masters.items() if values},
                 "removed": sorted(removed),
                 "origins": {uid: {slot: sorted(ids) for slot, ids in series.items()}

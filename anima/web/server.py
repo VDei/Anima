@@ -270,16 +270,24 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 self.end_headers()
                 q = world.subscribe()
                 try:
+                    # The in-memory bus cannot see CLI/other daemon writes.
+                    # data_version changes only for commits on other connections.
+                    revision = world.store.query_one("PRAGMA data_version")
                     self.wfile.write(b": connected\n\n")
                     self.wfile.flush()
                     while True:
                         try:
-                            evt = q.get(timeout=15.0)
+                            evt = q.get(timeout=5.0)
                             chunk = f"event: {evt['type']}\ndata: {json.dumps(evt, ensure_ascii=False)}\n\n".encode("utf-8")
                             self.wfile.write(chunk)
                             self.wfile.flush()
                         except queue.Empty:
-                            self.wfile.write(b": ping\n\n")
+                            current = world.store.query_one("PRAGMA data_version")
+                            if current != revision:
+                                revision = current
+                                self.wfile.write(b"event: home_status\ndata: {}\n\n")
+                            else:
+                                self.wfile.write(b": ping\n\n")
                             self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass

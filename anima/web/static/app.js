@@ -136,6 +136,7 @@
       act_tasks: "Background Subagent Tasks",
       act_monitors: "Sleep-Active Monitors",
       act_signals: "Recent Life Signals",
+      signal_pending: "Pending", signal_delivered: "Delivered", signal_withdrawn: "Withdrawn",
       act_skills: "Saved Playbooks (room/skills)",
       act_peers: "Federated Peers (Tailscale)",
       act_episodes: "Recent Wakings",
@@ -284,6 +285,7 @@
       act_tasks: "Фонові задачі суб-агентів",
       act_monitors: "Фонові монітори (працюють уві сні)",
       act_signals: "Останні життєві сигнали",
+      signal_pending: "У черзі", signal_delivered: "Доставлено", signal_withdrawn: "Відкликано",
       act_skills: "Збережені скіли (room/skills)",
       act_peers: "Федерація (Tailscale-піри)",
       act_episodes: "Останні пробудження",
@@ -855,6 +857,15 @@
     }
   }
 
+  async function rejectAction(id) {
+    try {
+      await api('/api/approvals/' + id + '/reject', { method: "POST", body: "{}" });
+      showToast("#" + id + " · rejected");
+    } finally {
+      await loadState();
+    }
+  }
+
   function renderApprovalBanner() {
     const banner = $("approval-banner");
     if (!banner) return;
@@ -884,8 +895,7 @@
         next.addEventListener("click", ev => runButtonAction(ev, async () => {
           if (!next.isConnected || banner.hidden || next.dataset.id !== String(top.id)) return;
           if (action === "approve") return approveAction(top.id);
-          await api('/api/approvals/' + top.id + '/reject', { method: "POST", body: "{}" });
-          await loadState();
+          await rejectAction(top.id);
         }));
         button.replaceWith(next);
       }
@@ -1001,19 +1011,15 @@
               type: "button",
               class: "btn small ghost",
               text: t("reject"),
-              onclick: (ev) => runButtonAction(ev, async () => {
-                await api(`/api/approvals/${a.id}/reject`, { method: "POST", body: "{}" });
-                showToast(`#${a.id}: rejected`);
-                await loadState();
-              }),
+              onclick: (ev) => runButtonAction(ev, () => rejectAction(a.id)),
             }),
           ),
         );
         appCard.appendChild(itemEl);
       }
     }
-    const deliveries = (act.recent_approvals || []).filter(
-      (a) => a.action_type === "send_email" && ["executed", "failed", "delivery_unknown"].includes(a.status),
+    const deliveries = act.recent_deliveries ?? (act.recent_approvals || []).filter(
+      (a) => a.action_type === "send_email" && ["sending", "executed", "failed", "delivery_unknown"].includes(a.status),
     );
     if (deliveries.length) {
       appCard.appendChild(el("h4", { class: "subhead", text: t("act_email_results") }));
@@ -1102,11 +1108,13 @@
     if (sigs.length) {
       monCard.appendChild(el("h4", { class: "subhead", text: t("act_signals") }));
       for (const s of sigs.slice(0, 8)) {
+        const state = !s.consumed_at ? "pending" : s.episode_id ? "delivered" : "withdrawn";
+        const urgent = state === "pending" && s.severity === "urgent";
         monCard.appendChild(
           el(
             "div",
             { class: "act-item" },
-            el("div", {}, el("span", { class: "badge " + (s.severity === "urgent" ? "urgent" : "ok"), text: `${s.severity}/${s.category}` }), " ", el("strong", { text: s.title })),
+            el("div", {}, el("span", { class: "badge " + (urgent ? "urgent" : "ok"), text: `${t("signal_" + state)} · ${s.severity}/${s.category}` }), " ", el("strong", { text: s.title })),
             el("p", { class: "muted", text: `${String(s.created_at || "").slice(0, 16)} · ${String(s.summary || "").slice(0, 180)}` }),
           ),
         );
@@ -1386,13 +1394,22 @@
       }
     };
     const scheduleRefresh = () => {
-      if (refreshTimer) clearTimeout(refreshTimer);
+      if (refreshTimer) return;
       refreshTimer = setTimeout(() => {
         refreshTimer = null;
         runRefresh();
       }, 400);
     };
-    ["episode_started", "being_thought", "tool_used", "message_to_creator", "message_from_creator", "episode_done", "episode_failed", "model_changed", "model_failover", "dream_done", "being_created", "animal_updated", "home_status", "computer_use_requested", "computer_use_updated", "life_signal", "approval_requested", "approval_decided", "subagent_updated", "peer_message_received"]
+    es.addEventListener("open", scheduleRefresh);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) scheduleRefresh();
+    });
+    // A sender may exit after claiming the letter with no further DB write.
+    setInterval(() => {
+      if (!document.hidden && (es.readyState !== EventSource.OPEN ||
+          activityData?.recent_deliveries?.some(item => item.status === "sending"))) scheduleRefresh();
+    }, 5000);
+    ["episode_started", "being_thought", "tool_used", "message_to_creator", "message_from_creator", "episode_done", "episode_failed", "model_changed", "model_failover", "dream_done", "being_created", "animal_updated", "settings_updated", "home_status", "computer_use_requested", "computer_use_updated", "life_signal", "approval_requested", "approval_sending", "approval_decided", "subagent_updated", "peer_message_received"]
       .forEach((evt) => {
         es.addEventListener(evt, (e) => {
           try {

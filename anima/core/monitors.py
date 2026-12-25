@@ -394,6 +394,8 @@ class MonitorEngine:
                     if row.get("reschedule") and self.store.kv_get(f"last_briefing_at:{bid}") == row["reschedule"]:
                         self.store.kv_set(f"last_briefing_at:{bid}", "")
                         self.store.kv_set(f"last_briefing_day:{bid}", "")
+            if affected:
+                self.store.after_commit(lambda: self.world.publish("home_status", {}))
             for bid in affected:
                 cleared = c.execute(
                     "UPDATE beings SET wake_requested_at=NULL WHERE id=? "
@@ -672,6 +674,7 @@ class MonitorEngine:
                 (being_id, clean_name, k, encoded, interval, cooldown, int(enabled), now, int(enabled)),
             )
             row = c.execute("SELECT * FROM monitors WHERE being_id = ? AND name = ?", (being_id, clean_name)).fetchone()
+            self.store.after_commit(lambda: self.world.publish("home_status", {}))
         return self._decode_monitor(dict(row))
 
     def list_monitors(self, being_id: str | None = None) -> list[dict[str, Any]]:
@@ -686,6 +689,8 @@ class MonitorEngine:
             c.execute("UPDATE monitors SET enabled = ?, triage_authorized = ? WHERE id = ?",
                       (int(enabled), int(enabled), int(monitor_id)))
             row = c.execute("SELECT * FROM monitors WHERE id = ?", (int(monitor_id),)).fetchone()
+            if row:
+                self.store.after_commit(lambda: self.world.publish("home_status", {}))
         return self._decode_monitor(dict(row)) if row else None
 
     def remove_monitor(self, monitor_id: int, *, being_id: str | None = None) -> bool:
@@ -698,6 +703,7 @@ class MonitorEngine:
             if removed:
                 c.execute("DELETE FROM kv WHERE key=?", (f"monitor_scan:{monitor_id}",))
                 self._retire_monitor_receipts(removed)
+                self.store.after_commit(lambda: self.world.publish("home_status", {}))
             return removed is not None
 
     def _decode_monitor(self, row: dict[str, Any]) -> dict[str, Any]:
@@ -786,6 +792,7 @@ class MonitorEngine:
                 "UPDATE monitors SET last_checked_at = ?, last_state = ?, last_alert_at = COALESCE(?, last_alert_at) WHERE id = ?",
                 (now, json.dumps(new_state, ensure_ascii=False), last_alert, mid),
             )
+            self.store.after_commit(lambda: self.world.publish("home_status", {}))
         return {"monitor_id": mid, "name": monitor["name"], "kind": kind, "signals": emitted, "state": new_state}
 
     def run_monitor_by_id(self, monitor_id: int, *, being_id: str | None = None) -> dict[str, Any]:
@@ -957,6 +964,11 @@ class MonitorEngine:
 
         # Missing sources cannot disprove an alert, but a known replacement
         # of its occurrence can change the title, duration or availability.
+        observed_ranges = {(e["uid"], e["observed_range"]) for e in cancellations if "observed_range" in e}
+        ranges = {}
+        for change in cancellations:
+            if "range_uid" in change:
+                ranges.setdefault(change["range_uid"], {})[change["boundary"]] = change["rank"]
         cancelled = {(e["cancelled_uid"], e["cancelled_slot"]) for e in cancellations if "cancelled_uid" in e}
         cached_exclusions = {(e["excluded_uid"], e["excluded_slot"]): e["rank"]
                              for e in cancellations if "excluded_uid" in e}
@@ -970,6 +982,8 @@ class MonitorEngine:
                 return complete
             uid = _revision_key(event.get("uid", ""))
             stamp = _parse_iso(event.get("recurrence_id") or event["start"])
+            if (anchor := event.get("range_start")) and (uid, _revision_key(_parse_iso(anchor))) in stale_slots:
+                return False
             return (uid, "") not in stale_slots and (uid, _revision_key(stamp)) not in stale_slots
 
         busy = [e for e in events if not e.get("transparent") and not e.get("all_day")]
@@ -991,17 +1005,40 @@ class MonitorEngine:
             uid = event.get("uid")
             moved = uid in revised and revised[uid] != event["start"]
             original = event.get("recurrence_id")
-            if removed and uid:
-                key = (_revision_key(uid), _revision_key(_parse_iso(original)) if original else "")
-                if key in removed and conflict_slot(event) not in active:
+            generated = event.get("range_start")
+            if removed and uid and conflict_slot(event) not in active:
+                series_id = _revision_key(uid)
+                key = (series_id, _revision_key(_parse_iso(original)) if original else "")
+                if key in removed:
+                    return True
+                if generated and ((series_id, "") in removed or
+                                  (series_id, _revision_key(_parse_iso(generated))) in removed):
                     return True
             revision = (event.get("sequence", 0), event.get("revision_time", ""))
+            if uid and (not original or event.get("range_start")) and conflict_slot(event) not in active:
+                boundaries = ranges.get(_revision_key(uid), {})
+                anchor = max((t for t in boundaries if t <= (original or event["start"])), default=None)
+                if anchor:
+                    rank = boundaries[anchor]
+                    if (rank[-1] or event.get("range_start") != anchor or tuple(rank[:2]) > revision):
+                        return True
+                elif generated:
+                    # The cache includes even unavailable range owners. A
+                    # missing boundary therefore also covers an explicit
+                    # replacement with a single-slot exception.
+                    return True
+                # A range-derived slot disappears when the master is
+                # shortened or the range moves it outside the window. Keep
+                # a confirmed shift if either source is simply unavailable.
+                if (generated and (uid, generated) in observed_ranges and uid in verified_series
+                        and datetime.fromisoformat(event["start"]) < end):
+                    return True
             if uid and (cancelled or cached_exclusions):
                 series_id = _revision_key(uid)
                 key = (series_id, _revision_key(_parse_iso(original or event["start"])))
                 if (series_id, "") in cancelled or key in cancelled:
                     return True
-                if key in cached_exclusions and (not original or cached_exclusions[key] > revision):
+                if key in cached_exclusions and (not original or generated or cached_exclusions[key] > revision):
                     return True
             # A complete read of the series replaces its generated slots
             # even if the publisher did not increment the revision. Detached
@@ -1085,7 +1122,7 @@ class MonitorEngine:
                 observed_event = active.get(conflict_slot(event))
                 if observed_event is None:
                     continue
-                for key in ("sequence", "revision_time", "recurrence_id"):
+                for key in ("sequence", "revision_time", "recurrence_id", "range_start"):
                     if observed_event.get(key) != event.get(key):
                         event[key] = observed_event.get(key)
                         updated = True

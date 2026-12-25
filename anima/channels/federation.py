@@ -302,6 +302,7 @@ class FederationHub:
                     (clean_name, clean_url, clean_env, 1 if enabled else 0, now),
                 )
                 row = c.execute("SELECT * FROM federation_peers WHERE id = ?", (int(cur.lastrowid),)).fetchone()
+            self.store.after_commit(lambda: self.world.publish("home_status", {}))
         return self._decode_peer(dict(row))
 
     def list_peers(self) -> list[dict[str, Any]]:
@@ -325,6 +326,7 @@ class FederationHub:
                 return False
             self._retire_endpoint(peer)
             c.execute("DELETE FROM federation_peers WHERE id=?", (peer["id"],))
+            self.store.after_commit(lambda: self.world.publish("home_status", {}))
             return True
 
     def _decode_peer(self, row: dict[str, Any]) -> dict[str, Any]:
