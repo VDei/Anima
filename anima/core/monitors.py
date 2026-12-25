@@ -146,10 +146,45 @@ def _same_explicit_date(before: dict, after: dict) -> bool:
         groups = set(group.values()) - paired
     left = [t for t in left if group[t] in groups]
     right = [t for t in right if group[t] in groups]
-    # Only use absolute ranks for a dense shift with no unchanged
-    # neighbours to anchor either end of the bounded windows.
-    if n == m and n and n > len(first) and len(left) == len(right) == len(first):
-        return i == j
+    # The parser keeps a bounded window around each explicit date.
+    # Equal-sized windows need not mean equal-sized series. In a dense
+    # shift, first remove fixed dates from both absolute rank sequences.
+    # Then compare the same range of possible ranks on both sides,
+    # allowing for inserted or removed slots.
+    def clipped(times, position, total, target, candidates):
+        if not total or total <= len(times):
+            return False
+        start = position - sorted(times).index(target)
+        return ((start > 0 and min(candidates) - min(times) < 12 * 3600)
+                or (start + len(times) < total and max(times) - max(candidates) < 12 * 3600))
+
+    def nearest():
+        return (min(right, key=lambda t: (abs(t - old), t)) == new and
+                min(left, key=lambda t: (abs(t - new), t)) == old)
+
+    if clipped(first, i, n, old, left) or clipped(second, j, m, new, right):
+        fixed = first & second
+        if not (n and m and len(left) + len(fixed) == len(first) and len(right) + len(fixed) == len(second)):
+            return nearest()
+        i -= sum(t < old for t in fixed)
+        j -= sum(t < new for t in fixed)
+        if n == m:
+            return i == j
+        if n > m:
+            left, right = right, left
+            old, new, i, j, n, m = new, old, j, i, m, n
+        extra = m - n
+        if not 0 <= j - i <= extra:
+            return False
+        start_a, start_b = i - left.index(old), j - right.index(new)
+        begin = max(start_a, start_b)
+        end = min(start_a + len(left), start_b + len(right) - extra)
+        if not begin <= i < end:
+            # A large insertion leaves no complete common rank window.
+            # Only carry forward unambiguous mutual nearest neighbours.
+            return nearest()
+        left = left[begin - start_a:end - start_a]
+        right = right[begin - start_b:end + extra - start_b]
     if len(left) == len(right):
         return (old, new) in zip(left, right)
     if len(left) > len(right):
@@ -347,7 +382,9 @@ class MonitorEngine:
                 return True
         return False
 
-    def dismiss_disabled_prompts(self, *, locked_being: str | None = None) -> None:
+    def dismiss_disabled_prompts(
+        self, *, locked_being: str | None = None, before_calendar_refresh: bool = False,
+    ) -> None:
         """Retire automatic work only. Never interrupt a live wake."""
         if locked_being:
             self.apply_deferred_scans(locked_being)
@@ -416,9 +453,16 @@ class MonitorEngine:
                     retire = True
             elif row["dedup_key"].startswith(("cal_prep:", "cal_conflict:")):
                 events = [detail] if category == "meeting_prep" else [detail["event_a"], detail["event_b"]]
-                retire = self._calendar_revoked(detail) or any(
-                    end is not None and end <= now for end in (_parse_iso(event.get("end")) for event in events)
-                )
+                retire = self._calendar_revoked(detail)
+                # A rescheduled event may outlive its original slot. Keep
+                # that slot for the imminent pre-wake reconciliation. If
+                # housekeeping expires it instead, make the next scan due
+                # immediately, even after a pause or daemon restart.
+                if (not retire and not (before_calendar_refresh and row["being_id"] == locked_being)
+                        and any(end is not None and end <= now
+                                for end in (_parse_iso(event.get("end")) for event in events))):
+                    retire = True
+                    row["rescan_calendar"] = True
             elif row["dedup_key"].startswith("email:"):
                 retire = not cfg.email_triage_enabled
                 if not retire and not self._can_receive_mail(row["being_id"], detail):
@@ -456,6 +500,7 @@ class MonitorEngine:
                     (json.dumps(state), now, locked_being),
                 )
             affected = set()
+            rescan = set()
             for row in pending:
                 if "refresh_checkin" in row:
                     c.execute(
@@ -494,9 +539,13 @@ class MonitorEngine:
                 if changed.rowcount:
                     bid = row["being_id"]
                     affected.add(bid)
+                    if row.get("rescan_calendar"):
+                        rescan.add(bid)
                     if row.get("reschedule") and self.store.kv_get(f"last_briefing_at:{bid}") == row["reschedule"]:
                         self.store.kv_set(f"last_briefing_at:{bid}", "")
                         self.store.kv_set(f"last_briefing_day:{bid}", "")
+            for bid in rescan:
+                self._request_calendar_scan(bid)
             if affected:
                 self.store.after_commit(lambda: self.world.publish("home_status", {}))
             for bid in affected:
@@ -1553,6 +1602,13 @@ class MonitorEngine:
             }
         return [], {"warnings": ["Calendar changed during both scans. Check again."]}
 
+    def _request_calendar_scan(self, being_id: str) -> None:
+        """Invalidate an in-flight result as well as the saved interval."""
+        with self.store.tx() as c:
+            self.store.kv_set(f"calendar_scan:{being_id}", uuid.uuid4().hex)
+            c.execute("UPDATE monitors SET last_checked_at=NULL WHERE being_id=? AND kind='calendar' AND enabled=1",
+                      (being_id,))
+
     def acknowledge_calendar(self, being_id: str, episode_id: int) -> None:
         """Only delivered revisions supersede earlier cooldowns.
 
@@ -1570,10 +1626,7 @@ class MonitorEngine:
             # A change made during the model call may have been suppressed
             # by the previous delivery's cooldown. Repeat the check on the
             # next heartbeat, even if a concurrent scan is just finishing.
-            with self.store.tx() as c:
-                self.store.kv_set(f"calendar_scan:{being_id}", uuid.uuid4().hex)
-                c.execute("UPDATE monitors SET last_checked_at=NULL WHERE being_id=? AND kind='calendar' AND enabled=1",
-                          (being_id,))
+            self._request_calendar_scan(being_id)
 
         def pair_key(conflict):
             return tuple(sorted(conflict[key].get("uid", "") for key in ("event_a", "event_b")))

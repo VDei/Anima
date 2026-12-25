@@ -17,6 +17,7 @@ import email.utils
 import hashlib
 import html
 import imaplib
+import itertools
 import logging
 import os
 import quopri
@@ -250,8 +251,11 @@ class EmailChannel:
         digest = hashlib.sha256(msg_id.encode("utf-8", errors="replace")).hexdigest()[:24]
         return f"email_seen:{digest}"
 
-    def _file_seen_key(self, rp: Path, st_size: int, st_mtime_ns: int) -> str:
-        sig = f"{rp}:{st_size}:{st_mtime_ns}"
+    def _file_seen_key(self, rp: Path, st: os.stat_result) -> str:
+        # A sync client may preserve size and mtime while replacing the
+        # file or rewriting it in place. The decoded receipt remains the
+        # authority when metadata changes without any change to the mail.
+        sig = f"{rp}:{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}:{st.st_size}:{st.st_mtime_ns}"
         return f"email_file_seen:{hashlib.sha256(sig.encode('utf-8', errors='replace')).hexdigest()[:24]}"
 
     def _allow_triage_urgent_wake(self, sender_addr: str) -> bool:
@@ -295,7 +299,7 @@ class EmailChannel:
         if mdir:
             root = Path(mdir).expanduser()
             incremental = only_unseen_imap and skip_seen
-            candidates: list[tuple[float, str, Path, int, int]] = []
+            candidates: list[tuple[int, str, Path, str]] = []
             seen_paths: set[Path] = set()
             try:
                 root_files = list(root.iterdir())
@@ -342,16 +346,21 @@ class EmailChannel:
                         warn("Partial inbox. A message exceeded the size limit.")
                         continue
                     seen_paths.add(rp)
-                    candidates.append((st.st_mtime, fp.name, rp, st.st_size, st.st_mtime_ns))
+                    candidates.append((st.st_mtime_ns, fp.name, rp, self._file_seen_key(rp, st)))
             # Deliver corrections after the instructions they amend, across
             # batch boundaries too. Read-only previews show newest mail first.
-            candidates.sort(key=lambda item: (item[4], item[1], str(item[2])), reverse=not incremental)
-            for _, _, rp, st_size, st_mtime_ns in candidates:
-                fkey = self._file_seen_key(rp, st_size, st_mtime_ns)
+            candidates.sort(key=lambda item: (item[0], item[1], str(item[2])), reverse=not incremental)
+            for _, _, rp, fkey in candidates:
                 if skip_seen and self.world.store.kv_get(fkey, False):
                     continue
                 try:
-                    entries.append((rp.read_bytes(), fkey))
+                    data = rp.read_bytes()
+                    if self._file_seen_key(rp, rp.stat()) != fkey:
+                        warn("Partial inbox. A message changed while it was being read.")
+                        if incremental:
+                            break
+                        continue
+                    entries.append((data, fkey))
                 except OSError:
                     warn("Partial inbox. Some files could not be read.")
                     if incremental:
@@ -623,6 +632,27 @@ class EmailChannel:
             str(a).strip().lower() for a in (self.world.config.email_allowed_senders or [])
         }
 
+    def _legacy_multipart_seen(self, identity: tuple, attachments: list[dict], parts: list,
+                               alternatives: list, reencoded: list[int]) -> bool:
+        """Old receipts normalized each unencoded text part independently.
+
+        An import can change the encoding of any subset of the eight files.
+        Hash the common (potentially large) body once, preserving the old
+        repr((*identity, files)) format. Never normalize binary payloads.
+        """
+        prefix = hashlib.sha256((repr(identity)[:-1] + ", ").encode("utf-8", errors="replace"))
+        options = [tuple(dict.fromkeys(pair)) for pair in zip(parts, alternatives)]
+        for candidate in itertools.product(*options):
+            if candidate == tuple(parts):
+                continue
+            digest = prefix.copy()
+            digest.update((repr(list(candidate)) + ")").encode("utf-8", errors="replace"))
+            key = "email_seen:" + digest.hexdigest()[:24]
+            changed = [i for i in reencoded if candidate[i] != parts[i]]
+            if self._matches_legacy_text(key, attachments, changed):
+                return True
+        return False
+
     def _matches_legacy_text(self, key: str, attachments: list[dict], indices: list[int]) -> bool:
         """Older importers recorded only LF hashes for 7bit/8bit text.
 
@@ -631,8 +661,16 @@ class EmailChannel:
         """
         if not self.world.store.kv_get(key, False):
             return False
+        if not indices:
+            return True
         uid = key.split(":", 1)[1][:12]
-        if self.world.store.query_one("SELECT 1 FROM life_signals WHERE dedup_key=? LIMIT 1", (f"email:{uid}",)):
+        # A triage notice can be pruned after 30 days. Creator letters
+        # and their attachment paths are durable, so use those to tell
+        # which receipts have actual bytes available for comparison.
+        if not self.world.store.query_one(
+            "SELECT 1 FROM messages WHERE channel='email' AND sender_type='creator' "
+            "AND instr(attachments, ?) > 0 LIMIT 1", (f"email_{uid}_",),
+        ):
             return True
         inbox = self.world.config.rooms_dir / "primary" / "inbox"
         for index in indices:
@@ -684,7 +722,7 @@ class EmailChannel:
             # comparisons. Preserve the file data and compare binary and
             # base64 payloads byte for byte.
             parts, originals, smtp_parts = [], [], []
-            old_text, reencoded = [], []
+            alternatives, reencoded = [], []
             for index, attachment in enumerate(parsed["attachments"]):
                 data = attachment["bytes"]
                 lf_data = smtp_data = data
@@ -694,11 +732,11 @@ class EmailChannel:
                 digests = {blob: hashlib.sha256(blob).hexdigest() for blob in {data, lf_data, smtp_data}}
                 for group, blob in ((parts, lf_data), (originals, data), (smtp_parts, smtp_data)):
                     group.append((attachment["filename"], attachment["mime_type"], digests[blob]))
-                old_text.append(parts[-1])
+                alternatives.append(smtp_parts[-1])
                 if (not attachment.get("transport_text") and attachment["mime_type"].startswith("text/")
                         and b"\r\n" in data):
                     reencoded.append(index)
-                    old_text[-1] = (*parts[-1][:2], hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest())
+                    alternatives[-1] = (*parts[-1][:2], hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest())
             body_lf = parsed["body"].replace("\r\n", "\n")
             ids = [msg_id]
             if parsed.get("synthetic_id"):
@@ -709,11 +747,12 @@ class EmailChannel:
                 ids = ["", msg_id] + ["sha256:" + hashlib.sha256(data).hexdigest()[:24]
                                       for data in (lf, lf.replace(b"\n", b"\r\n"))]
 
+            def identity(mid: str, text: str) -> tuple:
+                return (source, mid, parsed["from_raw"], parsed["sender_addr"], parsed["single_sender"],
+                        parsed["to_raw"], parsed["date_raw"], parsed["subject"], text, parsed["omissions"])
+
             def receipt(mid: str, text: str, files: list) -> str:
-                identity = (source, mid, parsed["from_raw"], parsed["sender_addr"], parsed["single_sender"],
-                            parsed["to_raw"], parsed["date_raw"], parsed["subject"], text,
-                            parsed["omissions"], files)
-                return self._seen_key(repr(identity))
+                return self._seen_key(repr((*identity(mid, text), files)))
 
             seen_k = receipt(ids[0], body_lf, parts)
             # A mail client can re-encode an identical decoded attachment
@@ -730,9 +769,9 @@ class EmailChannel:
             legacy = (receipt(mid, text, list(files)) for mid in set(ids) for text in variants
                       for files in file_variants if mid != ids[0] or text != body_lf or files != canonical)
             seen = self.world.store.kv_get(seen_k, False) or any(self.world.store.kv_get(k, False) for k in legacy)
-            if not seen and reencoded:
-                seen = any(self._matches_legacy_text(receipt(mid, body_lf, old_text), parsed["attachments"], reencoded)
-                           for mid in set(ids))
+            if not seen and alternatives != parts:
+                seen = any(self._legacy_multipart_seen(identity(mid, body_lf), parsed["attachments"], parts,
+                                                       alternatives, reencoded) for mid in set(ids))
             if seen:
                 with self.world.store.tx():
                     for key in keys:

@@ -762,8 +762,9 @@ class World:
             queued = trigger == "pending"
             if queued:
                 self._recover_abandoned_wake(being_id)
-            self.monitors.dismiss_disabled_prompts(locked_being=being_id)
-            if not queued or not self.is_paused():
+            refresh_calendar = not queued or not self.is_paused()
+            self.monitors.dismiss_disabled_prompts(locked_being=being_id, before_calendar_refresh=refresh_calendar)
+            if refresh_calendar:
                 self.monitors.refresh_calendar_before_wake(being_id)
             if queued:
                 if signal_id is not None:

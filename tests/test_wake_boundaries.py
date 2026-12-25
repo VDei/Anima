@@ -8399,3 +8399,209 @@ def test_legacy_transport_receipt_detects_reencoded_invite(home, creator, previo
     assert home.email_channel.poll_once(defer_wake=True)[metric] == int(creator and previous == "base64")
     message(crlf.replace(b"Meeting", b"Revised"), "base64")
     assert home.email_channel.poll_once(defer_wake=True)[metric] == 1
+
+
+@pytest.mark.parametrize("count", [33, 34, 80])
+@pytest.mark.parametrize("direction", ["insert", "remove"])
+@pytest.mark.parametrize("reader", ["tool", "wake"])
+@pytest.mark.parametrize("fixed_middle", [False, True])
+def test_dense_rdates_keep_imminent_reminder_when_series_size_changes(home, count, direction, reader, fixed_middle):
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file = cfg.home / "events.ics"
+    cfg.calendar_ics_paths = [str(file)]
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda", interval_minutes=60,
+                                    config={"meeting_prep_minutes": 15, "urgent_prep_minutes": 10})
+    for seq in (1, 2):
+        extra = (direction == "insert") == (seq == 2)
+        start = 8 if extra else 6
+        minutes = [start + i * 10 for i in range(count)]
+        if fixed_middle:
+            minutes[16] = 166
+        if extra:
+            minutes.insert(0, -2)
+        dates = ",".join(f"{now+timedelta(minutes=i):%Y%m%dT%H%M%SZ}" for i in minutes)
+        file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Plan\n"
+                        f"DTSTART:{now-timedelta(days=1):%Y%m%dT%H%M%SZ}\nRDATE:{dates}\nSEQUENCE:{seq}\n"
+                        "DURATION:PT1M\nEND:VEVENT\nEND:VCALENDAR\n")
+        if seq == 1:
+            home.monitors.run_monitor(mon)
+            assert len(home.monitors.unconsumed_signals("primary")) == 1
+        elif reader == "tool":
+            home.connectors.fetch_calendar_events()
+    assert home.step_once()[0]["ok"]
+    assert prompt(home).count("Event: Plan") == 1
+    assert f"Starts at {now+timedelta(minutes=start):%Y-%m-%d %H:%M}" in prompt(home)
+    assert not home.step_once()
+
+
+@pytest.mark.parametrize("creator", [False, True])
+@pytest.mark.parametrize("prior,current", [
+    ("bt", "bb"), ("tb", "bb"), ("bt", "tb"), ("ttbb", "bbtt"), ("btbtbtbt", "bbbbbbbb"),
+])
+@pytest.mark.parametrize("cleanup", [False, True])
+def test_mixed_legacy_transfer_encodings_are_matched_per_file(home, creator, prior, current, cleanup):
+    from email import policy
+    import hashlib
+    from anima.channels.email_channel import _parse_mime_bytes
+    sender = "creator@example.org" if creator else "merchant@example.org"
+    mailbox(home, sender, "Payment due today")
+    file = home.config.home / "inbox/test.eml"
+    metric = "creator_delivered" if creator else "signals_created"
+
+    def write(modes, revision="Meeting"):
+        msg = EmailMessage()
+        msg["From"] = sender
+        msg["Subject"] = "Payment due today"
+        msg["Message-ID"] = "<import@example.org>"
+        msg.set_content("See notes and invitation")
+        for i, mode in enumerate(modes):
+            payload = f"Document {i}\r\n{revision if i == 1 else 'Notes'}\r\n".encode()
+            msg.add_attachment(payload, maintype="text", subtype="plain", filename=f"{i}.txt",
+                               cte="7bit" if mode == "t" else "base64")
+        file.write_bytes(msg.as_bytes(policy=policy.SMTP))
+
+    write(prior)
+    assert home.email_channel.poll_once(defer_wake=True)[metric] == 1
+    parsed = _parse_mime_bytes(file.read_bytes())
+    # Remove the new exact-bytes alias to simulate a pre-upgrade import.
+    raw = [(a["filename"], a["mime_type"], hashlib.sha256(a["bytes"]).hexdigest())
+           for a in parsed["attachments"]]
+    key = (home.email_channel.mailbox_key(), parsed["message_id"], parsed["from_raw"], parsed["sender_addr"],
+           parsed["single_sender"], parsed["to_raw"], parsed["date_raw"], parsed["subject"], parsed["body"],
+           parsed["omissions"], raw)
+    with home.store.tx() as c:
+        assert c.execute("DELETE FROM kv WHERE key=?", (home.email_channel._seen_key(repr(key)),)).rowcount == 1
+    if cleanup:
+        with home.store.tx() as c:
+            c.execute("UPDATE life_signals SET consumed_at='2001-01-01T00:00:00+00:00'")
+        assert home.monitors.prune_old_signals() == int(not creator)
+    write(current)
+    assert home.email_channel.poll_once(defer_wake=True)[metric] == 0
+    write(current, "Correction")
+    assert home.email_channel.poll_once(defer_wake=True)[metric] == 1
+    if creator:
+        assert len(home.conversation("primary")) == 2
+
+
+@pytest.mark.parametrize("count", [34, 80])
+@pytest.mark.parametrize("anchor", [3, 16, 20])
+@pytest.mark.parametrize("reader", ["tool", "wake"])
+def test_dense_shift_with_one_fixed_date_preserves_order_at_the_window_boundary(home, count, anchor, reader):
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file = cfg.home / "events.ics"
+    cfg.calendar_ics_paths = [str(file)]
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda", interval_minutes=60,
+                                    config={"meeting_prep_minutes": 15, "urgent_prep_minutes": 15})
+    for seq in (1, 2):
+        minutes = [6 + i * 10 + (7 if seq == 2 and i != anchor else 0) for i in range(count)]
+        dates = ",".join(f"{now+timedelta(minutes=i):%Y%m%dT%H%M%SZ}" for i in minutes)
+        file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Plan\n"
+                        f"DTSTART:{now-timedelta(days=1):%Y%m%dT%H%M%SZ}\nRDATE:{dates}\nSEQUENCE:{seq}\n"
+                        "DURATION:PT1M\nEND:VEVENT\nEND:VCALENDAR\n")
+        if seq == 1:
+            home.monitors.run_monitor(mon)
+            assert len(home.monitors.unconsumed_signals("primary")) == 1
+        elif reader == "tool":
+            home.connectors.fetch_calendar_events()
+    assert home.step_once()[0]["ok"]
+    assert prompt(home).count("Event: Plan") == 1
+    assert f"Starts at {now+timedelta(minutes=13):%Y-%m-%d %H:%M}" in prompt(home)
+    assert not home.step_once()
+
+
+@pytest.mark.parametrize("creator", [False, True])
+@pytest.mark.parametrize("replace", ["atomic", "rewrite", "during_read"])
+def test_maildir_same_size_and_mtime_never_mask_a_correction(home, creator, replace):
+    import os
+    from pathlib import Path
+    sender = "creator@example.org" if creator else "merchant@example.org"
+    mailbox(home, sender, "Payment due today")
+    file = home.config.home / "inbox/test.eml"
+    metric = "creator_delivered" if creator else "signals_created"
+    initial = file.stat()
+    original = file.read_bytes()
+    new = original.replace(b"$200", b"$900").replace(b"<one@", b"<two@")
+    assert len(new) == initial.st_size
+    read = Path.read_bytes
+
+    def change():
+        dest = file if replace == "rewrite" else file.with_suffix(".tmp")
+        dest.write_bytes(new)
+        os.utime(dest, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+        if dest != file:
+            dest.replace(file)
+
+    if replace == "during_read":
+        def sync(path):
+            result = read(path)
+            if path == file:
+                change()
+            return result
+        with patch.object(Path, "read_bytes", sync):
+            first = home.email_channel.poll_once(defer_wake=True)
+        assert first[metric] == 0 and first["warnings"]
+    else:
+        assert home.email_channel.poll_once(defer_wake=True)[metric] == 1
+        change()
+    assert home.email_channel.poll_once(defer_wake=True)[metric] == 1
+    change()
+    assert home.email_channel.poll_once(defer_wake=True)[metric] == 0
+    assert home.step_once()[0]["ok"]
+    assert "$900" in prompt(home)
+    if replace == "during_read":
+        assert "$200" not in prompt(home)
+
+
+@pytest.mark.parametrize("flow", ["heartbeat", "paused", "pending", "restart"])
+@pytest.mark.parametrize("conflict", [False, True])
+@pytest.mark.parametrize("moved", [False, True])
+def test_reconcile_elapsed_meeting_after_downtime_before_clearing_last_wake(home, flow, conflict, moved):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    cfg = home.config
+    file = cfg.home / "events.ics"
+    cfg.connectors_enabled = True
+    cfg.calendar_ics_paths = [str(file)]
+    cfg.save()
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda", interval_minutes=60,
+                                    config={"meeting_prep_minutes": 0 if conflict else 15, "urgent_prep_minutes": 15})
+
+    def write(seq, start):
+        entries = "".join(
+            f"BEGIN:VEVENT\nUID:{uid}\nSUMMARY:Meeting {uid}\nSEQUENCE:{seq}\n"
+            f"DTSTART:{now+timedelta(minutes=start):%Y%m%dT%H%M%SZ}\nDURATION:PT1M\nEND:VEVENT\n"
+            for uid in ("AB" if conflict else "A"))
+        file.write_text("BEGIN:VCALENDAR\n" + entries + "END:VCALENDAR\n")
+
+    write(1, -2)
+    home.monitors.run_monitor(mon, now_utc=now - timedelta(minutes=5))
+    assert home.get_being()["wake_requested_at"]
+    if flow == "paused":
+        home.set_paused(True)
+        assert not home.step_once()
+    if moved:
+        write(2, 6)
+    if flow == "paused":
+        home.set_paused(False)
+
+    def verify(w):
+        w.router.complete_with_failover = Mock(side_effect=sleep)
+        if flow == "pending":
+            result = w.wake_being("primary", "pending")
+            assert bool(result.get("skipped")) != moved
+        else:
+            assert len(w.step_once()) == int(moved)
+        assert w.router.complete_with_failover.call_count == int(moved)
+        if moved:
+            assert "Meeting A" in prompt(w) and (now+timedelta(minutes=6)).strftime("%H:%M") in prompt(w)
+        assert not w.step_once()
+        assert not w.monitors.unconsumed_signals("primary")
+
+    if flow == "restart":
+        with closing(World(Config.load(cfg.home))) as w:
+            verify(w)
+    else:
+        verify(home)
