@@ -127,8 +127,10 @@
       check_triage_disabled: "Email triage is off",
       check_disabled: "Inbox is not configured",
       check_configuration_changed: "This check was superseded",
-      triage_on: "Allow email alerts for",
-      triage_off: "Stop email alerts for",
+      triage_on: "Enable this email monitor for",
+      triage_off: "Disable this email monitor for",
+      triage_route: "Default recipient for email alerts",
+      triage_rule: "The oldest enabled monitor sets the recipient. Without one, alerts go to the primary resident.",
       trigger_briefing: "Morning Briefing Now",
       act_focus: "Active Focus Threads",
       act_approvals: "Pending Approvals",
@@ -276,8 +278,10 @@
       check_triage_disabled: "Аналіз пошти вимкнено",
       check_disabled: "Поштову скриньку не налаштовано",
       check_configuration_changed: "Результат перевірки вже застарів",
-      triage_on: "Дозволити поштові сповіщення для",
-      triage_off: "Припинити поштові сповіщення для",
+      triage_on: "Увімкнути цей поштовий монітор для",
+      triage_off: "Вимкнути цей поштовий монітор для",
+      triage_route: "Основний одержувач поштових сповіщень",
+      triage_rule: "Одержувача визначає найстаріший увімкнений монітор. Якщо таких немає, сповіщення отримує основний мешканець.",
       trigger_briefing: "Ранковий брифінг зараз",
       act_focus: "Активні нитки уваги (Focus Threads)",
       act_approvals: "Черга підтверджень",
@@ -1062,6 +1066,15 @@
     // 4. Monitors & Life Signals
     const monCard = el("div", { class: "card" }, el("h3", { text: t("act_monitors") }));
     const mons = act.monitors || [];
+    const mail = act.email_triage;
+    if (mail && (mail.enabled || mons.some(m => m.kind === "email_triage"))) {
+      const owner = act.beings?.find(b => b.id === mail.owner);
+      const recipient = owner ? owner.name + " (" + owner.id + ")" : mail.owner;
+      const route = !mail.enabled ? t("check_triage_disabled") : !mail.configured ? t("check_disabled")
+        : t("triage_route") + " · " + recipient;
+      monCard.appendChild(el("p", { class: "triage-route", text: route }));
+      monCard.appendChild(el("p", { class: "muted", text: t("triage_rule") }));
+    }
     if (!mons.length) {
       monCard.appendChild(el("p", { class: "muted", text: t("act_none") }));
     } else {

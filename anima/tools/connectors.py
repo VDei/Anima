@@ -757,7 +757,7 @@ class ConnectorManager:
             "calendar_ics_paths": len(self.config.calendar_ics_paths),
             "calendar_ics_urls": len(self.config.calendar_ics_urls),
             "calendar_cli_configured": bool(str(self.config.calendar_cli_cmd or "").strip()),
-            "email_configured": bool(self.config.email_maildir_path or self.config.email_imap_host),
+            "email_configured": self.config.inbox_configured(),
         }
 
     def _require_enabled(self) -> None:

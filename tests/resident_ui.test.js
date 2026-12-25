@@ -72,7 +72,8 @@ async function checkUI(page, base) {
         id: 10 - i, status: i === 9 ? "queued" : "running", goal: "Work " + (10 - i), steps: 0, max_steps: 3,
       }));
       const signal = { category: "meeting_prep", severity: "urgent", title: "Lunch" };
-      json = { being_id: id, background_tasks,
+      json = { being_id: id, background_tasks, beings: people,
+        email_triage: { enabled: true, configured: true, owner: triageEnabled ? "nora" : "primary" },
         recent_deliveries: [{ id: 33, status: "sending", result: "Please wait" }],
         life_signals: [signal, { ...signal, consumed_at: "today", episode_id: 2 },
           { ...signal, consumed_at: "today", episode_id: null }], monitors: id === "nora" ? [
@@ -172,11 +173,16 @@ async function checkUI(page, base) {
   const cancelled = page.waitForResponse(base + "/api/tasks/1/cancel");
   await pendingJob.locator("button").evaluate(button => button.click());
   await cancelled;
+  const recipient = page.locator("#panel-activity .triage-route");
+  check((await recipient.innerText()).includes("Mica (primary)"), "wrong default triage recipient");
   const toggled = page.waitForResponse(base + "/api/monitors/5/toggle");
   await page.evaluate(() => document.querySelector("[data-triage-id='5']").click());
   await toggled;
   await page.waitForFunction(() => document.querySelector("[data-triage-id='5']")?.dataset.enabled === "true");
   check(triageEnabled, "creator cannot reauthorize mail routing");
+  check((await recipient.innerText()).includes("Nora (nora)"), "stale mail routing");
+  check((await page.locator("[data-triage-id='5']").innerText()).includes("Disable this email monitor"),
+    "monitor action promises to stop all mail");
   for (const expected of ["Web access is off", "Partial calendar", "Inbox unavailable", "Read failed", "Checked"]) {
     await page.evaluate(() => document.querySelector("[data-check-id='5']").click());
     await page.waitForFunction(text => document.querySelector("#toast").textContent.includes(text), expected);

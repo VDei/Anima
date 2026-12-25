@@ -423,6 +423,13 @@ class Config:
             return self.federation_token.strip()
         return self._lookup_env_or_dotenv("FEDERATION_TOKEN")
 
+    def inbox_configured(self) -> bool:
+        """Check required settings without contacting either mailbox provider."""
+        return bool(str(self.email_maildir_path or "").strip() or (
+            str(self.email_imap_host or "").strip() and str(self.email_username or self.email_address or "").strip()
+            and self.get_email_password()
+        ))
+
     def get_email_password(self) -> str:
         return self._lookup_env_or_dotenv("ANIMA_EMAIL_PASSWORD") or self._lookup_env_or_dotenv("EMAIL_PASSWORD")
 

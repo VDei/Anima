@@ -468,6 +468,12 @@ CREATE TRIGGER IF NOT EXISTS approvals_no_delete BEFORE DELETE ON pending_approv
     SELECT RAISE(ABORT, 'Approval audit records cannot be deleted');
 END;
 
+-- Approval time is not completion order when SMTP transactions overlap.
+CREATE TABLE IF NOT EXISTS email_delivery_order (
+    position INTEGER PRIMARY KEY,
+    approval_id INTEGER NOT NULL UNIQUE REFERENCES pending_approvals(id)
+);
+
 CREATE TABLE IF NOT EXISTS pending_approval_notices (
     approval_id INTEGER PRIMARY KEY REFERENCES pending_approvals(id)
 );

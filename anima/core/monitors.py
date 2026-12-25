@@ -845,6 +845,12 @@ class MonitorEngine:
         track_change = cfg.get("track_change", False)
         urgent_on_down = cfg.get("urgent_on_down", True)
         urgent_on_change = cfg.get("urgent_on_change", False)
+        # Older monitors stored a 200 maintenance page as their baseline
+        # even when it failed must_contain. Discard only that ambiguous hash
+        # before any early return, including a second, different outage.
+        if (must_contain and prev_state.get("down") and prev_state.get("status") == expected
+                and not prev_state.get("validated_baseline")):
+            prev_state = dict(prev_state, content_hash="")
 
         t0 = time.monotonic()
         status = 0
@@ -905,14 +911,17 @@ class MonitorEngine:
         if inspection_error:
             return [], {"status": status, "latency_ms": ms, "down": False, "error": inspection_error[:200],
                         "content_hash": prev_state.get("content_hash", "")}
-        content_hash = prev_state.get("content_hash", "")
-        if status == expected and track_change:
-            content_hash = hashlib.sha256(body_text.encode("utf-8", errors="replace")).hexdigest()[:16]
         is_down = bool((status != expected) or err_msg or (must_contain and must_contain not in body_text))
+        # A maintenance page may return 200. Only validated content is a
+        # baseline for change detection after the site recovers.
+        content_hash = prev_state.get("content_hash", "")
+        if not is_down and track_change:
+            content_hash = hashlib.sha256(body_text.encode("utf-8", errors="replace")).hexdigest()[:16]
         new_state = {
             "status": status,
             "latency_ms": ms,
             "content_hash": content_hash,
+            "validated_baseline": bool(content_hash),
             "down": is_down,
             "error": err_msg[:200],
         }
@@ -1170,10 +1179,14 @@ class MonitorEngine:
                     promote={self._prep_key(ev, "urgent") for ev in selected.values()},
                 )
                 # Only a replacement at a previously queued time inherits
-                # its priority. New time slots belong to the configured monitor.
+                # its priority. For a move, re-evaluate the resident's own
+                # monitor windows before withdrawing the pending wake.
                 prep = {occurrence(json.loads(r["detail"])): r["severity"] for r in stale
                         if r["category"] == "meeting_prep"}
                 pairs = {pair(json.loads(r["detail"])) for r in stale if r["category"] == "calendar_conflict"}
+                if prep or pairs:
+                    self._refresh_calendar_moves(bid, now, stale, upcoming, conflicts, occurrence, pair,
+                                                 selected, selected_pairs)
                 for key in selected.keys() & prep.keys():
                     selected[key]["_retain_urgent"] = prep.pop(key) == "urgent"
                 pairs -= selected_pairs
@@ -1182,6 +1195,69 @@ class MonitorEngine:
                                for ev in upcoming if occurrence(ev) in prep]
                     overlaps = [dict(conf) for conf in conflicts if pair(conf) in pairs]
                     self._calendar_signals(bid, overlaps, refresh, -1, 0, lambda: True)
+
+    def _refresh_calendar_moves(
+        self, bid, now, stale, upcoming, conflicts, occurrence, pair, selected, selected_pairs,
+    ) -> None:
+        """A moved event can start before the next monitor tick."""
+        windows = []
+        for monitor in self.list_monitors(bid):
+            if monitor["kind"] == "calendar" and monitor["enabled"]:
+                try:
+                    hours, prep, urgent = _calendar_windows(monitor["config"], saved=True)
+                    windows.append((now + timedelta(hours=hours), prep, urgent, monitor["cooldown_minutes"]))
+                except (ValueError, OverflowError):
+                    continue
+        if not windows:
+            return
+
+        def moved(before, after):
+            if not before.get("uid") or before["uid"] != after.get("uid"):
+                return False
+            if before.get("recurrence_id") or after.get("recurrence_id"):
+                # Detached moves keep the original slot, including reversion
+                # from an exception to its original generated occurrence.
+                return (before.get("recurrence_id") or before["start"]) == (after.get("recurrence_id") or after["start"])
+            return True
+
+        def matches(old, new):
+            return occurrence(old) == occurrence(new) or moved(old, new)
+
+        def same_pair(before, after):
+            a, b = before["event_a"], before["event_b"]
+            x, y = after["event_a"], after["event_b"]
+            return (matches(a, x) and matches(b, y)) or (matches(a, y) and matches(b, x))
+
+        old = [json.loads(row["detail"]) for row in stale if row["category"] == "meeting_prep"]
+        old_pairs = [json.loads(row["detail"]) for row in stale if row["category"] == "calendar_conflict"]
+        unchanged_times = {occurrence(ev) for ev in old}
+        unchanged_pairs = {pair(conflict) for conflict in old_pairs}
+        for event in upcoming:
+            key = occurrence(event)
+            if key in unchanged_times or not any(moved(prev, event) for prev in old):
+                continue
+            start = datetime.fromisoformat(event["start"])
+            eligible = [(urgent, cooldown) for end, prep, urgent, cooldown in windows
+                        if start < end and prep > 0 and event["minutes_until"] <= prep]
+            if not eligible:
+                continue
+            urgent = max(threshold for threshold, _ in eligible)
+            if key in selected:
+                if urgent > 0 and event["minutes_until"] <= urgent:
+                    selected[key]["_retain_urgent"] = True
+                continue
+            cooldown = max(value for _, value in eligible)
+            self._calendar_signals(bid, [], [dict(event)], urgent or -1, cooldown, lambda: True)
+
+        for conflict in conflicts:
+            if pair(conflict) in unchanged_pairs or pair(conflict) in selected_pairs:
+                continue
+            if not any(same_pair(prev, conflict) for prev in old_pairs):
+                continue
+            start = max(datetime.fromisoformat(conflict[k]["start"]) for k in ("event_a", "event_b"))
+            eligible = [cooldown for end, _, _, cooldown in windows if start < end]
+            if eligible:
+                self._calendar_signals(bid, [dict(conflict)], [], -1, max(eligible), lambda: True)
 
     def apply_deferred_scans(self, being_id: str) -> None:
         """Reconcile first-turn reservations under the wake lock on failure or restart."""
@@ -1349,6 +1425,18 @@ class MonitorEngine:
             urgent = ev.pop("_retain_urgent", False) or int(ev["minutes_until"]) <= urgent_prep_mins
             sev = "urgent" if urgent else "normal"
             dkey = self._prep_key(ev, sev)
+            # A room, time or instruction change is a correction, even if a
+            # previous version has already reached the resident. Keep its
+            # history but retire its cooldown so reversions work as well.
+            for receipt in self.store.query(
+                "SELECT id, detail FROM life_signals WHERE being_id=? AND dedup_key IN (?, ?) "
+                "AND consumed_at IS NOT NULL AND episode_id IS NOT NULL",
+                (being_id, self._prep_key(ev, "urgent"), self._prep_key(ev, "normal")),
+            ):
+                old = json.loads(receipt["detail"])
+                if any(key in old and old[key] != ev.get(key) for key in ("end", "location", "attendees", "description")):
+                    with self.store.tx() as c:
+                        c.execute("UPDATE life_signals SET dedup_key='cal_history:' || id WHERE id=?", (receipt["id"],))
             if sev == "normal" and self.store.query_one(
                 "SELECT 1 FROM life_signals WHERE being_id=? AND dedup_key=? LIMIT 1",
                 (being_id, self._prep_key(ev, "urgent")),
@@ -1366,7 +1454,8 @@ class MonitorEngine:
                 title="Meeting preparation",
                 summary=wrap_untrusted_external(
                     "calendar",
-                    f"Event: {ev['title']}\nStarts at {_fmt_ev_time(ev['start'])}.{loc_str}{att_str}{desc_str}",
+                    f"Event: {ev['title']}\nStarts at {_fmt_ev_time(ev['start'])}. Ends at {_fmt_ev_time(ev['end'])}."
+                    f"{loc_str}{att_str}{desc_str}",
                 ),
                 detail=ev,
                 dedup_key=dkey,

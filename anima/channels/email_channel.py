@@ -93,6 +93,7 @@ def _extract_sender_addrs(msg: Any) -> tuple[str, bool]:
 def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
     msg = email.message_from_bytes(raw_bytes, policy=email.policy.default)
     msg_id = str(msg.get("Message-ID") or "").strip()
+    synthetic_id = not msg_id
     if not msg_id:
         msg_id = f"sha256:{hashlib.sha256(raw_bytes).hexdigest()[:24]}"
     subject = (_decode_header_str(msg.get("Subject")) or "(no subject)").replace("\r", " ").replace("\n", " ").strip()
@@ -184,6 +185,7 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
         omissions.append(f"{excess} attachment(s) exceeded the eight-attachment limit.")
     return {
         "message_id": msg_id,
+        "synthetic_id": synthetic_id,
         "subject": subject[:300] + ("… [truncated]" if len(subject) > 300 else ""),
         "from_raw": from_raw[:200],
         "sender_addr": sender_addr,
@@ -215,6 +217,7 @@ class EmailChannel:
     @property
     def enabled(self) -> bool:
         cfg = self.world.config
+        # A missing password must still produce a diagnostic on a requested poll.
         if not (cfg.email_channel_enabled or cfg.email_triage_enabled):
             return False
         return bool(cfg.email_maildir_path or (cfg.email_imap_host and (cfg.email_username or cfg.email_address)))
@@ -647,11 +650,27 @@ class EmailChannel:
             # should not trigger another wake.
             parts = [(a["filename"], a["mime_type"], hashlib.sha256(a["bytes"]).hexdigest())
                      for a in parsed["attachments"]]
-            identity = (source, msg_id, parsed["from_raw"], parsed["sender_addr"], parsed["single_sender"],
-                        parsed["to_raw"], parsed["date_raw"], parsed["subject"], parsed["body"],
-                        parsed["omissions"], parts)
-            seen_k = self._seen_key(repr(identity))
-            if self.world.store.kv_get(seen_k, False):
+            # Maildir importers can rewrite SMTP line endings. Use one
+            # canonical receipt across workers, and recognize both historical
+            # forms on upgrade. Attachment bytes remain significant.
+            body_lf = parsed["body"].replace("\r\n", "\n")
+            ids = [msg_id]
+            if parsed.get("synthetic_id"):
+                lf = raw.replace(b"\r\n", b"\n")
+                ids = ["sha256:" + hashlib.sha256(data).hexdigest()[:24]
+                       for data in (lf, lf.replace(b"\n", b"\r\n"))] + [msg_id]
+
+            def receipt(mid: str, text: str) -> str:
+                identity = (source, mid, parsed["from_raw"], parsed["sender_addr"], parsed["single_sender"],
+                            parsed["to_raw"], parsed["date_raw"], parsed["subject"], text,
+                            parsed["omissions"], parts)
+                return self._seen_key(repr(identity))
+
+            seen_k = receipt(ids[0], body_lf)
+            variants = {body_lf, parsed["body"], body_lf.replace("\n", "\r\n")}
+            legacy = (receipt(mid, text) for mid in set(ids) for text in variants
+                      if mid != ids[0] or text != body_lf)
+            if self.world.store.kv_get(seen_k, False) or any(self.world.store.kv_get(key, False) for key in legacy):
                 if fkey:
                     self.world.store.kv_set(fkey, True)
                 continue

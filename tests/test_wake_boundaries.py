@@ -7322,3 +7322,274 @@ def test_concurrent_readers_never_mistake_recovery_for_smtp(home, stage):
             assert seen
         assert all(status == "delivery_unknown" for status in seen)
         assert "[delivery_unknown]" in again.handle_creator_input(f"/approval {aid}", channel="telegram")["reply"]
+
+
+@pytest.mark.parametrize("stage", ["late", "timeout", "interrupt", "same_second"])
+def test_activity_orders_delivery_outcomes_by_completion(home, stage):
+    def make(i):
+        return home.approvals.create(being_id="primary", action_type="send_email", summary=f"Letter {i}",
+                                     payload={"to": "b@example.org", "subject": f"Hi {i}", "body": "Hi"})["id"]
+    first = make(0)
+    others = [make(i) for i in range(1, 17)]
+    snapshots = []
+    with closing(World(Config.load(home.config.home))) as again:
+        def finish_others():
+            again.email_channel.send_approved_email = Mock(return_value={"to": "b@example.org", "subject": "Ok"})
+            for aid in others:
+                assert again.approvals.decide(aid, approve=True)["ok"]
+            snapshots.append(again.activity_snapshot()["recent_deliveries"])
+
+        def send(**kwargs):
+            if stage != "same_second":
+                finish_others()
+            if stage == "timeout":
+                raise TimeoutError
+            if stage == "interrupt":
+                raise KeyboardInterrupt
+            return {"to": kwargs["to_addr"], "subject": kwargs["subject"]}
+
+        with patch.object(home.email_channel, "send_approved_email", side_effect=send), \
+                patch("anima.core.proactive.utc_now", return_value="2026-01-02T03:04:05+00:00"):
+            if stage == "same_second":
+                finish_others()
+            if stage == "interrupt":
+                with pytest.raises(KeyboardInterrupt):
+                    home.approvals.decide(first, approve=True)
+                again.approvals.deliver_pending_notices()
+            else:
+                home.approvals.decide(first, approve=True)
+        if stage != "same_second":
+            assert {a["id"] for a in snapshots[0] if a["status"] == "sending"} == {first}
+    with closing(World(Config.load(home.config.home))) as restarted:
+        deliveries = restarted.activity_snapshot()["recent_deliveries"]
+        assert [d["id"] for d in deliveries] == [first, *others[::-1][:14]]
+        assert deliveries[0]["status"] == ("delivery_unknown" if stage in ("interrupt", "timeout") else "executed")
+
+
+@pytest.mark.parametrize("second", ["primary", "companion", "none"])
+def test_activity_displays_effective_mail_route_independently_of_individual_monitors(home, second):
+    nora = companion(home)
+    mailbox(home, "shop@example.org", "Urgent payment overdue")
+    first = home.monitors.add_monitor(being_id=nora, kind="email_triage", name="A")
+    if second != "none":
+        home.monitors.add_monitor(being_id=nora if second == "companion" else "primary", kind="email_triage", name="B")
+    assert home.activity_snapshot(nora)["email_triage"]["owner"] == nora
+    home.monitors.toggle_monitor(first["id"], False)
+    owner = nora if second == "companion" else "primary"
+    for bid in ("primary", nora):
+        assert home.activity_snapshot(bid)["email_triage"] == {"enabled": True, "configured": True, "owner": owner}
+    assert home.email_channel.tick_due()["signals_created"] == 1
+    assert home.monitors.unconsumed_signals(owner)
+    home.config.email_triage_enabled = False
+    assert not home.activity_snapshot(nora)["email_triage"]["enabled"]
+
+
+@pytest.mark.parametrize("first", [True, False])
+@pytest.mark.parametrize("changed", [True, False])
+def test_http_maintenance_keeps_last_valid_page_as_the_comparison(home, first, changed):
+    import io
+    def response(data):
+        content = io.BytesIO(data)
+        content.status = 200
+        return content
+    valid = b"ready: $123"
+    bodies = ([valid] if first else []) + [b"maintenance", b"almost done", b"ready: $100" if changed else valid]
+    cfg = {"url": "http://127.0.0.1:1", "allow_private": True, "must_contain": "ready", "track_change": True,
+           "urgent_on_change": True, "urgent_on_down": False}
+    mon = home.monitors.add_monitor(kind="http", name="Price", config=cfg)
+    with patch("anima.core.monitors.urllib.request.build_opener",
+               return_value=Mock(open=Mock(side_effect=list(map(response, bodies))))):
+        before = home.monitors.run_monitor(mon)["state"]["content_hash"] if first else ""
+        for _ in range(2):
+            down = home.monitors.run_monitor(mon)
+            assert down["state"]["down"] and down["state"]["content_hash"] == before
+            assert not home.get_being()["wake_requested_at"]
+        with closing(World(Config.load(home.config.home))) as again:
+            recovery = again.monitors.run_monitor(mon)
+            assert not recovery["state"]["down"]
+            expected = first and changed
+            assert bool(recovery["signals"]) == expected
+            assert bool(again.get_being()["wake_requested_at"]) == expected
+
+
+@pytest.mark.parametrize("state", ["pending", "delivered", "withdrawn"])
+def test_cli_signal_history_agrees_with_activity(home, capsys, state):
+    add_calendar(home, ("invite", "Calendar hold", 15, 55))
+    if state == "delivered":
+        assert home.step_once()[0]["ok"]
+    if state == "withdrawn":
+        home.config.connectors_enabled = False
+        home.monitors.dismiss_disabled_prompts()
+    with patch.object(cli, "_world", return_value=home), patch.object(home, "close"):
+        assert cli.cmd_monitor(argparse.Namespace(being="primary", action="signals")) == 0
+    assert f"({state})" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("old_state", ["healthy", "maintenance", "offline"])
+@pytest.mark.parametrize("middle", ["direct", "timeout", "partial"])
+def test_http_upgrade_keeps_only_valid_legacy_baselines(home, old_state, middle):
+    import hashlib
+    import io
+    cfg = {"url": "http://127.0.0.1:1", "allow_private": True, "must_contain": "ready", "track_change": True,
+           "urgent_on_change": True, "urgent_on_down": False}
+    mon = home.monitors.add_monitor(kind="http", name="Price", config=cfg)
+    legacy = {"status": 503 if old_state == "offline" else 200, "down": old_state != "healthy",
+              "content_hash": hashlib.sha256(b"maintenance" if old_state == "maintenance" else b"ready $10").hexdigest()[:16]}
+    with home.store.tx() as c:
+        c.execute("UPDATE monitors SET last_state=? WHERE id=?", (json.dumps(legacy), mon["id"]))
+
+    def response(data):
+        content = io.BytesIO(data)
+        content.status = 200
+        return content
+
+    checks = [response(b"ready $11"), response(b"ready $12")]
+    if middle == "timeout":
+        checks.insert(0, TimeoutError("Timed out"))
+    if middle == "partial":
+        checks.insert(0, response(b"ready" + b"x" * 250_000))
+    with patch("anima.core.monitors.urllib.request.build_opener",
+               return_value=Mock(open=Mock(side_effect=checks))):
+        with closing(World(Config.load(home.config.home))) as again:
+            if middle != "direct":
+                again.monitors.run_monitor(mon)
+            restored = again.monitors.run_monitor(mon)
+            assert bool(restored["signals"]) == (old_state != "maintenance")
+            assert bool(again.get_being()["wake_requested_at"]) == (old_state != "maintenance")
+            assert again.monitors.run_monitor(mon)["signals"][0]["created"]
+
+
+@pytest.mark.parametrize("config", ["missing_password", "missing_user", "ready", "address", "maildir"])
+def test_activity_and_connector_inbox_configuration_agree_without_polling(home, config):
+    cfg = home.config
+    cfg.email_triage_enabled = True
+    cfg.email_imap_host = "imap.example.org"
+    if config in ("address", "missing_password"):
+        cfg.email_address = "owner@example.org"
+    if config == "ready":
+        cfg.email_username = "person"
+    if config == "maildir":
+        cfg.email_maildir_path = str(cfg.home)
+    expected = config in ("maildir", "ready", "address")
+    with patch.object(cfg, "get_email_password", return_value="" if config == "missing_password" else "dummy"), \
+            patch("anima.channels.email_channel.imaplib.IMAP4_SSL") as imap:
+        activity = home.activity_snapshot()
+        assert activity["email_triage"]["configured"] is expected
+        assert activity["connectors"]["email_configured"] is expected
+        if config == "missing_password":
+            assert "IMAP settings are incomplete" in " ".join(home.email_channel.poll_once()["warnings"])
+        imap.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", ["single", "exception", "was_exception", "series", "conflict"])
+@pytest.mark.parametrize("later", [10, 48, 95])
+@pytest.mark.parametrize("reader", ["wake", "tool"])
+def test_refresh_preserves_monitored_replacements_without_new_subscriptions(home, kind, later, reader):
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file = cfg.home / "events.ics"
+    cfg.calendar_ics_paths = [str(file)]
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    def event(uid, name, offset, extra=""):
+        return (f"BEGIN:VEVENT\nUID:{uid}\nSUMMARY:{name}\nDTSTART:{now+timedelta(minutes=offset):%Y%m%dT%H%M%SZ}\n"
+                f"DURATION:PT35M\n{extra}END:VEVENT\n")
+    def write(after):
+        start = later if after else 13
+        title = "Revised" if after else "Before"
+        extra = f"SEQUENCE:{2 if after else 1}\n"
+        if kind == "series":
+            extra += "RRULE:FREQ=DAILY;COUNT=3\n"
+        if kind == "exception" or (kind == "was_exception" and not after):
+            extra += f"RECURRENCE-ID:{now+timedelta(minutes=later if kind == 'was_exception' else 13):%Y%m%dT%H%M%SZ}\n"
+        raw = event("a", title, start, extra)
+        if kind == "conflict":
+            raw += event("b", "Keep", 12)
+        if after:
+            raw += event("outside", "Unrelated", 3)
+        file.write_text("BEGIN:VCALENDAR\n" + raw + "END:VCALENDAR\n")
+    write(False)
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda",
+                                    config={"meeting_prep_minutes": 0} if kind == "conflict" else {})
+    home.monitors.run_monitor(mon)
+    assert home.get_being()["wake_requested_at"]
+    write(True)
+    if reader == "tool":
+        home.connectors.fetch_calendar_events()
+        home.connectors.fetch_calendar_events()
+    result = home.step_once()
+    if later == 10:
+        assert len(result) == 1 and result[0]["ok"]
+        assert "Revised" in prompt(home) and "Before" not in prompt(home)
+        assert "Unrelated" not in prompt(home)
+        assert not home.step_once()
+    else:
+        assert not result and not home.get_being()["wake_requested_at"]
+        pending = home.monitors.unconsumed_signals("primary")
+        assert len(pending) == int(later == 48 and kind != "conflict")
+        if pending:
+            assert pending[0]["severity"] == "normal" and "Revised" in pending[0]["summary"]
+
+
+@pytest.mark.parametrize("field", ["LOCATION:Room B", "DESCRIPTION:Read the report", "ATTENDEE:mailto:b@example.org", "SEQUENCE:2"])
+def test_meeting_corrections_after_delivery_only_for_substantive_changes(home, field):
+    add_calendar(home, ("m", "Plan", 12, 45))
+    file = home.config.home / "test.ics"
+    original = file.read_text()
+    file.write_text(original.replace("END:VEVENT", "LOCATION:Room A\nEND:VEVENT"))
+    assert home.step_once()[0]["ok"]
+    assert "Room A" in prompt(home)
+    mid = home.monitors.list_monitors()[0]["id"]
+    revised = field if field.startswith("LOCATION") else "LOCATION:Room A\n" + field
+    file.write_text(original.replace("END:VEVENT", revised + "\nEND:VEVENT"))
+    for _ in range(2):
+        home.monitors.run_monitor_by_id(mid)
+    if field.startswith("SEQUENCE"):
+        assert not home.step_once()
+    else:
+        signal, = home.monitors.unconsumed_signals("primary")
+        assert field.split(":")[-1] in signal["summary"]
+        assert home.step_once()[0]["ok"]
+        home.monitors.run_monitor_by_id(mid)
+        assert not home.step_once()
+        file.write_text(original.replace("END:VEVENT", "LOCATION:Room A\nEND:VEVENT"))
+        home.monitors.run_monitor_by_id(mid)
+        assert home.step_once()[0]["ok"]
+
+
+@pytest.mark.parametrize("creator", [True, False])
+@pytest.mark.parametrize("with_id", [True, False])
+@pytest.mark.parametrize("direction", ["lf", "crlf", "legacy_crlf"])
+def test_mail_synchronization_keeps_one_receipt_across_line_endings(home, creator, with_id, direction):
+    from email import policy
+    from anima.channels.email_channel import _parse_mime_bytes
+    sender = "creator@example.org" if creator else "merchant@example.org"
+    mailbox(home, sender, "Payment due today")
+    folder = home.config.home / "inbox"
+    (folder / "test.eml").unlink()
+    for sub in ("new", "cur"):
+        (folder / sub).mkdir()
+    msg = EmailMessage()
+    msg["From"] = sender
+    msg["Subject"] = "Payment due today"
+    if with_id:
+        msg["Message-ID"] = "<stable@example.org>"
+    msg.set_content("Before lunch\nMeet at 1.")
+    before, after = (policy.default, policy.SMTP) if direction == "lf" else (policy.SMTP, policy.default)
+    initial = msg.as_bytes(policy=before)
+    metric = "creator_delivered" if creator else "signals_created"
+    if direction == "legacy_crlf":
+        data = _parse_mime_bytes(initial)
+        old = (home.email_channel.mailbox_key(), data["message_id"], data["from_raw"], data["sender_addr"],
+               data["single_sender"], data["to_raw"], data["date_raw"], data["subject"], data["body"],
+               data["omissions"], [])
+        home.store.kv_set(home.email_channel._seen_key(repr(old)), True)
+    else:
+        first = folder / "new/1"
+        first.write_bytes(initial)
+        assert home.email_channel.poll_once(defer_wake=True)[metric] == 1
+        first.unlink()
+    (folder / "cur/2").write_bytes(msg.as_bytes(policy=after))
+    assert home.email_channel.poll_once(defer_wake=True)[metric] == 0
+    msg.set_content("Before lunch\nMeet at 2.")
+    (folder / "new/3").write_bytes(msg.as_bytes(policy=before))
+    assert home.email_channel.poll_once(defer_wake=True)[metric] == 1

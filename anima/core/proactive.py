@@ -131,11 +131,13 @@ class ApprovalQueue:
         # An old request can be the latest decision, regardless of the size
         # of the pending queue. Keep active deliveries visible while it grows.
         rows = self.store.query(
-            "WITH mail AS (SELECT id, action_type, status, result, decided_at FROM pending_approvals "
+            "WITH mail AS (SELECT id, action_type, status, result, decided_at, position FROM pending_approvals "
+            "LEFT JOIN email_delivery_order ON approval_id=id "
             "WHERE being_id=? AND action_type='send_email' AND status IN ('executed','failed','delivery_unknown')) "
-            "SELECT * FROM mail WHERE id IN (SELECT id FROM mail ORDER BY decided_at DESC, id DESC LIMIT ?) "
-            "OR (result=? AND id IN (SELECT approval_id FROM pending_approval_notices)) "
-            "ORDER BY decided_at DESC, id DESC", (being_id, limit, _SMTP_CLAIM),
+            "SELECT id, action_type, status, result, decided_at FROM mail WHERE id IN "
+            "(SELECT id FROM mail WHERE result != ? ORDER BY position DESC, decided_at DESC, id DESC LIMIT ?) "
+            "OR result=? ORDER BY (result=?) DESC, position DESC, decided_at DESC, id DESC",
+            (being_id, _SMTP_CLAIM, limit, _SMTP_CLAIM, _SMTP_CLAIM),
         )
         for row in rows:
             self._delivery_state(row)
@@ -267,6 +269,7 @@ class ApprovalQueue:
                     "UPDATE pending_approvals SET status = ?, result = ? WHERE id = ?",
                     (final_status, result_text[:600], int(approval_id)),
                 )
+                c.execute("INSERT INTO email_delivery_order(approval_id) VALUES (?)", (approval_id,))
 
         self.store.log_event(
             "approval_decided",
@@ -327,6 +330,7 @@ class ApprovalQueue:
                 if status == "delivery_unknown" and item["result"] == _SMTP_CLAIM:
                     c.execute("UPDATE pending_approvals SET result=? WHERE id=?",
                               ("Delivery unconfirmed. Verify the sent mailbox before retrying.", approval_id))
+                    c.execute("INSERT OR IGNORE INTO email_delivery_order(approval_id) VALUES (?)", (approval_id,))
                 notify = status != "rejected"
                 action = item["action_type"]
                 decision = f"Action type: {action}\nStatus: {status}"

@@ -673,7 +673,9 @@ def cmd_monitor(args: argparse.Namespace) -> int:
                 print("No life signals yet.")
                 return 0
             for s in sigs:
-                state = "consumed" if s.get("consumed_at") else "pending"
+                state = "pending"
+                if s.get("consumed_at"):
+                    state = "delivered" if s.get("episode_id") else "withdrawn"
                 print(f"- #{s['id']} [{s['severity']}/{s['category']}] ({state}) {s['title']}: {s['summary'][:140]}")
             return 0
         if args.action == "tick":

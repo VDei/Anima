@@ -995,6 +995,8 @@ class World:
 
     def activity_snapshot(self, being_id: str = "primary") -> dict[str, Any]:
         """Live Activity View payload for Web UI & CLI."""
+        self.config.refresh()
+        connectors = self.connectors.status()
         being = self.get_being(being_id)
         bid = str(being["id"]) if being else ""
         beings = self.list_beings()
@@ -1032,12 +1034,17 @@ class World:
             "pending_approvals": self.approvals.list(being_id=bid, status="pending", limit=15) if bid else [],
             "recent_approvals": self.approvals.list(being_id=bid, limit=15) if bid else [],
             "recent_deliveries": self.approvals.recent_deliveries(bid) if bid else [],
+            "email_triage": {
+                "enabled": self.config.email_triage_enabled,
+                "configured": connectors["email_configured"],
+                "owner": self.monitors.triage_owner(),
+            },
             "monitors": self.monitors.list_monitors(bid) if bid else [],
             "life_signals": self.monitors.recent_signals(bid, limit=20) if bid else [],
             "skills": skills_list,
             "peers": self.federation.list_peers(),
             "habits": habits_snap,
-            "connectors": self.connectors.status(),
+            "connectors": connectors,
             "proactive_config": {
                 "life_partner_mode": bool(self.config.life_partner_mode),
                 "user_timezone": str(self.config.user_timezone or ""),
