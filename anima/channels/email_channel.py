@@ -36,6 +36,8 @@ from ..tools.documents import (
     find_pdf_visual_pages,
     render_pdf_pages,
     sanitize_filename,
+    same_download,
+    storage_basename,
     save_download,
     inspect_download,
     validate_static_image_bytes,
@@ -621,6 +623,26 @@ class EmailChannel:
             str(a).strip().lower() for a in (self.world.config.email_allowed_senders or [])
         }
 
+    def _matches_legacy_text(self, key: str, attachments: list[dict], indices: list[int]) -> bool:
+        """Older importers recorded only LF hashes for 7bit/8bit text.
+
+        Check actual creator files before treating a base64 reimport as
+        identical. Triage stored only a notice, so compare its receipt.
+        """
+        if not self.world.store.kv_get(key, False):
+            return False
+        uid = key.split(":", 1)[1][:12]
+        if self.world.store.query_one("SELECT 1 FROM life_signals WHERE dedup_key=? LIMIT 1", (f"email:{uid}",)):
+            return True
+        inbox = self.world.config.rooms_dir / "primary" / "inbox"
+        for index in indices:
+            attachment = attachments[index]
+            filename = sanitize_filename(attachment["filename"])
+            name = storage_basename(f"email_{uid}_{index}_{filename}")
+            if not same_download(inbox / name, attachment["bytes"]):
+                return False
+        return True
+
     def poll_once(self, *, being_id: str = "primary", wake_async: bool = True, defer_wake: bool = False) -> dict[str, Any]:
         """Poll inbox once: deliver creator-allowlisted forwards as messages, triage others into life_signals."""
         cfg = self.world.config
@@ -662,7 +684,8 @@ class EmailChannel:
             # comparisons. Preserve the file data and compare binary and
             # base64 payloads byte for byte.
             parts, originals, smtp_parts = [], [], []
-            for attachment in parsed["attachments"]:
+            old_text, reencoded = [], []
+            for index, attachment in enumerate(parsed["attachments"]):
                 data = attachment["bytes"]
                 lf_data = smtp_data = data
                 if attachment.get("transport_text"):
@@ -671,6 +694,11 @@ class EmailChannel:
                 digests = {blob: hashlib.sha256(blob).hexdigest() for blob in {data, lf_data, smtp_data}}
                 for group, blob in ((parts, lf_data), (originals, data), (smtp_parts, smtp_data)):
                     group.append((attachment["filename"], attachment["mime_type"], digests[blob]))
+                old_text.append(parts[-1])
+                if (not attachment.get("transport_text") and attachment["mime_type"].startswith("text/")
+                        and b"\r\n" in data):
+                    reencoded.append(index)
+                    old_text[-1] = (*parts[-1][:2], hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest())
             body_lf = parsed["body"].replace("\r\n", "\n")
             ids = [msg_id]
             if parsed.get("synthetic_id"):
@@ -701,7 +729,11 @@ class EmailChannel:
             file_variants = {canonical, tuple(originals), tuple(smtp_parts)}
             legacy = (receipt(mid, text, list(files)) for mid in set(ids) for text in variants
                       for files in file_variants if mid != ids[0] or text != body_lf or files != canonical)
-            if self.world.store.kv_get(seen_k, False) or any(self.world.store.kv_get(key, False) for key in legacy):
+            seen = self.world.store.kv_get(seen_k, False) or any(self.world.store.kv_get(k, False) for k in legacy)
+            if not seen and reencoded:
+                seen = any(self._matches_legacy_text(receipt(mid, body_lf, old_text), parsed["attachments"], reencoded)
+                           for mid in set(ids))
+            if seen:
                 with self.world.store.tx():
                     for key in keys:
                         if not self.world.store.kv_get(key, False):

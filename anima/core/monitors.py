@@ -128,15 +128,28 @@ def _same_explicit_date(before: dict, after: dict) -> bool:
 
     i, n = position(before)
     j, m = position(after)
-    if (n and n > len(first)) or (m and m > len(second)):
-        # The centres of two truncated windows do not have a common
-        # origin. For a uniform shift, use absolute positions instead.
-        if n == m:
-            return i == j
-        # With insertions or removals only pair local candidates that
-        # select one another, never the centres of unrelated windows.
-        return (min(left, key=lambda dt: abs(dt - new)) == old
-                and min(right, key=lambda dt: abs(dt - old)) == new)
+    # A distant insertion and removal must not steal a local edit just
+    # because the overall count is unchanged. Match nearby edits first.
+    group = {}
+    previous = None
+    for stamp in sorted(left + right):
+        if previous is None or stamp - previous > 12 * 3600:
+            anchor = stamp
+        group[stamp] = anchor
+        previous = stamp
+    paired = {group[t] for t in left} & {group[t] for t in right}
+    if group[old] in paired or group[new] in paired:
+        if group[old] != group[new]:
+            return False
+        groups = {group[old]}
+    else:
+        groups = set(group.values()) - paired
+    left = [t for t in left if group[t] in groups]
+    right = [t for t in right if group[t] in groups]
+    # Only use absolute ranks for a dense shift with no unchanged
+    # neighbours to anchor either end of the bounded windows.
+    if n == m and n and n > len(first) and len(left) == len(right) == len(first):
+        return i == j
     if len(left) == len(right):
         return (old, new) in zip(left, right)
     if len(left) > len(right):
@@ -161,7 +174,8 @@ def _same_config(left: Any, right: Any) -> bool:
 
 
 def _same_monitor(current: dict[str, Any], requested: dict[str, Any]) -> bool:
-    return (all(current[k] == requested[k] for k in ("being_id", "name", "kind", "enabled"))
+    fields = ("being_id", "name", "kind", "enabled", "interval_minutes", "cooldown_minutes")
+    return (all(current[k] == requested[k] for k in fields)
             and _same_config(current["config"], requested["config"]))
 
 

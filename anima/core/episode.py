@@ -989,20 +989,18 @@ def run_episode(
         with store.tx() as c:
             # A reduced step limit can prevent processing an already reserved
             # batch. Return only that unseen batch, never acknowledged inputs.
-            released = c.execute(
-                "UPDATE messages SET read_at=NULL, read_episode_id=NULL WHERE read_episode_id=?", (episode_id,),
-            )
-            if released.rowcount:
-                c.execute("UPDATE beings SET wake_requested_at=COALESCE(wake_requested_at, ?) WHERE id=?",
-                          (_follow_up_wake(c, being_id, ended), being_id))
+            c.execute("UPDATE messages SET read_at=NULL, read_episode_id=NULL WHERE read_episode_id=?", (episode_id,))
+            # A request can both arrive and be withdrawn during a live
+            # thought. Reconcile under the same lock as the sleep decision.
+            follow_up = _follow_up_wake(c, being_id, ended)
             c.execute(
                 "UPDATE episodes SET status = 'done', ended_at = ?, summary = ?, mood = ?, intention = ?, steps = ? WHERE id = ?",
                 (ended, summary, mood, intention, steps, episode_id),
             )
             c.execute("DELETE FROM kv WHERE key=?", (f"signal_retry:{being_id}",))
             c.execute(
-                "UPDATE beings SET status = 'sleeping', next_wake_at = ?, state = ? WHERE id = ?",
-                (next_wake, json.dumps(latest_state, ensure_ascii=False), being_id),
+                "UPDATE beings SET status = 'sleeping', next_wake_at = ?, wake_requested_at = ?, state = ? WHERE id = ?",
+                (next_wake, follow_up, json.dumps(latest_state, ensure_ascii=False), being_id),
             )
 
     except Exception as exc:

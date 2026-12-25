@@ -8268,3 +8268,134 @@ def test_uniform_rdate_moves_pair_once_even_when_neighbour_lists_are_bounded(cou
     assert len(old) == len(new) == count
     for i, original in enumerate(old):
         assert [j for j, candidate in enumerate(new) if MonitorEngine._same_occurrence(original, candidate)] == [i]
+
+
+@pytest.mark.parametrize("count", [0, 31, 32, 99])
+@pytest.mark.parametrize("mode", ["reorder", "insert", "remote"])
+def test_rdate_refresh_matches_local_moves_across_unrelated_distant_dates(home, count, mode):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file = cfg.home / "events.ics"
+    cfg.calendar_ics_paths = [str(file)]
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda", interval_minutes=60)
+    old, new = {
+        "reorder": ([6, 10], [10, 13]),
+        "insert": ([6, 16], [13, 23, 10080]),
+        "remote": ([-4320, 13], [8, 2880]),
+    }[mode]
+    for rev, items in enumerate([old, new], 1):
+        more = [(k + 10) * 1440 for k in range(count)]
+        dates = ",".join(f"{now+timedelta(minutes=i):%Y%m%dT%H%M%SZ}" for i in items + more)
+        file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Plan\n"
+                        f"DTSTART:{now-timedelta(days=8):%Y%m%dT%H%M%SZ}\nRDATE:{dates}\nSEQUENCE:{rev}\n"
+                        "DURATION:PT1M\nEND:VEVENT\nEND:VCALENDAR\n")
+        if rev == 1:
+            home.monitors.run_monitor(mon)
+        else:
+            home.connectors.fetch_calendar_events()
+    assert home.step_once()[0]["ok"]
+    first = prompt(home)
+    expected = [n for n in new if 0 < n <= 25]
+    assert first.count("Event: Plan") == len(expected)
+    assert all(f"Starts at {now+timedelta(minutes=i):%Y-%m-%d %H:%M}" in first for i in expected)
+    assert not home.step_once()
+
+
+@pytest.mark.parametrize("keep", ["nothing", "letter", "other"])
+def test_withdrawn_concurrent_request_does_not_override_resident_sleep(home, keep):
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file = cfg.home / "events.ics"
+    cfg.calendar_ics_paths = [str(file)]
+    cfg.save()
+    start = datetime.now(timezone.utc) + timedelta(minutes=6)
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda", interval_minutes=60)
+
+    def model(*args, **kwargs):
+        with closing(World(Config.load(cfg.home))) as w:
+            file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSUMMARY:Plan\n"
+                            f"DTSTART:{start:%Y%m%dT%H%M%SZ}\nDURATION:PT1M\nEND:VEVENT\nEND:VCALENDAR\n")
+            w.monitors.run_monitor(mon)
+            assert w.get_being()["wake_requested_at"]
+            file.write_text("BEGIN:VCALENDAR\nEND:VCALENDAR\n")
+            if keep == "other":
+                w.monitors.record_signal(being_id="primary", category="metric_alert", severity="urgent",
+                                         title="Actual event", summary="Owner message")
+            elif keep == "letter":
+                w.handle_creator_input("Important update", skip_wake=True)
+            w.connectors.fetch_calendar_events()
+        return sleep()
+
+    home.router.complete_with_failover.side_effect = model
+    assert home.handle_creator_input("Make a plan", wake_async=False)["ok"]
+    home.router.complete_with_failover.side_effect = sleep
+    assert datetime.fromisoformat(home.get_being()["next_wake_at"]) > start + timedelta(hours=10)
+    assert bool(home.get_being()["wake_requested_at"]) == (keep != "nothing")
+    assert len(home.step_once()) == int(keep != "nothing")
+    if keep != "nothing":
+        assert ("Important update" if keep == "letter" else "Actual event") in prompt(home)
+    assert not home.step_once()
+
+
+@pytest.mark.parametrize("old,new", [(1, 60), (60, 1)])
+@pytest.mark.parametrize("edit", ["cooldown_minutes", "interval_minutes"])
+def test_inflight_monitor_cannot_publish_across_timing_edit(home, old, new, edit):
+    from types import SimpleNamespace
+    engine = home.monitors
+
+    def save(minutes):
+        return engine.add_monitor(name="Storage", kind="system_metric", config={"disk_pct_warn": 10},
+                                  **{edit: minutes})
+
+    def during_check(_):
+        save(new)
+        return SimpleNamespace(total=100, used=99)
+
+    mon = save(old)
+    with patch("anima.core.monitors.shutil.disk_usage", side_effect=during_check):
+        outcome = engine.run_monitor(mon)
+    assert outcome["state"] == {"skipped": "configuration_changed"}
+    assert not engine.unconsumed_signals("primary")
+    latest, = engine.list_monitors()
+    assert latest["last_checked_at"] is None and latest[edit] == new
+    with patch("anima.core.monitors.shutil.disk_usage", return_value=SimpleNamespace(total=100, used=99)):
+        assert engine.tick_due()[0]["signals"][0]["created"]
+
+
+@pytest.mark.parametrize("creator", [False, True])
+@pytest.mark.parametrize("previous", ["7bit", "base64"])
+def test_legacy_transport_receipt_detects_reencoded_invite(home, creator, previous):
+    from email import policy
+    import hashlib
+    from anima.channels.email_channel import _parse_mime_bytes
+    sender = "creator@example.org" if creator else "merchant@example.org"
+    mailbox(home, sender, "Payment due today")
+    file = home.config.home / "inbox/test.eml"
+    metric = "creator_delivered" if creator else "signals_created"
+    crlf = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nSUMMARY:Meeting\r\nEND:VCALENDAR\r\n"
+
+    def message(data, encoding):
+        msg = EmailMessage()
+        msg["From"] = sender
+        msg["Subject"] = "Payment due today"
+        msg["Message-ID"] = "<import@example.org>"
+        msg.set_content("See invitation")
+        msg.add_attachment(data, maintype="text", subtype="calendar", filename="event.ics", cte=encoding)
+        file.write_bytes(msg.as_bytes(policy=policy.SMTP))
+    message(crlf if previous == "7bit" else crlf.replace(b"\r\n", b"\n"), previous)
+    assert home.email_channel.poll_once(defer_wake=True)[metric] == 1
+    # Leave only the LF receipt written by the old importer.
+    parsed = _parse_mime_bytes(file.read_bytes())
+    raw_parts = [("event.ics", "text/calendar", hashlib.sha256(crlf).hexdigest())]
+    key = (home.email_channel.mailbox_key(), parsed["message_id"], parsed["from_raw"], parsed["sender_addr"],
+           parsed["single_sender"], parsed["to_raw"], parsed["date_raw"], parsed["subject"], parsed["body"],
+           parsed["omissions"], raw_parts)
+    with home.store.tx() as c:
+        c.execute("DELETE FROM kv WHERE key=?", (home.email_channel._seen_key(repr(key)),))
+    message(crlf, "base64")
+    # Creator mail preserves exact base64 attachment bytes. Triage retains
+    # only a billing notice and has no saved attachment to distinguish.
+    assert home.email_channel.poll_once(defer_wake=True)[metric] == int(creator and previous == "base64")
+    message(crlf.replace(b"Meeting", b"Revised"), "base64")
+    assert home.email_channel.poll_once(defer_wake=True)[metric] == 1
