@@ -45,6 +45,7 @@ from ..tools.documents import (
     wrap_untrusted_document,
     same_download,
     save_download,
+    inspect_download,
 )
 from ..tools.web import redact_all_secrets
 
@@ -59,6 +60,10 @@ _ATTACHMENTS = {"photo": "photo", "voice": "voice message", "animation": "GIF", 
 MAX_INCOMING_AUDIO_BYTES = 20 * 1024 * 1024  # Telegram Bot API getFile download limit (20 MB)
 MAX_THUMB_BYTES = 1 * 1024 * 1024
 _STATIC_IMAGE_MIMES = frozenset({"image/jpeg", "image/jpg", "image/png", "image/webp"})
+
+
+class _CommandReplay(Exception):
+    """The command is already committed or belongs to an ambiguous legacy batch."""
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -314,9 +319,13 @@ class TelegramBridge:
     def _advance_offset(self, next_offset: int) -> None:
         if next_offset <= 0:
             return
-        cur = int(self.world.store.kv_get("telegram_offset", 0) or 0)
-        if next_offset > cur:
-            self.world.store.kv_set("telegram_offset", next_offset)
+        with self.world.store.tx():
+            scope = self._destination.get()
+            if scope and self.world.store.kv_get("telegram_offset_bot", scope.partition(":")[0]) != scope.partition(":")[0]:
+                raise _PairingChanged("Telegram bot changed during delivery")
+            cur = int(self.world.store.kv_get("telegram_offset", 0) or 0)
+            if next_offset > cur:
+                self.world.store.kv_set("telegram_offset", next_offset)
 
     def _claim_or_check_chat(self, msg: dict[str, Any]) -> tuple[bool, bool, str]:
         """Atomically verify owner chat_id or auto-pair first private chat without race conditions.
@@ -864,10 +873,12 @@ class TelegramBridge:
         if self.world.config.get_telegram_token().rpartition(":")[0] != bot:
             return 0  # The old bot still owns this unacknowledged batch.
         updates = data.get("result") or []
-        if updates and int(updates[-1]["update_id"]) < offset - 10:  # Telegram has ignored it, see _update_offset
-            self.world.store.kv_set("telegram_offset", 0)
         handled = 0
         if not updates:
+            legacy_key = f"telegram_legacy_cutoff:{bot}"
+            if self.world.store.kv_get(legacy_key):
+                with self.world.store.tx() as c:
+                    c.execute("DELETE FROM kv WHERE key=?", (legacy_key,))
             return handled
         # A stale offset alone cannot distinguish a clock change from a
         # restarted Telegram counter. Match the actual unacknowledged
@@ -879,6 +890,12 @@ class TelegramBridge:
         with self.world.store.tx() as c:
             if self.world.store.kv_get("telegram_offset_bot") != bot:
                 return 0
+            if int(updates[-1]["update_id"]) < offset - 10:
+                prior = self.world.store.kv_get(batch_key, {})
+                if (self.world.store.kv_get("telegram_offset") != offset
+                        or all(prior.get(k) == v for k, v in fingerprints.items())):
+                    return 0  # late response from a batch already handled
+                self.world.store.kv_set("telegram_offset", 0)
             if done:
                 prior = self.world.store.kv_get(batch_key, {})
                 earlier = [key for key in fingerprints if int(key) < done]
@@ -887,6 +904,16 @@ class TelegramBridge:
                     updates = [u for u in updates if int(u["update_id"]) >= done]
                 # Never match a retry of the new batch against the old counter.
                 c.execute("DELETE FROM kv WHERE key=?", (f"telegram_offset:{bot}",))
+            # A pre-upgrade cursor has no bot ID. Inspect the letters, but
+            # never replay a potentially committed command. Pin the exact
+            # candidates so a genuinely fresh request can follow immediately.
+            legacy_key = f"telegram_legacy_cutoff:{bot}"
+            cutoff = self.world.store.kv_get(legacy_key, 0)
+            if cutoff:
+                self.world.store.kv_set(f"telegram_legacy_batch:{bot}", {
+                    k: v for k, v in fingerprints.items() if int(k) < cutoff
+                })
+                c.execute("DELETE FROM kv WHERE key=?", (legacy_key,))
             self.world.store.kv_set(batch_key, fingerprints)
         for upd in updates:
             uid = int(upd.get("update_id") or 0)
@@ -927,6 +954,9 @@ class TelegramBridge:
                 old = c.execute("SELECT MAX(id) AS last FROM messages WHERE telegram_update_id IS NOT NULL").fetchone()
                 if old["last"] is not None:
                     store.kv_set("telegram_unscoped_through", old["last"])
+                legacy = int(store.kv_get("telegram_offset", 0) or 0)
+                if legacy:
+                    store.kv_set(f"telegram_legacy_cutoff:{bot}", legacy)
                 c.execute("DELETE FROM kv WHERE key IN ('telegram_offset', 'telegram_failed_update')")
                 store.kv_set("telegram_offset_bot", bot)
                 known = bot
@@ -1119,6 +1149,7 @@ class TelegramBridge:
             digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
             receipt = f"tg_{uid}_{digest[:24]}"
             channel = "telegram"
+            pending: dict[Path, bytes] = {}
             attachments: list[dict[str, Any]] = []
             if voice_obj and not text:
                 channel = "telegram_voice"
@@ -1153,7 +1184,7 @@ class TelegramBridge:
                             self._advance_offset(uid + 1)
                             continue
                         media_dir = self.world.config.home / "media"
-                        out_path = save_download(media_dir, f"{receipt}{canon_ext}", raw_img)
+                        out_path = save_download(media_dir, f"{receipt}{canon_ext}", raw_img, pending=pending)
                         attachments.append({"kind": "image", "mime_type": canon_mime, "path": str(out_path), "filename": out_path.name})
                         if not text:
                             text = "[Image attached]"
@@ -1176,7 +1207,7 @@ class TelegramBridge:
                     img_ok, canon_mime, canon_ext, _ = validate_static_image_bytes(raw_thumb, max_bytes=MAX_THUMB_BYTES)
                     if img_ok:
                         media_dir = self.world.config.home / "media"
-                        out_path = save_download(media_dir, f"{receipt}_gif_preview{canon_ext}", raw_thumb)
+                        out_path = save_download(media_dir, f"{receipt}_gif_preview{canon_ext}", raw_thumb, pending=pending)
                         attachments.append({"kind": "image", "mime_type": canon_mime, "path": str(out_path), "filename": out_path.name})
                         note = "[GIF/Animation attached — showing static Telegram preview frame only; raw animation was not decoded locally for security]"
                     else:
@@ -1194,7 +1225,7 @@ class TelegramBridge:
                             self._advance_offset(uid + 1)
                             continue
                         media_dir = self.world.config.home / "media"
-                        out_path = save_download(media_dir, f"{receipt}{canon_ext}", raw_img)
+                        out_path = save_download(media_dir, f"{receipt}{canon_ext}", raw_img, pending=pending)
                         attachments.append({"kind": "image", "mime_type": canon_mime, "path": str(out_path), "filename": out_path.name})
                         if not text:
                             text = "[Image attached]"
@@ -1239,16 +1270,23 @@ class TelegramBridge:
                         continue
                     media_name = storage_basename(f"{receipt}_{safe_name}")
                     retry = same_download(media_dir / media_name, raw_doc)
-                    media_path = save_download(media_dir, media_name, raw_doc)
+                    media_path = save_download(media_dir, media_name, raw_doc, pending=pending)
 
                     # Copy into the target being's personal room/inbox so she can inspect it via room_file
                     room = BeingRoom(self.world.config.rooms_dir, being_id)
                     inbox_dir = room.root / "inbox"
-                    inbox_dir.mkdir(parents=True, exist_ok=True)
-                    room_name = save_download(inbox_dir, safe_name, raw_doc, receipt=receipt, retry=retry).name
+                    room_name = save_download(
+                        inbox_dir, safe_name, raw_doc, receipt=receipt, retry=retry, pending=pending,
+                    ).name
                     rel_room_path = f"inbox/{room_name}"
 
-                    extracted = extract_document_text(media_path, mime_type=mime)
+                    with inspect_download(media_path, raw_doc) as source:
+                        extracted = extract_document_text(source, mime_type=mime)
+                        rendered_pages = []
+                        if extracted.get("kind") == "pdf" or media_path.suffix.lower() == ".pdf":
+                            vis_info = find_pdf_visual_pages(source, max_pages=4)
+                            sel_pages = vis_info.get("selected_pages") or []
+                            rendered_pages = render_pdf_pages(source, sel_pages) if sel_pages else []
                     extracted_text = str(extracted.get("text") or "")
                     extracted_rel = ""
                     doc_lines = [
@@ -1266,11 +1304,13 @@ class TelegramBridge:
                             txt_name = save_download(
                                 inbox_dir, f"{Path(safe_name).stem}.extracted.txt",
                                 extracted_text.encode("utf-8")[:BeingRoom.MAX_FILE_BYTES], receipt=receipt, retry=retry,
+                                pending=pending,
                             ).name
                             extracted_rel = f"inbox/{txt_name}"
+                            saved = "partial extraction" if extracted.get("truncated") else "full text"
                             doc_lines.append(
-                                f"Extracted preview ({len(extracted_text):,} chars total{pages_info}; "
-                                f"full text saved at `{extracted_rel}` — use `room_file(action='read', path='{extracted_rel}')` "
+                                f"Extracted preview ({len(extracted_text):,} chars extracted{pages_info}; "
+                                f"{saved} saved at `{extracted_rel}` — use `room_file(action='read', path='{extracted_rel}')` "
                                 f"or `room_file(action='read', path='{rel_room_path}')` to read more):\n"
                                 f"{wrap_untrusted_document(safe_name, extracted_text[:2200] + chr(10) + '...[preview truncated]')}"
                             )
@@ -1290,14 +1330,11 @@ class TelegramBridge:
 
                     # For PDFs, also attach visual page previews (prioritizing pages with images/diagrams/scans)
                     if extracted.get("kind") == "pdf" or media_path.suffix.lower() == ".pdf":
-                        vis_info = find_pdf_visual_pages(media_path, max_pages=4)
-                        sel_pages = vis_info.get("selected_pages") or []
-                        rendered_pages = render_pdf_pages(media_path, sel_pages) if sel_pages else []
                         if rendered_pages:
                             shown_nums: list[str] = []
                             for rpage in rendered_pages[:4]:
                                 pno = int(rpage["page"])
-                                img_out = save_download(media_dir, f"{receipt}_pdf_p{pno}{rpage['ext']}", rpage["bytes"])
+                                img_out = save_download(media_dir, f"{receipt}_pdf_p{pno}{rpage['ext']}", rpage["bytes"], pending=pending)
                                 attachments.append({
                                     "kind": "image",
                                     "mime_type": rpage["mime_type"],
@@ -1336,20 +1373,43 @@ class TelegramBridge:
                 else:
                     reply_context = "(original message has no text or caption)"
 
-            self._current_token()
-            res = self.world.handle_creator_input(
-                text,
-                reply_context=reply_context,
-                being_id=being_id,
-                channel=channel,
-                wake_async=True,
-                attachments=attachments or None,
-                telegram_update_id=uid,
-                telegram_context=telegram_context,
-                delivery_current=self._delivery_current,
-                advance_telegram_offset=uid + 1,
-            )
-            if res.get("command") or not res.get("ok"):
+            bot = self._current_token().rpartition(":")[0]
+
+            def claim_command() -> str:
+                if store.kv_get("telegram_offset_bot", bot) != bot:
+                    raise _PairingChanged("Telegram bot changed during command")
+                if (int(store.kv_get("telegram_offset", 0) or 0) > uid
+                        or self.world.config.telegram_voice_receipt == route_id):
+                    raise _CommandReplay()
+                old = store.kv_get(f"telegram_legacy_batch:{bot}", {}).get(str(uid))
+                if old and old == hashlib.sha256(
+                    json.dumps(original or upd, sort_keys=True, separators=(",", ":")).encode()
+                ).hexdigest():
+                    raise _CommandReplay("This command may have run before the upgrade. Please send it again if needed.")
+                self._advance_offset(uid + 1)
+                return route_id
+
+            try:
+                res = self.world.handle_creator_input(
+                    text,
+                    reply_context=reply_context,
+                    being_id=being_id,
+                    channel=channel,
+                    wake_async=True,
+                    attachments=attachments or None,
+                    telegram_update_id=uid,
+                    telegram_context=telegram_context,
+                    claim_telegram_command=claim_command,
+                    pending_downloads=pending,
+                    delivery_current=self._delivery_current,
+                    advance_telegram_offset=uid + 1,
+                )
+            except _CommandReplay as replay:
+                self._advance_offset(uid + 1)
+                if str(replay):
+                    self._send_notice(chat_id, str(replay))
+                continue
+            if (res.get("command") or not res.get("ok")) and int(store.kv_get("telegram_offset", 0) or 0) <= uid:
                 self._advance_offset(uid + 1)
             if res.get("reply"):
                 self._send_notice(chat_id, res["reply"])

@@ -302,6 +302,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             {
                 "action": {"type": "string", "enum": ["list", "read", "write", "view_page"], "description": "Action to perform."},
                 "path": {"type": "string", "description": "Relative file path inside your room (for read/write/view_page)."},
+                "offset": {"type": "integer", "description": "Byte offset returned by the previous large inbox text read."},
                 "content": {"type": "string", "description": "File content (for write)."},
                 "mode": {"type": "string", "enum": ["replace", "append"], "description": "Write mode (default replace)."},
                 "page": {"type": "integer", "description": "1-based PDF page number to view visually (for view_page, default 1)."},
@@ -980,7 +981,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     return "Your workspace room is currently empty."
                 return "\n".join(f"- {f['path']} ({f['size']} bytes)" for f in files)
             if action == "read":
-                return room.read_file(str(args.get("path") or ""))
+                return room.read_file(str(args.get("path") or ""), offset=args.get("offset", 0))
             if action == "write":
                 path = str(args.get("path") or "")
                 key = os.path.normpath(path.strip().lstrip("/"))

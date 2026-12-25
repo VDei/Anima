@@ -6,7 +6,7 @@ import json
 import smtplib
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from ..store import Store, parse_row_id, utc_now
 
@@ -155,6 +155,7 @@ class ApprovalQueue:
         approve: bool,
         decided_by: str = "creator",
         note: str = "",
+        check_command: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Atomically approve or reject a pending request (prevents double-execution)."""
         if parse_row_id(approval_id) is None:
@@ -163,14 +164,19 @@ class ApprovalQueue:
         if not lock.acquire():
             return {"ok": False, "error": f"Approval #{approval_id} is already being decided."}
         try:
-            return self._decide_locked(approval_id, approve, decided_by, note)
+            return self._decide_locked(approval_id, approve, decided_by, note, check_command)
         finally:
             lock.release()
 
-    def _decide_locked(self, approval_id: int, approve: bool, decided_by: str, note: str) -> dict[str, Any]:
+    def _decide_locked(
+        self, approval_id: int, approve: bool, decided_by: str, note: str,
+        check_command: Callable[[], None] | None,
+    ) -> dict[str, Any]:
         now = utc_now()
         target_status = "approved" if approve else "rejected"
         with self.store.tx() as c:
+            if check_command:
+                check_command()
             cur = c.execute(
                 "UPDATE pending_approvals SET status = ?, decided_at = ?, decided_by = ? "
                 "WHERE id = ? AND status = 'pending'",
@@ -344,6 +350,7 @@ class ProactiveLifeEngine:
         wake_now: bool = True,
         manual: bool = False,
         schedule: list[str] | None = None,
+        check_command: Callable[[], None] | None = None,
         _attempt: int = 0,
     ) -> dict[str, Any]:
         """Compile a grounded morning briefing bundle (calendar, conflicts, diary threads) and queue a wake."""
@@ -398,10 +405,18 @@ class ProactiveLifeEngine:
         bundle = "\n\n".join(sections)
         if len(bundle) > 1900:
             bundle = bundle[:1880].rstrip() + "\n… (truncated)"
+
+        def still_current() -> bool:
+            if not self.world.connectors.calendar_read_current(stamp):
+                return False
+            if check_command:
+                check_command()
+            return True
+
         sig = self.world.monitors.record_signal(
             being_id=bid,
             category="briefing",
-            still_current=lambda: self.world.connectors.calendar_read_current(stamp),
+            still_current=still_current,
             severity="urgent" if wake_now else "normal",
             title=f"Morning Briefing ({today_str})",
             summary=bundle,
@@ -419,7 +434,7 @@ class ProactiveLifeEngine:
         )
         if sig.get("skipped") == "configuration_changed" and _attempt < 2:
             return self.trigger_briefing(bid, now_local=now_l, wake_now=wake_now, manual=manual,
-                                         schedule=schedule, _attempt=_attempt + 1)
+                                         schedule=schedule, check_command=check_command, _attempt=_attempt + 1)
         return {"ok": True, "being_id": bid, "day": today_str, "signal": sig, "calendar_events": cal_events_count, "calendar_conflicts": cal_conflicts_count}
 
     def tick_due(self, *, now_local: datetime | None = None) -> dict[str, Any]:

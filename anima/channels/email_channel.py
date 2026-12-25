@@ -35,6 +35,7 @@ from ..tools.documents import (
     render_pdf_pages,
     sanitize_filename,
     save_download,
+    inspect_download,
     validate_static_image_bytes,
     wrap_untrusted_document,
 )
@@ -462,7 +463,9 @@ class EmailChannel:
             })
         return out
 
-    def _creator_body(self, recipient: str, uid_hash: str, body: str, files: list[dict[str, Any]]) -> str:
+    def _creator_body(
+        self, recipient: str, uid_hash: str, body: str, files: list[dict[str, Any]], pending: dict[Path, bytes],
+    ) -> str:
         """Show both ends of a long letter and keep a readable copy in the recipient's room."""
         if len(body) <= 8000:
             return body
@@ -473,7 +476,7 @@ class EmailChannel:
         paths = []
         for index, start in enumerate(range(0, len(body), chunk), 1):
             data = body[start:start + chunk].encode("utf-8")
-            dest = save_download(inbox, f"email_{uid_hash}_body_{index:03d}.txt", data)
+            dest = save_download(inbox, f"email_{uid_hash}_body_{index:03d}.txt", data, pending=pending)
             paths.append(f"inbox/{dest.name}")
             files.append({"kind": "document", "mime_type": "text/plain", "path": str(dest),
                           "room_path": paths[-1], "filename": dest.name, "size_bytes": len(data)})
@@ -485,6 +488,7 @@ class EmailChannel:
         being_id: str,
         uid_hash: str,
         raw_attachments: list[dict[str, Any]],
+        pending: dict[Path, bytes],
     ) -> tuple[list[dict[str, Any]], list[str]]:
         saved_atts: list[dict[str, Any]] = []
         doc_notes: list[str] = []
@@ -506,7 +510,7 @@ class EmailChannel:
                 if not ok_img:
                     doc_notes.append(f"[Email image '{fname}' rejected by security policy: {reason}]")
                     continue
-                out_path = save_download(media_dir, f"email_{uid_hash}_{idx}{canon_ext}", raw_bytes)
+                out_path = save_download(media_dir, f"email_{uid_hash}_{idx}{canon_ext}", raw_bytes, pending=pending)
                 saved_atts.append({
                     "kind": "image",
                     "mime_type": canon_mime,
@@ -516,8 +520,14 @@ class EmailChannel:
                 continue
 
             # Safe document ingestion into room/inbox/
-            doc_path = save_download(inbox_dir, f"email_{uid_hash}_{idx}_{fname}", raw_bytes)
-            extracted = extract_document_text(doc_path, mime_type=mime)
+            doc_path = save_download(inbox_dir, f"email_{uid_hash}_{idx}_{fname}", raw_bytes, pending=pending)
+            with inspect_download(doc_path, raw_bytes) as source:
+                extracted = extract_document_text(source, mime_type=mime)
+                rendered = []
+                if extracted.get("kind") == "pdf" or doc_path.suffix.lower() == ".pdf":
+                    vis = find_pdf_visual_pages(source, max_pages=4)
+                    sel = vis.get("selected_pages") or []
+                    rendered = render_pdf_pages(source, sel) if sel else []
             saved_atts.append({
                 "kind": "document",
                 "mime_type": mime,
@@ -535,13 +545,10 @@ class EmailChannel:
             else:
                 doc_notes.append(f"Email attachment `{fname}` saved to `room/inbox/{doc_path.name}` ({len(raw_bytes)} bytes).")
 
-            if extracted.get("kind") == "pdf" or doc_path.suffix.lower() == ".pdf":
-                vis = find_pdf_visual_pages(doc_path, max_pages=4)
-                sel = vis.get("selected_pages") or []
-                rendered = render_pdf_pages(doc_path, sel) if sel else []
+            if rendered:
                 for rp in rendered:
                     pno = int(rp["page"])
-                    img_out = save_download(media_dir, f"email_{uid_hash}_{idx}_p{pno}{rp['ext']}", rp["bytes"])
+                    img_out = save_download(media_dir, f"email_{uid_hash}_{idx}_p{pno}{rp['ext']}", rp["bytes"], pending=pending)
                     saved_atts.append({
                         "kind": "image",
                         "mime_type": rp["mime_type"],
@@ -597,13 +604,22 @@ class EmailChannel:
                     self.world.store.kv_set(fkey, True)
                 continue
             msg_id = parsed["message_id"]
-            seen_k = self._seen_key(msg_id)
+            # Message-ID may be reused by an importer or unrelated sender.
+            # Compare the decoded message, not mutable transport headers or
+            # random MIME boundaries. Moving the same mail from new/ to cur/
+            # should not trigger another wake.
+            parts = [(a["filename"], a["mime_type"], hashlib.sha256(a["bytes"]).hexdigest())
+                     for a in parsed["attachments"]]
+            identity = (source, msg_id, parsed["from_raw"], parsed["sender_addr"], parsed["single_sender"],
+                        parsed["to_raw"], parsed["date_raw"], parsed["subject"], parsed["body"],
+                        parsed["omissions"], parts)
+            seen_k = self._seen_key(repr(identity))
             if self.world.store.kv_get(seen_k, False):
                 if fkey:
                     self.world.store.kv_set(fkey, True)
                 continue
 
-            uid_hash = hashlib.sha256(msg_id.encode("utf-8", errors="replace")).hexdigest()[:12]
+            uid_hash = seen_k.split(":", 1)[1][:12]
             sender_addr = parsed["sender_addr"]
             # Mailbox I/O may outlive edits made by the UI or another process.
             # Classify each entry using the settings current at delivery.
@@ -613,8 +629,9 @@ class EmailChannel:
                 # There is one shared creator inbox. A monitor's owner only
                 # selects the recipient of non-creator triage signals.
                 recipient = "primary"
-                saved_atts, doc_notes = self._ingest_attachments(recipient, uid_hash, parsed["attachments"])
-                body = self._creator_body(recipient, uid_hash, parsed["body"], saved_atts)
+                pending: dict[Path, bytes] = {}
+                saved_atts, doc_notes = self._ingest_attachments(recipient, uid_hash, parsed["attachments"], pending)
+                body = self._creator_body(recipient, uid_hash, parsed["body"], saved_atts, pending)
                 if not still_current() or not cfg.email_channel_enabled or not self.is_creator_address(sender_addr):
                     raise RuntimeError("Mailbox settings changed during attachment processing. Retry on next poll.")
                 header_line = f"[Email from {parsed['from_raw']}] Subject: {parsed['subject']}"
@@ -631,6 +648,7 @@ class EmailChannel:
                     being_id=recipient,
                     channel="email",
                     attachments=saved_atts,
+                    pending_downloads=pending,
                     wake_async=wake_async,
                     skip_wake=defer_wake,
                     email_seen_keys=(seen_k, fkey) if fkey else (seen_k,),

@@ -13,6 +13,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import html
+import json
 import mimetypes
 import os
 import re
@@ -20,9 +21,11 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -188,21 +191,100 @@ def storage_basename(name: str) -> str:
     return f"{stem}_{hashlib.sha256(raw).hexdigest()[:16]}{suffix}"
 
 
-def _publish_download(path: Path, data: bytes) -> None:
+def _record_download(stage: Path, target: Path, info: os.stat_result, data: bytes) -> None:
+    relative = target.absolute().relative_to(stage.parent.absolute())
+    record = (str(relative), info.st_dev, info.st_ino, len(data), hashlib.sha256(data).hexdigest())
+    with (stage / "published.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record) + "\n")
+
+
+def _publish_download(path: Path, data: bytes, *, stage: Path | None = None) -> None:
     """Publish a complete file exclusively, even when two mail pollers race."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".delivery-")
+    fd, tmp = tempfile.mkstemp(dir=stage or path.parent, prefix=".delivery-")
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
+        if stage:
+            _record_download(stage, path, os.stat(tmp), data)
         try:
             os.link(tmp, path)
         except OSError as exc:
-            if exc.errno not in (errno.ENOTSUP, errno.EPERM, errno.ENOSYS):
+            if exc.errno not in (errno.ENOTSUP, errno.EPERM, errno.ENOSYS, errno.EXDEV):
                 raise
-            write_private_bytes(path, data, exclusive=True)
+            with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
+                info = os.fstat(stream.fileno())
+                try:
+                    if stage:
+                        _record_download(stage, path, info, data)
+                    stream.write(data)
+                    stream.flush()
+                except BaseException:
+                    if os.path.samestat(info, path.lstat()):
+                        path.unlink()
+                    raise
     finally:
         Path(tmp).unlink(missing_ok=True)
+
+
+def recover_downloads(store: Any, home: Path) -> None:
+    """Under the SQLite writer lock, undo only this failed delivery's unedited files."""
+    with store.tx():
+        committed = store.kv_get("last_download_commit")
+        for stage in home.glob(".anima-incoming-*"):
+            if (not re.fullmatch(r"[.]anima-incoming-[a-f0-9]{32}", stage.name)
+                    or stage.is_symlink() or not stage.is_dir()):
+                continue
+            journal = stage / "published.jsonl"
+            if stage.name != committed and journal.is_file():
+                for line in journal.read_text(encoding="utf-8").splitlines():
+                    try:
+                        relative, dev, ino, size, digest = json.loads(line)
+                    except (ValueError, TypeError):
+                        # A torn final record precedes its link.
+                        break
+                    path = home / relative
+                    parts = Path(relative).parts
+                    if not ((len(parts) == 2 and parts[0] == "media") or
+                            (len(parts) == 4 and parts[0] == "rooms" and parts[2] == "inbox")):
+                        continue
+                    if ".." in parts or path.parent.resolve() != home.resolve().joinpath(*parts[:-1]):
+                        continue
+                    try:
+                        info = path.lstat()
+                        if (stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino, info.st_size) == (dev, ino, size)
+                                and hashlib.sha256(path.read_bytes()).hexdigest() == digest
+                                and os.path.samestat(path.lstat(), info)):
+                            path.unlink()
+                    except FileNotFoundError:
+                        pass
+            # Never recursively remove a user directory, even if it happens
+            # to share the private staging prefix.
+            journal.unlink(missing_ok=True)
+            for tmp in stage.glob(".delivery-*"):
+                if tmp.is_file():
+                    tmp.unlink(missing_ok=True)
+            try:
+                stage.rmdir()
+            except OSError as exc:
+                if exc.errno != errno.ENOTEMPTY:
+                    raise
+
+
+@contextmanager
+def delivery_transaction(store: Any, home: Path, pending: dict[Path, bytes] | None):
+    """Serialize journal recovery, attachment publication and the durable message receipt."""
+    stage = None
+    try:
+        with store.tx() as c:
+            if pending:
+                recover_downloads(store, home)
+                stage = home / f".anima-incoming-{uuid.uuid4().hex}"
+                stage.mkdir(mode=0o700)
+            yield c, stage
+    finally:
+        if stage:
+            recover_downloads(store, home)
 
 
 def same_download(path: Path, data: bytes) -> bool:
@@ -213,28 +295,67 @@ def same_download(path: Path, data: bytes) -> bool:
         return False
 
 
-def save_download(folder: Path, name: str, data: bytes, *, receipt: str = "", retry: bool = False) -> Path:
-    """Reuse a delivery's own files on retry. Never replace a resident's edits."""
+@contextmanager
+def inspect_download(target: Path, data: bytes):
+    """Run document readers before delivery, outside the room and media directory."""
+    with tempfile.TemporaryDirectory(prefix="anima-incoming-") as directory:
+        source = Path(directory) / target.name
+        source.write_bytes(data)
+        yield source
+
+
+def publish_downloads(pending: dict[Path, bytes], *, stage: Path) -> None:
+    """Publish after the route check. Never overwrite an edit made during extraction."""
+    for path, data in pending.items():
+        try:
+            _publish_download(path, data, stage=stage)
+        except FileExistsError:
+            if not same_download(path, data):
+                raise
+
+
+def save_download(
+    folder: Path, name: str, data: bytes, *, receipt: str = "", retry: bool = False,
+    pending: dict[Path, bytes] | None = None,
+) -> Path:
+    """Plan a stable filename. Defer publication until the letter is accepted."""
+    def reserve(path: Path) -> None:
+        if pending is None:
+            _publish_download(path, data)
+        elif path in pending or path.is_symlink() or path.exists():
+            raise FileExistsError(path)
+        else:
+            pending[path] = data
+
+    def reuse(path: Path) -> bool:
+        if pending is not None and path in pending:
+            return pending[path] == data
+        if not same_download(path, data):
+            return False
+        if pending is not None:
+            pending[path] = data
+        return True
+
     plain = storage_basename(name)
     if receipt and not retry:
         # Keep a friendly name on first delivery, even with no previous history.
         try:
-            _publish_download(folder / plain, data)
+            reserve(folder / plain)
             return folder / plain
         except FileExistsError:
             pass
     base = f"{receipt}_{plain}" if receipt else plain
     candidate = folder / storage_basename(base)
     if receipt and retry and not candidate.exists():
-        if same_download(folder / plain, data):
+        if reuse(folder / plain):
             return folder / plain
     index = 0
     while True:
         try:
-            _publish_download(candidate, data)
+            reserve(candidate)
             return candidate
         except FileExistsError:
-            if same_download(candidate, data):
+            if reuse(candidate):
                 return candidate
             index += 1
             candidate = folder / storage_basename(f"{index}_{base}")

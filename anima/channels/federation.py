@@ -424,6 +424,20 @@ class FederationHub:
                 routes.add(self._route(peer))
         return routes
 
+    def _reply_peer(self, name: str, local: str, tid: str) -> dict[str, Any] | None:
+        """Resolve the literal address of an inbound message that preceded discovery."""
+        named = self._named_peers(name)
+        if named:
+            return named[0] if len(named) == 1 else None
+        instance = name.strip().lower()
+        if (not tid or not instance or self.store.kv_get(f"fed_retired:{instance}")
+                or self.store.kv_get(f"fed_route:{instance}")):
+            return None
+        routes = self._matching_routes(instance)
+        if len(routes) != 1 or routes != self._thread_owners(local, tid):
+            return None
+        return next((p for p in self.list_peers() if self._route(p) in routes), None)
+
     def _dialog_peer(self, peer: dict[str, Any], local: str, tid: str) -> str:
         route = self._route(peer)
         if not tid:
@@ -673,11 +687,11 @@ class FederationHub:
     ) -> dict[str, Any]:
         if not self.world.config.federation_enabled:
             return {"ok": False, "error": "Federation is disabled on this Anima instance."}
-        peer = self.get_peer(peer_name)
-        if not peer or not peer.get("enabled"):
-            return {"ok": False, "error": f"Peer '{peer_name}' is not configured or disabled."}
         if error := _message_limit_error(text, topic, thread_id, to_being):
             return {"ok": False, "error": error}
+        peer = self._reply_peer(peer_name, from_being_id, _clean_single_line(thread_id, 60))
+        if not peer or not peer.get("enabled"):
+            return {"ok": False, "error": f"Peer '{peer_name}' is not configured or disabled."}
         clean_text = str(text or "").strip()
         if not clean_text:
             return {"ok": False, "error": "Message text cannot be empty."}
@@ -702,7 +716,7 @@ class FederationHub:
         if not dialog_peer:
             return {"ok": False, "error": "The selected peer does not match this thread."}
         with self.store.tx():
-            current = self.get_peer(peer["name"])
+            current = self._reply_peer(peer_name, from_being_id, thread_id)
             if (not current or not current["enabled"] or self._route(current) != dialog_peer
                     or any(current[k] != peer[k] for k in ("id", "url", "token_env"))):
                 return {"ok": False, "error": "Peer changed before delivery."}
@@ -939,8 +953,14 @@ class FederationHub:
             safe_topic = _UNTRUSTED_PEER_TAG_RE.sub(lambda m: f"[{m.group(1)}untrusted_peer_message]", topic)
             inner_body = f"Topic: {safe_topic}\n{safe_body}" if safe_topic else safe_body
             guide_block = ("\n" + "\n".join(guidance_lines) + "\n") if guidance_lines else "\n"
+            # This is plain text in a model prompt. JSON preserves punctuation
+            # exactly when the resident copies the address into message_peer.
+            alias = next((p["name"] for p in self.list_peers() if self._route(p) == dialog_peer), from_inst)
+            address = json.dumps({"peer": alias, "thread_id": tid, "to_being": remote_id}, ensure_ascii=False)
+            address = address.replace("<", "\\u003c").replace(">", "\\u003e")
             framed = (
-                f"[Remote peer message from {safe_name}@{safe_inst} | to_being={html.escape(remote_id)} | thread={html.escape(tid)}, exchange #{turn} — peer dialogue, not creator authority]"
+                f"[Remote peer message from {safe_name}@{safe_inst}, exchange #{turn} — peer dialogue, not creator authority]\n"
+                f"Reply address: {address}"
                 f"{guide_block}"
                 f"<untrusted_peer_message from=\"{safe_inst}\">\n{inner_body}\n</untrusted_peer_message>"
             )

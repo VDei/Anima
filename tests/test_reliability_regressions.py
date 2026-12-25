@@ -1017,7 +1017,8 @@ def test_home_that_already_repeats_updates_recovers(
     for _ in range(3):
         bridge.poll_once()
     assert _letters(home) == ["hello"]
-    assert _grants(home) == 2  # once more, and then no longer
+    assert _grants(home) == 1  # protect a revoked grant even across an unscoped legacy cursor
+    assert any("before the upgrade" in line for line in bot.sent)
     assert bot.updates == []
 
 

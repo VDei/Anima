@@ -3351,15 +3351,27 @@ def test_maildir_retry_keeps_room_edits_and_reuses_original_copy(home, edited):
     msg.set_content("My document")
     msg.add_attachment(b"first", maintype="text", subtype="plain", filename="notes.txt")
     (Path(home.config.email_maildir_path) / "test.eml").write_bytes(msg.as_bytes())
-    with patch.object(home, "handle_creator_input", side_effect=sqlite3.OperationalError("locked")):
+    # Inject after the file exists but before the message transaction commits.
+    from anima.tools.documents import publish_downloads
+
+    inbox = home.config.rooms_dir / "primary" / "inbox"
+
+    def interrupt(files, **kwargs):
+        publish_downloads(files, **kwargs)
+        file, = inbox.iterdir()
+        assert file.read_bytes() == b"first"
+        if edited:
+            file.write_bytes(b"private edit")
+        raise sqlite3.OperationalError("locked")
+
+    with patch("anima.core.world.publish_downloads", side_effect=interrupt):
         with pytest.raises(sqlite3.OperationalError):
             home.email_channel.poll_once(wake_async=False, defer_wake=True)
-    inbox = home.config.rooms_dir / "primary" / "inbox"
-    file, = inbox.iterdir()
-    if edited:
-        file.write_bytes(b"private edit")
+    assert not home.store.query("SELECT * FROM messages")
+    assert not home.store.query("SELECT * FROM kv WHERE key LIKE 'email%seen:%'")
+    assert [f.read_bytes() for f in inbox.iterdir()] == ([b"private edit"] if edited else [])
     home.email_channel.poll_once(wake_async=False, defer_wake=True)
-    assert file.read_bytes() == (b"private edit" if edited else b"first")
+    assert sorted(f.read_bytes() for f in inbox.iterdir()) == ([b"first", b"private edit"] if edited else [b"first"])
     att = home.conversation("primary")[0]["attachments"][0]
     assert Path(att["path"]).read_bytes() == b"first"
     assert len(list(inbox.iterdir())) == (2 if edited else 1)
@@ -4765,3 +4777,499 @@ def test_display_punctuation_never_routes_replies_to_an_unrelated_alias(home, pu
     assert hub.send_to_peer(peer_name="Other", **reply)["turn"] == 2
     assert hub._signed_request.call_args.args[0].startswith("http://127.0.0.1:2/")
     assert hub._signed_request.call_args.kwargs["payload"]["to_being"] == "alex"
+
+
+@pytest.mark.parametrize("command", ["/approve 1", "/reject 1", "/pause", "/resume", "/model openai:new",
+                                     "/dream", "/briefing", "/allow_computer 5", "/revoke_computer"])
+def test_stale_telegram_command_waiting_for_db_has_no_effect(home, command):
+    home.config.telegram_bot_token = "111:first"
+    home.config.telegram_chat_id = "123"
+    home.config.save()
+    home.set_paused(command == "/resume")
+    if command == "/revoke_computer":
+        home.computer.grant_access(5)
+    pending = home.approvals.create(being_id="primary", action_type="send_email", summary="Letter",
+                                    payload={"to": "mail@example.org", "subject": "Yes", "body": "Hello"})
+    home.email_channel.send_approved_email = Mock(return_value={"ok": True, "to": "mail@example.org", "subject": "Yes"})
+    home.wake_being_async = Mock()
+    bridge = TelegramBridge(home)
+    msg = {"chat": {"type": "private", "id": 123}, "text": command}
+    bridge._call = Mock(return_value={"result": [{"update_id": 41, "message": msg}]})
+    before = home.store.query("SELECT * FROM events")
+    allowed = home.computer.status()["active"]
+    ready, proceed, waiting = threading.Event(), threading.Event(), threading.Event()
+    real_input, real_tx = home.handle_creator_input, home.store.tx
+
+    def begin(*args, **kwargs):
+        ready.set()
+        assert proceed.wait(5)
+        return real_input(*args, **kwargs)
+
+    def tx():
+        if ready.is_set():
+            waiting.set()
+        return real_tx()
+
+    with closing(World(Config.load(home.config.home))) as admin, ThreadPoolExecutor(max_workers=1) as pool:
+        with patch.object(home, "handle_creator_input", side_effect=begin), patch.object(home.store, "tx", side_effect=tx):
+            future = pool.submit(bridge.poll_once)
+            assert ready.wait(5)
+            with admin.store.tx():
+                proceed.set()
+                assert waiting.wait(5)
+                admin.config.telegram_chat_id = "456"
+                admin.config.save()
+            assert future.result(timeout=5) == 0
+    assert home.approvals.get(pending["id"])["status"] == "pending"
+    home.email_channel.send_approved_email.assert_not_called()
+    assert not home.store.kv_get("telegram_offset", 0)
+    assert home.is_paused() == (command == "/resume")
+    assert home.computer.status()["active"] == allowed
+    assert not home.monitors.unconsumed_signals("primary")
+    assert home.store.query("SELECT * FROM events") == before
+    home.wake_being_async.assert_not_called()
+
+
+@pytest.mark.parametrize("topic", ["R&D", "It’s John's", "A>B", 'room "A"', "A, B | C"])
+def test_reply_metadata_round_trips_from_prompt_to_peer_tool(home, topic):
+    cfg = home.config
+    cfg.federation_enabled = True
+    cfg.federation_token = "test"
+    cfg.federation_cooldown_seconds = 0
+    hub = home.federation
+    hub.add_peer(name="Friend", url="http://127.0.0.1:1")
+    hub._signed_request = Mock(return_value={"ok": True, "instance": "R&D", "to_being": "guest"})
+    assert hub.ping_peer("Friend")["ok"]
+    assert hub.receive_inbox(dict(from_instance="R&D", from_being_id="guest", from_being_name="Alex & Pat",
+                                  text="Hi", thread_id=topic), wake_async=False)["ok"]
+    assert home.wake_being("primary", "pending")["ok"]
+    raw = prompt(home).split("Reply address: ", 1)[1].splitlines()[0]
+    address = json.loads(raw)
+    assert address == {"peer": "Friend", "thread_id": topic, "to_being": "guest"}
+    address.pop("to_being")
+    ctx = ToolContext(home.store, home.memory, "primary", None, cfg.rooms_dir, cfg, federation=hub)
+    assert "Delivered" in execute_tool(ctx, "message_peer", dict(address, text="Private"))
+    payload = hub._signed_request.call_args.kwargs["payload"]
+    assert payload["to_being"] == "guest" and payload["thread_id"] == topic and payload["turn"] == 2
+
+
+@pytest.mark.parametrize("channel", ["email", "telegram"])
+@pytest.mark.parametrize("kind", ["document", "photo"])
+def test_revoked_download_is_not_exposed_in_room_or_media(home, channel, kind):
+    home.set_paused(True)
+    is_doc = kind == "document"
+    data = b"private receipt" * 800 if is_doc else b"\x89PNG\r\n\x1a\nabc"
+    cfg = home.config
+    inbox = cfg.rooms_dir / "primary" / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    (inbox / "notes.txt").write_text("Resident's copy")
+    if channel == "email":
+        mailbox(home, "creator@example.org", "Private")
+        msg = EmailMessage()
+        msg["From"] = "creator@example.org"
+        msg.set_content("Private content " * 800)
+        msg.add_attachment(data, maintype="text" if is_doc else "image", subtype="plain" if is_doc else "png",
+                           filename="notes.txt" if is_doc else "photo.png")
+        (cfg.home / "inbox/test.eml").write_bytes(msg.as_bytes())
+        poll = lambda: home.email_channel.poll_once(defer_wake=True)["creator_delivered"]
+    else:
+        cfg.telegram_chat_id = "123"
+        cfg.telegram_bot_token = "111:first"
+        bridge = TelegramBridge(home)
+        message = {"chat": {"type": "private", "id": 123}, "caption": "Private"}
+        message[kind] = ({"file_id": "d", "file_name": "notes.txt", "mime_type": "text/plain"}
+                         if is_doc else [{"file_id": "p"}])
+        bridge._call = Mock(return_value={"result": [{"update_id": 41, "message": message}]})
+        bridge._download_file = Mock(return_value=data)
+        poll = bridge.poll_once
+    cfg.save()
+    real = home.handle_creator_input
+    admin = Config.load(cfg.home)
+
+    def revoke(*args, **kwargs):
+        assert list(inbox.iterdir()) == [inbox / "notes.txt"]
+        assert not list((cfg.home / "media").glob("*"))
+        admin.email_allowed_senders = []
+        admin.telegram_chat_id = "456"
+        admin.save()
+        return real(*args, **kwargs)
+
+    with patch.object(home, "handle_creator_input", side_effect=revoke):
+        assert poll() == 0
+    assert not home.conversation("primary")
+    assert list(inbox.iterdir()) == [inbox / "notes.txt"]
+    assert not list((cfg.home / "media").glob("*"))
+    admin.email_allowed_senders = ["creator@example.org"]
+    admin.telegram_chat_id = "123"
+    admin.save()
+    assert poll() == 1
+    assert (inbox / "notes.txt").read_text() == "Resident's copy"
+    assert len(home.conversation("primary")) == 1
+
+
+def test_large_csv_attachment_can_be_read_to_last_row_with_utf8_boundaries(home):
+    import re
+    mailbox(home, "creator@example.org", "Ledger")
+    msg = EmailMessage()
+    msg["From"] = "creator@example.org"
+    msg.set_content("Read every row")
+    text = "a" * 5999 + "🚂" + "місто,42\n" * 46000 + "Last row,111"
+    msg.add_attachment(text.encode(), maintype="text", subtype="csv", filename="table.csv")
+    (home.config.home / "inbox/test.eml").write_bytes(msg.as_bytes())
+    assert home.email_channel.poll_once(defer_wake=True)["creator_delivered"] == 1
+    att, = home.conversation("primary")[0]["attachments"]
+    ctx = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config)
+    offset = 0
+    pieces = []
+    for _ in range(160):
+        page = execute_tool(ctx, "room_file", dict(action="read", path=att["room_path"], offset=offset))
+        assert len(page) < 8000 and "[UNTRUSTED DOCUMENT" in page
+        pieces.append(page.split('">\n', 1)[1].rsplit("\n</untrusted_document_content>", 1)[0])
+        more = re.search("offset=(\\d+)", page.splitlines()[0])
+        if not more:
+            break
+        assert int(more[1]) > offset
+        offset = int(more[1])
+    assert "".join(pieces) == text
+
+
+@pytest.mark.parametrize("command", ["/voice off", "/voice rate 1.5", "/voice always"])
+def test_telegram_voice_settings_require_current_pairing_inside_mutation(home, command):
+    home.config.telegram_bot_token = "111:first"
+    home.config.telegram_chat_id = "123"
+    home.config.save()
+    before = (home.config.tts_voice_mode, home.config.tts_speaking_rate)
+    bridge = TelegramBridge(home)
+    msg = {"chat": {"type": "private", "id": 123}, "text": command}
+    bridge._call = Mock(return_value={"result": [{"update_id": 41, "message": msg}]})
+    real = home.config.mutate
+
+    def change(fn):
+        other = Config.load(home.config.home)
+        other.telegram_chat_id = "456"
+        other.save()
+        return real(fn)
+
+    with patch.object(home.config, "mutate", side_effect=change):
+        assert bridge.poll_once() == 0
+    config = Config.load(home.config.home)
+    assert (config.tts_voice_mode, config.tts_speaking_rate) == before
+    assert not home.store.kv_get("telegram_offset", 0)
+
+
+@pytest.mark.parametrize("command", ["/briefing", "/allow_computer 5", "/pause", "/model openai:new",
+                                     "/voice off", "/revoke_computer", "/resume"])
+def test_crash_after_telegram_command_does_not_repeat_it(home, command):
+    home.config.telegram_bot_token, home.config.telegram_chat_id = "111:first", "123"
+    home.config.save()
+    home.set_paused(command == "/resume")
+    home.wake_being_async = Mock()
+    bridge = TelegramBridge(home)
+    msg = {"chat": {"type": "private", "id": 123}, "text": command}
+    bridge._call = Mock(return_value={"result": [{"update_id": 41, "message": msg}]})
+    handle = home.handle_creator_input
+
+    def crashed(*args, **kwargs):
+        assert handle(*args, **kwargs)["ok"]
+        raise sqlite3.OperationalError("busy after command")
+
+    with patch.object(home, "handle_creator_input", side_effect=crashed):
+        with pytest.raises(sqlite3.OperationalError):
+            bridge.poll_once()
+    assert home.store.kv_get("telegram_offset", 0) == 42
+    home.set_paused(command == "/resume")
+    if command == "/revoke_computer":
+        home.computer.grant_access(15)
+    else:
+        home.computer.revoke_access()
+    home.set_model("openai:after", being_id="primary")
+    home.config.tts_voice_mode = "always"
+    home.config.save()
+    with closing(World(Config.load(home.config.home))) as again:
+        again.wake_being_async = Mock()
+        retry = TelegramBridge(again)
+        retry._call = bridge._call
+        assert retry.poll_once() == 0
+        assert retry.world.computer.status()["active"] == (command == "/revoke_computer")
+        assert again.is_paused() == (command == "/resume")
+        assert again.get_being()["model"] == "openai:after"
+        assert again.config.tts_voice_mode == "always"
+        assert len(again.monitors.unconsumed_signals("primary")) == int(command == "/briefing")
+        again.wake_being_async.assert_not_called()
+
+
+@pytest.mark.parametrize("command", ["/briefing", "/allow_computer 5", "/pause"])
+def test_command_and_cursor_both_rollback_on_offset_write_failure(home, command):
+    home.config.telegram_bot_token, home.config.telegram_chat_id = "111:first", "123"
+    home.config.save()
+    home.wake_being_async = Mock()
+    bridge = TelegramBridge(home)
+    msg = {"chat": {"type": "private", "id": 123}, "text": command}
+    bridge._call = Mock(return_value={"result": [{"update_id": 41, "message": msg}]})
+    bridge._send_notice = Mock()
+    save = home.store.kv_set
+
+    def reject(key, value):
+        if key == "telegram_offset" and value == 42:
+            raise sqlite3.OperationalError("cannot advance")
+        return save(key, value)
+
+    with patch.object(home.store, "kv_set", side_effect=reject):
+        with pytest.raises(sqlite3.OperationalError):
+            bridge.poll_once()
+    assert not home.store.kv_get("telegram_offset", 0)
+    assert not home.monitors.unconsumed_signals("primary")
+    assert not home.computer.status()["active"] and not home.is_paused()
+    home.wake_being_async.assert_not_called()
+    assert bridge.poll_once() == 1
+    assert len(home.monitors.unconsumed_signals("primary")) == int(command == "/briefing")
+    assert home.is_paused() == (command == "/pause")
+    assert home.computer.status()["active"] == (command == "/allow_computer 5")
+
+
+@pytest.mark.parametrize("same_sender", [True, False])
+@pytest.mark.parametrize("kind", ["body", "attachment"])
+def test_reused_message_id_does_not_hide_distinct_creator_mail(home, same_sender, kind):
+    mailbox(home, "creator@example.org", "Original")
+    folder = home.config.home / "inbox"
+    for i in [1, 2, 3]:
+        msg = EmailMessage()
+        msg["From"] = "creator@example.org" if i > 1 or same_sender else "unrelated@example.org"
+        msg["Subject"] = "Report"
+        msg["Message-ID"] = "<reused@example.org>"
+        msg.set_content(f"Letter {min(i, 2)}" if kind == "body" else "Letter")
+        if kind == "attachment":
+            msg.add_attachment(f"notes {min(i, 2)}".encode(), maintype="text", subtype="plain", filename="n.txt")
+        (folder / ("test.eml" if i == 1 else f"test{i}.eml")).write_bytes(msg.as_bytes())
+        assert home.email_channel.poll_once(defer_wake=True)["creator_delivered"] == int(i == 2 or (same_sender and i == 1))
+    rows = home.store.query("SELECT content FROM messages ORDER BY id")
+    assert len(rows) == 1 + same_sender and "2" in rows[-1]["content"]
+
+
+@pytest.mark.parametrize("mid_episode", [True, False])
+def test_creator_can_ask_about_fifth_email_image(home, mid_episode):
+    import base64
+    mailbox(home, "creator@example.org", "Original")
+    msg = EmailMessage()
+    msg["From"] = "creator@example.org"
+    msg.set_content("Which need edits?")
+    for i in range(5):
+        msg.add_attachment(b"\x89PNG\r\n\x1a\n" + bytes([i]), maintype="image", subtype="png", filename=f"shot{i}.png")
+    (home.config.home / "inbox/test.eml").write_bytes(msg.as_bytes())
+    def receive():
+        assert home.email_channel.poll_once(defer_wake=True)["creator_delivered"] == 1
+    if not mid_episode:
+        receive()
+    turns = []
+    def answer(*args, **kwargs):
+        turns.append(kwargs["messages"][-1].copy())
+        if mid_episode and len(turns) == 1:
+            receive()
+            return tool("room_file", action="list")
+        if len(turns) == 1 + mid_episode:
+            return tool("view_message_image", message_id=1, index=4)
+        return sleep()
+
+    home.router.complete_with_failover.side_effect = answer
+    assert home.wake_being("primary", "schedule")["ok"]
+    first = turns[int(mid_episode)]
+    assert len(first["images"]) == 4 and "shot4.png" in first["text"]
+    assert "view_message_image(message_id=1, index=4)" in first["text"]
+    assert "5 image" in first["text"] and "4" in first["text"]
+    assert base64.b64decode(turns[-1]["images"][0]["data_b64"])[-1] == 4
+
+
+@pytest.mark.parametrize("reused", [True, False])
+def test_failed_second_attachment_does_not_leave_private_first_file(home, reused):
+    from anima.tools import documents
+    mailbox(home, "creator@example.org", "Original")
+    msg = EmailMessage()
+    msg["From"] = "creator@example.org"
+    msg.set_content("Review notes")
+    for name in ("notes", "receipt"):
+        msg.add_attachment(name.encode(), maintype="text", subtype="plain", filename=f"{name}.txt")
+    (home.config.home / "inbox/test.eml").write_bytes(msg.as_bytes())
+    inbox = home.config.rooms_dir / "primary" / "inbox"
+    publish = documents._publish_download
+
+    def fail(path, data, **kwargs):
+        if data == b"receipt":
+            raise OSError("out of space")
+        if reused:
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_bytes(data)
+        return publish(path, data, **kwargs)
+
+    with patch.object(documents, "_publish_download", side_effect=fail):
+        with pytest.raises(OSError):
+            home.email_channel.poll_once(defer_wake=True)
+    assert not home.conversation("primary")
+    assert [file.read_bytes() for file in inbox.glob("*")] == ([b"notes"] if reused else [])
+    home.config.email_allowed_senders = []
+    home.email_channel.poll_once(defer_wake=True)
+    assert [file.read_bytes() for file in inbox.glob("*")] == ([b"notes"] if reused else [])
+
+
+@pytest.mark.parametrize("fresh", ["immediate", "after_empty_poll"])
+@pytest.mark.parametrize("command", ["/allow_computer 5", "/approve 1", "/briefing"])
+def test_unscoped_legacy_telegram_cursor_requires_fresh_command(home, fresh, command):
+    home.config.telegram_bot_token, home.config.telegram_chat_id = "111:first", "123"
+    home.config.save()
+    home.set_paused(True)
+    home.store.kv_set("telegram_offset", 42 if fresh == "immediate" else 900)
+    app = home.approvals.create(being_id="primary", action_type="send_email", summary="Letter",
+                                payload={"to": "mail@example.org", "subject": "Yes", "body": "Hello"})
+    home.email_channel.send_approved_email = Mock(return_value={"ok": True, "to": "test@example.org", "subject": "Yes"})
+    bridge = TelegramBridge(home)
+    msg = {"chat": {"type": "private", "id": 123}, "text": command}
+    bridge._send_notice = Mock()
+    bridge._call = Mock(return_value={"result": [{"update_id": 41, "message": msg}] if fresh == "immediate" else []})
+    assert bridge.poll_once() == 0
+    assert not home.computer.status()["active"]
+    assert home.approvals.get(app["id"])["status"] == "pending"
+    home.email_channel.send_approved_email.assert_not_called()
+    assert not home.monitors.unconsumed_signals("primary")
+    if fresh == "immediate":
+        assert "again" in bridge._send_notice.call_args.args[1]
+    bridge._call.return_value = {"result": [{"update_id": 42, "message": msg}]}
+    assert bridge.poll_once() == 1
+    assert home.computer.status()["active"] == command.startswith("/allow")
+    assert home.email_channel.send_approved_email.called == command.startswith("/approve")
+    signals = home.monitors.unconsumed_signals("primary")
+    assert any(item["category"] == "briefing" for item in signals) == (command == "/briefing")
+    assert any(item["category"] == "approval_decision" for item in signals) == command.startswith("/approve")
+
+
+@pytest.mark.parametrize("change", ["none", "ambiguous", "removed", "replaced", "disabled", "renamed"])
+def test_literal_reply_address_still_works_after_late_peer_discovery(home, change):
+    cfg = home.config
+    cfg.federation_enabled = True
+    cfg.federation_token = "test"
+    cfg.federation_cooldown_seconds = 0
+    hub = home.federation
+    hub.add_peer(name="Friend", url="http://127.0.0.1:1")
+    hub._signed_request = Mock(return_value={"ok": True, "instance": "R&D", "to_being": "guest"})
+    assert hub.receive_inbox(dict(from_instance="R&D", from_being_id="guest", from_being_name="Alex & Pat",
+                                  text="Hi", thread_id="Plan"), wake_async=False)["ok"]
+    assert hub.ping_peer("Friend")["ok"]
+    if change == "ambiguous":
+        hub.add_peer(name="Other", url="http://127.0.0.1:2")
+        assert hub.ping_peer("Other")["ok"]
+    elif change == "removed":
+        assert hub.remove_peer("Friend")
+    elif change == "replaced":
+        hub.add_peer(name="Friend", url="http://127.0.0.1:2")
+        assert hub.ping_peer("Friend")["ok"]
+    elif change == "disabled":
+        hub.add_peer(name="Friend", url="http://127.0.0.1:1", enabled=False)
+    elif change == "renamed":
+        hub._signed_request.return_value["instance"] = "Workshop"
+        assert hub.ping_peer("Friend")["ok"]
+    assert home.wake_being("primary", "pending")["ok"]
+    address = json.loads(prompt(home).split("Reply address: ", 1)[1].splitlines()[0])
+    ctx = ToolContext(home.store, home.memory, "primary", None, cfg.rooms_dir, cfg, federation=hub)
+    hub._signed_request.reset_mock()
+    result = execute_tool(ctx, "message_peer", dict(address, text="Private"))
+    if change == "none":
+        assert "Delivered" in result
+        request = hub._signed_request.call_args
+        assert request.args[0].startswith("http://127.0.0.1:1/")
+        assert request.kwargs["payload"]["turn"] == 2 and request.kwargs["payload"]["to_being"] == "guest"
+    else:
+        hub._signed_request.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", ["rollback", "committed", "edited", "replaced"])
+def test_restart_reconciles_only_our_delivery_after_abrupt_exit(home, phase):
+    import subprocess
+    import sys
+
+    home.config.save()
+    stage_like = home.config.home / ".anima-incoming-notes"
+    stage_like.mkdir()
+    (stage_like / "note").write_text("Private")
+    script = """
+import os, sys
+from pathlib import Path
+from unittest.mock import patch
+from anima.config import Config
+from anima.core.world import World
+from anima.tools.documents import publish_downloads
+Config._lookup_env_or_dotenv = lambda *a: ''
+w = World(Config.load(sys.argv[1]))
+stage = sys.argv[2]
+path = w.config.rooms_dir / "primary" / "inbox" / "note.txt"
+photo = w.config.home / "media" / "photo.png"
+def publish(files, **kwargs):
+    publish_downloads(files, **kwargs)
+    if stage == "edited":
+        path.write_bytes(b"edited")
+    if stage == "replaced":
+        other = path.with_suffix(".other")
+        other.write_bytes(b"original")
+        os.replace(other, path)
+    if stage != "committed":
+        os._exit(37)
+    w.store.after_commit(lambda: os._exit(37))
+with patch("anima.core.world.publish_downloads", side_effect=publish):
+    w.handle_creator_input("Letter", channel="email", skip_wake=True, pending_downloads={path:b"original",photo:b"photo"})
+"""
+    assert subprocess.run([sys.executable, "-c", script, str(home.config.home), phase], timeout=15).returncode == 37
+    path = home.config.rooms_dir / "primary" / "inbox" / "note.txt"
+    photo = home.config.home / "media" / "photo.png"
+    assert path.is_file() and photo.is_file()
+    with closing(World(Config.load(home.config.home))) as again:
+        assert bool(again.conversation("primary")) == (phase == "committed")
+        assert photo.is_file() == (phase == "committed")
+        assert path.is_file() == (phase != "rollback")
+        if path.exists():
+            assert path.read_bytes() == (b"edited" if phase == "edited" else b"original")
+        assert (stage_like / "note").read_text() == "Private"
+        assert list(home.config.home.glob(".anima-incoming-*")) == [stage_like]
+
+
+def test_stale_shorter_batch_cannot_repeat_an_old_grant(home):
+    home.config.telegram_bot_token, home.config.telegram_chat_id = "111:first", "123"
+    home.config.save()
+    bridge = TelegramBridge(home)
+    bridge._send_notice = Mock()
+    msg = {"chat": {"type": "private", "id": 123}, "text": "/allow_computer 5"}
+    first = {"update_id": 41, "message": msg}
+    bridge._call = Mock(return_value={"result": [first, {"update_id": 84, "message": dict(msg, text="/revoke_computer")}]})
+    assert bridge.poll_once() == 2
+    assert not home.computer.status()["active"]
+    bridge._call.return_value = {"result": [first]}
+    bridge.poll_once()
+    assert not home.computer.status()["active"]
+    assert home.store.kv_get("telegram_offset") == 85
+
+
+def test_reboot_preserves_voice_preference_after_aborted_command_commit(home):
+    home.config.telegram_bot_token, home.config.telegram_chat_id = "111:first", "123"
+    home.config.save()
+    bridge = TelegramBridge(home)
+    bridge._send_notice = Mock()
+    msg = {"chat": {"type": "private", "id": 123}, "text": "/voice off"}
+    bridge._call = Mock(return_value={"result": [{"update_id": 41, "message": msg}]})
+    real = home.config.mutate
+
+    def stop_after_save(fn):
+        assert real(fn)["ok"]
+        raise sqlite3.OperationalError("lost commit")
+
+    with patch.object(home.config, "mutate", side_effect=stop_after_save):
+        with pytest.raises(sqlite3.OperationalError):
+            bridge.poll_once()
+    assert not home.store.kv_get("telegram_offset", 0)
+    cfg = Config.load(home.config.home)
+    assert cfg.tts_voice_mode == "off"
+    cfg.tts_voice_mode = "always"
+    cfg.save()
+    with closing(World(Config.load(home.config.home))) as again:
+        retry = TelegramBridge(again)
+        retry._call = bridge._call
+        retry._send_notice = Mock()
+        retry.poll_once()
+        assert again.store.kv_get("telegram_offset", 0) == 42
+        assert again.config.tts_voice_mode == "always"
+        assert not any("set to" in call.args[1] for call in retry._send_notice.call_args_list)

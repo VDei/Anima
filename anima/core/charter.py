@@ -305,6 +305,8 @@ def _image_attachment_hints(raw_attachments: Any, message_id: Any, *, sender_typ
     else:
         return []
     hints: list[str] = []
+    multiple = sum(isinstance(a, dict) and (a.get("kind") == "image" or
+                   str(a.get("mime_type") or "").startswith("image/")) for a in atts) > 1
     for att in atts:
         if not isinstance(att, dict):
             continue
@@ -324,10 +326,20 @@ def _image_attachment_hints(raw_attachments: Any, message_id: Any, *, sender_typ
         if len(label) > 80:
             label = label[:77].rstrip() + "…"
         if message_id is not None and sender_type != "being":
-            hints.append(f"[image attachment in message #{message_id}: {label} — call `view_message_image(message_id={message_id})` to inspect again]")
+            index = f", index={len(hints)}" if multiple else ""
+            hints.append(f"[image attachment in message #{message_id}: {label} — call `view_message_image(message_id={message_id}{index})` to inspect again]")
         else:
             hints.append(f"[image attachment: {label}]")
     return hints
+
+
+def _inbox_images(message: dict[str, Any]) -> str:
+    hints = _image_attachment_hints(message.get("attachments"), message.get("id"),
+                                    sender_type=str(message.get("sender_type") or ""))
+    if not hints:
+        return ""
+    return (f"\n  {len(hints)} image attachment(s). At most 4 previews across this batch. "
+            "Inspect missing images by index before drawing conclusions.\n  " + "\n  ".join(hints))
 
 
 def _wake_time(value: str, zone: tzinfo | None) -> str:
@@ -457,9 +469,9 @@ def build_wake_message(
                 sender = f"Remote Peer ({m.get('sender_id') or 'peer'})"
             else:
                 sender = f"Being ({m.get('sender_name') or m['sender_id']})"
-            hints = _image_attachment_hints(m.get("attachments"), m.get("id"), sender_type=stype)
-            id_bit = f", message #{m['id']}" if (hints and m.get("id") is not None) else ""
-            parts.append(f"- From **{sender}** ({_wake_time(m['created_at'], zone)}, via {m['channel']}{id_bit}):\n  {m['content']}")
+            images = _inbox_images(m)
+            id_bit = f", message #{m['id']}" if (images and m.get("id") is not None) else ""
+            parts.append(f"- From **{sender}** ({_wake_time(m['created_at'], zone)}, via {m['channel']}{id_bit}):\n  {m['content']}{images}")
 
     if life_signals:
         parts.append("\n## Pending Life Signals & Monitors")

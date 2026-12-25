@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 import os
 import re
@@ -223,7 +224,7 @@ class BeingRoom:
                 })
         return out
 
-    def read_file(self, rel_path: str) -> str:
+    def read_file(self, rel_path: str, *, offset: int = 0) -> str:
         target = self._safe_path(rel_path)
         if not target.exists() or not target.is_file():
             raise FileNotFoundError(f"No file at '{rel_path}'")
@@ -237,10 +238,29 @@ class BeingRoom:
                 header = f"[Extracted {res['kind'].upper()} text from '{rel_path}'{meta} via {res['extractor']}]"
                 return f"{header}\n\n{wrap_untrusted_document(target.name, res['text'] + trunc)}"
             return f"Could not extract text from '{rel_path}': {res.get('note') or 'no readable text found.'}"
-        if target.stat().st_size > self.MAX_FILE_BYTES:
-            raise ValueError(f"File '{rel_path}' exceeds {self.MAX_FILE_BYTES} bytes")
+        inbox = target.relative_to(self.root).parts[0] == "inbox"
+        size = target.stat().st_size
+        if size > self.MAX_FILE_BYTES:
+            from ..tools.documents import MAX_DOC_BYTES, wrap_untrusted_document
+            if not inbox or size > MAX_DOC_BYTES:
+                raise ValueError(f"File '{rel_path}' exceeds {self.MAX_FILE_BYTES} bytes")
+            if type(offset) is not int or not 0 <= offset < size:
+                raise ValueError("Invalid byte offset for this attachment.")
+            # Keep each text page bounded without splitting a UTF-8 character.
+            with target.open("rb") as stream:
+                if b"\x00" in stream.read(4096):
+                    raise ValueError("This attachment is not a text file.")
+                stream.seek(offset)
+                data = stream.read(6000)
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            chunk = decoder.decode(data, final=offset + len(data) >= size)
+            end = offset + len(data) - len(decoder.getstate()[0])
+            more = f" Continue with room_file read offset={end}." if end < size else ""
+            return f"[Attachment bytes {offset}..{end} of {size}.{more}]\n" + wrap_untrusted_document(target.name, chunk)
+        if offset:
+            raise ValueError("Offset is only available for large inbox text files.")
         raw_text = target.read_text(encoding="utf-8", errors="replace")
-        if rel_path.strip().lstrip("/").startswith("inbox/"):
+        if inbox:
             from ..tools.documents import wrap_untrusted_document
 
             return wrap_untrusted_document(target.name, raw_text)

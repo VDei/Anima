@@ -26,6 +26,7 @@ from ..store import Store, parse_row_id, utc_now
 from ..tools.browser import BrowserManager
 from ..tools.computer import ComputerController
 from ..tools.connectors import ConnectorManager
+from ..tools.documents import delivery_transaction, publish_downloads, recover_downloads
 from ..tools.feeds import FeedManager
 from ..tools.skills import SkillManager
 from ..tts import CHIRP3_VOICES, TTSEngine, clamp_speaking_rate, normalize_voice_name
@@ -81,6 +82,7 @@ class World:
         self.config.home.mkdir(parents=True, exist_ok=True)
         self.store = Store(config.db_path)
         recover_model_default(self.store, config)
+        recover_downloads(self.store, config.home)
         self.embeddings = EmbeddingClient(self.store, config)
         self.memory = MemoryEngine(self.store, embeddings=self.embeddings)
         self.router = ModelRouter(config)
@@ -259,9 +261,11 @@ class World:
         telegram_update_id: int | None = None,
         advance_telegram_offset: int | None = None,
         telegram_context: tuple[str, str] | None = None,
+        claim_telegram_command: Callable[[], str] | None = None,
         skip_wake: bool = False,
         email_seen_keys: tuple[str, ...] = (),
         delivery_current: Callable[[], bool] | None = None,
+        pending_downloads: dict[Path, bytes] | None = None,
     ) -> dict[str, Any]:
         # Eligibility belongs to the time of receipt, before a queued or
         # paused letter can reach the next heartbeat.
@@ -287,6 +291,17 @@ class World:
             cmd = parts[0].lower()
             arg = parts[1].strip() if len(parts) > 1 else ""
 
+            def check_source() -> None:
+                if delivery_current and not delivery_current():
+                    raise RuntimeError("Command source changed.")
+
+            def check_command() -> str:
+                # Called inside the transaction that changes state, before
+                # any external action or asynchronous wake can start.
+                check_source()
+                return claim_telegram_command() if claim_telegram_command else ""
+
+            check_source()
             if cmd == "/model":
                 if not arg:
                     local = self.router.discover_local_models()
@@ -311,7 +326,9 @@ class World:
                 elif sub[0].lower() in ("fallback", "backup", "fb") and len(sub) == 2:
                     role, spec_str = "fallback", sub[1].strip()
                 try:
-                    res = self.set_model(spec_str, being_id=bid, role=role)
+                    with self.store.tx():
+                        check_command()
+                        res = self.set_model(spec_str, being_id=bid, role=role)
                 except ValueError as exc:
                     return {"ok": False, "command": "/model", "error": str(exc), "reply": f"Model not changed: {exc}"}
                 label = res["model"] or "(cleared)"
@@ -323,17 +340,16 @@ class World:
                     "reply": f"Set {role} model for {being['name']} to `{label}`.",
                 }
 
-            if cmd == "/pause":
-                self.set_paused(True)
-                return {"ok": True, "command": "/pause", "reply": "Home paused. Everyone sleeps safely."}
-
-            if cmd == "/resume":
-                self.set_paused(False)
-                return {"ok": True, "command": "/resume", "reply": "Home resumed."}
+            if cmd in ("/pause", "/resume"):
+                with self.store.tx():
+                    check_command()
+                    self.set_paused(cmd == "/pause")
+                reply = "Home paused. Everyone sleeps safely." if cmd == "/pause" else "Home resumed."
+                return {"ok": True, "command": cmd, "reply": reply}
 
             if cmd == "/dream":
                 try:
-                    res = self.dream_being(bid)
+                    res = self.dream_being(bid, check_command=check_command)
                 except ProviderError as exc:
                     return {"ok": False, "command": "/dream", "error": str(exc), "reply": f"Dream failed: {exc}"}
                 return {
@@ -352,19 +368,38 @@ class World:
                 return {"ok": True, "command": "/status", "reply": "\n".join(lines)}
 
             if cmd == "/voice":
+                def save_voice(key: str, value: Any) -> dict[str, Any]:
+                    def change(cfg: Config) -> None:
+                        check_source()
+                        # A config replacement can outlive a failed SQLite
+                        # commit. Save its receipt in the same JSON file.
+                        if receipt and cfg.telegram_voice_receipt == receipt:
+                            return
+                        setattr(cfg, key, value)
+                        if receipt:
+                            cfg.telegram_voice_receipt = receipt
+
+                    with self.store.tx():
+                        receipt = check_command()
+                        result = self.config.mutate(change)
+                        if not result.get("ok"):
+                            # mutate rolls back and reports callback errors as data.
+                            check_source()
+                        return result
+
                 sub = arg.strip().lower()
                 if sub in ("auto", "smart"):
-                    res = self.config.mutate(lambda c: setattr(c, "tts_voice_mode", "auto"))
+                    res = save_voice("tts_voice_mode", "auto")
                     if not res.get("ok"):
                         return {"ok": False, "command": "/voice", "reply": f"Failed to save voice setting: {res.get('error')}"}
                     return {"ok": True, "command": "/voice", "reply": "Voice mode set to `auto` (voice only when she chooses `voice=true` or replies to your voice note)."}
                 if sub in ("always", "on", "all"):
-                    res = self.config.mutate(lambda c: setattr(c, "tts_voice_mode", "always"))
+                    res = save_voice("tts_voice_mode", "always")
                     if not res.get("ok"):
                         return {"ok": False, "command": "/voice", "reply": f"Failed to save voice setting: {res.get('error')}"}
                     return {"ok": True, "command": "/voice", "reply": "Voice mode set to `always` (every message gets a voice note too)."}
                 if sub in ("off", "false", "0"):
-                    res = self.config.mutate(lambda c: setattr(c, "tts_voice_mode", "off"))
+                    res = save_voice("tts_voice_mode", "off")
                     if not res.get("ok"):
                         return {"ok": False, "command": "/voice", "reply": f"Failed to save voice setting: {res.get('error')}"}
                     return {"ok": True, "command": "/voice", "reply": "Voice mode set to `off` (text only in Telegram; Web UI Listen still works)."}
@@ -377,7 +412,7 @@ class World:
                     except ValueError:
                         return {"ok": False, "command": "/voice", "reply": "Invalid speaking rate. Pass a number from 0.25 to 2.0 (e.g. `/voice rate 1.1`)."}
                     clamped = clamp_speaking_rate(parsed_rate)
-                    res = self.config.mutate(lambda c: setattr(c, "tts_speaking_rate", clamped))
+                    res = save_voice("tts_speaking_rate", clamped)
                     if not res.get("ok"):
                         return {"ok": False, "command": "/voice", "reply": f"Failed to save speaking rate: {res.get('error')}"}
                     return {"ok": True, "command": "/voice", "reply": f"Speaking rate set to `{clamped:.2f}x`."}
@@ -389,7 +424,7 @@ class World:
                             "command": "/voice",
                             "reply": f"Unknown Chirp 3 HD voice '{arg}'. Available: {', '.join(CHIRP3_VOICES[:12])}…",
                         }
-                    res = self.config.mutate(lambda c: setattr(c, "tts_voice", chosen))
+                    res = save_voice("tts_voice", chosen)
                     if not res.get("ok"):
                         return {"ok": False, "command": "/voice", "reply": f"Failed to save voice setting: {res.get('error')}"}
                     return {"ok": True, "command": "/voice", "reply": f"Default spoken voice set to `{chosen}` (Chirp 3 HD)."}
@@ -409,7 +444,9 @@ class World:
 
             if cmd in ("/allow_computer", "/approve_computer"):
                 mins = int(arg) if arg.isdigit() else 30
-                grant = self.computer.grant_access(mins, granted_by=channel)
+                with self.store.tx():
+                    check_command()
+                    grant = self.computer.grant_access(mins, granted_by=channel)
                 self.publish("computer_use_updated", self.computer.status())
                 return {
                     "ok": True,
@@ -418,7 +455,9 @@ class World:
                 }
 
             if cmd in ("/revoke_computer", "/deny_computer"):
-                self.computer.revoke_access()
+                with self.store.tx():
+                    check_command()
+                    self.computer.revoke_access()
                 self.publish("computer_use_updated", self.computer.status())
                 return {"ok": True, "command": cmd, "reply": "Computer Use access revoked."}
 
@@ -444,17 +483,17 @@ class World:
                         extra = ("\n  " + preview.replace("\n", "\n  ")) if preview else ""
                         lines.append(f"- #{p['id']} [{p['action_type']}] {p['being_id']} — {p['summary']}{extra}")
                     return {"ok": True, "command": "/approve", "reply": "Pending approvals (full details: /approval <id>):\n" + "\n".join(lines) + "\nReply `/approve <id>` or `/reject <id>`."}
-                res = self.approvals.decide(int(arg), approve=True, decided_by=channel)
+                res = self.approvals.decide(int(arg), approve=True, decided_by=channel, check_command=check_command)
                 return {"ok": bool(res.get("ok")), "command": "/approve", "reply": res.get("error") or f"Approval #{arg} → `{res['status']}`. {res.get('result', '')}".strip()}
 
             if cmd == "/reject":
                 if not arg.isdigit():
                     return {"ok": False, "command": "/reject", "reply": "Usage: `/reject <approval_id>`"}
-                res = self.approvals.decide(int(arg), approve=False, decided_by=channel)
+                res = self.approvals.decide(int(arg), approve=False, decided_by=channel, check_command=check_command)
                 return {"ok": bool(res.get("ok")), "command": "/reject", "reply": res.get("error") or f"Approval #{arg} rejected."}
 
             if cmd == "/briefing":
-                res = self.proactive.trigger_briefing(bid, wake_now=True, manual=True)
+                res = self.proactive.trigger_briefing(bid, wake_now=True, manual=True, check_command=check_command)
                 if wake_async and not self.is_paused():
                     self.wake_being_async(bid, "pending", signal_id=res["signal"]["id"])
                 return {"ok": True, "command": "/briefing", "reply": f"Morning briefing triggered for {being['name']} ({res['day']})."}
@@ -494,7 +533,7 @@ class World:
         # Normal letter to being (transactional with optional Telegram update_id dedup & offset advance)
         now = utc_now()
         duplicate_id: int | None = None
-        with self.store.tx() as c:
+        with delivery_transaction(self.store, self.config.home, pending_downloads) as (c, stage):
             # A different process can change the active mailbox or pairing
             # while we wait for SQLite's writer. Never acknowledge a stale route.
             if delivery_current and not delivery_current():
@@ -557,6 +596,10 @@ class World:
                         "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                         (json.dumps(next_off), now),
                     )
+
+            if pending_downloads and duplicate_id is None:
+                self.store.kv_set("last_download_commit", stage.name)
+                publish_downloads(pending_downloads, stage=stage)
 
         if duplicate_id is not None:
             return {"ok": True, "duplicate": True, "message_id": duplicate_id, "being_id": bid}
@@ -782,7 +825,9 @@ class World:
                 self._unsettled.pop(being_id, None)
         return True
 
-    def dream_being(self, being_id: str, *, acquire_lock: bool = True) -> dict[str, Any]:
+    def dream_being(
+        self, being_id: str, *, acquire_lock: bool = True, check_command: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
         lock = self._lock_for(being_id)
         if acquire_lock and not lock.acquire():
             return {"consolidated": 0, "insights": [], "focus_threads": [], "skipped": "busy"}
@@ -791,6 +836,8 @@ class World:
             if not row:
                 raise ValueError(f"Being not found: {being_id}")
             with self.store.tx() as c:
+                if check_command:
+                    check_command()
                 c.execute("UPDATE beings SET status = 'dreaming' WHERE id = ?", (being_id,))
             self.publish("dream_started", {"being_id": being_id})
             try:

@@ -27,7 +27,7 @@ from ..tools.web import contains_likely_secret, redact_all_secrets, scrub_url_cr
 from .charter import (
     LIFE_PARTNER_GUIDANCE,
     RECENT_CONVERSATION_LIMIT,
-    _image_attachment_hints,
+    _inbox_images,
     _wake_time,
     build_system_prompt,
     home_guidance,
@@ -147,9 +147,9 @@ def _format_mid_episode_inbox(rows: list[dict[str, Any]], zone: Any = None) -> s
             sender = f"Remote Peer ({m.get('sender_id') or 'peer'})"
         else:
             sender = f"Being ({m.get('sender_name') or m.get('sender_id')})"
-        hints = _image_attachment_hints(m.get("attachments"), m.get("id"), sender_type=stype)
-        id_bit = f", message #{m['id']}" if (hints and m.get("id") is not None) else ""
-        lines.append(f"- From **{sender}** ({_wake_time(str(m.get('created_at') or ''), zone)}, via {m.get('channel') or 'web'}{id_bit}):\n  {m.get('content') or ''}")
+        images = _inbox_images(m)
+        id_bit = f", message #{m['id']}" if (images and m.get("id") is not None) else ""
+        lines.append(f"- From **{sender}** ({_wake_time(str(m.get('created_at') or ''), zone)}, via {m.get('channel') or 'web'}{id_bit}):\n  {m.get('content') or ''}{images}")
     return "\n".join(lines)
 
 
@@ -584,23 +584,10 @@ def run_episode(
             life_signals=pending_signals,
             included_signal_ids=included_signal_ids,
         )
-        wake_images: list[dict[str, str]] = []
-        for m in unread:
-            try:
-                atts = json.loads(m.get("attachments") or "[]")
-            except Exception:
-                atts = []
-            for att in atts:
-                if isinstance(att, dict) and str(att.get("mime_type", "")).startswith("image/") and att.get("path"):
-                    p = Path(att["path"])
-                    if p.exists() and p.is_file() and p.stat().st_size <= MAX_STATIC_IMAGE_BYTES:
-                        wake_images.append({
-                            "mime_type": att["mime_type"],
-                            "data_b64": base64.b64encode(p.read_bytes()).decode("ascii"),
-                        })
+        wake_images = _load_message_images(unread)
         first_msg: dict[str, Any] = {"role": "user", "text": wake_text}
         if wake_images:
-            first_msg["images"] = wake_images[:4]
+            first_msg["images"] = wake_images
         messages = [first_msg]
         steps = 0
         candidates = _model_candidates(being, config, trigger)
