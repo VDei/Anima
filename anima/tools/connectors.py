@@ -710,7 +710,7 @@ class ConnectorManager:
 
     def _filter_stale_copies(
         self, components: list[dict[str, Any]], *, partial: bool, order: int, snapshot: str,
-        outdated: list[dict[str, Any]],
+        changes: list[dict[str, Any]], verified_sources: set[str],
         still_current: Callable[[], bool] | None,
     ) -> list[dict[str, Any]] | None:
         """A missing source must not let an older mirror roll back a known revision."""
@@ -722,6 +722,7 @@ class ConnectorManager:
         sources = digest((sorted(map(str, paths)), sorted(map(str, urls)), command, zone))
         authorized = set(self.calendar_source_ids())
         ranks = {}
+        masters: dict[str, dict[str, tuple[int, str, bool]]] = {}
         # Remember only the opaque source IDs that attest each winning
         # revision. Adding or removing another calendar cannot revoke it.
         origins: dict[str, dict[str, set[str]]] = {}
@@ -733,6 +734,9 @@ class ConnectorManager:
             series = ranks.setdefault(uid, {})
             slot = digest(item["recurrence_id"]) if item.get("recurrence_id") else ""
             observed = _revision_rank(item)
+            if not slot and (source := item.get("_source_id")):
+                by_source = masters.setdefault(uid, {})
+                by_source[source] = max(observed, by_source.get(source, unseen))
             witnesses = origins.setdefault(uid, {}).setdefault(slot, set())
             if observed > series.get(slot, unseen):
                 witnesses.clear()
@@ -785,37 +789,64 @@ class ConnectorManager:
                     prior_master = _saved_rank(older[""]) if "" in older else unseen
                     advanced = master > prior_master
                     outdated_master = unseen < master < prior_master
+                    # A second mirror may keep the winning master unchanged
+                    # while the feed that cancelled one slot rolls back.
+                    # Compare each witness against its own last master.
+                    observed = masters.setdefault(uid, {})
+                    floors = previous.get("masters", {}).get(uid)
+                    if floors is None:
+                        floors = {source: prior_master for source in owners.get("", ())}
+                    rolled_back = set()
+                    for source, floor in floors.items():
+                        if source not in authorized:
+                            continue
+                        if source not in observed:
+                            if source not in verified_sources:
+                                observed[source] = _saved_rank(floor)
+                        elif observed[source] < _saved_rank(floor):
+                            rolled_back.add(source)
+                            observed[source] = _saved_rank(floor)
+                    verified = verified_sources - rolled_back
                     for slot, raw in older.items():
                         value = _saved_rank(raw)
-                        # A newer master does not update an independent
-                        # detached revision. Only a complete scan can prove
-                        # that an omitted exception has been removed.
-                        if not partial:
-                            # A stale master cannot attest that an omitted
-                            # detached cancellation was actually removed.
-                            if slot not in series and not outdated_master:
+                        witnesses = authorized.intersection(owners.get(slot, ()))
+                        if series.get(slot, unseen) >= value:
+                            if series[slot] == value:
+                                origins.setdefault(uid, {}).setdefault(slot, set()).update(witnesses - verified)
+                            continue
+                        # Mirrors can recover on different scans. A complete
+                        # omission clears only that witness. An older copy
+                        # or a rolled-back master proves no such removal.
+                        if slot not in series and not outdated_master:
+                            if witnesses:
+                                witnesses -= verified
+                                if not witnesses:
+                                    # The only sources that previously listed
+                                    # this event have all withdrawn it.
+                                    changes.append({"removed_uid": uid, "removed_slot": slot})
+                                    continue
+                            elif not partial:
                                 continue
-                            if series.get(slot, unseen) >= value:
-                                continue
-                            # An older cached feed is still complete for other
-                            # IDs. Preserve only alerts affected by the rollback.
-                            outdated.append({"stale_uid": uid, "stale_slot": slot})
-                        if series.get(slot, unseen) < value:
-                            missing.setdefault(uid, set()).add(slot)
-                            series[slot] = value
-                            origins.setdefault(uid, {})[slot] = authorized.intersection(owners.get(slot, ()))
-                        elif partial and series[slot] == value:
-                            origins.setdefault(uid, {}).setdefault(slot, set()).update(
-                                authorized.intersection(owners.get(slot, ())))
+                        if not partial or witnesses & rolled_back:
+                            changes.append({"stale_uid": uid, "stale_slot": slot})
+                        missing.setdefault(uid, set()).add(slot)
+                        series[slot] = value
+                        origins.setdefault(uid, {})[slot] = witnesses
                     # Equal-rank mirrors need not contain the same EXDATEs.
                     # Never inherit an exclusion solely from a removed feed.
-                    if "" in older and not advanced and (partial or outdated_master):
+                    if "" in older and not advanced and (partial or outdated_master or rolled_back):
                         if "" in missing.get(uid, ()):
                             exclusions.pop(uid, None)
                             exclusion_origins.pop(uid, None)
                         recorded = previous.get("exclusion_origins", {}).get(uid, {})
                         for slot, value in previous.get("exclusions", {}).get(uid, {}).items():
                             owners_left = authorized.intersection(recorded.get(slot, ()))
+                            if owners_left and not outdated_master:
+                                owners_left -= verified
+                                if not owners_left:
+                                    continue
+                            if owners_left & rolled_back:
+                                changes.append({"stale_uid": uid, "stale_slot": slot})
                             if owners_left or same_sources:
                                 exclusions.setdefault(uid, {})[slot] = _exclusion_rank(value)
                                 exclusion_origins.setdefault(uid, {}).setdefault(slot, set()).update(owners_left)
@@ -847,6 +878,7 @@ class ConnectorManager:
             else:
                 current = {
                     "sources": sources, "ranks": ranks, "exclusions": exclusions, "order": order,
+                    "masters": {uid: values for uid, values in masters.items() if values},
                     "origins": {uid: {slot: sorted(ids) for slot, ids in series.items()}
                                 for uid, series in origins.items()},
                     "exclusion_origins": {uid: {slot: sorted(ids) for slot, ids in series.items()}
@@ -892,6 +924,7 @@ class ConnectorManager:
         loaded = 0
         # The feed body can change even if the publisher reuses SEQUENCE.
         fingerprints = []
+        verified_sources: set[str] = set()
 
         def add_ics(raw: str, source: str, source_id: str) -> None:
             nonlocal loaded
@@ -902,9 +935,12 @@ class ConnectorManager:
             ):
                 raise ValueError("Incomplete calendar")
             fingerprints.append((source_id, _revision_key(raw)))
+            before = len(problems)
             for component in _read_components(raw, source, default_tz, problems):
                 component["_source_id"] = source_id
                 components.append(component)
+            if len(problems) == before:
+                verified_sources.add(source_id)
             loaded += 1
 
         for index, raw_p in enumerate(sources[0], 1):
@@ -945,7 +981,9 @@ class ConnectorManager:
                         add_ics(res.stdout, "cli", self._source_id("cli", cli_cmd))
                     else:
                         loaded += 1
-                        fingerprints.append((self._source_id("cli", cli_cmd), _revision_key(res.stdout)))
+                        source_id = self._source_id("cli", cli_cmd)
+                        verified_sources.add(source_id)
+                        fingerprints.append((source_id, _revision_key(res.stdout)))
                         if res.stdout.strip():
                             for ln in res.stdout.splitlines():
                                 ln = ln.strip()
@@ -973,9 +1011,9 @@ class ConnectorManager:
         changes = []
         components = self._filter_stale_copies(
             components, partial=bool(problems) or not loaded, order=order, snapshot=proof["digest"],
-            still_current=still_current, outdated=changes,
+            still_current=still_current, changes=changes, verified_sources=verified_sources,
         )
-        if changes:
+        if any("stale_uid" in change for change in changes):
             problems.append(STALE_REVISION)
         # Reconcile a full day of queued work from this one read. Keep the
         # requested result window distinct from the reconciliation window.
@@ -1005,7 +1043,7 @@ class ConnectorManager:
         visible = events if expand_end == win_end else [
             ev for ev in events if datetime.fromisoformat(ev["start"]) < win_end
         ]
-        if loaded and self.on_calendar_read and still_current is None:
+        if self.on_calendar_read and still_current is None:
             self.on_calendar_read(events, changes, problems, now, expand_end, proof)
         return visible
 

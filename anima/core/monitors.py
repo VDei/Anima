@@ -129,6 +129,7 @@ class MonitorEngine:
     def __init__(self, world: "World") -> None:
         self.world = world
         self.store: Store = world.store
+        self._recent_calendar: tuple[float, list[str], dict[str, str]] | None = None
 
     # ---- Life Signals ----
 
@@ -175,7 +176,48 @@ class MonitorEngine:
             return not current
         return not set(detail["calendar_sources"]).issubset(current)
 
+    def refresh_calendar_before_wake(self, being_id: str) -> None:
+        """Recheck delayed work even when no calendar monitor is due."""
+        cfg = self.world.config
+        if not cfg.connectors_enabled:
+            return
+        rows = self.store.query(
+            "SELECT category, summary, detail FROM life_signals WHERE being_id=? AND consumed_at IS NULL "
+            "AND (category='briefing' OR dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%')",
+            (being_id,),
+        )
+        if not any(row["category"] != "briefing" or self._includes_calendar(row["summary"], json.loads(row["detail"]))
+                   for row in rows):
+            return
+        # The direct read reconciles existing work only. Its callback defers
+        # changes to reserved prompts until we recheck under the wake lock.
+        connectors = self.world.connectors
+        recent, self._recent_calendar = self._recent_calendar, None
+        if (recent and not cfg.calendar_ics_paths and time.monotonic() - recent[0] < 5
+                and recent[1] == connectors.calendar_source_ids() and connectors.calendar_read_current(recent[2])):
+            return  # Reuse an immediate URL/CLI scan rather than repeating external I/O.
+        now = datetime.now(timezone.utc)
+        previous = {"digest": self.store.kv_get("calendar_snapshot")}
+        try:
+            connectors.fetch_calendar_events(hours_ahead=24, hours_behind=0, now_utc=now)
+        except (OSError, ValueError, OverflowError, RuntimeError) as exc:
+            log.warning("Calendar refresh unavailable before wake: %s", exc)
+            self.reconcile_calendar_read([], [], ["Calendar unavailable. The schedule could not be verified."],
+                                         now, now + timedelta(hours=24), previous)
+        cfg.refresh()
+        self.dismiss_disabled_prompts(locked_being=being_id)
+
     def briefing_cooldown(self, being_id: str, now: datetime) -> bool:
+        # A long pause or retry can separate queueing from delivery. Avoid
+        # prompting twice, including after a restart. Withdrawn rows have
+        # a consumption time but no episode.
+        cutoff = (now.astimezone(timezone.utc) - timedelta(hours=4)).isoformat(timespec="seconds")
+        if self.store.query_one(
+            "SELECT 1 FROM life_signals WHERE being_id=? AND category='briefing' "
+            "AND (consumed_at IS NULL OR (episode_id IS NOT NULL AND consumed_at > ?)) LIMIT 1",
+            (being_id, cutoff),
+        ):
+            return True
         for key in ("last_briefing_at", "last_manual_briefing_at"):
             queued = _parse_iso(self.store.kv_get(f"{key}:{being_id}"))
             if queued and now - queued < timedelta(hours=4):
@@ -514,11 +556,17 @@ class MonitorEngine:
     def prune_old_signals(self, *, ttl_days: int = 30) -> int:
         """Delete consumed life_signals older than `ttl_days` to keep SQLite bounded."""
         days = max(1, int(ttl_days or 30))
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+        # Delivery may follow creation by months after downtime. Keep each
+        # receipt for the full check-in cooldown even when it exceeds the TTL.
+        now = datetime.now(timezone.utc)
+        cutoff = (now - timedelta(days=days)).isoformat(timespec="seconds")
+        hours = max(4.0, float(self.world.config.life_checkin_min_hours or 18.0))
+        checkin_cutoff = (now - timedelta(hours=hours)).isoformat(timespec="seconds")
         with self.store.tx() as c:
             cur = c.execute(
-                "DELETE FROM life_signals WHERE consumed_at IS NOT NULL AND created_at < ?",
-                (cutoff,),
+                "DELETE FROM life_signals WHERE consumed_at < ? "
+                "AND (category != 'life_checkin' OR consumed_at < ?)",
+                (cutoff, checkin_cutoff),
             )
             return int(cur.rowcount or 0)
 
@@ -889,6 +937,7 @@ class MonitorEngine:
 
         # Missing sources cannot disprove an alert, but a known replacement
         # of its occurrence can change the title, duration or availability.
+        removed = {(e["removed_uid"], e["removed_slot"]) for e in cancellations if "removed_uid" in e}
         stale_slots = {(e["stale_uid"], e["stale_slot"]) for e in cancellations if "stale_uid" in e}
         complete = not (set(scan_warnings) - {PARTIAL_CALENDAR, STALE_REVISION})
 
@@ -918,6 +967,10 @@ class MonitorEngine:
             uid = event.get("uid")
             moved = uid in revised and revised[uid] != event["start"]
             original = event.get("recurrence_id")
+            if removed and uid:
+                key = (_revision_key(uid), _revision_key(_parse_iso(original)) if original else "")
+                if key in removed and conflict_slot(event) not in active:
+                    return True
             # A newer master replaces generated occurrences in the scanned
             # window even during an unrelated outage. Detached exceptions
             # have their own revisions and can be on the unavailable feed.
@@ -1026,6 +1079,11 @@ class MonitorEngine:
         def pair(conflict):
             return frozenset(occurrence(conflict[k]) for k in ("event_a", "event_b"))
 
+        # Immediate delivery can reuse a just-completed external scan from
+        # this process. Never reuse a result queued during a pause.
+        self._recent_calendar = None
+        if stamp and not self.world.is_paused() and not self.world.config.calendar_ics_paths:
+            self._recent_calendar = (time.monotonic(), self.world.connectors.calendar_source_ids(), dict(stamp))
         targets = self.store.query(
             "SELECT DISTINCT being_id FROM life_signals WHERE consumed_at IS NULL AND "
             "(dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%' OR category='briefing')",

@@ -112,20 +112,22 @@ class SkillManager:
         self.versions_dir = self.room_root / ".versions" / "skills"
 
     def _assert_safe_dir(self, path: Path, *, create: bool) -> bool:
-        """Verify `path` (and parent `.versions`) is not a symlink escaping room_root."""
+        """Check each directory name before using it or creating its child."""
+        directory = self.room_root
         if create:
-            for anc in (path.parent, path):
-                if anc == self.room_root:
-                    continue
-                if anc.is_symlink():
-                    raise ValueError(f"Directory {anc.name} cannot be a symlink.")
-            path.mkdir(parents=True, exist_ok=True)
-        else:
-            if not path.exists() and not path.is_symlink():
+            directory.mkdir(parents=True, exist_ok=True)
+        for part in path.relative_to(self.room_root).parts:
+            directory = directory / part
+            if directory.is_symlink():
+                raise ValueError(f"Directory {part} cannot be a symlink.")
+            if create:
+                directory.mkdir(exist_ok=True)
+            elif not directory.exists():
                 return False
-        st_dir = os.lstat(str(path))
-        if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
-            raise ValueError(f"Directory {path.name} cannot be a symlink or non-directory.")
+            if part not in os.listdir(directory.parent):
+                raise ValueError(f"Skill directory name must match '{part}' exactly.")
+            if not stat.S_ISDIR(os.lstat(directory).st_mode):
+                raise ValueError(f"Directory {part} cannot be a symlink or non-directory.")
         if not path.resolve().is_relative_to(self.room_root):
             raise ValueError(f"Directory {path.name} escapes room_root.")
         return True

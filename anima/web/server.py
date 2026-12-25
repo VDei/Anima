@@ -6,6 +6,7 @@ import base64
 import json
 import mimetypes
 import queue
+import re
 import threading
 import urllib.parse
 import uuid
@@ -13,6 +14,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..channels.telegram import TelegramBridge
 from ..core.being import BeingRoom
@@ -557,6 +559,21 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 return
 
             if path == "/api/settings":
+                if "morning_briefing_time" in data:
+                    clock = data["morning_briefing_time"]
+                    if not isinstance(clock, str) or not re.fullmatch(r"(?:[01]?[0-9]|2[0-3]):[0-5][0-9]", clock.strip()):
+                        self._send_json({"ok": False, "error": "Use a briefing time from 00:00 to 23:59."}, 400)
+                        return
+                if "user_timezone" in data:
+                    zone = data["user_timezone"]
+                    try:
+                        if not isinstance(zone, str):
+                            raise ValueError
+                        if zone.strip():
+                            ZoneInfo(zone.strip())
+                    except (ZoneInfoNotFoundError, ValueError, OSError):
+                        self._send_json({"ok": False, "error": "Use a valid IANA time zone or leave it blank."}, 400)
+                        return
                 changed = False
                 urls_to_clear: list[str] = []
                 with world.config.locked():
@@ -629,13 +646,13 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         world.config.life_partner_mode = bool(data["life_partner_mode"])
                         changed = True
                     if isinstance(data.get("user_timezone"), str):
-                        world.config.user_timezone = data["user_timezone"].strip()[:64]
+                        world.config.user_timezone = data["user_timezone"].strip()
                         changed = True
                     if "morning_briefing_enabled" in data:
                         world.config.morning_briefing_enabled = bool(data["morning_briefing_enabled"])
                         changed = True
-                    if isinstance(data.get("morning_briefing_time"), str) and ":" in data["morning_briefing_time"]:
-                        world.config.morning_briefing_time = data["morning_briefing_time"].strip()[:5]
+                    if "morning_briefing_time" in data:
+                        world.config.morning_briefing_time = data["morning_briefing_time"].strip().zfill(5)
                         changed = True
                     if "life_checkin_enabled" in data:
                         world.config.life_checkin_enabled = bool(data["life_checkin_enabled"])

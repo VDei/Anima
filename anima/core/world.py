@@ -210,6 +210,7 @@ class World:
 
     def set_paused(self, paused: bool) -> None:
         self.store.kv_set("paused", bool(paused))
+        self.monitors._recent_calendar = None
         self.store.log_event("home_paused" if paused else "home_resumed", {})
         self.publish("home_status", {"paused": bool(paused)})
 
@@ -745,6 +746,8 @@ class World:
             if queued:
                 self._recover_abandoned_wake(being_id)
             self.monitors.dismiss_disabled_prompts(locked_being=being_id)
+            if not queued or not self.is_paused():
+                self.monitors.refresh_calendar_before_wake(being_id)
             if queued:
                 if signal_id is not None:
                     signal = self.store.query_one(

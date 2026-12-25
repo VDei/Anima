@@ -1652,20 +1652,28 @@ def test_federation_requires_explicit_confirmation_of_delivery(home, reply):
 
 
 @pytest.mark.parametrize("change", ["TRANSP:TRANSPARENT", "STATUS:CANCELLED"])
-def test_partial_scan_keeps_missing_appointments_but_respects_explicit_updates(home, change):
+@pytest.mark.parametrize("origin", ["available", "offline"])
+def test_partial_scan_keeps_missing_appointments_but_respects_explicit_updates(home, change, origin):
     from pathlib import Path
     add_calendar(home, ("first", "Meeting", 10, 55), ("second", "Standup", 20, 35))
     cal = Path(home.config.calendar_ics_paths[0])
     assert len(home.monitors.unconsumed_signals("primary")) == 3
-    # Another unavailable calendar makes the result incomplete. The
-    # remaining invite is known to be free or cancelled.
-    first = cal.read_text().split("END:VEVENT")[0]
+    # A missing feed cannot attest the deletion of its own invite. It
+    # cannot keep a deleted invite from the healthy calendar alive either.
+    first, second = cal.read_text().split("END:VEVENT\n", 1)
+    other = cal.parent / "missing.ics"
+    home.config.calendar_ics_paths.append(str(other))
+    if origin == "offline":
+        other.write_text("BEGIN:VCALENDAR\n" + second)
+        cal.write_text(first + "END:VEVENT\nEND:VCALENDAR\n")
+        home.monitors.run_monitor_by_id(home.monitors.list_monitors()[0]["id"])
+        other.unlink()
     cal.write_text(first + change + "\nEND:VEVENT\nEND:VCALENDAR\n")
-    home.config.calendar_ics_paths.append(str(cal.parent / "missing.ics"))
     home.monitors.run_monitor_by_id(home.monitors.list_monitors()[0]["id"])
     left = home.monitors.unconsumed_signals("primary")
-    assert [s["category"] for s in left] == ["meeting_prep"]
-    assert left[0]["detail"]["uid"] == "second"
+    assert [(s["category"], s["detail"]["uid"]) for s in left] == (
+        [("meeting_prep", "second")] if origin == "offline" else []
+    )
 
 
 @pytest.mark.parametrize("source", ["Work", "Work Station"])
@@ -6172,3 +6180,429 @@ def test_two_old_checkins_for_same_exchange_are_combined_on_upgrade(home):
     assert home.step_once()[0]["ok"]
     assert prompt(home).count("[URGENT / life_checkin]") == 1
     assert not home.step_once()
+
+
+@pytest.mark.parametrize("kind", ["exdate", "detached", "new_master"])
+@pytest.mark.parametrize("witness", ["unrelated", "offline", "both", "malformed"])
+def test_calendar_refresh_uses_the_sources_which_reported_an_exception(home, kind, witness):
+    cfg = home.config
+    cfg.connectors_enabled = True
+    owner, mirror, other = (cfg.home / name for name in ("team.ics", "mirror.ics", "other.ics"))
+    cfg.calendar_ics_paths = list(map(str, (owner, mirror, other)))
+    cfg.save()
+    date = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y%m%dT%H%M%SZ")
+    series = ("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:team\nSUMMARY:Lunch\nSEQUENCE:2\n"
+              f"DTSTART:{date}\nDURATION:PT30M\nRRULE:FREQ=DAILY;COUNT=3\n")
+    end = "END:VEVENT\nEND:VCALENDAR\n"
+    restored = series + end
+    omitted = (series + f"EXDATE:{date}\n" + end if kind == "exdate" else
+               series + f"END:VEVENT\nBEGIN:VEVENT\nUID:team\nRECURRENCE-ID:{date}\n"
+               "SEQUENCE:3\nSTATUS:CANCELLED\n" + end)
+    owner.write_text(restored if witness == "offline" else omitted)
+    mirror.write_text(omitted if witness in ("offline", "both") else restored)
+    other.write_text("BEGIN:VCALENDAR\nEND:VCALENDAR\n")
+    mon = home.monitors.add_monitor(kind="calendar", name="Lunch")
+    home.monitors.run_monitor(mon)
+    assert not home.monitors.unconsumed_signals("primary")
+    mirror.unlink()
+    other.unlink()
+    if kind == "new_master":
+        restored = restored.replace("SEQUENCE:2", "SEQUENCE:4")
+    owner.write_text(restored if witness != "malformed" else
+                     series + "END:VEVENT\nBEGIN:VEVENT\nUID:other\nDTSTART:garbage\n" + end)
+    with closing(World(Config.load(cfg.home))) as again:
+        for _ in range(2):
+            again.monitors.run_monitor(mon)
+            assert bool(again.get_being()["wake_requested_at"]) == (witness == "unrelated")
+            assert len(again.monitors.unconsumed_signals("primary")) == int(witness == "unrelated")
+        owner.write_text(restored)
+        mirror.write_text(restored)
+        again.monitors.run_monitor(mon)
+        assert [s["detail"]["title"] for s in again.monitors.unconsumed_signals("primary")] == ["Lunch"]
+
+
+@pytest.mark.parametrize("delay", [0, 31, 46])
+def test_housekeeping_preserves_checkin_cooldown_from_delivery(home, delay):
+    now = datetime.now(timezone.utc)
+    cfg = home.config
+    cfg.life_checkin_enabled = True
+    cfg.life_checkin_min_hours = (45 * 24 if delay else 18)
+    cfg.save()
+    with home.store.tx() as c:
+        c.execute("INSERT INTO messages(sender_type,sender_id,recipient_type,recipient_id,content,channel,created_at) "
+                  "VALUES ('being','primary','creator','creator','Hello','web',?)", ((now - timedelta(days=100)).isoformat(),))
+    old = now - timedelta(days=50)
+    assert home.proactive.tick_due(now_local=old)["checkins"] == ["primary"]
+    with home.store.tx() as c:
+        c.execute("UPDATE life_signals SET created_at=?", (old.isoformat(timespec="seconds"),))
+    with closing(World(Config.load(cfg.home))) as again:
+        again.router.complete_with_failover = Mock(side_effect=sleep)
+        again.start_daemon()
+        assert again.step_once()[0]["ok"]
+        assert prompt(again).count("[URGENT / life_checkin]") == 1
+        if delay:
+            with again.store.tx() as c:
+                c.execute("UPDATE life_signals SET consumed_at=?", ((now - timedelta(days=delay)).isoformat(),))
+            assert again.monitors.prune_old_signals() == int(delay == 46)
+        assert bool(again.step_once()) == (delay == 46)
+        assert again.router.complete_with_failover.call_count == (2 if delay == 46 else 1)
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("morning_briefing_time", value) for value in ("25:30", "09:60", "00:-1", "0830", "09:00:15", "", 0, None)
+] + [("user_timezone", "Unknown/Place"), ("user_timezone", 4)])
+def test_invalid_schedule_does_not_save_other_settings(home, field, bad):
+    home.config.save()
+    status, reply = post_json(home, "/api/settings", {field: bad, "morning_briefing_enabled": True})
+    assert status == 400 and not reply["ok"]
+    for cfg in (home.config, Config.load(home.config.home)):
+        assert not cfg.morning_briefing_enabled
+        assert cfg.morning_briefing_time == "08:30" and cfg.user_timezone == "UTC"
+
+
+@pytest.mark.parametrize("clock", ["00:00", "08:31", "23:59"])
+def test_accepted_schedule_matches_first_due_minute(home, clock):
+    data = {"morning_briefing_enabled": True, "morning_briefing_time": clock, "user_timezone": "Europe/Kyiv"}
+    assert post_json(home, "/api/settings", data)[0] == 200
+    with closing(World(Config.load(home.config.home))) as again:
+        now = datetime.now(again.config.get_timezone())
+        h, m = map(int, clock.split(":"))
+        due = now.replace(hour=h, minute=m, second=0, microsecond=0)
+        assert not again.proactive.tick_due(now_local=due - timedelta(seconds=1))["briefings"]
+        assert again.proactive.tick_due(now_local=due)["briefings"] == ["primary"]
+
+
+@pytest.mark.parametrize("kind", ["exdate", "detached"])
+@pytest.mark.parametrize("stale", [False, True])
+def test_mirrors_can_restore_a_cancelled_slot_on_different_scans(home, kind, stale):
+    now = datetime.now(timezone.utc)
+    cfg = home.config
+    cfg.connectors_enabled = True
+    first, second, unrelated = (cfg.home / name for name in ("1.ics", "2.ics", "3.ics"))
+    cfg.calendar_ics_paths = list(map(str, (first, second, unrelated)))
+    cfg.save()
+    date = (now + timedelta(minutes=10)).strftime("%Y%m%dT%H%M%SZ")
+    series = ("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:team\nSUMMARY:Plan\nSEQUENCE:2\n"
+              f"DTSTART:{date}\nDURATION:PT30M\nRRULE:FREQ=DAILY;COUNT=3\n")
+    end = "END:VEVENT\nEND:VCALENDAR\n"
+    restored = series + end
+    omitted = (series + f"EXDATE:{date}\n" + end if kind == "exdate" else
+               series + f"END:VEVENT\nBEGIN:VEVENT\nUID:team\nRECURRENCE-ID:{date}\n"
+               "SEQUENCE:3\nSTATUS:CANCELLED\n" + end)
+    first.write_text(omitted)
+    second.write_text(omitted)
+    unrelated.write_text("BEGIN:VCALENDAR\nEND:VCALENDAR\n")
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda")
+    home.monitors.run_monitor(mon)
+    assert not home.monitors.unconsumed_signals("primary")
+    first.write_text(restored.replace("SEQUENCE:2", "SEQUENCE:1") if stale else restored)
+    second.unlink()
+    home.monitors.run_monitor(mon)
+    assert not home.monitors.unconsumed_signals("primary")
+    first.unlink()
+    second.write_text(restored)
+    with closing(World(Config.load(cfg.home))) as again:
+        again.monitors.run_monitor(mon)
+        assert bool(again.get_being()["wake_requested_at"]) == (not stale)
+        first.write_text(restored)
+        second.unlink()
+        again.monitors.run_monitor(mon)
+        assert [s["detail"]["title"] for s in again.monitors.unconsumed_signals("primary")] == ["Plan"]
+
+
+@pytest.mark.parametrize("stage", ["queued", "retried", "reserved", "delivered"])
+def test_checkin_waits_for_a_delayed_briefing_and_its_receipt(home, stage):
+    now = datetime.now(timezone.utc)
+    cfg = home.config
+    cfg.life_checkin_enabled = True
+    cfg.save()
+    old = now - timedelta(hours=6)
+    with home.store.tx() as c:
+        c.execute("INSERT INTO messages(sender_type,sender_id,recipient_type,recipient_id,content,channel,created_at) "
+                  "VALUES ('being','primary','creator','creator','Hello','web',?)", ((old - timedelta(hours=48)).isoformat(),))
+    if stage == "retried":
+        assert home.proactive.tick_due(now_local=old)["checkins"] == ["primary"]
+    home.set_paused(True)
+    assert home.proactive.trigger_briefing(now_local=old, manual=True)["signal"]["created"]
+    with home.store.tx() as c:
+        c.execute("UPDATE life_signals SET created_at=?", (old.isoformat(timespec="seconds"),))
+    home.set_paused(False)
+    if stage == "reserved":
+        home.router.complete_with_failover.side_effect = KeyboardInterrupt
+        with pytest.raises(KeyboardInterrupt):
+            home.wake_being("primary", "pending")
+    elif stage == "delivered":
+        assert home.wake_being("primary", "pending")["ok"]
+        assert "[URGENT / briefing]" in prompt(home)
+    with closing(World(Config.load(cfg.home))) as again:
+        again.router.complete_with_failover = Mock(side_effect=sleep)
+        again.start_daemon()
+        assert not again.proactive.tick_due(now_local=now)["checkins"]
+        if stage != "delivered":
+            assert again.step_once()[0]["ok"]
+            assert "[URGENT / briefing]" in prompt(again)
+            assert "[URGENT / life_checkin]" not in prompt(again)
+        assert not again.step_once()
+        assert not again.proactive.tick_due(now_local=now + timedelta(hours=3))["checkins"]
+        assert again.proactive.tick_due(now_local=now + timedelta(hours=5))["checkins"] == ["primary"]
+
+
+@pytest.mark.parametrize("kind", ["animation", "gif_file", "photo", "document"])
+@pytest.mark.parametrize("change", ["same", "caption", "preview"])
+@pytest.mark.parametrize("caption", ["", "Note [Document attached: ...]\n\n[Telegram reply context in a caption]"])
+def test_preupgrade_preview_and_literal_caption_survive_replayed_batch(home, kind, change, caption):
+    home.config.telegram_bot_token, home.config.telegram_chat_id = "111:first", "123"
+    home.config.save()
+    home.set_paused(True)
+    message = {"chat": {"type": "private", "id": 123}, "caption": caption}
+    media = {"file_id": "preview"}
+    if kind == "animation":
+        message["animation"] = {"file_id": "movie", "thumbnail": media}
+    elif kind == "gif_file":
+        message["document"] = {"file_id": "movie", "file_name": "clip.gif", "thumb": media}
+    elif kind == "photo":
+        message["photo"] = [media]
+    else:
+        message["document"] = dict(media, file_name="note.txt", mime_type="text/plain")
+    prefix = b"\x89PNG\r\n\x1a\n" if kind != "document" else b""
+
+    def poll(world, data):
+        bridge = TelegramBridge(world)
+        bridge._call = Mock(return_value={"result": [{"update_id": 678, "message": message}]})
+        bridge._download_file = Mock(return_value=prefix + data)
+        handled = bridge.poll_once()
+        assert [call.args[0] for call in bridge._download_file.call_args_list] == ["preview"]
+        return handled
+
+    assert poll(home, b"old") == 1
+    with home.store.tx() as c:
+        c.execute("DELETE FROM kv WHERE key LIKE 'telegram_offset_bot' OR key LIKE 'telegram_batch:%'")
+    if change == "caption":
+        message["caption"] += " changed"
+    with closing(World(Config.load(home.config.home))) as again:
+        assert poll(again, b"new" if change == "preview" else b"old") == int(change != "same")
+        assert len(again.conversation("primary")) == 1 + int(change != "same")
+        assert again.store.kv_get("telegram_offset") == 679
+
+
+@pytest.mark.parametrize("folder", ["Skills", "SKILLS", ".Versions", ".versions/Skills"])
+def test_skill_directory_spelling_preserves_personal_folders(tmp_path, folder):
+    from anima.tools.skills import SkillManager
+    manager = SkillManager(tmp_path, "primary")
+    directory = manager.room_root / folder
+    directory.mkdir(parents=True)
+    note = directory / "notes.md"
+    note.write_text("Personal note")
+    collides = (manager.room_root / folder.lower()).is_dir()
+    if folder.startswith("."):
+        manager.save_skill("notes", content="Original")
+    else:
+        assert not manager.list_skills()
+        assert not manager.find_relevant("Personal note")
+        with pytest.raises((FileNotFoundError, ValueError)):
+            manager.read_skill("notes")
+    if collides:
+        with pytest.raises(ValueError):
+            manager.save_skill("notes", content="Other")
+        with pytest.raises(ValueError):
+            manager.archive_skill("notes")
+        assert list(directory.iterdir()) == [note]
+        if folder.startswith("."):
+            assert manager.read_skill("notes")["content"] == "Original"
+    else:
+        manager.save_skill("notes", content="Other")
+        assert manager.read_skill("notes")["content"] == "Other"
+        manager.archive_skill("notes")
+    assert note.read_text() == "Personal note"
+
+
+@pytest.mark.parametrize("kind", ["exdate", "detached"])
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("newer", ["sequence", "last_modified", "unchanged"])
+def test_a_mirror_cannot_mask_the_exception_owners_rollback(home, kind, partial, newer):
+    cfg = home.config
+    cfg.connectors_enabled = True
+    owner, mirror, extra = (cfg.home / name for name in ("team.ics", "mirror.ics", "other.ics"))
+    cfg.calendar_ics_paths = list(map(str, (owner, mirror, extra)))
+    cfg.save()
+    date = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y%m%dT%H%M%SZ")
+    series = ("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:team\nSUMMARY:Plan\nSEQUENCE:2\n"
+              f"LAST-MODIFIED:20261010T020000Z\nDTSTART:{date}\nDURATION:PT30M\nRRULE:FREQ=DAILY;COUNT=3\n")
+    end = "END:VEVENT\nEND:VCALENDAR\n"
+    restored = series + end
+    omitted = (series + f"EXDATE:{date}\n" + end if kind == "exdate" else
+               series + f"END:VEVENT\nBEGIN:VEVENT\nUID:team\nRECURRENCE-ID:{date}\n"
+               "SEQUENCE:3\nSTATUS:CANCELLED\n" + end)
+    owner.write_text(omitted)
+    mirror.write_text(restored)
+    extra.write_text("BEGIN:VCALENDAR\nEND:VCALENDAR\n")
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda")
+    home.monitors.run_monitor(mon)
+    assert not home.monitors.unconsumed_signals("primary")
+    if partial:
+        extra.unlink()
+    if newer == "sequence":
+        owner.write_text(restored.replace("SEQUENCE:2", "SEQUENCE:1"))
+    elif newer == "last_modified":
+        owner.write_text(restored.replace("T020000Z", "T010000Z"))
+    else:
+        owner.write_text(restored)
+    for _ in range(2):
+        with closing(World(Config.load(cfg.home))) as again:
+            again.monitors.run_monitor(mon)
+            assert bool(again.get_being()["wake_requested_at"]) == (newer == "unchanged")
+            assert bool(again.monitors.unconsumed_signals("primary")) == (newer == "unchanged")
+    owner.write_text(restored)
+    home.monitors.run_monitor(mon)
+    assert [s["detail"]["title"] for s in home.monitors.unconsumed_signals("primary")] == ["Plan"]
+
+
+@pytest.mark.parametrize("stage", ["connect", "starttls", "login", "send_message"])
+@pytest.mark.parametrize("exc", [ConnectionRefusedError, TimeoutError, ConnectionResetError])
+def test_pre_send_disconnect_is_a_definite_failure(home, stage, exc):
+    home.config.email_smtp_host = "smtp.example.org"
+    home.config.email_address = "owner@example.org"
+    item = home.approvals.create(being_id="primary", action_type="send_email", summary="Letter",
+                                 payload={"to": "b@example.org", "subject": "Hello", "body": "Hi"})
+    expected = "delivery_unknown" if stage == "send_message" else "failed"
+    with patch("smtplib.SMTP") as smtp, patch.object(Config, "get_email_password", return_value="hidden"):
+        target = smtp if stage == "connect" else getattr(smtp.return_value, stage)
+        target.side_effect = exc("offline")
+        status, response = post_json(home, f"/api/approvals/{item['id']}/approve", {})
+        assert status == 400
+        assert response["status"] == expected == home.approvals.get(item["id"])["status"]
+        assert not home.approvals.decide(item["id"], approve=True)["ok"]
+        assert smtp.call_count == 1
+        assert smtp.return_value.send_message.call_count == int(stage == "send_message")
+    notice, = home.monitors.unconsumed_signals("primary")
+    assert expected in notice["summary"]
+    assert ("Verify the sent mailbox" in notice["summary"]) == (expected == "delivery_unknown")
+
+
+@pytest.mark.parametrize("active", [1, 16])
+def test_active_jobs_are_visible_before_completed_history(home, active):
+    nora = companion(home)
+    with home.store.tx() as c:
+        sql = "INSERT INTO background_tasks(being_id, goal, status, max_steps, started_at) VALUES (?,?,?,3,?)"
+        for i in range(active):
+            c.execute(sql, ("primary", f"Hold {i}", "queued" if i % 2 else "running", datetime.now(timezone.utc).isoformat()))
+        for i in range(20):
+            c.execute(sql, ("primary", f"Done {i}", "done", datetime.now(timezone.utc).isoformat()))
+        c.execute(sql, (nora, "Other room", "running", datetime.now(timezone.utc).isoformat()))
+    tasks = home.activity_snapshot()["background_tasks"]
+    assert {t["id"] for t in tasks[:active]} == set(range(1, active + 1))
+    assert all(t["being_id"] == "primary" for t in tasks)
+    listing = home.handle_creator_input("/tasks", wake_async=False)["reply"]
+    assert "Other room" not in listing and all(f"#{i} [" in listing for i in range(1, active + 1))
+    assert len([r for r in home.subagents.list_tasks(limit=4) if r["status"] != "done"]) == active + 1
+    assert post_json(home, "/api/tasks/1/cancel", {})[0] == 200
+    assert home.subagents.get_task(1)["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("change", ["delete", "rename", "unavailable"])
+@pytest.mark.parametrize("stage", ["pause", "reserved", "failed"])
+def test_delayed_briefing_refreshes_without_a_calendar_monitor(home, stage, change):
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file = cfg.home / "events.ics"
+    cfg.calendar_ics_paths = [str(file)]
+    cfg.save()
+    date = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y%m%dT%H%M%SZ")
+    file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:team\nSUMMARY:Lunch\n"
+                    f"DTSTART:{date}\nDURATION:PT30M\nEND:VEVENT\nEND:VCALENDAR\n")
+    home.set_paused(stage == "pause")
+    assert home.proactive.trigger_briefing(manual=True)["calendar_events"] == 1
+    if stage == "reserved":
+        home.router.complete_with_failover.side_effect = KeyboardInterrupt
+        with pytest.raises(KeyboardInterrupt):
+            home.wake_being("primary", "pending")
+    elif stage == "failed":
+        home.router.complete_with_failover.side_effect = ProviderError("offline")
+        assert not home.step_once()[0]["ok"]
+        with home.store.tx() as c:
+            c.execute("UPDATE beings SET next_wake_at='2001-01-01T10:00:00+00:00'")
+    if change == "delete":
+        file.write_text("BEGIN:VCALENDAR\nEND:VCALENDAR\n")
+    elif change == "rename":
+        file.write_text(file.read_text().replace("Lunch", "Dinner"))
+    else:
+        file.unlink()
+    with closing(World(Config.load(cfg.home))) as again:
+        again.router.complete_with_failover = Mock(side_effect=sleep)
+        again.set_paused(False)
+        again.start_daemon()
+        assert not again.monitors.list_monitors()
+        assert again.step_once()[0]["ok"]
+        first = prompt(again)
+        assert "Morning Briefing Context" in first and "Lunch" not in first and "Travel" in first
+        assert ("Dinner" in first) == (change == "rename")
+        assert ("Calendar unavailable" in first) == (change == "unavailable")
+        assert not again.step_once()
+
+
+@pytest.mark.parametrize("kind", ["single", "moved", "conflict"])
+@pytest.mark.parametrize("source", ["event", "other", "mirror"])
+def test_partial_deletion_retires_only_events_with_verified_absence(home, kind, source):
+    now = datetime.now(timezone.utc)
+    cfg = home.config
+    cfg.connectors_enabled = True
+    file, other = cfg.home / "events.ics", cfg.home / "mirror.ics"
+    cfg.calendar_ics_paths = [str(file), str(other)]
+    cfg.save()
+    today = (now + timedelta(minutes=10)).strftime("%Y%m%dT%H%M%SZ")
+    tomorrow = (now + timedelta(days=2)).strftime("%Y%m%dT%H%M%SZ")
+    prefix = "BEGIN:VCALENDAR\n"
+    end = "END:VCALENDAR\n"
+    first = ("BEGIN:VEVENT\nUID:team\nSUMMARY:Lunch\n" +
+             (f"RECURRENCE-ID:{tomorrow}\n" if kind == "moved" else "") +
+             f"DTSTART:{today}\nDURATION:PT30M\nEND:VEVENT\n")
+    rest = ""
+    if kind == "moved":
+        rest = ("BEGIN:VEVENT\nUID:team\nSUMMARY:Daily\n"
+                f"DTSTART:{tomorrow}\nDURATION:PT30M\nRRULE:FREQ=DAILY;COUNT=3\nEND:VEVENT\n")
+    if kind == "conflict":
+        rest = first.replace("team", "call").replace("Lunch", "Call")
+    file.write_text(prefix + rest + first + end)
+    other.write_text(file.read_text() if source == "mirror" else prefix + end)
+    mon = home.monitors.add_monitor(kind="calendar", name="Agenda",
+                                    config={"meeting_prep_minutes": 0} if kind == "conflict" else {})
+    home.monitors.run_monitor(mon)
+    assert len(home.monitors.unconsumed_signals("primary")) == 1
+    if source == "event":
+        file.unlink()
+    else:
+        file.write_text(prefix + rest + end)
+        other.unlink()
+    with closing(World(Config.load(cfg.home))) as again:
+        again.monitors.run_monitor(mon)
+        assert bool(again.monitors.unconsumed_signals("primary")) == (source != "other")
+        assert bool(again.get_being()["wake_requested_at"]) == (source != "other")
+
+
+@pytest.mark.parametrize("pause", [True, False])
+def test_external_calendar_reuses_only_immediate_unpaused_read(home, pause):
+    import subprocess
+    cfg = home.config
+    cfg.connectors_enabled = True
+    cfg.calendar_cli_cmd = "fake-calendar"
+    home.set_paused(pause)
+    results = [subprocess.CompletedProcess([], 0, stdout=result) for result in ("Lunch", "Dinner")]
+    with patch("anima.tools.connectors.subprocess.run", side_effect=results) as read:
+        assert home.proactive.trigger_briefing(manual=True)["calendar_events"] == 1
+        if pause:
+            home.set_paused(False)
+        assert home.step_once()[0]["ok"]
+        assert read.call_count == 1 + int(pause)
+    assert ("Dinner" in prompt(home)) == pause
+    assert ("Lunch" in prompt(home)) != pause
+
+
+def test_delayed_calendar_refresh_failure_cannot_block_a_letter(home):
+    add_calendar(home, ("demo", "Plan", 600, 650))
+    home.proactive.trigger_briefing(manual=True)
+    home.handle_creator_input("Please write", skip_wake=True)
+    with patch.object(home.connectors, "fetch_calendar_events", side_effect=TimeoutError()):
+        assert home.wake_being("primary", "pending")["ok"]
+    first = prompt(home)
+    assert "Please write" in first and "Calendar unavailable" in first
+    assert "Morning Briefing Context" in first and "Plan" not in first

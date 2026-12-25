@@ -65,7 +65,10 @@ async function checkUI(page, base) {
     }
     if (url.startsWith("/api/activity?being=")) {
       const id = url.split("=")[1];
-      json = { being_id: id, monitors: id === "nora" ? [
+      const background_tasks = Array.from({ length: 10 }, (_, i) => ({
+        id: 10 - i, status: i === 9 ? "queued" : "running", goal: "Work " + (10 - i), steps: 0, max_steps: 3,
+      }));
+      json = { being_id: id, background_tasks, monitors: id === "nora" ? [
         { id: 5, name: "Invoices", kind: "email_triage", enabled: triageEnabled, interval_minutes: 15 },
       ] : [], recent_episodes: [{ id: 1, summary: "activity-" + id }] };
     }
@@ -146,6 +149,11 @@ async function checkUI(page, base) {
   await page.evaluate(() => document.getElementById("btn-wake").click());
   await wake;
   check(residentActions.length === 1 && residentActions[0][1] === "nora", "wake targeted the wrong resident");
+  const pendingJob = page.locator("#panel-activity .act-item").filter({ hasText: "#1 queued" });
+  check(await pendingJob.locator("button").count() === 1, "old queued job cannot be cancelled");
+  const cancelled = page.waitForResponse(base + "/api/tasks/1/cancel");
+  await pendingJob.locator("button").evaluate(button => button.click());
+  await cancelled;
   const toggled = page.waitForResponse(base + "/api/monitors/5/toggle");
   await page.evaluate(() => document.querySelector("[data-triage-id='5']").click());
   await toggled;
@@ -221,6 +229,11 @@ async function checkUI(page, base) {
   if (errors.length) throw Error(errors.join(", "));
   await page.click("#btn-settings");
   await page.waitForSelector("#settings-dialog[open]");
+  for (const invalid of ["25:30", "0830", ""]) {
+    await page.fill("#set-briefing-time", invalid);
+    await page.click("#settings-form button[type=submit]");
+    check(await page.isVisible("#settings-dialog[open]") && !saves.length, "invalid schedule accepted");
+  }
   // The other tab saves its privacy setting while this form is open.
   settings.life_partner_mode = false;
   await page.fill("#set-briefing-time", "10:53");

@@ -299,12 +299,15 @@ class SubagentRunner:
                 th.join(timeout=1.0)
 
     def list_tasks(self, being_id: str | None = None, *, limit: int = 20) -> list[dict[str, Any]]:
-        if being_id:
-            return self.store.query(
-                "SELECT * FROM background_tasks WHERE being_id = ? ORDER BY id DESC LIMIT ?",
-                (being_id, limit),
-            )
-        return self.store.query("SELECT * FROM background_tasks ORDER BY id DESC LIMIT ?", (limit,))
+        # Always expose every job that can still be cancelled. Limit the
+        # history even if a long-running job spans many short ones.
+        return self.store.query(
+            "WITH jobs AS (SELECT id, status IN ('queued','running') AS live "
+            "FROM background_tasks WHERE (? IS NULL OR being_id=?)) "
+            "SELECT t.* FROM jobs j JOIN background_tasks t ON t.id=j.id ORDER BY j.live DESC, j.id DESC "
+            "LIMIT MAX(?, (SELECT COUNT(*) FROM jobs WHERE live))",
+            (being_id, being_id, limit),
+        )
 
     def get_task(self, task_id: int, *, being_id: str | None = None) -> dict[str, Any] | None:
         if being_id:

@@ -1027,7 +1027,7 @@
     if (!tasks.length) {
       taskCard.appendChild(el("p", { class: "muted", text: t("act_none") }));
     } else {
-      for (const tk of tasks.slice(0, 8)) {
+      for (const tk of tasks.filter((job, i) => i < 8 || ["queued", "running"].includes(job.status))) {
         const badgeCls = tk.status === "running" || tk.status === "queued" ? "running" : (tk.status === "done" ? "ok" : "urgent");
         const rowNode = el(
           "div",

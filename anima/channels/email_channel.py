@@ -781,9 +781,11 @@ class EmailChannel:
         msg["Subject"] = str(subject or "(no subject)").replace("\r", "").replace("\n", " ")[:200]
         msg.set_content(str(body or ""))
         tls_ctx = ssl.create_default_context()
-        smtp = (smtplib.SMTP_SSL(host, port, context=tls_ctx, timeout=20) if port == 465
-                else smtplib.SMTP(host, port, timeout=20))
+        smtp = None
+        sending = False
         try:
+            smtp = (smtplib.SMTP_SSL(host, port, context=tls_ctx, timeout=20) if port == 465
+                    else smtplib.SMTP(host, port, timeout=20))
             if port != 465:
                 smtp.starttls(context=tls_ctx)
             if self._smtp_settings() != settings:
@@ -791,19 +793,25 @@ class EmailChannel:
             smtp.login(user, pwd)
             if self._smtp_settings() != settings:
                 raise RuntimeError("Sender account changed before sending. Please request a new approval.")
+            sending = True
             smtp.send_message(msg)
+        except (TimeoutError, ConnectionError, smtplib.SMTPServerDisconnected) as exc:
+            if sending:
+                raise
+            raise RuntimeError("SMTP disconnected before sending. No message was submitted.") from exc
         finally:
-            # SMTP.__exit__ can raise on QUIT even after a successful DATA, or
-            # mask a lost DATA acknowledgement. Preserve the actual send outcome.
-            try:
-                smtp.quit()
-            except OSError:
-                log.warning("SMTP session shutdown failed")
-            finally:
-                # A non-221 reply does not change successful DATA acceptance.
-                # Explicit close also covers a dropped connection during QUIT.
+            if smtp is not None:
+                # SMTP.__exit__ can raise on QUIT even after a successful DATA, or
+                # mask a lost DATA acknowledgement. Preserve the actual send outcome.
                 try:
-                    smtp.close()
+                    smtp.quit()
                 except OSError:
-                    pass
+                    log.warning("SMTP session shutdown failed")
+                finally:
+                    # A non-221 reply does not change successful DATA acceptance.
+                    # Explicit close also covers a dropped connection during QUIT.
+                    try:
+                        smtp.close()
+                    except OSError:
+                        pass
         return {"ok": True, "to": to_addr.strip(), "subject": msg["Subject"]}

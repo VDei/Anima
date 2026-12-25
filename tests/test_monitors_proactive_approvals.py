@@ -151,8 +151,16 @@ def test_morning_briefing_life_checkin_and_quiet_hours(tmp_path: Path) -> None:
         r_morn2 = world.proactive.tick_due(now_local=datetime(2026, 12, 24, 9, 0, tzinfo=timezone.utc))
         assert r_morn2["briefings"] == []
 
+        # No competing check-in while the morning briefing is still pending.
+        afternoon = datetime(2026, 12, 24, 15, 0, tzinfo=timezone.utc)
+        assert not world.proactive.tick_due(now_local=afternoon)["checkins"]
+        # Simulate delivery at 10:00 on the same clock as the scheduler.
+        delivered = t_morning.replace(hour=10, minute=0).isoformat(timespec="seconds")
+        with world.store.tx() as c:
+            c.execute("UPDATE life_signals SET consumed_at=?, episode_id=1 WHERE category='briefing'", (delivered,))
+        assert not world.proactive.tick_due(now_local=afternoon.replace(hour=13))["checkins"]
         # At 15:00 local (outside quiet hours, >12h idle): gentle life check-in fires!
-        r_aft = world.proactive.tick_due(now_local=datetime(2026, 12, 24, 15, 0, tzinfo=timezone.utc))
+        r_aft = world.proactive.tick_due(now_local=afternoon)
         assert r_aft["checkins"] == ["primary"]
     finally:
         world.close()

@@ -419,12 +419,19 @@ class TelegramBridge:
             return False
         try:
             first = json.loads(previous["attachments"])[0]
-            text = previous["content"].partition("\n\n[Telegram reply context")[0]
+            # Compare the complete caption before matching generated notes.
+            # A quoted example of a note in the caption is ordinary user text.
+            text = previous["content"]
             if filename:
-                if first.get("filename") != filename or text.partition("[Document attached:")[0].strip() != caption:
+                prefix = (caption + "\n\n" if caption else "") + "[Document attached:"
+                if first.get("filename") != filename or not text.startswith(prefix):
                     return False
-            elif first.get("kind") != "image" or text != (caption or "[Image attached]"):
-                return False
+            else:
+                expected = caption or "[Image attached]"
+                if first.get("kind") != "image" or (
+                    text != expected and not text.startswith(expected + "\n\n[Telegram reply context —")
+                ):
+                    return False
             path = Path(first["path"]).resolve()
             if path.parent != (self.world.config.home / "media").resolve() or path.stat().st_size != len(data):
                 return False
@@ -1266,10 +1273,13 @@ class TelegramBridge:
                 if raw_thumb:
                     img_ok, canon_mime, canon_ext, _ = validate_static_image_bytes(raw_thumb, max_bytes=MAX_THUMB_BYTES)
                     if img_ok:
+                        note = "[GIF/Animation attached — showing static Telegram preview frame only; raw animation was not decoded locally for security]"
+                        if self._legacy_media_replay(uid, being_id, raw_thumb, f"{text}\n\n{note}".strip()):
+                            self._advance_offset(uid + 1)
+                            continue
                         media_dir = self.world.config.home / "media"
                         out_path = save_download(media_dir, f"{receipt}_gif_preview{canon_ext}", raw_thumb, pending=pending)
                         attachments.append({"kind": "image", "mime_type": canon_mime, "path": str(out_path), "filename": out_path.name})
-                        note = "[GIF/Animation attached — showing static Telegram preview frame only; raw animation was not decoded locally for security]"
                     else:
                         note = "[GIF/Animation skipped: preview frame failed static image validation]"
                 else:
