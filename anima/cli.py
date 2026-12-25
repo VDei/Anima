@@ -622,7 +622,11 @@ def cmd_peer(args: argparse.Namespace) -> int:
             if not args.name or not args.url:
                 print("Provide --name and --url.")
                 return 2
-            p = world.federation.add_peer(name=args.name, url=args.url, token_env=args.token_env)
+            try:
+                p = world.federation.add_peer(name=args.name, url=args.url, token_env=args.token_env)
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
             print(f"Added peer '{p['name']}' -> {p['url']}")
             return 0
         if args.action == "remove":

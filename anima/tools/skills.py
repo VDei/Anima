@@ -25,7 +25,8 @@ MAX_SKILL_BYTES = 64_000
 
 def _sanitize_slug(raw: str) -> str:
     slug = _SLUG_RE.sub("-", str(raw or "").strip().lower()).strip("-_")
-    slug = slug[:64]
+    if len(slug) > 64:
+        raise ValueError("Skill slug exceeds 64 characters.")
     if not slug or slug in (".", ".."):
         raise ValueError("Skill slug must contain alphanumeric characters.")
     return slug
@@ -128,8 +129,9 @@ class SkillManager:
             raise ValueError(f"Directory {path.name} escapes room_root.")
         return True
 
-    def _safe_skill_path(self, slug: str, *, create: bool = True) -> Path:
-        clean = _sanitize_slug(slug)
+    def _safe_skill_path(self, clean: str, *, create: bool = True) -> Path:
+        if not re.fullmatch(r"[a-z0-9_-]{1,64}", clean):
+            raise ValueError("Invalid skill slug.")
         exists = self._assert_safe_dir(self.skills_dir, create=create)
         if not exists:
             raise FileNotFoundError(f"No skill named '{clean}'.")

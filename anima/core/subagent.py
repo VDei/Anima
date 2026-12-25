@@ -17,6 +17,7 @@ import uuid
 from typing import TYPE_CHECKING, Any
 
 from ..store import Store, utc_now
+from ..tools.output_buffer import OutputBuffer
 from ..tools.registry import ToolContext, available_tools, execute_tool
 
 if TYPE_CHECKING:
@@ -79,15 +80,24 @@ class SubagentRunner:
                 if not lock.acquire():
                     continue  # Another process still owns this task.
                 try:
-                    c.execute(
-                        "UPDATE background_tasks SET status='interrupted', error='Interrupted by process restart', "
-                        "ended_at=? WHERE id=?", (utc_now(), row["id"]),
-                    )
+                    self._interrupt(c, row["id"], "Interrupted by process restart")
                     recovered += 1
                 finally:
                     lock.release()
                     lock.path.unlink(missing_ok=True)
             return recovered
+
+    @staticmethod
+    def _interrupt(c, task_id: int, reason: str) -> bool:
+        row = c.execute(
+            "UPDATE background_tasks SET status='interrupted', ended_at=?, error=? "
+            "WHERE id=? AND status IN ('queued','running') RETURNING notify_when_done",
+            (utc_now(), reason, task_id),
+        ).fetchone()
+        if row and row["notify_when_done"]:
+            c.execute("INSERT INTO pending_task_notices(task_id, report_path) VALUES (?, '')", (task_id,))
+            return True
+        return False
 
     def deliver_pending_notices(self) -> None:
         for row in self.store.query("SELECT task_id FROM pending_task_notices ORDER BY task_id"):
@@ -112,15 +122,21 @@ class SubagentRunner:
             if not task:
                 return
             notify = bool(task["notify_when_done"])
+            done = task["status"] == "done"
+            outcome = "finished" if done else task["status"]
+            category = f"subagent_{task['status']}"
+            summary = (task["result_summary"][:1800] or "(no text output)") if done else (
+                f"Task {outcome} without a report. Check background_task status for task #{task_id}."
+            )
             self.world.monitors.record_signal(
                 being_id=task["being_id"],
-                category="subagent_done",
+                category=category,
                 severity="urgent" if notify else "normal",
-                title=f"Background task #{task_id} finished: {task['goal'][:90]}",
-                summary=task["result_summary"][:1800] or "(no text output)",
+                title=f"Background task #{task_id} {outcome}: {task['goal'][:90]}",
+                summary=summary,
                 detail={"task_id": task_id, "goal": task["goal"], "steps": task["steps"],
                         "model": task["model"], "report_path": task["report_path"]},
-                dedup_key=f"subagent_done:{task_id}",
+                dedup_key=f"{category}:{task_id}",
                 wake_if_urgent=notify,
             )
             c.execute("DELETE FROM pending_task_notices WHERE task_id=?", (task_id,))
@@ -146,7 +162,9 @@ class SubagentRunner:
         notify_when_done: bool = False,
         run_async: bool = True,
     ) -> dict[str, Any]:
-        clean_goal = str(goal or "").strip()[:1200]
+        clean_goal = str(goal or "").strip()
+        if len(clean_goal) > 1200:
+            raise ValueError("Background task goal exceeds 1200 characters.")
         if not clean_goal:
             raise ValueError("Background task goal cannot be empty.")
         clean_mode = "check" if str(mode or "").strip().lower() == "check" else "research"
@@ -194,16 +212,15 @@ class SubagentRunner:
             try:
                 return self._run_task(
                     task_id, being_id, clean_goal, clean_mode, step_limit,
-                    cancel_ev, parent_episode_id,
+                    cancel_ev, parent_episode_id, notify_failure=run_async and notify_when_done,
                 )
             except BaseException:
                 # A CLI interrupt must not leave a phantom running task in
                 # another daemon. Never overwrite a completed or cancelled task.
                 with self.store.tx() as c:
-                    c.execute(
-                        "UPDATE background_tasks SET status='interrupted', ended_at=?, error='Worker interrupted' "
-                        "WHERE id=? AND status IN ('queued','running')", (utc_now(), task_id),
-                    )
+                    queued = self._interrupt(c, task_id, "Worker interrupted")
+                if queued:
+                    self._deliver_notice(task_id)
                 raise
             finally:
                 self._release(task_id)
@@ -298,6 +315,8 @@ class SubagentRunner:
         max_steps: int,
         cancel_ev: threading.Event,
         parent_episode_id: int | None = None,
+        *,
+        notify_failure: bool = False,
     ) -> dict[str, Any]:
         if cancel_ev.is_set():
             return {"ok": False, "id": task_id, "status": "cancelled", "steps": 0, "result_summary": "", "report_path": "", "error": ""}
@@ -397,11 +416,16 @@ class SubagentRunner:
                             break
                         allowed, deny_reason = _filter_subagent_tool_call(tc.name, tc.arguments)
                         result = execute_tool(ctx, tc.name, tc.arguments) if allowed else f"Blocked: {deny_reason}"
+                        if len(result) > 8000:
+                            result = OutputBuffer(self.store).maybe_offload(
+                                being_id=being_id, episode_id=safe_parent_ep, tool_name=tc.name,
+                                label=f"Background task #{task_id}", content=result, force=True,
+                            )
                         messages.append({
                             "role": "tool",
                             "tool_call_id": tc.id,
                             "tool_name": tc.name,
-                            "content": result[:8000],
+                            "content": result,
                         })
                     if cancelled():
                         status = "cancelled"
@@ -472,7 +496,8 @@ class SubagentRunner:
                     else:
                         summary = final_text or err_text[:400] or "(completed with no summary)"
                     c.execute("UPDATE background_tasks SET result_summary=? WHERE id=?", (summary, task_id))
-                    if status == "done":
+                    # A synchronous caller already receives the failure directly.
+                    if status == "done" or (status == "failed" and notify_failure):
                         c.execute("INSERT INTO pending_task_notices(task_id, report_path) VALUES (?, ?)",
                                   (task_id, report_rel))
 
@@ -480,7 +505,7 @@ class SubagentRunner:
             "subagent_updated",
             {"id": task_id, "being_id": being_id, "status": status, "steps": steps, "summary": summary[:240]},
         )
-        if status == "done":
+        if status == "done" or (status == "failed" and notify_failure):
             self._deliver_notice(task_id)
         return {
             "ok": status == "done",

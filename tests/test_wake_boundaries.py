@@ -4395,3 +4395,211 @@ def test_attachment_omissions_are_visible_before_acting(home):
     assert "Incomplete email" in prompt(home)
     assert all(w in prompt(home) for w in result["warnings"])
     assert len(json.loads(home.store.query_one("SELECT attachments FROM messages WHERE channel='email'")["attachments"])) == 8
+
+
+@pytest.mark.parametrize("kind", ["png", "jpeg", "webp", "gif", "invalid"])
+def test_inline_photo_without_filename_follows_normal_image_rules(home, kind):
+    from pathlib import Path
+    mailbox(home, "creator@example.org", "Photograph")
+    msg = EmailMessage()
+    msg["From"] = "creator@example.org"
+    msg.set_content('<img src="cid:test">', subtype="html")
+    raw = {"png": b"\x89PNG\r\n\x1a\nabc", "jpeg": b"\xff\xd8\xfftest", "webp": b"RIFF....WEBPtest",
+           "gif": b"GIF89atest", "invalid": b"bad"}[kind]
+    msg.add_related(raw, maintype="image", subtype=kind if kind != "invalid" else "png", cid="<test>")
+    (home.config.home / "inbox/test.eml").write_bytes(msg.as_bytes())
+    assert home.email_channel.poll_once(defer_wake=True)["creator_delivered"] == 1
+    row = home.conversation("primary")[-1]
+    if kind in ("gif", "invalid"):
+        assert not row["attachments"] and "security policy" in row["content"]
+    else:
+        att, = row["attachments"]
+        assert att["mime_type"] == f"image/{kind}" and Path(att["path"]).read_bytes() == raw
+        assert home.wake_being("primary", "pending")["ok"]
+        assert home.router.complete_with_failover.call_args.kwargs["messages"][0]["images"]
+
+
+@pytest.mark.parametrize("outcome", ["failed", "cancelled", "lost", "interrupted", "deferred"])
+@pytest.mark.parametrize("notify", [True, False])
+def test_requested_background_failure_notice_is_durable_and_scoped(home, notify, outcome):
+    nora = companion(home)
+    if outcome == "lost":
+        with home.store.tx() as c:
+            c.execute("INSERT INTO background_tasks(being_id, goal, mode, status, started_at, notify_when_done) "
+                      "VALUES (?, 'Study', 'research', 'running', ?, ?)",
+                      (nora, datetime.now(timezone.utc).isoformat(), int(notify)))
+    elif outcome == "interrupted":
+        home.router.complete_with_failover.side_effect = KeyboardInterrupt
+        with pytest.raises(KeyboardInterrupt):
+            home.subagents.start(being_id=nora, goal="Study", run_async=False, notify_when_done=notify)
+    else:
+        started, go = threading.Event(), threading.Event()
+
+        def provider(*args, **kwargs):
+            started.set()
+            assert go.wait(5)
+            raise ProviderError("offline")
+
+        home.router.complete_with_failover.side_effect = provider
+        with patch.object(home.monitors, "record_signal", side_effect=(
+                RuntimeError("wait") if outcome == "deferred" else home.monitors.record_signal)):
+            task = home.subagents.start(being_id=nora, goal="Study", run_async=True, notify_when_done=notify)
+            try:
+                assert started.wait(5)
+                thread = home.subagents._threads[task["id"]]
+                if outcome == "cancelled":
+                    assert home.subagents.cancel(task["id"])["ok"]
+            finally:
+                go.set()
+            thread.join(5)
+            assert not thread.is_alive()
+        if notify and outcome == "deferred":
+            assert home.store.query("SELECT * FROM pending_task_notices")
+    with closing(World(Config.load(home.config.home))) as again:
+        again.start_daemon()
+        home.subagents.deliver_pending_notices()
+        assert not home.store.query("SELECT * FROM pending_task_notices")
+    assert not home.monitors.unconsumed_signals("primary")
+    queue = home.monitors.unconsumed_signals(nora)
+    if notify and outcome != "cancelled":
+        signal, = queue
+        category = "subagent_interrupted" if outcome in ("lost", "interrupted") else "subagent_failed"
+        assert signal["category"] == category and signal["severity"] == "urgent"
+        assert home.get_being(nora)["wake_requested_at"] and "without a report" in signal["summary"]
+    else:
+        assert not queue
+
+
+@pytest.mark.parametrize("alternate", [True, False])
+@pytest.mark.parametrize("reverse", [True, False])
+def test_mixed_mime_keeps_order_and_scopes_alternatives(home, alternate, reverse):
+    mailbox(home, "creator@example.org", "Lunch")
+    msg = EmailMessage()
+    msg["From"] = "creator@example.org"
+    msg.make_mixed()
+    plain = EmailMessage()
+    plain.set_content("Lunch at noon.")
+    if alternate:
+        plain.add_alternative("<b>Duplicate representation</b>", subtype="html")
+    html = EmailMessage()
+    html.set_content("<p>Now 1pm &amp; a new room.</p>", subtype="html")
+    html.add_related(b"\x89PNG\r\n\x1a\nabc", maintype="image", subtype="png", cid="<room>")
+    for part in ([html, plain] if reverse else [plain, html]):
+        msg.attach(part)
+    (home.config.home / "inbox/test.eml").write_bytes(msg.as_bytes())
+    summary, = home.email_channel.read_recent_summaries()
+    assert home.email_channel.poll_once(defer_wake=True)["creator_delivered"] == 1
+    row, = home.conversation("primary")
+    assert len(row["attachments"]) == 1
+    for letter in (row["content"], summary["snippet"]):
+        assert letter.count("Lunch at noon.") == letter.count("Now 1pm & a new room.") == 1
+        assert (letter.index("Now 1pm") < letter.index("Lunch at noon.")) == reverse
+        assert "Duplicate representation" not in letter
+
+
+def test_task_goal_is_never_silently_truncated(home):
+    home.router.complete_with_failover.side_effect = [(Reply(text="Report"), "openai:bg")]
+    ctx = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config,
+                      subagents=home.subagents)
+    goal = "A" * 1199 + "!"
+    result = execute_tool(ctx, "background_task", {"action": "start", "goal": goal + "?"})
+    assert "1200" in result and not home.subagents.list_tasks()
+    home.router.complete_with_failover.assert_not_called()
+    assert home.subagents.start(being_id="primary", goal=goal, run_async=False)["ok"]
+    assert goal in home.router.complete_with_failover.call_args.kwargs["messages"][0]["text"]
+
+
+def test_large_playbook_remains_retrievable_by_its_worker_only(home):
+    from anima.tools.skills import SkillManager
+    nora = companion(home)
+    SkillManager(home.config.rooms_dir, nora).save_skill("travel", content="a" * 8500 + " Cancel the trip.")
+    home.router.complete_with_failover.side_effect = [
+        tool("skill", action="read", slug="travel"),
+        tool("inspect_output", action="read", output_id=1, offset=8000),
+        (Reply(text="Cancel."), "openai:bg"),
+    ]
+    assert home.subagents.start(being_id=nora, goal="Check the playbook", run_async=False)["ok"]
+    results = [m["content"] for m in home.router.complete_with_failover.call_args.kwargs["messages"]
+               if m["role"] == "tool"]
+    assert len(results[0]) < 8000 and "inspect_output" in results[0] and "output #1" in results[0]
+    assert "Cancel the trip." in results[1]
+    ctx = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config)
+    assert "not found" in execute_tool(ctx, "inspect_output", {"action": "read", "output_id": 1})
+
+
+def test_upcoming_filter_and_countdown_agree_with_pending_alert(home):
+    add_calendar(home, ("old", "Archived", -95, -90), ("live", "Active", -25, 30), ("future", "Train", 4, 10))
+    ctx = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config,
+                      connectors=home.connectors)
+    events = execute_tool(ctx, "connectors", {"action": "calendar_upcoming"})
+    assert "Archived" not in events and "Active" in events and "Train" in events
+    initial = next(a for a in home.monitors.unconsumed_signals("primary") if a["category"] == "meeting_prep")
+    instant = datetime.fromisoformat(initial["detail"]["start"]) - timedelta(seconds=40)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return instant.astimezone(tz)
+
+    with patch("anima.core.monitors.datetime", Clock), patch("anima.tools.connectors.datetime", Clock):
+        reminder = next(a for a in home.monitors.unconsumed_signals("primary") if a["category"] == "meeting_prep")
+        prep = execute_tool(ctx, "connectors", {"action": "meeting_prep"})
+        assert "in 1m" in reminder["title"] and reminder["detail"]["minutes_until"] == 1
+        assert "In 1m" in prep
+
+
+@pytest.mark.parametrize("kind", ["peer", "monitor", "skill"])
+def test_long_alias_cannot_overwrite_a_different_target(home, kind, capsys):
+    if kind == "peer":
+        alias = "Т" * 60
+        old, new = "http://127.0.0.1:1", "http://127.0.0.1:2"
+        hub = home.federation
+        first = hub.add_peer(name=alias, url=old)
+        assert post_json(home, "/api/peers", dict(name=alias + "2", url=new))[0] == 400
+        assert cli.main(["--home", str(home.config.home), "peer", "add", "--name", alias + "2", "--url", new]) == 2
+        assert "60" in capsys.readouterr().err
+        assert hub.list_peers() == [first]
+    elif kind == "monitor":
+        alias = "Т" * 80
+        original = home.monitors.add_monitor(kind="system_metric", name=alias, enabled=False)
+        assert post_json(home, "/api/monitors", dict(name=alias + "2", kind="email_triage", enabled=True))[0] == 400
+        assert home.monitors.list_monitors() == [original]
+    else:
+        from anima.tools.skills import SkillManager
+        skills = SkillManager(home.config.rooms_dir, "primary")
+        for size in (63, 64):
+            slug = "a" * size
+            saved = skills.save_skill(slug, content="Original")
+            assert (home.config.rooms_dir / "primary" / saved["path"]).is_file()
+            with pytest.raises(ValueError, match="64"):
+                skills.save_skill(slug + "-v2", content="Second")
+            with pytest.raises(ValueError, match="64"):
+                skills.archive_skill(slug + "-v2")
+            assert skills.read_skill(slug)["content"] == "Original"
+
+
+@pytest.mark.parametrize("key", ["from_instance", "from_being_id", "from_being_name"])
+def test_long_sender_cannot_join_a_similar_named_peer_thread(home, key):
+    cfg = home.config
+    cfg.federation_enabled = True
+    cfg.federation_token = "test"
+    hub = home.federation
+    hub.add_peer(name="a" * 60, url="http://127.0.0.1:1")
+    payload = {"from_instance": "Lane", "text": "Hi", key: "a" * 61}
+    result = hub.receive_inbox(payload, wake_async=False)
+    assert not result["ok"] and result["status_code"] == 400
+    assert not home.store.query("SELECT * FROM messages")
+    assert not home.store.query("SELECT key FROM kv WHERE key LIKE 'fed_%'")
+
+
+@pytest.mark.parametrize("key", ["instance", "to_being"])
+def test_oversized_peer_response_never_rebinds_a_dialog(home, key):
+    cfg = home.config
+    cfg.federation_enabled = True
+    cfg.federation_token = "test"
+    hub = home.federation
+    hub.add_peer(name="Friend", url="http://127.0.0.1:1")
+    hub._signed_request = Mock(return_value={"ok": True, "instance": "Lane", key: "x" * 61})
+    result = hub.send_to_peer(from_being_id="primary", peer_name="Friend", text="Hello")
+    assert not result["ok"] and result["delivery_unknown"]
+    assert not home.store.query("SELECT key FROM kv WHERE key LIKE 'fed_instance:%' OR key LIKE 'fed_reply:%'")

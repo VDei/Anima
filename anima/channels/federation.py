@@ -94,6 +94,10 @@ def _looks_like_closing(text: str) -> bool:
     return len(residual_words) <= 2
 
 
+def _valid_peer_id(value: Any) -> bool:
+    return isinstance(value, str) and len(value.strip()) <= 60 and not re.search(r"[\x00-\x1f]", value.strip())
+
+
 def _message_limit_error(text: Any, topic: Any, thread_id: Any, to_being: Any) -> str:
     """Reject before charging a turn or silently changing the message or address."""
     for key, value, limit in (("text", text, 4000), ("topic", topic, 120),
@@ -265,7 +269,9 @@ class FederationHub:
     # ---- Peer registry ----
 
     def add_peer(self, *, name: str, url: str, token_env: str = "FEDERATION_TOKEN", enabled: bool | None = None) -> dict[str, Any]:
-        clean_name = _clean_single_line(name, 60)
+        clean_name = str(name or "").strip()
+        if not _valid_peer_id(clean_name):
+            raise ValueError("Peer name must fit on one line of up to 60 characters.")
         clean_url = str(url or "").strip().rstrip("/")
         if not clean_name:
             raise ValueError("Peer name is required.")
@@ -334,8 +340,8 @@ class FederationHub:
                 continue
             peer = self.get_peer(c)
             if peer:
-                return str(peer["name"]).lower().strip()[:60]
-        return str(raw_key or "").lower().strip()[:60] or "remote"
+                return str(peer["name"]).lower().strip()
+        return str(raw_key or "").lower().strip() or "remote"
 
     @staticmethod
     def _thread_key(peer: str, local: str, remote: str) -> str:
@@ -527,7 +533,7 @@ class FederationHub:
         cooldown = 5 if raw_cd is None else int(raw_cd)
         if max_per_hour <= 0 and cooldown <= 0:
             return True, ""
-        kv_key = f"fed_rl:{direction}:{peer_key.lower()[:60]}"
+        kv_key = f"fed_rl:{direction}:{peer_key.lower()}"
         with self.store.tx():
             raw = self.store.kv_get(kv_key, [])
             stamps = [float(t) for t in raw if isinstance(t, (int, float)) and (now - float(t)) < 3600.0] if isinstance(raw, list) else []
@@ -638,7 +644,8 @@ class FederationHub:
         route = self._route(peer)
         try:
             data = self._signed_request(f"{peer['url']}/api/federation/ping", tok, payload=None, method="GET")
-            if not isinstance(data, dict) or data.get("ok") is not True:
+            if (not isinstance(data, dict) or data.get("ok") is not True
+                    or not _valid_peer_id(data.get("instance", ""))):
                 return {"ok": False, "peer": peer["name"], "error": "Peer did not confirm the ping."}
             with self.store.tx() as c:
                 current = self.get_peer(peer_name)
@@ -690,7 +697,12 @@ class FederationHub:
 
         clean_topic = _clean_single_line(topic, 120)
         being = self.world.get_being(from_being_id)
-        from_name = _clean_single_line((being or {}).get("name") or from_being_id, 60)
+        instance = self.instance_name()
+        if not _valid_peer_id(instance) or not _valid_peer_id(from_being_id):
+            return {"ok": False, "error": "Federation sender identifiers must fit on one line of up to 60 characters."}
+        from_name = (being or {}).get("name") or from_being_id
+        if not _valid_peer_id(from_name):
+            from_name = from_being_id
         # Reserve both counters across processes. Never hold a SQLite write
         # transaction over HTTP, including when a peer calls us back.
         rate_key = f"fed_rl:out:{peer_key}"
@@ -750,7 +762,7 @@ class FederationHub:
             }
 
         payload = {
-            "from_instance": self.instance_name(),
+            "from_instance": instance,
             "from_being_id": from_being_id,
             "from_being_name": from_name,
             "to_being": to_being,
@@ -764,6 +776,8 @@ class FederationHub:
         try:
             resp = self._signed_request(f"{peer['url']}/api/federation/inbox", tok, payload=payload, method="POST")
             if not isinstance(resp, dict) or not isinstance(resp.get("ok"), bool):
+                return unconfirmed()
+            if resp["ok"] and not all(_valid_peer_id(resp.get(key, "")) for key in ("instance", "to_being")):
                 return unconfirmed()
             if resp["ok"] is False:
                 release_reservation()
@@ -819,6 +833,8 @@ class FederationHub:
     # ---- Inbound ----
 
     def receive_inbox(self, payload: dict[str, Any], *, wake_async: bool = True) -> dict[str, Any]:
+        if not all(_valid_peer_id(payload.get(key, "")) for key in ("from_instance", "from_being_id", "from_being_name")):
+            return {"ok": False, "status_code": 400, "error": "Invalid peer sender identifier."}
         from_inst = _clean_single_line(payload.get("from_instance") or "remote", 60) or "remote"
         from_name = _clean_single_line(payload.get("from_being_name") or payload.get("from_being_id") or from_inst, 60) or from_inst
         to_ref = payload.get("to_being", "primary")

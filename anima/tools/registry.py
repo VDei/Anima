@@ -407,7 +407,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "parameters": _schema(
             {
                 "action": {"type": "string", "enum": ["save", "list", "read", "search", "archive"], "description": "Action to perform."},
-                "slug": {"type": "string", "description": "Short filename slug (e.g. 'vps-health-check') for save/read/archive."},
+                "slug": {"type": "string", "description": "Filename slug up to 64 characters (e.g. 'vps-health-check') for save/read/archive."},
                 "name": {"type": "string", "description": "Human-friendly skill title (for save)."},
                 "summary": {"type": "string", "description": "One-sentence summary of when/why to use this skill (for save)."},
                 "triggers": {"type": "array", "items": {"type": "string"}, "description": "Keywords/triggers that should surface this skill."},
@@ -459,7 +459,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "parameters": _schema(
             {
                 "action": {"type": "string", "enum": ["list", "add", "remove", "check_now", "signals"], "description": "Action to perform."},
-                "name": {"type": "string", "description": "Monitor name (for add)."},
+                "name": {"type": "string", "description": "Monitor name up to 80 characters (for add)."},
                 "kind": {"type": "string", "enum": ["http", "calendar", "email_triage", "system_metric"], "description": "Monitor kind (for add)."},
                 "config": {"type": "object", "description": "Kind-specific config JSON (e.g. {url, track_change} for http)."},
                 "interval_minutes": {"type": "integer", "description": "Check interval in minutes (default 15)."},
@@ -475,7 +475,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "parameters": _schema(
             {
                 "action": {"type": "string", "enum": ["start", "status", "list", "cancel"], "description": "Action to perform."},
-                "goal": {"type": "string", "description": "Clear read-only research or verification goal (for start)."},
+                "goal": {"type": "string", "description": "Clear read-only research or verification goal (for start, up to 1200 characters)."},
                 "mode": {"type": "string", "enum": ["research", "check"], "description": "Task mode (default 'research')."},
                 "notify_when_done": {"type": "boolean", "description": "If true, wake you immediately when the subagent finishes."},
                 "task_id": {"type": "integer", "description": "Task ID (for status/cancel)."},
@@ -1296,7 +1296,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 if type(hours) is not int or not 1 <= hours <= 336:
                     return "hours_ahead must be an integer from 1 to 336."
                 cal = ctx.connectors.format_calendar_summary(
-                    hours_ahead=hours, today=act == "calendar_today", offset=offset,
+                    hours_ahead=hours, hours_behind=0, today=act == "calendar_today", offset=offset,
                     conflicts_only=act == "calendar_conflicts",
                 )
                 if act == "calendar_conflicts":

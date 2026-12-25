@@ -15,6 +15,7 @@ import email.header
 import email.policy
 import email.utils
 import hashlib
+import html
 import imaplib
 import logging
 import quopri
@@ -97,19 +98,22 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
     to_raw = _decode_header_str(msg.get("To")).replace("\r", " ").replace("\n", " ").strip()
     date_raw = str(msg.get("Date") or "").strip()
 
-    plain_parts: list[str] = []
-    html_parts: list[str] = []
     raw_attachments: list[dict[str, Any]] = []
     oversized = excess = 0
 
     # MIME walks descend into attached letters. Keep each forwarded message
     # intact, without treating its text or files as part of the cover letter.
-    stack = [msg]
-    while stack:
-        part = stack.pop()
+    def read_part(part) -> tuple[str, bool]:
+        nonlocal oversized, excess
         disp = str(part.get_content_disposition() or "").lower()
         ctype = str(part.get_content_type() or "application/octet-stream").lower()
         fname = part.get_filename()
+        # A related image often has only a Content-ID and inline disposition.
+        # Apply the same byte validation and attachment limits as for named files.
+        if not fname and ctype.startswith("image/"):
+            fname = f"inline-{len(raw_attachments) + 1}." + {
+                "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif",
+            }.get(ctype, "img")
         attached = disp == "attachment" or bool(fname)
         if part.is_multipart():
             if ctype in ("message/rfc822", "message/global"):
@@ -131,12 +135,17 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
                 payload = part.as_bytes()
                 fname = fname or "attachment.mime"
             else:
-                stack.extend(reversed(part.get_payload()))
-                continue
+                # Only alternatives are duplicate representations. A mixed
+                # container can include a correction in a different format.
+                parts = [read_part(child) for child in part.get_payload()]
+                bodies = [(text, plain) for text, plain in parts if text.strip()]
+                if ctype == "multipart/alternative":
+                    return next((entry for entry in bodies if entry[1]), bodies[0] if bodies else ("", False))
+                return "\n".join(text for text, _ in bodies), any(plain for _, plain in bodies)
         else:
             payload = part.get_payload(decode=True)
             if payload is None:
-                continue
+                return "", False
         if attached:
             if len(payload) > MAX_DOC_BYTES:
                 oversized += 1
@@ -148,20 +157,16 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
                     "mime_type": ctype,
                     "bytes": payload,
                 })
-            continue
+            return "", False
         charset = part.get_content_charset() or "utf-8"
         if ctype == "text/plain":
-            plain_parts.append(_decode_text(payload, charset))
-        elif ctype == "text/html":
-            html_parts.append(_decode_text(payload, charset))
+            return _decode_text(payload, charset), True
+        if ctype == "text/html":
+            stripped = _HTML_TAG_RE.sub(" ", _decode_text(payload, charset))
+            return re.sub(r"[ \t]{2,}", " ", html.unescape(stripped)), False
+        return "", False
 
-    if any(p.strip() for p in plain_parts):
-        body = "\n".join(plain_parts).strip()
-    elif html_parts:
-        stripped = _HTML_TAG_RE.sub(" ", "\n".join(html_parts))
-        body = re.sub(r"[ \t]{2,}", " ", stripped).strip()
-    else:
-        body = ""
+    body = read_part(msg)[0].strip()
 
     omissions = []
     if oversized:

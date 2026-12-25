@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -393,8 +394,10 @@ class MonitorEngine:
             if r["category"] == "meeting_prep" and r["dedup_key"].startswith("cal_prep:"):
                 start = _parse_iso(r["detail"].get("start"))
                 if start:
-                    minutes = int((start - datetime.now(timezone.utc)).total_seconds() // 60)
-                    r["title"] = f"Upcoming meeting in {minutes}m" if minutes >= 0 else "Meeting"
+                    seconds = (start - datetime.now(timezone.utc)).total_seconds()
+                    minutes = max(0, math.ceil(seconds / 60))
+                    r["detail"]["minutes_until"] = minutes
+                    r["title"] = f"Upcoming meeting in {minutes}m" if seconds >= 0 else "Meeting"
         return rows
 
     def recent_signals(self, being_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
@@ -500,7 +503,9 @@ class MonitorEngine:
         k = str(kind or "").strip().lower()
         if k not in VALID_MONITOR_KINDS:
             raise ValueError(f"Monitor kind must be one of: {', '.join(VALID_MONITOR_KINDS)}")
-        clean_name = str(name or "").strip()[:80]
+        clean_name = str(name or "").strip()
+        if len(clean_name) > 80:
+            raise ValueError("Monitor name exceeds 80 characters.")
         if not clean_name:
             raise ValueError("Monitor name is required.")
         if config is not None and not isinstance(config, dict):
