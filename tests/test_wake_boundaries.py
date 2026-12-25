@@ -4284,3 +4284,114 @@ def test_saved_http_flags_never_infer_urgency_from_truthy_strings(home, value):
             public.assert_called_once_with(url)
             assert result["signals"][0]["severity"] == ("urgent" if value is True else "normal")
         assert bool(home.get_being()["wake_requested_at"]) is (value is True)
+
+
+@pytest.mark.parametrize("rule,expected", [
+    ("FREQ=DAILY;COUNT=3", [7, 9, 10]),
+    ("FREQ=DAILY;UNTIL=20260310T063000Z", [7, 9, 10]),
+    ("FREQ=WEEKLY;BYDAY=SA,SU;COUNT=3", [7, 14, 15]),
+])
+@pytest.mark.parametrize("lower", [7, 10])
+def test_local_clock_gap_never_consumes_recurrence_count(rule, expected, lower):
+    from anima.tools.connectors import parse_ics_events
+    raw = ("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:clock\nDTSTART;TZID=America/New_York:20260307T023000\n"
+           f"RRULE:{rule}\nEND:VEVENT\nEND:VCALENDAR")
+    items = parse_ics_events(raw, window_start=datetime(2026, 3, lower, tzinfo=timezone.utc),
+                             window_end=datetime(2026, 3, 25, tzinfo=timezone.utc))
+    assert [(ev["_start_dt"].day, ev["_start_dt"].hour) for ev in items] == [
+        (d, 7 if d == 7 else 6) for d in expected if d >= lower
+    ]
+
+
+@pytest.mark.parametrize("key", ["urgent_prep_minutes", "meeting_prep_minutes", "hours_ahead"])
+def test_calendar_monitor_malformed_windows_do_not_replace_settings(home, key):
+    item = dict(kind="calendar", name="Trip")
+    home.monitors.add_monitor(**item, config={key: 1})
+    for bad in [None, "0", False, -1, 0.1, [], *([0] if key == "hours_ahead" else [])]:
+        assert post_json(home, "/api/monitors", dict(item, config={key: bad}))[0] == 400
+        assert home.monitors.list_monitors()[0]["config"] == {key: 1}
+
+
+@pytest.mark.parametrize("prep,urgent,seconds,expected", [
+    (0, 25, 30, None), (1, 25, 61, None), (60, 0, 15 * 60, "normal"),
+    (60, 0, 30, "normal"), (60, 1, 61, "normal"), (60, 1, 60, "urgent"),
+])
+def test_prep_windows_allow_exact_short_or_zero_settings(home, prep, urgent, seconds, expected):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    file = home.config.home / "events.ics"
+    file.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:tiny\nSUMMARY:Now\n"
+                    f"DTSTART:{now + timedelta(seconds=seconds):%Y%m%dT%H%M%SZ}\n"
+                    "DURATION:PT1H\nEND:VEVENT\nEND:VCALENDAR\n")
+    home.config.connectors_enabled = True
+    home.config.calendar_ics_paths = [str(file)]
+    mon = home.monitors.add_monitor(kind="calendar", name="Tiny", config={
+        "meeting_prep_minutes": prep, "urgent_prep_minutes": urgent,
+    })
+    home.monitors.run_monitor(mon, now_utc=now)
+    queue = home.monitors.unconsumed_signals("primary")
+    assert [s["severity"] for s in queue] == ([expected] if expected else [])
+    assert bool(home.get_being()["wake_requested_at"]) is (expected == "urgent")
+
+
+def test_pending_calendar_receipts_outlive_cooldown_without_blocking_promotion(home):
+    add_calendar(home, ("first", "Train", 240, 260), ("other", "Car", 250, 280))
+    mon = home.monitors.add_monitor(kind="calendar", name="Early", config={"meeting_prep_minutes": 320})
+    home.monitors.run_monitor(mon)
+    home.config.save()
+    initial = home.monitors.unconsumed_signals("primary")
+    assert len(initial) == 3
+    with home.store.tx() as c:
+        c.execute("UPDATE life_signals SET created_at='2025-01-01T00:00:00+00:00'")
+    with closing(World(Config.load(home.config.home))) as w:
+        w.monitors.run_monitor(mon)
+        assert [s["id"] for s in w.monitors.unconsumed_signals("primary")] == [s["id"] for s in initial]
+        w.monitors.run_monitor(mon, now_utc=datetime.now(timezone.utc) + timedelta(minutes=230))
+        final = w.monitors.unconsumed_signals("primary")
+        assert len(final) == 3 and all(s["severity"] == "urgent" for s in final)
+
+
+@pytest.mark.parametrize("size", [8000, 8001, 22000, 130000])
+def test_creator_email_keeps_last_instruction_and_complete_room_copy(home, size):
+    from pathlib import Path
+    from anima.core.being import BeingRoom
+    mailbox(home, "creator@example.org", "Itinerary")
+    msg = EmailMessage()
+    msg["From"] = "creator@example.org"
+    msg["Subject"] = "Itinerary"
+    tail = " Cancel this trip."
+    body = "🚈" * (size - len(tail)) + tail
+    msg.set_content(body)
+    (home.config.home / "inbox/test.eml").write_bytes(msg.as_bytes())
+    home.config.save()
+    assert home.email_channel.poll_once(defer_wake=True)["creator_delivered"] == 1
+    with closing(World(Config.load(home.config.home))) as other:
+        assert other.email_channel.poll_once(defer_wake=True)["creator_delivered"] == 0
+    letter, = home.store.query("SELECT * FROM messages WHERE channel='email'")
+    docs = json.loads(letter["attachments"])
+    assert home.wake_being("primary", "pending")["ok"]
+    assert tail in prompt(home) and tail in letter["content"]
+    if size <= 8000:
+        assert body in letter["content"] and not docs
+    else:
+        assert "Preview only" in prompt(home)
+        assert "".join(Path(d["path"]).read_text() for d in docs) == body
+        for d in docs:
+            assert d["room_path"] in prompt(home)
+            assert Path(d["path"]).read_text() in BeingRoom(home.config.rooms_dir, "primary").read_file(d["room_path"])
+
+
+def test_attachment_omissions_are_visible_before_acting(home):
+    mailbox(home, "creator@example.org", "Receipts")
+    msg = EmailMessage()
+    msg["From"] = "creator@example.org"
+    msg.set_content("Add these together")
+    for i in range(10):
+        msg.add_attachment(b"x" * (100 if i == 0 else 5), maintype="text", subtype="plain", filename=f"{i}.txt")
+    (home.config.home / "inbox/test.eml").write_bytes(msg.as_bytes())
+    with patch("anima.channels.email_channel.MAX_DOC_BYTES", 50):
+        result = home.email_channel.poll_once(defer_wake=True)
+    assert len(result["warnings"]) == 2
+    assert home.wake_being("primary", "pending")["ok"]
+    assert "Incomplete email" in prompt(home)
+    assert all(w in prompt(home) for w in result["warnings"])
+    assert len(json.loads(home.store.query_one("SELECT attachments FROM messages WHERE channel='email'")["attachments"])) == 8

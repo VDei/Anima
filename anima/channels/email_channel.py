@@ -100,6 +100,7 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
     plain_parts: list[str] = []
     html_parts: list[str] = []
     raw_attachments: list[dict[str, Any]] = []
+    oversized = excess = 0
 
     # MIME walks descend into attached letters. Keep each forwarded message
     # intact, without treating its text or files as part of the cover letter.
@@ -137,7 +138,11 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
             if payload is None:
                 continue
         if attached:
-            if len(payload) <= MAX_DOC_BYTES:
+            if len(payload) > MAX_DOC_BYTES:
+                oversized += 1
+            elif len(raw_attachments) >= 8:
+                excess += 1
+            else:
                 raw_attachments.append({
                     "filename": sanitize_filename(_decode_header_str(fname) or "attachment"),
                     "mime_type": ctype,
@@ -158,16 +163,22 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
     else:
         body = ""
 
+    omissions = []
+    if oversized:
+        omissions.append(f"{oversized} attachment(s) exceeded the file size limit.")
+    if excess:
+        omissions.append(f"{excess} attachment(s) exceeded the eight-attachment limit.")
     return {
         "message_id": msg_id,
-        "subject": subject[:300],
+        "subject": subject[:300] + ("… [truncated]" if len(subject) > 300 else ""),
         "from_raw": from_raw[:200],
         "sender_addr": sender_addr,
         "single_sender": single_sender,
         "to_raw": to_raw[:200],
         "date_raw": date_raw[:100],
-        "body": body[:20_000],
-        "attachments": raw_attachments[:8],
+        "body": body,
+        "attachments": raw_attachments,
+        "omissions": omissions,
     }
 
 
@@ -432,6 +443,8 @@ class EmailChannel:
                 if warnings is not None and "Partial inbox. Invalid message." not in warnings:
                     warnings.append("Partial inbox. Invalid message.")
                 continue
+            if warnings is not None:
+                warnings.extend(parsed["omissions"])
             triage = classify_email_triage(parsed["subject"], parsed["from_raw"], parsed["body"])
             out.append({
                 "message_id": parsed["message_id"],
@@ -443,6 +456,24 @@ class EmailChannel:
                 "triage": triage,
             })
         return out
+
+    def _creator_body(self, recipient: str, uid_hash: str, body: str, files: list[dict[str, Any]]) -> str:
+        """Show both ends of a long letter and keep a readable copy in the recipient's room."""
+        if len(body) <= 8000:
+            return body
+        inbox = self.world.config.rooms_dir / recipient / "inbox"
+        # Even with four-byte Unicode, each part fits BeingRoom.MAX_FILE_BYTES.
+        from ..core.being import BeingRoom
+        chunk = BeingRoom.MAX_FILE_BYTES // 4
+        paths = []
+        for index, start in enumerate(range(0, len(body), chunk), 1):
+            data = body[start:start + chunk].encode("utf-8")
+            dest = save_download(inbox, f"email_{uid_hash}_body_{index:03d}.txt", data)
+            paths.append(f"inbox/{dest.name}")
+            files.append({"kind": "document", "mime_type": "text/plain", "path": str(dest),
+                          "room_path": paths[-1], "filename": dest.name, "size_bytes": len(data)})
+        return (f"[Preview only. Read the full email before acting with room_file: {', '.join(paths)}]\n"
+                + body[:6000] + "\n[... middle omitted ...]\n" + body[-2000:])
 
     def _ingest_attachments(
         self,
@@ -491,7 +522,10 @@ class EmailChannel:
                 "size_bytes": len(raw_bytes),
             })
             if extracted.get("ok") and extracted.get("text"):
-                wrapped = wrap_untrusted_document(fname, extracted["text"][:6000])
+                suffix = "\n[Preview truncated. Read the saved file for more.]" if (
+                    len(extracted["text"]) > 6000 or extracted.get("truncated")
+                ) else ""
+                wrapped = wrap_untrusted_document(fname, extracted["text"][:6000] + suffix)
                 doc_notes.append(f"Email attachment `{fname}` saved to `room/inbox/{doc_path.name}`:\n{wrapped}")
             else:
                 doc_notes.append(f"Email attachment `{fname}` saved to `room/inbox/{doc_path.name}` ({len(raw_bytes)} bytes).")
@@ -573,10 +607,14 @@ class EmailChannel:
                 # selects the recipient of non-creator triage signals.
                 recipient = "primary"
                 saved_atts, doc_notes = self._ingest_attachments(recipient, uid_hash, parsed["attachments"])
+                body = self._creator_body(recipient, uid_hash, parsed["body"], saved_atts)
                 if not still_current() or not cfg.email_channel_enabled or not self.is_creator_address(sender_addr):
                     raise RuntimeError("Mailbox settings changed during attachment processing. Retry on next poll.")
                 header_line = f"[Email from {parsed['from_raw']}] Subject: {parsed['subject']}"
-                body_wrapped = wrap_untrusted_external(f"email:{sender_addr}", parsed["body"][:8000])
+                if parsed["omissions"]:
+                    warnings.extend(parsed["omissions"])
+                    header_line += "\n[Incomplete email. " + " ".join(parsed["omissions"]) + "]"
+                body_wrapped = wrap_untrusted_external(f"email:{sender_addr}", body)
                 full_text = header_line + "\n" + body_wrapped
                 if doc_notes:
                     full_text += "\n\n" + "\n\n".join(doc_notes)

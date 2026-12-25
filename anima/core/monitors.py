@@ -60,6 +60,20 @@ def _http_config(cfg: dict[str, Any], *, saved: bool = False) -> dict[str, Any]:
     return checked
 
 
+def _calendar_windows(cfg: dict[str, Any], *, saved: bool = False) -> tuple[int, int, int]:
+    """Zero minutes opts out of prep or escalation. A scan needs a positive horizon."""
+    def number(key: str, default: int, minimum: int = 0) -> int:
+        value = cfg.get(key, default)
+        if saved and isinstance(value, str) and value.strip().isdecimal():
+            value = int(value)
+        if type(value) is not int or value < minimum:
+            raise ValueError(f"Calendar config.{key} must be an integer >= {minimum}.")
+        return value
+
+    return (number("hours_ahead", 36, 1), number("meeting_prep_minutes", 60),
+            number("urgent_prep_minutes", 25))
+
+
 def _parse_iso(ts: str | None) -> datetime | None:
     if not ts:
         return None
@@ -317,8 +331,11 @@ class MonitorEngine:
             if dedup_key:
                 cutoff = (now_dt - timedelta(minutes=max(1, int(cooldown_minutes)))).isoformat(timespec="seconds")
                 dup = self.store.query_one(
-                    "SELECT id FROM life_signals WHERE being_id = ? AND dedup_key = ? AND created_at >= ? LIMIT 1",
-                    (being_id, dedup_key[:160], cutoff),
+                    # The cooldown can expire while a resident is still asleep.
+                    # Keep one pending reminder for a given occurrence and priority.
+                    "SELECT id FROM life_signals WHERE being_id = ? AND dedup_key = ? "
+                    "AND (created_at >= ? OR (? AND consumed_at IS NULL)) LIMIT 1",
+                    (being_id, dedup_key[:160], cutoff, category in ("meeting_prep", "calendar_conflict")),
                 )
                 if dup:
                     return {"created": False, "deduped": True, "id": int(dup["id"]), "woke_being": False}
@@ -489,6 +506,8 @@ class MonitorEngine:
         if config is not None and not isinstance(config, dict):
             raise ValueError("Monitor config must be a JSON object.")
         cfg_obj = dict(config or {})
+        if k == "calendar":
+            _calendar_windows(cfg_obj)
         if k == "http":
             cfg_obj = _http_config(cfg_obj)
             if not self.world.config.web_enabled:
@@ -1034,9 +1053,9 @@ class MonitorEngine:
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         if not self.world.config.connectors_enabled:
             return [], {"skipped": "connectors_disabled"}
-        hours_ahead = int(cfg.get("hours_ahead") or 36)
-        prep_mins = int(cfg.get("meeting_prep_minutes") or 60)
-        urgent_prep_mins = int(cfg.get("urgent_prep_minutes") or 25)
+        hours_ahead, prep_mins, urgent_prep_mins = _calendar_windows(cfg, saved=True)
+        if urgent_prep_mins == 0:
+            urgent_prep_mins = -1
         for _ in range(2):
             stamp = {}
             warnings: list[str] = []

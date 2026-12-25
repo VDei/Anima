@@ -446,9 +446,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "enum": ["status", "calendar_today", "calendar_upcoming", "calendar_conflicts", "meeting_prep", "email_inbox", "email_bills"],
                     "description": "Read-only connector query.",
                 },
-                "hours_ahead": {"type": "integer", "description": "Hours ahead for calendar_upcoming (default 48)."},
+                "hours_ahead": {"type": "integer", "description": "Hours ahead for calendar_upcoming (1 to 336, default 48)."},
                 "offset": {"type": "integer", "description": "Continue a connector query at the returned result offset."},
-                "within_minutes": {"type": "integer", "description": "Window in minutes for meeting_prep (default 120)."},
+                "within_minutes": {"type": "integer", "description": "Window in minutes for meeting_prep (1 to 1440, default 120)."},
             },
             required=["action"],
         ),
@@ -1276,10 +1276,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 if act == "meeting_prep":
                     from .connectors import _UNTRUSTED_NOTICE, upcoming_meeting_prep
 
-                    try:
-                        w_mins = max(5, min(1440, int(args.get("within_minutes") or 120)))
-                    except (TypeError, ValueError):
-                        w_mins = 120
+                    w_mins = args.get("within_minutes", 120)
+                    if type(w_mins) is not int or not 1 <= w_mins <= 1440:
+                        return "within_minutes must be an integer from 1 to 1440."
                     warnings: list[str] = []
                     evs = ctx.connectors.fetch_calendar_events(hours_ahead=max(3, w_mins // 60 + 2), warnings=warnings)
                     preps = upcoming_meeting_prep(evs, within_minutes=w_mins)
@@ -1293,10 +1292,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                         for p in preps
                     ]
                     return _UNTRUSTED_NOTICE + "\n" + connector_page("meeting_prep", lines, warnings, offset)
-                try:
-                    hours = max(1, min(336, int(args.get("hours_ahead") or 48)))
-                except (TypeError, ValueError):
-                    hours = 48
+                hours = args.get("hours_ahead", 48) if act != "calendar_today" else 48
+                if type(hours) is not int or not 1 <= hours <= 336:
+                    return "hours_ahead must be an integer from 1 to 336."
                 cal = ctx.connectors.format_calendar_summary(
                     hours_ahead=hours, today=act == "calendar_today", offset=offset,
                     conflicts_only=act == "calendar_conflicts",

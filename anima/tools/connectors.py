@@ -11,6 +11,7 @@ Pure Python stdlib:
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import shlex
 import ssl
@@ -215,15 +216,25 @@ def _recurring_starts(
         return []
     first_block = max(0, (earliest.astimezone(tz).date() - first).days // period)
     last_day = (latest.astimezone(tz).date() - first).days
+    # COUNT counts real local slots, including those before this window.
+    # Only revisit earlier blocks when a timezone gap can affect the count.
+    if (count is not None and not isinstance(tz, timezone)
+            and count <= (last_day // period + 1) * len(offsets)):
+        first_block = 0
+    generated = first_block * len(offsets)
     result = []
     for block in range(first_block, last_day // period + 1):
-        for i, delta in enumerate(offsets):
-            if count is not None and block * len(offsets) + i >= count:
+        for delta in offsets:
+            if count is not None and generated >= count:
                 return result
             day = block * period + delta
             if day > last_day:
                 break
-            occurrence = (local_start + timedelta(days=day)).astimezone(timezone.utc)
+            wall_time = local_start + timedelta(days=day)
+            occurrence = wall_time.astimezone(timezone.utc)
+            if occurrence.astimezone(tz) != wall_time:
+                continue  # Nonexistent local time during a forward clock change.
+            generated += 1
             if earliest <= occurrence <= latest:
                 if len(result) >= 5000:
                     raise ValueError("Too many occurrences in the requested calendar window")
@@ -547,14 +558,16 @@ def upcoming_meeting_prep(
     within_minutes: int = 90,
 ) -> list[dict[str, Any]]:
     now = now_utc or datetime.now(timezone.utc)
-    cutoff = now + timedelta(minutes=max(5, within_minutes))
+    if within_minutes <= 0:
+        return []
+    cutoff = now + timedelta(minutes=within_minutes)
     out: list[dict[str, Any]] = []
     for e in events:
         if e.get("all_day") or e.get("transparent") or str(e.get("status") or "").upper() == "CANCELLED":
             continue
         s_dt = e.get("_start_dt") or datetime.fromisoformat(e["start"])
         if now <= s_dt <= cutoff:
-            mins_left = max(0, int((s_dt - now).total_seconds() // 60))
+            mins_left = math.ceil((s_dt - now).total_seconds() / 60)
             out.append({
                 "uid": e.get("uid", ""),
                 "title": e["title"],
