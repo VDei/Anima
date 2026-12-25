@@ -34,7 +34,7 @@ def complete_gemini(
     timeout: float = 180.0,
 ) -> Reply:
     if not api_key:
-        raise ProviderError("Missing GEMINI_API_KEY for Gemini provider")
+        raise ProviderError("Missing GEMINI_API_KEY for Gemini provider", unreachable=True)
 
     encoded_model = urllib.parse.quote(model, safe="")
     url = f"{base_url.rstrip('/')}/v1beta/models/{encoded_model}:generateContent"

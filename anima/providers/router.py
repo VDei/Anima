@@ -137,7 +137,7 @@ class ModelRouter:
         # Prefer models not currently in cooldown; if all are in cooldown, try in original order anyway
         active = [m for m in ordered if not self._in_cooldown(m)]
         plan = active if active else ordered
-        last_err: ProviderError | None = None
+        errors: list[ProviderError] = []
         refused_fallback: tuple[Reply, str] | None = None
         for idx, spec in enumerate(plan):
             is_last = idx == len(plan) - 1
@@ -161,16 +161,12 @@ class ModelRouter:
                     continue
                 return reply, used_spec
             except ProviderError as exc:
-                last_err = exc
+                errors.append(exc)
                 self._mark_cooldown(spec, exc)
-                if is_last:
-                    if refused_fallback is not None:
-                        return refused_fallback
-                    raise
         if refused_fallback is not None:
             return refused_fallback
-        assert last_err is not None
-        raise last_err
+        # An objection to the request says more than another model that is away.
+        raise max(reversed(errors), key=lambda exc: (exc.refused, not exc.unreachable))
 
     def clear_resolved_url(self, provider: str) -> None:
         with self._state_lock:
@@ -248,7 +244,7 @@ class ModelRouter:
         if not rows:
             raise ProviderError(
                 f"Local server '{provider}' at {base_url} reported no loaded model.",
-                retryable=True,
+                retryable=True, unreachable=True,
             )
         # Prefer any model explicitly marked loaded=True (Unsloth Studio / LM Studio)
         for row in rows:
@@ -258,7 +254,7 @@ class ModelRouter:
         if any(row.get("loaded") is False for row in rows):
             raise ProviderError(
                 f"Local server '{provider}' at {base_url} currently has no loaded model.",
-                retryable=True,
+                retryable=True, unreachable=True,
             )
         return str(rows[0]["id"])
 
@@ -281,7 +277,7 @@ class ModelRouter:
         if settings.get("local") and base_url and not _tcp_reachable(base_url, timeout=1.5):
             raise ProviderError(
                 f"Local server '{spec.provider}' at {base_url} is unreachable (host offline or sleeping).",
-                retryable=True,
+                retryable=True, unreachable=True,
             )
         model_id = spec.model
         if model_id.strip().lower() == "auto":

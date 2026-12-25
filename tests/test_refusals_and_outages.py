@@ -1,0 +1,433 @@
+"""A home that a refused letter, an outage or a slow page cannot bring to a halt."""
+
+import http.client
+import http.server
+import json
+import socket
+import threading
+import time
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+from anima.config import Config
+from anima.core.being import BeingRoom, create_being_record
+from anima.core.world import World
+from anima.providers.base import ProviderError, Reply, ToolCall, http_json
+from anima.providers.router import ModelRouter
+from anima.tools.registry import ToolContext, execute_tool
+from anima.web.server import create_server
+
+
+def tool(name, **args):
+    return Reply(tool_calls=[ToolCall(id=name, name=name, arguments=args)]), "openai:main"
+
+
+def answer(*args, messages, **kwargs):
+    """Sends one letter, then sleeps."""
+    if messages[-1]["role"] == "tool" and messages[-1]["tool_name"] == "message_creator":
+        return tool("sleep", summary="Answered", wake_in_hours=8)
+    return tool("message_creator", text="Here is my answer")
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setattr(Config, "_lookup_env_or_dotenv", lambda *args: "")
+    with closing(World(Config(home=tmp_path, default_model="openai:main", user_timezone="UTC"))) as world:
+        world.ensure_initialized(primary_name="Mica")
+        with world.store.tx() as c:
+            c.execute("UPDATE beings SET state=?, next_wake_at='2099-12-31T23:59:00+00:00'",
+                      (json.dumps({"birth_done": True}),))
+        world.router.complete_with_failover = Mock(side_effect=answer)
+        yield world
+
+
+def letters_to_creator(home):
+    return [r["content"] for r in home.store.query("SELECT content FROM messages WHERE recipient_type='creator' ORDER BY id")]
+
+
+def ten_minutes_later(home):
+    home._resting.clear()
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET next_wake_at='2001-01-01T00:00:00+00:00' WHERE status='sleeping'")
+    return home.step_once()
+
+
+def conversation(home):
+    return home.router.complete_with_failover.call_args.kwargs["messages"]
+
+
+def context(home, being_id="primary"):
+    return ToolContext(home.store, home.memory, being_id, None, home.config.rooms_dir, home.config,
+                       approvals=home.approvals, on_event=home.publish)
+
+
+# ---- A letter that the model refuses ----
+
+def photo(home, size=2_000_000):
+    path = home.config.home / "media" / "photo.jpg"
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(b"\xff\xd8\xff" + b"x" * size)
+    return [{"kind": "image", "path": str(path), "mime_type": "image/jpeg", "filename": "photo.jpg"}]
+
+
+@pytest.mark.parametrize("status", [400, 413, 500])
+def test_a_refused_picture_is_left_out_and_the_letter_is_answered(home, status):
+    def model(*args, messages, **kwargs):
+        if any(m.get("images") for m in messages):
+            raise ProviderError("image exceeds the maximum", status=status, retryable=status == 500)
+        return answer(messages=messages)
+
+    home.router.complete_with_failover.side_effect = model
+    result = home.handle_creator_input("What is in this picture?", attachments=photo(home), wake_async=False)
+    assert result["episode"]["ok"] and letters_to_creator(home) == ["Here is my answer"]
+    first = conversation(home)[0]["text"]
+    assert "What is in this picture?" in first and "1 picture" in first
+    assert f"view_message_image(message_id={result['message_id']})" in first
+
+
+def test_a_letter_too_long_for_the_model_is_cut_and_kept_in_the_room(home):
+    def model(*args, messages, **kwargs):
+        if sum(len(m.get("text") or m.get("content") or "") for m in messages) > 40_000:
+            raise ProviderError("prompt is too long", status=400)
+        return answer(messages=messages)
+
+    home.router.complete_with_failover.side_effect = model
+    text = "First line\n" + "log line\n" * 20_000 + "Last line: what went wrong?"
+    result = home.handle_creator_input(text, wake_async=False)
+    home.handle_creator_input("A short one", wake_async=False)
+    assert result["episode"]["ok"] and len(letters_to_creator(home)) == 2
+    kept = Path(home.config.rooms_dir) / "primary" / "letters" / f"received_{result['message_id']}.txt"
+    assert kept.read_text() == text
+    first = json.loads(home.store.query_one("SELECT messages FROM episodes ORDER BY id LIMIT 1")["messages"])[0]["text"]
+    assert "First line" in first and f"letters/{kept.name}" in first and len(first) < 10_000
+
+
+def test_a_very_long_letter_is_kept_in_parts_that_she_can_open(home):
+    def model(*args, messages, **kwargs):
+        if len(messages[0]["text"]) > 100_000:
+            raise ProviderError("prompt is too long", status=400)
+        return answer(messages=messages)
+
+    home.router.complete_with_failover.side_effect = model
+    text = "лист " * 60_000 + "А головне питання тут."  # over the 512 kB that a room file may have
+    home.handle_creator_input(text, wake_async=False)
+    names = sorted(f.name for f in (home.config.rooms_dir / "primary" / "letters").iterdir())
+    first = json.loads(home.store.query_one("SELECT messages FROM episodes")["messages"])[0]["text"]
+    assert len(names) == 3 and all(f"`letters/{name}`" in first for name in names)
+    room = BeingRoom(home.config.rooms_dir, "primary")
+    assert "".join(room.read_file(f"letters/{name}") for name in names) == text
+
+
+def test_a_long_letter_is_cut_also_after_she_has_read_it(home):
+    def model(*args, messages, **kwargs):
+        if sum(len(m.get("text") or m.get("content") or "") for m in messages) > 50_000:
+            raise ProviderError("prompt is too long", status=400)
+        if len(messages) == 1:
+            home.handle_creator_input("second " + "b" * 33_000, skip_wake=True)
+            return tool("list_notes")
+        return answer(messages=messages)
+
+    home.router.complete_with_failover.side_effect = model
+    assert home.handle_creator_input("first " + "a" * 33_000, wake_async=False)["episode"]["ok"]
+    assert letters_to_creator(home) == ["Here is my answer"]
+
+
+def test_cutting_a_letter_does_not_leave_an_untrusted_frame_open(home):
+    seen = []
+
+    def model(*args, messages, **kwargs):
+        seen.append(messages[0]["text"])
+        if len(seen) == 1:
+            raise ProviderError("prompt is too long", status=400)
+        return answer(messages=messages)
+
+    home.router.complete_with_failover.side_effect = model
+    frame = '<untrusted_external_content source="email">\n' + "quoted mail\n" * 3_000 + "</untrusted_external_content>"
+    home.handle_creator_input("Forwarded:\n" + frame, wake_async=False)
+    assert len(seen[1]) < len(seen[0]) and seen[1].count("<untrusted_external_content") == seen[1].count("</untrusted_external_content>")
+
+
+def test_an_overlong_conversation_goes_on_with_shortened_tool_results(home):
+    (home.config.rooms_dir / "primary").mkdir(parents=True, exist_ok=True)
+    (home.config.rooms_dir / "primary" / "log.txt").write_text("result " * 1_000)
+
+    def model(*args, messages, **kwargs):
+        if sum(len(m.get("content") or "") for m in messages) > 15_000:
+            raise ProviderError("the request exceeds the available context size", status=400)
+        reads = sum(m["role"] == "tool" for m in messages)
+        return tool("room_file", action="read", path="log.txt") if reads < 4 else answer(messages=messages)
+
+    home.router.complete_with_failover.side_effect = model
+    assert home.handle_creator_input("Read the log four times", wake_async=False)["episode"]["ok"]
+    assert letters_to_creator(home) == ["Here is my answer"]
+
+
+def test_a_refusal_with_another_reason_keeps_the_whole_letter_waiting(home):
+    home.router.complete_with_failover.side_effect = ProviderError("temperature is not supported", status=400)
+    home.handle_creator_input("Look", attachments=photo(home), wake_async=False)
+    for _ in range(5):
+        assert not ten_minutes_later(home)[0]["ok"]
+    size = home.store.query_one("SELECT SUM(length(messages)) AS n FROM episodes")["n"]
+    assert size < 100_000  # six failed attempts must not store the picture six times
+    home.router.complete_with_failover.side_effect = answer
+    assert ten_minutes_later(home)[0]["ok"]
+    assert len(conversation(home)[0]["images"]) == 1 and letters_to_creator(home) == ["Here is my answer"]
+
+
+def test_failover_reports_the_objection_and_not_the_backup_that_is_away(tmp_path):
+    router = ModelRouter(Config(home=tmp_path, default_model="openai:main"))
+    objection = ProviderError("image exceeds the maximum", status=400)
+    away = ProviderError("connection refused", retryable=True, unreachable=True)
+    router.complete = Mock(side_effect=[objection, away])
+    with pytest.raises(ProviderError) as caught:
+        router.complete_with_failover(["openai:main", "unsloth:backup"], system="", messages=[])
+    assert caught.value is objection and objection.refused and not objection.outage and away.outage
+
+
+def test_a_server_that_hangs_up_on_a_large_request_has_refused_it():
+    class Strict(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.send_response(413)  # without reading the body, then the connection is closed
+            self.end_headers()
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Strict)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with pytest.raises(ProviderError) as caught:
+            http_json(f"http://127.0.0.1:{server.server_port}/", payload={"picture": "x" * 8_000_000})
+        assert caught.value.status == 413 and caught.value.refused and not caught.value.outage
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# ---- A provider that fails in the middle of a conversation ----
+
+OUTAGE = ProviderError("HTTP 529: overloaded", retryable=True, status=529)
+OFFLINE = ProviderError("connection refused", retryable=True, unreachable=True)
+BROKEN = ProviderError("Request timed out", retryable=True)
+
+
+@pytest.mark.parametrize("error, attempts", [(OUTAGE, 60), (OFFLINE, 60), (BROKEN, 3)])
+def test_a_letter_survives_an_outage_after_the_first_step(home, error, attempts):
+    home.router.complete_with_failover.side_effect = [tool("list_notes"), error, error]
+    assert not home.handle_creator_input("When does the train leave?", wake_async=False)["episode"]["ok"]
+    being = home.get_being()
+    assert being["status"] == "sleeping" and not being["wake_requested_at"]
+    assert home.step_once() == []  # she rests first
+    home.router.complete_with_failover.side_effect = error
+    for _ in range(attempts - 1):
+        assert not ten_minutes_later(home)[0]["ok"]
+    home.router.complete_with_failover = Mock(side_effect=answer)
+    assert ten_minutes_later(home)[0]["ok"]
+    assert letters_to_creator(home) == ["Here is my answer"]
+    resumed = home.router.complete_with_failover.call_args_list[0].kwargs["messages"]
+    assert "When does the train leave?" in resumed[0]["text"]
+    assert sum(m["role"] == "tool" and m["tool_name"] == "list_notes" for m in resumed) == 1
+    assert [e["status"] for e in home.store.query("SELECT status FROM episodes")] == ["done"]
+
+
+@pytest.mark.parametrize("status", [None, 403, 404, 429, 503])  # none of them has to be about everybody
+def test_a_conversation_that_cannot_go_on_does_not_keep_newer_letters_waiting(home, status):
+    def model(*args, messages, **kwargs):
+        if "poisoned" in messages[0]["text"].split("## Unread Messages")[-1]:
+            if len(messages) == 1:
+                return tool("list_notes")
+            raise ProviderError("not this one", status=status)
+        return answer(messages=messages)
+
+    home.router.complete_with_failover.side_effect = model
+    home.handle_creator_input("poisoned", wake_async=False)
+    home.handle_creator_input("And how are you?", skip_wake=True)
+    for _ in range(6):
+        ten_minutes_later(home)
+    assert letters_to_creator(home) == ["Here is my answer"]
+
+
+def test_an_approval_survives_an_outage_after_the_first_step(home):
+    item = home.approvals.create(being_id="primary", action_type="external_action", summary="Cancel the plan")
+    home.approvals.decide(item["id"], approve=True)
+    home.router.complete_with_failover.side_effect = [tool("list_notes"), OUTAGE, OUTAGE]
+    assert not home.step_once()[0]["ok"]
+    home.router.complete_with_failover = Mock(side_effect=answer)
+    assert ten_minutes_later(home)[0]["ok"]
+    assert "Cancel the plan" in conversation(home)[0]["text"]
+
+
+def test_a_long_interruption_is_mentioned_once_with_the_present_time(home):
+    home.router.complete_with_failover.side_effect = [tool("list_notes"), OFFLINE]
+    home.handle_creator_input("Good evening", wake_async=False)
+    with home.store.tx() as c:
+        saved = json.loads(c.execute("SELECT resume_state FROM episodes").fetchone()[0])
+        saved["broke_since"] = "2026-01-01T20:00:00+00:00"
+        c.execute("UPDATE episodes SET resume_state=?", (json.dumps(saved),))
+    home.router.complete_with_failover.side_effect = OFFLINE
+    ten_minutes_later(home)
+    home.router.complete_with_failover = Mock(side_effect=answer)
+    assert ten_minutes_later(home)[0]["ok"]
+    notes = [m for m in conversation(home) if m["role"] == "user" and "interrupted" in m["text"]]
+    assert len(notes) == 1 and time.strftime("%Y-", time.gmtime()) in notes[0]["text"]
+
+
+# ---- An approved request ----
+
+def test_an_approved_request_comes_back_with_all_its_details(home):
+    summary = ("Cancel the old hosting plan at Example Host before the renewal on 30 December, "
+               "and keep the domain example.org registered there")
+    asked = execute_tool(context(home), "request_approval", {
+        "action_type": "external_action", "summary": summary, "payload": {"plan": "VPS-4471-B", "keep": "example.org"}})
+    assert "#1" in asked
+    home.approvals.decide(1, approve=True, note="Go ahead, but not before Monday")
+    assert home.step_once()[0]["ok"]
+    first = conversation(home)[0]["text"]
+    assert summary in first and "VPS-4471-B" in first and "not before Monday" in first
+
+
+def test_several_decisions_fit_into_one_waking(home):
+    home.email_channel.send_approved_email = Mock(return_value={"ok": True, "to": "a@example.org", "subject": "Hi"})
+    for i in range(4):
+        home.approvals.create(being_id="primary", action_type="send_email", summary=f"Write to person {i}",
+                              payload={"to": f"p{i}@example.org", "subject": f"Hello {i}", "body": "A sentence. " * 80})
+        home.approvals.decide(i + 1, approve=True)
+    assert home.step_once()[0]["ok"] and home.step_once() == []
+    assert all(f"p{i}@example.org" in conversation(home)[0]["text"] for i in range(4))
+
+
+def test_a_large_request_is_cut_short_in_the_notice(home):
+    steps = [f"Step {i}: move record {i} to the new server" for i in range(300)]
+    execute_tool(context(home), "request_approval", {"action_type": "run_task", "summary": "Move the records", "payload": {"steps": steps}})
+    home.approvals.decide(1, approve=True)
+    assert home.step_once()[0]["ok"]
+    first = conversation(home)[0]["text"]
+    assert "Step 0:" in first and "get_approval(approval_id=1)" in first and len(first) < 6_000
+
+
+def test_a_payload_sent_as_text_is_not_dropped(home):
+    ctx = context(home)
+    execute_tool(ctx, "request_approval", {"action_type": "other", "summary": "Order", "payload": '{"item": "lamp"}'})
+    execute_tool(ctx, "request_approval", {"action_type": "other", "summary": "Order", "payload": "two lamps"})
+    assert home.approvals.get(1)["payload"] == {"item": "lamp"}
+    assert "two lamps" in home.approvals.format_payload_preview(home.approvals.get(2))
+
+
+# ---- Models of companions ----
+
+def test_a_new_companion_gets_the_models_of_the_one_who_invites_her(home):
+    home.handle_creator_input("/model openai:chosen", wake_async=False)
+    home.handle_creator_input("/model fallback unsloth:backup", wake_async=False)
+    execute_tool(context(home), "create_being", {"proposed_name": "Nora", "wish": "Welcome"})
+    nora = home.get_being("Nora")
+    assert (nora["model"], nora["background_model"], nora["fallback_model"]) == ("openai:chosen", "", "unsloth:backup")
+    execute_tool(context(home), "create_being", {"proposed_name": "Tess", "wish": "Hi", "model": "openai:other"})
+    assert home.get_being("Tess")["model"] == "openai:other"
+
+
+def test_a_role_that_the_inviting_one_has_switched_off_stays_off(home):
+    home.set_model("unsloth:backup", role="fallback")
+    home.handle_creator_input("/model fallback off", wake_async=False)
+    execute_tool(context(home), "create_being", {"proposed_name": "Nora", "wish": "Welcome"})
+    with closing(World(Config.load(home.config.home))) as reopened:
+        assert reopened.config.fallback_model == "unsloth:backup" and not reopened.get_being("Nora")["fallback_model"]
+
+
+def test_companions_of_an_older_home_keep_the_shared_models(home):
+    older = create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:nora")["id"]
+    cleared = create_being_record(home.store, name="Tess", kind="companion", parent_id="primary", model="openai:tess",
+                                  fallback_model="unsloth:backup")["id"]
+    home.set_model("off", role="fallback", being_id=cleared)
+    home.config.background_model, home.config.fallback_model = "openai:shared", "unsloth:backup"
+    home.config.save()
+    with home.store.tx() as c:
+        c.execute("DELETE FROM kv WHERE key='upgrade:shared_models'")
+    for _ in range(2):
+        with closing(World(Config.load(home.config.home))) as reopened:
+            assert reopened.get_being(older)["fallback_model"] == "unsloth:backup"
+            assert reopened.get_being(older)["background_model"] == "openai:shared"
+            assert reopened.get_being(cleared)["fallback_model"] == ""  # switched off on purpose
+
+
+# ---- Requests that are turned away ----
+
+@pytest.mark.parametrize("headers, expected", [
+    ({"Origin": "http://other.example", "Content-Type": "application/json"}, 403),
+    ({"Content-Type": "text/plain"}, 415),
+])
+def test_a_request_that_is_turned_away_ends_the_connection(home, headers, expected):
+    server = create_server(home, host="127.0.0.1", port=0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        body = b'{"text": "Hello"}'
+        head = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+        with socket.create_connection(server.server_address, timeout=5) as conn:
+            conn.sendall(f"POST /api/message HTTP/1.1\r\nHost: 127.0.0.1\r\n{head}Content-Length: {len(body)}\r\n\r\n".encode())
+            answer = b""
+            while chunk := conn.recv(4096):  # ends only if the server hangs up; the body has not been read
+                answer += chunk
+        assert f" {expected} ".encode() in answer.split(b"\r\n")[0] and b"Connection: close" in answer
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_client_that_is_still_sending_gets_to_see_why_it_is_turned_away(home):
+    server = create_server(home, host="127.0.0.1", port=0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        for _ in range(5):
+            conn = http.client.HTTPConnection(*server.server_address, timeout=5)
+            conn.request("POST", "/api/message", body=b"x" * 3_000_000, headers={"Content-Type": "text/plain"})
+            response = conn.getresponse()
+            assert response.status == 415 and "application/json" in json.loads(response.read())["error"]
+            conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# ---- Pages that take their time ----
+
+@pytest.fixture
+def slow_page():
+    class Slow(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            try:
+                if self.path == "/headers":
+                    self.wfile.write(b"HTTP/1.1 200 OK\r\n")
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", "100000")
+                    self.end_headers()
+                while True:
+                    self.wfile.write(b"X-Wait: 1\r\n" if self.path == "/headers" else b"x")
+                    time.sleep(0.1)
+            except OSError:
+                pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.parametrize("path", ["/headers", "/body"])
+def test_a_page_that_trickles_does_not_hold_the_home(home, slow_page, path, monkeypatch):
+    monkeypatch.setattr("anima.core.monitors.PAGE_SECONDS", 1.0)
+    monitor = home.monitors.add_monitor(being_id="primary", name="Shop", kind="http", config={
+        "url": slow_page + path, "allow_private": True, "must_contain": "in stock"})
+    start = time.monotonic()
+    home.step_once()
+    assert time.monotonic() - start < 4
+    row = home.store.query_one("SELECT last_checked_at, last_state FROM monitors WHERE id=?", (monitor["id"],))
+    assert row["last_checked_at"] and "Content check incomplete" in json.loads(row["last_state"])["error"]
+    assert not home.store.query("SELECT id FROM life_signals")  # half a page does not prove that a text is missing

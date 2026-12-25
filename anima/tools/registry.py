@@ -331,7 +331,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "proposed_name": {"type": "string", "description": "A suggested name (they may keep it or pick another)."},
                 "kind": {"type": "string", "enum": ["companion", "partner", "tutor", "other"], "description": "Proposed role."},
                 "wish": {"type": "string", "description": "Your honest note/wish for them upon arrival."},
-                "model": {"type": "string", "description": "Optional model spec 'provider:model' (defaults to home default)."},
+                "model": {"type": "string", "description": "Optional model spec 'provider:model' (defaults to your own model)."},
             },
             required=["proposed_name", "wish"],
         ),
@@ -1072,13 +1072,15 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 if kind not in ("companion", "partner", "tutor", "pet", "other"):
                     kind = "companion"
                 wish = str(args.get("wish") or "").strip()[:1000]
-                model = str(args.get("model") or "").strip() or ctx.config.default_model
+                # The home default does not follow a model chosen for one resident, so take what works for her.
+                own = ctx.store.query_one("SELECT model, background_model, fallback_model FROM beings WHERE id=?", (ctx.being_id,)) or {}
+                model = str(args.get("model") or "").strip() or own.get("model") or ctx.config.default_model
                 new_b = create_being_record(
                     ctx.store,
                     name=proposed_name,
                     model=model,
-                    background_model=ctx.config.background_model,
-                    fallback_model=ctx.config.fallback_model,
+                    background_model=own.get("background_model", ctx.config.background_model),
+                    fallback_model=own.get("fallback_model", ctx.config.fallback_model),
                     kind=kind,
                     parent_id=ctx.being_id,
                     birth_wish=wish,
@@ -1448,11 +1450,19 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
         if name == "request_approval":
             if ctx.approvals is None:
                 return "Approval queue is not available."
+            payload = args.get("payload")
+            if isinstance(payload, str) and payload.strip():  # some models send JSON as text
+                try:
+                    payload = json.loads(payload)
+                except ValueError:
+                    pass
+            if payload and not isinstance(payload, dict):
+                payload = {"details": payload}
             item = ctx.approvals.create(
                 being_id=ctx.being_id,
                 action_type=str(args.get("action_type") or "external_action"),
                 summary=str(args.get("summary") or ""),
-                payload=args.get("payload") if isinstance(args.get("payload"), dict) else {},
+                payload=payload or {},
                 episode_id=ctx.episode_id,
             )
             return (

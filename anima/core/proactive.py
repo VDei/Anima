@@ -338,11 +338,17 @@ class ApprovalQueue:
                     decision += f"\nReview the original request with get_approval(approval_id={approval_id})."
                     if status == "approved":
                         decision += " Approval recorded. Execution remains pending. Stay within the reviewed scope."
+                # She wakes up without the conversation in which she asked, so tell her what it was. Short enough for
+                # several decisions in one waking; get_approval has the rest.
+                body = 300 if action == "send_email" else None
+                request = f"Your request: {item['summary']}\n{self.format_payload_preview(dict(item), max_body=body)}".strip()
+                if len(request) > 700:
+                    request = request[:700].rstrip() + "…"
                 self.world.monitors.record_signal(
                     being_id=item["being_id"], category="approval_decision",
                     severity="urgent" if notify else "normal",
                     title=f"Creator {status} approval #{approval_id}: {item['summary'][:100]}",
-                    summary=f"{decision}\n{item['result']}".strip(),
+                    summary=f"{decision}\n{item['result']}".strip() + f"\n{request}",
                     detail={"approval_id": approval_id, "status": status, "action_type": item["action_type"]},
                     dedup_key=f"approval_dec:{approval_id}", wake_if_urgent=notify,
                 )

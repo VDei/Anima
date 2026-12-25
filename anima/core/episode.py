@@ -21,12 +21,15 @@ from ..memory.recall import MemoryEngine
 from ..providers.base import ProviderError
 from ..providers.router import ModelRouter
 from ..store import Store, utc_now
-from ..tools.documents import MAX_STATIC_IMAGE_BYTES
+from ..tools.documents import MAX_STATIC_IMAGE_BYTES, write_private_bytes
 from ..tools.registry import ToolContext, available_tools, execute_tool, sleep_decision
 from ..tools.web import contains_likely_secret, redact_all_secrets, scrub_url_credentials
+from .being import BeingRoom
 from .charter import (
     LIFE_PARTNER_GUIDANCE,
     RECENT_CONVERSATION_LIMIT,
+    _format_elapsed,
+    _image_attachment_hints,
     _inbox_images,
     _wake_time,
     build_system_prompt,
@@ -381,20 +384,109 @@ def _deliver_letter(ctx: ToolContext, resume: dict[str, Any]) -> None:
         c.execute("UPDATE episodes SET resume_state=? WHERE id=?", (json.dumps(resume), ctx.episode_id))
 
 
-def _goes_on_later(store: Store, episode_id: int, resume: dict[str, Any]) -> bool:
-    """True if a conversation that broke down should be resumed: once for every step that was saved.
+def _shorten(text: str, limit: int, note: str) -> str:
+    head = text[:limit].rstrip()
+    for tag in ("untrusted_external_content", "untrusted_document_content", "untrusted_peer_message", "untrusted_web_content"):
+        if head.count(f"<{tag}") > head.count(f"</{tag}>"):  # left open, it would swallow what follows
+            head += f"\n</{tag}>"
+    return f"{head}\n…[{note}]"
+
+
+def _keep_letter(room: Path, message_id: int, text: str) -> list[str]:
+    """Save a letter in her room, in parts that `room_file` can open. Returns their names."""
+    size = len(text)
+    if len(text.encode("utf-8")) > BeingRoom.MAX_FILE_BYTES:
+        size = BeingRoom.MAX_FILE_BYTES // 4  # characters, which take four bytes at most
+    parts = [text[i:i + size] for i in range(0, len(text), size)]
+    names = []
+    for n, part in enumerate(parts, 1):
+        names.append(f"letters/received_{message_id}{f'_part{n}' if len(parts) > 1 else ''}.txt")
+        try:
+            write_private_bytes(room / names[-1], part.encode("utf-8"), exclusive=True)
+        except FileExistsError:  # from an earlier attempt
+            pass
+    return names
+
+
+def _lighter(
+    store: Store, config: Config, being_id: str, episode_id: int, messages: list[dict[str, Any]],
+) -> list[dict[str, Any]] | None:
+    """A conversation the model has refused, without pictures and with long letters and tool results cut short.
+
+    None if there is nothing to leave out, so that the refusal must have another reason. The database and the
+    media folder keep everything.
+    """
+    letters = store.query(  # also those that an earlier reply has acknowledged
+        "SELECT id, content, attachments FROM messages WHERE recipient_type='being' AND recipient_id=? "
+        "AND read_at >= (SELECT started_at FROM episodes WHERE id=?) ORDER BY id", (being_id, episode_id))
+    long_letters = sum(len(m["content"]) > 800 for m in letters)
+    letter_limit = max(800, min(4_000, 16_000 // max(1, long_letters)))
+    last_reply = max((i for i, turn in enumerate(messages) if turn["role"] == "assistant"), default=-1)
+    lighter = []
+    for i, turn in enumerate(messages):
+        turn = dict(turn)
+        shown = [m for m in letters if m["content"] and m["content"] in turn.get("text", "")]
+        pictures = len(turn.pop("images", None) or [])
+        for m in shown:
+            if len(m["content"]) > letter_limit:
+                kept = ", ".join(f"`{name}`" for name in _keep_letter(config.rooms_dir / being_id, m["id"], m["content"]))
+                turn["text"] = turn["text"].replace(m["content"], _shorten(
+                    m["content"], letter_limit,
+                    f"the model refused this letter of {len(m['content']):,} characters; all of it is in your room: {kept}"))
+        if pictures:
+            ids = [m["id"] for m in shown if _image_attachment_hints(m["attachments"], m["id"])]
+            turn["text"] += (
+                f"\n\n(Home) The model refused the request with {pictures} picture{'s' * (pictures > 1)}, so you cannot see "
+                "them now. Say so if they matter."
+                + "".join(f" `view_message_image(message_id={mid})` tries again." for mid in ids))
+        if turn["role"] == "tool":
+            limit = 4_000 if i > last_reply else 600
+            if len(turn["content"]) > limit:
+                turn["content"] = _shorten(turn["content"], limit, "cut short: the conversation was too long for the model")
+        lighter.append(turn)
+    return lighter if lighter != messages else None
+
+
+def _is_away(router: ModelRouter, candidates: list[str], system: str, tools: list[dict[str, Any]], exc: Exception) -> bool:
+    """True if a new conversation would fail as well, so that it is not this one that the provider turns down."""
+    if not isinstance(exc, ProviderError) or not exc.outage:
+        return False
+    if exc.unreachable:
+        return True
+    try:
+        router.complete_with_failover(
+            candidates, system=system, messages=[{"role": "user", "text": "(Home) Connection check. Reply with OK."}],
+            tools=tools, max_tokens=256)
+    except Exception:
+        return True
+    return False
+
+
+def _goes_on_later(store: Store, episode_id: int, resume: dict[str, Any], exc: Exception, *, away: bool) -> bool:
+    """True if a conversation that broke down should be resumed after a rest.
 
     The letters and signals she has read by then exist only in this conversation, so ending it would lose them.
+    While the provider is away there is no limit. Otherwise the conversation itself may be the reason, and it must
+    not keep newer letters waiting for ever: it gets three more attempts at each step, or one if it is likely to be
+    too large.
     """
+    limit = 1 if getattr(exc, "status", None) in (400, 408, 413, 422) else 3
     with store.tx() as c:
         saved = c.execute("SELECT steps, resume_state FROM episodes WHERE id = ?", (episode_id,)).fetchone()
         resume = json.loads(saved["resume_state"]) or resume
         if resume.get("pending_letter") or resume.get("sleep") or resume.get("local_calls"):
             # Finishing a committed letter or sleep never repeats a provider step.
             return True
-        if not saved["steps"] or resume.get("broke_at") == saved["steps"]:
+        if not saved["steps"]:
             return False
-        resume = {**resume, "broke_at": saved["steps"]}
+        again = resume.get("broke_at") == saved["steps"]
+        breaks = resume.get("breaks", 1) if again else 0
+        if not away:
+            breaks += 1
+            if breaks > limit:
+                return False
+        since = resume.get("broke_since") if again else None
+        resume = {**resume, "broke_at": saved["steps"], "breaks": breaks, "broke_since": since or utc_now()}
         c.execute("UPDATE episodes SET resume_state = ? WHERE id = ?", (json.dumps(resume), episode_id))
         return True
 
@@ -719,6 +811,7 @@ def run_episode(
     )
 
     wrapup_notified = False
+    candidates = _model_candidates(being, config, trigger)
     nudge_step = resume.get("offer_step")
     ctx.messaged_creator = resume.get("messaged", False)
     def checkpoint_tool(
@@ -774,6 +867,12 @@ def run_episode(
         # New mail still unread after a crash will request its own waking.
         sent_last = (ctx.messaged_creator and messages and messages[-1].get("role") == "assistant"
                      and not messages[-1].get("tool_calls"))
+        broke_since = resume.get("broke_since") if resume.get("broke_at") == steps else None
+        if broke_since and datetime.now(timezone.utc) - datetime.fromisoformat(broke_since) > timedelta(minutes=30):
+            # Saved only together with the next reply, so that repeated attempts do not pile up notes.
+            messages.append({"role": "user", "text": (
+                f"(Home) You were interrupted here for {_format_elapsed(broke_since)}. "
+                f"It is {_wake_time(utc_now(), config.get_timezone())} now. Go on where you stopped.")})
         while steps < max_steps and ctx.sleep_requested is None and not sent_last:
             config.refresh()
             # Refresh current models in case user switched them live
@@ -793,7 +892,6 @@ def run_episode(
                 ) + marker + snapshot
             else:
                 system = system_prompt if config.life_partner_mode else system_prompt.replace(LIFE_PARTNER_GUIDANCE, "", 1)
-            turns = messages
             # Never bake a mutable preference profile into a resumable conversation.
             habit_hint = ""
             if habits is not None and config.life_partner_mode:
@@ -802,15 +900,24 @@ def run_episode(
                 except Exception:
                     log.debug("Habit hint unavailable", exc_info=True)
 
-            if config.life_partner_mode and habit_hint and messages:
-                wake = messages[0]["text"] + "\n\n## Creator Rhythm & Preferences\n" + habit_hint
-                turns = [dict(messages[0], text=wake), *messages[1:]]
-            reply, used_model = router.complete_with_failover(
-                candidates,
-                system=system,
-                messages=turns,
-                tools=available_tools(config),
-            )
+            def ask(turns: list[dict[str, Any]]) -> tuple[Any, str]:
+                if config.life_partner_mode and habit_hint and turns:
+                    wake = turns[0]["text"] + "\n\n## Creator Rhythm & Preferences\n" + habit_hint
+                    turns = [dict(turns[0], text=wake), *turns[1:]]
+                return router.complete_with_failover(
+                    candidates, system=system, messages=turns, tools=available_tools(config),
+                )
+
+            try:
+                reply, used_model = ask(messages)
+            except ProviderError as exc:
+                # One letter must not lock her out: ask again without what a model may refuse.
+                lighter = _lighter(store, config, being_id, episode_id, messages) if exc.refused else None
+                if lighter is None:
+                    raise
+                log.warning("Episode #%s: %s. Asking again without pictures and long texts.", episode_id, exc)
+                reply, used_model = ask(lighter)
+                messages[:] = lighter  # saved with the reply; checkpoint_tool shares this list
             if used_model != preferred and on_event:
                 on_event("model_failover", {
                     "being_id": being_id,
@@ -1015,7 +1122,9 @@ def run_episode(
     except Exception as exc:
         # She must not stay marked awake. If saving that fails too, World.wake_being takes over,
         # and also if the conversation is to be resumed after the rest that it gives her.
-        if not isinstance(exc, ProviderError) and _goes_on_later(store, episode_id, resume):
+        away = steps > 0 and _is_away(router, candidates, system_prompt, available_tools(config), exc)
+        goes_on = _goes_on_later(store, episode_id, resume, exc, away=away)
+        if goes_on and not isinstance(exc, ProviderError):
             raise
         if isinstance(exc, ProviderError):
             error, summary = str(exc), f"Provider error: {exc}"
@@ -1025,10 +1134,24 @@ def run_episode(
             summary = f"Unexpected error: {error}"
         ended = utc_now()
         retry_at = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(timespec="seconds")
+        if goes_on:  # the episode stays open, with everything she has read
+            with store.tx() as c:
+                c.execute(
+                    "UPDATE beings SET status = 'sleeping', next_wake_at = ?, wake_requested_at = ? WHERE id = ?",
+                    (retry_at, _follow_up_wake(c, being_id, ended, backoff_after=inbox_at_start), being_id),
+                )
+            store.log_event("episode_interrupted", {"episode_id": episode_id, "error": error}, being_id=being_id)
+            if on_event:
+                on_event("episode_failed", {"being_id": being_id, "episode_id": episode_id, "error": error})
+            return {"ok": False, "episode_id": episode_id, "being_id": being_id, "error": error}
         with store.tx() as c:
+            # The media folder has the pictures. A prompt that is given up needs no copy of them.
+            given_up = json.loads(c.execute("SELECT messages FROM episodes WHERE id = ?", (episode_id,)).fetchone()["messages"])
+            for turn in given_up:
+                turn.pop("images", None)
             c.execute(
-                "UPDATE episodes SET status = 'failed', ended_at = ?, summary = ? WHERE id = ?",
-                (ended, summary, episode_id),
+                "UPDATE episodes SET status = 'failed', ended_at = ?, summary = ?, messages = ? WHERE id = ?",
+                (ended, summary, json.dumps(given_up, ensure_ascii=False), episode_id),
             )
             # Preserve arrivals that were not in the prompt without letting
             # restored inbox rows bypass provider backoff. The episode link

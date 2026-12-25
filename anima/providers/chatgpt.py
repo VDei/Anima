@@ -295,7 +295,7 @@ def _form_post(url: str, form: dict[str, str], *, timeout: float = 20.0) -> tupl
             data = {"error": raw.decode("utf-8", errors="replace") or str(exc.reason)}
         return exc.code, data if isinstance(data, dict) else {"error": str(data)}
     except Exception as exc:
-        raise ProviderError(f"ChatGPT OAuth network error ({url}): {_redact_text(exc)}", retryable=True) from None
+        raise ProviderError(f"ChatGPT OAuth network error ({url}): {_redact_text(exc)}", retryable=True, unreachable=True) from None
 
 
 class ChatGPTAuth:
@@ -901,7 +901,8 @@ class ChatGPTAuth:
             client_id = str(rec.get("client_id") or "").strip()
             expires_at = float(rec.get("expires_at") or 0.0)
             if not token:
-                raise ProviderError("ChatGPT subscription is not connected. Click 'Connect ChatGPT' in Settings or run `anima chatgpt connect`.")
+                raise ProviderError("ChatGPT subscription is not connected. Click 'Connect ChatGPT' in Settings or run `anima chatgpt connect`.",
+                                    status=401)
             now_ts = time.time()
             # Avoid duplicate refresh when another thread/process already rotated past failed_token.
             if failed_token and token != failed_token and now_ts < expires_at - 180.0:
@@ -933,7 +934,7 @@ class ChatGPTAuth:
                 raise ProviderError(
                     f"ChatGPT token refresh failed (HTTP {status}: {err_code or 'error'}). Please reconnect ChatGPT subscription.",
                     retryable=status in (429, 500, 502, 503, 504),
-                    status=status,
+                    status=status, unreachable=True,
                 )
 
             if data.get("scope"):
@@ -1111,7 +1112,11 @@ def complete_chatgpt(
         except ProviderError:
             raise
         except Exception as exc:
-            raise ProviderError(f"ChatGPT plan request failed: {_redact_text(exc)}", retryable=True) from None
+            reason = getattr(exc, "reason", None)  # of a URLError: the request has not arrived, or not as a whole
+            hung_up = isinstance(reason, (BrokenPipeError, ConnectionResetError))
+            raise ProviderError(f"ChatGPT plan request failed: {_redact_text(exc)}", retryable=True,
+                                unreachable=reason is not None and not hung_up,
+                                status=413 if hung_up else 408 if isinstance(exc, TimeoutError) else None) from None
 
     raise ProviderError("ChatGPT authentication failed after refresh.", status=401)
 

@@ -21,7 +21,7 @@ def complete_anthropic(
     timeout: float = 180.0,
 ) -> Reply:
     if not api_key:
-        raise ProviderError("Missing ANTHROPIC_API_KEY for Anthropic provider")
+        raise ProviderError("Missing ANTHROPIC_API_KEY for Anthropic provider", unreachable=True)
 
     url = base_url.rstrip("/") + "/v1/messages"
     headers = {

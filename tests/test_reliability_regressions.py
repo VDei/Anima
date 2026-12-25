@@ -1231,12 +1231,14 @@ def test_unexpected_error_after_a_saved_step_does_not_lose_the_letter(home: Worl
     assert timedelta(minutes=9) < wait <= timedelta(minutes=10)
     assert home.step_once() == []  # backing off
 
-    home._resting.clear()
-    with home.store.tx() as c:
-        c.execute("UPDATE beings SET next_wake_at = '2000-01-01T00:00:00+00:00'")
-    assert home.step_once()[0]["ok"] is passes
+    for _ in range(1 if passes else 3):  # an error that stays ends the conversation in the end
+        assert home.store.query("SELECT status FROM episodes") == [{"status": "running"}]
+        home._resting.clear()
+        with home.store.tx() as c:
+            c.execute("UPDATE beings SET next_wake_at = '2000-01-01T00:00:00+00:00'")
+        assert home.step_once()[0]["ok"] is passes
     assert home.store.query("SELECT status FROM episodes") == [{"status": "done" if passes else "failed"}]
-    assert asked == 3
+    assert asked == (3 if passes else 5)
     assert ("It is 1234." in [m["content"] for m in home.conversation("primary")]) is passes
 
 

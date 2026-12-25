@@ -7,7 +7,9 @@ import json
 import mimetypes
 import queue
 import re
+import socket
 import threading
+import time
 import urllib.parse
 import uuid
 from http import HTTPStatus
@@ -40,12 +42,28 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
             self.send_header("Cache-Control", "no-store")
             if length is not None:
                 self.send_header("Content-Length", str(length))
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
 
         def _send_json(self, data: Any, status: int = 200) -> None:
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self._send_headers(status, "application/json; charset=utf-8", len(body))
             self.wfile.write(body)
+
+        def _turn_away(self, error: str, status: int) -> None:
+            """Answer and hang up: the unread body must not be taken for another request."""
+            self.close_connection = True
+            self._send_json({"ok": False, "error": error}, status)
+            # Closing at once would reset the connection of a client that is still sending, and lose the answer.
+            until = time.monotonic() + 10
+            try:
+                self.connection.shutdown(socket.SHUT_WR)
+                self.connection.settimeout(1)
+                while self.rfile.read1(65_536) and time.monotonic() < until:
+                    pass
+            except OSError:
+                pass
 
         def _read_raw_body(self) -> tuple[bytes | None, int, str]:
             raw_len = self.headers.get("Content-Length")
@@ -303,12 +321,12 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
 
             ok_csrf, csrf_code, csrf_err = self._check_csrf()
             if not ok_csrf:
-                self._send_json({"ok": False, "error": csrf_err}, csrf_code)
+                self._turn_away(csrf_err, csrf_code)
                 return
 
             data, read_code, read_err = self._read_json()
             if data is None:
-                self._send_json({"ok": False, "error": read_err}, read_code)
+                self._turn_away(read_err, read_code)
                 return
 
             # Reject malformed flags before applying any part of an edit.

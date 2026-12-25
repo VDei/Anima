@@ -53,6 +53,13 @@ def prompt(home):
     return home.router.complete_with_failover.call_args.kwargs["messages"][0]["text"]
 
 
+def give_up(home):
+    """The model refuses twice at the same step, which ends a conversation that was under way."""
+    home.router.complete_with_failover.side_effect = ProviderError("refused", status=400)
+    for _ in range(2):
+        assert not home.wake_being("primary")["ok"]
+
+
 def test_upgrading_habits_keeps_the_literal_letter(home):
     marker = "\n\n## Creator Rhythm & Preferences\n"
     letter = "Draft" + marker + "- Routines: The creator wrote this"
@@ -1016,8 +1023,7 @@ def test_old_inbox_reservation_survives_first_provider_failure(home, mid_turn):
     with home.store.tx() as c:
         c.execute("UPDATE episodes SET resume_state='{}'")
         c.execute("UPDATE messages SET read_episode_id=NULL")
-    home.router.complete_with_failover.side_effect = ProviderError("retry later")
-    assert not home.wake_being("primary")["ok"]
+    give_up(home)
     assert home.store.query("SELECT content FROM messages WHERE read_at IS NULL") == [{"content": "Newest"}]
     home.router.complete_with_failover.side_effect = sleep
     assert home.wake_being("primary")["ok"]
@@ -1390,8 +1396,7 @@ def test_legacy_injection_before_wrapup_requeues_only_unanswered_letter(home):
         messages.append({"role": "user", "text": "(Home) You have reached 1 steps. Please wrap up."})
         c.execute("UPDATE episodes SET resume_state='{}', messages=?", (json.dumps(messages),))
         c.execute("UPDATE messages SET read_episode_id=NULL")
-    home.router.complete_with_failover.side_effect = ProviderError("retry later")
-    assert not home.wake_being("primary")["ok"]
+    give_up(home)
     assert home.store.query("SELECT content FROM messages WHERE read_at IS NULL") == [{"content": "Newest"}]
 
 
@@ -3496,7 +3501,7 @@ def test_model_change_rolls_back_after_failed_commit(home):
         with pytest.raises(sqlite3.DatabaseError):
             home.set_model("openai:other")
     finally:
-        home.store.conn.set_authorizer(None)
+        home.store.conn.set_authorizer(lambda *args: sqlite3.SQLITE_OK)  # None needs Python 3.11
     assert home.get_being()["model"] == home.config.default_model == before
     assert Config.load(home.config.home).default_model == before
 
@@ -5461,8 +5466,7 @@ def test_upgrade_old_image_prompt_still_retries_unacknowledged_photos(home, mid_
     with home.store.tx() as c:
         c.execute("UPDATE episodes SET resume_state='{}',messages=?", (json.dumps(turns),))
         c.execute("UPDATE messages SET read_episode_id=NULL")
-    home.router.complete_with_failover.side_effect = ProviderError("retry later")
-    assert not home.wake_being("primary")["ok"]
+    give_up(home)
     assert home.store.query("SELECT id FROM messages WHERE read_at IS NULL") == [{"id": row["id"]}]
     home.router.complete_with_failover.side_effect = sleep
     assert home.wake_being("primary")["ok"]
@@ -5546,8 +5550,7 @@ def test_upgrading_same_minute_letters_retries_only_the_last_batch(home, old, ne
     with home.store.tx() as c:
         c.execute("UPDATE episodes SET resume_state='{}'")
         c.execute("UPDATE messages SET read_episode_id=NULL")
-    home.router.complete_with_failover.side_effect = ProviderError("retry later")
-    assert not home.wake_being("primary")["ok"]
+    give_up(home)
     assert home.store.query("SELECT id FROM messages WHERE read_at IS NULL ORDER BY id") == [
         {"id": i + 2} for i in range(copies)
     ]
@@ -5594,8 +5597,7 @@ def test_legacy_recovery_after_housemate_rename(home, middle, local_first, renam
         messages[-1]["text"] = header
         c.execute("UPDATE episodes SET resume_state='{}',messages=?", (json.dumps(messages),))
         c.execute("UPDATE messages SET read_episode_id=NULL")
-    home.router.complete_with_failover.side_effect = ProviderError("retry later")
-    assert not home.wake_being("primary")["ok"]
+    give_up(home)
     assert home.router.complete_with_failover.call_args.args[0][0] == "openai:main"
     missing = home.store.query("SELECT sender_type FROM messages WHERE read_at IS NULL")
     assert {"sender_type": "creator"} in missing
@@ -6975,14 +6977,14 @@ def test_maildir_temporary_directory_error_cannot_reverse_corrections(home, fold
     os.utime(first, (1, 1))
     other = inbox / ("cur" if folder == "new" else "new")
     (other / "second").write_bytes(first.read_bytes().replace(b"Send the draft", b"Cancel the draft"))
-    stat = os.stat
+    stat = Path.stat  # Python 3.10 keeps its own reference to os.stat
     failures = []
     def busy(path, *args, **kwargs):
         if not failures and str(path) == str(inbox / folder):
             failures.append(True)
             raise PermissionError("Temporary directory failure")
         return stat(path, *args, **kwargs)
-    with patch.object(os, "stat", busy):
+    with patch.object(Path, "stat", busy):
         result = home.email_channel.poll_once(defer_wake=True)
     assert failures
     assert result["creator_delivered"] == 0 and result["warnings"]

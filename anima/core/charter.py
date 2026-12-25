@@ -481,7 +481,7 @@ def build_wake_message(
             sev = str(s.get("severity") or "normal").upper()
             cat = str(s.get("category") or "info")
             raw_sum = str(s.get("summary") or "")
-            per_cap = {"briefing": 1900, "subagent_done": 1900, "meeting_prep": 2800}.get(cat, 600)
+            per_cap = {"briefing": 1900, "subagent_done": 1900, "approval_decision": 1900, "meeting_prep": 2800}.get(cat, 600)
             fitted = _fit_text(raw_sum, per_cap)
             if "<untrusted_external_content" in fitted and "</untrusted_external_content>" not in fitted:
                 fitted = fitted.rstrip() + "\n</untrusted_external_content>"

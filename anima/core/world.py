@@ -134,6 +134,7 @@ class World:
         self._resting: dict[str, float] = {}  # being_id -> monotonic time until which the heartbeat lets her be
         self._federation_settings: tuple[Any, ...] = ()  # what the listener was started with
         self.monitors.upgrade_calendar_subscriptions()
+        self._keep_shared_models()
 
     def close(self) -> None:
         self.stop_background()
@@ -189,6 +190,27 @@ class World:
                 "explore whatever genuinely interests you, and decide how we talk together."
             ),
         )
+
+    def _keep_shared_models(self) -> None:
+        """Once after an upgrade: give residents the background and backup model that they used to share.
+
+        An empty role meant "as the home has it". Now it means "none", so keep only those that the creator has cleared.
+        """
+        if self.store.kv_get("upgrade:shared_models"):
+            return
+        self.store.kv_set("upgrade:shared_models", True)
+        for role, shared in (("background", self.config.background_model), ("fallback", self.config.fallback_model)):
+            if not shared:
+                continue
+            for row in self.store.query(f"SELECT id FROM beings WHERE {role}_model=''"):
+                changes = self.store.query(
+                    "SELECT detail FROM events WHERE kind='model_changed' AND detail LIKE ? ORDER BY id DESC", (f"%{row['id']}%",),
+                )
+                last = next((d for d in (json.loads(c["detail"]) for c in changes)
+                             if d.get("role") == role and row["id"] in d.get("beings", [])), None)
+                if last is None or last["model"]:
+                    with self.store.tx() as c:
+                        c.execute(f"UPDATE beings SET {role}_model=? WHERE id=? AND {role}_model=''", (shared, row["id"]))
 
     def list_beings(self) -> list[dict[str, Any]]:
         rows = self.store.query("SELECT * FROM beings ORDER BY CASE WHEN id = 'primary' THEN 0 ELSE 1 END, created_at ASC")

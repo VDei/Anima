@@ -764,6 +764,7 @@ def test_disabling_life_partner_retires_queued_prompts_without_changing_sleep(wo
     world.router.complete_with_failover.assert_not_called()
     world.config.life_partner_mode = True
     assert not world.monitors.unconsumed_signals("primary")
+    world.config.morning_briefing_enabled = False  # between 08:30 and 11:00 UTC a new one is due
     assert world.step_once() == []
 
 
@@ -808,7 +809,7 @@ def test_inbox_backlog_does_not_bypass_provider_backoff(world):
 
 
 @pytest.mark.parametrize("with_tool", [False, True])
-def test_failure_requeues_mid_episode_letter_only(world, with_tool):
+def test_failure_keeps_the_conversation_then_requeues_mid_episode_letter_only(world, with_tool):
     world.config.federation_cooldown_seconds = 0
 
     def model(*args, messages, **kwargs):
@@ -816,12 +817,17 @@ def test_failure_requeues_mid_episode_letter_only(world, with_tool):
             world.federation.receive_inbox({"text": "later note", "expect_reply": True}, wake_async=False)
             calls = [ToolCall(id="t", name="list_notes", arguments={})] if with_tool else []
             return Reply(text="Working", tool_calls=calls), MODEL
-        assert "later note" in messages[-1]["text"]
-        raise ProviderError("unavailable")
+        assert "prior note" in messages[0]["text"] and "later note" in messages[-1]["text"]
+        raise ProviderError("prompt is too long", status=400)
 
     world.router.complete_with_failover.side_effect = model
     world.federation.receive_inbox({"text": "prior note", "expect_reply": True}, wake_async=False)
     assert not world.step_once()[0]["ok"]
+    assert not world.store.query("SELECT id FROM messages WHERE read_at IS NULL")  # both wait in the open conversation
+    assert world.step_once() == []
+    with world.store.tx() as c:
+        c.execute("UPDATE beings SET next_wake_at='2020-01-01T00:00:00+00:00'")
+    assert not world.step_once()[0]["ok"]  # it cannot go on, so it ends here
     unread = world.store.query("SELECT content FROM messages WHERE read_at IS NULL")
     assert len(unread) == 1 and "later note" in unread[0]["content"]
     assert world.step_once() == []

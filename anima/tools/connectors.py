@@ -15,7 +15,6 @@ import json
 import math
 import re
 import shlex
-import ssl
 import subprocess
 import urllib.error
 import urllib.parse
@@ -28,7 +27,7 @@ from zoneinfo import ZoneInfo
 
 from ..config import Config
 from ..store import Store
-from .web import _NoRedirectHandler, _is_public_url as _web_is_public_url, _read_bounded
+from .web import _NoRedirectHandler, _is_public_url as _web_is_public_url, _read_bounded, deadline_handlers
 
 RDATE_GROUP_GAP = 12 * 3600
 STALE_REVISION = "Older calendar revisions were ignored."
@@ -1199,7 +1198,7 @@ class ConnectorManager:
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
             _NoRedirectHandler(),
-            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+            *deadline_handlers(15.0),
         )
         for index, url in enumerate(sources[1], 1):
             try:

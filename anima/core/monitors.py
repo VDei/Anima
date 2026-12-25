@@ -20,7 +20,6 @@ import math
 import os
 import re
 import shutil
-import ssl
 import time
 import urllib.error
 import urllib.request
@@ -41,13 +40,14 @@ from ..tools.connectors import (
     upcoming_meeting_prep,
     wrap_untrusted_external,
 )
-from ..tools.web import _NoRedirectHandler, _read_bounded
+from ..tools.web import _NoRedirectHandler, _read_bounded, deadline_handlers
 
 if TYPE_CHECKING:
     from ..core.world import World
 
 log = logging.getLogger("anima.monitors")
 
+PAGE_SECONDS = 15.0  # for a page as a whole; the heartbeat waits for it
 VALID_MONITOR_KINDS = ("http", "calendar", "email_triage", "system_metric")
 
 
@@ -1088,7 +1088,7 @@ class MonitorEngine:
                 and not prev_state.get("validated_baseline")):
             prev_state = dict(prev_state, content_hash="")
 
-        t0 = time.monotonic()
+        t0 = asked = time.monotonic()
         status = 0
         body_text = ""
         err_msg = ""
@@ -1099,7 +1099,10 @@ class MonitorEngine:
             if status != expected or not (track_change or must_contain):
                 return ""
             try:
-                return _read_bounded(resp, 250_000, timeout=15.0).decode("utf-8", errors="replace")
+                text = _read_bounded(resp, 250_000, timeout=PAGE_SECONDS).decode("utf-8", errors="replace")
+                if time.monotonic() - asked >= PAGE_SECONDS:  # we have hung up, which looks like the end of the page
+                    raise TimeoutError(f"the page took longer than {PAGE_SECONDS:.0f} seconds")
+                return text
             except Exception as exc:
                 inspection_error = f"Content check incomplete: {exc}"
                 return ""
@@ -1120,10 +1123,11 @@ class MonitorEngine:
                 opener = urllib.request.build_opener(
                     urllib.request.ProxyHandler({}),
                     _NoRedirectHandler(),
-                    urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+                    *deadline_handlers(PAGE_SECONDS),
                 )
                 req = urllib.request.Request(url, headers={"User-Agent": "Anima/1.0 Monitor"})
-                with opener.open(req, timeout=15) as resp:
+                asked = time.monotonic()
+                with opener.open(req, timeout=PAGE_SECONDS) as resp:
                     status = int(resp.status)
                     body_text = inspect_body(resp)
             except urllib.error.HTTPError as exc:
@@ -1139,6 +1143,8 @@ class MonitorEngine:
                     err_msg = str(exc)
             except Exception as exc:
                 err_msg = str(exc)
+                if time.monotonic() - asked >= PAGE_SECONDS:
+                    err_msg = f"No complete answer within {PAGE_SECONDS:.0f} seconds"
         if still_current and not still_current():
             return [], {}
         ms = int((time.monotonic() - t0) * 1000)

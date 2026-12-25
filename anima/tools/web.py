@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import base64
 import html
+import http.client
 import ipaddress
 import json
 import re
 import socket
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -149,7 +151,7 @@ def _read_bounded(resp: Any, max_bytes: int, timeout: float) -> bytes:
     while True:
         if time.monotonic() > deadline:
             raise TimeoutError("Response exceeded wall-clock timeout")
-        chunk = resp.read(min(MAX_READ_CHUNK, max_bytes + 1 - len(buf)))
+        chunk = resp.read1(min(MAX_READ_CHUNK, max_bytes + 1 - len(buf)))  # read(n) would wait for all n bytes
         if not chunk:
             # http.client.read(n) can silently return EOF for a short body.
             remaining = getattr(resp, "length", None)
@@ -160,6 +162,39 @@ def _read_bounded(resp: Any, max_bytes: int, timeout: float) -> bytes:
         if len(buf) > max_bytes:
             raise ValueError(f"Response exceeded {max_bytes:,} byte limit")
     return bytes(buf)
+
+
+def _hang_up(sock: socket.socket) -> None:
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:  # closed long ago
+        pass
+
+
+def deadline_handlers(seconds: float) -> list[urllib.request.BaseHandler]:
+    """HTTP and HTTPS handlers that hang up `seconds` after connecting, for calls on the heartbeat thread.
+
+    A socket timeout starts over with every byte, so a server that trickles its headers could hold the home for hours.
+    """
+    def timed(base: Any) -> Any:
+        class Connection(base):
+            def connect(self) -> None:
+                super().connect()
+                timer = threading.Timer(seconds, _hang_up, (self.sock,))
+                timer.daemon = True
+                timer.start()
+
+        return Connection
+
+    class Http(urllib.request.HTTPHandler):
+        def http_open(self, req: Any) -> Any:
+            return self.do_open(timed(http.client.HTTPConnection), req)
+
+    class Https(urllib.request.HTTPSHandler):
+        def https_open(self, req: Any) -> Any:
+            return self.do_open(timed(http.client.HTTPSConnection), req)
+
+    return [Http(), Https()]
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):

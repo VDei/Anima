@@ -15,10 +15,23 @@ from typing import Any
 class ProviderError(RuntimeError):
     """Raised when a model provider call fails."""
 
-    def __init__(self, message: str, *, retryable: bool = False, status: int | None = None) -> None:
+    def __init__(
+        self, message: str, *, retryable: bool = False, status: int | None = None, unreachable: bool = False,
+    ) -> None:
         super().__init__(message)
         self.retryable = retryable
         self.status = status
+        self.unreachable = unreachable  # nobody has read the request
+
+    @property
+    def refused(self) -> bool:
+        """The provider may object to this very request: too long, over the limit per minute, no pictures, flagged."""
+        return not self.unreachable and self.status in (400, 403, 404, 413, 422, 429, 500)
+
+    @property
+    def outage(self) -> bool:
+        """The provider seems to be away, or to turn down everybody: another request would fare no better."""
+        return self.unreachable or self.status in (401, 402, 403, 404, 429) or (self.status or 0) >= 502
 
 
 @dataclass
@@ -194,9 +207,12 @@ def http_json(
             status=exc.code,
         ) from None
     except urllib.error.URLError as exc:
-        raise ProviderError(f"Connection failed ({url}): {exc.reason}", retryable=True) from None
+        # A server that hangs up while we are still sending usually finds the request too large (413).
+        hung_up = isinstance(exc.reason, (BrokenPipeError, ConnectionResetError))
+        raise ProviderError(f"Connection failed ({url}): {exc.reason}", retryable=True,
+                            unreachable=not hung_up, status=413 if hung_up else None) from None
     except TimeoutError:
-        raise ProviderError(f"Request timed out ({url})", retryable=True) from None
+        raise ProviderError(f"Request timed out ({url})", retryable=True, status=408) from None
     except (OSError, http.client.HTTPException) as exc:  # HTTPException: e.g. a reply cut off mid-body
         raise ProviderError(f"Network error ({url}): {exc}", retryable=True) from None
     except ValueError as exc:  # e.g. "Invalid header value b'Bearer sk-...\\r'": do not repeat it, it quotes the API key
