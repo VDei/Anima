@@ -659,8 +659,9 @@ def sleep_decision(args: dict[str, Any], default_hours: float) -> dict[str, Any]
 
 
 _NOT_DONE_RE = re.compile(
-    r"Error\b|Tool '|Could not |Home limit |Not added|Subscribe failed|Shell refused|exit=(?!0\b)|Browser error|Unknown |MCP server |\{\"ok\": false|\(Interrupted by restart"
-    r"|No (?:unique being|animal|relationship proposal|subscription) |\w[\w #']{1,40} (?:not found|must be )"
+    r"Error\b|Tool '|Could not |Home limit |Not added|Subscribe failed|Shell refused|exit=(?!0\b)|Browser error|Unknown |\{\s*\"ok\": false|\(Interrupted by restart"
+    r"|MCP (?:server|tool|client) |<untrusted_external_content source=\"mcp:[^>]*>\s*\[MCP tool reported error\]"
+    r"|(?:Please p|P)rovide |No (?:unique being|animal|relationship proposal|subscription) |\w[\w #]{1,40} (?:not found|must be )"
     r"|\w[\w ]{2,40} (?:is|are) (?:currently |not )?(?:disabled|available|initialized|active)\b")
 
 
@@ -766,7 +767,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     (ctx.being_id, text, ctx.episode_id, now, want_voice, json.dumps(out_attachments, ensure_ascii=False),
                      # Without a bot it is read on the page, and not kept for one that comes later. But it waits for the
                      # first message to a bot, as a home that runs without its page has no other way to him.
-                     0 if ctx.config.get_telegram_token() else -1),
+                     0 if ctx.config.has_bot() else -1),
                 )
                 msg_id = int(cur.lastrowid)
             ctx.messaged_creator = True
@@ -1483,7 +1484,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 if act == "email_bills":
                     items = [x for x in items if (x.get("triage") or {}).get("category") in ("bill_invoice", "account_update")]
                 if not items:
-                    return " ".join(warnings) if warnings else "No matching emails found in the latest 15 messages."
+                    return connector_page(act, [], warnings, 0) if warnings else "No matching emails found in the latest 15 messages."
                 lines = [
                     f"- [{x['triage']['severity']}/{x['triage']['category']}] {x['subject']} | From: {x['from']} | {x['snippet'][:180]}"
                     for x in items

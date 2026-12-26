@@ -896,12 +896,17 @@ a:hover { text-decoration: underline; }
 
 /* ---- Floating Command-Bar Composer ---- */
 .composer-dock {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;  /* a long draft gives way before "Send" leaves the screen */
   padding: 10px 24px 18px;
   background: linear-gradient(to top, var(--bg) 75%, transparent);
   position: relative;
 }
 
 .composer-dock > * {
+  width: 100%;
+  min-height: 0;
   max-width: 760px;
   margin-left: auto;
   margin-right: auto;
@@ -1096,6 +1101,7 @@ a:hover { text-decoration: underline; }
   overflow: hidden;
 }
 .modal-medium { width: min(680px, 94vw); max-height: 86vh; }
+.modal-medium[open] { display: flex; flex-direction: column; }
 .modal-wide { width: min(920px, 95vw); height: min(740px, 90vh); }
 .modal::backdrop {
   background: rgba(10, 10, 14, 0.52);
@@ -1136,7 +1142,7 @@ a:hover { text-decoration: underline; }
 }
 .icon-btn:hover { background: var(--surface-alt); color: var(--ink); }
 
-.modal-body { padding: 18px 22px; overflow-y: auto; max-height: calc(86vh - 76px); }
+.modal-body { padding: 18px 22px; overflow-y: auto; min-height: 0; }
 .modal-body h3 {
   font-size: 11.5px;
   text-transform: uppercase;
@@ -1251,6 +1257,7 @@ a:hover { text-decoration: underline; }
 
 /* CSS Toggle Switches */
 .switch-row {
+  position: relative;  /* or the input inside does not scroll with it, and a press on it scrolls the whole dialog away */
   display: flex;
   align-items: center;
   gap: 11px;

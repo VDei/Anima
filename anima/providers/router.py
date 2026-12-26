@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import re
 import socket
 import threading
 import time
@@ -203,6 +204,7 @@ class ModelRouter:
         with_tools = bool(tools)
         for idx, spec in enumerate(plan):
             is_last = idx == len(plan) - 1
+            mute = [name for name, said in errors if tools and said.wants_no_tools]
             try:
                 reply = _accepted(self.complete(
                     spec,
@@ -216,12 +218,10 @@ class ModelRouter:
                 reply.without_tools = with_tools and not tools
                 used_spec = self._last_resolved_spec or spec
                 self.clear_cooldown(spec)
-                if not is_last and is_model_refusal(reply):
-                    # Keep this healthy model out of cooldown, but try next (e.g. uncensored local) model for this turn
-                    if refused_fallback is None:
-                        refused_fallback = (reply, used_spec)
-                    continue
-                return reply, used_spec
+                if is_last and not mute or not is_model_refusal(reply):
+                    return reply, used_spec
+                # Keep this healthy model out of cooldown, but try next (e.g. uncensored local) model for this turn
+                refused_fallback = refused_fallback or (reply, used_spec)
             except ProviderError as exc:
                 errors.append((spec, exc))
                 if exc.status in (400, 413, 422):  # what it does not like is this request, and it may take the next one
@@ -231,17 +231,17 @@ class ModelRouter:
                 else:  # its rest gets no longer, but it is not asked again so soon
                     self._mark_in_vain(spec)
                 limited = next((one for one in errors if one[0] in active and one[1].status == 429 and one[1].retry_after <= 60), None)
-                mute = [name for name, said in errors if said.wants_no_tools]
-                if is_last and limited and refused_fallback is None and all(said.outage or not said.refused or name in mute for name, said in errors):
+                mute = [name for name, said in errors if tools and said.wants_no_tools]
+                if is_last and limited and refused_fallback is None and all(said.outage or not said.refused or said.wants_no_tools for _, said in errors):
                     # Nobody has read this request, and a limit per minute is soon over. So wait for it, once, as above.
                     time.sleep(limited[1].retry_after or 20.0)
                     errors.remove(limited)
                     active.remove(limited[0])
                     plan.append(limited[0])
-                elif is_last and tools and mute and refused_fallback is None:
-                    # No model that can call tools has answered. These can at least write.
-                    tools, errors = None, [one for one in errors if one[0] not in mute]
-                    plan += mute
+                    continue
+            if is_last and mute:  # no model that can call tools has given an answer. These can at least write
+                tools, errors = None, [one for one in errors if one[0] not in mute]
+                plan += mute
         if refused_fallback is not None:
             return refused_fallback
         # An objection to the request says more than another model that is away, or that is still over its limit.
@@ -267,14 +267,20 @@ class ModelRouter:
 
     def problem_with(self, model_spec: str, *, key_too: bool = False) -> str:
         """Why this model cannot work here, or "". With `key_too` also if only its key or the sign-in is missing, which can still come."""
-        provider = parse_model_spec(model_spec).provider
+        spec = parse_model_spec(model_spec)
+        provider, model = spec.provider, spec.model
         settings, api_key = self._snapshot(provider)
         known = {**PROVIDER_PRESETS, **self.config.providers}
         if provider not in known:
             return f"There is no provider '{provider}'. Known are {', '.join(known)}."
+        # A name alone is looked for on Unsloth Studio. That is right for qwen3-30b, but after `/model claude` nobody would ever answer. Full names have a number.
+        if provider == "unsloth" and ":" not in model_spec and model.lower() != "auto" and (" " in model or not re.search(r"\d", model)):
+            return (f"'{model}' is not the full name of a model. Write provider:model, for example anthropic:claude-opus-5-6, or unsloth:{model} if you mean that. "
+                    f"Known providers are {', '.join(known)}.")
         if key_too and settings["kind"] == "chatgpt" and not self.chatgpt.status()["connected"]:
             return "ChatGPT is not connected here."
-        if key_too and not api_key and (settings["kind"] in ("anthropic", "gemini") or settings["api_key_env"] and not settings["local"]):
+        own_server = settings["base_url"] != PROVIDER_PRESETS.get(provider, settings)["base_url"]  # which need not want a key
+        if key_too and not api_key and (settings["kind"] in ("anthropic", "gemini") or settings["api_key_env"] and not settings["local"] and not own_server):
             return f"There is no API key for {provider} here."
         return ""
 

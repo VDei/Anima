@@ -75,7 +75,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 return
             ok, file, reason = resolve_safe_room_attachment(BeingRoom(world.config.rooms_dir, row["sender_id"]).root, str(sent.get("room_path") or ""))
             data = file.read_bytes() if ok and file else b""
-            if not ok or hashlib.sha256(data).hexdigest() != sent.get("content_sha256"):
+            if not ok or sent.get("content_sha256") and hashlib.sha256(data).hexdigest() != sent["content_sha256"]:  # earlier builds have not noted it
                 self._send_json({"error": reason or "The file has been changed since it was sent. Look for it in the room."}, 410)
                 return
             is_picture, mime, _, _ = validate_static_image_bytes(data, max_bytes=len(data) + 1)
@@ -118,16 +118,23 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
             self._turn_away("Unknown host name. To open the home under this name, add it to config.json, for example \"ui_allowed_hosts\": [\"anima.example.org\"].", 421)
             return False
 
+        @staticmethod
+        def _host_of(text: Any) -> str | None:
+            """Without a port, and in the settings also without https://."""
+            text = str(text or "").strip().lower()
+            try:
+                return (urllib.parse.urlsplit(text if "//" in text else f"//{text}").hostname or "").rstrip(".")
+            except ValueError:
+                return None
+
+        def _own_names(self) -> list[str]:
+            own = world.config.ui_allowed_hosts
+            own = own if isinstance(own, list) else [own]  # written by hand as a single text
+            return [name for name in map(self._host_of, own) if name]
+
         def _known_host(self) -> bool:
             """A page of another site can make its own name lead to this computer, but it cannot take one of these."""
-            def host_of(text: Any) -> str | None:  # without a port, and in the settings also without https://
-                text = str(text or "").strip().lower()
-                try:
-                    return (urllib.parse.urlsplit(text if "//" in text else f"//{text}").hostname or "").rstrip(".")
-                except ValueError:
-                    return None
-
-            name = host_of(self.headers.get("Host"))
+            name = self._host_of(self.headers.get("Host"))
             if name is None:
                 return False
             try:
@@ -137,9 +144,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 pass
             if "." not in name or name.endswith((*_LOCAL_SUFFIXES, ".ts.net")):
                 return True
-            own = world.config.ui_allowed_hosts
-            own = own if isinstance(own, list) else [own]  # written by hand as a single text
-            return name in map(host_of, (world.config.ui_host, *own))
+            return name in (self._host_of(world.config.ui_host), *self._own_names())
 
         def _check_csrf(self) -> tuple[bool, int, str]:
             """Block cross-origin and simple-form/text-plain CSRF POSTs against the local Web UI."""
@@ -156,7 +161,8 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     return False, 403, "Invalid Origin header."
                 req_host = str(self.headers.get("Host") or "").strip().lower()
                 origin_host = str(parsed_origin.netloc or "").strip().lower()
-                if not req_host or origin_host != req_host:
+                # A reverse proxy may put its own address into Host. The browser itself then says that the page has sent it, or he has entered the name.
+                if not req_host or origin_host != req_host and sec_site != "same-origin" and self._host_of(origin) not in self._own_names():
                     return False, 403, "Cross-origin POST requests are blocked."
             ctype = str(self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
             raw_len = str(self.headers.get("Content-Length") or "0").strip()

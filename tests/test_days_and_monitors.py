@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from anima.config import Config
+from anima.core import monitors as monitors_module
 from anima.core.world import World
 from anima.timezones import _USUAL_NAMES, find_zone
 from anima.tools import connectors, web
@@ -538,12 +539,18 @@ def test_a_site_that_is_down_is_down_in_every_list(home, capsys):
         assert "down: " in said and "HTTP Error 503" in said
 
 
-def test_mail_of_strangers_comes_behind_the_other_alerts_of_the_same_urgency(home):
-    """Ten receipts a day would push the price that she watches back by days."""
-    for key in ("email:1", "http_chg:Price:1", "email:2 urgent", "email:3", "http_down:Shop:0 urgent", "email_notice:4"):
+def test_mail_and_the_other_alerts_of_the_same_urgency_come_by_turns(home):
+    """Ten receipts a day would push the price that she watches back by days, and three pages that always change every bill."""
+    for key in ("email:1", "http_chg:Price:1", "email:2 urgent", "email:3", "email:5", "http_down:Shop:0 urgent", "email_notice:4"):
         home.monitors.record_signal(being_id="primary", category="info", severity="urgent" if "urgent" in key else "normal", title=key, summary="", dedup_key=key)
     assert [s["title"] for s in home.monitors.unconsumed_signals("primary")] == [
-        "http_down:Shop:0 urgent", "email:2 urgent", "http_chg:Price:1", "email_notice:4", "email:1", "email:3"]
+        "http_down:Shop:0 urgent", "email:2 urgent", "http_chg:Price:1", "email:1", "email_notice:4", "email:3", "email:5"]
+
+
+def test_no_statement_needs_a_newer_sqlite():
+    """Rocky Linux 9 has 3.34. There a home did not start any more after a stop during a background task."""
+    for file in Path(monitors_module.__file__).parents[1].rglob("*.py"):
+        assert not re.search(r"\bRETURNING\b|->>|\bunixepoch\(|\bSTRICT\b|DROP COLUMN", file.read_text(encoding="utf-8")), file.name
 
 
 def test_what_strangers_have_written_does_not_command_the_terminal(home, capsys):
@@ -649,6 +656,29 @@ def test_a_page_has_changed_when_its_text_has_and_not_when_only_its_source_has(h
         site.body = f'<meta name="csrf-token" content="{look}"><script nonce="{look}">at = {look}</script><p id="p{look}">Price: {text}</p>'.encode()
         told += [look for s in home.monitors.run_monitor(price)["signals"] if s["created"]]
     assert told == [4]
+
+
+@pytest.mark.parametrize("kind, page", [
+    ("application/xml", '<rates day="Friday"><Cube currency="USD" rate="{}"/></rates>'), ("text/xml", "<shop><price><![CDATA[{}]]></price></shop>"),
+    ("application/json", '{{"price": "{}"}}'), ("text/plain; charset=utf-8", "Lamp <{}> at the shop"),
+    ("text/html", '<form><input type="hidden" name="token" value="{token}"><input readonly value="{}"></form>'), ("text/html", "<p>Lamp</p><INPUT type=submit value='{}'>"),
+    ("text/html", "<p>Lamp</p><input type=submit value={}>"),
+])
+def test_other_files_and_the_fields_of_a_page_are_watched_too(home, site, kind, page):
+    """A browser shows them, but between < and > the home saw nothing."""
+    price = home.monitors.add_monitor(kind="http", name="Price", config={"url": site.url, "allow_private": True, "track_change": True})
+    site.kind, told = kind, []
+    for look, text in enumerate(["1.07"] * 3 + ["1.08"] * 3):
+        site.body = page.format(text, token=look).encode()
+        told += [look for s in home.monitors.run_monitor(price)["signals"] if s["created"]]
+    assert told == [3]
+
+
+def test_a_page_full_of_open_fields_is_read_in_time():
+    started = time.monotonic()
+    for page in ("<input" * 300_000, "<input value=" * 150_000 + ">", '<input value="' * 150_000, "<input " + "type = " * 200_000 + ">" + "<input>" * 100_000):
+        monitors_module._seen_text(page)
+    assert time.monotonic() - started < 10
 
 
 @pytest.mark.parametrize("text, there", [

@@ -485,8 +485,46 @@ def test_a_model_without_tools_can_remind_him_too(home, service, backup):
     assert home.wake_being("primary", "schedule")["ok"] and len(asked) == 3 and len(letters(home)) == 1
 
 
+@pytest.mark.parametrize("first", ["cloud", "local"])
+def test_what_the_cloud_refuses_goes_to_a_local_model_without_tools_too(home, service, first):
+    """README promises that such a turn is asked again there. The local one had only said that it cannot call tools, and nobody asked it a second time."""
+    def serve(path, body):
+        body = json.loads(body or "{}")
+        if body.get("model") == "cloud":
+            return 200, {"choices": [{"message": {"content": "I'm sorry, but I can't assist with that request."}}]}
+        if body.get("tools") or not body:
+            return 400, {"error": "gemma3 does not support tools"}
+        return 200, {"message": {"content": "/message_creator It was a dark night." if "/message_creator" in body["messages"][-1]["content"] else "It was a dark night."}}
+
+    models = ["openai:cloud", "ollama:gemma3"]
+    connect(home, service(serve), models[first == "local"])
+    home.set_model(models[first == "cloud"], being_id="primary", role="fallback")
+    home.handle_creator_input("Write a crime scene for my novel", wake_async=False)
+    assert letters(home) == ["It was a dark night."]
+
+
+@pytest.mark.parametrize("looked_up", [False, True])
+def test_a_model_without_tools_invents_no_report_of_a_task(home, service, looked_up):
+    """The one that can look things up is away for a moment. What is known already may still be written down."""
+    asked = []
+
+    def serve(path, body):
+        body = json.loads(body or "{}")
+        if body.get("model") == "gemma3" or not body:
+            return (400, {"error": "gemma3 does not support tools"}) if body.get("tools") or not body else (200, {"message": {"content": "The museum is open on Sundays."}})
+        asked.append(body)
+        if len(asked) == 1 and looked_up:
+            return 200, {"choices": [{"message": {"tool_calls": [{"id": "1", "function": {"name": "list_notes", "arguments": "{}"}}]}}]}
+        return 503, {"error": "overloaded"}
+
+    connect(home, service(serve), "openai:cloud")
+    home.set_model("ollama:gemma3", being_id="primary", role="fallback")
+    task = home.subagents.start(being_id="primary", goal="Is the museum open on Sundays?", run_async=False)
+    assert task["status"] == ("done" if looked_up else "failed") and ("open on Sundays" if looked_up else "Nothing was looked up") in task["result_summary"]
+
+
 @pytest.mark.parametrize("model, why", [
-    ("claude-opus-5-6", "There is no API key for anthropic here"), ("chatgpt:gpt-6.2-sol", "ChatGPT is not connected here"),
+    ("claude-opus-5-6", "There is no API key for anthropic here"), ("claude", "is not the full name of a model"), ("openai:gpt-6", "There is no API key for openai here"), ("chatgpt:gpt-6.2-sol", "ChatGPT is not connected here"),
     ("claude:opus", "There is no provider 'claude'"), ("openai:", "model"), ("openrouter:x/y", ""), ("ollama:gemma4", ""), ("", ""),
 ])
 def test_nobody_is_created_with_a_model_that_cannot_work_here(home, model, why):
@@ -495,6 +533,11 @@ def test_nobody_is_created_with_a_model_that_cannot_work_here(home, model, why):
     said = tools_of(home)("create_being", proposed_name="Bo", model=model)
     assert why in said and len(home.list_beings()) == (1 if why else 2)
     assert said.startswith("Tool 'create_being' error:") if why else "Created new being 'Bo'" in said
+
+
+def test_a_server_of_his_own_needs_no_key(home):
+    home.config.mutate(lambda c: c.providers.update(openai={"base_url": "http://127.0.0.1:1/v1"}))
+    assert "Created new being 'Bo'" in tools_of(home)("create_being", proposed_name="Bo", model="openai:qwen3")
 
 
 def test_she_is_told_that_a_monitor_stays_switched_off(home):
@@ -1440,6 +1483,14 @@ def test_a_provider_that_does_not_exist_is_refused(home, wrong):
     name = wrong.split()[-1].partition(":")[0]
     home.config.mutate(lambda c: c.providers.update({name: {"base_url": "http://127.0.0.1:1/v1"}}))  # one of his own
     assert home.handle_creator_input(f"/model {wrong}", wake_async=False)["ok"]
+
+
+@pytest.mark.parametrize("name, taken", [("claude", False), ("Gemini", False), ("sonnet 5", False), ("chatgpt", False), ("fallback claude", False),
+                                         ("unsloth:claude", True), ("qwen3-30b", True), ("auto", True), ("gemini-pro", True), ("claude-opus-5-6@high", True)])
+def test_a_name_alone_must_be_the_full_name_of_a_model(home, name, taken):
+    """It is looked for on Unsloth Studio, which most owners do not have."""
+    said = home.handle_creator_input(f"/model {name}", wake_async=False)
+    assert said["ok"] == taken and ("is not the full name of a model. Write provider:model" in said["reply"]) != taken
 
 
 def test_a_wrong_provider_from_an_earlier_build_is_named_in_the_journal(home, monkeypatch):

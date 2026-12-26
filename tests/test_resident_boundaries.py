@@ -252,14 +252,15 @@ def test_local_calendar_day_and_meeting_time_across_dst(home, day, finish):
     assert expected in prep and "meeting" in prep
 
 
-def test_text_command_must_immediately_follow_offer(home):
+def test_text_command_also_counts_after_she_has_looked_something_up(home):
+    """The home has named this way once in this waking. A small model looks into its memory first, and then its letter was lost without a word."""
     home.router.complete_with_failover.side_effect = [
         (Reply(text="Private"), "openai:mica"),
-        (Reply(tool_calls=[ToolCall(id="n", name="recall", arguments={"query": "quiet"})]), "openai:mica"),
-        (Reply(text="/message_creator old draft"), "openai:mica"),
+        (Reply(tool_calls=[ToolCall(id="n", name="recall", arguments={"query": "train"})]), "openai:mica"),
+        (Reply(text="/message_creator At nine"), "openai:mica"),
     ]
     assert home.handle_creator_input("Hello", wake_async=False)["episode"]["ok"]
-    assert outgoing(home) == []
+    assert outgoing(home) == ["At nine"]
 
 
 def test_delayed_wake_cannot_replay_a_handled_letter(home):

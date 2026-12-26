@@ -19,7 +19,7 @@ import pytest
 
 from anima import cli, deploy
 from anima.config import Config
-from anima.core.world import World
+from anima.core.world import World, _HomeLock
 from anima.providers.base import Reply, ToolCall
 from anima.store import Store
 from anima.web.server import create_server
@@ -189,7 +189,8 @@ def test_what_the_residents_write_is_closed_to_other_users(tmp_path):
 
 @pytest.mark.parametrize("system, written", [
     ("Linux", "Environment=ANIMA_HOME=%h/my home\nExecStart=/x/anima run"), ("Linux", 'ExecStart=/x/anima --home "%h/my home" run'),
-    ("Linux", "ExecStart=/x/anima \\\n  --home='$HOME/my home' run"),
+    ("Linux", "ExecStart=/x/anima \\\n  --home='$HOME/my home' run"), ("Linux", 'ExecStart="/x/anima" "--home" "%h/my home" "run"'),
+    ("Linux", 'Environment="ANIMA_HOME=%h/before"\nExecStart="/x/anima" "--home" "%h/my home" "run"'),  # he has moved the home, and changed one line
     ("Darwin", ["/x/anima", "--home", "{home}", "ui"]), ("Darwin", ["/x/anima", "--home={home}", "ui"]),
 ])
 def test_a_service_written_by_hand_names_its_home_too(tmp_path, services, capsys, monkeypatch, system, written):
@@ -201,6 +202,26 @@ def test_a_service_written_by_hand_names_its_home_too(tmp_path, services, capsys
     assert cli.main(["service", "status"]) == 0 and capsys.readouterr().out.endswith(f"Home: {home}\n")
     assert cli.main(["--home", str(tmp_path / "second"), "service", "install"]) == 1 and home in capsys.readouterr().err
     assert cli.main(["--home", home, "service", "install"]) == 0
+
+
+def test_a_command_of_another_user_does_not_lock_the_service_out(tmp_path, monkeypatch):
+    """`anima wait-sleep` typed as root during an update left files behind that the user of the service could not open, and nobody woke up any more."""
+    given = []
+    with closing(World(Config(home=tmp_path, **SILENT))) as home:
+        home.ensure_initialized()
+        assert cli.main(["--home", str(tmp_path), "wait-sleep", "--timeout", "0"]) == 0
+        locks = list(tmp_path.glob(".wake-*.lock"))
+        for lock in locks:
+            lock.chmod(0o444)  # it belongs to root, who alone may write into it
+        home.router.complete_with_failover = lambda *a, **k: (Reply(tool_calls=[ToolCall(id="s", name="sleep", arguments={"summary": "Fine"})]), "openai:main")
+        assert locks and home.wake_being("primary", "manual")["ok"]
+        with monkeypatch.context() as as_root:
+            as_root.setattr(os, "geteuid", lambda: 0)
+            as_root.setattr(os, "fchown", lambda number, *owner: given.append(owner))
+            assert _HomeLock(tmp_path / ".new.lock").acquire()
+            as_root.setattr(os, "fchown", Mock(side_effect=PermissionError))  # in some containers
+            assert _HomeLock(tmp_path / ".newer.lock").acquire()
+    assert given == [(tmp_path.stat().st_uid, tmp_path.stat().st_gid)]
 
 
 def test_waiting_for_a_home_that_does_not_exist_does_not_create_it(tmp_path, capsys):

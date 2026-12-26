@@ -415,7 +415,7 @@ Then send `"Hello!"` (and a voice note) to your bot in Telegram. The first messa
 
 ## 9. Zero-Interruption Updates ("While Sleeping")
 
-When shipping new features or code updates to a live Anima server, never interrupt a being mid-waking. Follow this sleep-safe release sequence:
+When shipping new features or code updates to a live Anima server, never interrupt a being mid-waking. Follow this sleep-safe release sequence, as the user that runs Anima:
 
 ```bash
 # Each step only if the one before it has succeeded

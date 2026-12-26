@@ -177,6 +177,30 @@ def test_a_corrected_token_is_not_called_wrong_and_a_later_refusal_is_told_again
     assert len([r for r in caplog.records if "Telegram hands out no messages: HTTP 401: Unauthorized" in r.getMessage()]) == 2
 
 
+def test_a_second_wrong_token_is_told_as_well(home, telegram, caplog):
+    telegram.answers["getUpdates"] = lambda: refusal(401, "Unauthorized")
+    for number in (1, 2):
+        home.config.mutate(lambda c: setattr(c, "telegram_bot_token", f"{number}:x"))
+        telegram.start()
+        until(lambda: telegram.problem)
+        telegram.stop()
+    assert len([r for r in caplog.records if "Telegram hands out no messages" in r.getMessage()]) == 2
+
+
+def test_her_answer_does_not_wait_for_the_end_of_a_long_poll(home, telegram, monkeypatch):
+    connect(home)
+    home.set_paused(False)
+    asked, call = [], telegram._call
+    monkeypatch.setattr(telegram, "_call", lambda method, payload=None, timeout=0: asked.append(payload["timeout"]) or call(method, payload, timeout))
+    for state in ("status = 'sleeping'", "status = 'awake'", "status = 'sleeping', wake_requested_at = '2026-01-01T00:00:00+00:00'"):
+        with home.store.tx() as c:
+            c.execute(f"UPDATE beings SET wake_requested_at = NULL, {state}")
+        telegram.poll_once()
+    home.set_paused(True)  # what waits can wait for days now
+    telegram.poll_once()
+    assert asked == [10, 1, 1, 10]
+
+
 # ---- a bot that is connected later
 
 def upgraded(home, *letters):
@@ -219,6 +243,17 @@ def test_letters_wait_for_a_bot_that_is_out_of_reach_also_after_an_upgrade(home,
         assert bridge.deliver_pending() == 0
         bridge._call = call
         assert bridge.deliver_pending() == 1 and sent == ["Written while Telegram was down"]
+
+
+def test_a_command_that_does_not_know_the_token_leaves_letters_to_the_service(home):
+    """The token can stand in the unit of the service alone. `anima wake` from cron and `anima wait-sleep` took the home for one without a bot."""
+    connect(home)
+    home.config.mutate(lambda c: setattr(c, "telegram_bot_token", ""))
+    with upgraded(home, ("Written while Telegram was down", 0)) as command:
+        write(command, "Good morning")
+    connect(home)
+    bridge, sent = bridge_of(home)
+    assert bridge.deliver_pending() == 2 and sent == ["Written while Telegram was down", "Good morning"]
 
 
 # ---- what goes out
@@ -785,6 +820,23 @@ def test_a_reply_finds_its_letter_after_any_time(home, telegram, companion):
            {"text": "Rather at seven", "reply_to_message": {"message_id": 10, "text": "Our train leaves at six"}, "message_id": 9002}, first=300)
     (_, _), (one, yes), (two, rather) = letters(home)
     assert one == two == ("Nora" if companion else "Mica") and "the hotel in Lviv?" in yes and "Our train leaves at six" in rather
+
+
+@pytest.mark.parametrize("companion", [False, True])
+def test_a_reply_to_a_letter_from_before_the_update_finds_it(home, telegram, companion):
+    """Main has noted the words alone, without who has written them, and also what the home itself has sent."""
+    connect(home)
+    nora = create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")["id"] if companion else "primary"
+    letter = "Good. Shall I water the tomatoes? " + "And the roses? " * 200
+    write(home, letter, nora)
+    if companion:
+        write(home, letter)  # the same words, but not hers
+    home.store.kv_set("telegram_sent_context", {"7:4": ("[Nora]\n" if companion else "") + "Good. Shall I water the tomatoes? And the roses? …", "7:5": "Approval #3 is waiting"})
+    arrive(telegram, {"text": "Yes, please", "reply_to_message": {"message_id": 4, "text": "Good. Shall I water the tomatoes?"}, "message_id": 9001},
+           {"text": "What is this?", "reply_to_message": {"message_id": 5, "text": "Approval #3 is waiting"}, "message_id": 9002})
+    (who, yes), *rest = letters(home)
+    assert who == ("Nora" if companion else "Mica") and "And the roses?" in yes and "Yes, please" in yes
+    assert "Approval #3" not in str(rest) and len(rest) == (not companion)  # with two residents nobody knows whom he asks about it
 
 
 def test_letters_that_an_earlier_build_has_noted_are_kept_for_good(home, telegram):

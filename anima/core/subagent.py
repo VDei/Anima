@@ -92,12 +92,10 @@ class SubagentRunner:
 
     @staticmethod
     def _interrupt(c, task_id: int, reason: str) -> bool:
-        row = c.execute(
-            "UPDATE background_tasks SET status='interrupted', ended_at=?, error=? "
-            "WHERE id=? AND status IN ('queued','running') RETURNING id",
+        if c.execute(
+            "UPDATE background_tasks SET status='interrupted', ended_at=?, error=? WHERE id=? AND status IN ('queued','running')",
             (utc_now(), reason, task_id),
-        ).fetchone()
-        if row:
+        ).rowcount:
             c.execute("INSERT INTO pending_task_notices(task_id, report_path) VALUES (?, '')", (task_id,))
             return True
         return False
@@ -415,6 +413,8 @@ class SubagentRunner:
                 steps += 1
                 if reply.tool_calls and is_final_forced_wrapup:
                     raise ValueError("No final report: the model requested tools on its last step.")
+                if reply.without_tools and not any(turn["role"] == "tool" for turn in messages):  # it would write its report from its own head
+                    raise ValueError(f"Nothing was looked up: {used_model} cannot call tools, and no other model has answered.")
                 if reply.tool_calls:
                     messages.append({
                         "role": "assistant",

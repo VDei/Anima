@@ -127,6 +127,7 @@
       connect: "Connect",
       disconnect: "Disconnect",
       chatgpt_connected: "✓ Connected",
+      chatgpt_needed: "connect ChatGPT above first",
       chatgpt_plan_disabled: "⚠ Signed in, but ChatGPT plan usage permission is not enabled. Reconnect to grant access.",
       chatgpt_revoke_unconfirmed: "⚠ Disconnected locally, but remote revocation was not confirmed. Check ChatGPT Settings → Usage (https://chatgpt.com/settings/usage).",
       chatgpt_waiting: "Waiting for browser verification…",
@@ -471,6 +472,7 @@
       connect: "Підключити",
       disconnect: "Відключити",
       chatgpt_connected: "✓ Підключено",
+      chatgpt_needed: "спершу підключи ChatGPT вище",
       chatgpt_plan_disabled: "⚠ Авторизовано, але дозвіл на використання плану ChatGPT не надано. Підключись ще раз.",
       chatgpt_revoke_unconfirmed: "⚠ Відключено локально, але віддалене відкликання не підтверджено. Перевір ChatGPT Settings → Usage (https://chatgpt.com/settings/usage).",
       chatgpt_waiting: "Очікую підтвердження у браузері…",
@@ -705,7 +707,7 @@
   let themePref = localStorage.getItem("anima_ui_theme") || "auto";
   let homeState = null;
   // Only commit the visible recipient together with the corresponding data.
-  let activeBeingId = "primary";
+  let activeBeingId = sessionStorage.getItem("anima_shown") || "primary";  // a phone loads a page anew that was not in front, see keptDraft()
   let requestedBeingId = activeBeingId;
   let stateVersion = 0;  // of the newest question for the state of the home
   let stateShown = 0;  // of the one whose answer is shown
@@ -2182,6 +2184,7 @@
       const known = letters.findIndex((m) => m.id === next.messages?.[0]?.id);
       if (known > 0) next.messages.unshift(...letters.slice(0, known));
       activeBeingId = id;
+      try { sessionStorage.setItem("anima_shown", id); } catch (_) {}  // a very long draft has filled it
       overview = next;
       activityData = activity?.being_id === id ? activity : null;
       renderAll();
@@ -2303,6 +2306,7 @@
 
     cloudBox.replaceChildren();
     for (const c of (catalog.cloud || [])) {
+      const [ready, missing] = c.provider === "chatgpt" ? ["chatgpt_connected", "chatgpt_needed"] : ["key_set", "key_needed"];
       for (const spec of c.examples) {
         cloudBox.appendChild(
           el(
@@ -2314,7 +2318,7 @@
               onclick: () => applyModel(spec),
             },
             el("span", { class: "model-card-title", text: spec }),
-            el("span", { class: "model-card-meta", text: t(c.configured ? "key_set" : "key_needed") }),
+            el("span", { class: "model-card-meta", text: t(c.configured ? ready : missing) }),
           ),
         );
       }
@@ -2703,7 +2707,7 @@
       es.addEventListener("error", () => showLive("no_connection", ""));
       [
         "episode_started", "being_thought", "tool_used", "message_to_creator", "message_from_creator",
-        "episode_done", "episode_failed", "model_changed", "model_failover", "dream_done", "being_created",
+        "episode_done", "episode_failed", "model_changed", "model_failover", "dream_started", "dream_done", "being_created",
         "animal_updated", "settings_updated", "home_status", "computer_use_requested", "computer_use_updated",
         "life_signal", "approval_requested", "approval_sending", "approval_decided", "subagent_updated", "peer_message_received",
       ].forEach((evt) => {
@@ -3173,15 +3177,11 @@
     }
   });
 
-  $("btn-train-lora").addEventListener("click", async () => {
+  $("btn-train-lora").addEventListener("click", (ev) => runButtonAction(ev, async () => {
     showToast(t("lora_train_started"));
-    try {
-      const res = await api("/api/train-lora", { method: "POST", body: JSON.stringify({ being_id: activeBeingId }) });
-      showToast(`${t("lora_train_done")}${res.adapter_path}`);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
+    const res = await api("/api/train-lora", { method: "POST", body: JSON.stringify({ being_id: activeBeingId }) });
+    showToast(`${t("lora_train_done")}${res.adapter_path}`);
+  }));
 
   $("btn-cu-revoke").addEventListener("click", endComputer);
 

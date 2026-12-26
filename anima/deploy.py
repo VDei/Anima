@@ -47,9 +47,10 @@ def _home_of(service: Path) -> str:
     if service.suffix != ".plist":
         unit = service.read_text(encoding="utf-8", errors="replace")
         named = re.search(r'\bANIMA_HOME=((?:[^"\\\n]|\\.)*)', unit)
-        if not named:  # only then, as earlier builds have written the option without quotes
-            unit = os.path.expandvars(unit.replace("\\\n", " "))
-            named = re.search(r"""^ExecStart=.*\s--home[\s=]\s*(?:"([^"\n]*)|'([^'\n]*)|([^\s"']+))""", unit, re.M)
+        command = os.path.expandvars(unit.replace("\\\n", " ").replace("$$", "\0")).replace("\0", "$")  # $$ stands for a plain $
+        option = re.search(r"""^ExecStart=.*\s["']?--home["']?[\s=]\s*(?:"((?:[^"\\\n]|\\.)*)|'([^'\n]*)|([^\s"']+))""", command, re.M)
+        if option and not (named and named[1].startswith(option[option.lastindex] + " ")):  # it wins. Earlier builds have written a path with blanks without quotes
+            named = option
         said = re.sub(r"\\(.)|%([%h])", lambda m: m[1] or {"%": "%", "h": str(Path.home())}[m[2]], named[named.lastindex]).strip() if named else ""
         return said or str(usual_home_dir())
     try:

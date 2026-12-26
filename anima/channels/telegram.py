@@ -181,7 +181,7 @@ class TelegramBridge:
         self._last_stt_reason = "not_configured"
         self._refusal = ""
         self._last_poll = "", ""  # with which token, and why Telegram has handed out no messages
-        self._told_problems: set[str] = set()
+        self._told_problems: set[tuple[str, str]] = set()
         self._refused_album = ""
         self._unsaved: dict[tuple[str | None, str], Any] = {}  # what Telegram has taken, as long as the database cannot save that
         self._unsaved_context: dict[str, Any] = {}
@@ -397,8 +397,13 @@ class TelegramBridge:
             if sender and self.world.store.query_one("SELECT id FROM beings WHERE id=?", (sender,)):
                 return sender, entry["text"]
             return None, ""
-        # Older caches only contained strings. Never infer a resident from
-        # quoted text, or pass an old approval preview to the model.
+        # Older caches only contained strings, and also what the home itself had sent. Only the words of a letter lead to a resident.
+        old = re.fullmatch(r"(\[[^\]\n]*\]\n)?(.+?)…?", str(self.world.store.kv_get("telegram_sent_context", {}).get(f"{chat_id}:{message_id}") or "").strip(), re.S)
+        letter = old and self.world.store.query_one(
+            "SELECT sender_id FROM messages WHERE sender_type='being' AND recipient_type='creator' AND (sender_id != 'primary') = ? "
+            "AND instr(content, ?) > 0 ORDER BY id DESC LIMIT 1", (bool(old[1]), old[2]))
+        if letter:
+            return letter["sender_id"], old[2]
         if self.world.store.query_one("SELECT id FROM beings WHERE id!='primary' LIMIT 1"):
             return None, ""
         return "primary", ""
@@ -987,8 +992,11 @@ class TelegramBridge:
         scope = self._destination.set(destination)
         try:
             offset, done = self._update_offset(bot)
+            # Her letters go out between two polls. So those are short while somebody is awake, or about to be.
+            busy = not self.world.is_paused() and self.world.store.query_one(
+                "SELECT 1 FROM beings WHERE status != 'sleeping' OR wake_requested_at IS NOT NULL LIMIT 1")
             data = self._call(
-                "getUpdates", {"offset": offset, "timeout": 10, "allowed_updates": ["message", "edited_message", "message_reaction"]},
+                "getUpdates", {"offset": offset, "timeout": 1 if busy else 10, "allowed_updates": ["message", "edited_message", "message_reaction"]},
                 timeout=20.0,
             )
         except _PairingChanged:
@@ -1781,8 +1789,8 @@ class TelegramBridge:
                     if 400 <= exc.code < 500 and exc.code != 429:
                         problem = self._error_text(exc)
                         self._last_poll = token, problem
-                        if problem not in self._told_problems:  # it is asked again all the time
-                            self._told_problems.add(problem)
+                        if (token, problem) not in self._told_problems:  # it is asked again all the time
+                            self._told_problems.add((token, problem))
                             log.warning("Telegram hands out no messages: %s. 401 and 404 mean that it does not know the token of the bot.", problem)
                 except Exception as exc:
                     log.debug("Telegram poll error: %s", exc)

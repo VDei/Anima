@@ -389,6 +389,27 @@ def test_the_page_opens_only_under_names_that_belong_to_the_home(home, host, kno
         server.server_close()
 
 
+@pytest.mark.parametrize("origin, says, own, allowed", [
+    ("https://anima.example.org", "same-origin", [], True), ("https://anima.example.org", None, ["anima.example.org"], True),
+    ("https://anima.example.org:8443", None, "https://anima.example.org", True), ("https://anima.example.org", None, [], False),
+    ("https://page.example", "cross-site", ["anima.example.org"], False), ("https://page.example", None, ["anima.example.org"], False),
+    ("https://page.example", "same-site", [], False), ("null", None, ["anima.example.org"], False),
+])
+def test_the_page_can_be_used_behind_a_proxy_that_names_itself(home, origin, says, own, allowed):
+    """nginx and Apache put the address of the home into Host, if nobody tells them otherwise. The page opened, but nothing could be sent."""
+    home.config.ui_allowed_hosts = own
+    server = create_server(home, host="127.0.0.1", port=0)
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    try:
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+        connection.request("POST", "/api/pause", '{"paused": true}', {"Origin": origin, "Content-Type": "application/json", **({"Sec-Fetch-Site": says} if says else {})})
+        assert connection.getresponse().status == (200 if allowed else 403) and home.is_paused() is allowed
+        connection.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 @pytest.mark.parametrize("switch,tools", [
     ("web_enabled", {"web_search", "read_page", "feeds"}), ("connectors_enabled", {"connectors", "mcp"}),
     ("federation_enabled", {"message_peer"}), ("server_mode", {"run_shell", "self_code"}), ("life_partner_mode", set()),

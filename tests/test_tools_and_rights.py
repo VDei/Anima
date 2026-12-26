@@ -544,6 +544,27 @@ def test_a_watched_site_that_has_moved_is_up(home, loopback, monkeypatch, code):
     assert look("page", expected_status=404)["signals"]
 
 
+def test_a_site_that_waits_for_its_cookie_is_up_and_can_be_read(home, loopback, monkeypatch):
+    """It leads back to the same address until the visitor brings the cookie."""
+    class Asks(Moved):
+        def do_GET(self):
+            known = "seen=1" in self.headers.get("Cookie", "")
+            self.send_response(200 if known else 302)
+            if not known:
+                self.send_header("Location", self.path)
+                self.send_header("Set-Cookie", "seen=1; Path=/")
+            self.send_header("Content-Length", "31" if known else "0")
+            self.end_headers()
+            self.wfile.write(b"The shop is open until 18:00 :)" * known)
+
+    base = loopback(Asks)
+    monkeypatch.setattr(web, "_is_public_ip", lambda ip: True)
+    for name in ("anima.tools.web._is_public_url", "anima.tools.connectors._web_is_public_url"):
+        monkeypatch.setattr(name, lambda url, **more: (True, ""))
+    shop = home.monitors.add_monitor(kind="http", name="Shop", config={"url": f"{base}/shop", "must_contain": "open"})
+    assert home.monitors.run_monitor(shop)["state"]["down"] is False and "until 18:00" in web.read_webpage(f"{base}/shop")["text"]
+
+
 def test_a_repository_that_was_renamed_is_found_and_the_token_goes_nowhere_else(home, loopback, monkeypatch):
     base, Moved.seen = loopback(Moved), []
     real = urllib.request.Request
@@ -1676,6 +1697,9 @@ def test_a_file_of_a_resident_can_be_opened_from_its_letter(home):
         assert get(f"/api/messages/{first}/files/1") == get("/api/messages/999/files/0") == 404
         (room / "chart.png").write_bytes(png + b"other")
         assert get(f"/api/messages/{first}/files/0") == 410
+        with home.store.tx() as c:  # main has not noted what a file was like when it was sent
+            c.execute("UPDATE messages SET attachments = json_remove(attachments, '$[0].content_sha256')")
+        assert get(f"/api/messages/{second}/files/0")[0] == get(f"/api/messages/{first}/files/0")[0] == 200
         (room / "chart.png").unlink()
         (room / "chart.png").symlink_to(home.config.home / "config.json")
         assert get(f"/api/messages/{first}/files/0") == 410

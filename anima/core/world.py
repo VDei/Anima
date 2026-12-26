@@ -71,7 +71,16 @@ class _HomeLock:
         if not self._local.acquire(blocking=False):
             return False
         try:
-            self._file = self.path.open("a+b")
+            try:
+                self._file = self.path.open("a+b")
+            except PermissionError:
+                if os.name == "nt":
+                    raise
+                self._file = self.path.open("rb")  # of another user, for example of root, who has typed a command. That is enough for flock
+            if os.name != "nt" and os.geteuid() == 0:  # so that the service, which has a user of its own, can open it as well
+                with contextlib.suppress(OSError):  # not every root may do that, for example in a container
+                    home = self.path.parent.stat()
+                    os.fchown(self._file.fileno(), home.st_uid, home.st_gid)
             if os.name == "nt":
                 import msvcrt
                 self._file.seek(0)
@@ -218,7 +227,7 @@ class World:
         if self.store.kv_get("upgrade:telegram_letters"):
             return
         with self.store.tx() as c:
-            if not self.config.get_telegram_token():
+            if not self.config.has_bot():
                 c.execute("UPDATE messages SET delivered_telegram = -1 "
                           "WHERE sender_type = 'being' AND recipient_type = 'creator' AND delivered_telegram = 0")
             self.store.kv_set("upgrade:telegram_letters", True)
@@ -1055,14 +1064,20 @@ class World:
         being = self.get_being(being_id)
         if not being:
             raise ValueError(f"Being not found: {being_id}")
-        return run_lora_training(
-            self.store,
-            being_id=being["id"],
-            exports_dir=self.config.exports_dir,
-            adapters_dir=self.config.home / "adapters",
-            base_model=base_model or self.config.lora_base_model,
-            iters=iters,
-        )
+        lock = _HomeLock(self.config.home / ".lora.lock")
+        if not lock.acquire():
+            return {"ok": False, "error": "A training is running already."}
+        try:
+            return run_lora_training(
+                self.store,
+                being_id=being["id"],
+                exports_dir=self.config.exports_dir,
+                adapters_dir=self.config.home / "adapters",
+                base_model=base_model or self.config.lora_base_model,
+                iters=iters,
+            )
+        finally:
+            lock.release()
 
     # ---- Queries for UI / CLI ----
 

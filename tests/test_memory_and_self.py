@@ -1184,6 +1184,22 @@ def test_a_young_home_can_train_too(home, monkeypatch, samples):  # noqa: F811
         assert words[words.index("--batch-size") + 1] == str(min(4, *(len((folder / f"{part}.jsonl").read_text().splitlines()) for part in ("train", "valid"))))
 
 
+def test_one_training_runs_at_a_time(home, monkeypatch):  # noqa: F811
+    """It can take an hour, and a second press on the button started another one, with a double click in the same folder."""
+    with home.store.tx() as c:
+        c.executemany("INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, created_at) "
+                      "VALUES ('being', 'primary', 'creator', 'creator', ?, '')", [(f"Letter {n}",) for n in range(20)])
+    second = []
+
+    def run(command, **kwargs):
+        second.append(home.train_lora(base_model="some/model"))
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert home.train_lora(base_model="some/model")["ok"] and second == [{"ok": False, "error": "A training is running already."}]
+    assert home.train_lora(base_model="some/model")["ok"]
+
+
 def test_a_monthly_training_that_fails_stands_in_the_log(home, caplog):  # noqa: F811
     home.config.lora_auto_monthly, home.config.lora_base_model = True, "some/model"
     home.step_once()

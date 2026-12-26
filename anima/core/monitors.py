@@ -243,6 +243,22 @@ def _calendar_windows(cfg: dict[str, Any], *, saved: bool = False) -> tuple[int,
             number("urgent_prep_minutes", 25))
 
 
+_FIELD_RE = re.compile(r"<input\b", re.IGNORECASE)
+_VALUE_RE = re.compile(r"""\svalue\s*=\s*(?:"([^"]*)|'([^']*)|([^\s>"']+))""", re.IGNORECASE)
+_HIDDEN_FIELD_RE = re.compile(r"""\stype\s*=\s*["']?hidden""", re.IGNORECASE)  # it holds the token of the form
+
+
+def _seen_text(markup: str) -> str:
+    """The text of a page, with the captions of buttons and the values of fields, which a reader sees as well."""
+    out, at = [], 0
+    while (start := _FIELD_RE.search(markup, at)) and (end := markup.find(">", start.end())) >= 0:  # a pattern for the whole tag would be slow
+        field = markup[start.end():end]
+        value = None if _HIDDEN_FIELD_RE.search(field) else _VALUE_RE.search(field)
+        out += [markup[at:start.start()], f" {value[value.lastindex]} " if value and value.lastindex else " "]
+        at = end + 1
+    return visible_text("".join([*out, markup[at:]]))
+
+
 def _text_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
 
@@ -579,11 +595,11 @@ class MonitorEngine:
                 if row.get("return_mail"):
                     # Revoke an undelivered delegation without losing the bill.
                     changed = c.execute(
-                        "UPDATE life_signals SET being_id='primary' WHERE id=? AND being_id=? "
-                        "AND consumed_at IS NULL AND episode_id IS NULL RETURNING severity",
+                        "SELECT severity FROM life_signals WHERE id=? AND being_id=? AND consumed_at IS NULL AND episode_id IS NULL",
                         (row["id"], row["being_id"]),
                     ).fetchone()
                     if changed:
+                        c.execute("UPDATE life_signals SET being_id='primary' WHERE id=?", (row["id"],))
                         affected.add(row["being_id"])
                         if changed["severity"] == "urgent":
                             c.execute("UPDATE beings SET wake_requested_at=COALESCE(wake_requested_at, ?) "
@@ -765,7 +781,8 @@ class MonitorEngine:
         rows = self.store.query(
             "SELECT * FROM life_signals WHERE being_id = ? AND consumed_at IS NULL "
             "ORDER BY CASE WHEN id=? THEN -1 WHEN severity='urgent' THEN 0 WHEN severity='normal' THEN 1 ELSE 2 END, "
-            "dedup_key LIKE 'email:%', id ASC LIMIT ?",  # a waking shows a few, and receipts and newsletters can come faster than that
+            # A waking shows only a few. Mail and the others come by turns, so that neither holds up the other.
+            "ROW_NUMBER() OVER (PARTITION BY severity, dedup_key LIKE 'email:%' ORDER BY id), dedup_key LIKE 'email:%' LIMIT ?",
             (being_id, priority_id, limit),
         )
         for r in rows:
@@ -1033,12 +1050,9 @@ class MonitorEngine:
 
     def remove_monitor(self, monitor_id: int, *, being_id: str | None = None) -> bool:
         with self.store.tx() as c:
-            if being_id:
-                cur = c.execute("DELETE FROM monitors WHERE id = ? AND being_id = ? RETURNING *", (int(monitor_id), being_id))
-            else:
-                cur = c.execute("DELETE FROM monitors WHERE id = ? RETURNING *", (int(monitor_id),))
-            removed = cur.fetchone()
+            removed = c.execute("SELECT * FROM monitors WHERE id = ? AND being_id = COALESCE(?, being_id)", (int(monitor_id), being_id or None)).fetchone()
             if removed:
+                c.execute("DELETE FROM monitors WHERE id = ?", (int(monitor_id),))
                 c.execute("DELETE FROM kv WHERE key=?", (f"monitor_scan:{monitor_id}",))
                 self._retire_monitor_receipts(removed)
                 if removed["kind"] == "calendar":
@@ -1251,13 +1265,13 @@ class MonitorEngine:
         t0 = asked = time.monotonic()
         status = 0
         body_text = ""
-        body, charset = b"", None
+        body, charset, is_page = b"", None, False
         err_msg = ""
         unknown_name = False
         inspection_error = ""
 
         def inspect_body(resp: Any) -> str:
-            nonlocal inspection_error, body, charset
+            nonlocal inspection_error, body, charset, is_page
             if status != expected or not (track_change or must_contain):
                 return ""
             try:
@@ -1265,6 +1279,7 @@ class MonitorEngine:
                 charset = headers.get_content_charset() if headers else None
                 body = _read_bounded(resp, MAX_WATCHED_BYTES, timeout=PAGE_SECONDS)
                 text = page_text(body, charset)
+                is_page = "html" in str(headers.get("Content-Type") if headers else "").lower() or "<html" in text[:500].lower()
                 if time.monotonic() - asked >= PAGE_SECONDS:  # we have hung up, which looks like the end of the page
                     raise TimeoutError(f"the page took longer than {PAGE_SECONDS:.0f} seconds")
                 return text
@@ -1293,6 +1308,7 @@ class MonitorEngine:
                     # Many addresses lead on, like example.com to www.example.com. Who expects such an answer wants to see it.
                     *proxy, _NoRedirectHandler() if 300 <= expected < 400 else PublicHops(own_server=private),
                     *deadline_handlers(PAGE_SECONDS, public_only=not private),
+                    urllib.request.HTTPCookieProcessor(),  # some sites lead on in a circle until they get their cookie back
                 )
                 req = urllib.request.Request(url, headers={"User-Agent": "Anima/1.0 Monitor"})
                 with opener.open(req, timeout=PAGE_SECONDS) as resp:
@@ -1324,7 +1340,7 @@ class MonitorEngine:
         if inspection_error:
             return [], {"status": status, "latency_ms": ms, "down": False, "error": inspection_error[:200],
                         "content_hash": prev_state.get("content_hash", "")}
-        shown = visible_text(body_text)  # the source has form tokens and the like, which are new at every look
+        shown = _seen_text(body_text) if is_page else body_text  # the source of a page has form tokens and the like, which are new at every look
         missing = must_contain and must_contain not in body_text and " ".join(must_contain.split()) not in shown.replace("\n", " ")
         is_down = bool((status != expected) or err_msg or missing)
         here = cfg.get("allow_private") and urllib.parse.urlsplit(url).hostname in ("localhost", "127.0.0.1", "::1")
@@ -1367,7 +1383,7 @@ class MonitorEngine:
             emitted.append(sig)
         elif (track_change and prev_state.get("content_hash") and content_hash and prev_state["content_hash"] != content_hash
                 # Earlier builds have compared the source, and read it as UTF-8, only its beginning, as the header alone says, or with fewer characters.
-                and prev_state["content_hash"] not in [_text_hash(body_text), *(_text_hash(decode_text(*read)) for read in (
+                and prev_state["content_hash"] not in [_text_hash(body_text), _text_hash(visible_text(body_text)), *(_text_hash(decode_text(*read)) for read in (
                     (body, None), (body[:250_000], None), (body, charset), (body, page_charset(body, charset))))]):
             sig = self.record_signal(
                 still_current=still_current,
@@ -1960,10 +1976,9 @@ class MonitorEngine:
         """Invalidate an in-flight result as well as the saved interval."""
         with self.store.tx() as c:
             self.store.kv_set(f"calendar_scan:{being_id}", uuid.uuid4().hex)
-            rows = c.execute(
-                "UPDATE monitors SET last_checked_at=NULL WHERE being_id=? AND kind='calendar' AND enabled=1 "
-                "RETURNING id, last_state", (being_id,),
-            ).fetchall()
+            watched = "FROM monitors WHERE being_id=? AND kind='calendar' AND enabled=1"
+            rows = c.execute(f"SELECT id, last_state {watched}", (being_id,)).fetchall()
+            c.execute(f"UPDATE monitors SET last_checked_at=NULL WHERE id IN (SELECT id {watched})", (being_id,))
             # If downtime outlasted the notification, allow one extra
             # attempt after a transient failure. The first check consumes
             # this flag even if the source remains unavailable.

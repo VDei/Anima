@@ -398,6 +398,15 @@ def _recorded_sleep(turns: list[dict[str, Any]], default_hours: float) -> dict[s
     return None
 
 
+def _letter_in(text: str) -> str:
+    """The letter that she has written as text, after `/message_creator`."""
+    command = LETTER_COMMAND.match(text)
+    letter = text[command.end():].strip() if command else ""
+    if letter and (ticks := command[0].count("`")) % 2 and letter.endswith("`" * ticks):  # the code ends after the letter
+        letter = letter[:-ticks].rstrip()
+    return letter
+
+
 def _deliver_letter(ctx: ToolContext, resume: dict[str, Any]) -> None:
     """Retire the durable explicit instruction only with the resulting outbound row."""
     with ctx.store.tx() as c:
@@ -533,9 +542,16 @@ def _how_it_ended(store: Store, being_id: str, episode: dict[str, Any]) -> str:
             "AND m.recipient_id = ? AND m.read_at BETWEEN ? AND ? ORDER BY m.id", (being_id, episode["started_at"], episode["ended_at"]))]
         came += [signal_title(row) for row in store.query(
             "SELECT title FROM life_signals WHERE episode_id = ? AND consumed_at IS NOT NULL ORDER BY id", (episode["id"],))]
+        wrote = [f"message #{m['id']} to {'your creator' if m['recipient_type'] == 'creator' else m['name'] or m['recipient_id']}" for m in store.query(
+            "SELECT m.id, m.recipient_type, m.recipient_id, b.name FROM messages m LEFT JOIN beings b ON b.id = m.recipient_id WHERE m.sender_type = 'being' "
+            "AND m.sender_id = ? AND (m.episode_id = ? OR m.recipient_type = 'peer' AND m.created_at BETWEEN ? AND ?) ORDER BY m.id",
+            (being_id, episode["id"], episode["started_at"], episode["ended_at"]))]
         why = cut_short(episode["summary"] or "", 200).rstrip(".")
+        before = store.query_one("SELECT status, summary, messages FROM episodes WHERE being_id = ? AND id < ? AND status = 'done' AND trigger != 'dream' "
+                                 "ORDER BY id DESC LIMIT 1", (being_id, episode["id"]))
         return (f"it broke off after step {episode['steps']}. {why}. Look what is still to be done."
-                + (f" In it you had read: {'; '.join(came)}." if came else ""))
+                + (f" In it you had read: {'; '.join(came)}." if came else "") + (f" You had written: {', '.join(wrote)}." if wrote else "")
+                + (f" The waking before it: {_how_it_ended(store, being_id, before)}" if before else ""))
     if episode["summary"] == QUIET:  # she has not called `sleep`. The journal keeps her private words out of its summary, but these are her own
         with suppress(ValueError, TypeError, KeyError):  # damaged
             thoughts = [turn["text"] for turn in json.loads(episode["messages"]) if turn["role"] == "assistant" and str(turn.get("text") or "").strip()]
@@ -712,6 +728,8 @@ def run_episode(
         )
         if last_ep:
             last_ep["summary"] = _how_it_ended(store, being_id, last_ep)
+            if last_ep["status"] == "failed":  # her plan was made before it and still holds
+                last_ep["intention"] = state.get("intention")
         recent_mems = memory.recent_memories(being_id, limit=6)
 
         # Surface natural associative memories from unread letters & intention
@@ -816,9 +834,10 @@ def run_episode(
             )
 
         wake_text = compose(unread, pending_signals, included_signal_ids)
-        due = sum(s["severity"] == "urgent" and s["id"] in included_signal_ids for s in pending_signals) + any(m["sender_type"] == "creator" for m in unread)
+        alerts_due = sum(s["severity"] == "urgent" and s["id"] in included_signal_ids for s in pending_signals)
+        due = alerts_due + sum(m["sender_type"] == "creator" for m in unread)
         if due > 1:  # she begins with several, see something_came()
-            resume.update(more_due=due - 1, mixed=True)
+            resume.update(more_due=due - 1, mixed=bool(alerts_due))
         wake_images = _load_message_images(unread, config.home)
         first_msg: dict[str, Any] = {"role": "user", "text": wake_text}
         if wake_images:
@@ -1094,15 +1113,22 @@ def run_episode(
     def unsent_text(index: int) -> bool:
         """She is about to sleep, but he waits for a word of hers, and something that she has written may have been meant for him."""
         calls = next((turn.get("tool_calls") or [] for turn in reversed(messages) if turn["role"] == "assistant"), [])
+        sent = delivered_creator_messages(store, being_id, episode_id)
         thoughts = [turn for turn in messages[resume.get("since", 0):] if turn["role"] == "assistant" and str(turn.get("text") or "").strip()
-                    and not LETTER_COMMAND.match(turn["text"]) and not any(call["name"] == "message_creator" for call in turn.get("tool_calls") or [])]
+                    and _letter_in(turn["text"]) not in sent and not any(call["name"] == "message_creator" for call in turn.get("tool_calls") or [])]
         return (bool(thoughts) and trigger in ANSWERED_TRIGGERS and not ctx.messaged_creator and nudge_step is None and steps < max_steps
                 and not any(call["name"] == "message_creator" for call in calls[index + 1:]))
 
     def left_undone() -> bool:
-        """Another call of this reply was not carried out, and she does not know it yet. After three times she may sleep all the same."""
+        """Another call of this reply has failed or was cut off, and she does not know it yet. After three times she may sleep all the same."""
         last = max(i for i, turn in enumerate(messages) if turn["role"] == "assistant")
         return steps < max_steps and resume.get("unsent", 0) < 3 and any(not_done(str(turn["content"])) for turn in messages[last + 1:] if turn["role"] == "tool")
+
+    def not_yet(decision: dict[str, Any]) -> None:
+        """Her plan for the night holds if she says no more, but not her account of the day: something of it may not be so."""
+        resume.update(asleep={**decision, "summary": ""}, sleep=None, unsent=resume.get("unsent", 0) + 1)
+        resume.pop("wake_at", None)
+        ctx.sleep_requested = None
 
     def checkpoint_tool(
         index: int, call_id: str, name: str, arguments: dict[str, Any], *, recovering: bool = False,
@@ -1119,8 +1145,9 @@ def run_episode(
                 resume["asleep"] = sleep_decision(arguments, config.default_sleep_hours)  # holds if she says no more
                 result = "Sleep deferred. Your letter was not sent: see the error above. Send it again, or call `sleep` if it no longer matters."
             elif name == "sleep" and left_undone():
-                resume.update(asleep=sleep_decision(arguments, config.default_sleep_hours), unsent=resume.get("unsent", 0) + 1)
-                result = "Sleep deferred. Another call of this reply was not carried out: see above. Do it again, or call `sleep` if it no longer matters."
+                not_yet(sleep_decision(arguments, config.default_sleep_hours))
+                result = ("Sleep deferred. Another call of this reply has failed or was cut off: see above. Find out what has become of it before you "
+                          "repeat it, or call `sleep` if it no longer matters.")
             elif name == "sleep" and not recovering and unsent_text(index):
                 nudge_step = resume["offer_step"] = steps  # once: she may stay silent, but should do so on purpose
                 resume["asleep"] = sleep_decision(arguments, config.default_sleep_hours)
@@ -1136,10 +1163,7 @@ def run_episode(
             elif name == "message_creator" and result.startswith("Delivered to your creator"):
                 letter_sent()
             elif name != "sleep" and ctx.sleep_requested is not None and steps < max_steps and resume.get("unsent", 0) < 3 and not_done(result):
-                # `sleep` came first in this reply. She does not know yet that something else has failed.
-                resume.update(asleep=ctx.sleep_requested, sleep=None, unsent=resume.get("unsent", 0) + 1)
-                resume.pop("wake_at", None)
-                ctx.sleep_requested = None
+                not_yet(ctx.sleep_requested)  # it came first in this reply, and she does not know yet that something else has failed
             resume["messaged"] = ctx.messaged_creator
             if name == "sleep" and ctx.sleep_requested is not None:
                 resume["sleep"] = ctx.sleep_requested
@@ -1171,6 +1195,8 @@ def run_episode(
                 checkpoint_tool(index, call["id"], call["name"], call["arguments"], recovering=True)
         if resume.get("pending_letter"):
             _deliver_letter(ctx, resume)
+        if running and ctx.sleep_requested is not None and left_undone():
+            not_yet(ctx.sleep_requested)  # it came first in the reply that was cut off
         # New mail still unread after a crash will request its own waking.
         sent_last = (ctx.messaged_creator and messages and messages[-1].get("role") == "assistant"
                      and not messages[-1].get("tool_calls"))
@@ -1247,7 +1273,7 @@ def run_episode(
                     break  # the server does not allow that many
             silent_key, unanswered = f"silent:{being_id}", ""
             silent = not reply.tool_calls and not reply.text.strip()
-            if silent and (shown_now() or trigger in ANSWERED_TRIGGERS and not ctx.messaged_creator and not delivered_creator_messages(store, being_id, episode_id)):
+            if silent and (shown_now() or trigger in ANSWERED_TRIGGERS and not ctx.messaged_creator):
                 unanswered = (f"No answer: {used_model} returned nothing, also when asked again"
                               + (" (it used up its tokens with thinking)." if _was_cut(reply) else "."))
                 if shown_now():
@@ -1319,22 +1345,17 @@ def run_episode(
 
                 # Save the exact opt-in before trying delivery. A failed
                 # write must not force another model call to recreate it.
-                offered = False  # by the home, since her last reply
-                for turn in reversed(messages[:-1]):
-                    if turn["role"] != "user":
-                        break
-                    offered |= turn["text"].startswith("(Home)") and "`/message_creator `" in turn["text"]
-                if not reply.tool_calls and offered and not ctx.messaged_creator and (command := LETTER_COMMAND.match(reply.text)):
-                    letter = reply.text[command.end():].strip()
-                    if (ticks := command[0].count("`")) % 2 and letter.endswith("`" * ticks):  # the code ends after the letter
-                        letter = letter[:-ticks].rstrip()
-                    if _was_cut(reply) and resume.get("unsent", 0) < 2:  # its end is missing
+                offered = any(turn["role"] == "user" and turn["text"].startswith("(Home)") and "`/message_creator `" in turn["text"]
+                              or turn["role"] == "tool" and str(turn["content"]).startswith("Sleep deferred. What you write") for turn in messages[1:])
+                letter = _letter_in(reply.text) if offered and not any(call.name == "message_creator" for call in reply.tool_calls) else ""
+                if letter and letter not in delivered_creator_messages(store, being_id, episode_id):  # small models repeat themselves
+                    if _was_cut(reply) and not reply.tool_calls and resume.get("unsent", 0) < 2:  # its end is missing
                         resume["unsent"] = resume.get("unsent", 0) + 1
                         nudge_step = resume["offer_step"] = steps
                         messages.append({"role": "user", "text": (
                             "(Home) Your letter was not sent: it reached the limit of length, so its end is missing. "
                             "Send a shorter one, again beginning with `/message_creator `.")})
-                    elif letter:
+                    else:
                         resume["pending_letter"] = letter
                 c.execute(
                     "UPDATE episodes SET messages=?, steps=?, model=?, resume_state=?, "
@@ -1386,8 +1407,8 @@ def run_episode(
                         if new_imgs:
                             inj_msg["images"] = new_imgs
                         messages.append(inj_msg)
-                        if any(r["sender_type"] == "creator" for r in new_rows):
-                            something_came("creator")
+                        if number := sum(r["sender_type"] == "creator" for r in new_rows):
+                            something_came("creator", number)
                             resume["voice"] = ctx.creator_sent_voice = ctx.creator_sent_voice or new_voice
                         c.execute(
                             "UPDATE episodes SET messages=?, resume_state=? WHERE id=?",
@@ -1425,8 +1446,7 @@ def run_episode(
             if messages[-1]["role"] == "user" and steps < max_steps:
                 continue  # the home has just said something that she has not read yet
             # A model that cannot call tools has no other way to write, also if nobody waits for it, for example to remind him.
-            if ((trigger in ANSWERED_TRIGGERS or reply.without_tools) and not ctx.messaged_creator and nudge_step is None and steps < max_steps
-                    and not (silent and delivered_creator_messages(store, being_id, episode_id))):  # her letter was about everything
+            if (trigger in ANSWERED_TRIGGERS or reply.without_tools) and not ctx.messaged_creator and nudge_step is None and steps < max_steps:
                 if not sent_as_text:  # once: she may stay silent, but should do so on purpose
                     nudge_step = resume["offer_step"] = steps
                 messages.append({"role": "user", "text": (
@@ -1446,8 +1466,10 @@ def run_episode(
         sleep_info = ctx.sleep_requested or resume.get("asleep") or {}
         sent_texts = delivered_creator_messages(store, being_id, episode_id)
         # Journal text stays available for DREAM and the journal view only.
-        fallback_text = " / ".join(sent_texts[-2:])
-        summary = sleep_info.get("summary") or unanswered or fallback_text[:280] or QUIET
+        fallback_text = " / ".join(sent_texts[-2:])[:280]
+        if unanswered and fallback_text:
+            unanswered = f"{fallback_text} (Then {unanswered.removeprefix('No answer: ')})"
+        summary = sleep_info.get("summary") or unanswered or fallback_text or QUIET
         mood = sleep_info.get("mood") or state.get("mood") or "calm"
         intention = sleep_info.get("intention") if "intention" in sleep_info else state.get("intention", "")
         wake_hours = float(sleep_info.get("wake_in_hours") or config.default_sleep_hours)

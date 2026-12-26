@@ -608,7 +608,8 @@ async function checkLivePage(page, base) {
     }
     if (url === "/api/computer/allow" && refuse) return route.fulfill({ status: 400, json: { error: "This request is no longer waiting." } });
     const known = { "/api/state": state, "/api/beings/primary": life, "/api/activity?being=primary": activity,
-      "/api/beings/nora": noras, "/api/activity?being=nora": { ...activity, being_id: "nora" } };
+      "/api/beings/nora": noras, "/api/activity?being=nora": { ...activity, being_id: "nora" },
+      "/api/models": { local: [], cloud: [{ provider: "chatgpt", configured: false, examples: ["chatgpt:gpt-6.2-sol"] }] } };
     await route.fulfill({ json: known[url] || {} });
   });
   await page.addInitScript(() => {
@@ -1013,6 +1014,22 @@ async function checkLivePage(page, base) {
   check(await page.$$eval("#panel-room .section-row .btn", (all) => all.length && all.every((btn) => btn.offsetHeight < 40)), "the word on a button is broken");
   await page.click("#open-model-modal");
   check(await page.$eval("#btn-chatgpt-connect", (btn) => btn.offsetHeight > 0 && btn.offsetHeight < 40), "the word on the button for ChatGPT is broken");
+  await page.waitForFunction(() => document.querySelector("#model-dialog .model-card-meta")?.textContent === "connect ChatGPT above first")
+    .catch(() => errors.push("the ChatGPT models ask for a key"));
+  // The end of the list can be reached, and a press on the switch does not scroll the dialog itself, which nothing would bring back.
+  const pressed = async (width, height) => {
+    await page.setViewportSize({ width, height });
+    await page.$eval("#model-dialog .modal-body", (box) => { box.scrollTop = box.scrollHeight; });
+    const row = await page.$eval("#custom-model-form .switch-row", (box) => { const { left, top, bottom } = box.getBoundingClientRect(); return { left, top, bottom }; });
+    const end = await page.$eval("#model-dialog", (box) => box.getBoundingClientRect().bottom);
+    await page.mouse.click(row.left + 10, (row.top + row.bottom) / 2);
+    return row.bottom <= end && await page.$eval("#model-dialog", (box) => box.scrollTop) === 0;
+  };
+  await page.evaluate(() => document.querySelector('.lang-btn[data-lang="uk"]').click());
+  check(await pressed(360, 640), "on a phone the end of the model dialog cannot be reached");
+  check(await pressed(1280, 640), "a press on a switch scrolls the dialog away");
+  await page.evaluate(() => document.querySelector('.lang-btn[data-lang="en"]').click());
+  await page.setViewportSize({ width: 360, height: 640 });
   await page.click("#close-model-modal");
   for (const button of await page.$$("#panel-room .btn")) await button.click();
   await page.waitForFunction(() => document.querySelector("#panel-room pre")?.textContent === "Dear tenant" && document.querySelector("#panel-room img")?.naturalWidth)
@@ -1023,6 +1040,10 @@ async function checkLivePage(page, base) {
   await page.fill("#chat-input", "Dear Mica,");
   await page.press("#chat-input", "Enter");
   check(await page.inputValue("#chat-input") === "Dear Mica,\n", "the return key of a phone sends an unfinished letter");
+  await page.setViewportSize({ width: 844, height: 390 });
+  await page.fill("#chat-input", "Dear Mica,\n".repeat(12));
+  check(await page.$eval("#btn-send", (btn) => btn.getBoundingClientRect().bottom <= innerHeight), "a long letter pushes the button for sending off the screen");
+  await page.setViewportSize({ width: 360, height: 640 });
   await devtools.send("Emulation.setTouchEmulationEnabled", { enabled: false });
   await page.fill("#chat-input", "/");
   check(await page.$eval("#slash-menu", (menu) => menu.offsetHeight <= innerHeight * 0.25 && menu.scrollHeight >= menu.clientHeight), "the commands cover the letters");
@@ -1068,6 +1089,10 @@ async function checkLivePage(page, base) {
   check(await page.inputValue("#chat-input") === "A long letter to Mica" && await marked() === "Nora,btn-toggle-sidebar", "a draft or a mark is lost with the page");
   await visit("Nora");
   check(await page.inputValue("#chat-input") === "" && await marked() === "", "the draft has gone to somebody else");
+  await page.fill("#chat-input", "Between us");
+  await page.reload();
+  await page.waitForFunction(() => !document.getElementById("chat-input").disabled);
+  check(await page.inputValue("#chat-input") === "Between us" && (await page.textContent("#open-model-modal")).includes(nora.model), "the page has gone over to another resident");
   // They have got a letter, but the page was thrown away before the home could say so.
   noras.messages.push(letter(993, "creator", "Good night, nora"), letter(995, "being", "Good night!"));
   life.messages.push(letter(994, "creator", "Good night, primary"));
@@ -1075,9 +1100,8 @@ async function checkLivePage(page, base) {
   await page.reload();
   await page.waitForFunction(() => !document.getElementById("chat-input").disabled);
   const again = [await page.inputValue("#chat-input")];
-  await visit("Nora");
-  check((await page.inputValue("#chat-input")) + again === "", "a letter that has arrived can be sent a second time");
   await visit("Mica");
+  check((await page.inputValue("#chat-input")) + again === "", "a letter that has arrived can be sent a second time");
   await page.fill("#chat-input", "A long letter to Mica");
   await page.click("#btn-send");
   await page.waitForFunction(() => !document.getElementById("chat-input").value && !document.getElementById("chat-input").disabled);

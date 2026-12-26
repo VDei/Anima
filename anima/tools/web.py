@@ -686,7 +686,8 @@ def read_webpage(
     text = ""
     final_url = safe_in_url
     try:
-        opener = urllib.request.build_opener(PublicHops(), *deadline_handlers(2 * timeout, public_only=True))
+        # Some sites lead on in a circle until they get their cookie back.
+        opener = urllib.request.build_opener(PublicHops(), *deadline_handlers(2 * timeout, public_only=True), urllib.request.HTTPCookieProcessor())
         with opener.open(req, timeout=timeout) as resp:
             ctype = (resp.headers.get("Content-Type") or "").lower()
             raw = _read_bounded(resp, MAX_PAGE_BYTES, timeout)
