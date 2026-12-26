@@ -56,18 +56,15 @@ _UNTRUSTED_NOTICE = (
 _BILL_KW_RE = re.compile(
     r"\b("
     r"invoice|billing|payment\s+due|overdue|past\s+due|receipt|statement|subscription|renewal|auto-?pay|autopay|charge|charged|bill\b|"
-    r"рахунок|інвойс|оплат[аиу]|сплатити|прострочен|квитанц|підписк[аиу]|списан|платіж|борг|комунальн"
+    r"рахунок|інвойс|оплат[аиу]|сплатити|прострочен|квитанц|підписк[аиу]|списан|платіж|борг|заборгован|комунальн"
     r")",
     re.IGNORECASE,
 )
 _BILL_URGENT_RE = re.compile(
     r"\b("
     r"overdue|past\s+due|payment\s+failed|declined|final\s+notice|due\s+today|due\s+tomorrow|suspended|"
-    r"прострочен|не\s+вдалося\s+списати|терміново\s+сплати|останнє\s+попередження|відхилен|до\s+оплати\s+сьогодні|"
-    # Every bill names a debt, mostly of nothing. It counts if an amount other than zero follows in the same sentence.
-    r"(?<!без )(?<!нема )(?<!немає )(?<!не має )(?<!відсутня )заборгован\w*"
-    r"(?:(?!грн|грив|₴|uah|відсутн|нема|0[.,]00)(?:[^.!?\n]|\.(?=\d))){0,60}?"
-    r"(?<![\d.,])(?!0+(?:[.,]0+)*(?![\d.,]))\d[\d\s]*(?:[.,]\d+)*\s*(?:грн|грив|₴|uah)"
+    # Not `заборгован`: every bill names a debt, mostly one of nothing.
+    r"прострочен|не\s+вдалося\s+списати|терміново\s+сплати|останнє\s+попередження|відхилен|до\s+оплати\s+сьогодні"
     r")",
     re.IGNORECASE,
 )
