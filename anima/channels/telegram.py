@@ -26,6 +26,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextvars import ContextVar, copy_context
 from datetime import datetime, timedelta, timezone
@@ -569,7 +570,7 @@ class TelegramBridge:
         if isinstance(declared_size, int) and declared_size > max_bytes:
             self._last_stt_reason = "oversized_audio"
             raise ValueError(f"Incoming file exceeds {max_bytes} byte limit")
-        url = f"{self.api_base}/file/bot{token}/{fpath}"
+        url = f"{self.api_base}/file/bot{token}/{urllib.parse.quote(fpath)}"  # it ends as the name of his file does, maybe with й or a blank
         with _secure_opener(url).open(url, timeout=30.0) as resp:
             raw = resp.read(max_bytes + 1)
             missing = resp.length
@@ -624,6 +625,7 @@ class TelegramBridge:
                     shim_dir.mkdir(parents=True, exist_ok=True)
                     shim = shim_dir / "ffmpeg"
                     if not shim.exists():
+                        shim.unlink(missing_ok=True)  # it can lead to an environment that is gone
                         shim.symlink_to(ff_exe)
                     os.environ["PATH"] = f"{shim_dir}:{os.environ.get('PATH', '')}"
                 except Exception:
@@ -639,9 +641,11 @@ class TelegramBridge:
                 heard = str((result or {}).get("text") or "").strip()
                 if heard:
                     return heard
+                self._last_stt_reason = "empty_transcript"
         except ImportError:
             pass
         except Exception as exc:
+            self._last_stt_reason = "local_error"
             log.warning("mlx_whisper transcription failed: %s", exc)
 
         # 2. Groq Whisper Large V3 Turbo (sub-second, free tier, zero VPS CPU/RAM load)
@@ -671,15 +675,18 @@ class TelegramBridge:
                 heard = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
                 if heard:
                     return heard
+                self._last_stt_reason = "empty_transcript"
         except ImportError:
             pass
         except Exception as exc:
+            self._last_stt_reason = "local_error"
             log.warning("faster-whisper transcription failed: %s", exc)
 
         # 4. Local CLI fallback (mlx_whisper / whisper)
         for cli in ("mlx_whisper", "whisper"):
             exe = shutil.which(cli)
             if exe:
+                self._last_stt_reason = "local_error"  # also if it takes too long, or has skipped the recording, for which it ends with 0
                 try:
                     with tempfile.TemporaryDirectory() as td:
                         in_path = Path(td) / "voice.ogg"
@@ -693,6 +700,7 @@ class TelegramBridge:
                             heard = txt_path.read_text(encoding="utf-8", errors="replace").strip()
                             if heard:
                                 return heard
+                            self._last_stt_reason = "empty_transcript"
                 except Exception as exc:
                     log.debug("Local %s transcription failed: %s", cli, exc)
 
@@ -787,6 +795,8 @@ class TelegramBridge:
             ok_f, resolved, err_f = resolve_safe_room_attachment(room.root, rel, max_bytes=MAX_DOC_BYTES)
             if not ok_f or resolved is None:
                 log.warning("Skipping unsafe or missing outgoing attachment for #%s (%s): %s", msg_id, rel, err_f)
+                self._send_notice(chat_id, f"⚠️ The file '{sanitize_filename(str(att.get('filename') or rel))}' could not be sent, "
+                                           "because it was moved, deleted or changed after it was queued.")
                 self._note(att_key, idx + 1)
                 continue
             raw_bytes = resolved.read_bytes()
@@ -1342,26 +1352,40 @@ class TelegramBridge:
 
     def _tell_of_a_gap(self, bot: str, *, news: bool) -> None:
         """Telegram keeps what he writes for 24 hours, and shows it as sent all the same."""
-        store, key, now = self.world.store, f"telegram_last_look:{bot}", time.time()
-        last = float(store.kv_get(key) or now)
-        if store.kv_get(key) and abs(now - last) < 600 and not news:  # the last look is saved now and then, but what has arrived must not count as lost
+        key, now = f"telegram_last_look:{bot}", time.time()
+        saved = self._noted(key)
+        last = float(saved or now)
+        if saved and abs(now - last) < 600 and not news:  # the last look is saved now and then, but what has arrived must not count as lost
             return
-        store.kv_set(key, now)
         chat = str(self.world.config.telegram_chat_id or "").strip()
         if chat and now - last > 86_400:
             off, gone = (f"{datetime.fromtimestamp(at, self.world.config.get_timezone()):%Y-%m-%d %H:%M}" for at in (last, now - 86_400))
-            self._send_notice(chat, f"This home has had no connection to Telegram since {off}. Telegram keeps messages for 24 hours only, so what you wrote "
-                                    f"here before {gone} has not arrived. Please send it again if it still matters.")
+            try:
+                self._send_notice(chat, f"This home has had no connection to Telegram since {off}. Telegram keeps messages for 24 hours only, so what you wrote "
+                                        f"here before {gone} has not arrived. Please send it again if it still matters.")
+            except Exception as exc:  # it is tried again with the next look, and what has arrived is not held up by it
+                log.debug("Could not tell the creator of the break: %s", exc)
+                return
+        self._note(key, now)  # only now, or he would never be told
 
     def _handle_edit(self, uid: int, msg: dict[str, Any]) -> bool:
         """The creator has changed a message. What she has read cannot be taken back, so the new text comes as a letter of its own."""
         text, chat_id = self._text_of(msg), str((msg.get("chat") or {}).get("id") or "")
         author = self._forwarded_author(msg)  # a bot can change what it has written for him
-        if text.startswith("@") and not author:
-            text = "".join(text.split(None, 1)[1:]).strip()
         key = self._sent_key(chat_id, msg.get("message_id") or 0)
         paired = chat_id == str(self.world.config.telegram_chat_id or "").strip()
-        before = self.world.store.telegram_letter("inbound", key) if paired else None  # not of a command
+        before = self.world.store.telegram_letter("inbound", key) if paired else None  # not of a command, nor of what was refused or has never arrived
+        elsewhere = False
+        if text.startswith("@") and not author:
+            name, *rest = text[1:].split(None, 1) or [""]
+            elsewhere = (self.world.get_being(name) or {}).get("id") != (before or {}).get("sender")
+            text = "".join(rest).strip()
+        shows = any(msg.get(kind) for kind in _ATTACHMENTS)  # with the same words it is another picture
+        if paired and not author and (elsewhere or is_creator_command(text) or (shows and before["text"] == text if before else text or shows)):
+            self._advance_offset(uid + 1)
+            self._send_notice(chat_id, "This change has not reached anybody. A changed message is not carried out as a command, does not go to another "
+                                       "resident, and brings no new picture or file. Please send it as a new one.")
+            return False
         res: dict[str, Any] = {}
         known_as = f"[Forwarded. Written by {author}] {text}" if author else text
         if before and text and before["text"] not in (text, known_as):  # it also comes if only the picture of a link or a button has changed
@@ -1374,8 +1398,10 @@ class TelegramBridge:
         return bool(res.get("ok")) and not res.get("duplicate")
 
     def _dated(self, text: str, msg: dict[str, Any]) -> str:
+        """With the day on which it was written, if that is not now. What he forwards may be older than his message."""
+        at = msg.get("edit_date") or (msg.get("forward_origin") or {}).get("date") or msg.get("date")
         with contextlib.suppress(TypeError, ValueError, OverflowError, OSError):
-            return f"{text}\n\n{written_earlier(msg.get('edit_date') or msg.get('date'), self.world.config.get_timezone())}".strip()
+            return f"{text}\n\n{written_earlier(at, self.world.config.get_timezone())}".strip()
         return text
 
     def _handle_updates(
@@ -1532,7 +1558,7 @@ class TelegramBridge:
                 heard = self._transcribe_voice(raw_audio) if raw_audio else ""
                 if heard:
                     text = f"[Voice message]: {wrap_untrusted_external('telegram:forwarded', heard) if author else heard}"
-                elif self._last_stt_reason in ("rate_limited", "http_error", "network_error", "redirect_blocked", "bad_response", "download_error"):
+                elif self._last_stt_reason in ("rate_limited", "http_error", "network_error", "redirect_blocked", "bad_response", "download_error", "local_error"):
                     text = f"[Creator sent a voice message, but speech-to-text is temporarily unavailable ({self._last_stt_reason}).]"
                 elif self._last_stt_reason in ("oversized_audio", "empty_transcript"):
                     text = f"[Creator sent a voice message, but the audio could not be transcribed ({self._last_stt_reason}).]"
@@ -1754,7 +1780,7 @@ class TelegramBridge:
                 words = _rich_text(part.get("rich_texts") or part.get("text")) or "(a message without words, which you cannot see)"
                 shown = words if (origin.get("sender_user") or {}).get("id") == msg["chat"]["id"] else wrap_untrusted_external(
                     "telegram:quoted", f"Written by {self._forwarded_author({'forward_origin': origin})}\n\n{words}")
-                text = f"{text}\n\n[Creator answers this message from another chat]\n{shown}".strip()
+                text = f"{text}\n\n[Creator answers this message from another chat]\n{self._dated(shown, origin)}".strip()
 
             bot = self._current_token().rpartition(":")[0]
 

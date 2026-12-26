@@ -1,5 +1,6 @@
 """Calendars and monitors over days: networks that fail for a moment, full days, odd time zones, and monitors that see nothing."""
 
+import gzip
 import hashlib
 import http.server
 import itertools
@@ -8,6 +9,7 @@ import logging
 import os
 import re
 import socket
+import sqlite3
 import sys
 import threading
 import time
@@ -529,6 +531,20 @@ def test_monthly_and_yearly_dates_come_back(home, rule, dates):
     assert [e["start"][5:10] for e in events] == dates.split()
 
 
+@pytest.mark.parametrize("zone, start, rule, days", [
+    ("Europe/Kyiv", ";TZID=Europe/Kyiv:20260302T100000", "FREQ=WEEKLY;UNTIL=20260316", "02 09 16"),
+    ("America/Los_Angeles", ":20260303T020000Z", "FREQ=WEEKLY;UNTIL=20260316", "02 09 16"),  # at six in the evening
+    ("Europe/Kyiv", ";VALUE=DATE:20260302", "FREQ=WEEKLY;UNTIL=20260316", "02 09 16"),
+    ("America/New_York", ";TZID=America/New_York:20260302T100000", "FREQ=WEEKLY;UNTIL=99991231", "02 09 16 23"),
+])
+def test_a_series_that_ends_on_a_day_takes_place_on_it(home, zone, start, rule, days):
+    """Some timetables name only the last day. On that Monday she knew of no lecture, and nothing told her that one may be missing."""
+    home.config.user_timezone, warnings = zone, []
+    calendar(home, "\n".join(["BEGIN:VEVENT", "UID:x", "SUMMARY:Lecture", f"DTSTART{start}", f"RRULE:{rule}", "END:VEVENT"]))
+    events = home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(days=16), hours_ahead=24 * 23, warnings=warnings)
+    assert [f"{datetime.fromisoformat(e['start']).astimezone(ZoneInfo(zone)):%d}" for e in events] == days.split() and not warnings
+
+
 def test_an_entry_in_an_unknown_time_zone_does_not_hide_the_others(home):
     odd = event("Old", NOON + timedelta(days=9), zone="Customized Time Zone")
     standup = event("Standup", NOON - timedelta(days=5), 15, RRULE="FREQ=DAILY")
@@ -598,11 +614,74 @@ def test_the_briefing_of_a_full_day_names_every_meeting_and_the_conflict(home):
     assert "more, see connectors(action='calendar_upcoming')" in summary
 
 
+@pytest.mark.parametrize("known, free", [("his address for letters", True), ("his link of Google", True), ("only the link of his wife", False), ("nothing", False),
+                                         ("two addresses for letters, and he has accepted at the other one", False)])
+def test_a_meeting_that_he_has_declined_takes_none_of_his_time(home, site, network, known, free):
+    """He had solved the overlap by declining one of the two. She was told of it all the same, and woken for the meeting."""
+    def invited(name, start, ben, olena):
+        return event(name, start, **{f"ATTENDEE;PARTSTAT={olena};CN=Olena": "mailto:Olena@Example.org", f"ATTENDEE;PARTSTAT={ben};CN=Ben": "mailto:Ben@Example.com"})
+
+    entries = [invited("Budget", NOON, "ACCEPTED", "ACCEPTED"), invited("Demo", NOON + timedelta(minutes=30), "DECLINED", "ACCEPTED"),
+               invited("Talk", NOON + timedelta(minutes=90), "ACCEPTED", "DECLINED")]
+    if "two" in known:
+        entries[1] = entries[1].replace("END:", "ATTENDEE;PARTSTAT=ACCEPTED:mailto:office@example.org\nEND:")
+    calendar(home, *entries)
+    if "link" in known:
+        whose = "olena%40example.org" if "wife" in known else "ben%40example.com"
+        site.body = "\n".join(["BEGIN:VCALENDAR", *(entries if "his link" in known else []), "END:VCALENDAR"]).encode()
+        home.config.calendar_ics_urls = [f"http://calendar.example:{site.port}/calendar/ical/{whose}/private-1/basic.ics"]
+        home.config.calendar_ics_paths = home.config.calendar_ics_paths * ("wife" in known)
+    home.config.email_allowed_senders = ["Ben <ben@example.com>; office@example.org"] * ("letters" in known)
+    home.monitors.run_monitor(home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 180}), now_utc=NOON - timedelta(minutes=15))
+    reminders = " ".join(row["summary"] for row in home.store.query("SELECT summary FROM life_signals WHERE category='meeting_prep'"))
+    assert "Event: Budget" in reminders and "Event: Talk" in reminders and "Attendees: Olena (declined), Ben\n" in reminders
+    assert ("Event: Demo" in reminders) == bool(signals(home, "calendar_conflict")) == (not free)
+    shown = home.connectors.format_calendar_summary(now_utc=NOON)["untrusted_text"]
+    assert f"13:30 UTC{' (declined)' * free}: Demo [with Olena, Ben (declined)" in shown and "14:30 UTC: Talk [with Olena (declined), Ben]" in shown
+
+
+@pytest.mark.parametrize("field, minutes", [("DESCRIPTION", 20), ("DESCRIPTION", 600), ("LOCATION", 20)])
+def test_the_long_link_of_a_meeting_is_whole_or_not_there(home, field, minutes):
+    """The reminder ended with https://meet.google.c, which looks like a link and is none, and no tool had the rest."""
+    link = "https://teams.example/l/meetup-join/" + "19%3ameeting_" * 20
+    text = link if field == "LOCATION" else "Please read the numbers before we meet.\\n" * 14 + link
+    calendar(home, event("Review", datetime.now(timezone.utc) + timedelta(minutes=minutes), **{field: text}))
+    home.monitors.run_monitor(home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 900}))
+    reminder = home.store.query_one("SELECT summary FROM life_signals")["summary"]
+    assert "teams" not in reminder and " …\n(" in reminder and reminder.endswith("</untrusted_external_content>")
+    ask, = re.findall(r"connectors\((.*?)\)", reminder)  # she does what it says
+    assert link in tools_of(home)("connectors", **{key: int(value) if value.isdigit() else value.strip("'") for key, value in (part.split("=") for part in ask.split(", "))})
+
+
+@pytest.mark.parametrize("guests, end", [(4, "Guest 4"), (12, "Guest 11, Guest 12"), (20, "Guest 12, and 8 more")])
+def test_it_is_said_how_many_guests_are_not_named(home, guests, end):
+    """Of twenty she named twelve, or the first four, as if nobody else would come."""
+    calendar(home, event("All hands", NOON, **{f"ATTENDEE;CN=Guest {n}": f"mailto:guest{n}@example.org" for n in range(1, guests + 1)}))
+    home.monitors.run_monitor(home.monitors.add_monitor(kind="calendar", name="Calendar"), now_utc=NOON - timedelta(minutes=15))
+    assert f"{end}\n</" in home.store.query_one("SELECT summary FROM life_signals")["summary"]
+    assert f"Guest 4{' and others' * (guests > 4)}]" in home.connectors.format_calendar_summary(now_utc=NOON)["untrusted_text"]
+
+
+def test_a_reminder_that_she_has_read_is_not_told_again_after_the_update(home):
+    """Earlier builds have known less of a meeting: 600 characters of its notes, 200 of its place, twelve guests, and no answers."""
+    notes, place = " ".join(["Agenda"] * 200), " ".join(["Hall"] * 60)
+    calendar(home, event("Review", NOON, DESCRIPTION=notes, LOCATION=place, **{f"ATTENDEE;PARTSTAT=DECLINED;CN=Guest {n}": "mailto:x@example.org" for n in range(20)}))
+    told = {"uid": "Review", "start": f"{NOON:%Y-%m-%dT%H:%M:%S}+00:00", "title": "Review", "end": f"{NOON:%Y-%m-%d}T13:00:00+00:00", "location": place[:200],
+            "attendees": [f"Guest {n}" for n in range(12)], "description": notes[:600]}
+    key = "cal_prep:v2-" + hashlib.sha256(json.dumps(["urgent", *told.values()]).encode()).hexdigest()
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with home.store.tx() as c:
+        c.execute("INSERT INTO life_signals(being_id, category, severity, title, summary, detail, dedup_key, created_at, consumed_at, episode_id) "
+                  "VALUES ('primary', 'meeting_prep', 'urgent', 'Meeting', 'x', ?, ?, ?, ?, 1)", (json.dumps(told), key, now, now))
+    look = home.monitors.run_monitor(home.monitors.add_monitor(kind="calendar", name="Calendar"), now_utc=NOON - timedelta(minutes=15))
+    assert [s["created"] for s in look["signals"]] == [False] and len(signals(home)) == 1
+
+
 def test_a_calendar_link_of_icloud_is_read(home):
     link = "webcal://p47-caldav.icloud.com/published/2/MTk"
     asked = home.approvals.create(being_id="primary", action_type="add_connector", summary="My calendar", payload={"kind": "calendar_ics_url", "value": link})
-    home.approvals.decide(asked["id"], approve=True)
     with patch.object(connectors, "_is_public_url", return_value=(False, "")) as looked_up:
+        home.approvals.decide(asked["id"], approve=True)
         home.connectors.fetch_calendar_events()
     assert home.config.calendar_ics_urls == [link] and looked_up.call_args[0][0] == "https://p47-caldav.icloud.com/published/2/MTk"
 
@@ -814,6 +893,17 @@ def test_a_monitor_that_sees_nothing_says_so_in_every_list(home, capsys):
         assert "Calendar file #1 unavailable." in said
 
 
+@pytest.mark.parametrize("kind, config, switch", [("calendar", {}, "connectors_enabled"), ("http", {"url": "http://127.0.0.1:9/", "allow_private": True}, "web_enabled")])
+def test_a_monitor_that_waits_for_a_switch_leaves_the_disk_alone(home, kind, config, switch):
+    """It is due at every heartbeat until the switch is on again, and each of them wrote to the database, day and night."""
+    home.monitors.add_monitor(kind=kind, name="Watch", config=config)
+    home.config.mutate(lambda c: setattr(c, switch, False))
+    with closing(sqlite3.connect(home.config.db_path)) as other:
+        before = other.execute("PRAGMA data_version").fetchone()
+        assert [look["state"]["skipped"] for _ in range(3) for look in home.monitors.tick_due()] == [switch.replace("enabled", "disabled")] * 3
+        assert other.execute("PRAGMA data_version").fetchone() == before
+
+
 def test_a_site_that_is_down_is_down_in_every_list(home, capsys):
     monitor = home.monitors.add_monitor(kind="http", name="Shop", config={"url": "http://127.0.0.1:9/", "allow_private": True})
     with home.store.tx() as c:
@@ -873,7 +963,7 @@ def test_after_a_clock_that_ran_fast_an_outage_is_told_and_the_cat_wakes_up(home
 @pytest.fixture
 def site():
     class Page(http.server.BaseHTTPRequestHandler):
-        body, kind, status = b"", "text/html", 200
+        body, kind, status, packed = b"", "text/html", 200, False
 
         def log_message(self, *args): pass
 
@@ -884,9 +974,12 @@ def site():
         def do_GET(self):
             self.send_response(self.status)
             self.send_header("Content-Type", self.kind)
-            self.send_header("Content-Length", str(len(self.body)))
+            body = gzip.compress(self.body) if self.packed else self.body
+            if self.packed:
+                self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(self.body)
+            self.wfile.write(body)
 
     server = http.server.HTTPServer(("127.0.0.1", 0), Page)
     threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
@@ -1071,8 +1164,10 @@ def test_an_outage_that_she_knows_of_is_told_again_as_before(home, site):
     assert told == [0, 1, 2, 4, 5]
 
 
-def test_addresses_in_his_own_letters_are_asked_for_as_browsers_do(home, site, network):
+@pytest.mark.parametrize("packed", [False, True])  # some servers do so without being asked
+def test_addresses_in_his_own_letters_are_asked_for_as_browsers_do(home, site, network, packed):
     """He copies them from the browser. The site counted as down for good, and the calendar as unavailable."""
+    site.packed = packed
     site.body = "\r\n".join(["BEGIN:VCALENDAR", *event("x", NOON, SUMMARY="Bicycle").split("\n"), "END:VCALENDAR"]).encode()
     shop = home.monitors.add_monitor(kind="http", name="Shop", config={"url": f"{site.url}/товари/велосипед", "allow_private": True, "must_contain": "Bicycle"})
     assert not home.monitors.run_monitor(shop)["signals"]
@@ -1212,6 +1307,22 @@ def test_a_command_that_prints_text_is_no_calendar(home):
     assert "Interview at 09:30" in tools_of(home)("connectors", action="calendar_today")
 
 
+@pytest.mark.parametrize("beside", [False, True], ids=["alone", "beside a calendar"])
+def test_the_lines_of_a_command_that_prints_text_stay_under_their_days(home, beside):
+    """The flight of Monday was shown with the date of Saturday, and she was told that no meeting is near and that nothing overlaps."""
+    text, soon = "Sat Dec 26  18:00  Gym\n            18:30  Dinner\nMon Dec 28  08:10  Flight PS101\n", datetime.now(timezone.utc) + timedelta(minutes=30)
+    (home.config.home / "agenda.txt").write_text(text)
+    calendar(home, event("Call", soon), event("Dentist", soon))
+    home.config.calendar_ics_paths, home.config.calendar_cli_cmd = home.config.calendar_ics_paths * beside, f"cat {home.config.home / 'agenda.txt'}"
+    use = tools_of(home)
+    home.proactive.trigger_briefing("primary", manual=True)
+    for said in (use("connectors", action="calendar_today"), use("connectors", action="calendar_upcoming"), home.store.query_one("SELECT summary FROM life_signals")["summary"]):
+        assert f"\n{text}</untrusted_external_content>" in said
+    for action, other in (("meeting_prep", "Dentist"), ("calendar_conflicts", "CONFLICT")):
+        said = use("connectors", action=action)
+        assert "cannot be recognized" in said and "No " not in said and (other in said) == beside
+
+
 def test_a_command_that_prints_too_many_entries_says_so(home, monkeypatch):
     monkeypatch.setattr(connectors, "MAX_ENTRIES", 5)
     path = calendar(home, *(event(f"n{n}", NOON) for n in range(6)))
@@ -1241,6 +1352,60 @@ def test_who_can_connect_a_calendar_is_told_how(home):
     monitor = home.monitors.add_monitor(kind="calendar", name="Calendar")
     assert home.monitors.run_monitor(monitor)["state"]["warnings"] == ["No calendar is connected yet."]  # the page shows this to the creator
     assert "propose_source" in tools_of(home)("connectors", action="calendar_upcoming")
+
+
+@pytest.mark.parametrize("kind, source, status, said", [
+    ("urls", "http://calendar.example:{port}/olena/a.ics", 404, "Its server answers 404 Not Found."), ("urls", "http://calendar.example:{port}/olena", 200, "no calendar in the iCalendar"),
+    ("urls", "https://calendar.example:{port}/olena/a.ics", 200, "No secure connection"), ("urls", "http://calendar.example/olena/a.ics", 0, "There was no answer in time."),
+    ("urls", "https://olena.example/a.ics", 200, "Its server cannot be found."), ("urls", "http://10.0.0.7:5232/olena/a.ics", 200, "leads into a private network"),
+    ("urls", "https://nas.example/olena/a.ics", 200, "leads into a private network"), ("urls", "https://olena:olena@calendar.example/a.ics", 200, "embedded credentials"),
+    ("urls", "http://calendar.example:9/olena/a.ics", 200, "Connection refused."), ("paths", "/olena/a.ics", 200, "There is no such file."),
+    ("cmd", "no-such-program --user olena", 200, "'no-such-program' was not found in the PATH of the home."), ("cmd", "cat /olena", 200, "It ended with the exit code 1."),
+])
+def test_a_calendar_that_cannot_be_read_says_why_and_not_where(home, site, network, monkeypatch, kind, source, status, said):
+    """Nine different mistakes gave the same words. The address of a calendar is a secret, and whatever its server says are the words of a stranger."""
+    look_up, inside = socket.getaddrinfo, [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.7", 443))]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, *args, **more: inside if host == "nas.example" else look_up(host, *args, **more))
+    monkeypatch.setattr(web, "_is_public_ip", lambda ip: str(ip) == "127.0.0.1")
+    if not status:
+        monkeypatch.setattr(web, "_dial", Mock(side_effect=TimeoutError("olena.example did not answer in time.")))
+    site.status, site.body, site.responses = status, b"<html>Calendar of olena</html>", {404: ("Tell olena the code of the door", "")}
+    source = source.format(port=site.port)
+    setattr(home.config, "calendar_cli_cmd" if kind == "cmd" else f"calendar_ics_{kind}", source if kind == "cmd" else [source])
+    home.monitors.run_monitor(home.monitors.add_monitor(kind="calendar", name="Calendar"))
+    problem = home.monitors.list_monitors()[0]["problem"]
+    assert said in problem and not re.search(r"olena|example|10\.0|door|Errno", problem)
+
+
+def test_the_last_of_several_reasons_is_shown_too(home):
+    """After 200 characters the list of monitors broke off without a sign, before the calendar that he had just added."""
+    home.config.calendar_ics_paths = [f"/gone-{n}.ics" for n in range(4)]
+    monitor = home.monitors.add_monitor(kind="calendar", name="Calendar")
+    home.monitors.run_monitor(monitor)
+    assert "Calendar file #4 unavailable. There is no such file." in home.monitors.list_monitors()[0]["problem"]
+    home.config.calendar_ics_paths = [f"/gone-{n}.ics" for n in range(20)]
+    home.monitors.run_monitor(monitor)
+    assert home.monitors.list_monitors()[0]["problem"].endswith(" …")
+
+
+@pytest.mark.parametrize("kind, text, said", [
+    ("calendar_ics_path", "<html>Google Calendar</html>", "But it cannot be read now: Calendar file #1 unavailable. What is there is no calendar in the iCalendar format (.ics)."),
+    ("calendar_cli_cmd", "Sat Dec 26  18:00  Gym", "The calendar command prints text, so its meetings and conflicts cannot be recognized."),
+    ("calendar_ics_path", "BEGIN:VCALENDAR\nEND:VCALENDAR", ""), ("calendar_cli_cmd", "BEGIN:VCALENDAR\nEND:VCALENDAR", ""),
+    ("calendar_ics_path", "BEGIN:VCALENDAR\nEND:VCALENDAR", "Connectors are switched off in Settings, so it is not used yet."),
+])
+def test_he_hears_at_once_if_an_approved_calendar_cannot_be_watched(home, kind, text, said):
+    """He had copied the address of the web page. He read that its meetings are watched from now on, and never again a word about it."""
+    def approve(kind, name, text):
+        (home.config.home / name).write_text(text)
+        value = "cat " * (kind == "calendar_cli_cmd") + str(home.config.home / name)
+        asked = home.approvals.create(being_id="primary", action_type="add_connector", summary="Calendar", payload={"kind": kind, "value": value})
+        return home.approvals.decide(asked["id"], approve=True)["result"]
+
+    home.config.mutate(lambda c: setattr(c, "connectors_enabled", "switched off" not in said))
+    first = approve(kind, "first", text)
+    assert said in first and ("watched from now on" in first) == (not said) and "see the monitor 'Calendar'" in first.replace("See", "see")
+    assert "cannot" not in approve("calendar_ics_path", "second", "BEGIN:VCALENDAR\nEND:VCALENDAR")  # the trouble with the first one is none of this one
 
 
 @pytest.mark.parametrize("way", ["page", "approval"])

@@ -76,8 +76,10 @@
       tag_keyless: "Public keyless",
       mcp_tools: "# tools",
       mcp_sync: "Sync",
+      mcp_no_value: "The home has no value for #: set it in .env",
       enable: "Enable",
       disable: "Disable",
+      remove: "Remove",
       removed: "Removed",
       added: "Added",
       peer_ping: "Ping",
@@ -125,6 +127,7 @@
       role_primary: "Primary (Chat)",
       role_background: "Background & Dream",
       role_fallback: "Auto-Failover",
+      background_hint: "The background model is for her own wakings and dreams. It reads your last letters for that, and answers them if neither of the other two can.",
       clear: "Clear",
       connect: "Connect",
       disconnect: "Disconnect",
@@ -432,8 +435,10 @@
       tag_keyless: "Без токена, лише публічне",
       mcp_tools: "інструментів: #",
       mcp_sync: "Синхронізувати",
+      mcp_no_value: "Дім не має значення для #: задай його в .env",
       enable: "Увімкнути",
       disable: "Вимкнути",
+      remove: "Прибрати",
       removed: "Прибрано",
       added: "Додано",
       peer_ping: "Перевірити зв'язок",
@@ -481,6 +486,7 @@
       role_primary: "Основна (Чат)",
       role_background: "Фон і Сон",
       role_fallback: "Авто-резерв",
+      background_hint: "Фонова модель працює в її власних пробудженнях і снах. Для цього вона читає твої останні листи й відповідає на них, якщо жодна з двох інших не може.",
       clear: "Прибрати",
       connect: "Підключити",
       disconnect: "Відключити",
@@ -825,7 +831,7 @@
       headers: { "Content-Type": "application/json" },
       ...opts,
     }).catch(() => { throw new Error(t("no_connection")); });
-    const data = await res.json();
+    const data = await res.json().catch(() => { throw new Error(`${t("no_connection")} (HTTP ${res.status})`); });  // a proxy answers with a page of its own
     // A terminal decision consumed the command. Keep its result in Letters
     // and refresh pending approvals even when SMTP could not confirm delivery.
     const decided = path === "/api/message" && data.command === "/approve" && data.reply
@@ -1149,6 +1155,9 @@
     $("btn-cu-allow").textContent = lang === "uk" ? `Дозволити ${mins} хв` : `Allow ${mins}m`;
   }
 
+  // A button with a cross says in words what it removes: to a screen reader, and under the mouse.
+  const removes = (name) => ({ text: "×", "aria-label": `${t("remove")}: ${name}`, title: `${t("remove")}: ${name}` });
+
   function renderAttachPreview() {
     const box = $("attach-preview");
     box.replaceChildren();
@@ -1165,7 +1174,7 @@
           el("span", { text: (img.failed ? "⚠️ " : img.data_b64 ? "🖼️ " : "… ") + img.name }),
           el("button", {
             type: "button",
-            text: "×",
+            ...removes(img.name),
             onclick: () => {
               if (sending.has(activeBeingId)) return;
               pendingImages.splice(idx, 1);
@@ -1326,7 +1335,7 @@
               if (activeAudio !== audio) return;  // stopped before it began
               audio.stop();
               // The player does not tell why the home has refused it.
-              const answer = await fetch(audio.src).then((res) => (res.ok ? {} : res.json())).catch(() => ({}));
+              const answer = await fetch(audio.src).then((res) => (res.ok ? {} : res.json())).catch(() => ({ error: t("no_connection") }));
               showToast(answer.error || err.message || t("action_failed"));
             } finally {
               playBtn.disabled = false;
@@ -1874,7 +1883,7 @@
     const result = await api(`/api/monitors/${m.id}/check`, { method: "POST", body: "{}" });
     const state = result.state || {};
     const skipped = state.skipped || state.last_poll?.skipped;
-    const issue = state.last_error || state.error || state.warnings?.[0] || state.last_poll?.warnings?.[0];
+    const issue = state.last_error || state.error || (state.warnings || state.last_poll?.warnings || []).join(" ");
     const outcome = skipped ? t("check_" + skipped) : state.down ? t("check_down")
       : issue ? t("check_issue") : t("check_ok");
     showToast([m.name, outcome, issue].filter(Boolean).join(" · "));
@@ -2255,6 +2264,7 @@
     const fb = b?.fallback_model || t("role_none");
     $("model-circuit-summary").textContent = `${t("role_primary")}: ${primary}\n${t("role_background")}: ${bg}\n${t("role_fallback")}: ${fb}`;
     $("btn-clear-role").hidden = activeModelRole === "primary";
+    $("background-hint").hidden = activeModelRole !== "background";
     document.querySelectorAll("#model-role-switch .role-btn").forEach((btn) => {
       choose(btn, btn.dataset.role === activeModelRole);
     });
@@ -2407,6 +2417,9 @@
     node.classList.toggle("ok", Boolean(ok));
   }
 
+  // A server is started without what the home does not have, and may call the key wrong that it never got.
+  const noValue = (server) => (server.missing_keys?.length ? `⚠ ${t("mcp_no_value").replace("#", server.missing_keys.join(", "))}` : "");
+
   function renderSettingsDynamicLists(hs = homeState) {
     const mcps = hs?.mcp_servers || [];
     const peers = hs?.peers || [];
@@ -2435,7 +2448,6 @@
         for (const s of mcps) {
           const target = s.transport === "http" ? s.url : `${s.command} ${(s.args || []).join(" ")}`.trim();
           const toolCount = (s.tools_cache || []).length;
-          const errStr = s.last_error ? ` · ⚠ ${s.last_error}` : "";
           mcpBox.appendChild(
             el(
               "div",
@@ -2444,7 +2456,7 @@
                 "div",
                 { class: "resource-meta" },
                 el("strong", { text: `${s.name} (${s.transport} · ${t("mcp_tools").replace("#", toolCount)})` }),
-                el("span", { text: target + errStr }),
+                el("span", { text: [target, s.last_error && `⚠ ${s.last_error}`, noValue(s)].filter(Boolean).join(" · ") }),
               ),
               el(
                 "div",
@@ -2474,7 +2486,7 @@
                 el("button", {
                   type: "button",
                   class: "btn small danger",
-                  text: "×",
+                  ...removes(s.name),
                   onclick: (ev) => runButtonAction(ev, async () => {
                     await api(`/api/mcp/${encodeURIComponent(s.id)}/delete`, { method: "POST", body: "{}" });
                     showToast(`${t("removed")}: ${s.name}`);
@@ -2516,7 +2528,7 @@
                 el("button", {
                   type: "button",
                   class: "btn small danger",
-                  text: "×",
+                  ...removes(p.name),
                   onclick: (ev) => runButtonAction(ev, async () => {
                     await api(`/api/peers/${encodeURIComponent(p.name)}/delete`, { method: "POST", body: "{}" });
                     showToast(`${t("removed")}: ${p.name}`);
@@ -2573,7 +2585,7 @@
                 el("button", {
                   type: "button",
                   class: "btn small danger",
-                  text: "×",
+                  ...removes(m.name),
                   onclick: (ev) => runButtonAction(ev, async () => {
                     await api(`/api/monitors/${m.id}/delete`, { method: "POST", body: "{}" });
                     showToast(`${t("removed")}: ${m.name}`);
@@ -2616,6 +2628,7 @@
     if ($("settings-dialog").open) return;  // clicked twice on a slow line
     for (const secret of document.querySelectorAll("#settings-form input[type=password]")) secret.value = "";
     Object.keys(NEW_ENTRY).forEach(clearNewEntry);
+    $("mcp-transport").dispatchEvent(new Event("change"));  // after "Back" the browser itself fills in the choice again, and tells nobody
     $("set-web-enabled").checked = Boolean(hs.web_enabled ?? true);
     $("set-server-mode").checked = Boolean(hs.server_mode ?? true);
     $("set-cu-mode").value = hs.computer_use_mode || "ask";
@@ -2816,6 +2829,7 @@
       lang = btn.dataset.lang;
       localStorage.setItem("anima_ui_lang", lang);
       applyI18n();
+      renderAttachPreview();
       try {
         await api("/api/settings", { method: "POST", body: JSON.stringify({ ui_language: lang }) });
       } catch (_) {}
@@ -3063,7 +3077,7 @@
     });
     await loadState();
     showToast([`${t("added")}: ${res.server.name}`, res.sync?.ok ? t("mcp_tools").replace("#", res.sync.tools_count) : `⚠ ${res.sync?.error || ""}`,
-      (homeState?.connectors_enabled ?? true) ? "" : t("mcp_connectors_off")].filter(Boolean).join(" · "));
+      noValue(res.server), (homeState?.connectors_enabled ?? true) ? "" : t("mcp_connectors_off")].filter(Boolean).join(" · "));
   }));
 
   $("btn-add-peer")?.addEventListener("click", (ev) => runButtonAction(ev, async () => {

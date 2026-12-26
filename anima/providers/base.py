@@ -27,6 +27,7 @@ class ProviderError(RuntimeError):
         self.status = status
         self.retry_after = retry_after  # seconds, if the provider has named a time
         self.unreachable = unreachable  # nobody has read the request
+        self.waits = False  # another model may take this request as it is, once it is back
         self.failures: list[tuple[str, ProviderError | None]] = []  # of each model that was asked. None: it still rests from an earlier one
 
     @property
@@ -38,6 +39,11 @@ class ProviderError(RuntimeError):
     def outage(self) -> bool:
         """The provider seems to be away, or to turn down everybody: another request would fare no better."""
         return self.unreachable or self.status in (401, 402, 403, 404, 429) or (self.status or 0) >= 502
+
+    @property
+    def too_long(self) -> bool:
+        """The conversation does not fit into the window of the model."""
+        return self.status in (400, 413) and bool(re.search(r"context|too long|input length", str(self), re.IGNORECASE))
 
     @property
     def wants_no_tools(self) -> bool:
@@ -223,6 +229,15 @@ class _HTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(_HTTPSConnection, req, context=self._context)
 
 
+def time_named(said: str) -> float:
+    """The seconds after which a refusal invites to ask again: `"retryDelay": "35s"` from Google, or "try again in 1m2.5s" from OpenAI. 0 without them."""
+    found = re.search(r"(?:retryDelay\W+|try again in )((?:\d+(?:\.\d+)?(?:h|ms|m|s))+)", said, re.IGNORECASE)
+    if not found or "PerDay" in said:  # if the quota of a day is used up, Google names a few seconds, too
+        return 0.0
+    parts = re.findall(r"([\d.]+)(h|ms|m|s)", found[1].lower())
+    return 1 + sum(float(number) * {"h": 3600, "m": 60, "s": 1, "ms": 0.001}[unit] for number, unit in parts)  # Google leaves out the part of a second
+
+
 def http_json(
     url: str,
     *,
@@ -265,7 +280,7 @@ def http_json(
             f"HTTP {exc.code} from {url}: {err_body or exc.reason}",
             retryable=retryable,
             status=exc.code,
-            retry_after=float(after) if after.isdecimal() else 0.0,
+            retry_after=float(after) if after.isdecimal() else time_named(err_body),
         ) from None
     except urllib.error.URLError as exc:
         # A server that hangs up while we are still sending usually finds the request too large (413).

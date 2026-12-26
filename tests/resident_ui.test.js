@@ -22,7 +22,7 @@ async function checkUI(page, base) {
   let states = 0;
   let hold = null;
   let triageEnabled = false;
-  const checks = [{ skipped: "web_disabled" }, { warnings: ["Partial calendar"] },
+  const checks = [{ skipped: "web_disabled" }, { warnings: ["Partial calendar.", "Its server cannot be found."] },
     { last_poll: { warnings: ["Inbox unavailable"] } }, { last_error: "Read failed" }, {}];
   let letters = null;
   const added = [];
@@ -57,7 +57,7 @@ async function checkUI(page, base) {
       const entry = request.postDataJSON();
       added.push([url, entry.name]);
       if (entry.name === "slow") await new Promise((resolve) => { finishSlow = resolve; });
-      json = { ok: true, server: entry, peer: entry, monitor: entry, sync: { ok: true, tools_count: 2 } };
+      json = { ok: true, server: { ...entry, missing_keys: entry.env_keys }, peer: entry, monitor: entry, sync: { ok: true, tools_count: 2 } };
     }
     if (url === "/api/monitors/5/check") json = { ok: true, state: checks.shift() };
     if (url === "/api/monitors/5/toggle") triageEnabled = request.postDataJSON().enabled;
@@ -249,7 +249,7 @@ async function checkUI(page, base) {
   check((await recipient.innerText()).includes("Nora (nora)"), "stale mail routing");
   check((await page.locator("[data-triage-id='5']").innerText()).includes("Disable this email monitor"),
     "monitor action promises to stop all mail");
-  for (const expected of ["Web access is off", "Partial calendar", "Inbox unavailable", "Read failed", "Checked"]) {
+  for (const expected of ["Web access is off", "Partial calendar. Its server cannot be found.", "Inbox unavailable", "Read failed", "Checked"]) {
     await page.evaluate(() => document.querySelector("[data-check-id='5']").click());
     await page.waitForFunction(text => document.querySelector("#toast").textContent.includes(text), expected);
     await page.waitForFunction(() => !document.querySelector("[data-check-id='5']")?.disabled);
@@ -261,7 +261,10 @@ async function checkUI(page, base) {
   const chosen = (names, state) => page.$$eval(names, (all, key) => all.filter((one) => one.getAttribute(key) === "true").map((one) => one.dataset.role || one.dataset.section
     || one.dataset.tab || one.dataset.lang || one.querySelector(".being-item-name").textContent).join(), state);
   check(await chosen("#model-role-switch .role-btn", "aria-pressed") === "primary", "a screen reader is not told which circuit is chosen");
+  check(await page.isHidden("#background-hint"), "the note about the background model stands beside the primary one");
   await page.click('[data-role="background"]');
+  check((await page.textContent("#background-hint")).includes("reads your last letters") && await page.isVisible("#background-hint"),
+    "he is not told that the background model reads his letters");
   check(await chosen("#model-role-switch .role-btn", "aria-pressed") === "background", "a screen reader hears of the wrong circuit");
   await page.click('[data-role="primary"]');
   check([await chosen(".tab", "aria-selected"), await chosen(".lang-btn", "aria-pressed"), await chosen(".being-item", "aria-current")].join() === "letters,en,Nora",
@@ -514,6 +517,15 @@ async function checkUI(page, base) {
   finishSlow();
   await page.waitForFunction(() => document.getElementById("toast").textContent.includes("slow"));
   check(await page.inputValue("#mcp-name") === "next", "second entry erased by the first");
+  // Without its key a server is added all the same. He has to learn it here: the server itself will call his key wrong.
+  const lacksKey = "⚠ The home has no value for NOTES_KEY: set it in .env";
+  settings.mcp_servers = [{ id: 1, name: "Notes", transport: "stdio", command: "notes", last_error: "exited early", missing_keys: ["NOTES_KEY"] }];
+  await page.fill("#mcp-env-keys", "NOTES_KEY");
+  await page.click("#btn-add-mcp");
+  for (const [place, words] of [["#toast", `Added: next · 2 tools · ${lacksKey}`], ["#settings-mcp-list .resource-meta span", `notes · ⚠ exited early · ${lacksKey}`]]) {
+    await page.waitForFunction(([where, text]) => document.querySelector(where)?.textContent.startsWith(text), [place, words], { timeout: 3000 })
+      .catch(() => errors.push("a server without its key looks ready in " + place));
+  }
   // What is not shown does not count as an unfinished entry.
   await page.fill("#mcp-name", "");
   await page.fill("#mcp-command", "npx");
@@ -618,6 +630,7 @@ async function checkLivePage(page, base) {
   let up = false;
   let changed = false;
   let refuse = false;
+  let gateway = false;
   let dreamt;
   let wholeDiary = { content: "It begins. It ends.", versions: [{ content: "It began.", saved_at: minute(1) }] };
   const dreams = [{ skipped: "busy" }, { skipped: "empty_reply" }, { consolidated: 3, insights: ["Trains"] }];
@@ -631,6 +644,7 @@ async function checkLivePage(page, base) {
     const url = route.request().url().slice(base.length);
     asked.push(url);
     if (!up) return route.abort();
+    if (gateway) return route.fulfill({ status: 502, contentType: "text/html", body: "<html><h1>502 Bad Gateway</h1></html>" });
     if (url === "/api/tts/60") return route.fulfill({ status: 503, json: { error: "The voice service is off." } });
     if (url.startsWith("/api/tts/")) return route.fulfill({ contentType: "audio/wav", body: silence });
     if (changed && url.includes("/files/")) return route.fulfill({ status: 410, json: { error: "The file has been changed since it was sent." } });
@@ -834,6 +848,18 @@ async function checkLivePage(page, base) {
   await listen("Letter 60.").click();
   await page.waitForFunction(() => document.getElementById("toast").textContent.includes("The voice service is off."), null, { timeout: 3000 })
     .catch(() => errors.push("a missing voice does not say why"));
+
+  // A proxy that answers in place of the home sends a page of its own, and he read what the browser thinks of it: "Unexpected token '<'".
+  gateway = true;
+  const toast = (words, name) => page.waitForFunction((all) => document.getElementById("toast").textContent === all, words, { timeout: 3000 }).catch(() => errors.push(name));
+  for (const [language, words] of [["uk", "Немає зв'язку з домом"], ["en", "No connection to the home"]]) {
+    await page.evaluate((name) => document.querySelector(`.lang-btn[data-lang="${name}"]`).click(), language);
+    await page.click("#btn-pause");
+    await toast(`${words} (HTTP 502)`, "nobody can tell that a proxy has answered: " + language);
+    await listen("Letter 60.").click();
+    await toast(words, "a letter that cannot be read aloud gives a riddle: " + language);
+  }
+  gateway = false;
 
   await listen("Another letter").click();
   await visit("Nora");
@@ -1125,11 +1151,15 @@ async function checkLivePage(page, base) {
   await page.fill("#chat-input", "Dear Mica,");
   await page.press("#chat-input", "Enter");
   check(await page.inputValue("#chat-input") === "Dear Mica,\n", "the return key of a phone sends an unfinished letter");
+  // An iPhone zooms in on a field with a smaller text, and leaves the page like that. With a mouse nothing changes.
+  const small = () => page.$$eval("textarea, select, input:not([type=checkbox], [type=file])", (all) => all.filter((field) => parseFloat(getComputedStyle(field).fontSize) < 16).map((field) => field.id));
+  check(!(await small()).length, "a tap into a field zooms the page in: " + await small());
   await page.setViewportSize({ width: 844, height: 390 });
   await page.fill("#chat-input", "Dear Mica,\n".repeat(12));
   check(await page.$eval("#btn-send", (btn) => btn.getBoundingClientRect().bottom <= innerHeight), "a long letter pushes the button for sending off the screen");
   await page.setViewportSize({ width: 360, height: 640 });
   await devtools.send("Emulation.setTouchEmulationEnabled", { enabled: false });
+  check((await small()).includes("chat-input") && (await small()).includes("mcp-url"), "the fields have grown with a mouse, too");
   await page.fill("#chat-input", "/");
   check(await page.$eval("#slash-menu", (menu) => menu.offsetHeight <= innerHeight * 0.25 && menu.scrollHeight >= menu.clientHeight), "the commands cover the letters");
   await page.fill("#chat-input", "");
@@ -1163,6 +1193,21 @@ async function checkLivePage(page, base) {
   await page.click('[data-section="integrations"]');
   check((await page.textContent("#tg-state")).includes("Whoever writes to the bot first"), "nobody says who can take the bot");
   await page.click("#close-settings-modal");
+  // A cross removes its entry at the first press, and a screen reader said no more about it than "times".
+  Object.assign(state, { mcp_servers: [{ id: 1, name: "maps", transport: "stdio", command: "maps" }], peers: [{ name: "tess", url: "http://127.0.0.1:1" }] });
+  await news();
+  await page.setInputFiles("#chat-image-input", { name: "cat.png", mimeType: "image/png", buffer: picture });
+  await page.click("#btn-settings");
+  const crosses = () => page.$$eval("button:not(.icon-btn)", (all) => all.filter((button) => button.textContent === "×")
+    .map((button) => `${button.getAttribute("aria-label")}|${button.title}`).join());
+  for (const [language, word] of [["uk", "Прибрати"], ["en", "Remove"]]) {
+    await page.evaluate((name) => document.querySelector(`.lang-btn[data-lang="${name}"]`).click(), language);
+    const all = ["cat.png", "maps", "tess", "Calendar", "Shop", "Old"].map((name) => `${word}: ${name}|${word}: ${name}`).join();
+    await page.waitForFunction((wanted) => [...document.querySelectorAll("#settings-form button")].some((one) => one.title === wanted), `${word}: Old`, { timeout: 3000 }).catch(() => {});
+    check(await crosses() === all, "nobody can hear what a cross removes: " + await crosses());
+  }
+  await page.click("#close-settings-modal");
+  await page.click(".attach-chip button");
   state.telegram_problem = "HTTP 401: Unauthorized";
   await news();
   await page.click("#btn-settings");
@@ -1199,6 +1244,17 @@ async function checkLivePage(page, base) {
   await page.reload();
   await page.waitForFunction(() => !document.getElementById("chat-input").disabled);
   check(await page.inputValue("#chat-input") === "", "a letter that was sent is there again as a draft");
+  // After "Back" the browser itself fills in what he had chosen. The form said http, and asked for a command.
+  await page.click("#btn-settings");
+  await page.click('[data-section="mcp"]');
+  await page.click('[data-preset="http"]');
+  await page.goto(base + "/style.css");
+  await page.goBack();
+  await page.waitForFunction(() => !document.getElementById("chat-input").disabled);
+  await page.click("#btn-settings");
+  await page.click('[data-section="mcp"]');
+  check(await page.inputValue("#mcp-transport") === "http" && await page.isVisible("#mcp-url") && !await page.isVisible("#mcp-command"),
+    "the fields for a new server do not belong to what is chosen");
   if (errors.length) throw Error(errors.join("; "));
 }
 

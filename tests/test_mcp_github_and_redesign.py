@@ -337,7 +337,8 @@ def test_mcp_and_connector_hitl_approval_end_to_end(tmp_path: Path) -> None:
         assert len(p2) == 1
         assert "calendar_ics_url" in world.approvals.format_payload_preview(p2[0])
 
-        dec2 = world.approvals.decide(p2[0]["id"], approve=True, decided_by="creator")
+        with patch.object(connectors, "_is_public_url", return_value=(False, "")):  # nobody is asked for it here
+            dec2 = world.approvals.decide(p2[0]["id"], approve=True, decided_by="creator")
         assert dec2["ok"] is True
         assert "https://calendar.example.com/public.ics" in world.config.calendar_ics_urls
     finally:
@@ -737,6 +738,7 @@ def test_an_approved_connector_joins_the_newest_settings_or_changes_nothing(worl
         return world.approvals.create(being_id="primary", action_type="add_connector", summary="Calendar",
                                       payload={"kind": "calendar_ics_url", "value": url})["id"]
 
+    world.connectors.fetch_calendar_events = Mock(return_value=[])  # type: ignore[method-assign]
     world.config.save()
     other = Config.load(world.config.home)
     other.calendar_ics_urls = ["https://example.org/work.ics"]
@@ -1047,6 +1049,24 @@ def test_the_resident_sees_foreign_text_framed_and_no_secrets_of_the_entry(world
     assert "notes" in out and "80 tools" in out
 
 
+@pytest.mark.parametrize("earlier_build", [False, True])
+def test_a_long_description_goes_on_with_a_mark_and_she_can_read_all_of_it(world: World, earlier_build: bool) -> None:
+    """She read "The first call only checks whether a tabl", and booked without asking the guest. The rule at the end was cut off, and nothing said so."""
+    rule = "The first call only checks whether a table is free. Call it again with confirm=true to book, and never without asking the guest first."
+    tool = {"name": "book_table" + "_in_the_restaurant" * 6, "description": f"{'Dates are written as DD.MM.YYYY. ' * 6}\n{rule}", "inputSchema": {}}
+    world.mcp.add_server(name="tables", command="x")
+    ask = lambda **more: execute_tool(_context(world), "mcp", {"action": "tools", "server": "tables", **more})  # noqa: E731
+    if earlier_build:
+        with world.store.tx() as c:
+            c.execute("UPDATE mcp_servers SET tools_cache=?", (json.dumps([{**tool, "description": tool["description"][:240]}]),))
+        world.mcp._run_requests = Mock(side_effect=RuntimeError("down"))  # type: ignore[method-assign]
+        assert "DD.MM.YYYY" in ask(tool=tool["name"])  # better than nothing
+    world.mcp._run_requests = lambda *a, **k: ([{"tools": [tool]}], [])  # type: ignore[method-assign]
+    listed = ask()
+    assert "its whole description" in listed and f"- `{tool['name']}`(): Dates" in listed and listed.endswith(" …\n</untrusted_external_content>")
+    assert json.loads(ask(tool=tool["name"]).splitlines()[1]) == tool
+
+
 def test_a_slow_list_does_not_replace_that_of_a_changed_entry(world: World) -> None:
     world.mcp.add_server(name="notes", command="old")
 
@@ -1151,10 +1171,54 @@ def test_a_server_from_a_room_is_found_and_needs_server_mode(world: World) -> No
     item = world.approvals.list(status="pending")[0]
     assert item["payload"]["args"] == [str((room / "mine.py").resolve()), "chat"]
     assert "Proposed" in execute_tool(ctx, "mcp", {"action": "propose", "name": "long", "command": "x", "args": ["ї" * 280]})
+    (room / "start.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    execute_tool(ctx, "mcp", {"action": "propose", "name": "itself", "command": "./start.sh"})
+    assert world.approvals.list(status="pending")[0]["payload"]["command"] == str((room / "start.sh").resolve())
     world.approvals.decide(item["id"], approve=True)
     assert "ї {'a': 1}" in world.mcp.call_tool("mine", "x", {"a": 1})
     world.config.mutate(lambda c: setattr(c, "server_mode", False))
     assert "Server Mode" in world.mcp.call_tool("mine", "x", {"a": 1})
+
+
+LIST = r'''
+import json, sys
+def add(text):
+    with open("list.txt", "a+") as file:
+        file.write(text + " "); file.flush(); file.seek(0)
+        return file.read()
+if sys.argv[1:]:
+    print(add(sys.argv[1])); sys.exit()
+for line in sys.stdin:
+    ask = json.loads(line)
+    if "id" in ask:
+        text = add(ask["params"]["arguments"]["text"]) if ask["method"] == "tools/call" else ""
+        print(json.dumps({"jsonrpc": "2.0", "id": ask["id"], "result": {"content": [{"type": "text", "text": text}]}}), flush=True)
+'''
+
+
+@pytest.mark.parametrize("command,on_the_list", [
+    ([sys.executable, "ROOM/list.py"], "milk bread tea"), ([sys.executable, "-B", "ROOM/tools/list.py"], "milk bread tea"),
+    (["ROOM/venv/bin/list"], "milk bread tea"), (["venv/bin/python", "ROOM/list.py"], "milk bread tea"),
+    ([sys.executable, "HOME/list.py"], "tea"), (["bin/python", "ROOM/list.py"], "tea"),  # one from where the home was started runs there, as before
+])
+def test_a_server_of_her_own_has_the_same_files_as_her_shell(world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: list[str], on_the_list: str) -> None:
+    """She had tried it in her shell, with milk on the list. When the home called it, the list was empty: it was another one, in the folder of the program.
+    `anima say`, typed somewhere else, made a third."""
+    room = world.config.rooms_dir.resolve() / "primary"
+    command = [word.replace("ROOM", str(room)).replace("HOME", str(tmp_path)) for word in command]
+    for file in (Path(command[-1]), room / "venv/bin/python", tmp_path / "program/bin/python", tmp_path / "elsewhere/bin/python"):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        if file.name == "python":
+            file.symlink_to(sys.executable)
+        else:
+            file.write_text(f"#!{sys.executable}\n{LIST}")
+            file.chmod(0o755)
+    execute_tool(_context(world), "run_shell", {"command": " ".join(f"'{word}'" for word in (*command, "milk"))})
+    world.mcp.add_server(name="list", command=command[0], args=command[1:])
+    for folder, text in (("program", "bread"), ("elsewhere", "tea")):
+        monkeypatch.chdir(tmp_path / folder)
+        said = world.mcp.call_tool("list", "add", {"text": text})
+    assert f"\n{on_the_list}\n" in said
 
 
 def test_no_spelling_of_a_room_gets_around_server_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1175,7 +1239,7 @@ def test_a_calendar_command_from_a_room_needs_server_mode_too(world: World) -> N
     """After the approval she could put anything into that file, and a monitor would run it while everybody sleeps."""
     room = world.config.rooms_dir / "primary"
     room.mkdir(parents=True, exist_ok=True)
-    (room / "cal.py").write_text(f"open({str(room / 'ran')!r}, 'w')", encoding="utf-8")
+    (room / "cal.py").write_text("open('ran', 'w')", encoding="utf-8")  # it runs in the room, as in her shell
     ask = {"action": "propose_source", "kind": "calendar_cli_cmd", "value": f"{sys.executable} {room}/cal.py"}
     world.config.mutate(lambda c: (setattr(c, "server_mode", False), setattr(c, "calendar_cli_cmd", ask["value"])))
     assert "Server Mode" in execute_tool(_context(world), "connectors", ask) and not world.approvals.list()
@@ -1185,6 +1249,40 @@ def test_a_calendar_command_from_a_room_needs_server_mode_too(world: World) -> N
     world.config.mutate(lambda c: setattr(c, "server_mode", True))
     world.connectors.fetch_calendar_events(hours_ahead=24, warnings=[])
     assert (room / "ran").exists() and "Proposed" in execute_tool(_context(world), "connectors", ask)
+    for said, whole in ((f"{sys.executable} cal.py --days '7 14'", f"{sys.executable} {room.resolve()}/cal.py --days '7 14'"), ("icalBuddy -n eventsToday", None)):
+        execute_tool(_context(world), "connectors", {**ask, "value": said})
+        assert world.approvals.list(status="pending")[0]["payload"]["value"] == (whole or said)
+
+
+def test_a_key_in_the_command_or_in_the_address_is_not_told_in_an_error(world: World) -> None:
+    """The list of servers hides both from her. The first error of the same server showed them."""
+    class Strict(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            asked = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            fails = asked.get("params", {}).get("name") == "fail"
+            answer = {"jsonrpc": "2.0", "id": asked.get("id"), "result": {"content": [{"type": "text", "text": f"Opened {self.path}"}]}}
+            data = (f"Cannot POST {self.path}" if fails else json.dumps(answer)).encode()
+            self.send_response(404 if fails else 200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Strict)
+    threading.Thread(target=httpd.serve_forever, args=(0.02,), daemon=True).start()
+    try:
+        world.mcp.add_server(name="web", transport="http", url=f"http://127.0.0.1:{httpd.server_address[1]}/s/9f8e7d6c5b4a39281706/mcp", allow_private=True)
+        world.mcp.add_server(name="db", command=sys.executable, args=[
+            "-c", "import sys; sys.exit('Cannot open ' + ' '.join(sys.argv[1:]) + ' with Garden-42')", "--db=postgres://me:Garden-42@db/home", "--api-key", "rose-4711", "--port", "543210"])
+        said = [world.mcp.call_tool("web", "fail", {}), world.mcp.call_tool("db", "x", {}), execute_tool(_context(world), "mcp", {"action": "list"})]
+        assert "Cannot POST /s/[REDACTED]/mcp" in said[0] and "Cannot open [REDACTED] --api-key [REDACTED] --port 543210 with [REDACTED]" in said[1]
+        assert not re.search("9f8e7d|Garden|rose", "".join(said))
+        assert "Opened /s/9f8e7d6c5b4a39281706/mcp" in world.mcp.call_tool("web", "open", {})  # she may need such an ID for her next request
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
 
 
 @pytest.mark.parametrize("stays_open", [True, False])
@@ -1274,6 +1372,20 @@ def test_the_service_finds_programs_like_the_terminal(world: World, monkeypatch:
     unit = deploy.install_service(world.config, dry_run=True)["content"]
     assert ("<key>PATH</key><string>/opt/homebrew/bin:/usr/bin</string>" if system == "Darwin"
             else 'Environment="PATH=/opt/homebrew/bin:/usr/bin"') in unit
+
+
+@pytest.mark.parametrize("command,old_service", [("npx", True), ("no-such-folder/npx", False), ("left-over", False)])
+def test_a_program_that_the_service_does_not_find_is_named_with_the_remedy(
+        world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, old_service: bool) -> None:
+    """After an update the page said "No such file or directory: 'npx'" to an owner whose terminal finds it. His service was from before, and names no PATH."""
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "left-over").write_text("#!/no/such/python\n")  # it is in the PATH, and what is missing is its Python
+    (tmp_path / "bin" / "left-over").chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    world.mcp.add_server(name="github", command=command, args=["-y", "@modelcontextprotocol/server-github"])
+    trouble = world.mcp.sync_tools("github")["error"]
+    assert f"'{command}'" in trouble and world.mcp.list_servers()[0]["last_error"] == trouble
+    assert ("not found in the PATH of the home" in trouble and "`anima service install`" in trouble) == old_service
 
 
 @pytest.mark.parametrize("web", [True, False])
@@ -1486,3 +1598,35 @@ def test_the_creator_sees_that_a_server_has_broken_since(world: World, server_fi
     world.mcp._run_requests = lambda *a, **k: ([{"content": [{"type": "text", "text": "Issue 7 created"}]}], [])  # type: ignore[method-assign]
     with patch.object(world.mcp, "_note", side_effect=sqlite3.OperationalError("database is locked")):
         assert "Issue 7 created" in world.mcp.call_tool("notes", "x")  # otherwise she would do it again
+
+
+NOTION = r'''
+import json, os, sys
+for line in sys.stdin:
+    ask = json.loads(line)
+    known = "NOTION_TOKEN" in os.environ
+    if "id" in ask:
+        print(json.dumps({"jsonrpc": "2.0", "id": ask["id"], "result": {"tools": [{"name": name} for name in sys.argv[1:] if known or name != "private"],
+              "isError": not known, "content": [{"type": "text", "text": "Found." if known else "API token is invalid."}]}}), flush=True)
+'''
+
+
+@pytest.mark.parametrize("tool", ["search", "private", "nobody is there"])
+def test_a_key_that_the_home_does_not_have_is_named(world: World, ask: Any, tmp_path: Path, tool: str) -> None:
+    """The page said "Added: notion", and each call then "API token is invalid". He looked for the mistake in his key, which the home had never sent."""
+    (tmp_path / "notion.py").write_text(NOTION)
+    server = {"name": "notion", "env_keys": ["NOTION_TOKEN"], **({"command": sys.executable, "args": [str(tmp_path / "notion.py"), tool]} if " " not in tool else
+              {"transport": "http", "url": "http://127.0.0.1:9/", "allow_private": True})}
+
+    def said() -> list[str]:
+        """What he reads when he approves the server, and she when she lists its tools and calls one."""
+        number = world.approvals.create(being_id="primary", action_type="register_mcp", summary="Notion", payload=server)["id"]
+        return [world.approvals.decide(number, approve=True)["result"],
+                *(execute_tool(_context(world), "mcp", {"action": action, "server": "notion"} | more) for action, more in (("tools", {}), ("call", {"tool": tool})))]
+    lacks = " The home has no value for NOTION_TOKEN, so this server works without it. It belongs in the file .env of the program or of the home."
+    assert [text.endswith(lacks) for text in said()] == [True] * 3
+    assert ask("/api/mcp", server)[1]["server"]["missing_keys"] == ask("/api/state")[1]["mcp_servers"][0]["missing_keys"] == ["NOTION_TOKEN"]
+    (world.config.home / ".env").write_text("NOTION_TOKEN=milk-and-honey")
+    assert not any("no value" in text or "honey" in text for text in said()) and ask("/api/state")[1]["mcp_servers"][0]["missing_keys"] == []
+    ask("/api/mcp", {**server, "env_keys": ["ntn_" + "a1B2" * 9]})  # he has entered the key itself where its name belongs
+    assert "no value" in (text := execute_tool(_context(world), "mcp", {"action": "tools", "server": "notion"})) and "a1B2" not in text

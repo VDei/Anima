@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 from typing import Any
 
 from ..store import Store, utc_now
-from .web import USER_AGENT, PublicHops, _is_public_url, _read_bounded, ascii_url, deadline_handlers, page_text, strip_tags, unescape
+from .web import USER_AGENT, PublicHops, _is_public_url, _read_bounded, ascii_url, deadline_handlers, page_text, strip_tags, unescape, unpacked
 
 MAX_FEED_BYTES = 1_000_000
 
@@ -71,6 +71,8 @@ def parse_feed_xml(raw_xml: str | bytes, *, limit: int = 8) -> dict[str, Any]:
                             it["summary"] = _plain(sub)[:280]
                 if it["title"] or it["link"]:
                     items.append(it)
+    elif kind != "feed":  # a sitemap, for example, or a page
+        raise ValueError(f"This is no RSS or Atom feed, but <{kind[:40]}>.")
     else:
         # Atom feed
         for ch in root:
@@ -111,7 +113,7 @@ def fetch_feed(url: str, *, limit: int = 8, timeout: float = 15.0) -> dict[str, 
     )
     try:
         with urllib.request.build_opener(PublicHops(), *deadline_handlers(2 * timeout, public_only=True)).open(req, timeout=timeout) as resp:
-            raw, charset = _read_bounded(resp, MAX_FEED_BYTES, 2 * timeout), resp.headers.get_content_charset()
+            raw, charset = unpacked(_read_bounded(resp, MAX_FEED_BYTES, 2 * timeout), resp, MAX_FEED_BYTES), resp.headers.get_content_charset()
         try:  # without a charset in the header, the one in the first line of the XML counts
             parsed = parse_feed_xml(raw if b"\0" in raw[:4] else page_text(raw, charset).lstrip(), limit=limit)  # the parser knows UTF-16 itself
         except ET.ParseError:  # the header may be wrong

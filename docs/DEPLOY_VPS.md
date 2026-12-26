@@ -76,7 +76,7 @@ Install the one matching your host:
 - **Speaking rate & voice commands:** use `/voice rate <0.25..2.0>` (or Web UI **Settings → Speaking Rate**) and `/voice <VoiceName>` (e.g. `Leda`, `Aoede`, `Kore`). Installing `ffmpeg` also enables seamless single-file remuxing for extra-long `OGG_OPUS` voice notes (otherwise Anima delivers every part sequentially without truncation).
 
 ### Optional Dev / PDF / Self-Test / LoRA / GUI Dependencies
-- **`pypdf`** (recommended for full PDF text extraction and visual page detection alongside `poppler-utils`):
+- **`pypdf`** (recommended for full PDF text extraction, filled-in forms, remarks and visual page detection alongside `poppler-utils`; `pip install "pypdf[crypto]"` also reads encrypted PDFs that open without a password):
   ```bash
   pip install pypdf
   ```
@@ -259,7 +259,7 @@ Let a 24/7 VPS or Android Anima politely request temporary GUI access to your Ma
    curl -fsSL https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh | sh
    deskdive --version
    ```
-   Grant **Screen Recording** and **Accessibility** permissions in *System Settings → Privacy & Security* to your Terminal / `deskdive` binary (or the Python binary running `anima computer-bridge`). If `deskdive` is absent or does not start, Anima seamlessly falls back to pure-stdlib macOS `screencapture` + CoreGraphics + AppleScript. What DeskDive declines, for example while you move the mouse, is not done in another way; `anima computer backend native` goes without DeskDive.
+   Grant **Screen Recording** and **Accessibility** permissions in *System Settings → Privacy & Security* to your Terminal / `deskdive` binary (or the Python binary running `anima computer-bridge`). If `deskdive` is absent or does not start, Anima seamlessly falls back to pure-stdlib macOS `screencapture` + CoreGraphics + AppleScript. What DeskDive declines, for example while you move the mouse, is not done in another way; `anima computer backend native` goes without DeskDive, also in a bridge that is already running.
 
 2. **Generate a strong shared Bearer token & run the bridge on your Mac:**
    ```bash
@@ -284,7 +284,7 @@ Let a 24/7 VPS or Android Anima politely request temporary GUI access to your Ma
    anima computer mode ask
    anima computer status
    ```
-   Whenever the being wants to look at your screen or help in an app, she calls `computer_use(action="request_access", reason=...)`. You approve for N minutes via `/allow_computer 30` in Telegram (or the Web UI banner) and can revoke with `/revoke_computer`. Moving your mouse only makes DeskDive pause: the permission holds, and she can go on with `session_resume`, although she is told to ask you before. The bot carries out one message after the other. **Revoke** on the page and `anima computer revoke` act at once. Give this command to the home that controls the Mac. On the Mac itself it concerns only a home that lives there. To stop the bridge, end `anima computer-bridge` with Ctrl+C. When your Mac is asleep, Anima detects the unreachable port in `1.5s` and reports cleanly that your Mac bridge is offline.
+   Whenever the being wants to look at your screen or help in an app, she calls `computer_use(action="request_access", reason=...)`. You approve for N minutes via `/allow_computer 30` in Telegram (or the Web UI banner) and can revoke with `/revoke_computer`. Moving your mouse only makes DeskDive pause: the permission holds, and she can go on after you have pressed **Resume** on the display of DeskDive. Before version 0.4.0 of DeskDive she can also end the pause herself with `session_resume`, although she is told to ask you before. The bot carries out one message after the other. **Revoke** on the page and `anima computer revoke` act at once. Give this command to the home that controls the Mac. On the Mac itself it concerns only a home that lives there. To stop the bridge, end `anima computer-bridge` with Ctrl+C. When your Mac is asleep, Anima detects the unreachable port in `1.5s` and reports cleanly that your Mac bridge is offline.
 
 ---
 
@@ -451,6 +451,8 @@ Then restart while everyone is asleep (scheduled next_wake_at stays completely i
 | The unit of section 6 (`/etc/systemd/system/anima.service`) | `sudo systemctl restart anima` | `sudo systemctl stop anima` | `sudo systemctl start anima` | `sudo journalctl -u anima` |
 | On a Mac, both kinds | stop and start | `launchctl unload ~/Library/LaunchAgents/com.anima.home.plist` | `launchctl load ~/Library/LaunchAgents/com.anima.home.plist` | `service.log` in the home, or `~/Library/Logs/anima.log` with the file of section 6 |
 | The phone of section 10 | stop and start | `kill $(cat ~/.termux/anima-daemon.pid)` | `nohup sh ~/.termux/anima-daemon.sh > /dev/null 2>&1 &` | `~/anima-home/service.log` |
+
+If `anima service install` has made your service with an earlier version, type it once more in place of this restart, with the same `--mode`. A service file from before names no `PATH`, and only with it the home finds `npx`, `uvx` and `ffmpeg` where your terminal finds them. If you have written the file yourself, add the `PATH` of section 6, and on Linux run `sudo systemctl daemon-reload` before the restart.
 
 On the phone the command ends the home as well only if the script has the line with `trap`. If yours is from an earlier version of this guide, replace it first and end the old home with `pkill -f "anima-home ui"`.
 

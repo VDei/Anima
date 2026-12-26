@@ -137,14 +137,16 @@ def strip_markdown_for_speech(text: str) -> str:
     s = re.sub(r"`([^`]+)`", r"\1", s)
     s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
     s = re.sub(r"https?://\S+", " ", s)
-    s = re.sub(r"[*_~#>]+", "", s)
+    # Inside a word or between numbers these signs are meant: olena_koval@example.org, 3*4 m, 3 * 4 m. A row of them is looked at once, however long.
+    s = re.sub(r"(?<=\d) ([*~>]) (?=\d)", r"\1", s)
+    s = re.sub(r"(?<!\w)[*_~#>]+|(?<![*_~#>])[*_~#>]+(?!\w)", "", s)
     s = re.sub(r"\s+", " ", s)
     return s.strip()
 
 
 def leaves_something_out(text: str) -> bool:
-    """Whether a voice note of this text would lack an address or a piece of code, which nobody wants to hear, but everybody needs."""
-    return "```" in text or bool(re.search(r"https?://", text))
+    """Whether a voice note of this text would lack an address or a code, or could not spell it. He needs them in writing."""
+    return bool(re.search(r"`|~~~|https?://|\bwww\.|\]\(|\S@\S|#\d|\d#", text))  # also #45*78, the code of a door
 
 
 def detect_language_code(text: str, default: str = "uk-UA") -> str:

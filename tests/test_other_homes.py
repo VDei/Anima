@@ -99,6 +99,52 @@ def test_nobody_is_told_to_send_an_answer_to_another_home_of_the_same_name(homes
     assert "does not match this thread" in said and "without a thread_id" not in said and not server.letters()
 
 
+@pytest.mark.parametrize("other", ["another home", "a copy", "nobody"])
+@pytest.mark.parametrize("asked", ["nobody", "the writer", "the other one", "both", "nobody, and she sleeps", "nobody, and she is not in the list yet"])
+def test_an_answer_to_the_address_of_a_letter_reaches_its_writer(homes, other, asked):
+    """She had got an entry since, and another home stood in the list as `anima`, the name of every new one. A copy of her folder got the private
+    answer, or it was refused. It was refused as well if she had taken another name."""
+    here, friend, anima = homes("Tess", "Anima", "Anima")
+    friend.hub.add_peer(name="tess", url=here.url)
+    assert "Delivered" in friend.write("tess", "May I stay with you in January?")
+    (address, _), = here.letters()
+    if "not in the list" not in asked:
+        here.hub.add_peer(name="olena", url=friend.url)
+    if other == "nobody":
+        friend.world.config.mutate(lambda c: setattr(c, "federation_instance_name", "Olena"))
+    else:
+        here.hub.add_peer(name="anima", url=anima.url)
+    if other == "a copy":  # it knows the thread
+        for row in friend.world.store.query("SELECT key, value FROM kv WHERE key GLOB 'fed_reply:*'"):
+            anima.world.store.kv_set(row["key"], json.loads(row["value"]))
+        anima.hub.add_peer(name="tess", url=here.url)
+    for alias in {"the writer": ["olena"], "the other one": ["anima"], "both": ["olena", "anima"]}.get(asked, []):
+        assert here.hub.ping_peer(alias)["ok"] or other == "nobody"
+    if "she" in asked:
+        port = int(friend.url.rpartition(":")[2])
+        if "sleeps" in asked:
+            friend.sleep()
+        assert "Could not send" in here.write(**address, text="Of course, come on the 3rd.") and not anima.letters()
+        if "sleeps" in asked:
+            friend.open(port)
+        here.hub.add_peer(name="olena", url=friend.url)
+    assert address["peer"] == "Anima" and "Delivered peer message to 'olena'" in here.write(**address, text="Of course, come on the 3rd.")
+    assert [text for _, text in friend.letters()] == ["Of course, come on the 3rd."] and not anima.letters()
+    if other == "another home":  # but what is meant for this one does not go to her
+        assert "does not match this thread" in here.write("anima", "Olena must not know of the party.", thread_id=address["thread_id"]) and len(friend.letters()) == 1
+
+
+def test_her_letter_to_another_home_is_found_by_its_topic_and_not_by_the_words_around_it(homes):
+    """`recall('thread')` listed every letter to another home, with `[To peer mica, thread=chat-1a2b3c4d5e6f #1]` before it."""
+    here, there = homes("Tess", "Mica")
+    context = ToolContext(here.world.store, here.world.memory, "primary", None, here.world.config.rooms_dir, here.world.config)
+    for number, (alias, more) in enumerate((("nora", {}), ("mica", {"topic": "Trip plans"}), ("mica", {"thread_id": "our trip"})), 1):
+        here.hub.add_peer(name=alias, url=there.url)
+        assert "Delivered" in here.write(alias, f"Shall we take train number {number}?", **more)
+    found = {query: sorted(re.findall(r"train number (\d)", execute_tool(context, "recall", {"query": query}))) for query in ("trip", "mica", "nora", "thread", "peer", "chat")}
+    assert found == {"trip": ["2", "3"], "mica": ["2", "3"], "nora": ["1"], "thread": [], "peer": [], "chat": []}
+
+
 def test_a_name_with_an_apostrophe_is_shown_as_it_is(homes):
     here, there = homes("Tess", "Дар'я <b>")
     there.hub.add_peer(name="tess", url=here.url)
@@ -275,6 +321,9 @@ def test_the_same_words_reach_everybody_they_are_meant_for(homes):
     for more in ({"to_being": "primary"}, {"to_being": "Nora"}, {"to_being": "Nora", "thread_id": "another"}):
         assert "Delivered" in write(**more) and "was not sent once more" in write(**more)
     assert len(there.letters()) == 3
+    first = write(text="How are you?")
+    thread = re.search(r"thread=([\w-]+)", first)[1]
+    assert "Delivered" in first and all("was not sent once more" in write(text="How are you?", **more) for more in ({"thread_id": thread}, {"thread_id": thread, "to_being": "primary"}))
 
 
 @pytest.mark.parametrize("pinged", [False, True])

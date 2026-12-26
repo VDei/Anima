@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import re
@@ -13,7 +14,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..store import Store, parse_row_id, utc_now
-from ..tools.connectors import COMMAND_ONLY, ROOM_NEEDS_SERVER_MODE, calendar_address, names_a_room
+from ..tools.connectors import COMMAND_ONLY, ROOM_NEEDS_SERVER_MODE, TEXT_ONLY_COMMAND, calendar_address, names_a_room
+from ..tools.mcp_client import no_value
 from ..tools.web import _is_public_url
 
 if TYPE_CHECKING:
@@ -409,11 +411,15 @@ class ApprovalQueue:
                 saved = self.world.config.mutate(add_source)
                 if not saved["ok"]:
                     raise RuntimeError(saved["error"])
-                result = f"Connector added ({kind}: {value[:160]})."
+                problem = self._calendar_problem(kind, value) if connect and self.world.config.connectors_enabled else ""
+                result = f"Connector added ({kind}: {value[:160]}).{problem}"
                 if monitor := self.world.monitors.watch_first_calendar(first=first):
-                    result += f" Its meetings and conflicts are watched from now on, see the monitor '{monitor}'."
+                    result += (" Its meetings and conflicts are watched from now on, see" if connect and not problem and self.world.config.connectors_enabled
+                               else " See") + f" the monitor '{monitor}'."
             if connect and found.get("replaces"):  # without its text, which may contain a password
                 result += " It replaced " + ("the server that had this name." if action == "register_mcp" else "the calendar command that was set before.")
+            if action == "register_mcp":
+                result += no_value(srv)
             if not self.world.config.connectors_enabled:
                 result += " Connectors are switched off in Settings, so it is not used yet."
         except Exception as exc:
@@ -421,6 +427,18 @@ class ApprovalQueue:
         with self.store.tx() as c:
             c.execute("UPDATE pending_approvals SET status = ?, result = ? WHERE id = ?", (status, result[:600], int(approval_id)))
         return status, result
+
+    def _calendar_problem(self, kind: str, value: str) -> str:
+        """One look at the calendar that he has just approved, while he is still there to correct it. The others may have problems of their own."""
+        problems: list[str] = []
+        with contextlib.suppress(Exception):  # it is connected all the same
+            events = self.world.connectors.fetch_calendar_events(warnings=problems)
+            if kind == "calendar_cli_cmd" and any(event.get("only_text") for event in events):
+                return f" {TEXT_ONLY_COMMAND}"
+            number = getattr(self.world.config, f"{kind}s", [value]).index(value) + 1
+            name = {"calendar_ics_path": f"Calendar file #{number} ", "calendar_ics_url": f"Remote calendar #{number} "}.get(kind, "Calendar command")
+            return next((f" But it cannot be read now: {one}" for one in problems if one.startswith(name)), "")
+        return ""
 
     def recover_legacy_notices(self) -> None:
         # A previous build left the pre-SMTP claim without a notification.

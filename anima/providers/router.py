@@ -111,7 +111,7 @@ class ModelRouter:
         self._tls = threading.local()
         self._resolved_urls: dict[str, str] = {}
         self._resolved_for: dict[str, tuple[Any, ...]] = {}  # configured URLs the resolved one was picked from
-        self._cooldowns: dict[str, float] = {}   # model_spec -> monotonic timestamp until retry
+        self._cooldowns: dict[str, tuple[float, Any]] = {}  # model_spec -> monotonic timestamp until retry, and the way_to() it that got there
         self._in_vain: dict[str, float] = {}     # the same for a model that was asked in its cooldown, and had not recovered
 
     @property
@@ -133,8 +133,8 @@ class ModelRouter:
 
     def _in_cooldown(self, model_spec: str) -> bool:
         with self._state_lock:
-            until = self._cooldowns.get(model_spec, 0.0)
-        return time.monotonic() < until
+            until, way = self._cooldowns.get(model_spec, (0.0, None))
+        return time.monotonic() < until and way == self.way_to(model_spec)  # he may have entered another key since
 
     def _asked_in_vain(self, model_spec: str) -> bool:
         with self._state_lock:
@@ -144,7 +144,7 @@ class ModelRouter:
         with self._state_lock:
             self._in_vain[model_spec] = time.monotonic() + seconds
 
-    def _mark_cooldown(self, model_spec: str, exc: ProviderError) -> None:
+    def _mark_cooldown(self, model_spec: str, exc: ProviderError, way: tuple[Any, ...]) -> None:
         # 429 / quota -> until the time that the service has named, or 30 min; no loaded local model -> 60s; offline -> 3 min cooldown
         if exc.status == 429:
             seconds = min(1800.0, exc.retry_after or 1800.0)
@@ -153,9 +153,9 @@ class ModelRouter:
         else:
             seconds = 180.0
         with self._state_lock:
-            self._cooldowns[model_spec] = time.monotonic() + seconds
+            self._cooldowns[model_spec] = time.monotonic() + seconds, way
             if exc.status == 408:  # the next one would wait as long for it
-                self._in_vain[model_spec] = self._cooldowns[model_spec]
+                self._in_vain[model_spec] = self._cooldowns[model_spec][0]
 
     def complete_with_failover(
         self,
@@ -172,7 +172,8 @@ class ModelRouter:
         """Try ordered model candidates with automatic failover on offline/quota errors.
 
         Returns (reply, model_spec_actually_used). Those that cannot call tools are asked without them if no other one has answered.
-        `may_cut` lets Ollama leave out what is too long, for callers that could not make it shorter themselves.
+        `may_cut` lets Ollama leave out what is too long, for callers that could not make it shorter themselves. The others hear of it before
+        another model is asked, if it is the one that he has chosen: it is there, and the next can be a paid one that would get every further step.
         """
         cut = {"may_cut": True} if may_cut else {}
         ordered = [m.strip() for m in dict.fromkeys(candidates) if m and m.strip()]
@@ -214,6 +215,7 @@ class ModelRouter:
         for idx, spec in enumerate(plan):
             is_last = idx == len(plan) - 1
             mute = [name for name, said in errors if tools and said.wants_no_tools]
+            way = self.way_to(spec)  # he can change it while he waits for this very answer
             try:
                 reply = _accepted(self.complete(
                     spec,
@@ -234,10 +236,14 @@ class ModelRouter:
                 refused_fallback = refused_fallback or (reply, used_spec)
             except ProviderError as exc:
                 errors.append((spec, exc))
+                if exc.too_long and not may_cut and spec == ordered[0] and self._snapshot(parse_model_spec(spec).provider)[0].get("kind") == "ollama":
+                    self.clear_cooldown(spec)
+                    exc.failures = list(errors)
+                    raise
                 if exc.status in (400, 413, 422):  # what it does not like is this request, and it may take the next one
                     self.clear_cooldown(spec)
                 elif spec in active:
-                    self._mark_cooldown(spec, exc)
+                    self._mark_cooldown(spec, exc, way)
                 else:  # its rest gets no longer, but it is not asked again so soon
                     self._mark_in_vain(spec)
                 limited = next((one for one in errors if one[0] in active and one[1].status == 429 and one[1].retry_after <= 60), None)
@@ -279,7 +285,8 @@ class ModelRouter:
         """What a request to this model depends on: its address, the key, the sign-in to ChatGPT."""
         spec = parse_model_spec(model_spec)
         settings, api_key = self._snapshot(spec.provider)
-        return spec.full, settings, api_key, settings.get("kind") == "chatgpt" and self.chatgpt.status()["connected"]
+        account = self.chatgpt.status() if settings.get("kind") == "chatgpt" else {}
+        return spec.full, settings, api_key, account.get("connected"), account.get("email")
 
     def problem_with(self, model_spec: str, *, key_too: bool = False) -> str:
         """Why this model cannot work here, or "". With `key_too` also if only its key or the sign-in is missing, which can still come."""

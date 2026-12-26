@@ -19,6 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import weakref
+import zlib
 from html.parser import HTMLParser
 from typing import Any, Callable
 
@@ -27,7 +28,7 @@ BROWSER_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36
 MAX_PAGE_BYTES = 1_500_000
 MAX_SEARCH_BYTES = 1_000_000
 MAX_READ_CHUNK = 65_536
-MAX_TEXT_CHARS = 16_000
+MAX_TEXT_CHARS = 200_000  # what is long is stored outside of the prompt, and she looks into it with `inspect_output`
 MAX_QUERY_CHARS = 500
 MAX_URL_CHARS = 2_048
 MAX_TITLE_CHARS = 300
@@ -78,6 +79,8 @@ _OPAQUE_TOKEN_RE = re.compile(
 _UNTRUSTED_TAG_RE = re.compile(r"<([\s/]*)untrusted_web_content\b", re.IGNORECASE)
 _HIDDEN_MARKUP_RE = re.compile(r"<!--(?!-?>)|--!?>|</?(?:script|style)(?=[\s/>])", re.IGNORECASE)  # "<!-->" only ends a comment
 _ENDLESS_NUMBER_RE = re.compile(r"&#\d{4301,};?")
+_LINK_RE = re.compile(r"<(/?)a(?=[\s/>])([^<>]*)>", re.IGNORECASE)
+_HREF_RE = re.compile(r"""(?<![\w-])href\s*=\s*(?:"([^"]*)|'([^']*)|([^\s"']+))""", re.IGNORECASE)
 _LINE_END_RE = re.compile(r"<(?=(?:br|/p|/div|/tr|/li|/h[1-6])\b)", re.IGNORECASE)
 _SELF_DESCRIPTION_RE = re.compile(rb"<!--.*?(?:-->|\Z)|<script\b.*?(?:</script|\Z)|<(?:meta\b|\?xml\s)([^>]*)", re.IGNORECASE | re.DOTALL)
 _NAMED_CHARSET_RE = re.compile(rb"\b(?:charset|encoding)\s*=[\s\"']*([\w.:-]+)", re.IGNORECASE)
@@ -168,7 +171,20 @@ def strip_tags(markup: str) -> str:
     return " ".join([*out, markup[at:]])
 
 
-def visible_text(markup: str) -> str:
+def _with_addresses(markup: str) -> str:
+    """The address of each link behind its words, as mail programs write it into the plain part of a letter."""
+    out, at, address = [], 0, ""
+    for tag in _LINK_RE.finditer(markup + "</a>"):  # not every link is closed
+        words = markup[at:tag.start()]
+        out += [words, f" &lt;{address}&gt;" if address and address not in words else "", tag[0]]
+        at, href = tag.end(), None if tag[1] else _HREF_RE.search(tag[2])
+        address = re.sub(r"[\t\r\n]+", "", "".join(filter(None, href.groups()))).strip() if href else ""
+        address = address.removeprefix("mailto:") if re.match(r"(?i)https?://|mailto:", address) else ""
+        address = re.sub(r"&(?!#?\w+;)", "&amp;", address)  # here `&section=5` is no § for a browser
+    return "".join(out)
+
+
+def visible_text(markup: str, *, links: bool = False) -> str:
     """The lines that a reader of the page sees, without style sheets, scripts and comments."""
     out, at, hidden = [], 0, ""
     for m in _HIDDEN_MARKUP_RE.finditer(markup):
@@ -180,7 +196,8 @@ def visible_text(markup: str) -> str:
             hidden = "-->" if token == "<!--" else "</" + token[1:]
     if not hidden:
         out.append(markup[at:])
-    text = re.sub(r"<(?![a-zA-Z/!?])", "&lt;", _LINE_END_RE.sub("\n<", " ".join(out)))  # "5 < 7" is no tag
+    text = _with_addresses(" ".join(out)) if links else " ".join(out)
+    text = re.sub(r"<(?![a-zA-Z/!?])", "&lt;", _LINE_END_RE.sub("\n<", text))  # "5 < 7" is no tag
     text = unescape(strip_tags(text))
     return "\n".join(line for line in (" ".join(part.split()) for part in text.splitlines()) if line)
 
@@ -295,6 +312,16 @@ def _read_bounded(resp: Any, max_bytes: int, timeout: float) -> bytes:
         if len(buf) > max_bytes:
             raise ValueError(f"Response exceeded {max_bytes:,} byte limit")
     return bytes(buf)
+
+
+def unpacked(raw: bytes, resp: Any, max_bytes: int) -> bytes:
+    """What a server has sent. Some pack it without being asked, and a small one can unfold to gigabytes."""
+    if "gzip" not in (resp.headers.get("Content-Encoding") or "").lower() or not raw.startswith(b"\x1f\x8b"):  # not all who say so have done it
+        return raw
+    raw = zlib.decompressobj(31).decompress(raw, max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"Response exceeded {max_bytes:,} byte limit")
+    return raw
 
 
 def _hang_up(sock: socket.socket) -> None:
@@ -702,9 +729,13 @@ def read_webpage(
         opener = urllib.request.build_opener(PublicHops(), *deadline_handlers(2 * timeout, public_only=True), urllib.request.HTTPCookieProcessor())
         with opener.open(req, timeout=timeout) as resp:
             ctype = (resp.headers.get("Content-Type") or "").lower()
-            raw = _read_bounded(resp, MAX_PAGE_BYTES, timeout)
+            raw = unpacked(_read_bounded(resp, MAX_PAGE_BYTES, timeout), resp, MAX_PAGE_BYTES)
             charset = resp.headers.get_content_charset()
             final_url = scrub_url_credentials(resp.geturl(), tavily_api_key)
+        head = raw[:4096].lstrip()
+        # A page can hold a stray zero byte as well, but it begins with a tag.
+        if head.startswith(b"%PDF-") or b"\0" in head and not head.startswith(b"<") and not (charset or guess_charset(raw)).startswith("utf-16"):
+            raise ValueError(f"This address leads to a file ({ctype or 'of an unknown kind'}) and not to a page.")
         decoded = page_text(raw, charset)
         if "html" in ctype or "<html" in decoded[:500].lower():
             parser = _HTMLTextExtractor()
@@ -737,7 +768,7 @@ def read_webpage(
     title = redact_all_secrets(title, tavily_api_key)[:MAX_TITLE_CHARS]
     truncated = len(text) > max_chars
     if truncated:
-        text = text[:max_chars] + "\n...[truncated]"
+        text = text[:max_chars] + f"\n...[truncated, {len(text) - max_chars:,} more characters of this page are not kept]"
     return {
         "ok": True,
         "url": final_url,

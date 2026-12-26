@@ -13,11 +13,15 @@ from __future__ import annotations
 import calendar
 import contextlib
 import hashlib
+import http.client
 import json
 import math
 import os
 import re
 import shlex
+import shutil
+import socket
+import ssl
 import subprocess
 import time
 import urllib.error
@@ -34,7 +38,8 @@ from ..core.being import in_this_home
 from ..store import Store
 from ..timezones import find_zone
 from .web import (
-    PublicHops, SameServer, _is_public_url as _web_is_public_url, _read_bounded, ascii_url, deadline_handlers, decode_text, redact_all_secrets, redact_known_secrets,
+    NotPublicError, PublicHops, SameServer, _is_public_url as _web_is_public_url, _read_bounded, ascii_url, deadline_handlers, decode_text, redact_all_secrets,
+    redact_known_secrets, unpacked,
 )
 
 RDATE_GROUP_GAP = 12 * 3600
@@ -43,7 +48,9 @@ MAX_ENTRIES = 50_000
 TOO_LARGE = "It has more than 20 MB or 50,000 entries."
 MAX_BESIDE, MAX_OVERLAPS, MAX_COUNTED = 25, 100_000, 500_000  # whoever publishes a calendar must not be able to hold up the home with it
 MAX_FOUND, MAX_DATES = 100_000, 50_000  # repetitions in the requested time, and single dates, in one calendar
-MAX_RULE, MAX_NAME = 300, 1000  # characters of a repeat rule, and of a title or an ID
+MAX_RULE, MAX_NAME = 300, 1000  # characters of a repeat rule, and of a title, an ID or a place
+MAX_NOTES = 3000
+DECLINED = " (declined)"
 STALE_REVISION = "Older calendar revisions were ignored."
 PARTIAL_CALENDAR = "Partial calendar. Some events may be missing."
 NO_CALENDAR = "No calendar is connected yet."
@@ -61,17 +68,23 @@ _BILL_KW_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+# An invitation can be declined as well, and calendars write "Declined: " before its title. So one of these has to stand in the same sentence.
+_PAYING = r"(?:payment|card|charge|transaction|purchase|debit|transfer|auto-?pay)s?\b"
+_PAYING_UK = r"(?:платіж|платеж|картк|оплат|транзакц|операці|переказ|списан)"
+_GOES_ON = r"(?:[^.!?\n]|\.(?=\d)|\n(?=(?-i:[a-zа-яґєії]))){0,100}"  # a program may have wrapped it
 _BILL_URGENT_RE = re.compile(
     r"\b("
-    r"overdue|past\s+due|payment\s+failed|declined|final\s+notice|due\s+today|due\s+tomorrow|suspended|"
+    r"overdue|past\s+due|payment\s+failed|final\s+notice|due\s+today|due\s+tomorrow|suspended|"
+    rf"{_PAYING}{_GOES_ON}\bdeclined|declined [^.!?:\n]{{0,30}}\b(?:{_PAYING}|bank\b)|"
     # Not `заборгован`: every bill names a debt, mostly one of nothing.
-    r"прострочен|не\s+вдалося\s+списати|терміново\s+сплати|останнє\s+попередження|відхилен|до\s+оплати\s+сьогодні"
+    r"прострочен|не\s+вдалося\s+списати|терміново\s+сплати|останнє\s+попередження|до\s+оплати\s+сьогодні|"
+    rf"{_PAYING_UK}{_GOES_ON}\bвідхилен|відхилен\w* [^.!?:\n]{{0,30}}\b(?:{_PAYING_UK}|банк)"
     r")",
     re.IGNORECASE,
 )
 _ACCOUNT_KW_RE = re.compile(
     r"\b("
-    r"security\s+alert|new\s+sign-?in|new\s+login|unusual\s+activity|password|2fa|two-?factor|verify\s+your|account\s+update|"
+    r"security\s+alert|new\s+(?:sign|log)-?ins?\b|new +(?:sign|log) +ins?\b|unusual\s+activity|password|2fa|two-?factor|verify\s+your|account\s+update|"
     r"terms\s+of\s+service|expiring|certificate|api\s+key|token\s+expir|"
     r"підозріл|новий\s+вхід|зміна\s+парол|оновлення\s+акаунт|безпек|підтверд|заблокован|термін\s+дії"
     r")",
@@ -79,8 +92,12 @@ _ACCOUNT_KW_RE = re.compile(
 )
 _ACCOUNT_URGENT_RE = re.compile(
     r"\b("
-    r"security\s+alert|unauthorized|compromised|suspended|locked|(?:new|unusual|suspicious)\s+(?:sign|log)-?in|password\s+changed|"
-    r"(?:signed\s+in|logged\s+in|sign-?in|log-?in)\b[^.!?\n]{0,40}\b(?:from|on|via|with)\s+(?:an?\s+)?(?:new|unknown|unrecogni[sz]ed|unfamiliar)\s+"
+    r"security\s+alert|unauthorized|compromised|suspended|locked|(?:new|unusual|suspicious)\s+(?:sign|log)-?ins?\b|password\s+changed|"
+    # In two words it is mostly what he is asked to do: "What's new", and below it "Log in to your account".
+    r"(?:new|unusual|suspicious) +(?:sign|log) +in +(?:to|from|on|at|attempt|activity|alert|detected|blocked|prevented)\b|"
+    r"(?:signed\s+in|logged\s+in|(?:sign|log)-?in|"
+    r"(?:\A(?:[^\n:]{0,40}: )?|(?:an?|the|this|did\s+you)\s+(?:\w+\s+)?|(?:tried|attempt\w*)\s+to\s+)(?:sign|log)\s+in)\b"
+    r"[^.!?\n]{0,40}\b(?:from|on|via|with)\s+(?:an?\s+)?(?:new|unknown|unrecogni[sz]ed|unfamiliar)\s+"
     r"(?:device|location|browser|computer|ip)|was\s+used\s+to\s+(?:sign|log)\s+in|"
     r"new\s+(?:device|browser)\s+(?:has\s+|just\s+|was\s+)?(?:signed|logged|sign-?in|log-?in)|"
     r"підозріл\w+\s+(?:вхід|активн)|сповіщення\s+(?:системи\s+)?безпеки|новий\s+вхід|вхід\s+з\s+нового|неавторизован|заблоковано|"
@@ -112,6 +129,25 @@ def _shell_words(line: str) -> list[str]:
         return list(lexer)
     except ValueError:  # a quotation mark without the second one
         return line.split()
+
+
+def command_here(config: Config, words: list[str], path: str | None = None) -> tuple[list[str], str | None]:
+    """A command that the creator has approved, with its files as they stand in this home, and the folder in which it runs.
+
+    One from a room runs in this room, as the same line does in her shell. Otherwise `todo.json` would be another file for each of them.
+    """
+    cmd = [in_this_home(config.rooms_dir, word) for word in words]
+    if not config.server_mode and names_a_room(config, cmd):
+        raise _Unreadable(ROOM_NEEDS_SERVER_MODE)
+    if not os.path.dirname(cmd[0]) and not shutil.which(cmd[0], path=path):
+        raise _Unreadable(
+            f"The program '{cmd[0]}' was not found in the PATH of the home. If the home runs as a service, the creator can type "
+            "`anima service install` once more (with the same `--mode`): the service then gets the PATH of that terminal.")
+    rooms = os.path.join(os.path.realpath(config.rooms_dir), "")
+    room = next((rooms + os.path.dirname(word)[len(rooms):].partition(os.sep)[0] for word in cmd if word.startswith(rooms) and os.path.isfile(word)), None)
+    if room and os.path.dirname(cmd[0]) and not os.path.isfile(os.path.join(room, cmd[0])):
+        room = None  # the command is a path from where the home was started
+    return cmd, room
 
 
 def names_a_room(config: Config, cmd: list[str]) -> bool:
@@ -188,6 +224,33 @@ def _is_public_url(url: str, *, raise_dns_error: bool = False) -> tuple[bool, st
     return _web_is_public_url(url, resolve_dns=True, check_query_secrets=False, raise_dns_error=raise_dns_error)
 
 
+class _Unreadable(ValueError):
+    """Its text comes from the home, so it can be shown."""
+
+
+def _why(exc: Any) -> str:
+    """Why a calendar cannot be read. The text of other errors is not shown: it can repeat the address, which is often a secret, or what a server says."""
+    exc = exc.__cause__ or (exc.reason if type(exc) is urllib.error.URLError else exc)
+    said = ""
+    if isinstance(exc, _Unreadable):
+        said = str(exc)
+    elif isinstance(exc, urllib.error.HTTPError):
+        said = f"Its server answers {exc.code} {http.client.responses.get(exc.code, '')}".rstrip() + "."
+    elif "byte limit" in str(exc):
+        said = TOO_LARGE
+    elif isinstance(exc, NotPublicError):
+        said = "Its address leads into a private network, and the home reads calendars only from the internet."
+    elif isinstance(exc, (socket.gaierror, UnicodeError)):
+        said = "Its server cannot be found."
+    elif isinstance(exc, ssl.SSLError):
+        said = "No secure connection to its server is possible. Its certificate may not be valid."
+    elif isinstance(exc, (TimeoutError, subprocess.TimeoutExpired, http.client.RemoteDisconnected)):  # the last one is what it looks like if we hang up
+        said = "There was no answer in time."
+    elif isinstance(exc, OSError) and exc.errno:
+        said = f"{os.strerror(exc.errno)}."
+    return f" {said}" if said else ""
+
+
 def calendar_address(url: Any) -> str:
     """iCloud and others hand out webcal links, for the calendar programs that open them."""
     return re.sub(r"(?i)^webcals?://", "https://", str(url).strip())
@@ -218,6 +281,14 @@ def _unescape_ics(val: str) -> str:
 def _name(text: str) -> str:
     """A title or an ID. Every alert is saved with it, so a very long one is cut. The end tells it apart from others that begin like it."""
     return text if len(text) <= MAX_NAME else f"{text[:MAX_NAME - 100]} … {_revision_key(text)[:16]}"
+
+
+def beginning(text: str, limit: int) -> str:
+    """The first words of a long text, and a sign that it goes on. A link is there as a whole or not at all."""
+    if len(text) <= limit:
+        return text
+    torn = re.match(r"[^\s\u2e80-\U0010ffff]*", text[:limit][::-1]).end()  # the word that the cut goes through. Chinese has no blanks between its words
+    return f"{kept} …" if (kept := text[:limit - torn].rstrip()) else "…"
 
 
 def _content_line(line: str) -> tuple[str, str, str]:
@@ -322,7 +393,7 @@ def _monthly_dates(parts: dict[str, str], interval: int, first: date, begin: dat
 
 def _recurring_starts(
     start: datetime, tz: Any, rule: str, earliest: datetime, latest: datetime, all_day: bool = False,
-    counted: list[int] | None = None,
+    counted: list[int] | None = None, default_tz: Any = None,
 ) -> list[datetime]:
     """Expand a recurrence in wall time. COUNT precedes EXDATE filtering. `counted` sums up its steps, and what it finds, for a calendar."""
     counted = [0, 0] if counted is None else counted
@@ -337,9 +408,11 @@ def _recurring_starts(
     if interval < 1 or (count is not None and count < 1):
         raise ValueError("Invalid recurrence interval or count")
     if "UNTIL" in parts:
-        until, _, _ = _parse_ics_dt(parts["UNTIL"], default_tz=tz)
+        until, only_day, _ = _parse_ics_dt(parts["UNTIL"], default_tz=tz)
         if not until:
             raise ValueError("Invalid recurrence end")
+        if only_day and not all_day:  # some programs name only the last day. It belongs to the series, and a day is one where he lives
+            until = until.astimezone(tz).replace(hour=23, minute=59, second=59, tzinfo=(default_tz or tz) if tz is timezone.utc else tz)
         latest = min(latest, until)
     if start > latest or earliest > latest:
         return []
@@ -423,9 +496,9 @@ def parse_ics_events(
 
 
 def _read_components(
-    ics_text: str, source: str, default_tz: Any, warnings: list[str] | None, skipped: set[str] | None = None,
+    ics_text: str, source: str, default_tz: Any, warnings: list[str] | None, skipped: set[str] | None = None, his: frozenset[str] = frozenset(),
 ) -> list[dict[str, Any]]:
-    """`skipped` receives the UID of an entry left out only for its time zone, and "" for a damaged one."""
+    """`skipped` receives the UID of an entry left out only for its time zone, and "" for a damaged one. `his` are the addresses of its owner."""
     components = []
     cur: dict[str, Any] | None = None
     in_valarm = dates = 0
@@ -459,6 +532,8 @@ def _read_components(
                         raise ValueError("Calendar entry ends before its start")
                     if not cur.get("start_dt") and cur.get("status") != "CANCELLED":
                         raise ValueError("Missing calendar start")
+                    if cur.get("declined"):  # it does not take his time, whatever stands in TRANSP
+                        cur["transparent"] = True
                 except (ValueError, OverflowError):
                     if warnings is not None:
                         warnings.append("Calendar entry has an invalid time or duration. Entry skipped.")
@@ -524,8 +599,11 @@ def _read_components(
         elif prop == "ATTENDEE":
             addr = re.sub(r"^mailto:", "", val.strip(), flags=re.IGNORECASE)
             label = _parameter(params, "CN") or addr
+            answer = _parameter(params, "PARTSTAT").upper()
+            if addr.lower() in his and answer in ("ACCEPTED", "TENTATIVE", "DECLINED"):  # invited twice, he comes if he has accepted once
+                cur["declined"] = cur.get("declined", True) and answer == "DECLINED"
             if label:
-                cur["attendees"].append(label[:80])
+                cur["attendees"].append(label[:80] + DECLINED * (answer == "DECLINED"))
         elif prop == "DTSTART":
             dt, is_all, ev_tz = _parse_ics_dt(val, params, default_tz=default_tz)
             if dt:
@@ -679,7 +757,7 @@ def _range_instances(
                     right = window_end - delta + margin
                     slots.update(_recurring_starts(master["start_dt"], tz, master["rrule"].upper(),
                                                    left, min(right, until) if until else right, bool(master.get("all_day")),
-                                                   counted.setdefault(master.get("_source_id"), [0, 0])))
+                                                   counted.setdefault(master.get("_source_id"), [0, 0]), default_tz))
                 for slot in slots:
                     if (slot <= anchor or (until and slot >= until) or (uid, slot) in detached
                             or _revision_key(slot) in excluded):
@@ -738,11 +816,12 @@ def _expand_components(
                     "sequence": cur.get("sequence", 0),
                     "revision_time": _revision_rank(cur)[1],
                     "title": str(cur.get("summary") or "(Untitled event)"),
-                    "description": str(cur.get("description") or "")[:600],
-                    "location": str(cur.get("location") or "")[:200],
+                    "description": beginning(str(cur.get("description") or ""), MAX_NOTES),
+                    "location": beginning(str(cur.get("location") or ""), MAX_NAME),
                     "status": str(cur.get("status") or "CONFIRMED").upper(),
-                    "attendees": list(cur.get("attendees") or [])[:12],
+                    "attendees": cur["attendees"][:12] + [f"and {len(cur['attendees']) - 12} more"] * (len(cur["attendees"]) > 12),
                     "transparent": bool(cur.get("transparent")),
+                    "declined": bool(cur.get("declined")),
                     "all_day": bool(cur.get("all_day")),
                     "source": cur["source"],
                     "_source_id": cur.get("_source_id"),
@@ -767,7 +846,7 @@ def _expand_components(
                     try:
                         lookback = nominal + elapsed + (timedelta(days=1) if nominal else timedelta())
                         starts = _recurring_starts(start_dt, ev_tz, rrule, window_start - lookback, window_end, base_ev["all_day"],
-                                                   counted.setdefault(cur.get("_source_id"), [0, 0]))
+                                                   counted.setdefault(cur.get("_source_id"), [0, 0]), default_tz)
                     except (ValueError, OverflowError):
                         valid_series = False
                         if warnings is not None:
@@ -857,7 +936,7 @@ def _expand_components(
 
 
 def _meetings(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """What takes the time of the creator: no whole days, and nothing that is free or cancelled.
+    """What takes the time of the creator: no whole days, and nothing that is free, cancelled or declined by him.
 
     A meeting that stands in two calendars, for example because a program copies it from one to the other, counts once.
     """
@@ -1192,7 +1271,8 @@ class ConnectorManager:
             for slot in shifted[uid]:
                 try:
                     valid = slot in explicit or (slot == item["start_dt"] if not item.get("rrule") else
-                        bool(_recurring_starts(item["start_dt"], tz, item["rrule"].upper(), slot, slot, bool(item.get("all_day")))))
+                        bool(_recurring_starts(item["start_dt"], tz, item["rrule"].upper(), slot, slot, bool(item.get("all_day")),
+                                               default_tz=self.config.get_timezone())))
                 except (ValueError, OverflowError):
                     continue  # Unsupported recurrence is not a verified deletion.
                 key = (uid, _revision_key(slot))
@@ -1535,20 +1615,21 @@ class ConnectorManager:
         verified_sources: set[str] = set()
         skipped: set[str] = set()
         explained = 0
+        from ..channels.email_channel import addresses_in  # here, as it needs this module
+        own = frozenset(map(str.lower, addresses_in(" ".join(map(str, self.config.email_allowed_senders or [])))))
 
-        def add_ics(raw: str, source: str, source_id: str) -> None:
+        def add_ics(raw: str, source: str, source_id: str, his: frozenset[str] = own) -> None:
             nonlocal loaded, explained
             upper = raw.upper()
-            if (
-                "BEGIN:VCALENDAR" not in upper or "END:VCALENDAR" not in upper
-                or upper.count("BEGIN:VEVENT") != upper.count("END:VEVENT")
-            ):
-                raise ValueError("Incomplete calendar")
+            if "BEGIN:VCALENDAR" not in upper:
+                raise _Unreadable("What is there is no calendar in the iCalendar format (.ics).")
+            if "END:VCALENDAR" not in upper or upper.count("BEGIN:VEVENT") != upper.count("END:VEVENT"):
+                raise _Unreadable("It is incomplete.")
             if upper.count("BEGIN:VEVENT") > MAX_ENTRIES:
-                raise ValueError(TOO_LARGE)
+                raise _Unreadable(TOO_LARGE)
             fingerprints.append((source_id, _revision_key(raw)))
             before, unread = len(problems), set()
-            for component in _read_components(raw, source, default_tz, problems, unread):
+            for component in _read_components(raw, source, default_tz, problems, unread, his):
                 component["_source_id"] = source_id
                 components.append(component)
             if "" not in unread:
@@ -1561,37 +1642,37 @@ class ConnectorManager:
             try:
                 p = Path(in_this_home(self.config.rooms_dir, str(raw_p))).expanduser()
                 if not p.is_file():
-                    raise ValueError("Missing calendar")
+                    raise _Unreadable("There is no such file.")
                 if p.stat().st_size > MAX_CALENDAR_BYTES:
-                    problems.append(f"Calendar file #{index} unavailable. {TOO_LARGE}")
-                    continue
+                    raise _Unreadable(TOO_LARGE)
                 add_ics(_joined(p.read_bytes()), p.name, self._source_id("file", raw_p))
             except (OSError, ValueError, OverflowError, RuntimeError) as exc:
-                problems.append(f"Calendar file #{index} unavailable." + f" {TOO_LARGE}" * (str(exc) == TOO_LARGE))
+                problems.append(f"Calendar file #{index} unavailable." + _why(exc))
 
         for index, url in enumerate(sources[1], 1):
             try:
-                ok, _ = _is_public_url(calendar_address(url))
-                if not ok:
-                    raise ValueError("Invalid calendar URL")
+                ok, why = _is_public_url(calendar_address(url), raise_dns_error=True)
+                if not ok:  # the check names the server only if that lies in the own network
+                    raise NotPublicError if why.startswith("Address ") else _Unreadable(why)
                 req = urllib.request.Request(ascii_url(calendar_address(url)), headers={"User-Agent": "Anima/1.0 CalendarConnector"})
                 opener = urllib.request.build_opener(PublicHops(), *deadline_handlers(15.0, public_only=True))  # each has its own 15 seconds
                 with opener.open(req, timeout=15) as resp:
                     raw, charset = _read_bounded(resp, MAX_CALENDAR_BYTES, timeout=15.0), resp.headers.get_content_charset()
-                add_ics(_joined(raw, charset), "ics_url", self._source_id("url", url))
+                    raw = unpacked(raw, resp, MAX_CALENDAR_BYTES)
+                # The link of Google holds the address of whoever the calendar belongs to, which need not be he.
+                owner = {urllib.parse.unquote(found).lower() for found in re.findall(r"/calendar/ical/([^/]+)/", str(url))}
+                add_ics(_joined(raw, charset), "ics_url", self._source_id("url", url), own | owner)
             except Exception as exc:
-                problems.append(f"Remote calendar #{index} unavailable." + f" {TOO_LARGE}" * ("byte limit" in str(exc) or str(exc) == TOO_LARGE))
+                problems.append(f"Remote calendar #{index} unavailable." + _why(exc))
 
         cli_cmd = str(sources[2] or "").strip()
         if cli_cmd:
             try:
-                argv = shlex.split(cli_cmd)
-                if argv and not self.config.server_mode and names_a_room(self.config, argv):
-                    problems.append(f"Calendar command: {ROOM_NEEDS_SERVER_MODE}")
-                elif argv:
-                    res = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+                if words := shlex.split(cli_cmd):
+                    argv, room = command_here(self.config, words)
+                    res = subprocess.run(argv, cwd=room, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
                     if res.returncode:
-                        raise ValueError("Calendar command failed")
+                        raise _Unreadable(f"It ended with the exit code {res.returncode}.")
                     if b"BEGIN:VCALENDAR" in res.stdout.upper():
                         add_ics(_joined(res.stdout), "cli", self._source_id("cli", cli_cmd))
                     else:
@@ -1602,22 +1683,23 @@ class ConnectorManager:
                         fingerprints.append((source_id, _revision_key(said)))
                         if said.strip():
                             for ln in said.splitlines():
-                                ln = ln.strip()
+                                ln = ln.rstrip()
                                 if ln:
                                     all_events.append({
                                         "uid": "",
-                                        "title": ln[:180],
+                                        "title": _name(ln),
                                         "description": "",
                                         "location": "",
                                         "status": "CONFIRMED",
                                         "attendees": [],
                                         "all_day": True,
                                         "source": "cli",
+                                        "only_text": True,
                                         "start": now.isoformat(timespec="seconds"),
                                         "end": (now + timedelta(hours=1)).isoformat(timespec="seconds"),
                                     })
             except Exception as exc:
-                problems.append("Calendar command unavailable." + f" {TOO_LARGE}" * (str(exc) == TOO_LARGE))
+                problems.append("Calendar command unavailable." + _why(exc))
 
         if self.calendar_sources() != sources:
             problems.append("Calendar unavailable. Settings changed during the scan.")
@@ -1705,8 +1787,14 @@ class ConnectorManager:
             loc = dt.astimezone(display_tz)
             return loc.strftime("%Y-%m-%d %H:%M"), (loc.tzname() or "UTC")
 
+        if conflicts_only and any(e.get("only_text") for e in events):
+            warnings = [*warnings, TEXT_ONLY_COMMAND]
         listed, short = [], []
-        for e in ([] if conflicts_only else events):
+        for e in ([] if conflicts_only else sorted(events, key=lambda e: bool(e.get("only_text")))):
+            if e.get("only_text"):  # its day stands in the line itself or in one above it, and the home does not know it
+                listed.append(e["title"])
+                short.append(beginning(e["title"], 80))
+                continue
             s_str, tz_lbl = _fmt_dt(e["start"], e.get("_start_dt"))
             e_str, end_tz = _fmt_dt(e["end"], e.get("_end_dt"))
             if e.get("all_day"):
@@ -1721,11 +1809,11 @@ class ConnectorManager:
             else:
                 time_part = f"{s_str}..{e_str} {tz_lbl}"
             if e.get("transparent"):
-                time_part += " (free)"
+                time_part += DECLINED if e.get("declined") else " (free)"
             loc = f" @ {e['location']}" if e.get("location") else ""
-            att = f" [with {', '.join(e['attendees'][:4])}]" if e.get("attendees") else ""
+            att = f" [with {', '.join(e['attendees'][:4])}{' and others' * (len(e['attendees']) > 4)}]" if e.get("attendees") else ""
             listed.append(f"- {time_part}: {e['title']}{loc}{att}")
-            short.append(f"- {time_part}: {e['title'][:80]}")
+            short.append(f"- {time_part}: {beginning(e['title'], 80)}")
         lines = []  # conflicts first, as the end of a long day may be cut off
         if conflicts:
             for c in conflicts:
@@ -1737,7 +1825,7 @@ class ConnectorManager:
                     f"'{c['event_b']['title']}' ({b_s} {b_tz})"
                 )
         brief, room = [], 901
-        for line in [line[:200] for line in lines] + short:
+        for line in [beginning(line, 200) for line in lines] + short:
             if (room := room - len(line) - 1) < 0:
                 break
             brief.append(line)

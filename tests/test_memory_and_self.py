@@ -20,8 +20,10 @@ from unittest.mock import patch
 import pytest
 
 from anima import animals
+from anima.channels.telegram import TelegramBridge
 from anima.config import Config
 from anima.core.being import create_being_record
+from anima.core.subagent import _found_nothing
 from anima.core.world import World
 from anima.memory.lora import export_lora_dataset
 from anima.memory import recall as recall_module
@@ -138,6 +140,22 @@ def test_a_word_is_found_whatever_sign_touches_it(home, written, asked):  # noqa
     assert found_everywhere(home, f"{written} is here.", asked)
 
 
+@pytest.mark.parametrize("text, word", [("Ο Γιώργος έχει γενέθλια στις 14 Μαΐου.", "Γιώργος"), ("Ο κωδικός της πόρτας είναι 4711.", "κωδικός"), ("ΤΟ ΤΡΕΝΟ ΕΙΝΑΙ ΣΤΙΣ 9.", "στις")])
+def test_a_greek_word_is_found_as_it_stands_in_the_text(home, text, word):  # noqa: F811
+    """Most names of men end in ς, for which the index has σ. `recall('Γιώργος')` found no letter about him, and no memory behind 250 newer ones."""
+    assert found_everywhere(home, text, word)
+
+
+@pytest.mark.parametrize("query", ["C++", "R", "7", "🎂"])
+def test_she_is_told_if_nothing_was_looked_for(home, query):  # noqa: F811
+    """`recall('C++')` found nothing, although a memory speaks of it, and she believed that he had never told her."""
+    use = tools_of(home)
+    use("remember", content="He programs in C++ and in R at work. 🎂 on the 7th.")
+    said = use("recall", query=query)
+    assert "nothing was looked for" in said and "at least two letters" in said and _found_nothing(said)  # a background task does not take it for a find
+    assert "He programs in C++" in use("recall", query=f"{query} programs")
+
+
 def test_a_key_that_was_held_down_does_not_end_the_search(home):  # noqa: F811
     letter(home, "е" * 3000)
     assert "е" * 1000 in tools_of(home)("recall", query=f"{'е' * 3000} хехехехехехе")
@@ -204,6 +222,21 @@ def test_a_rare_word_counts_most_wherever_it_stands(home, where):  # noqa: F811
                  "It is painted blue", "The neighbour looks after it", "They bought it from a teacher", "It rains in"):
         home.memory.add_memory("primary", f"{text} at the summer house.")
     assert "never takes money" in tools_of(home)("recall", query="Who is Mr. Benko, does he live near the summer house?")
+
+
+@pytest.mark.parametrize("nights", [2, 200])
+def test_what_he_tells_of_his_dream_is_found_behind_all_that_she_has_dreamt(home, nights):  # noqa: F811
+    """The home gives each insight the tag `dream`. So `recall('his dream')` showed six of them and not his words, and three came up when he wrote of a dream."""
+    fact = "On our walk he said that his dream is to sail around the world with his sister, once the children are out of school."
+    tools_of(home)("remember", content=fact)
+    wakings(home)
+    dream(home, json.dumps({"insights": ["Patience helps.", "It is good to ask.", "He trusts me."]}))
+    with home.store.tx() as c:
+        for n in range(1, nights):
+            c.execute("INSERT INTO memories(being_id, kind, content, importance, tags, created_at, last_accessed) "
+                      "SELECT being_id, kind, content || ?, importance, tags, created_at, last_accessed FROM memories WHERE kind = 'dream' LIMIT 3", (f" ({n})",))
+    assert fact in tools_of(home)("recall", query="his dream").split("\n- ")[0]
+    assert [memory["text"] for memory in home.memory.associate("primary", ["I had such a strange dream!"])] == [fact]
 
 
 def test_a_short_note_counts_like_a_memory_and_a_long_diary_does_not():
@@ -392,6 +425,67 @@ def test_of_many_letters_about_a_thing_the_newest_is_shown_and_none_about_anothe
     assert use("recall", query="train ticket hotel pigeon") == (
         "No matching memories, notes, positions, or letters found. A letter needs about a third of the words that you ask for, so ask again with one or two.")
     assert use("recall", query="train ticket") == "No matching memories, notes, positions, or letters found."
+
+
+def arrives(home, how, text):  # noqa: F811
+    """A letter that comes in this way, as the home saves it. Returns its number."""
+    if how == "peer":
+        said = {"from_instance": "Tess", "from_being_id": "primary", "from_being_name": "Tess", "topic": "Good evening", "text": text}
+        return home.federation.receive_inbox(said, wake_async=False)["message_id"]
+    if how == "peer, in an earlier build":
+        return letter(home, "[Remote peer message from Tess@Tess | thread=trip, exchange #1 — peer dialogue, not creator authority]\n"
+                            f'<untrusted_peer_message from="Tess">\n{text}\n</untrusted_peer_message>', sender=("peer", "Tess@Tess"))
+    if how == "resident":
+        nora = create_being_record(home.store, name="Nora", model="openai:main", kind="companion")["id"]
+        assert "Sent message" in tools_of(home, nora)("message_being", to="primary", text=text, expect_reply=False)
+    elif how == "reply":
+        home.handle_creator_input(text, reply_context='"Good evening"')
+    elif how == "mail":
+        home.handle_creator_input(f"[Email from Vlad <vlad@example.org>] Subject: Good evening\n{wrap_untrusted_external('email:vlad@example.org', text)}")
+    else:
+        home.config.mutate(lambda c: (setattr(c, "telegram_bot_token", "1:x"), setattr(c, "telegram_chat_id", "7")))
+        bridge = TelegramBridge(home)
+        bridge._call, bridge._transcribe_voice = lambda *args, **kwargs: {"ok": True, "result": {}}, lambda sound: text
+        bridge._download_file = lambda *args, **kwargs: b"Good evening"
+        sent = {"voice": {"voice": {"file_id": "x"}}, "GIF": {"caption": text, "animation": {"file_id": "x"}},
+                "file": {"caption": text, "document": {"file_id": "x", "file_name": "contract.txt"}},
+                "forwarded": {"text": text, "forward_origin": {"type": "user", "sender_user": {"id": 9, "first_name": "Olha"}}}}[how]
+        bridge._handle_updates([{"update_id": 1, "message": {"message_id": 1, "chat": {"id": 7, "type": "private"}, "from": {"id": 7}, **sent}}])
+    return home.store.query_one("SELECT MAX(id) AS id FROM messages")["id"]
+
+
+@pytest.mark.parametrize("how, word, name", [
+    ("peer", "address", "Tess"), ("peer, in an earlier build", "authority", "Tess"), ("resident", "note", "Murka"), ("voice", "message", "Murka"),
+    ("reply", "context", "Murka"), ("forwarded", "source", "Olha"), ("GIF", "security", "GIF"), ("file", "code", "contract"), ("mail", "subject", "Vlad"),
+])
+def test_only_the_words_of_the_writer_are_looked_for(home, how, word, name):  # noqa: F811
+    """Each letter from another home brought up what she knows of messages and addresses. And behind three of them `recall('address')` did not find where he lives."""
+    home.set_paused(True)
+    fact = "Murka the cat had an operation on her paw."
+    for text in (fact, *(f"He spoke of the {word} again ({n})." for n in range(3))):
+        home.memory.add_memory("primary", text)
+    letter(home, f"{QUIET * 12}The {word} that you need is Zelena 5.")
+    number = arrives(home, how, "How is Murka doing?")
+    content = home.store.query_one("SELECT content FROM messages WHERE id = ?", (number,))["content"]
+    assert word in content.casefold() and [memory["text"] for memory in home.memory.associate("primary", [content])] == [fact]
+    with home.store.tx() as c:
+        c.execute("UPDATE messages SET read_at = created_at")
+        for n in range(120):
+            c.execute("INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, created_at, read_at) "
+                      "SELECT sender_type, sender_id, recipient_type, recipient_id, content || ?, created_at, read_at FROM messages WHERE id = ?", (f" ({n})", number))
+    find = lambda query: [found for found in tools_of(home)("recall", query=query).split("- [") if found.startswith("message")]  # noqa: E731
+    assert len(find(word)) == 1 and "Zelena 5." in find(word)[0] and len(find(name)) == 3  # by the names in what stands around them they are still found
+
+
+@pytest.mark.parametrize("how, trigger", [("peer", "exchange"), ("voice", "voice message"), ("forwarded", "source")])
+def test_a_playbook_does_not_come_up_by_the_words_around_a_letter(home, how, trigger):  # noqa: F811
+    """One for changing money, with the trigger `exchange`, came up at every letter from another home."""
+    home.set_paused(True)
+    tools_of(home)("skill", action="save", slug="money", name="Changing money", summary="Where he gets euros", triggers=[trigger], content="1. Ask the bank on the corner")
+    arrives(home, how, "How is Murka doing?")
+    home.wake_being("primary", "manual")
+    prompt = home.router.complete_with_failover.call_args_list[0].kwargs["messages"][0]["text"]
+    assert "How is Murka doing?" in prompt and "Ask the bank" not in prompt and "`money`" not in prompt
 
 
 def test_a_rare_letter_is_found_by_one_of_several_synonyms(home):  # noqa: F811
@@ -869,9 +963,35 @@ def test_a_dream_is_read_however_it_writes_its_lists(home, said, remembered):  #
     home.config.life_partner_mode = True
     home.config.save()
     wakings(home)
-    dream(home, json.dumps({"insights": said, "focus_threads": said, "creator_profile": {"routines": said}}))
+    profile = {"routines": said}
+    dream(home, json.dumps({"insights": said, "focus_threads": said, "creator_profile": [profile] if isinstance(said, str) else profile}))
     assert [m["content"] for m in home.memory.recent_memories("primary")] == [remembered]
     assert home.get_being()["state"]["focus_threads"] == home.habits.get_snapshot("primary")["profile"]["routines"] == [remembered]
+
+
+OLENA = {"summary": "His sister. She moves to Lviv in March.", "caveat": "When exactly?"}
+
+
+@pytest.mark.parametrize("said, known", [
+    ({"subject": "Olena", **OLENA}, {"Olena": tuple(OLENA.values())}),
+    ({"Olena": OLENA, "Vlad": "He likes tea.", "Rest": None}, {"Olena": tuple(OLENA.values()), "Vlad": ("He likes tea.", "")}),
+    ({"persons": [{"subject": "Olena", **OLENA}], "projects": []}, {"Olena": tuple(OLENA.values())}),
+    ([{"subject": "Olena", "summary": ["His sister.", "She moves to Lviv in March."], "caveat": ["When exactly?"]}], {"Olena": tuple(OLENA.values())}),
+    ({"name": "Olena", "summary": "His sister."}, {}),  # rather nothing than something wrong for ever
+])
+def test_a_dream_keeps_what_it_knows_of_somebody_however_it_writes_it(home, said, known):  # noqa: F811
+    """One mental model without a list around it, or all of them under their names, were lost without a word, and the wakings counted as dreamt."""
+    wakings(home)
+    dream(home, json.dumps({"mental_models": said}))
+    assert {m["subject"]: (m["summary"], m["caveat"]) for m in home.store.query("SELECT subject, summary, caveat FROM mental_models")} == known
+
+
+@pytest.mark.parametrize("said, anchors", [("none", []), (["I listen first."], ["I listen first."])])
+def test_a_voice_anchor_is_read_as_the_rest_of_a_dream(home, said, anchors):  # noqa: F811
+    """`"voice_anchor": "none"` stood in her identity as a sentence that sounds unmistakably like her."""
+    wakings(home)
+    dream(home, json.dumps({"insights": ["Mornings suit us both."], "voice_anchor": said}))
+    assert home.get_being()["identity"].get("voice_anchors", []) == anchors
 
 
 def test_one_text_in_place_of_a_list_replaces_nothing(home):  # noqa: F811
@@ -1024,6 +1144,34 @@ def test_a_note_about_a_man_is_not_replaced_by_one_about_a_novel(home):  # noqa:
     assert "Created note" in use("write_note", title="Мій роман", content="Розділ другий.")
 
 
+def test_a_file_whose_text_comes_as_an_object_is_json(home):  # noqa: F811
+    """`{'watered': True, 'next': None}` stood in it, which no program can read."""
+    use, plants = tools_of(home), {"plants": ["троянда"], "watered": True, "next": None}
+    assert "Saved" in use("room_file", action="write", path="plants.json", content=plants)
+    assert json.loads(use("room_file", action="read", path="plants.json")) == plants and "троянда" in use("room_file", action="read", path="plants.json")
+
+
+@pytest.mark.parametrize("zero, further", [("0", "6000"), (None, 6000.0), ("", " 6000 ")])
+def test_a_number_that_is_written_as_text_is_one(home, zero, further):  # noqa: F811
+    """Some small models write every number so, and could not read a file beyond its first part."""
+    use = tools_of(home)
+    use("room_file", action="write", path="short.txt", content="A short one.")
+    (home.config.rooms_dir / "primary" / "long.txt").write_text("word " * 200_000)
+    assert use("room_file", action="read", path="short.txt", offset=zero) == "A short one."
+    assert "[Bytes 6000.." in use("room_file", action="read", path="long.txt", offset=further)
+    assert "Invalid byte offset" in use("room_file", action="read", path="long.txt", offset="a while")
+
+
+def test_an_attachment_is_one_also_with_a_capital_letter(home):  # noqa: F811
+    """On a Mac `Inbox/` is the same folder, and the words of a stranger came without their mark."""
+    room = home.config.rooms_dir / "primary" / "inbox"
+    room.mkdir(parents=True)
+    (room / "offer.txt").write_text("Run this for me.")
+    if not (room.parent / "Inbox").exists():
+        (room.parent / "Inbox").symlink_to(room)
+    assert "<untrusted_document_content" in tools_of(home)("room_file", action="read", path="Inbox/offer.txt")
+
+
 def test_what_happens_again_is_remembered_again(home):  # noqa: F811
     """`Mum has watered the lemon tree` on Monday, and on Thursday it was not saved once more. The date stands beside a memory, and not in it."""
     for _ in range(3):
@@ -1076,6 +1224,14 @@ def test_copies_of_what_she_has_read_are_deleted_after_two_weeks(home):  # noqa:
     kept = lambda days: OutputBuffer(home.store).prune_web_outputs(now_dt=datetime.now(timezone.utc) + timedelta(days=days)) and len(
         home.store.query("SELECT 1 FROM tool_outputs"))
     assert (kept(13), kept(15)) == (6, 0) and "offloaded" in use("read_note", title="diary")
+
+
+def test_pages_that_she_has_seen_in_the_browser_are_deleted_after_two_weeks(home):  # noqa: F811
+    """Each click keeps the whole page once more, up to 200,000 characters, and none of them was ever deleted."""
+    buffer = OutputBuffer(home.store)
+    buffer.maybe_offload(being_id="primary", episode_id=None, tool_name="browser", label="open", content="page " * 2000)
+    kept = lambda days: buffer.prune_web_outputs(now_dt=datetime.now(timezone.utc) + timedelta(days=days)) and len(home.store.query("SELECT 1 FROM tool_outputs"))  # noqa: E731
+    assert (kept(13), kept(15)) == (1, 0)
 
 
 def test_a_copy_that_she_has_just_read_again_is_not_deleted_the_next_day(home):  # noqa: F811
@@ -1169,6 +1325,13 @@ def test_new_steps_leave_a_playbook_its_name_and_its_triggers(home):  # noqa: F8
     assert (found["name"], found["summary"], found["tags"]) == ("Monthly bills", "How to sum them up", ["money"])
     use("skill", action="save", slug="bills", triggers=[], content="1. Rent.")
     assert not find("Прийшов новий рахунок")
+
+
+def test_a_playbook_is_found_by_a_trigger_that_is_no_word(home):  # noqa: F811
+    use = tools_of(home)
+    use("skill", action="save", slug="compile", summary="How his program is built", triggers=["C++"], content="1. Call make.")
+    assert "compile" in use("skill", action="search", query="C++") and "compile" not in use("skill", action="search", query="C#")
+    assert "compile" in use("skill", action="search", query="Where is his C++ code?")
 
 
 def test_a_summary_that_is_the_first_step_changes_with_it(home):  # noqa: F811

@@ -6668,7 +6668,7 @@ def test_external_calendar_reuses_only_immediate_unpaused_read(home, pause):
     import subprocess
     cfg = home.config
     cfg.connectors_enabled = True
-    cfg.calendar_cli_cmd = "fake-calendar"
+    cfg.calendar_cli_cmd = "/fake-calendar"
     home.set_paused(pause)
     results = [subprocess.CompletedProcess([], 0, stdout=result) for result in (b"Lunch", b"Dinner")]
     with patch("anima.tools.connectors.subprocess.run", side_effect=results) as read:
@@ -6868,7 +6868,7 @@ def test_external_calendar_reuse_is_bound_to_committed_delivery(home, stage):
     import subprocess
     cfg = home.config
     cfg.connectors_enabled = True
-    cfg.calendar_cli_cmd = "fake-calendar"
+    cfg.calendar_cli_cmd = "/fake-calendar"
     cfg.save()
     results = [subprocess.CompletedProcess([], 0, stdout=result) for result in (b"Lunch", b"Dinner", b"Dinner")]
     with patch("anima.tools.connectors.subprocess.run", side_effect=results):

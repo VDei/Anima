@@ -424,11 +424,23 @@ def signal_entries(signals: list[dict[str, Any]], zone: tzinfo | None = None) ->
     return entries
 
 
-def alarm_ahead(state: dict[str, Any], since: str = "") -> str:
-    """The hour that she has chosen herself, while it lies ahead, or if it did at the time `since`. One in more than three days was set by a wrong clock."""
+def _lies_ahead(hour: str, since: str = "") -> bool:
+    """Now, or at the time `since`. An hour in more than three days was set by a wrong clock."""
     now = datetime.now(timezone.utc)
+    return (since or now.isoformat(timespec="seconds")) < hour < (now + timedelta(hours=73)).isoformat(timespec="seconds")
+
+
+def alarm_ahead(state: dict[str, Any], since: str = "") -> str:
+    """The hour that she has chosen herself, while it lies ahead, or if it did at the time `since`."""
     alarm = str(state.get("alarm") or "")
-    return alarm if (since or now.isoformat(timespec="seconds")) < alarm < (now + timedelta(hours=73)).isoformat(timespec="seconds") else ""
+    return alarm if _lies_ahead(alarm, since) else ""
+
+
+def plan_is_due(state: dict[str, Any], timer: str | None, since: str) -> bool:
+    """Whether the hour had come at the time `since` that her plan is for. An attempt after a failure moves only the timer, so the hour is kept
+    beside the plan. A plan that an earlier build has saved goes by the timer."""
+    plan = state.get("intention")
+    return bool(plan) and not _lies_ahead((state.get("plan_until") or {}).get(plan) or timer or "", since)
 
 
 def build_wake_message(

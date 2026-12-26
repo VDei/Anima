@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from ..store import Store, utc_now
 from ..tools.connectors import (
+    DECLINED,
     PARTIAL_CALENDAR,
     RDATE_GROUP_GAP,
     STALE_REVISION,
@@ -44,6 +45,7 @@ from ..tools.connectors import (
     _is_public_url,
     _meetings,
     _revision_key,
+    beginning,
     calendar_address,
     detect_calendar_conflicts,
     meeting_title,
@@ -51,8 +53,9 @@ from ..tools.connectors import (
     wrap_untrusted_external,
 )
 from ..tools.web import (
-    NotPublicError, PublicHops, _NoRedirectHandler, _read_bounded, ascii_url, deadline_handlers, decode_text, page_charset, page_text, proxy_handlers, visible_text,
+    NotPublicError, PublicHops, _NoRedirectHandler, _read_bounded, ascii_url, deadline_handlers, decode_text, page_charset, page_text, proxy_handlers, unpacked, visible_text,
 )
+from .habits import cut_short
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -1078,7 +1081,7 @@ class MonitorEngine:
             warnings = ["Alerts about mail are switched off in the settings."]
         elif poll.get("skipped") == "disabled":
             warnings = ["No mailbox is set up yet."]
-        return "" if state.get("down") else str(state.get("last_error") or state.get("error") or "; ".join(warnings))[:200]
+        return "" if state.get("down") else cut_short(str(state.get("last_error") or state.get("error") or " ".join(warnings)), 400)
 
     def watch_first_calendar(self, *, first: bool = True) -> str:
         """Once: a home that gets its first calendar reminds of its meetings and reports conflicts without being asked. Returns the name of the new monitor."""
@@ -1119,6 +1122,14 @@ class MonitorEngine:
         # Reserve a generation without holding SQLite over network IO.
         # All calendar monitors for one resident reconcile the same queue.
         scan_key = f"calendar_scan:{bid}" if kind == "calendar" else f"monitor_scan:{mid}"
+        self.world.config.refresh()
+        # Before anything is saved, as such a monitor is due at every heartbeat until its switch is on again.
+        if kind == "calendar" and not self.world.config.connectors_enabled:
+            return {"monitor_id": mid, "name": monitor["name"], "kind": kind, "signals": [],
+                    "state": {"skipped": "connectors_disabled"}}
+        if kind == "http" and not self.world.config.web_enabled:
+            return {"monitor_id": mid, "name": monitor["name"], "kind": kind, "signals": [],
+                    "state": {"skipped": "web_disabled"}}
         generation = uuid.uuid4().hex
         with self.store.tx():
             raw = self.store.query_one("SELECT * FROM monitors WHERE id=?", (mid,))
@@ -1148,13 +1159,6 @@ class MonitorEngine:
             return _same_monitor(current, monitor)
 
         try:
-            self.world.config.refresh()
-            if kind == "calendar" and not self.world.config.connectors_enabled:
-                return {"monitor_id": mid, "name": monitor["name"], "kind": kind, "signals": [],
-                        "state": {"skipped": "connectors_disabled"}}
-            if kind == "http" and not self.world.config.web_enabled:
-                return {"monitor_id": mid, "name": monitor["name"], "kind": kind, "signals": [],
-                        "state": {"skipped": "web_disabled"}}
             if kind == "http":
                 emitted, new_state = self._check_http(bid, monitor["name"], cfg, prev_state, cooldown, still_current)
             elif kind == "calendar":
@@ -1283,6 +1287,7 @@ class MonitorEngine:
                 headers = getattr(resp, "headers", None)
                 charset = headers.get_content_charset() if headers else None
                 body = _read_bounded(resp, MAX_WATCHED_BYTES, timeout=PAGE_SECONDS)
+                body = unpacked(body, resp, MAX_WATCHED_BYTES) if headers else body
                 text = page_text(body, charset)
                 is_page = "<html" in text[:500].lower() or "html" in str(headers.get("Content-Type") if headers else "").lower() and not text.lstrip().startswith("<?xml")
                 if time.monotonic() - asked >= PAGE_SECONDS:  # we have hung up, which looks like the end of the page
@@ -1903,9 +1908,11 @@ class MonitorEngine:
 
     @staticmethod
     def _prep_key(ev: dict[str, Any], severity: str) -> str:
-        # A long UID or a common title prefix must not collapse distinct meetings.
+        # A long UID or a common title prefix must not collapse distinct meetings. Only as much counts as earlier builds have
+        # known of a meeting. Otherwise all of them would be told again after the update.
+        guests = [name.removesuffix(DECLINED) for name in (ev.get("attendees") or [])[:12]]
         identity = (severity, ev.get("uid", ""), ev["start"], ev["title"], ev.get("end"),
-                    ev.get("location", ""), ev.get("attendees", []), ev.get("description", ""))
+                    (ev.get("location") or "")[:200], guests, (ev.get("description") or "")[:600])
         return "cal_prep:v2-" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
     def _event_time(self, iso_str: str) -> str:
@@ -1916,13 +1923,16 @@ class MonitorEngine:
         return f"{loc.strftime('%Y-%m-%d %H:%M')} {loc.tzname() or 'UTC'}"
 
     def _meeting_summary(self, ev: dict[str, Any]) -> str:
+        place, notes = ev.get("location") or "", ev.get("description") or ""
         att_str = f"\nAttendees: {', '.join(ev['attendees'])}" if ev.get("attendees") else ""
-        loc_str = f"\nLocation: {ev['location']}" if ev.get("location") else ""
-        desc_str = f"\nNotes: {ev['description']}" if ev.get("description") else ""
+        loc_str = f"\nLocation: {beginning(place, 200)}" if place else ""
+        desc_str = f"\nNotes: {beginning(notes, 600)}" if notes else ""
+        within = ", within_minutes=1440" * ((ev.get("minutes_until") or 0) > 120)  # without it the tool looks two hours ahead
+        more = f"\n(connectors(action='meeting_prep'{within}) shows more of it.)" * (len(place) > 200 or len(notes) > 600)
         return wrap_untrusted_external(
             "calendar",
             f"Event: {meeting_title(ev['title'])}\nStarts at {self._event_time(ev['start'])}. Ends at {self._event_time(ev['end'])}."
-            f"{loc_str}{att_str}{desc_str}",
+            f"{loc_str}{att_str}{desc_str}{more}",
         )
 
     def _upgrade_calendar_keys(self, being_id: str) -> None:
@@ -1997,7 +2007,7 @@ class MonitorEngine:
                 # Reconcile and publish one scan together. Another monitor can
                 # cover the same event with a different threshold.
                 emitted = self._calendar_signals(being_id, next_conflicts, upcoming, urgent_prep_mins, cooldown, still_current)
-            if any(event.get("source") == "cli" and not event.get("uid") for event in events):
+            if any(event.get("only_text") for event in events):
                 warnings.append(TEXT_ONLY_COMMAND)
             return emitted, {
                 "events_seen": len(events), "conflicts": len(conflicts), "upcoming": configured_count,

@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Iterator
 
-from .base import ProviderError, Reply, ToolCall, Usage, safe_json_loads
+from .base import ProviderError, Reply, ToolCall, Usage, safe_json_loads, time_named
 
 ISSUER = "https://auth.openai.com"
 AUTHORIZE_URL = "https://auth.openai.com/api/accounts/authorize"
@@ -1138,7 +1138,7 @@ def complete_chatgpt(
                 f"{account} error HTTP {exc.code}: {_redact_text(err_text or exc.reason)}",
                 retryable=retryable,
                 status=exc.code,
-                retry_after=float(after) if after.isdecimal() else 0.0,
+                retry_after=float(after) if after.isdecimal() else time_named(err_text),
             ) from None
         except ProviderError:
             raise
@@ -1172,6 +1172,7 @@ def _read_sse_response(resp: Any) -> Reply:
             f"ChatGPT stream error ({_redact_text(code, max_len=64) or 'error'}): {_redact_text(msg)}",
             retryable=is_limit or is_server,
             status=429 if is_limit else (503 if is_server else 400),
+            retry_after=time_named(msg),
         )
 
     def _dispatch() -> bool:

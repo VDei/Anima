@@ -840,6 +840,116 @@ def test_a_long_waking_on_ollama_does_not_lose_his_letter(home, service):
     assert letters(home) == ["At nine."] and asked == [True] * 12
 
 
+@pytest.mark.parametrize("trigger", ["creator", "schedule"])
+def test_a_long_waking_stays_with_the_model_that_he_has_chosen(home, service, trigger):
+    """From the twelfth file on a paid model got every step, with all that she had read, although Ollama was running."""
+    for n in range(10):
+        execute_tool(ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config), "write_note", {"title": f"Chapter {n}", "content": "word " * 1400})
+    asked, paid, reading = [], [], [ToolCall("1", "read_note", {"title": f"Chapter {n}"}) for n in range(10)]
+    own = ollama(40_000, [*reading, *STEPS[1:]], asked)
+    connect(home, service(lambda path, body: own(path, body) if path.startswith("/api/") else paid.append(body) or (503, {})), "openai:paid" if trigger == "schedule" else "ollama:qwen3")
+    home.set_model("ollama:qwen3" if trigger == "schedule" else "openai:paid", being_id="primary", role="background" if trigger == "schedule" else "fallback")
+    if trigger == "creator":
+        home.handle_creator_input("Where does Olena meet the ferryman?", wake_async=False)
+    else:
+        home.wake_being("primary", "schedule")
+    assert letters(home) == ["At nine."] and not paid and len(asked) == 12
+
+
+def test_a_letter_that_is_too_long_for_a_service_goes_whole_to_the_next_one(home, service):
+    """Only on Ollama it stays where it is, as that has always cut it by itself."""
+    def serve(path, body):
+        said = json.loads(body)
+        if said["model"] == "small":
+            return 400, {"error": {"message": "This model's maximum context length is 8192 tokens.", "code": "context_length_exceeded"}}
+        return 200, {"choices": [{"message": {"content": said["messages"][-1]["content"]}, "finish_reason": "stop"}]}
+
+    connect(home, service(serve), "openai:small")
+    reply, used = home.router.complete_with_failover(["openai:small", "openrouter:big"], system="", messages=[{"role": "user", "text": "word " * 5000}])
+    assert used == "openrouter:big" and len(reply.text) > 24_000
+
+
+def test_a_long_letter_is_not_cut_short_for_a_backup_on_ollama_while_the_main_model_only_rests(home, service):
+    limited, long = [True], "word " * 5000
+
+    def serve(path, body):
+        said = json.loads(body)
+        if path.startswith("/api/"):
+            return (400, {"error": "the input length exceeds the context length"}) if len(body) > 20_000 else (200, {"message": {"content": "from the backup"}})
+        return (429, {"error": "too many requests"}) if limited[0] else (200, {"choices": [{"message": {"content": str(len(said["messages"][-1]["content"]))}}]})
+
+    connect(home, service(serve), "openai:main")
+    ask = lambda text: home.router.complete_with_failover(["openai:main", "ollama:small"], system="", messages=[{"role": "user", "text": text}])[0].text  # noqa: E731
+    assert ask("Hello") == "from the backup"
+    limited[0] = False
+    assert ask("Hello") == "from the backup" and ask(long) == str(len(long))
+
+
+def test_a_waking_that_only_a_model_that_is_away_could_take_waits_two_hours_at_most(home, service):
+    """Her own long texts do not fit into the window of the one that is there. It must not hold up his later letters for ever."""
+    asked, writing = [], [ToolCall(str(n), "write_note", {"title": f"Chapter {n}", "content": "word " * 1000}) for n in range(12)]
+    own = ollama(40_000, [*writing, *STEPS[1:]], asked)
+    connect(home, service(lambda path, body: own(path, body) if path.startswith("/api/") else (503, {})), "ollama:qwen3")
+    home.set_model("openai:away", being_id="primary", role="fallback")
+    with home.store.tx() as c:  # it has worked here lately
+        c.execute("INSERT INTO episodes(being_id, trigger, status, started_at, model, system_prompt, messages, steps) VALUES ('primary', 'manual', 'done', ?, 'openai:away', '', '[]', 1)",
+                  (datetime.now(timezone.utc).isoformat(),))
+    with patch.object(router_module.time, "sleep"):
+        home.handle_creator_input("Where does Olena meet the ferryman?", wake_async=False)
+        in_ten_minutes(home)
+        assert home.store.query("SELECT 1 FROM episodes WHERE status = 'running'") and False not in asked
+        with home.store.tx() as c:
+            c.execute("UPDATE episodes SET resume_state=json_set(resume_state, '$.broke_since', ?) WHERE status='running'",
+                      ((datetime.now(timezone.utc) - timedelta(hours=3)).isoformat(timespec="seconds"),))
+        for _ in range(4):  # and then as often as after any other failure
+            in_ten_minutes(home)
+    assert not home.store.query("SELECT 1 FROM episodes WHERE status = 'running' AND id = 2")
+
+
+def test_what_ollama_cannot_take_even_when_it_is_shorter_goes_to_the_next_model(home, service):
+    """Her own long texts are not cut short, and the waking would break off."""
+    asked, writing = [], [ToolCall(str(n), "write_note", {"title": f"Chapter {n}", "content": "word " * 1000}) for n in range(12)]
+    own, steps = ollama(40_000, [*writing, *STEPS[1:]], asked), [*writing, *STEPS[1:]]
+
+    def serve(path, body):
+        if path.startswith("/api/"):
+            return own(path, body)
+        step = steps[sum(turn["role"] == "tool" for turn in json.loads(body)["messages"])]
+        return 200, {"choices": [{"message": {"tool_calls": [{"id": step.id, "function": {"name": step.name, "arguments": json.dumps(step.arguments)}}]}}]}
+
+    connect(home, service(serve), "ollama:qwen3")
+    home.set_model("openai:big", being_id="primary", role="fallback")
+    home.handle_creator_input("Where does Olena meet the ferryman?", wake_async=False)
+    assert letters(home) == ["At nine."] and home.store.query_one("SELECT status, model FROM episodes") == {"status": "done", "model": "openai:big"}
+
+
+def test_a_backup_on_ollama_with_a_small_window_does_not_lose_the_letter_that_can_wait(home, service):
+    """The main model was overloaded for some minutes. Ollama cut the prompt for the whole waking, and after her first step his letter was gone."""
+    asked, away = [], [False]
+    own = ollama(100, STEPS, asked)
+    connect(home, service(lambda path, body: own(path, body) if path.startswith("/api/") else (503, {}) if away[0] else (200, {"choices": [{"message": {"content": "/message_creator At ten."}}]})), "openai:main")
+    home.set_model("ollama:small", being_id="primary", role="fallback")
+    home.handle_creator_input("Good morning", wake_async=False)
+    away[0] = True
+    with patch.object(router_module.time, "sleep"):
+        home.handle_creator_input("When does my train leave?", wake_async=False)
+    assert not asked and home.store.query("SELECT 1 FROM messages WHERE recipient_type = 'being' AND read_at IS NULL")
+    away[0] = False
+    home.router.clear_cooldown()
+    in_ten_minutes(home)
+    assert not home.store.query("SELECT 1 FROM messages WHERE recipient_type = 'being' AND read_at IS NULL")
+    assert home.store.query_one("SELECT model FROM episodes ORDER BY id DESC")["model"] == "openai:main"
+
+
+def test_a_plan_ends_also_on_a_model_with_a_small_window(home, service):
+    """The home believed that she had not seen her plan, kept it, and he was reminded every four hours, day and night."""
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET state=json_set(state, '$.intention', 'Remind him to call the bank')")
+    connect(home, service(ollama(100, STEPS, [])), "ollama:tiny")
+    home.wake_being("primary", "schedule")
+    assert letters(home) == ["At nine."] and home.get_being()["state"]["intention"] == ""
+
+
 def test_a_model_on_ollama_whose_window_is_too_small_still_answers(home, service):
     """Nothing can be made shorter there, so the server may leave out what it likes, as it always did."""
     asked = []
@@ -993,6 +1103,40 @@ def test_a_model_rests_only_as_long_as_its_service_has_asked_for(tmp_path, clock
     assert ask([{"role": "user", "text": "Hello"}]) == "a:main"
 
 
+@pytest.mark.parametrize("moment", ["later", "while it is asked"])
+@pytest.mark.parametrize("change", ["key", "address", "account"])
+def test_a_model_does_not_rest_any_more_once_he_has_changed_the_way_to_it(tmp_path, clock, change, moment):
+    """The quota of his key was used up, and he entered another one. The backup went on answering for half an hour, so he took the new key for wrong."""
+    router, asked = ModelRouter(Config(home=tmp_path, api_keys={"a": "old"})), []
+    main = "chatgpt:gpt-6.2-sol" if change == "account" else "a:main"
+
+    def sign_in(email):
+        router.chatgpt._save({"access_token": "x", "refresh_token": "y", "plan_usage_enabled": True, "email": email})
+
+    def changes():
+        if change == "account":
+            sign_in("second@example.org")
+        else:
+            router.config.mutate(lambda c: setattr(c, *(("api_keys", {"a": "new"}) if change == "key" else ("providers", {"a": {"base_url": "http://127.0.0.1:9/v1"}}))))
+
+    def complete(spec, **kwargs):
+        asked.append(spec)
+        if spec == main and len(asked) == 1:
+            if moment != "later":
+                changes()
+            raise LIMIT
+        return Reply(text=spec)
+
+    router.complete = complete
+    ask = lambda: router.complete_with_failover([main, "b:backup"], system="", messages=[{"role": "user", "text": "Hello"}])[0].text  # noqa: E731
+    sign_in("first@example.org")
+    assert ask() == "b:backup"
+    if moment == "later":
+        assert ask() == "b:backup" and asked.count(main) == 1
+        changes()
+    assert ask() == main
+
+
 def test_a_model_that_is_really_over_its_limit_is_asked_once_a_minute_at_most(tmp_path, clock):
     asked, ask = two_models(tmp_path, lambda: True)
     assert ask([{"role": "user", "text": "Hello"}]) == "b:backup"
@@ -1029,6 +1173,32 @@ def test_the_pause_that_a_provider_asks_for_is_read(header, seconds):
     with patch.object(urllib.request.OpenerDirector, "open", side_effect=refusal), pytest.raises(ProviderError) as caught:
         http_json("http://x/v1", payload={})
     assert (caught.value.status, caught.value.retry_after) == (429, seconds)
+
+
+@pytest.mark.parametrize("quota, delay, seconds", [("PerMinute", "35s", 36.0), ("PerMinute", "35.8s", 36.8), ("PerMinute", "0s", 1.0), ("PerDay", "35s", 0.0)])
+@pytest.mark.parametrize("passed_on", [False, True])
+def test_the_pause_that_google_asks_for_is_read_in_the_body(quota, delay, seconds, passed_on):
+    """Gemini names it there, without the part of a second, and in no header. So after a limit of a minute it rested for half an hour, or the letter waited ten minutes more."""
+    said = json.dumps({"error": {"code": 429, "message": "You exceeded your current quota. Please retry in 35.8s.", "status": "RESOURCE_EXHAUSTED", "details": [
+        {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{"quotaId": f"GenerateRequests{quota}PerProjectPerModel-FreeTier", "quotaValue": "10"}]},
+        {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": delay}]}}, indent=2)
+    said = json.dumps({"error": {"code": 429, "message": "Provider returned error", "metadata": {"raw": said}}}) if passed_on else said  # by OpenRouter
+    refusal = urllib.error.HTTPError("http://x/v1", 429, "Too Many Requests", {}, io.BytesIO(said.encode()))
+    with patch.object(urllib.request.OpenerDirector, "open", side_effect=refusal), pytest.raises(ProviderError) as caught:
+        http_json("http://x/v1", payload={})
+    assert (caught.value.status, caught.value.retry_after) == (429, seconds)
+
+
+@pytest.mark.parametrize("said, seconds", [
+    ("Rate limit reached on tokens per min (TPM). Please try again in 11.054s. Visit the page of your limits.", 12.054), ("Rate limit: try again in 1m2.5s", 63.5),
+    ("Rate limit. Please try again in 20ms.", 1.02), ("Rate limit. Try again in an hour", 0.0), ("Rate limit reached", 0.0),
+])
+def test_the_pause_that_openai_asks_for_is_read_in_its_words(said, seconds):
+    """ChatGPT names it within the stream, where there is no header. So after eleven seconds it rested for half an hour."""
+    event = {"type": "response.failed", "response": {"error": {"code": "rate_limit_exceeded", "message": said}}}
+    with pytest.raises(ProviderError) as caught:
+        _read_sse_response([f"data: {json.dumps(event)}\n".encode(), b"\n"])
+    assert caught.value.status == 429 and caught.value.retry_after == pytest.approx(seconds)
 
 
 def test_nobody_waits_again_for_a_model_that_was_too_slow(tmp_path, clock):

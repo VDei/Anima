@@ -53,6 +53,20 @@ def find_deskdive_binary() -> str | None:
     return None
 
 
+def _picture_size(raw: bytes) -> tuple[int, int]:
+    """Width and height of a PNG, or of a JPEG, which DeskDive sends since version 0.4.0."""
+    if raw.startswith(b"\x89PNG"):
+        return struct.unpack(">II", raw[16:24])
+    at = 2 if raw.startswith(b"\xff\xd8") else len(raw)
+    while raw[at:at + 1] == b"\xff":  # from one part of the JPEG to the next, up to the one that describes the picture
+        kind, length = struct.unpack(">BH", raw[at + 1:at + 4])
+        if 0xC0 <= kind <= 0xCF and kind not in (0xC4, 0xC8, 0xCC):
+            height, width = struct.unpack(">HH", raw[at + 5:at + 9])
+            return width, height
+        at += 2 + length
+    raise ValueError("the size of its picture cannot be read")
+
+
 def _tcp_reachable(url: str, timeout: float = 1.5) -> bool:
     try:
         p = urllib.parse.urlparse(url)
@@ -158,7 +172,8 @@ class DeskDiveMCPClient:
             return answer["result"] if isinstance(answer.get("result"), dict) else {}
         error = error if isinstance(error, dict) else {"message": error}
         if error.get("code") == -32001:  # paused, stopped or asking
-            hint = "The person at the computer has taken over, or is asked to confirm something. Ask them first, then action='session_resume' goes on."
+            hint = ("The person at the computer has taken over, or is asked to confirm something. Ask them. A pause ends when they press Resume on the display "
+                    "of DeskDive. Only before its version 0.4.0 does action='session_resume' end it.")
         elif name == "desktop_observe":
             hint = "If DeskDive cannot see this screen, `anima computer backend native` goes without it."
         raise NotAgain(f"{str(error.get('message')).rstrip('.')}. {hint}")  # version 0.3.0 has pressed some keys before such an answer
@@ -167,7 +182,7 @@ class DeskDiveMCPClient:
         """Map Anima computer_use actions onto DeskDive's MCP tools."""
         act = action.lower().strip()
         if act == "screenshot":
-            res = self.call_tool("desktop_observe", {"max_size": [1440, 900]})
+            res = self.call_tool("desktop_observe", {"max_size": [1372, 896]})  # 49 x 32 squares of 28 pixels, see ComputerController._longest_side()
             sc = res.get("structuredContent") or {}
             if isinstance(sc, dict) and isinstance(sc.get("envelope"), dict):
                 self._last_envelope = sc["envelope"]
@@ -182,7 +197,8 @@ class DeskDiveMCPClient:
                 b64_img = str(sc["png_base64"])
             if not b64_img:
                 return {"ok": False, "error": "DeskDive desktop_observe returned no image data."}
-            self._picture = struct.unpack(">II", base64.b64decode(b64_img[:32])[16:24])  # in the head of a PNG
+            self._picture = ()  # if its size cannot be read, the home takes a picture itself, and also acts on that
+            self._picture = _picture_size(base64.b64decode(b64_img))
             return {
                 "ok": True,
                 "backend": "deskdive",
@@ -223,7 +239,9 @@ class DeskDiveMCPClient:
         elif act == "move":
             act_payload["action"] = {"move": {"target": target()}}
         elif act == "scroll":
-            delta = int(args.get("dy") or args.get("delta") or -4)
+            delta = next((int(args[key]) for key in ("dy", "delta") if args.get(key) is not None), 0 if args.get("dx") else -4)
+            if not delta:
+                return {"ok": False, "backend": "deskdive", "error": "Nothing was done: DeskDive scrolls up and down only."}
             act_payload["action"] = {"scroll": {"target": target(), "delta": delta}}
         elif act == "type_text":
             text = str(args.get("text") or "")
@@ -253,7 +271,8 @@ class DeskDiveMCPClient:
             self._last_envelope = sc["envelope"]
         if res.get("isError") or sc.get("status") == "reviewing":  # it only asks the person to confirm it
             return {"ok": False, "backend": "deskdive", "error": json.dumps(sc or res.get("content"), ensure_ascii=False)}
-        return {"ok": True, "backend": "deskdive", "message": f"DeskDive executed '{act}'.", "data": sc}
+        aside = " It scrolls up and down only, so nothing has moved to the side." if act == "scroll" and args.get("dx") else ""
+        return {"ok": True, "backend": "deskdive", "message": f"DeskDive executed '{act}'.{aside}", "data": sc}
 
     def close(self) -> None:
         with self._lock:
@@ -273,7 +292,7 @@ class RemoteComputerClient:
     """Authenticated HTTP client to invoke a creator's Mac Computer Use Bridge over Tailscale."""
 
     def __init__(self, base_url: str, token: str, *, timeout: float = 30.0) -> None:
-        self.base_url = base_url.rstrip("/")
+        self.base_url = (base_url if "://" in base_url else f"http://{base_url}").rstrip("/")  # 100.64.0.7:8425, as in a browser
         self.token = token.strip()
         self.timeout = timeout
 
@@ -282,6 +301,16 @@ class RemoteComputerClient:
         if url.startswith("https://"):
             handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
         return urllib.request.build_opener(*handlers)
+
+    def health(self) -> dict[str, Any]:
+        """What the other computer is. Empty if it does not say so at once."""
+        url = f"{self.base_url}/health"
+        try:
+            with self._opener(url).open(urllib.request.Request(url, headers={"Authorization": f"Bearer {self.token}"}), timeout=3.0) as resp:
+                said = json.loads(resp.read(10_000))
+            return {key: said[key] for key in ("platform", "deskdive_installed")}
+        except Exception:
+            return {}
 
     def execute_action(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
         if not self.token:

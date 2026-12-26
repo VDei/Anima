@@ -63,6 +63,15 @@ def _read_dream(said: str) -> dict[str, Any] | None:
     return dream
 
 
+def _models_in(value: Any) -> list[Any]:
+    """A list of mental models. Small models also write one without the list, all of them under their subjects, or a list for each kind."""
+    if not isinstance(value, dict) or {"subject", "summary"} & value.keys():
+        return value if isinstance(value, list) else [value]
+    kinds = [item if isinstance(item, list) and any(isinstance(one, dict) for one in item)
+             else [{"subject": name, **(item if isinstance(item, dict) else {"summary": item})}] for name, item in value.items()]
+    return [one for kind in kinds for one in kind]
+
+
 def consolidate_sleep(
     store: Store,
     memory: MemoryEngine,
@@ -244,19 +253,17 @@ def consolidate_sleep(
             unseen = focus_threads if stuck else []  # three of them stay. If only such dreams work, there must be room for something new
             told += [] if isinstance(raw_threads, list) else focus_threads  # one text is no new list
             focus_threads = [*dict.fromkeys([*unseen[:3], *told, *unseen[3:]])][:5]
-        raw_mm = parsed.get("mental_models")
-        if isinstance(raw_mm, list):
-            for item in raw_mm[:8]:
-                if isinstance(item, dict):
-                    subj = str(item.get("subject") or "").strip()[:80]
-                    summ = cut_short(str(item.get("summary") or ""), 800)
-                    caveat = cut_short(str(item["caveat"]), 240) if item.get("caveat") is not None else None  # not mentioned, and so not answered either
-                    if subj and summ:
-                        mental_models_in.append({"subject": subj, "summary": summ, "caveat": caveat, "confidence": confidence_in(item.get("confidence"), 0.7)})
-        if isinstance(parsed.get("creator_profile"), dict):
-            creator_profile_in = parsed["creator_profile"]
-        if isinstance(parsed.get("voice_anchor"), str):
-            voice_anchor = cut_short(parsed["voice_anchor"], 320)
+        for item in _models_in(parsed.get("mental_models"))[:8]:
+            if isinstance(item, dict):
+                subj = str(item.get("subject") or "").strip()[:80]
+                summ = cut_short(" ".join(texts_in(item.get("summary"))), 800)
+                caveat = cut_short(" ".join(texts_in(item["caveat"])), 240) if item.get("caveat") is not None else None  # not mentioned, and so not answered either
+                if subj and summ:
+                    mental_models_in.append({"subject": subj, "summary": summ, "caveat": caveat, "confidence": confidence_in(item.get("confidence"), 0.7)})
+        profile = parsed.get("creator_profile")
+        for part in profile if isinstance(profile, list) else [profile]:
+            creator_profile_in.update(part if isinstance(part, dict) else {})
+        voice_anchor = cut_short(" ".join(texts_in(parsed.get("voice_anchor"))), 320)
     else:  # cut off, refused, or only thoughts. A memory is for ever, so none of this may become one, and the wakings wait.
         log.warning("The dream of %s could not be read, so her last wakings leave no memory yet: %s did not write the JSON that it was asked for. "
                     "If this happens again, choose another background model.", being_row["name"], used_model)

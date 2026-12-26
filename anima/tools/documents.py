@@ -574,12 +574,39 @@ def _extract_pdf_stdlib(raw: bytes, *, max_chars: int) -> tuple[str, int | None,
         if total_len >= max_chars + 1000:
             break
 
+    partial = left <= 0 or total_len >= max_chars + 1000
     text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", "\ufffd", _normalize_whitespace("\n".join(collected)))
     # Reject gibberish binary noise (must contain readable letters/digits), and a text in which characters stand for others
     if text and (sum(1 for ch in text if ch.isalnum()) < max(4, len(text) // 20) or text.count("\ufffd") > max(3, len(text) // 10)
                  or any(ch.isprintable() and ch not in " \ufffd" for ch in strange.intersection(text))):
-        return "", page_count, left <= 0
-    return text, page_count, left <= 0
+        return "", page_count, partial
+    return text, page_count, partial
+
+
+def _written_in(page: Any) -> list[str]:
+    """What somebody has filled into the fields of a page, typed onto it or remarked beside it. pypdf keeps that apart from the text."""
+    found: dict[int, tuple[Any, str]] = {}  # one field can stand on the page several times, as three boxes to choose from do
+    with contextlib.suppress(Exception):  # a broken list must not cost the text of the page
+        for one in page["/Annots"]:
+            with contextlib.suppress(Exception):  # nor a broken entry the others
+                note, name = one.get_object(), "Written on the page"
+                if note["/Subtype"] == "/Widget":
+                    note = note if "/T" in note else note["/Parent"]
+                    said, label = note["/V"], note["/TU"] if "/TU" in note else note["/T"]  # as the form shows it, or as programs know it
+                    name = f"Filled in: {str(label)[:200]}"
+                elif note["/Subtype"] not in ("/Link", "/Popup"):
+                    said = note["/Contents"]
+                else:
+                    continue
+                said = ", ".join(map(str, said)) if isinstance(said, list) else said
+                if isinstance(said, str) and said.strip() and said != "/Off":  # and not the certificate of a digital signature
+                    found[id(note)] = note, f"[{name}] {said}"
+    return [line for _, line in found.values()]
+
+
+def _with(written: list[str], text: str) -> str:
+    """The text of a page and what is written beside it, which must not pass for all of the page if that is a picture."""
+    return "\n".join((text or "[This page has no text of its own. It may be a scan.]", *written)) if written else text
 
 
 def _extract_pdf(path: Path, *, max_chars: int) -> dict[str, Any]:
@@ -592,7 +619,7 @@ def _extract_pdf(path: Path, *, max_chars: int) -> dict[str, Any]:
             chunks: list[str] = []
             acc = 0
             for idx, page in enumerate(reader.pages):
-                txt = (page.extract_text() or "").strip()
+                txt = _with(_written_in(page), (page.extract_text() or "").strip())
                 if txt:
                     part = f"--- Page {idx + 1} ---\n{txt}"
                     chunks.append(part)
@@ -601,7 +628,7 @@ def _extract_pdf(path: Path, *, max_chars: int) -> dict[str, Any]:
                         break
             full = _normalize_whitespace("\n\n".join(chunks))
             if full:
-                truncated = len(full) > max_chars
+                truncated = len(full) > max_chars or idx + 1 < pages_n
                 return {
                     "ok": True,
                     "kind": "pdf",
@@ -635,7 +662,10 @@ def _extract_pdf(path: Path, *, max_chars: int) -> dict[str, Any]:
             chunks = []
             acc = 0
             for idx, page in enumerate(doc):
-                txt = (page.get_text("text") or "").strip()
+                txt, remarks = (page.get_text("text") or "").strip(), []
+                with contextlib.suppress(Exception):  # sticky notes, for example. What is typed onto the page stands in its text already
+                    remarks = [note.info["content"] for note in page.annots() if note.type[1] != "FreeText"]
+                txt = _with([f"[Written on the page] {said}" for said in remarks if said.strip()], txt)
                 if txt:
                     part = f"--- Page {idx + 1} ---\n{txt}"
                     chunks.append(part)
@@ -644,7 +674,7 @@ def _extract_pdf(path: Path, *, max_chars: int) -> dict[str, Any]:
                         break
             full = _normalize_whitespace("\n\n".join(chunks))
             if full:
-                truncated = len(full) > max_chars
+                truncated = len(full) > max_chars or idx + 1 < pages_n
                 return {
                     "ok": True,
                     "kind": "pdf",
@@ -691,6 +721,7 @@ def _extract_pdf(path: Path, *, max_chars: int) -> dict[str, Any]:
                         "kind": "pdf",
                         "text": full[:max_chars],
                         "pages": None,
+                        "chars": 0 if more else len(full),
                         "truncated": truncated,
                         "extractor": "pdftotext",
                         "note": "",
@@ -721,6 +752,9 @@ def _extract_pdf(path: Path, *, max_chars: int) -> dict[str, Any]:
             "truncated": False,
             "extractor": "stdlib",
             "note": (
+                "The PDF is encrypted, so its text could not be read. If it opens only with a password, ask for a copy without one. "
+                "If it opens without, `pypdf[crypto]` or `poppler-utils` can read it."
+            ) if b"/Encrypt" in raw else (
                 "Could not extract text with built-in parser (PDF may be scanned/image-only or use custom font CMap; "
                 "installing `pypdf` or `poppler-utils` improves PDF support)."
             ),
@@ -742,7 +776,7 @@ _FORMULA_PARTS = {"num": "(", "den": "/(", "sup": "^(", "sub": "_("}  # one half
 _BETWEEN_WORDS = {"tab": "\t", "ptab": "\t", "br": "\n", "cr": "\n", "line-break": "\n", "s": " ", "noBreakHyphen": "-", "sym": "\ufffd", **_FORMULA_PARTS}
 _NOT_SHOWN = {"del", "moveFrom", "tracked-changes", "Fallback"}  # what was deleted or moved away, and a second copy for old programs
 _BESIDE_THE_TEXT = {"frame", "note", "annotation"}  # their own paragraphs count, but not the number of a footnote or the name of a picture
-_BESIDE_THE_BODY = {"Header and footer": r"word/(?:header|footer)\d*\.xml", "Footnotes": r"word/(?:foot|end)notes\.xml"}  # files of their own in Word
+_BESIDE_THE_BODY = {"Header and footer": r"word/(?:header|footer)\d*\.xml", "Footnotes": r"word/(?:foot|end)notes\.xml", "Comments": r"word/comments\.xml"}  # files of their own in Word
 
 
 def _read_paragraphs(data: bytes, kind: str) -> list[str]:
@@ -825,6 +859,7 @@ def _extract_zip_xml_doc(path: Path, kind: str, member: str, *, max_chars: int) 
             "kind": kind,
             "text": full[:max_chars],
             "pages": None,
+            "chars": len(full),
             "truncated": len(full) > max_chars,
             "extractor": "stdlib-zip",
             "note": "",

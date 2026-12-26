@@ -40,18 +40,21 @@ _DOM_INSPECT_JS = r"""
 () => {
   const prev = document.querySelectorAll('[data-anima-ref]');
   prev.forEach(el => el.removeAttribute('data-anima-ref'));
+  // A second window is blocked, so a link or a form that asks for one would do nothing. A frame of the page keeps its name.
+  for (const name of ['target', 'formtarget'])
+    for (const el of document.querySelectorAll(`[${name}]`))
+      if (!document.getElementsByName(el.getAttribute(name)).length) el.setAttribute(name, '_self');
 
   const selectors = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [role="searchbox"]';
   const nodes = Array.from(document.querySelectorAll(selectors));
   const items = [];
-  let ref = 1;
+  let ref = 1, more = 0;
   for (const el of nodes) {
-    if (ref > 40) break;
     const style = window.getComputedStyle(el);
     if (!style || style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0') continue;
     const rect = el.getBoundingClientRect();
     if (rect.width < 4 || rect.height < 4) continue;
-    if (rect.bottom < 0 || rect.top > window.innerHeight * 2.5) continue;
+    if (ref > 40 || rect.bottom < 0 || rect.top > window.innerHeight * 2.5) { more += 1; continue; }
 
     el.setAttribute('data-anima-ref', String(ref));
     const tag = el.tagName.toLowerCase();
@@ -62,7 +65,8 @@ _DOM_INSPECT_JS = r"""
       el.innerText || el.value || el.getAttribute('aria-label') ||
       el.getAttribute('placeholder') || el.getAttribute('title') || ''
     ).replace(/\s+/g, ' ').trim().slice(0, 80);
-    const href = tag === 'a' ? (el.href || '').slice(0, 140) : '';
+    let href = tag === 'a' ? String(el.href.baseVal ?? el.href) : '';  // within a picture (SVG) it is an object
+    if (href.length > 2048) href = '(too long for open, so click it)';
     items.push({ ref, kind, label, href });
     ref += 1;
   }
@@ -71,7 +75,9 @@ _DOM_INSPECT_JS = r"""
     url: location.href,
     title: (document.title || '').trim(),
     elements: items,
-    text: bodyText.slice(0, 12000),
+    more,
+    text: bodyText.slice(0, 200000),
+    missing: Math.max(0, bodyText.length - 200000),
   };
 }
 """
@@ -169,9 +175,13 @@ def _format_snapshot(snap: dict[str, Any]) -> str:
             lbl = el.get("label") or "(unlabeled)"
             extra = f" -> {el['href']}" if el.get("href") else ""
             lines.append(f"  #{el['ref']} [{el['kind']}] {lbl}{extra}")
+    if snap.get("more"):
+        lines.append(f"\n{snap['more']} other elements of the page are not listed. Scroll to them, or click them by their text.")
     txt = str(snap.get("text") or "").strip()
     if txt:
-        lines.append("\nVisible page text:\n" + txt)
+        lines.append("\nPage text:\n" + txt)  # all of it, not only what the window shows
+    if snap.get("missing"):
+        lines.append(f"...[truncated, {snap['missing']:,} more characters of this page are not kept]")
     return "\n".join(lines).strip()
 
 
@@ -268,11 +278,15 @@ class LocalPlaywrightController:
 
                 pw_cm = sync_playwright()
                 pw = pw_cm.__enter__()
-                browser = pw.chromium.launch(
-                    headless=True,
-                    args=[self._tag, "--disable-dev-shm-usage", "--no-sandbox", "--block-new-web-contents",  # nobody would see a second window
-                          f"--host-resolver-rules={_resolver_rules()}"],
-                )
+                try:
+                    browser = pw.chromium.launch(
+                        headless=True,
+                        args=[self._tag, "--disable-dev-shm-usage", "--no-sandbox", "--block-new-web-contents",  # nobody would see a second window
+                              f"--host-resolver-rules={_resolver_rules()}"],
+                    )
+                except BaseException:  # it is not installed yet, for example. No second Playwright can begin on this thread before this one has ended
+                    _teardown_all()
+                    raise
             if sid in sessions:
                 ctx, page, _ = sessions[sid]
                 sessions[sid] = (ctx, page, time.monotonic())
@@ -328,7 +342,15 @@ class LocalPlaywrightController:
                 raise PermissionError(f"the page has led to an address that is not public. {reason} Open another one.")
 
         def _inspect(page: Any) -> dict[str, Any]:
-            snap = page.evaluate(_DOM_INSPECT_JS)
+            try:
+                snap = page.evaluate(_DOM_INSPECT_JS)
+            except Exception as exc:
+                if "context was destroyed" not in str(exc):
+                    raise
+                # What she has done has led on just now. It was no failure, and she must not do it again.
+                with contextlib.suppress(Exception):
+                    page.wait_for_load_state("domcontentloaded", timeout=5_000)
+                snap = page.evaluate(_DOM_INSPECT_JS)
             _stay_outside(page)  # afterwards, as a page can go on at any moment
             return {
                 "ok": True,
@@ -450,14 +472,14 @@ class LocalPlaywrightController:
                     elif act == "press":
                         key = str(args.get("key") or "Enter").strip()
                         page.keyboard.press(key)
-                        time.sleep(0.3)
+                        page.wait_for_timeout(300)  # in time.sleep() Playwright would stand still, and the page with it
                         reply_q.put(_inspect(page))
                     elif act == "scroll":
                         direction = str(args.get("direction") or "down").strip().lower()
                         amt = max(100, min(3000, int(args.get("amount") or 650)))
                         delta = amt if direction != "up" else -amt
                         page.mouse.wheel(0, delta)
-                        time.sleep(0.25)
+                        page.wait_for_timeout(250)
                         reply_q.put(_inspect(page))
                     elif act == "back":
                         page.go_back(wait_until="domcontentloaded", timeout=15_000)
@@ -481,7 +503,8 @@ class RemoteBrowserClient:
     """HTTP client talking to an authenticated `anima browser-bridge` over loopback/Tailscale/SSH tunnel."""
 
     def __init__(self, base_url: str, token: str, *, timeout: float = 65.0) -> None:
-        self.base_url = base_url.strip().rstrip("/")
+        base_url = base_url.strip()
+        self.base_url = (base_url if "://" in base_url else f"http://{base_url}").rstrip("/")  # 100.64.0.7:8426, as in a browser
         self.token = token.strip()
         self.timeout = float(timeout)
 

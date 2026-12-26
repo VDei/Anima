@@ -12,6 +12,7 @@ from typing import Any
 
 from anima.channels.telegram import TelegramBridge
 from anima.config import Config
+from anima.core.being import BeingRoom
 from anima.core.world import World
 from anima.providers.base import Reply, ToolCall
 from anima.web.server import create_server
@@ -46,6 +47,26 @@ def test_a_letter_that_the_page_sends_again_arrives_once(tmp_path: Path) -> None
         world.router.complete_with_failover = lambda *args, **kwargs: (Reply(text="Quiet."), "openai:x")  # type: ignore[method-assign]
         world.step_once()
         assert not world.store.query("SELECT 1 FROM kv WHERE key LIKE 'web_sent:%'")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        world.close()
+
+
+def test_a_file_whose_name_is_no_text_does_not_take_her_from_the_page(tmp_path: Path, monkeypatch) -> None:
+    """One file from an old archive in her room on a Linux server, and the page had no name of hers, no letters, and a letter box that was locked."""
+    name = b"\xc7\xe2\xb3\xf2.txt".decode("utf-8", "surrogateescape")  # as Python reads it there. A Mac allows no such file
+    files = BeingRoom.list_files
+    monkeypatch.setattr(BeingRoom, "list_files", lambda room: [*files(room), {"path": name, "size": 5, "modified": 1.0}])
+    world = World(Config(home=tmp_path, default_model="openai:x"))
+    world.ensure_initialized(primary_name="Міка")
+    srv = create_server(world, host="127.0.0.1", port=0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        status, headers, raw = _req(f"http://127.0.0.1:{srv.server_address[1]}/api/beings/primary")
+        shown = json.loads(raw)
+        assert status == 200 and int(headers["Content-Length"]) == len(raw)
+        assert shown["being"]["name"] == "Міка" and [file["path"] for file in shown["room_files"]] == ["????.txt"]
     finally:
         srv.shutdown()
         srv.server_close()

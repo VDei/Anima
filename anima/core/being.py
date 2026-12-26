@@ -271,17 +271,23 @@ class BeingRoom:
         if target.suffix.lower() in (".pdf", ".docx", ".odt"):
             from ..tools.documents import extract_document_text, wrap_untrusted_document
 
-            res = extract_document_text(target)
+            # What is long is stored outside of the prompt. With more, a search there would take longer than half a second.
+            res = extract_document_text(target, max_chars=500_000)
             if res.get("ok") and res.get("text"):
                 meta = f" ({res['pages']} pages)" if res.get("pages") else ""
-                trunc = "\n\n...[truncated]" if res.get("truncated") else ""
+                trunc = ""
+                if res.get("truncated"):
+                    of_all = f" of {res['chars']:,}" if res.get("chars") else ""
+                    pages = re.findall(r"^--- Page (\d+) ---$", res["text"], re.MULTILINE)
+                    end = f", up to page {pages[-1]} of {res['pages']}. Later ones can be seen with action='view_page'" if pages else ""
+                    trunc = f"\n\n...[truncated, only the first {len(res['text']):,}{of_all} characters are kept{end}]"
                 header = f"[Extracted {res['kind'].upper()} text from '{rel_path}'{meta} via {res['extractor']}]"
                 return f"{header}\n\n{wrap_untrusted_document(target.name, res['text'] + trunc)}"
             return f"Could not extract text from '{rel_path}': {res.get('note') or 'no readable text found.'}"
         from ..tools.documents import MAX_DOC_BYTES, wrap_untrusted_document
         from ..tools.web import guess_charset, page_text
 
-        inbox = target.relative_to(self.root).parts[0] == "inbox"
+        inbox = target.relative_to(self.root).parts[0].casefold() == "inbox"  # on a Mac `Inbox/` is the same folder
         size = target.stat().st_size
         if size > self.MAX_FILE_BYTES:
             if size > MAX_DOC_BYTES:

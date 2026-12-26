@@ -63,6 +63,11 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
         protocol_version = "HTTP/1.1"
         timeout = 60  # a phone that has gone out of reach never closes its connections, and each of them takes one of the files that the home may open
 
+        def setup(self) -> None:
+            super().setup()
+            send = self.wfile.write  # its time limit holds for all that it gets at once, and a file needs longer than that on a slow line
+            self.wfile.write = lambda data: sum(send(data[at:at + 65_536]) for at in range(0, len(data), 65_536))
+
         def log_message(self, format: str, *args: Any) -> None:
             return
 
@@ -81,7 +86,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
             self.end_headers()
 
         def _send_json(self, data: Any, status: int = 200) -> None:
-            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8", errors="replace")  # Linux allows any bytes in the name of a file
             self._send_headers(status, "application/json; charset=utf-8", len(body))
             self.wfile.write(body)
 
@@ -444,6 +449,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")  # else nginx keeps the news until 4 KB have come together
                 self.send_header("Connection", "keep-alive")
                 self.end_headers()
                 q = world.subscribe()

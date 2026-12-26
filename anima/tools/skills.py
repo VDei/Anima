@@ -311,9 +311,7 @@ class SkillManager:
         text must share two, and so must one in a language whose fillers we do not know, where short words do not count.
         """
         text = str(query_text or "").lower()
-        words = question_words(text)
-        if not words:
-            return []
+        words = question_words(text)  # none in "C++", which can be a trigger all the same
         telling = [word for word in words if word not in FILLERS]
         said = {stem for word in telling for stem in word_stems(word)}
         known_language = len(words) < 4 or len(telling) < len(words) * 0.8

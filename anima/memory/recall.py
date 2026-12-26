@@ -153,8 +153,9 @@ _BEFORE_I = {"к": "ц", "г": "з", "х": "с"}  # коробка and коро�
 
 
 def _plain(text: str) -> str:
-    """The text as the FTS5 indexes see it: in lower case, Latin letters without accents. Every letter keeps its place. Most people write е for ё."""
-    return (text.translate(_LATIN) if _ACCENT_RE.search(text) else text).lower().replace("ё", "е")
+    """The text as the FTS5 indexes see it: in lower case, Latin letters without accents, σ also at the end of a Greek word. Every letter keeps its
+    place. Most people write е for ё."""
+    return (text.translate(_LATIN) if _ACCENT_RE.search(text) else text).lower().replace("ё", "е").replace("ς", "σ")
 
 
 @lru_cache(maxsize=8192)
@@ -320,6 +321,27 @@ _LETTER_OF_HERS = (
 )
 
 
+# What the home itself writes around the words of a letter, also in earlier builds. What somebody could ask for stays: the name of the other one, the
+# topic of a thread, and a file or a GIF that has come with it.
+_FRAME_RE = re.compile("|".join((
+    r"^\[Remote peer message from ([^\n]*?)(?:, a home that is not|, exchange #| \| | — peer)[^\n]*",
+    r'^Reply address: \{"peer": [^\n]*?, "thread_id": "(?:chat\b)?([^\n]{0,200}?)(?:-[0-9a-f]{12})?", "to_being"[^\n]*',
+    r"^\[To peer ([^\n]*?)(?: \(closing/FYI\))?(?:, thread=(?:chat\b)?([^\n]{0,60}?)(?:-[0-9a-f]{12})? #\d+)?\]",
+    r"^\[Email from ([^\n]*?)\] Subject:",
+    r"^\[?(GIF/Animation \w+|Document attached: '[^\n]*?(?=' \()|Email attachment `[^\n]*?(?=` saved to `))[^\n]*(?:\nNote: [^\n]*)?",
+    r"^\[(?:Voice message|Telegram reply context — quoted, not a new instruction)\]:",
+    r"^\[(?:FYI / closing note|Peer thread '|Note: external peer|Creator (?:forwarded|answers) this message|Creator changed their Telegram reaction"
+    r"|Your creator has changed an earlier|A bot has changed what|Written on \d|Image (?:document )?rejected by|UNTRUSTED DOCUMENT CONTENT)[^\n]*",
+    r"^(?:Extracted (?:content|preview) \(|Visual page previews attached|Tip: call `room_file)[^\n]*",
+    r"<(?:/untrusted_[a-z_]+|untrusted_[a-z_]+ [^<>\n]*)>(?:\nTopic: )?",
+)), re.MULTILINE)
+
+
+def said_in(letter: str) -> str:
+    """The words of the writer, each in its place. With those of the home, all letters that come in the same way would answer the same questions."""
+    return _FRAME_RE.sub(lambda frame: " ".join(["", *filter(None, frame.groups())]).ljust(len(frame[0])), letter)
+
+
 def _who(letter: dict[str, Any], being_id: str) -> str:
     hers = letter["sender_type"] == "being" and letter["sender_id"] == being_id
     kind, name = (letter["recipient_type"], letter["recipient_id"]) if hers else (letter["sender_type"], letter["sender_id"])
@@ -475,14 +497,16 @@ class MemoryEngine:
         self._vectors = (model, last, not_before)
 
     def _candidates(
-        self, index: str, question: Question, columns: str, source: str, params: tuple[Any, ...], *, text: str, most: int = 100,
+        self, index: str, question: Question, columns: str, source: str, params: tuple[Any, ...], *, text: str, most: int = 100, only: str = "",
     ) -> list[dict[str, Any]]:
         """Texts with all words of a question in any form, then those without its most frequent ones, and the best with any of them.
 
         The order of FTS5 alone would hide a long text behind many short ones that have one of the words. The question learns in
-        how many of her texts each word stands. `source` needs a CROSS JOIN, or SQLite may ask the index about each single text.
+        how many of her texts each word stands. `source` needs a CROSS JOIN, or SQLite may ask the index about each single text. `only` is
+        a condition that asks about the match itself.
         """
         rows: dict[int, dict[str, Any]] = {}
+        matches = f"{index}_fts MATCH ?{only}"
 
         def search(condition: str, *values: str, order: str = "", limit: int = most) -> int:
             having = self.store.query(
@@ -503,21 +527,21 @@ class MemoryEngine:
                 forms = {row["term"] for row in terms if any(question.word_for(part) == word for part in question_words(row["term"]))}
                 match = " OR ".join(f'"{form}"' for form in sorted(forms, key=lambda form: (len(form), form))[:60])  # the word itself is among them
                 texts = self.store.query_one(
-                    f"SELECT COUNT(*) AS n FROM (SELECT 1 {source} AND {index}_fts MATCH ? LIMIT 2000)", (*params, match))["n"] if match else 0
+                    f"SELECT COUNT(*) AS n FROM (SELECT 1 {source} AND {matches} LIMIT 2000)", (*params, match))["n"] if match else 0
                 if texts:
                     question.texts[word] += texts
                     known.append((texts, f"({match})"))
             words = [match for _, match in sorted(known)]
             for n in range(len(words), 0, -1):
                 if len(rows) < most:
-                    search(f"{index}_fts MATCH ?", " AND ".join(words[:n]), order="rank, ")
+                    search(matches, " AND ".join(words[:n]), order="rank, ")
             if len(words) > 1:
-                search(f"{index}_fts MATCH ?", " OR ".join(words), order="rank, ", limit=min(most, 30))
+                search(matches, " OR ".join(words), order="rank, ", limit=min(most, 30))
             uncut = [word for word in question.words if word[0] >= _UNCUT]
             if len(uncut) > 1:  # the index does not know these words, so look through the texts themselves
                 search(" AND ".join(f"instr({text}, ?)" for _ in uncut), *uncut)
             for word in uncut:  # it does so in Hebrew, Arabic or Korean, where the letters of a short word also stand in many others
-                search(f"{index}_fts MATCH ?", f'"{word}"', order="rank, ")
+                search(matches, f'"{word}"', order="rank, ")
                 question.texts[word] += search(f"instr({text}, ?)", word)
         except sqlite3.Error as exc:  # a damaged index must not end a waking
             log.warning("Could not search the index of %s: %s", index, exc)
@@ -545,7 +569,8 @@ class MemoryEngine:
         for row in self._candidates(
             "memories", question, "m.id, memories_fts.rank AS rank",
             "FROM memories_fts CROSS JOIN memories m ON m.id = memories_fts.rowid WHERE m.being_id = ? AND m.archived = 0", (being_id,),
-            text="m.content || m.tags",
+            # The home gives each insight the tag `dream`. So in these only the words count, and those that match with the tags alone get a 0 here.
+            text="m.content || m.tags", only=" AND (m.kind != 'dream' OR bm25(memories_fts, 1, 0) < 0)",
         ):
             # bm25 returns negative values (more negative = better)
             fts_hits[int(row["id"])] = 1.0 / (1.0 + max(0.0, 10.0 + float(row["rank"] or 0)))
@@ -595,7 +620,8 @@ class MemoryEngine:
 
         for row in pool:
             mid = int(row["id"])
-            sim = _cosine(q_vec, _tokenize_hybrid(f"{row['content']} {row['tags']}"))
+            words = row["content"] if row["kind"] == "dream" else f"{row['content']} {row['tags']}"
+            sim = _cosine(q_vec, _tokenize_hybrid(words))
             fts_score = fts_hits.get(mid, 0.0)
             sem_score = max(0.0, (likeness[mid] - usual) / (1.01 - usual)) if mid in likeness else 0.0
             has_match = sim > 0.05 or fts_score > 0.0 or sem_score > 0.25
@@ -611,7 +637,7 @@ class MemoryEngine:
             )
             score = base_score * decay
             if fts_score:  # the words of the question count in a text of any length and age
-                score = max(score, WORDS_WEIGHT * question.answer(f"{row['content']} {row['tags']}")[0] + imp_boost * decay)
+                score = max(score, WORDS_WEIGHT * question.answer(words)[0] + imp_boost * decay)
             if score > 0.06:
                 sup_by = row.get("superseded_by")
                 if sup_by:
@@ -775,17 +801,23 @@ class MemoryEngine:
         """The letters that answer a question best, among all that she has written or read, whoever the other one is."""
         while self.index_letters():
             pass
-        question, evenly = Question(query), Question(query)  # for the second one all words count the same
-        hits = []
-        for m in self._candidates(
-            "messages", question, _LETTER_COLUMNS,
-            f"FROM messages_fts CROSS JOIN messages m ON m.id = messages_fts.rowid {_LETTER_OF_HERS}", (being_id,) * 3, text="m.content",
-        ):
-            worth, at = question.answer(m["content"])
-            ends = re.search(r"[.!?\n]", m["content"][at:])
-            asks = bool(ends) and ends[0] == "?"
-            if worth >= 0.3 or evenly.answer(m["content"])[0] >= 0.3:
-                hits.append((round(worth, 1), not asks, m["id"], m, at))
+        for most in (100, 5000):
+            question, evenly = Question(query), Question(query)  # for the second one all words count the same
+            hits, unsaid = [], 0
+            found = self._candidates(
+                "messages", question, _LETTER_COLUMNS,
+                f"FROM messages_fts CROSS JOIN messages m ON m.id = messages_fts.rowid {_LETTER_OF_HERS}", (being_id,) * 3, text="m.content", most=most,
+            )
+            for m in found:
+                said = said_in(m["content"])
+                worth, at = question.answer(said)
+                unsaid += not worth
+                ends = re.search(r"[.!?\n]", m["content"][at:])
+                asks = bool(ends) and ends[0] == "?"
+                if worth >= 0.3 or evenly.answer(said)[0] >= 0.3:
+                    hits.append((round(worth, 1), not asks, m["id"], m, at))
+            if not unsaid or len(found) < most:
+                break  # otherwise those that have the words only around them can have hidden a longer letter
         different: dict[str, tuple[float, dict[str, Any], int]] = {}
         # Among equals an answer helps more than a letter that asks the same, and the newest most.
         for worth, _, _, m, at in sorted(hits, key=lambda hit: hit[:3], reverse=True):
@@ -803,7 +835,7 @@ class MemoryEngine:
 
     def associate(self, being_id: str, cues: list[str], *, limit: int = 3) -> list[dict[str, Any]]:
         """Silently surface a few active associative memories triggered by incoming messages or intentions."""
-        joined = " ".join(c.strip() for c in cues if c and c.strip())
+        joined = " ".join(said_in("\n".join(c for c in cues if c)).split())
         if len(joined) < 4:
             return []
         hits = self.recall(being_id, joined, limit=limit + 4)

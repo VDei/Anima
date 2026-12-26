@@ -443,7 +443,8 @@ class World:
                             f"Models for {being['name']}:\n"
                             f"- Primary (chat): `{being['model']}`\n"
                             f"- Background & Dream: `{being.get('background_model') or '(same as primary)'}`\n"
-                            f"- Automatic failover: `{being.get('fallback_model') or '(none)'}`\n"
+                            f"- Automatic failover: `{being.get('fallback_model') or '(none)'}`"
+                            + ", so the background model steps in" * bool(being.get("background_model") and not being.get("fallback_model")) + "\n"
                             f"Local models detected: {names}\n"
                             "Usage: `/model provider:model[@low|medium|high|xhigh]` | `/model bg provider:model|off` | `/model fallback provider:model|off`"
                         ),
@@ -597,8 +598,9 @@ class World:
                     check_command()
                     state = self.computer.status()
                     asked = state["pending"]
-                    # He has named her, or writes this in the letters of a companion who is asking. So he does not mean the one who has asked first.
-                    named = bid if addressed or bid != "primary" and not claim_telegram_command and self.computer.asks(bid) else ""
+                    # He has named her, or writes this in the letters of a companion, and she is asking or nobody is. So he means her, and not the one
+                    # who has asked first, or all of them.
+                    named = bid if addressed or bid != "primary" and not claim_telegram_command and (self.computer.asks(bid) or not asked) else ""
                     if claim_telegram_command and cmd != "/revoke_computer" and not named:
                         # There he answers the request that was announced last. It may have been decided on the page since.
                         announced = str(self.store.kv_get("telegram_last_cu_req") or "").partition("|")[0]
@@ -1573,7 +1575,8 @@ class World:
                     "(SELECT 1 FROM episodes e WHERE e.being_id = beings.id AND e.ended_at > ?))", (utc_now(), utc_now()),
                 ):
                     state = json.loads(row["state"])
-                    state.update(alarm=earlier(state["alarm"]) if state.get("alarm") else "")
+                    state.update(alarm=earlier(state["alarm"]) if state.get("alarm") else "",
+                                 plan_until={plan: earlier(hour) for plan, hour in (state.get("plan_until") or {}).items()})
                     c.execute("UPDATE beings SET next_wake_at = ?, state = ? WHERE id = ?",
                               (earlier(row["next_wake_at"]), json.dumps(state, ensure_ascii=False), row["id"]))
                     if retry := self.store.kv_get(f"signal_retry:{row['id']}"):

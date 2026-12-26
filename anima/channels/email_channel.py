@@ -33,7 +33,8 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
-from ..core.charter import written_earlier
+from ..core.charter import _wake_time, written_earlier
+from ..core.habits import cut_short
 from ..store import utc_now
 from ..tools.connectors import classify_email_triage, wrap_untrusted_external
 from ..tools.documents import (
@@ -63,6 +64,7 @@ MAX_HEADER = 4000  # characters that are looked at
 BATCH = 15
 FOLDER_BATCH = 300  # files are read in a moment, and the newest stand at the end of the queue
 MAX_RECEIPT_TEXT = 1_000_000  # characters
+MAX_FILES = 24  # of a letter, with those of the letters that are attached to it
 ATTEMPTS = 5  # at a letter that cannot be read, before the later ones are read without it
 OLD_NEWS = timedelta(days=14)  # how far back the first look into a mailbox goes
 _FAILED_CHECK_RE = re.compile(r"\bdmarc\s*=\s*fail\b", re.IGNORECASE)
@@ -281,9 +283,12 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
     oversized: list[str] = []  # the files that are left out. The first eight are named
     excess: list[str] = []
 
+    nothing = "", False, "", "", ""
+
     # MIME walks descend into attached letters. Keep each forwarded message
     # intact, without treating its text or files as part of the cover letter.
-    def read_part(part) -> tuple[str, bool, str, str]:
+    def read_part(part) -> tuple[str, bool, str, str, str]:
+        """Its text, whether that is plain, its text for the receipts of SMTP, the text as it is shown, and that with the addresses of its links."""
         disp = str(part.get_content_disposition() or "").lower()
         ctype = str(part.get_content_type() or "application/octet-stream").lower()
         fname = part.get_filename()
@@ -325,15 +330,18 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
                 parts = [read_part(child) for child in part.get_payload()]
                 bodies = [entry for entry in parts if entry[0].strip()]
                 if ctype == "multipart/alternative":
-                    return next((entry for entry in bodies if entry[1]), bodies[0] if bodies else ("", False, "", ""))
+                    best = next((entry for entry in bodies if entry[1]), bodies[0] if bodies else nothing)
+                    if best[1] and "html" in best[3].lower() and len(re.sub(r"https?://\S+", "", best[3])) < 300:  # it only says that the letter is in the other part
+                        best = (*best[:3], *next((entry[3:] for entry in bodies if not entry[1]), best[3:]))
+                    return best
                 # Historical receipts used LF *between* parts even in
                 # SMTP messages whose individual parts used CRLF.
                 return ("\n".join(entry[0] for entry in bodies), any(entry[1] for entry in bodies),
-                        "\n".join(entry[2] for entry in bodies), "\n".join(entry[3] for entry in bodies))
+                        *("\n".join(entry[n] for entry in bodies) for n in (2, 3, 4)))
         else:
             payload = part.get_payload(decode=True)
             if payload is None:
-                return "", False, "", ""
+                return nothing
         if attached:
             # Logos and icons inside the text must not take the place of the files, so eight of each arrive.
             inside = ctype.startswith("image/") and disp != "attachment" and any(key.lower() == "content-id" for key, _ in part.raw_items())
@@ -355,21 +363,21 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
                                        str(part.get("Content-Transfer-Encoding") or "7bit").strip().lower()
                                        in ("7bit", "8bit", "quoted-printable")),
                 })
-            return "", False, "", ""
+            return nothing
         charset = part.get_content_charset()
         if ctype not in ("text/plain", "text/html"):
-            return "", False, "", ""
+            return nothing
         # Receipts keep the text as earlier builds saw it, so that no letter comes a second time.
         text = decode_text(payload, charset)
-        shown = page_text(payload, charset or (None if ctype == "text/html" else guess_charset(payload)))
+        shown = linked = page_text(payload, charset or (None if ctype == "text/html" else guess_charset(payload)))
         if ctype == "text/html":
             text = re.sub(r"[ \t]{2,}", " ", unescape(strip_tags(text)))
-            shown = visible_text(shown) or text
+            shown, linked = visible_text(shown) or text, visible_text(shown, links=True) or text
         encoding = str(part.get("Content-Transfer-Encoding") or "").strip().lower()
         smtp_text = text if encoding == "base64" else text.replace("\r\n", "\n").replace("\n", "\r\n")
-        return text, ctype == "text/plain", smtp_text, shown
+        return text, ctype == "text/plain", smtp_text, shown, linked
 
-    body, _, smtp_body, shown = read_part(msg)
+    body, _, smtp_body, shown, linked = read_part(msg)
     if len(body) > MAX_RECEIPT_TEXT:  # they serve only the receipts, and there can be hundreds of these, each made from the whole text
         body = smtp_body = hashlib.sha256(body.strip().replace("\r\n", "\n").encode("utf-8", "replace")).hexdigest()
 
@@ -399,6 +407,7 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
         "date_raw": date_raw[:100],
         "body": body.strip(),
         "shown": shown.strip(),
+        "linked": linked.strip(),  # for her eyes. The triage looks at the beginning only, and would take the words of an address for those of the letter
         "smtp_body": smtp_body.strip(),
         "attachments": raw_attachments,
         "omissions": omissions,
@@ -747,7 +756,7 @@ class EmailChannel:
                 warn("Inbox unavailable. IMAP search failed.")
                 return [], None
 
-            uids_raw = data[0].split()
+            uids_raw = b" ".join(filter(None, data)).split()  # a server can answer in several lines
             parsed_uids: list[int] = []
             for u in uids_raw:
                 try:
@@ -847,11 +856,14 @@ class EmailChannel:
             if warnings is not None:
                 warnings.extend(parsed["omissions"])
             triage = classify_email_triage(parsed["subject"], parsed["from_raw"], parsed["shown"])
+            date = parsed["date_raw"]
+            with contextlib.suppress(TypeError, ValueError, OverflowError):  # what cannot be read is shown as it stands
+                date = _wake_time(email.utils.parsedate_to_datetime(date).isoformat(), cfg.get_timezone())
             out.append({
                 "message_id": parsed["message_id"],
                 "subject": parsed["subject"],
                 "from": parsed["from_raw"],
-                "date": parsed["date_raw"],
+                "date": date,
                 "snippet": parsed["shown"][:350],
                 "attachment_names": [a["filename"] for a in parsed["attachments"]],
                 "triage": triage,
@@ -859,9 +871,9 @@ class EmailChannel:
         return out
 
     def _creator_body(
-        self, recipient: str, uid_hash: str, body: str, files: list[dict[str, Any]], pending: dict[Path, bytes],
+        self, recipient: str, uid_hash: str, shown: str, body: str, files: list[dict[str, Any]], pending: dict[Path, bytes],
     ) -> str:
-        """Show both ends of a long letter and keep a readable copy in the recipient's room."""
+        """Show both ends of a long letter and keep a readable copy in the recipient's room. The addresses in `body` must not push out the words."""
         if len(body) <= 8000:
             return body
         inbox = self.world.config.rooms_dir / recipient / "inbox"
@@ -875,8 +887,10 @@ class EmailChannel:
             paths.append(f"inbox/{dest.name}")
             files.append({"kind": "document", "mime_type": "text/plain", "path": str(dest),
                           "room_path": paths[-1], "filename": dest.name, "size_bytes": len(data)})
+        if len(shown) <= 8000:
+            return f"[Without the addresses of its links. They stand in the full email, which you can read with room_file: {', '.join(paths)}]\n{shown}"
         return (f"[Preview only. Read the full email before acting with room_file: {', '.join(paths)}]\n"
-                + body[:6000] + "\n[... middle omitted ...]\n" + body[-2000:])
+                + shown[:6000] + "\n[... middle omitted ...]\n" + shown[-2000:])
 
     def _ingest_attachments(
         self,
@@ -890,7 +904,8 @@ class EmailChannel:
         media_dir = self.world.config.home / "media"
         inbox_dir = self.world.config.rooms_dir / being_id / "inbox"
 
-        for idx, att in enumerate(raw_attachments):
+        waiting = list(raw_attachments)
+        for idx, att in enumerate(waiting):  # it grows by the files of the letters among them
             fname = sanitize_filename(att["filename"])
             mime = str(att["mime_type"] or "application/octet-stream").lower()
             raw_bytes: bytes = att["bytes"]
@@ -931,7 +946,21 @@ class EmailChannel:
                 "filename": fname,
                 "size_bytes": len(raw_bytes),
             })
-            if extracted.get("ok") and extracted.get("text"):
+            letter = _parse_entry(raw_bytes) if mime in ("message/rfc822", "message/global") or low_name.endswith(".eml") else None
+            if letter:  # its source is of no use to her: every text that is not English is coded, and so are its files
+                head = [f"From: {letter['from_raw']}", f"Date: {letter['date_raw']}", f"Subject: {letter['subject']}", *letter["omissions"]]
+                left_out = []
+                for file in letter["attachments"]:
+                    if sum(one["inside"] == file["inside"] for one in waiting) < MAX_FILES:  # logos do not take the places of files here either
+                        waiting.append(file)
+                    else:
+                        left_out.append(file["filename"])
+                if left_out:
+                    head.append(f"{len(left_out)} attachment(s) exceeded the limit of {MAX_FILES} files in all: {', '.join(left_out)}.")
+                shown, linked = ("\n".join([*head, "", letter[text]]) for text in ("shown", "linked"))
+                body = self._creator_body(being_id, f"{uid_hash}_{idx}", shown, linked, saved_atts, pending)
+                doc_notes.append(f"Email attachment `{fname}` saved to `inbox/{doc_path.name}`:\n{wrap_untrusted_document(fname, body)}")
+            elif extracted.get("ok") and extracted.get("text"):
                 suffix = "\n[Preview truncated. Read the saved file for more.]" if (
                     len(extracted["text"]) > 6000 or extracted.get("truncated")
                 ) else ""
@@ -1157,7 +1186,7 @@ class EmailChannel:
                 recipient = "primary"
                 pending: dict[Path, bytes] = {}
                 saved_atts, doc_notes = self._ingest_attachments(recipient, uid_hash, parsed["attachments"], pending)
-                body = self._creator_body(recipient, uid_hash, parsed["shown"], saved_atts, pending)
+                body = self._creator_body(recipient, uid_hash, parsed["shown"], parsed["linked"], saved_atts, pending)
                 if not still_current() or not cfg.email_channel_enabled or not self.is_creator_address(sender_addr):
                     raise RuntimeError("Mailbox settings changed during attachment processing. Retry on next poll.")
                 # A forwarded letter has a stranger's subject. On one line it cannot imitate another letter.
@@ -1232,7 +1261,7 @@ class EmailChannel:
                             raw_bits.append(f"Amounts: {', '.join(triage['amounts'])}")
                         raw_bits.append(f"Triage: {triage['reason']}")
                         if parsed["shown"]:
-                            raw_bits.append(parsed["shown"][:280])
+                            raw_bits.append(cut_short(parsed["shown"], 280))
                         wrapped_summary = wrap_untrusted_external(
                             f"email_triage:{sender_addr or 'unknown'}",
                             "\n".join(raw_bits),

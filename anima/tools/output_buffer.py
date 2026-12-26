@@ -45,12 +45,19 @@ def _safe_fts_query(raw: str) -> str:
     return " OR ".join(f'"{t}"' for t in tokens[:8])
 
 
+_AROUND_WORDS = "\"'`*.,;:!?()[]{}<>\u00ab\u00bb\u201c\u201d\u201e\u2018\u2019\u201a\u2026"  # she writes "deposit", (deposit) or deposit?
+
+
 def _places(content: str, query: str, limit: int) -> list[tuple[str, int, int]]:
     """The places of an answer that hold words of a query, those with most of them first, each with its beginning and end.
 
     One line can be the whole answer, as in minified JSON, so a long one is shown only around the match.
     """
-    terms = list(dict.fromkeys(t.lower() for t in re.findall(r"\S+", query) if len(t) >= 2))[:12] or [query.lower()]
+    asked = query.lower().strip(_AROUND_WORDS) or query.lower()
+    bare = [word.strip(_AROUND_WORDS) or word for word in asked.split()]
+    terms = [word for word in bare if len(word) >= 2] or [" ".join(bare)]
+    # As she has written them they count, too, so that `.env` comes before `environment`.
+    terms = list(dict.fromkeys(terms + [word for word in query.lower().split() if len(word) >= 2]))[:12]
     pattern = re.compile("|".join(map(re.escape, terms)), re.IGNORECASE)
     found, lines, starts, start = [], [], [], 0
     for n, raw in enumerate(content.splitlines(keepends=True)):
@@ -60,7 +67,7 @@ def _places(content: str, query: str, limit: int) -> list[tuple[str, int, int]]:
                 at = max(0, match.start() - 250) if len(line) > 600 else 0
                 end = at + 600
                 part = line[at:end].lower()
-                found.append((sum(t in part for t in terms) + (query.lower() in part), n, at, start + at))
+                found.append((sum(t in part for t in terms) + (asked in part), n, at, start + at))
         lines.append(line)
         starts.append(start)
         start += len(raw)
@@ -145,7 +152,7 @@ class OutputBuffer:
         )
 
     def prune_web_outputs(self, *, ttl_days: int = 14, now_dt: datetime | None = None) -> dict[str, int]:
-        """Delete aged offloaded web_search/read_page rows whose episodes are done & consolidated, and copies of her own notes and files.
+        """Delete aged offloaded web_search/read_page/browser rows whose episodes are done & consolidated, and copies of her own notes and files.
 
         Protects running, failed, unconsolidated, and orphaned-episode outputs.
         Relies on `tool_outputs_ad` AFTER DELETE trigger to keep `tool_outputs_fts` synchronized.
@@ -167,7 +174,7 @@ class OutputBuffer:
             stats = c.execute(
                 "SELECT COUNT(*) AS cnt, COALESCE(SUM(o.char_count), 0) AS bytes "
                 "FROM tool_outputs o LEFT JOIN episodes e ON e.id = o.episode_id "
-                "WHERE o.tool_name IN ('web_search', 'read_page', 'read_note', 'list_notes', 'room_file') AND o.created_at < ? "
+                "WHERE o.tool_name IN ('web_search', 'read_page', 'browser', 'read_note', 'list_notes', 'room_file') AND o.created_at < ? "
                 "AND (o.episode_id IS NULL OR (e.status = 'done' AND e.consolidated = 1))",
                 (cutoff,),
             ).fetchone()
@@ -177,7 +184,7 @@ class OutputBuffer:
                 c.execute(
                     "DELETE FROM tool_outputs WHERE id IN ("
                     "  SELECT o.id FROM tool_outputs o LEFT JOIN episodes e ON e.id = o.episode_id "
-                    "  WHERE o.tool_name IN ('web_search', 'read_page', 'read_note', 'list_notes', 'room_file') AND o.created_at < ? "
+                    "  WHERE o.tool_name IN ('web_search', 'read_page', 'browser', 'read_note', 'list_notes', 'room_file') AND o.created_at < ? "
                     "  AND (o.episode_id IS NULL OR (e.status = 'done' AND e.consolidated = 1))"
                     ")",
                     (cutoff,),
@@ -227,7 +234,8 @@ class OutputBuffer:
             text = str(row["content"])
             hits = _places(text, q, max(1, min(12, int(limit or 5))))
             if not hits:
-                return f"No matches for '{q}' in output #{output_id}."
+                cut = " Only its beginning is kept here, so it may stand in the rest." if "...[truncated" in text[-300:] else ""
+                return f"No matches for '{q}' in output #{output_id}.{cut}"
             safe_label = redact_all_secrets(str(row["label"]), secret)
             joined = "\n---\n".join(hit for hit, _, _ in hits)
             framed = _framed(dict(row, marked=0), safe_label, joined, secret)

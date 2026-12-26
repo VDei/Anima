@@ -3,14 +3,20 @@
 import io
 import json
 import re
+import shutil
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
 import urllib.error
 from contextlib import closing
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
+from urllib.parse import unquote
 
 import pytest
 
@@ -356,6 +362,22 @@ def test_a_file_that_cannot_be_uploaded_does_not_hold_up_later_answers(home, tel
     assert telegram.sent == ["Here is the film", "(film.txt)", "Your train leaves at nine"]
 
 
+def test_he_hears_of_a_file_that_she_has_moved_before_it_could_go_out(home, telegram):
+    """She wrote "Here is the report", tidied her room while Telegram was out of reach, and he got the letter without the file and without a word."""
+    connect(home)
+    room = home.config.rooms_dir / "primary"
+    room.mkdir(parents=True, exist_ok=True)
+    (room / "report.md").write_text("The flat costs 700 euros.")
+    write(home, "Here is the report", file_path="report.md")
+    telegram.answers["sendMessage"] = OSError("no network")
+    assert telegram.deliver_pending() == 0
+    (room / "report.md").rename(room / "old report.md")
+    telegram.answers.clear()
+    assert telegram.deliver_pending() == 1 and telegram.deliver_pending() == 0
+    text, notice = telegram.sent
+    assert text == "Here is the report" and "'report.md' could not be sent" in notice and "moved" in notice
+
+
 def test_a_long_answer_goes_on_where_it_was_interrupted(home, telegram):
     connect(home)
     text = "a" * 4000 + "b" * 4000 + "c" * 10
@@ -450,10 +472,14 @@ def test_she_is_told_whether_he_hears_her(home, telegram, monkeypatch, keys, mod
     assert (" as a voice note" in said) == telegram.send_voice.called and (" as text (" in said) != telegram.send_voice.called
 
 
-@pytest.mark.parametrize("text, written", [("Here is the form: https://city.example.org/permit. Send it before Friday.", True),
-                                           ("Type this:\n```\nssh me@example.org\n```", True), ("Good night, see you at 9", False)])
+@pytest.mark.parametrize("text, written", [
+    ("Here is the form: https://city.example.org/permit. Send it before Friday.", True), ("Type this:\n```\nssh me@example.org\n```", True),
+    ("Type `ssh -p 2222 anna_k@10.0.0.4` in the terminal.", True), ("The form is at www.city.example.org/forms/permit_2027.", True),
+    ("[Here](city.example.org/forms) is the form.", True), ("Olena has a new address: olena.koval@example.org.", True), ("The code of the door is #45*78.", True),
+    ("Good night, see you at 9", False), ("The room is 3*4 m. *Really* nice, and the train leaves at **9:40**!", False),
+])
 def test_what_a_voice_note_cannot_say_comes_as_text_too(home, telegram, monkeypatch, text, written):
-    """He asked for the link in a voice message, and all that he got was "Here is the form:"."""
+    """He asked for the link in a voice message, and all that he got was "Here is the form:". Of a command he only heard how it sounds."""
     connect(home)
     monkeypatch.setattr(Config, "get_google_tts_keys", lambda self: ["key"])
     monkeypatch.setattr(home.tts, "synthesize", lambda *a, **k: {"audio_parts": [b"1"]})
@@ -490,6 +516,51 @@ def test_a_speech_service_that_fails_is_not_called_missing(home, telegram, monke
     monkeypatch.setattr(telegram, "_paired_download", lambda *a, **k: b"OggS")
     arrive(telegram, {"voice": {"file_id": "v"}})
     assert reason in letters(home)[0][1] and open_.called
+
+
+@pytest.mark.parametrize("engine", ["mlx_whisper", "faster_whisper", "the command whisper"])
+@pytest.mark.parametrize("fate, reason", [("fails", "unavailable (local_error)"), ("hears nothing", "could not be transcribed (empty_transcript)"),
+                                          ("skips it", "unavailable (local_error)"), ("takes too long", "unavailable (local_error)")])
+def test_a_speech_program_of_his_own_that_fails_is_not_called_missing(home, telegram, monkeypatch, engine, fate, reason):
+    """He sent a silent recording from his pocket, and she asked him to set up the speech recognition, which he had done."""
+    def listen(*args, **kwargs):
+        if fate != "hears nothing":
+            raise RuntimeError("the model cannot be loaded")
+        return ([], None) if engine == "faster_whisper" else {"text": " "}
+
+    def run(command, **kwargs):  # it ends with 0 also if it has skipped a recording that it cannot read
+        if fate == "takes too long":
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        if fate == "hears nothing":
+            (Path(command[command.index("--output_dir") + 1]) / "voice.txt").write_text("\n")
+        return subprocess.CompletedProcess(command, int(fate == "fails"), "", "")
+
+    connect(home)
+    for name, module in (("mlx_whisper", {"transcribe": listen}), ("faster_whisper", {"WhisperModel": lambda *a, **k: SimpleNamespace(transcribe=listen)})):
+        monkeypatch.setitem(sys.modules, name, SimpleNamespace(**module) if name == engine else None)
+    monkeypatch.setattr(telegram_module.shutil, "which", lambda name: name if name == "ffmpeg" or f"the command {name}" == engine else None)
+    monkeypatch.setattr(telegram_module.subprocess, "run", run)
+    monkeypatch.setattr(telegram, "_paired_download", lambda *a, **k: b"OggS")
+    arrive(telegram, {"voice": {"file_id": "v"}})
+    assert reason in letters(home)[0][1]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="links need special rights there")
+def test_a_voice_message_is_heard_after_the_python_environment_was_made_anew(home, telegram, monkeypatch, tmp_path):
+    """The home had made a link to the ffmpeg of the old one. It led nowhere, stood in the way of a new one, and no voice message was understood any more."""
+    connect(home)
+    monkeypatch.setitem(sys.modules, "mlx_whisper", SimpleNamespace(transcribe=lambda path, path_or_hf_repo: {"text": "Buy some bread"} if shutil.which("ffmpeg") else 1 / 0))
+    monkeypatch.setattr(telegram, "_paired_download", lambda *a, **k: b"OggS")
+    for n, version in enumerate(("v7.1", "v9.0")):
+        monkeypatch.setenv("PATH", str(tmp_path / "bin"))  # a new start of the home. No ffmpeg stands there
+        program = tmp_path / version / f"ffmpeg-macos-aarch64-{version}"
+        program.parent.mkdir()
+        program.write_text("")
+        program.chmod(0o755)
+        monkeypatch.setitem(sys.modules, "imageio_ffmpeg", SimpleNamespace(get_ffmpeg_exe=lambda: str(program)))
+        arrive(telegram, {"voice": {"file_id": "v"}, "message_id": 10 + n}, first=100 + n)
+        shutil.rmtree(program.parent)
+    assert [text for _, text in letters(home)] == ["[Voice message]: Buy some bread"] * 2
 
 
 def test_an_empty_letter_does_not_stand_in_the_way(home, telegram):
@@ -765,7 +836,8 @@ def test_an_answer_to_a_message_of_another_chat_brings_what_it_is_about(home, te
     assert len(telegram.sent) == 1 and "999" in telegram.sent[0]  # a command stays one
 
 
-FORWARDED = {"forward_origin": {"type": "user", "date": 1, "sender_user": {"id": 666, "is_bot": False, "first_name": "Ihor", "username": "ihor_k"}}}
+JUST_NOW = 4_000_000_000  # an earlier date is shown to her
+FORWARDED = {"forward_origin": {"type": "user", "date": JUST_NOW, "sender_user": {"id": 666, "is_bot": False, "first_name": "Ihor", "username": "ihor_k"}}}
 
 
 def test_what_is_forwarded_is_the_word_of_somebody_else(home, telegram, monkeypatch):
@@ -800,7 +872,7 @@ def test_the_kind_that_a_stranger_gives_his_file_is_not_the_word_of_the_creator(
     assert f"'notes.txt' ({shown}, 5 bytes)" in first and f"'film.txt' ({shown}) exceeded" in second and "One more thing" not in first + second
 
 
-HIS_OWN = {"forward_origin": {"type": "user", "date": 1, "sender_user": {"id": 7, "is_bot": False, "first_name": "Olena"}}}
+HIS_OWN = {"forward_origin": {"type": "user", "date": JUST_NOW, "sender_user": {"id": 7, "is_bot": False, "first_name": "Olena"}}}
 FORWARDED_FROM_IHOR = {"origin": FORWARDED["forward_origin"]}
 
 
@@ -877,7 +949,33 @@ def test_a_message_that_he_changes_later_arrives_again(home, telegram, monkeypat
     telegram.poll_once()
     note = "[Your creator has changed an earlier message. It says now:]\n"
     assert letters(home)[2:] == [("Nora", f"{note}The train leaves at seven"), ("Mica", f"{note}Our garden in May")]
+    assert ["not reached anybody" in text for text in telegram.sent[1:]] == [True, True]  # of `/resume` and of the old message
     assert download.call_count == 1 and home.is_paused() and home.store.kv_get("telegram_offset") == 200 + len(changes)
+
+
+PHOTO = {"photo": [{"file_id": "p"}], "caption": "Is this bill right?"}
+
+
+@pytest.mark.parametrize("sent, changed", [
+    ({"text": "@Norra Please water the roses"}, {"text": "@Nora Please water the roses"}), ({"text": "@Norra Hello"}, {"text": "@Norah Hello"}),
+    ({"text": "Please water the roses"}, {"text": "@Nora Please water the roses"}), ({"text": "@Nora Please water the roses"}, {"text": "@Mica Please water the tulips"}),
+    ({"text": "/revoke_compter"}, {"text": "/revoke_computer"}), ({"text": "/allow_computer 5"}, {"text": "/allow_computer 50"}), ({"text": "/status"}, {"text": "How are you?"}),
+    (PHOTO, {**PHOTO, "photo": [{"file_id": "another"}]}), (None, {"text": "The train leaves at seven"}),
+], ids=["a wrong name", "and once more", "no name", "the other one", "a wrong command", "other minutes", "no command", "another picture", "never arrived"])
+def test_he_is_told_if_a_change_reaches_nobody(home, telegram, monkeypatch, sent, changed):
+    """He corrected `/revoke_compter` with Edit. His chat showed the right command, and the residents went on using his computer."""
+    connect(home)
+    create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")
+    monkeypatch.setattr(telegram, "_paired_download", lambda *a, **k: b"\x89PNG\r\n\x1a\n")
+    if sent:
+        arrive(telegram, sent)
+    before, model = letters(home), home.get_being()["model"]
+    telegram.sent.clear()
+    home.computer.grant_access(5)
+    telegram.updates = [{"update_id": 200, "edited_message": {"message_id": 10, "date": NOW, "edit_date": NOW, "chat": {"id": 7, "type": "private"}, **changed}}]
+    telegram.poll_once()
+    assert len(telegram.sent) == 1 and "has not reached anybody" in telegram.sent[0] and "send it as a new one" in telegram.sent[0]
+    assert letters(home) == before and home.computer.status()["active"] and home.get_being()["model"] == model and home.store.kv_get("telegram_offset") == 201
 
 
 @pytest.mark.parametrize("length", [1500, 1700, 3500])
@@ -960,6 +1058,20 @@ def test_a_message_that_had_to_wait_says_when_it_was_written(home, telegram, how
     assert home.get_being()["model"] == "openai:other"  # a command stays as it is
 
 
+@pytest.mark.parametrize("message", [FORWARDED, HIS_OWN, {"external_reply": {"origin": FORWARDED["forward_origin"]}, "quote": {"text": "Tomorrow at ten"}}],
+                         ids=["from a friend", "a note of his own", "quoted from another chat"])
+@pytest.mark.parametrize("hours", [0, 26])
+def test_what_he_forwards_says_when_it_was_written(home, telegram, message, hours):
+    """On Saturday he forwarded what Olha had written on Friday: "Tomorrow at ten at the notary's." She took it for Sunday."""
+    connect(home)
+    message, written = json.loads(json.dumps(message)), NOW - hours * 3600
+    (message.get("forward_origin") or message["external_reply"]["origin"])["date"] = written
+    arrive(telegram, {**message, "text": "Tomorrow at ten at the notary's."})
+    (_, text), = letters(home)
+    line = f"\n\n[Written on {datetime.fromtimestamp(written, home.config.get_timezone()):%Y-%m-%d %H:%M %Z}]"
+    assert text.endswith(line) == bool(hours) == ("Written on" in text)
+
+
 def test_the_last_letter_that_main_has_read_does_not_come_twice(home, telegram):
     """It had not told Telegram so when it was stopped, and the update took hours."""
     connect(home)
@@ -979,6 +1091,27 @@ def test_he_is_told_that_his_messages_of_a_weekend_are_gone(home, telegram, hour
     telegram.poll_once()
     telegram.poll_once()
     assert len(telegram.sent) == told and all("what you wrote here before" in text and "Please send it again" in text for text in telegram.sent)
+
+
+@pytest.mark.parametrize("trouble", ["the notice does not go out", "the disk is full"])
+def test_he_is_told_once_that_his_messages_are_gone_whatever_happens(home, telegram, monkeypatch, trouble):
+    """The connection had just come up, the only notice was lost, and nobody ever told him that his messages of the weekend were missing."""
+    connect(home)
+    telegram.poll_once()
+    home.store.kv_set("telegram_last_look:1", time.time() - 62 * 3600)
+    with monkeypatch.context() as patched:
+        if trouble == "the disk is full":
+            patched.setattr(home.store, "kv_set", Mock(side_effect=sqlite3.OperationalError("database or disk is full")))
+        else:
+            telegram.answers["sendMessage"] = OSError("no route")
+            arrive(telegram, {"text": "Back again. What about the call?"})
+        for _ in range(3):
+            telegram.poll_once()
+    telegram.answers.clear()
+    for _ in range(3):
+        telegram.poll_once()
+    assert len(telegram.sent) == 1 and "what you wrote here before" in telegram.sent[0]
+    assert [text for _, text in letters(home)] == ["Back again. What about the call?"] * (trouble != "the disk is full")
 
 
 def test_what_has_arrived_does_not_count_as_lost(home, telegram):
@@ -1095,6 +1228,35 @@ def test_a_file_arrives_on_a_phone_that_knows_no_hard_links(home, telegram, monk
     monkeypatch.setattr(telegram, "_paired_download", lambda *a, **k: b"Seat 4")
     arrive(telegram, {"document": {"file_id": "d", "file_name": "ticket.txt", "mime_type": "text/plain", "file_size": 6}})
     assert "Seat 4" in letters(home)[0][1] and "could not be received" not in letters(home)[0][1]
+
+
+@pytest.mark.parametrize("name, on_the_server", [("Рахунок. Грудень", "documents/file_7.Грудень"), ("report.pdf (1)", "documents/file_7.pdf (1)"),
+                                                 ("notes.c#", "documents/file_7.c#"), ("bill.pdf", "documents/file_7.pdf")])
+def test_a_file_arrives_whatever_stands_behind_the_last_dot_of_its_name(home, name, on_the_server):
+    """Telegram gives it a number and this ending. Of eleven bytes she read that they exceeded 20 MB, and he heard nothing."""
+    class Files(BaseHTTPRequestHandler):
+        def do_GET(self):
+            found = unquote(self.path) == f"/file/bot1:x/{on_the_server}"
+            self.send_response(200 if found else 404)
+            self.send_header("Content-Length", "11" if found else "0")
+            self.end_headers()
+            self.wfile.write(b"Eleven byte" if found else b"")
+
+        def log_message(self, *args):
+            pass
+
+    connect(home)
+    server = HTTPServer(("127.0.0.1", 0), Files)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        bridge = TelegramBridge(home, api_base=f"http://127.0.0.1:{server.server_port}")
+        bridge.updates = []
+        bridge._call = lambda method, payload=None, timeout=0: {"result": bridge.updates if method == "getUpdates" else {"file_path": on_the_server, "file_size": 11}}
+        arrive(bridge, {"document": {"file_id": "d", "file_name": name, "file_size": 11}})
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert "11 bytes) — saved in your room" in letters(home)[0][1]
 
 
 def test_a_service_message_and_a_command_with_a_video_stay_what_they_are(home, telegram):

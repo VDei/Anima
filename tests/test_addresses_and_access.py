@@ -236,7 +236,7 @@ def test_a_server_that_leads_on_and_on_has_one_time_limit_for_all_steps(home, mo
             home.config.connectors_enabled, home.config.calendar_ics_urls = True, [f"{base}/a.ics", f"{base}/good.ics"]
             warnings = []
             home.connectors.fetch_calendar_events(hours_ahead=24, warnings=warnings)
-            assert "Remote calendar #1 unavailable." in warnings and "Remote calendar #2 unavailable." not in warnings  # it has a time of its own
+            assert "Remote calendar #1 unavailable." in " ".join(warnings) and "Remote calendar #2" not in " ".join(warnings)  # it has a time of its own
         else:
             assert not (web.read_webpage(base) if reader == "page" else feeds.fetch_feed(base))["ok"]
     finally:
@@ -411,6 +411,33 @@ def test_the_page_hangs_up_on_a_phone_that_is_gone(home, monkeypatch):
         server.server_close()
 
 
+def test_a_photo_arrives_over_a_slow_line_and_a_phone_that_reads_nothing_is_let_go(home, monkeypatch):
+    """The home hung up a minute after it had begun to send, although the phone was reading all the time. Every new try broke off at the same point."""
+    photo = home.config.home / "media" / "web_1.png"
+    photo.parent.mkdir(exist_ok=True)
+    photo.write_bytes(bytes(3_000_000))
+    server = create_server(home, host="127.0.0.1", port=0)
+    monkeypatch.setattr(server.RequestHandlerClass, "timeout", 0.8)
+    server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65_536)  # or most of it would wait here, and not for the line
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    try:
+        with socket.socket() as slow, socket.socket() as gone:
+            for phone in (slow, gone):
+                phone.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65_536)
+                phone.settimeout(10)
+                phone.connect(server.server_address)
+                phone.sendall(b"GET /api/media/web_1.png HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            arrived = 0
+            while part := slow.recv(65_536):
+                arrived += len(part)
+                time.sleep(len(part) / 1_500_000)
+            assert arrived > 3_000_000  # the photo and its head
+            assert sum(iter(lambda: len(gone.recv(65_536)), 0)) < 3_000_000
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 @pytest.mark.parametrize("address, told", [("0.0.0.0", True), ("100.64.0.2", True), ("127.0.0.1", False)])
 def test_who_opens_the_page_to_others_is_told_what_they_can_do(home, monkeypatch, capsys, address, told):
     monkeypatch.setattr(page, "create_server", lambda *args, **more: Mock(server_address=(address, 8420), serve_forever=Mock(side_effect=KeyboardInterrupt)))
@@ -446,6 +473,20 @@ def test_the_page_can_be_used_behind_a_proxy_that_names_itself(home, origin, say
             connection.request("POST", "/api/pause", '{"paused": false}', {"Origin": origin, "Content-Type": "text/plain"})
             assert connection.getresponse().status == 403
             connection.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_news_does_not_wait_in_a_proxy(home):
+    """nginx passes on an answer in pieces of 4 KB. Her letter was at home, the page said that it was listening, and showed the letter only after a reload."""
+    server = create_server(home, host="127.0.0.1", port=0)
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    try:
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+        connection.request("GET", "/api/events")
+        assert connection.getresponse().getheader("X-Accel-Buffering") == "no"
+        connection.close()
     finally:
         server.shutdown()
         server.server_close()

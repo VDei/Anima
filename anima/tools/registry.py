@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
+import shlex
 import socket
 import sqlite3
 import urllib.parse
@@ -23,7 +25,7 @@ from ..store import Store, utc_now
 from .browser import BrowserManager, playwright_available
 from .computer import ComputerController
 from .connectors import wrap_untrusted_external
-from .mcp_client import MAX_MCP_TOOLS, json_as_text
+from .mcp_client import MAX_MCP_TOOLS, json_as_text, no_value
 from .feeds import FeedManager
 from .output_buffer import OFFLOAD_TOOLS, OutputBuffer
 from .server import run_shell_command, self_code_action
@@ -83,6 +85,14 @@ def _parse_bool(val: Any, default: bool = False) -> bool:
     return default
 
 
+def _whole(value: Any, usual: int) -> int:
+    """A number that a small model has written as text, or left out with null. -1 for anything else, which no range takes."""
+    try:
+        return usual if value in (None, "") else -1 if isinstance(value, bool) or float(value) != int(float(value)) else int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return -1
+
+
 def _schema(props: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
     return {
         "type": "object",
@@ -118,7 +128,8 @@ def _what_to_write(args: dict[str, Any]) -> tuple[str, str]:
         raise ValueError("'content' is missing, so nothing was written.")
     if mode not in ("replace", "append"):
         raise ValueError(f"There is no mode '{mode}', only 'replace' and 'append'. Nothing was written.")
-    return str(args["content"]), mode
+    content = args["content"]  # for a JSON file some models give the object itself
+    return content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, indent=2), mode
 
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -302,7 +313,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "description": (
             "Observe or control the desktop GUI (screenshot, open_app, click, double_click, right_click, move, scroll, type_text, hotkey, active_window, status, request_access). "
             "When creator approval is required, use request_access with a clear reason and wait for approval. "
-            "session_resume goes on after the person at the computer has taken over: ask them first."
+            "When the person at the computer has taken over, DeskDive pauses until they press Resume on its display: ask them. "
+            "session_resume ends the pause only before its version 0.4.0."
         ),
         "parameters": _schema(
             {
@@ -317,7 +329,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "app": {"type": "string", "description": "For open_app: app name (e.g. Safari, Notes) or URL."},
                 "x": {"type": "number", "description": "X screen coordinate for mouse actions."},
                 "y": {"type": "number", "description": "Y screen coordinate for mouse actions."},
-                "dx": {"type": "integer", "description": "Horizontal scroll delta."},
+                "dx": {"type": "integer", "description": "Horizontal scroll delta (negative = scroll right)."},
                 "dy": {"type": "integer", "description": "Vertical scroll delta (negative = scroll down)."},
                 "text": {"type": "string", "description": "For type_text: text to type (supports Unicode/Ukrainian)."},
                 "keys": {"type": "array", "items": {"type": "string"}, "description": "For hotkey: the keys to hold, then one key, e.g. ['command', 'c'], ['return'] or ['pagedown']."},
@@ -652,7 +664,8 @@ def sleep_decision(args: dict[str, Any], default_hours: float) -> dict[str, Any]
     """Normalize sleep arguments identically for live and recovered decisions."""
     said = str(args.get("wake_in_hours")).strip().lower().replace(",", ".")
     try:
-        hours = float(re.sub(r"(?<=\d)\s*h(ours?|rs?)?\.?$", "", said))  # "10 hours"
+        minutes = re.fullmatch(r"([\d.]+)\s*m(?:in(?:ute)?s?)?\.?", said)
+        hours = float(minutes[1]) / 60 if minutes else float(re.sub(r"(?<=\d)\s*h(ours?|rs?)?\.?$", "", said))  # "30 minutes", "10 hours"
     except ValueError:
         hours = 0.0
     chosen = hours > 0  # it can be left out, and some models fill every field with 0, "" or "none"
@@ -859,9 +872,12 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             limit = max(1, min(15, int(args.get("limit") or 6)))
             hits = ctx.memory.recall(ctx.being_id, query, limit=limit) + ctx.memory.letters(ctx.being_id, query)
             if not hits:
-                many = len(Question(query).words) > 3
+                words = Question(query).words
+                if query.strip() and not words:  # C++ or R
+                    return ("No matching memories, because nothing was looked for: a single letter, digit or sign is no word here. "
+                            "Ask again with a word of at least two letters that stands beside it.")
                 return ("No matching memories, notes, positions, or letters found."
-                        + " A letter needs about a third of the words that you ask for, so ask again with one or two." * many)
+                        + " A letter needs about a third of the words that you ask for, so ask again with one or two." * (len(words) > 3))
             lines = []
             for h in hits:  # no tool takes the number of a note or a belief, and she could take it for that of a memory
                 number = f" #{h['id']}" if h["source"] in ("memory", "message") else ""
@@ -1161,7 +1177,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     return "Your workspace room is currently empty."
                 return "\n".join(f"- {f['path']} ({f['size']} bytes)" for f in files)
             if action == "read":
-                return room.read_file(str(args.get("path") or ""), offset=args.get("offset", 0))
+                return room.read_file(str(args.get("path") or ""), offset=_whole(args.get("offset"), 0))
             if action == "write":
                 path = str(args.get("path") or "")
                 key = os.path.normpath(path.strip().lstrip("/"))
@@ -1319,11 +1335,13 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if decision not in ("accepted", "declined"):
                 return "Error: decision must be 'accepted' or 'declined'."
             row = ctx.store.query_one(
-                "SELECT id, proposed_kind FROM relationships WHERE from_being_id = ? AND to_being_id = ?",
+                "SELECT id, proposed_kind, status FROM relationships WHERE from_being_id = ? AND to_being_id = ?",
                 (from_id, ctx.being_id),
             )
             if not row:
                 return f"No relationship proposal from '{from_id}'."
+            if row["status"] == decision:
+                return f"You have {decision} it already, and they have your answer."
             now = utc_now()
             with ctx.store.tx() as c:
                 c.execute(
@@ -1472,7 +1490,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             )
             if not res.get("ok"):
                 return f"Could not send peer message: {res.get('error')}"
-            ctx.told_peers.add(letter)
+            named = str((res.get("remote") or {}).get("to_being") or "")  # she reads both, and may name them the next time
+            ctx.told_peers |= {(letter[0], to, tid, words) for to in {letter[1], named} for tid in {letter[2], str(res.get("thread_id") or "")}}
             tag = " (closing/FYI)" if not res.get("expect_reply", True) else ""
             return f"Delivered peer message to '{res['peer']}'{tag} (thread={res.get('thread_id')}, exchange #{res.get('turn')})."
 
@@ -1484,7 +1503,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             act = str(args.get("action") or "status").strip().lower()
             if act == "status":
                 return json.dumps(ctx.connectors.status(), ensure_ascii=False, indent=2)
-            from .connectors import NO_CALENDAR, connector_page
+            from .connectors import NO_CALENDAR, TEXT_ONLY_COMMAND, connector_page
             try:
                 offset = max(0, int(args.get("offset") or 0))
             except (TypeError, ValueError, OverflowError):
@@ -1493,12 +1512,14 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 if act == "meeting_prep":
                     from .connectors import _UNTRUSTED_NOTICE, meeting_title, upcoming_meeting_prep
 
-                    w_mins = args.get("within_minutes", 120)
-                    if type(w_mins) is not int or not 1 <= w_mins <= 1440:
+                    w_mins = _whole(args.get("within_minutes"), 120)
+                    if not 1 <= w_mins <= 1440:
                         return "within_minutes must be an integer from 1 to 1440."
                     warnings: list[str] = []
                     evs = ctx.connectors.fetch_calendar_events(hours_ahead=max(3, w_mins // 60 + 2), warnings=warnings)
                     preps = upcoming_meeting_prep(evs, within_minutes=w_mins)
+                    if any(ev.get("only_text") for ev in evs):
+                        warnings.append(TEXT_ONLY_COMMAND)
                     if not preps and not warnings:
                         return f"No upcoming meetings within the next {w_mins} minutes."
                     lines = [
@@ -1509,8 +1530,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                         for p in preps
                     ]
                     return _UNTRUSTED_NOTICE + "\n" + connector_page("meeting_prep", lines, warnings, offset)
-                hours = args.get("hours_ahead", 48) if act != "calendar_today" else 48
-                if type(hours) is not int or not 1 <= hours <= 336:
+                hours = _whole(args.get("hours_ahead"), 48) if act != "calendar_today" else 48
+                if not 1 <= hours <= 336:
                     return "hours_ahead must be an integer from 1 to 336."
                 cal = ctx.connectors.format_calendar_summary(
                     hours_ahead=hours, hours_behind=0, today=act == "calendar_today", offset=offset,
@@ -1544,7 +1565,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     none = "No matching emails found in the latest 15 messages."
                     return connector_page(act, [none] if some else [], warnings, 0) if warnings else none
                 lines = [
-                    f"- [{x['triage']['severity']}/{x['triage']['category']}] {x['subject']} | From: {x['from']} | {x['snippet'][:180]}"
+                    f"- [{x['triage']['severity']}/{x['triage']['category']}] {x['subject']} | From: {x['from']} | {x.get('date') or 'no date'} | {x['snippet'][:180]}"
                     for x in items
                 ]
                 urgent = [x["triage"]["severity"] == "urgent" for x in items]
@@ -1568,6 +1589,10 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 cval = str(args.get("value") or "").strip()
                 if ckind == "calendar_ics_path":
                     cval = _room_paths(ctx, [cval])[0]  # a file of her room, as she names it
+                elif ckind == "calendar_cli_cmd":
+                    with contextlib.suppress(ValueError):  # a quotation mark without the second one is refused below
+                        words = shlex.split(cval)
+                        cval = cval if (whole := _room_paths(ctx, words)) == words else shlex.join(whole)
                 reason = str(args.get("reason") or f"Connect {ckind}").strip()
                 item = ctx.approvals.create(
                     being_id=ctx.being_id,
@@ -1613,14 +1638,18 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 if not srv.get("enabled"):
                     return f"MCP server '{srv['name']}' is currently disabled."
                 tools = srv.get("tools_cache") or []
-                if act == "sync" or not tools:
+                wanted = str(args.get("tool") or "").strip()
+                # An earlier build has saved only the first 240 characters of a description, without a mark.
+                cut = {t["name"] for t in tools if len(t.get("description") or "") == 240}
+                if act == "sync" or not tools or wanted in cut:
                     sync = ctx.mcp.sync_tools(srv["id"])
-                    if not sync.get("ok"):
-                        return f"Could not list tools from '{srv['name']}': " + wrap_untrusted_external(f"mcp:{srv['name']}:error", sync["error"])
-                    tools = sync["tools"]
+                    if sync.get("ok"):
+                        tools, cut = sync["tools"], set()
+                    elif act == "sync" or not tools:
+                        return f"Could not list tools from '{srv['name']}': " + wrap_untrusted_external(f"mcp:{srv['name']}:error", sync["error"]) + no_value(srv)
                 if not tools:
-                    return f"MCP server '{srv['name']}' reported 0 tools."
-                if wanted := str(args.get("tool") or "").strip():
+                    return f"MCP server '{srv['name']}' reported 0 tools.{no_value(srv)}"  # some hide those that need a key
+                if wanted:
                     one = next((t for t in tools if t["name"] == wanted), None)
                     return (wrap_untrusted_external(f"mcp:{srv['name']}:tools", json.dumps(one, ensure_ascii=False)) if one
                             else f"MCP server '{srv['name']}' has no tool '{wanted}'.")
@@ -1629,9 +1658,11 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     schema = t.get("inputSchema") or {}
                     required = schema.get("required") if isinstance(schema.get("required"), list) else []
                     names = [n if n in required else f"{n}?" for n in (schema.get("properties") or {})]
-                    lines.append(f"- `{t['name']}`({', '.join(names)}): {t.get('description') or '(no description)'}")
-                return (f"{'The first ' if len(tools) >= MAX_MCP_TOOLS else ''}{len(tools)} tools of '{srv['name']}' (? marks optional arguments, tool='name' shows one with its types):\n"
-                        + wrap_untrusted_external(f"mcp:{srv['name']}:tools", "\n".join(lines)))
+                    said = (t.get("description") or "(no description)") + " …" * (t["name"] in cut)
+                    lines.append(f"- `{t['name']}`({', '.join(names)}): {cut_short(said, 240)}")
+                return (f"{'The first ' if len(tools) >= MAX_MCP_TOOLS else ''}{len(tools)} tools of '{srv['name']}' "
+                        "(? marks optional arguments, tool='name' shows one with its types and its whole description):\n"
+                        + wrap_untrusted_external(f"mcp:{srv['name']}:tools", "\n".join(lines)) + no_value(srv))
             if act == "call":
                 arguments = json_as_text(args.get("arguments"), "{")
                 if str(arguments).strip().lower() in ("", "null", "none"):  # some models fill every field
@@ -1645,7 +1676,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 spec = ctx.mcp.validate_spec(
                     name=str(args.get("name") or ""),
                     transport=str(args.get("transport") or "stdio"),
-                    command=str(args.get("command") or ""),
+                    command=_room_paths(ctx, [str(args.get("command") or "")])[0],
                     args=_room_paths(ctx, json_as_text(args.get("args"), "[")),
                     url=str(args.get("url") or ""),
                     env_keys=args.get("env_keys"),
@@ -1717,8 +1748,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 res = ctx.monitors.run_monitor_by_id(int(args.get("monitor_id") or 0), being_id=ctx.being_id)
                 return wrap_untrusted_external("monitor:check", json.dumps(res, ensure_ascii=False, indent=2))  # the server may have its say in it
             if act == "signals":
-                offset = args.get("offset", 0)
-                if type(offset) is not int or offset < 0:
+                offset = _whole(args.get("offset"), 0)
+                if offset < 0:
                     return "A non-negative integer offset is required."
                 sigs = ctx.monitors.model_signals(ctx.being_id, limit=13, offset=offset)
                 if not sigs:

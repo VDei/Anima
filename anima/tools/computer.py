@@ -15,6 +15,7 @@ ctypes, osascript) with Linux xdotool/scrot fallback — zero third-party GUI de
 from __future__ import annotations
 
 import base64
+import contextlib
 import ctypes
 import logging
 import math
@@ -69,10 +70,27 @@ def _mac_quartz():
     return cg
 
 
+def _mac_mouse():
+    """Quartz for clicks and the wheel. macOS drops those of a program without this permission, and does not say so."""
+    cg = _mac_quartz()
+    ask = getattr(cg, "CGPreflightPostEventAccess", None)  # since macOS 10.15. It does not prompt
+    if ask:
+        ask.restype = ctypes.c_bool
+        if not ask():
+            raise PermissionError("Nothing was done: macOS does not let this program use the mouse. Your creator can allow it in "
+                                  "System Settings > Privacy & Security > Accessibility.")
+    return cg
+
+
 def _osascript(script: str, timeout: float = 15.0) -> tuple[bool, str]:
     proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=timeout)
     out = (proc.stdout or proc.stderr or "").strip()
     return proc.returncode == 0, out
+
+
+def _xdotool(*command: str, timeout: float = 5.0) -> tuple[bool, str]:
+    proc = subprocess.run(["xdotool", *command], capture_output=True, text=True, timeout=timeout)
+    return proc.returncode == 0, proc.stderr.strip()
 
 
 class ComputerController:
@@ -83,10 +101,12 @@ class ComputerController:
         self.config = config
         self._deskdive: DeskDiveMCPClient | None = None
         self._points_per_pixel = 1.0  # of the last picture: she clicks on what she has seen there
+        self._measured = False  # she may have seen it before a restart
         self._granted_at: str | None = None  # the permission under which the last action was done
         self.tell: Callable[..., Any] = lambda **signal: None  # records a signal for a resident, set by the home
 
     def active_local_backend(self) -> str:
+        self.config.refresh()  # `anima computer backend native` is meant for a running bridge, too, which has no heartbeat that would do this
         pref = str(getattr(self.config, "computer_use_backend", "auto") or "auto").lower()
         if pref == "native":
             return "native"
@@ -163,7 +183,7 @@ class ComputerController:
             "grants": grants,  # each of them has an end of its own
             "pending": requests[0] if requests else None,  # the others are shown after it
             "waiting": len(requests),
-            "platform": platform.system(),
+            "platform": "another computer" if remote_url else platform.system(),
             "backend": backend,
             "deskdive_installed": bool(find_deskdive_binary()),
             "remote_url": remote_url,
@@ -279,7 +299,9 @@ class ComputerController:
             """Without what the others have asked for."""
             state = self.status()
             own = next((r for r in self._requests() if r["being_id"] == being_id), None) if state["mode"] == "ask" else None
-            return {**state, "active": self._may_act(being_id), "pending": own}
+            # The bridge knows the system there: is it command+c or ctrl+c? It is asked only here, as the page reads the status all the time.
+            there = RemoteComputerClient(state["remote_url"], self.config.get_computer_use_token()).health() if state["remote_url"] else {}
+            return {**state, **there, "active": self._may_act(being_id), "pending": own}
 
         if act == "status":
             return {"ok": True, **shown()}
@@ -317,7 +339,9 @@ class ComputerController:
         remote_url = str(getattr(self.config, "computer_use_remote_url", "") or "").strip()
         perform = RemoteComputerClient(remote_url, self.config.get_computer_use_token()).execute_action if remote_url else self.execute_local_action
         granted_at = (self.store.kv_get(KV_GRANT) or {}).get("granted_at")
-        if granted_at != self._granted_at:  # DeskDive pauses at every move of the mouse, also at the one with which he has allowed it
+        # DeskDive pauses at every move of the mouse, also at the one with which he has allowed it. Before its version 0.4.0 this ends such a pause.
+        # Since then only he can do that, with Resume on its display, and she reads so with her next action.
+        if granted_at != self._granted_at:
             self._granted_at = granted_at
             perform("session_resume", {})
         return perform(act, args)
@@ -352,9 +376,9 @@ class ComputerController:
                 y = float(args.get("y", 0))
                 return self._mouse(sys_name, act, x, y)
             if act == "scroll":
-                dx = int(args.get("dx", 0))
-                dy = int(args.get("dy", -3))
-                return self._scroll(sys_name, dx, dy)
+                dx = int(args.get("dx") or 0)
+                dy = args.get("dy")
+                return self._scroll(sys_name, dx, int(dy) if dy is not None else 0 if dx else -3)
             if act == "type_text":
                 return self._type_text(sys_name, str(args.get("text") or ""))
             if act == "hotkey":
@@ -409,6 +433,7 @@ class ComputerController:
                     if (small := Path(td) / "again-thumb.png").exists():
                         img_path = small
                 self._points_per_pixel = size[0] / struct.unpack(">I", img_path.read_bytes()[16:20])[0]
+            self._measured = True
             b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
             return {
                 "ok": True,
@@ -436,14 +461,26 @@ class ComputerController:
             cmd = ["open", app] if app.startswith(("http://", "https://")) else ["open", "-a", app]
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
             return {"ok": res.returncode == 0, "message": f"Opened '{app}'." if res.returncode == 0 else res.stderr.strip()}
-        if shutil.which("xdg-open"):
-            subprocess.Popen(["xdg-open", app])
-            return {"ok": True, "message": f"Opened '{app}'."}
-        return {"ok": False, "error": "No app launcher available."}
+        # xdg-open takes only files and addresses. Firefox is the program firefox.
+        program = None if "/" in app else shutil.which(app) or shutil.which(app.lower())
+        if not program and not shutil.which("xdg-open"):
+            return {"ok": False, "error": "No app launcher available."}
+        started = subprocess.Popen([program] if program else ["xdg-open", app], stdin=subprocess.DEVNULL, start_new_session=True)
+        try:
+            error = started.wait(timeout=3)
+        except subprocess.TimeoutExpired:  # it stays open, and on a plain desktop xdg-open does so as long as the browser
+            error = 0
+        if error:
+            why = f"{program} has ended" if program else f"there is no program '{app}' here, and xdg-open has ended"
+            return {"ok": False, "error": f"Nothing was opened: {why} with error {error}."}
+        return {"ok": True, "message": f"Opened '{app}'."}
 
     def _mouse(self, sys_name: str, act: str, x: float, y: float) -> dict[str, Any]:
+        if not self._measured:
+            with contextlib.suppress(Exception):  # it is only for the size, and she may know the place without a picture
+                self._screenshot(sys_name)
         if sys_name == "Darwin":
-            cg = _mac_quartz()
+            cg = _mac_mouse()
             pt = _CGPoint(x * self._points_per_pixel, y * self._points_per_pixel)
             if act == "move":
                 ev = cg.CGEventCreateMouseEvent(None, _kCGEventMouseMoved, pt, _kCGMouseButtonLeft)
@@ -465,27 +502,25 @@ class ComputerController:
                 cg.CFRelease(e_up)
             return {"ok": True, "message": f"Performed {act} at ({x:.0f}, {y:.0f})."}
         if shutil.which("xdotool"):
-            subprocess.run(["xdotool", "mousemove", *(str(int(at * self._points_per_pixel)) for at in (x, y))], timeout=5)
-            if act == "click":
-                subprocess.run(["xdotool", "click", "1"], timeout=5)
-            elif act == "double_click":
-                subprocess.run(["xdotool", "click", "--repeat", "2", "1"], timeout=5)
-            elif act == "right_click":
-                subprocess.run(["xdotool", "click", "3"], timeout=5)
-            return {"ok": True, "message": f"Performed {act} at ({x:.0f}, {y:.0f})."}
+            ok, out = _xdotool("mousemove", *(str(int(at * self._points_per_pixel)) for at in (x, y)))
+            if ok and act != "move":
+                ok, out = _xdotool("click", *{"click": ["1"], "double_click": ["--repeat", "2", "1"], "right_click": ["3"]}[act])
+            return {"ok": ok, "message": f"Performed {act} at ({x:.0f}, {y:.0f})." if ok else out}
         return {"ok": False, "error": "xdotool not installed on Linux."}
 
     def _scroll(self, sys_name: str, dx: int, dy: int) -> dict[str, Any]:
         if sys_name == "Darwin":
-            cg = _mac_quartz()
+            cg = _mac_mouse()
             ev = cg.CGEventCreateScrollWheelEvent(None, _kCGScrollEventUnitLine, 2, int(dy), ctypes.c_int32(int(dx)))
             cg.CGEventPost(_kCGHIDEventTap, ev)
             cg.CFRelease(ev)
             return {"ok": True, "message": f"Scrolled (dx={dx}, dy={dy})."}
         if shutil.which("xdotool"):
-            btn = "4" if dy > 0 else "5"
-            subprocess.run(["xdotool", "click", "--repeat", str(max(1, abs(dy))), btn], timeout=5)
-            return {"ok": True, "message": f"Scrolled (dy={dy})."}
+            ok, out = True, ""
+            for lines, button in ((dy, "4" if dy > 0 else "5"), (dx, "6" if dx > 0 else "7")):  # up or down, left or right, with the signs of the Mac
+                if lines and ok:
+                    ok, out = _xdotool("click", "--repeat", str(abs(lines)), "--delay", "12", button, timeout=5 + abs(lines) / 20)
+            return {"ok": ok, "message": f"Scrolled (dx={dx}, dy={dy})." if ok else out}
         return {"ok": False, "error": "xdotool not installed."}
 
     def _type_text(self, sys_name: str, text: str) -> dict[str, Any]:
@@ -497,8 +532,8 @@ class ComputerController:
             ok, out = _osascript('tell application "System Events" to keystroke "v" using {command down}')
             return {"ok": ok, "message": f"Typed {len(text)} characters." if ok else out}
         if shutil.which("xdotool"):
-            res = subprocess.run(["xdotool", "type", "--clearmodifiers", text], capture_output=True, text=True, timeout=10)
-            return {"ok": res.returncode == 0, "message": f"Typed {len(text)} characters." if res.returncode == 0 else res.stderr.strip()}
+            ok, out = _xdotool("type", "--clearmodifiers", "--", text, timeout=10 + len(text) / 20)  # it waits 12 ms after each character
+            return {"ok": ok, "message": f"Typed {len(text)} characters." if ok else out}
         return {"ok": False, "error": "xdotool not installed."}
 
     def _hotkey(self, sys_name: str, keys: list[str]) -> dict[str, Any]:
@@ -511,12 +546,19 @@ class ComputerController:
                         "delete": 51, "up": 126, "down": 125, "left": 123, "right": 124, "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
                         "forwarddelete": 117, "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100, "f9": 101,
                         "f10": 109, "f11": 103, "f12": 111}
-            *held, main_key = [k.lower() if len(k) == 1 else re.sub(r"[\s_-]", "", k.lower()) for k in keys]
-            if unknown := [k for k in held if k not in mod_map]:
-                return {"ok": False, "error": f"Nothing was pressed: '{unknown[0]}' cannot be held. Known are {', '.join(mod_map)}."}
-            if len(main_key) != 1 and main_key not in code_map:  # `keystroke` would write the name into the document
-                return {"ok": False, "error": f"Nothing was pressed: there is no key '{main_key}'. Known are single characters and {', '.join(code_map)}."}
-            mods = [mod_map[k] for k in held]
+        else:  # the names of X. command+c is ctrl+c there
+            mod_map = {"cmd": "ctrl", "command": "ctrl", "ctrl": "ctrl", "control": "ctrl", "alt": "alt", "option": "alt", "shift": "shift",
+                       "super": "super", "meta": "super"}
+            names = ["Return", "Tab", "space", "Escape", "BackSpace", "Delete", "Up", "Down", "Left", "Right", "Home", "End", "Page_Up", "Page_Down",
+                     "Insert", "Print", "Menu", "super", *(f"F{n}" for n in range(1, 13))]
+            code_map = {"enter": "Return", "esc": "Escape", "forwarddelete": "Delete", **{name.replace("_", "").lower(): name for name in names}}
+        *held, main_key = [k.lower() if len(k) == 1 else re.sub(r"[\s_-]", "", k.lower()) for k in keys]
+        if unknown := [k for k in held if k not in mod_map]:
+            return {"ok": False, "error": f"Nothing was pressed: '{unknown[0]}' cannot be held. Known are {', '.join(mod_map)}."}
+        if len(main_key) != 1 and main_key not in code_map:  # `keystroke` would write the name into the document, and xdotool press only the rest
+            return {"ok": False, "error": f"Nothing was pressed: there is no key '{main_key}'. Known are single characters and {', '.join(code_map)}."}
+        mods = [mod_map[k] for k in held]
+        if sys_name == "Darwin":
             using = f" using {{{', '.join(mods)}}}" if mods else ""
             if main_key in code_map:
                 script = f'tell application "System Events" to key code {code_map[main_key]}{using}'
@@ -526,7 +568,8 @@ class ComputerController:
             ok, out = _osascript(script)
             return {"ok": ok, "message": f"Pressed {'+'.join(keys)}." if ok else out}
         if shutil.which("xdotool"):
-            combo = "+".join(keys)
-            res = subprocess.run(["xdotool", "key", combo], capture_output=True, text=True, timeout=5)
-            return {"ok": res.returncode == 0, "message": f"Pressed {combo}." if res.returncode == 0 else res.stderr.strip()}
+            key = code_map.get(main_key, main_key)
+            by_name = main_key in code_map or re.fullmatch("[a-z0-9]", key)  # a comma is `comma` there, but the number of any sign does as well
+            ok, out = _xdotool("key", "+".join([*mods, key if by_name else f"U{ord(key):04X}"]))
+            return {"ok": ok, "message": f"Pressed {'+'.join([*mods, key])}." if ok else out}
         return {"ok": False, "error": "xdotool not installed."}

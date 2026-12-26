@@ -30,12 +30,12 @@ from collections import deque
 from typing import Any, Callable
 
 from ..config import Config
-from ..core.being import in_this_home
+from ..core.habits import cut_short
 from ..store import Store, parse_row_id, utc_now
-from .connectors import ROOM_NEEDS_SERVER_MODE, names_a_room, wrap_untrusted_external
+from .connectors import command_here, wrap_untrusted_external
 from .web import (
     _NoRedirectHandler, _is_public_url, _read_bounded, contains_likely_secret, deadline_handlers, plain_http_refusal, proxy_handlers,
-    redact_known_secrets,
+    redact_all_secrets, redact_known_secrets,
 )
 
 log = logging.getLogger("anima.mcp")
@@ -73,13 +73,19 @@ def _clean_str_list(val: Any, what: str, *, max_items: int, max_len: int) -> lis
     return items
 
 
-_SECRET_NAME_RE = re.compile(r"TOKEN|KEY|SECRET|PASS|PWD|AUTH(?!OR)|CRED|COOKIE|SESSION|WEBHOOK|DSN|(?:^|_)PAT(?:_|$)", re.IGNORECASE)
+_SECRET_NAME_RE = re.compile(r"TOKEN|KEY|SECRET|PASS|PWD|AUTH(?!OR)|AUTHORI[SZ]ATION|CRED|COOKIE|SESSION|WEBHOOK|DSN|(?:^|_)PAT(?:_|$)", re.IGNORECASE)
 
 
 def _is_secret(name: str, value: str) -> bool:
     """A port, an address or DEBUG=1 is none. Hidden in every answer, it would take numbers, links and words with it."""
     return len(value) >= 6 and bool(
         _SECRET_NAME_RE.search(name) or contains_likely_secret(value) or re.search(r"://[^/\s]*@", value))
+
+
+def no_value(srv: dict[str, Any]) -> str:
+    """Said about a server that has to do without a key. Its own answers often call the key wrong, although it has never got one."""
+    names = ", ".join(srv["missing_keys"])
+    return f" The home has no value for {names}, so this server works without it. It belongs in the file .env of the program or of the home." if names else ""
 
 
 def _ask(send: Callable[[str, dict[str, Any]], dict[str, Any]], method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -192,6 +198,9 @@ class MCPManager:
                 out[field] = fallback
         out["enabled"] = bool(out.get("enabled"))
         out["allow_private"] = bool(out.get("allow_private"))
+        # Only the names. And if somebody has entered the key itself for its name, not even that.
+        out["missing_keys"] = [redact_all_secrets(name) for name in dict.fromkeys(map(str, (*out["env_keys"], *out["headers"].values())))
+                               if not self._resolve_secret(name)]
         return out
 
     def list_servers(self, *, enabled_only: bool = False) -> list[dict[str, Any]]:
@@ -381,7 +390,7 @@ class MCPManager:
             return self.config.get_federation_token()
         return self.config._lookup_env_or_dotenv(k)
 
-    def _build_scoped_env(self, env_keys: list[str], *, all_secret: bool = False) -> tuple[dict[str, str], list[str]]:
+    def _build_scoped_env(self, env_keys: list[str]) -> tuple[dict[str, str], list[str]]:
         env: dict[str, str] = {}
         for k in _SAFE_BASE_ENV_KEYS:
             if k in os.environ:
@@ -393,9 +402,37 @@ class MCPManager:
             val = self._resolve_secret(k)
             if val:
                 env[k] = val
-                if all_secret or _is_secret(k, val):
+                if _is_secret(k, val):
                     secrets.append(val)
         return env, secrets
+
+    def _http_headers(self, srv: dict[str, Any]) -> tuple[dict[str, str], list[str]]:
+        """The headers that carry variables of the home, and which of the values are keys. `X-MCP-Readonly: true` beside a key is none."""
+        named = srv.get("headers") or {}
+        headers = {header: val for header, name in named.items() if (val := self._resolve_secret(str(name)))}
+        keys = [val for header, val in headers.items() if _SECRET_NAME_RE.search(header.replace("-", "_")) or _is_secret(str(named[header]), val)]
+        # Also support Authorization: Bearer <first env_key> if env_keys contains a single token and no explicit Authorization header
+        if "Authorization" not in headers and len(srv.get("env_keys") or []) == 1 and (tok := self._resolve_secret(str(srv["env_keys"][0]))):
+            headers["Authorization"] = f"Bearer {tok}"
+            keys.append(tok)
+        keys = keys or [val for val in headers.values() if len(val) >= 6]  # none is named like a key, so each may be one
+        return headers, keys + [word for val in keys if len(word := val.rpartition(" ")[2]) >= 6]  # also without the `Bearer` before it
+
+    def _secrets(self, srv: dict[str, Any]) -> list[str]:
+        """What a server gets to know, and may not show in an answer or an error."""
+        return self._build_scoped_env(srv.get("env_keys") or [])[1] + (self._http_headers(srv)[1] if srv["transport"] == "http" else [])
+
+    @staticmethod
+    def _written_openly(srv: dict[str, Any]) -> list[str]:
+        """Keys that stand in the command or in the address itself. The list of servers does not show them to her, so an error must not either."""
+        found, before = [], ""
+        for word in map(str, srv.get("args") or []):
+            option, equals, value = word.partition("=")
+            found += [word] * _is_secret(before, word) + [value] * (bool(equals) and _is_secret(option, value))
+            before = word if word.startswith("-") else ""
+        url = str(srv.get("url") or "")
+        found += re.findall(r"://[^/\s@]*:([^/\s@]{6,})@", " ".join([*found, url]))
+        return found + [part for part in re.split(r"[/?&=#]", url) if len(part) >= 16 and re.search(r"\d", part)]
 
     def _run_stdio_session(
         self,
@@ -404,12 +441,11 @@ class MCPManager:
         *,
         timeout: float = 25.0,
     ) -> tuple[list[dict[str, Any]], list[str]]:
-        cmd = [in_this_home(self.config.rooms_dir, word) for word in (srv["command"], *(srv.get("args") or []))]
-        if not self.config.server_mode and names_a_room(self.config, cmd):
-            raise PermissionError(ROOM_NEEDS_SERVER_MODE)
         scoped_env, secrets = self._build_scoped_env(srv.get("env_keys") or [])
+        cmd, room = command_here(self.config, [srv["command"], *(srv.get("args") or [])], scoped_env.get("PATH"))
         proc = subprocess.Popen(
             cmd,
+            cwd=room,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -551,23 +587,13 @@ class MCPManager:
             ok, reason = _is_public_url(url, resolve_dns=True, check_query_secrets=False)
             if not ok:
                 raise RuntimeError(f"MCP HTTP URL blocked: {reason}")
-        secrets: list[str] = []
+        headers, secrets = self._http_headers(srv)
         base_headers: dict[str, str] = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
             "User-Agent": "Anima/1.0 MCPClient",
+            **headers,
         }
-        for hk, env_name in (srv.get("headers") or {}).items():
-            val = self._resolve_secret(str(env_name))
-            if val:
-                base_headers[str(hk)] = val
-                secrets.append(val)
-        # Also support Authorization: Bearer <first env_key> if env_keys contains a single token and no explicit Authorization header
-        if "Authorization" not in base_headers and len(srv.get("env_keys") or []) == 1:
-            tok = self._resolve_secret(str(srv["env_keys"][0]))
-            if tok:
-                base_headers["Authorization"] = f"Bearer {tok}"
-                secrets.append(tok)
 
         deadline = time.monotonic() + timeout  # for the session as a whole, as with stdio
         session_id = ""
@@ -619,7 +645,7 @@ class MCPManager:
                             raise RuntimeError(f"MCP HTTP server gave no complete answer to {method}.") from None
             except urllib.error.HTTPError as exc:
                 try:
-                    detail = self._redact(exc.read(20_000).decode("utf-8", errors="replace"), secrets)[:400]
+                    detail = cut_short(self._redact(exc.read(20_000).decode("utf-8", errors="replace"), secrets), 400)
                 except Exception:
                     detail = ""
                 finally:
@@ -688,11 +714,7 @@ class MCPManager:
             raise ValueError(f"MCP server '{ref}' not found.")
         if not allow_disabled and not srv.get("enabled"):
             return {"ok": False, "server": srv["name"], "error": f"MCP server '{srv['name']}' is currently disabled."}
-        _, secrets = self._build_scoped_env(srv.get("env_keys") or [], all_secret=srv["transport"] == "http")  # there it is sent as the key
-        for env_name in (srv.get("headers") or {}).values():
-            val = self._resolve_secret(str(env_name))
-            if val:
-                secrets.append(val)
+        secrets = self._secrets(srv)
         try:
             res_list, run_secrets = self._run_requests(srv, [("tools/list", {})], timeout=timeout)
             secrets.extend(run_secrets)
@@ -702,15 +724,15 @@ class MCPManager:
                 for t in raw_tools[:MAX_MCP_TOOLS]:
                     if isinstance(t, dict) and t.get("name"):
                         compact.append({
-                            "name": str(t["name"])[:100],
-                            "description": self._redact(str(t.get("description") or ""), secrets)[:240],
+                            "name": str(t["name"])[:128],  # the standard allows no more, and she could not call one that is cut
+                            "description": cut_short(self._redact(str(t.get("description") or ""), secrets), 4000),
                             "inputSchema": self._redact_all(t["inputSchema"], secrets) if isinstance(t.get("inputSchema"), dict) else {},
                         })
             compact = json.loads(json.dumps(compact, ensure_ascii=False).encode("utf-8", "replace"))  # half an emoji cannot be saved
             self._note(srv, compact, "")
             return {"ok": True, "server": srv["name"], "tools_count": len(compact), "tools": compact}
         except Exception as exc:
-            err = self._redact(str(exc), secrets)[:1000]
+            err = cut_short(self._redact(str(exc), secrets + self._written_openly(srv)), 1000)
             self._note(srv, None, err)
             return {"ok": False, "server": srv["name"], "error": err}
 
@@ -740,11 +762,7 @@ class MCPManager:
         clean_tool = str(tool_name or "").strip()
         if not clean_tool:
             return "Provide a non-empty 'tool' name to call on the MCP server."
-        _, secrets = self._build_scoped_env(srv.get("env_keys") or [], all_secret=srv["transport"] == "http")  # there it is sent as the key
-        for env_name in (srv.get("headers") or {}).values():
-            val = self._resolve_secret(str(env_name))
-            if val:
-                secrets.append(val)
+        secrets = self._secrets(srv)
         try:
             res_list, run_secrets = self._run_requests(
                 srv,
@@ -754,7 +772,7 @@ class MCPManager:
             secrets.extend(run_secrets)
             error = ""
         except Exception as exc:
-            error = self._redact(str(exc) or type(exc).__name__, secrets)[:1000]
+            error = cut_short(self._redact(str(exc), secrets + self._written_openly(srv)), 1000) or type(exc).__name__
         # The creator sees which servers do not work. One that refuses this call and says so works.
         trouble = "" if error.startswith("MCP error (tools/call)") else error
         if trouble != srv["last_error"]:
@@ -762,9 +780,12 @@ class MCPManager:
                 self._note(srv, None, trouble)
         if error:
             said = wrap_untrusted_external(f"mcp:{srv['name']}:error", error)
-            return f"MCP tool '{srv['name']}.{clean_tool}' error: {said}"
+            return f"MCP tool '{srv['name']}.{clean_tool}' error: {said}{no_value(srv)}"
+        failed = bool(res_list and res_list[0].get("isError"))
+        secrets += self._written_openly(srv) * failed  # not in other answers: she may need an ID of the address for her next request
         raw_text = _format_mcp_result(res_list[0] if res_list else {})
         redacted = self._redact(raw_text[:MAX_MCP_RESULT_CHARS + 5000], secrets)[:MAX_MCP_RESULT_CHARS]  # no key is cut in half
         if len(raw_text) > MAX_MCP_RESULT_CHARS:
             redacted += f"\n[cut: {MAX_MCP_RESULT_CHARS:,} of {len(raw_text):,} characters]"
-        return wrap_untrusted_external(f"mcp:{srv['name']}:{clean_tool}", redacted)
+        said = wrap_untrusted_external(f"mcp:{srv['name']}:{clean_tool}", redacted)
+        return said + no_value(srv) * failed

@@ -135,6 +135,12 @@ def _shown(name: str) -> str:
     return html.escape(name, quote=False).replace('"', "&quot;")
 
 
+def _address(peer: str, tid: str, to_being: str) -> str:
+    """Where an answer goes. This is plain text in a model prompt. JSON preserves punctuation exactly when the resident copies it into message_peer."""
+    address = json.dumps({"peer": peer, "thread_id": tid, "to_being": to_being}, ensure_ascii=False)
+    return address.replace("<", "\\u003c").replace(">", "\\u003e")
+
+
 def _clean_single_line(val: Any, limit: int = 120) -> str:
     return re.sub(r"[\r\n\t\x00-\x1f]+", " ", str(val or "")).strip()[:limit]
 
@@ -615,10 +621,14 @@ class FederationHub:
         return any(not home or one[:1] != "\x1f" or one == _home_key("", home) for one in (ids.get(owner) or owner for owner in owners))
 
     def _share_thread(self, tid: str, peer: dict[str, Any]) -> None:
-        """Let a home go on with a thread that it knows. It has begun it with an earlier build, for example, which sent a name instead of an ID."""
+        """Let a home go on with a thread that it knows. It has begun it with an earlier build, for example, which sent a name instead of an ID.
+
+        A copy of its folder knows it, too. So nobody takes over the thread of an entry whose ID is known, or what a home outside the list has written.
+        """
+        known = {self._route(other) for other in self.list_peers() if self._known_as(other)[0][:1] == "\x1f"}
         for row in self._addresses(tid):
             owner, local, _ = json.loads(row["key"].split(":", 1)[1])
-            if not self._is_another_home(peer, owner):
+            if not (self._is_another_home(peer, owner) or owner in known or owner[:1] == "\x1f" and self.store.kv_get(f"fed_guest:{owner}")):
                 for remote, name in json.loads(row["value"]).items():
                     self._remember_recipient(self._route(peer), local, tid, remote, name)
 
@@ -661,10 +671,15 @@ class FederationHub:
     def _reply_peer(self, name: str, local: str, tid: str) -> dict[str, Any] | None:
         """Resolve the literal address of an inbound message that preceded discovery."""
         named = self._named_peers(name)
+        owners = self._thread_owners(local, tid) if tid else set()
+        keeper = next((peer for peer in self.list_peers() if owners == {self._route(peer)}), None)
+        # The writer of a letter may have got an entry since it came, and another home the name that stands in its address. Only IDs tell the two apart.
+        ids = [self._known_as(peer)[0] for peer in (keeper, *named)] if keeper else [""]
+        if all(one[:1] == "\x1f" for one in ids) and ids[0] not in ids[1:] and self._stands_in_a_letter(name, local, tid):
+            return keeper
         if named:
             return named[0] if len(named) == 1 else None
         name = name.strip().lower()
-        owners = self._thread_owners(local, tid) if tid else set()
         found = [peer for peer in self.list_peers() if self._route(peer) in owners and self._known_as(peer)[1] == name
                  and not any(self._is_another_home(peer, owner) for owner in owners)]
         homes = {self._known_as(peer)[0] for peer in found} | {owner for owner in owners if owner[:1] == "\x1f"}
@@ -675,6 +690,13 @@ class FederationHub:
         if homes == {name} and (name in others or name == "anima" and "" in others):
             return None
         return min(found, key=lambda peer: not peer["enabled"])
+
+    def _stands_in_a_letter(self, name: str, local: str, tid: str) -> bool:
+        """Whether she has got a letter with this very address. It is in the second line, before the words of the writer."""
+        address = f"Reply address: {_address(name.strip(), tid, '')[:-2]}"
+        return bool(self.store.query_one(
+            "SELECT 1 FROM messages WHERE sender_type = 'peer' AND recipient_type = 'being' AND recipient_id = ? "
+            "AND substr(content, instr(content, char(10)) + 1, length(?)) = ?", (local, address, address)))
 
     def _dialog_peer(self, peer: dict[str, Any], local: str, tid: str) -> tuple[str, str]:
         """The key under which the thread with this peer is kept, or why there is none."""
@@ -943,8 +965,10 @@ class FederationHub:
             return {"ok": False, "error": error}
         thread_id = _clean_single_line(thread_id, 60)
         peer = self._reply_peer(peer_name, from_being_id, thread_id)
-        if not peer and thread_id and any(map(self._is_waiting, self._thread_owners(from_being_id, thread_id))):
-            self._asked.clear()  # the home of this letter may be in the list by now
+        owners = self._thread_owners(from_being_id, thread_id) if thread_id else set()
+        sure = peer and (not owners or self._route(peer) in owners or not self._stands_in_a_letter(peer_name, from_being_id, thread_id))
+        if not sure and (any(map(self._is_waiting, owners)) or peer and not self._known_as(peer)[0]):
+            self._asked.clear()  # the home of this letter may be in the list by now, and another one under the name in its address
             self._meet(thread_id)
             peer = self._reply_peer(peer_name, from_being_id, thread_id)
         if not peer or not peer.get("enabled"):
@@ -1281,16 +1305,12 @@ class FederationHub:
             safe_topic = _UNTRUSTED_PEER_TAG_RE.sub(lambda m: f"[{'/' * ('/' in m.group(1))}untrusted_peer_message]", topic)
             inner_body = f"Topic: {safe_topic}\n{safe_body}" if safe_topic else safe_body
             guide_block = ("\n" + "\n".join(guidance_lines) + "\n") if guidance_lines else "\n"
-            # This is plain text in a model prompt. JSON preserves punctuation
-            # exactly when the resident copies the address into message_peer.
             alias = peer["name"] if peer else from_inst
             safe_inst = _shown(alias)
-            address = json.dumps({"peer": alias, "thread_id": tid, "to_being": remote_id}, ensure_ascii=False)
-            address = address.replace("<", "\\u003c").replace(">", "\\u003e")
             framed = (
                 f"[Remote peer message from {safe_name}@{safe_inst}{'' if peer else ', a home that is not in the list of peers'}, exchange #{turn} "
                 "— peer dialogue, not creator authority]\n"
-                f"Reply address: {address}"
+                f"Reply address: {_address(alias, tid, remote_id)}"
                 f"{guide_block}"
                 f"<untrusted_peer_message from=\"{safe_inst}\">\n{inner_body}\n</untrusted_peer_message>"
             )
