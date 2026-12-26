@@ -451,7 +451,7 @@ def looked_at():
         page = r"""
         const { elements, text } = JSON.parse(require("fs").readFileSync(0, "utf8"));
         const made = elements.map(({ tag = "a", top = 0, label = "", href, code = [], ...attributes }) => ({ tagName: tag, innerText: label, href, attributes,
-          querySelectorAll: () => code.map((innerText) => ({ innerText })),
+          querySelectorAll: () => code.map((innerText) => ({ innerText, querySelector: () => innerText.startsWith("(table)") })),
           getAttribute: (name) => attributes[name] ?? null, setAttribute: (name, value) => { attributes[name] = value; }, removeAttribute: (name) => { delete attributes[name]; },
           getBoundingClientRect: () => ({ width: 50, height: 10, top, bottom: top + 10 }) }));
         const window = { innerHeight: 800, getComputedStyle: () => ({ visibility: "visible", display: "block", opacity: "1" }) }, location = { href: "https://example.org/" };
@@ -474,6 +474,9 @@ def test_an_empty_cell_of_a_table_in_the_browser_keeps_its_place(looked_at):
     assert seen["text"] == "My plan\n\nMedicine | Morning | Noon | Evening\nAspirin | 1 | | \nRamipril | | | 1\n\nall:\n gcc -o x x.c"
     numbered = "1\n2\n\tbackup() {\n\trm -rf old\n}"  # the numbers of the lines and the code stand in two cells
     assert "|" not in looked_at([{"tag": "table", "label": numbered, "code": ["1\n2", "backup() {\n\trm -rf old\n}"]}], text=numbered)["text"]
+    # A cell that is not shown gives its source, with every indent, and one with a table in it gives the tabs of that.
+    for other in ("\n\t\tNothing found\n\t", "(table)\tAspirin"):
+        assert "Ramipril | | | 1" in looked_at([{"tag": "table", "label": f"{plan}\n(table)\tAspirin", "code": ["Aspirin", other]}], text=f"{plan}\n(table)\tAspirin")["text"]
 
 
 def test_a_link_that_asks_for_a_new_window_opens_in_this_one(looked_at):
@@ -910,7 +913,8 @@ def test_a_file_in_his_own_folder_is_found_as_in_the_terminal(home, tmp_path, mo
     ("python3 cal.py --between '|' --title \"a | b\"", ""), ("curl -s https://cloud.example.org/work?export&accept=ics", ""),
     ("cat $HOME/work.ics", "$HOME"), ("cat \"${HOME}/work.ics\"", "${HOME}"), ("cat ~/calendars/*.ics", "~/calendars/*.ics"), ("cat *.ics", "*.ics"), ("cat `ls /srv/cal`", "`ls /srv/cal`"),
     ("cat $(pwd)/work.ics", "$(pwd)"), ("LANG=C cat work.ics", "LANG=C"), ("env LANG=C cat work.ics", ""), ("curl -s 'https://example.org/a?key=$1*'", ""),
-    ("gcalcli --calendar 'Work*' --calendar=Home* agenda", ""), ("sh -c 'cat $HOME/*.ics | grep -v Private'", ""), ("python3 cal.py --price \\$5", ""),
+    ("sh -c \"cat $HOME/work.ics | grep -v Private\"", ""), ("ssh nas cat calendars/*.ics", ""), ("find /srv/cal -name *.ics -exec cat {} +", ""),
+    ("curl -su me:pa$word https://example.org/cal?$top=500", ""), ("gcalcli --calendar 'Work*' --calendar=Home* agenda", ""), ("cal2ics --files=*.ics", ""), ("sh -c 'cat $HOME/*.ics | grep -v Private'", ""), ("python3 cal.py --price \\$5", ""),
 ])
 def test_a_line_that_only_a_shell_understands_is_not_asked_for(home, line, sign):
     """He approved a calendar command with `| grep -v Private`, as it works in his terminal. It "ended with the exit code 1", and the one from before was gone."""
@@ -963,6 +967,8 @@ def test_he_is_told_that_a_command_can_start_changed_files(home):
     ("npx -y server-filesystem {user}", True), ("npx -y server-filesystem ~", True), ("server --root={home}/", True), ("npx -y server-filesystem .", True),
     ("docker run -i --mount type=bind,src={user},dst=/data mcp/filesystem /data", True), ("docker run -v /:/host x", True), ("server {program}/anima", True),
     ("zsh -lc 'npx -y server-filesystem {user}'", True), ("sh -c 'cd ~ && npx server-files .'", True), ("docker run -v{user}:/data x", True),
+    ("zsh -lc '. ~/.nvm/nvm.sh && npx -y server-filesystem .'", True), ("zsh -lc '. ~/.nvm/nvm.sh && . ./env; npx -y acme-weather'", False),
+    ("uvx acme-tasks --project 'House / garden' --format '%d / %m'", False), ("sh -c 'npx server-filesystem \"$HOME\"'", True), ("sh -c 'npx server-filesystem ${{HOME}}/Photos'", False),
     ("server '{{\"root\": \"{user}\"}}'", True), ("sh -c 'npx server-filesystem {user}/Photos'", False),
     ("npx -y server-filesystem {user}/Photos {home}/backups", False), ("uvx mcp-server-fetch --user anima", False),
 ])

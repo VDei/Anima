@@ -82,11 +82,11 @@ def test_a_read_that_fails_once_does_not_cost_the_reminder(home):
     home.monitors.add_monitor(kind="calendar", name="Calendar")
     text = path.read_text()
     for minutes in range(60, 0, -1):
-        path.write_text(text[:40] if minutes in (15, 14) else text)  # a sync program is just writing it
+        path.write_text(text[:40] if minutes in (25, 24) else text)  # a sync program is just writing it
         home.monitors.tick_due(now_utc=NOON - timedelta(minutes=minutes))
-        if minutes == 14:
+        if minutes == 24:
             assert not [s for s in signals(home) if s["severity"] == "urgent"]
-        if minutes == 12:  # it looks again after 1, 2, 4 minutes, and not after a quarter of an hour
+        if minutes == 22:  # it looks again after 1, 2, 4 minutes, and not after a quarter of an hour
             assert [s["severity"] for s in signals(home, "meeting_prep") if not s["consumed_at"]] == ["urgent"]
 
 
@@ -146,7 +146,7 @@ def test_an_interval_of_an_hour_does_not_miss_meetings(home):
     assert any(s["severity"] == "urgent" for s in signals(home, "meeting_prep"))
 
 
-@pytest.mark.parametrize("config, waits, wakes", [({}, 55, 25), ({"urgent_prep_minutes": 120}, None, 115), ({"meeting_prep_minutes": 120}, 115, 25),
+@pytest.mark.parametrize("config, waits, wakes", [({}, 55, 25), ({"urgent_prep_minutes": 120}, None, 120), ({"meeting_prep_minutes": 120}, 115, 25),
                                                   ({"urgent_prep_minutes": 10 ** 15, "hours_ahead": 2}, None, 115)])
 def test_who_wants_to_be_woken_earlier_needs_one_setting(home, config, waits, wakes):
     """She had set two hours and told him that it is done. The other setting cut them to one, and no text said that there are two."""
@@ -160,6 +160,32 @@ def test_who_wants_to_be_woken_earlier_needs_one_setting(home, config, waits, wa
     assert (told.get("normal"), told["urgent"]) == (waits, wakes)
     settings = tools_of(home)("monitor", action="add", name="x", kind="calendar", config={"minutes": 120})
     assert "urgent_prep_minutes (25, from then on it wakes you)" in settings and "a reminder waits for your next waking" in settings
+
+
+@pytest.mark.parametrize("asked", [10, 15, 25])
+@pytest.mark.parametrize("opened", [0, 4, 8, 14])
+def test_a_reminder_comes_at_the_minute_that_he_has_asked_for(home, asked, opened):
+    """`Remind me 15 minutes before my meetings.` The home looked every quarter of an hour, counted from the moment in which he had opened the laptop,
+    and on some days each reminder came one minute before."""
+    calendar(home, event("Standup", NOON - timedelta(hours=1)), event("Dentist", NOON), event("Tea", NOON), event("Review", NOON + timedelta(minutes=5)))
+    home.monitors.add_monitor(kind="calendar", name="Calendar", config={"urgent_prep_minutes": asked})
+    came = {}
+    for minutes in range(120 - opened, -6, -1):
+        home.monitors.tick_due(now_utc=NOON - timedelta(minutes=minutes))
+        for one in home.store.query("SELECT detail FROM life_signals WHERE category='meeting_prep' AND severity='urgent'"):
+            came.setdefault(json.loads(one["detail"])["title"], minutes)
+    assert came == {"Standup": 60 + asked, "Dentist": asked, "Tea": asked, "Review": asked - 5}
+
+
+def test_an_overlap_of_every_month_is_known_after_a_month(home):
+    """What she had read was forgotten after thirty days. So the board meeting of every first Monday woke her as if it were new."""
+    for category in ("calendar_conflict", "meeting_prep"):
+        for days in (100, 500):
+            home.monitors.record_signal(being_id="primary", category=category, severity="normal", title=f"{category} {days}", summary="x")
+            with home.store.tx() as c:
+                c.execute("UPDATE life_signals SET consumed_at=? WHERE title=?", ((datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds"), f"{category} {days}"))
+    home.monitors.prune_old_signals()
+    assert [one["title"] for one in signals(home)] == ["calendar_conflict 100"]
 
 
 def test_a_monitor_with_a_time_from_the_future_is_due(home):
@@ -324,6 +350,7 @@ def test_what_he_has_picked_from_a_program_is_his_own(home, order, number):
     home.monitors.run_monitor(home.monitors.add_monitor(kind="calendar", name="Calendar"))
     reminders = [json.loads(row["detail"]) for row in home.store.query("SELECT detail FROM life_signals WHERE category='meeting_prep'")]
     assert [one["title"] for one in reminders if not one.get("program")] == [f"Class {number - 1}"] and len(reminders) == min(11, number)
+    assert {(one["location"], one["description"]) for one in reminders} == {("Hall 2", "Bring a towel")}
 
 
 @pytest.mark.parametrize("missing, problem", [("email_maildir_path", "No mailbox is set up yet."), ("email_triage_enabled", "switched off in the settings"), ("", "")])

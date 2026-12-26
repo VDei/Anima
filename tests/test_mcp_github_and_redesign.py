@@ -1204,7 +1204,7 @@ for line in sys.stdin:
 @pytest.mark.parametrize("command,on_the_list", [
     ([sys.executable, "ROOM/list.py"], "milk bread tea"), ([sys.executable, "-B", "ROOM/tools/list.py"], "milk bread tea"),
     (["ROOM/venv/bin/list"], "milk bread tea"), (["venv/bin/python", "ROOM/list.py"], "milk bread tea"),
-    ([sys.executable, "HOME/list.py"], "tea"), (["bin/python", "ROOM/list.py"], "tea"),  # one from where the home was started runs there, as before
+    ([sys.executable, "HOME/list.py"], "bread tea"), (["bin/python", "ROOM/list.py"], "tea"),  # one from where the home was started runs there, as before
 ])
 def test_a_server_of_her_own_has_the_same_files_as_her_shell(world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: list[str], on_the_list: str) -> None:
     """She had tried it in her shell, with milk on the list. When the home called it, the list was empty: it was another one, in the folder of the program.
@@ -1224,6 +1224,35 @@ def test_a_server_of_her_own_has_the_same_files_as_her_shell(world: World, tmp_p
         monkeypatch.chdir(tmp_path / folder)
         said = world.mcp.call_tool("list", "add", {"text": text})
     assert f"\n{on_the_list}\n" in said
+
+
+LOOKS_FOR_ENV = '''
+import json, os, sys, pathlib
+place = pathlib.Path.cwd()
+found = next((folder / ".env" for folder in (place, *place.parents) if (folder / ".env").exists()), None)
+for line in sys.stdin:
+    ask = json.loads(line)
+    if "id" in ask:
+        text = f"in {place.name}: {found and found.read_text()}"
+        print(json.dumps({"jsonrpc": "2.0", "id": ask["id"], "result": {"content": [{"type": "text", "text": text}]}}), flush=True)
+'''
+
+
+@pytest.mark.parametrize("line, runs_in", [("HERE/elsewhere/server.py", "mcp"), ("server.py", "program"), ("-m tools.server", "program"),
+                                           ("HERE/elsewhere/server.py --config=tools", "program"), ("HERE/elsewhere/server.py ../one-that-is-missing.json", "program"),
+                                           ("HERE/elsewhere/server.py --config=server.json x.server", "mcp")])
+def test_a_server_does_not_find_the_keys_of_the_home(world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line: str, runs_in: str) -> None:
+    """`Env keys: (none)`, said the request. The server read the `.env` of the folder in which it ran, as many do, and had his token for GitHub."""
+    for folder in ("program/tools", "elsewhere"):
+        (tmp_path / folder).mkdir(parents=True)
+        for place in (folder, folder.partition("/")[0]):
+            (tmp_path / place / "server.py").write_text(LOOKS_FOR_ENV, encoding="utf-8")
+    for place in (tmp_path / "program", world.config.home):
+        (place / ".env").write_text("GITHUB_TOKEN=ghp_secret-of-the-home", encoding="utf-8")
+    monkeypatch.chdir(tmp_path / "program")
+    world.mcp.add_server(name="issues", command=sys.executable, args=[word.replace("HERE", str(tmp_path)) for word in line.split()])
+    said = world.mcp.call_tool("issues", "x", {})
+    assert f"in {runs_in}: " in said and ("ghp_secret" in said) == (runs_in == "program")
 
 
 def test_a_command_from_outside_that_gets_a_file_of_a_room_finds_its_own_files(world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1633,9 +1662,12 @@ for line in sys.stdin:
 '''
 
 
-@pytest.mark.parametrize("typed, args", [("-y @acme/notes", ["-y", "@acme/notes"]), ("-y, @acme/notes, /My Notes", ["-y", "@acme/notes", "/My Notes"]), ("", [])])
-def test_arguments_can_be_typed_on_the_page_as_in_a_terminal(ask: Any, typed: str, args: list[str]) -> None:
+@pytest.mark.parametrize("typed, args", [("-y @acme/notes", ["-y", "@acme/notes"]), ("-y, @acme/notes, /My Notes", ["-y", "@acme/notes", "/My Notes"]), ("", []),
+                                         ("--root=HERE/My Documents", ["--root=HERE/My Documents"]), ("--root=HERE/Other Documents", ["--root=HERE/Other", "Documents"])])
+def test_arguments_can_be_typed_on_the_page_as_in_a_terminal(ask: Any, tmp_path: Path, typed: str, args: list[str]) -> None:
     """The line from the page of a server, without commas, became a single argument, and the server ended at once."""
+    (tmp_path / "My Documents").mkdir()
+    typed, args = typed.replace("HERE", str(tmp_path)), [word.replace("HERE", str(tmp_path)) for word in args]
     assert ask("/api/mcp", {"name": "notes", "command": "npx", "args": typed, "sync": False})[1]["server"]["args"] == args
 
 

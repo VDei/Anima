@@ -425,9 +425,9 @@ def signal_entries(signals: list[dict[str, Any]], zone: tzinfo | None = None) ->
 
 
 def _lies_ahead(hour: str, since: str = "") -> bool:
-    """Now, or at the time `since`. An hour in more than three days was set by a wrong clock."""
+    """Now, or at the time `since`. An hour in more than a month was set by a wrong clock."""
     now = datetime.now(timezone.utc)
-    return (since or now.isoformat(timespec="seconds")) < hour < (now + timedelta(hours=73)).isoformat(timespec="seconds")
+    return (since or now.isoformat(timespec="seconds")) < hour < (now + timedelta(days=32)).isoformat(timespec="seconds")
 
 
 def alarm_ahead(state: dict[str, Any], since: str = "") -> str:
@@ -441,6 +441,20 @@ def plan_is_due(state: dict[str, Any], timer: str | None, since: str) -> bool:
     beside the plan. A plan that an earlier build has saved goes by the timer."""
     plan = state.get("intention")
     return bool(plan) and not _lies_ahead((state.get("plan_until") or {}).get(plan) or timer or "", since)
+
+
+def clocks_change(now: datetime, zone: tzinfo) -> str:
+    """She names hours and no time of the day. Before a night in which the clocks change she has to know of it."""
+    start, end = now, now + timedelta(hours=72)
+    before, after = (at.astimezone(zone).utcoffset() for at in (start, end))
+    if before == after:
+        return ""
+    while end - start > timedelta(seconds=30):
+        middle = start + (end - start) / 2
+        start, end = (middle, end) if middle.astimezone(zone).utcoffset() == before else (start, middle)
+    hours = (after - before) / timedelta(hours=1)
+    return (f"The clocks change on {end.astimezone(zone):%A, %Y-%m-%d, %H:%M}. For a time after that, `wake_in_hours` has to be {abs(hours):g} "
+            f"{'less' if hours > 0 else 'more'} than you would count.")
 
 
 def build_wake_message(
@@ -467,6 +481,8 @@ def build_wake_message(
     now_local = datetime.now(zone).strftime("%Y-%m-%d %H:%M %Z").strip()
     state = json.loads(being["state"])
     parts: list[str] = [f"It is {now_local}. You just woke up (trigger: {trigger})."]
+    if zone and (change := clocks_change(datetime.now(timezone.utc), zone)):
+        parts.append(change)
 
     # Natural, factual sense of elapsed time (no pressure or instructions)
     time_bits: list[str] = []

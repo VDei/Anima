@@ -15,7 +15,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -539,6 +539,8 @@ def test_so_is_a_port_that_another_bridge_has(tmp_path, capsys, command):
         assert cli.main(["--home", str(tmp_path), command, "--port", str(port := other.getsockname()[1]), "--token", "x"]) == 1
     said = capsys.readouterr().err
     assert said.startswith(f"anima {command}: 127.0.0.1, port {port} cannot be used: ") and "`--port` takes another one" in said and len(said.splitlines()) == 1
+    with patch.object(cli.Config, "load", side_effect=PermissionError(13, "Permission denied", "config.json")), pytest.raises(PermissionError, match="config.json"):
+        cli.main(["--home", str(tmp_path), command, "--port", "0", "--token", "x"])  # that is no port, and he has to know which file
 
 
 @pytest.mark.parametrize("command", [["status"], ["run"], ["ui", "--no-browser", "--port", "0"]])

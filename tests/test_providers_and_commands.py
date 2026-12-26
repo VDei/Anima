@@ -1831,7 +1831,7 @@ def small(tmp_path):
     (repo / "anima/x.py").write_text("V = 1\n")
     act = lambda action, who="primary", content="V = 2\n": server.self_code_action(config, who, action=action, path="anima/x.py", content=content)  # noqa: E731
     act("read")
-    return SimpleNamespace(repo=repo, file=repo / "anima/x.py", act=act, write=lambda: act("write"))
+    return SimpleNamespace(repo=repo, file=repo / "anima/x.py", config=config, act=act, write=lambda: act("write"))
 
 
 def test_an_edit_takes_back_nothing_that_others_have_changed_since_she_read_the_file(small, monkeypatch):
@@ -1843,6 +1843,17 @@ def test_an_edit_takes_back_nothing_that_others_have_changed_since_she_read_the_
     for who in ("primary", "nora"):
         small.act("read", who)
     assert small.write()["ok"] and "Read it again" in small.act("write", "nora", "V = 3\n")["error"] and small.write()["ok"]
+
+
+def test_an_edit_is_not_kept_if_server_mode_is_switched_off_meanwhile(small, monkeypatch):
+    """The check of an edit can take minutes. He had switched Server Mode off to stop her, and the edit was saved all the same."""
+    def check(*args):  # `anima server-mode off` is another process
+        Config.load(small.config.home).mutate(lambda c: setattr(c, "server_mode", False))
+        return True, ""
+
+    small.config.save()
+    monkeypatch.setattr(server, "_run_self_checks", check)
+    assert "switched off Server Mode" in small.write()["error"] and small.file.read_text() == "V = 1\n"
 
 
 def test_each_edit_is_checked_together_with_the_one_before(small, monkeypatch):

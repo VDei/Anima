@@ -459,7 +459,7 @@ Then restart while everyone is asleep (scheduled next_wake_at stays completely i
 
 If `anima service install` has made your service with an earlier version, type it once more in place of this restart, with the same `--mode`. It keeps the variables that you have added to its file. A service file from before names no `PATH`, and only with it the home finds `npx`, `uvx` and `ffmpeg` where your terminal finds them. If you have written the file yourself, add the `PATH` of section 6, and on Linux run `sudo systemctl daemon-reload` before the restart.
 
-An MCP server from a room that has saved something under a relative name with an earlier build of this branch has it in the folder where the home was started (for a service the program folder): move the file into the room, where the server runs now.
+An MCP server that has saved something under a relative name with an earlier build of this branch has it in the folder where the home was started (for a service the program folder). Move the file to where the server runs now: into the room if it is from a room, and else into the folder `mcp` of the home.
 
 On the phone the command ends the home as well only if the script has the line with `trap`. If yours is from an earlier version of this guide, replace it first and end the old home with `pkill -f "anima-home ui"`. If the phone has no `tzdata` yet, type `.venv/bin/pip install tzdata` before the tests, see section 10.
 

@@ -33,7 +33,7 @@ from typing import Any, Callable
 from ..config import Config
 from ..core.habits import cut_short
 from ..store import Store, parse_row_id, utc_now
-from .connectors import command_here, needs_a_shell, wrap_untrusted_external
+from .connectors import command_here, names_a_place_here, needs_a_shell, wrap_untrusted_external
 from .web import (
     _NoRedirectHandler, _is_public_url, _read_bounded, contains_likely_secret, deadline_handlers, plain_http_refusal, proxy_handlers,
     redact_all_secrets, redact_known_secrets,
@@ -60,8 +60,8 @@ def json_as_text(value: Any, begins: str) -> Any:
 
 
 def _typed(line: str) -> list[str]:
-    """The words of a line as in a terminal. The path of something that exists is one word, also with a blank in it."""
-    return [line] if os.path.exists(os.path.expanduser(line)) else shlex.split(line)
+    """The words of a line as in a terminal. The path of something that exists is one word, also with a blank in it, and so is an option with such a path."""
+    return [line] if os.path.exists(os.path.expanduser(re.sub(r"\A-[^\s=]+=", "", line))) else shlex.split(line)
 
 
 def _clean_str_list(val: Any, what: str, *, max_items: int, max_len: int) -> list[str]:
@@ -450,6 +450,18 @@ class MCPManager:
         found += re.findall(r"://[^/\s@]*:([^/\s@]{6,})@", " ".join([*found, url]))
         return found + [part for part in re.split(r"[/?&=#]", url) if len(part) >= 16 and re.search(r"\d", part)]
 
+    def _folder_for(self, cmd: list[str]) -> str | None:
+        """Where a server runs that is not from a room. Many read the `.env` of the folder in which they run, or of one above it, and the one of the
+        home holds all keys. Only a command that names a file as seen from where the home was started still runs there.
+        """
+        if names_a_place_here(cmd):
+            return None
+        folder = self.config.home / "mcp"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        if not (empty := folder / ".env").exists():
+            empty.write_text("# MCP servers run in this folder. The ones that look for such a file find this one, and not the keys of the home.\n", encoding="utf-8")
+        return str(folder)
+
     def _run_stdio_session(
         self,
         srv: dict[str, Any],
@@ -461,7 +473,7 @@ class MCPManager:
         cmd, room = command_here(self.config, [srv["command"], *(srv.get("args") or [])], scoped_env.get("PATH"))
         proc = subprocess.Popen(
             cmd,
-            cwd=room,
+            cwd=room or self._folder_for(cmd),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

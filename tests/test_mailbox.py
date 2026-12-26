@@ -791,6 +791,14 @@ def test_an_empty_cell_in_a_letter_keeps_its_place(home, folder, links):
     assert not any("|" in parsed[text] for text in ("body", "smtp_body", "shown"))  # what the receipts and the triage go by
 
 
+def test_an_address_that_the_program_has_wrapped_stays_whole_in_a_table(home, folder):
+    """PHP wraps a long letter anywhere, also inside an address. For him the link works, and what she opened or passed on led nowhere."""
+    table = '<table><tr><td></td><td><a href="https://pay.example/4711?customer=88&signatur\r\ne=3f9a">Pay online</a></td></tr></table>'
+    (folder / "1.eml").write_bytes(letter(body=table, Content_Type="text/html"))
+    poll(home)
+    assert "| Pay online <https://pay.example/4711?customer=88&signature=3f9a>" in received(home)[0]
+
+
 def test_visible_text_shows_the_same_as_the_parser_of_the_standard_library():
     class Reader(HTMLParser):
         hidden, text = None, ""
@@ -1127,7 +1135,8 @@ def test_a_declined_payment_is_an_alarm_and_a_declined_invitation_is_none(subjec
     ("Declined: card game", "Olena has declined this invitation.\ncard game", False),
     ("Card game", "Card game\nben@example.org - organizer\nolena@example.org - declined", False), ("Declined: Rehearsal", "Maestro Lysenko has declined this invitation.", False),
     ("Your visa application was declined", "", False), ("Markets", "Mastercard declined 2.1% on Monday.", False), ("The morning", "PayPal declined to comment.", False),
-    ("The morning", "Shares of PayPal declined on Friday.", False), ("The morning", "PayPal’s shares declined after that.", False),
+    ("Your order", "Your bank declined to authorize the payment.", True), ("Your card", "Your card was declined to protect you from fraud.", True),
+    ("Our trip", "I sent it with PayPal, and Tom declined to come.", False), ("The morning", "Shares of PayPal declined on Friday.", False), ("The morning", "PayPal’s shares declined after that.", False),
 ])
 def test_a_declined_payment_is_an_alarm_whatever_the_shop_and_the_card_are_called(subject, text, urgent):
     """With the dot of Booking.com the sentence was over, and a Visa was no card. She did not hear of it at all."""

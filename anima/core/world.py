@@ -633,6 +633,8 @@ class World:
                 self.publish("computer_use_updated", state)
                 return {"ok": True, "command": cmd, "reply": reply}
 
+            if cmd in ("/approval", "/approve", "/reject"):
+                arg = arg.removeprefix("#")  # as the home writes it
             if cmd in ("/approval", "/approve", "/reject") and arg and parse_row_id(arg) is None:
                 return {"ok": False, "command": cmd, "reply": "Invalid approval ID."}
             if cmd == "/approval":

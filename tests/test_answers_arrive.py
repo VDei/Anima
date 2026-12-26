@@ -7,12 +7,13 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from anima import cli
 from anima.config import Config
-from anima.core import world as world_module
+from anima.core import charter, world as world_module
 from anima.core.being import BeingRoom, create_being_record
 from anima.core.episode import _in_use, _keep_letter
 from anima.core.world import World
@@ -1652,6 +1653,50 @@ def test_hours_that_nobody_can_read_are_asked_for_once(home, said, then, hours):
     assert "`wake_in_hours` is a number of hours" in conversation(home)[-1]["content"] and f"{said}" in conversation(home)[-1]["content"]
 
 
+def test_an_hour_in_five_days_holds(home):  # noqa: F811
+    """`Remind me on Saturday`, he had asked on Monday. She named 120 hours, the home woke her after 72 with "The hour for it has come.", and on Saturday nothing came."""
+    until, plan = goes_to_sleep(home, "Remind me on Saturday to call Olha.", summary="I will.", wake_in_hours=120, intention="Remind him to call Olha.")
+    alarm = home.get_being()["state"]["alarm"]
+    last = lambda: json.loads(home.store.query_one("SELECT messages FROM episodes ORDER BY id DESC LIMIT 1")["messages"])  # noqa: E731
+    assert in_hours(71.9) < until < in_hours(72.1) and in_hours(119.9) < alarm < in_hours(120.1)
+    assert "The hour that you have chosen holds: " in last()[-1]["content"]
+    assert home.get_being()["state"]["plan_until"] == {plan: alarm} and goes_to_sleep(home, "How are you?")[1] == plan
+    _, plan = goes_to_sleep(home, "And the cake!", summary="Yes.", intention="Remind him to call Olha and to buy the cake.")  # it is for the same hour
+    assert home.get_being()["state"]["plan_until"] == {plan: alarm} and in_hours(71.9) < home.get_being()["next_wake_at"] < in_hours(72.1)
+    home.router.complete_with_failover.side_effect = lambda *a, **k: tool("sleep", summary="Not yet.")
+    with home.store.tx() as c:  # three days later
+        c.execute("UPDATE beings SET next_wake_at=?, state=json_set(state, '$.alarm', ?, '$.plan_until', json_object(?, ?))", (in_hours(-0.01), in_hours(48), plan, in_hours(48)))
+    home.step_once()
+    prompt = last()[0]["text"]
+    assert f"Intention you left yourself: {plan}" in prompt and "That and your intention still hold" in prompt and "The hour for it has come." not in prompt
+    assert in_hours(47.9) < home.get_being()["next_wake_at"] < in_hours(48.1) and home.get_being()["state"]["intention"] == plan
+    rings(home)
+    assert "The hour for it has come." in last()[0]["text"]
+
+
+def test_an_earlier_hour_than_possible_is_told_to_him(home):  # noqa: F811
+    """`The cake has to come out of the oven in five minutes. Remind me!` She slept a quarter of an hour, and he had not heard that it would be so."""
+    said = [tool("message_creator", text="I will."), tool("sleep", summary="I will.", wake_in_hours="5 minutes", intention="The cake!"),
+            tool("message_creator", text="Set a timer, I can do it only in a quarter of an hour."), tool("sleep", summary="Told him.")]
+    home.router.complete_with_failover.side_effect = said
+    home.handle_creator_input("Remind me in five minutes of the cake.", wake_async=False)
+    assert "15 minutes at the earliest" in str(conversation(home)) and len(letters_to_creator(home)) == 2
+    assert in_hours(0.2) < home.get_being()["next_wake_at"] < in_hours(0.3) and home.get_being()["state"]["intention"] == "The cake!"
+
+
+@pytest.mark.parametrize("now, zone, said", [
+    ("2026-03-28T19:00", "Europe/Kyiv", "Sunday, 2026-03-29, 04:00. For a time after that, `wake_in_hours` has to be 1 less"), ("2026-10-24T19:00", "Europe/Kyiv", "2026-10-25, 03:00"),
+    ("2026-10-24T19:00", "Europe/Kyiv", "1 more"), ("2026-10-03T00:00", "Australia/Lord_Howe", "0.5 less"), ("2026-03-29T19:00", "Europe/Kyiv", ""), ("2026-03-28T19:00", "UTC", ""),
+])
+def test_she_hears_that_the_clocks_change(home, monkeypatch, now, zone, said):  # noqa: F811
+    """`Remind me tomorrow at eight`, he wrote on the evening before summer time. She counted eleven hours, and he missed his train."""
+    change = charter.clocks_change(datetime.fromisoformat(now + "+00:00"), ZoneInfo(zone))
+    assert said in change and bool(change) == bool(said)
+    monkeypatch.setattr(charter, "clocks_change", lambda *args: change)
+    home.wake_being("primary", "schedule")
+    assert (f"trigger: schedule).\n{change}" if change else "trigger: schedule).") in conversation(home)[0]["text"]
+
+
 @pytest.mark.parametrize("usual", [4.0, 12.0, 0.5])
 def test_she_reads_how_long_she_sleeps_if_she_names_no_hours(home, usual):  # noqa: F811
     """He had set twelve hours against the costs. She read `default 4`, wrote 4, and went on waking every four hours."""
@@ -2080,11 +2125,13 @@ def test_her_plan_waits_while_the_model_returns_nothing(home):  # noqa: F811
 
 
 @pytest.mark.parametrize("first", [tool("list_notes"), (Reply(text="At nine."), MAIN), (Reply(text="At nine.", tool_calls=tool("sleep", summary="I have told him.")[0].tool_calls), MAIN),
-                                   tool("message_being", to_being="Nobody", text="At nine.")], ids=["a look-up", "plain text", "text beside sleep", "a call that has failed"])
+                                   tool("message_being", to_being="Nobody", text="At nine."), tool("connectors", action="calendar_today"), tool("room_file", action="list")],
+                         ids=["a look-up", "plain text", "text beside sleep", "a call that has failed", "a look into his calendar", "a look into her room"])
 @pytest.mark.parametrize("by", ["letter", "plan"])
 @pytest.mark.parametrize("comes_back", [True, False])
 def test_nothing_after_her_first_step_is_no_answer_either(home, by, first, comes_back):  # noqa: F811
     """She had looked it up, the model returned nothing twice, and his question or her promise was given up. README promises that it is tried again."""
+    home.config.mutate(lambda c: setattr(c, "connectors_enabled", True))
     _, plan = goes_to_sleep(home, "Remind me of the train.", summary="I will.", intention="Remind him of the train.")
     silent = [True]
 
@@ -2179,6 +2226,83 @@ def test_a_promise_is_not_lost_because_she_names_her_next_plan(home, next_plan, 
     home.router.complete_with_failover.side_effect = model
     home.handle_creator_input("Good morning! Coffee?", wake_async=False)
     assert letters_to_creator(home)[1:] == ["Good morning!", *["The documents!"] * asked] and home.get_being()["state"]["intention"] == next_plan
+
+
+def backup_with_a_small_window(home, fits):  # noqa: F811
+    """The main model is overloaded, and the backup on Ollama takes only what fits. Returns the switch of the main model."""
+    del home.router.complete_with_failover
+    away = [True]
+
+    def complete(spec, *, messages, **kwargs):
+        if spec == MAIN and away[0]:
+            raise ProviderError("overloaded", status=503)
+        if spec != MAIN and not fits(json.dumps(messages)):
+            raise ProviderError("the input length exceeds the context length", status=400)
+        if is_check(messages):
+            return Reply(text="OK")
+        if messages[-1]["role"] == "tool":
+            return tool("sleep", summary="Done.")[0]
+        shown = messages[0]["text"]
+        about = [word for word, sign in (("letters", "word word"), ("the bank", "Remind him of the bank."), ("the disk", "It is full")) if sign in shown]
+        return tool("message_creator", text=f"{spec}: {', '.join(about)}")[0]
+
+    home.router.complete = complete
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET fallback_model='ollama:small'")
+    return away
+
+
+@pytest.mark.parametrize("letter", [False, True])
+def test_a_shorter_prompt_still_holds_her_plan(home, letter):  # noqa: F811
+    """The backup on Ollama got her prompt without her memories, and also without her plan. He was reminded four hours late."""
+    goes_to_sleep(home, "Remind me of the bank.", summary="I will.", intention="Remind him of the bank.")
+    home.memory.add_memory(being_id="primary", content="The ferry to Odesa leaves at six.")
+    rings(home, step=False)
+    backup_with_a_small_window(home, lambda said: "The ferry to Odesa" not in said)
+    if letter:
+        home.handle_creator_input("Some word words", wake_async=False)
+    else:
+        home.step_once()
+    assert letters_to_creator(home)[-1] == "ollama:small: " + "letters, " * letter + "the bank" and home.get_being()["state"]["intention"] == ""
+
+
+@pytest.mark.parametrize("what", ["the disk", "the bank"])
+def test_what_has_an_hour_does_not_wait_behind_long_letters(home, what):  # noqa: F811
+    """Three long mails waited for the main model, and with them the reminder of his meeting. It came when the meeting was over."""
+    goes_to_sleep(home, "Remind me of the bank.", summary="I will.", **{"intention": "Remind him of the bank."} if what == "the bank" else {})
+    if what == "the bank":
+        rings(home, step=False)
+    away = backup_with_a_small_window(home, lambda said: said.count("word ") < 1500)
+    home.set_paused(True)
+    for _ in range(3):
+        home.handle_creator_input("word " * 700)
+    if what == "the disk":
+        home.monitors.record_signal(being_id="primary", category="metric_alert", severity="urgent", title="Disk", summary="It is full")
+    home.set_paused(False)
+    for _ in range(3):
+        ten_minutes_later(home)
+    assert letters_to_creator(home)[1:] == [f"ollama:small: {what}"]
+    alone = home.store.query_one("SELECT steps, messages FROM episodes WHERE messages LIKE '%ollama:small: %'")
+    assert alone["steps"] == 2 and "Remind him of the bank." in alone["messages"] or what == "the disk"  # she is not asked about it once more
+    assert "3 unread letter(s) wait" in alone["messages"]
+    away[0] = False
+    home.router.clear_cooldown()
+    ten_minutes_later(home)
+    prompt = json.loads(home.store.query_one("SELECT messages FROM episodes ORDER BY id DESC LIMIT 1")["messages"])[0]["text"]
+    assert letters_to_creator(home)[2:] == [f"{MAIN}: letters"] and "Not shown" not in prompt and prompt.count("word ") >= 2090
+
+
+def test_a_plan_for_which_no_model_has_a_word_ends_after_half_a_day(home):  # noqa: F811
+    """`Read my note about Lviv.` She did, the model had nothing to say, and she read it again at every waking, day and night."""
+    _, plan = goes_to_sleep(home, "Good night", summary="Quiet.", intention="Read my note about Lviv.")
+    home.router.complete_with_failover.side_effect = lambda *a, messages, **k: tool("list_notes") if len(messages) == 1 else (Reply(), MAIN)
+    rings(home, step=False)
+    for hours, kept in ((0, plan), (11, plan), (13, "")):
+        with home.store.tx() as c:
+            c.execute("UPDATE beings SET state=json_set(state, '$.silent_since', json_object(?, ?)) WHERE ? > 0", (plan, in_hours(-hours), hours))
+        for _ in range(3):
+            ten_minutes_later(home)
+        assert home.get_being()["state"]["intention"] == kept and list(home.get_being()["state"]["silent_since"]) == [plan] * bool(kept)
 
 
 @pytest.mark.parametrize("what", ["his letters", "her plan"])
@@ -2286,15 +2410,17 @@ def test_sleep_names_the_hour_that_holds(home):  # noqa: F811
     assert f"The hour that you have chosen before still holds: {alarm[:10]} {alarm[11:16]}" in said()
 
 
-def test_what_she_has_said_in_a_call_that_was_put_off_still_holds(home):  # noqa: F811
+@pytest.mark.parametrize("hours, timer", [(3, 3), (120, 72)])
+def test_what_she_has_said_in_a_call_that_was_put_off_still_holds(home, hours, timer):  # noqa: F811
     """`Sleep deferred. Then call sleep again.` She did so in short, and her three hours and her plan were gone."""
-    said = [(Reply(text="Of course, I will.", tool_calls=[ToolCall(id="1", name="sleep", arguments={"summary": "He asked.", "wake_in_hours": 3, "intention": "Remind him."})]), MAIN),
+    said = [(Reply(text="Of course, I will.", tool_calls=[ToolCall(id="1", name="sleep", arguments={"summary": "He asked.", "wake_in_hours": hours, "intention": "Remind him."})]), MAIN),
             tool("message_creator", text="Of course, I will."), tool("sleep", summary="Done.")]
     home.router.complete_with_failover.side_effect = said
     home.handle_creator_input("Remind me at six.", wake_async=False)
     being = home.get_being()
-    assert in_hours(2.9) < being["next_wake_at"] < in_hours(3.1) and being["state"]["intention"] == "Remind him."
-    assert "waking in 3 hours" in json.loads(home.store.query_one("SELECT messages FROM episodes")["messages"])[-1]["content"]
+    assert in_hours(timer - 0.1) < being["next_wake_at"] < in_hours(timer + 0.1) and being["state"]["intention"] == "Remind him."
+    assert in_hours(hours - 0.1) < being["state"]["alarm"] < in_hours(hours + 0.1)
+    assert f"waking in {timer} hours" in json.loads(home.store.query_one("SELECT messages FROM episodes")["messages"])[-1]["content"]
 
 
 @pytest.mark.parametrize("last, hours, plan", [({}, 3, "Remind him."), ({"wake_in_hours": 8}, 8, ""), ({"intention": "Ask him."}, 3, "Ask him.")])

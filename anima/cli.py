@@ -1084,7 +1084,8 @@ def main(argv: Sequence[str] | None = None) -> int:
               "and says how to go back to it.", file=sys.stderr)
         return 1
     except OSError as exc:
-        if args.cmd not in ("computer-bridge", "browser-bridge") or exc.errno not in (errno.EADDRINUSE, errno.EADDRNOTAVAIL, errno.EACCES):
+        if args.cmd not in ("computer-bridge", "browser-bridge") or exc.filename or exc.errno not in (
+                errno.EADDRINUSE, errno.EADDRNOTAVAIL, errno.EACCES):
             raise
         print(f"anima {args.cmd}: {args.host}, port {args.port} cannot be used: {exc.strerror}. Maybe a bridge runs already. `--port` takes another one.", file=sys.stderr)
         return 1

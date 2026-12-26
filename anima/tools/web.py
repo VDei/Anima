@@ -197,7 +197,7 @@ def _on_one_line(cell: str) -> str:
     out, before = [], False
     for part in _BREAK_RE.split(cell):
         words = bool(unescape(strip_tags(part)).strip())
-        out.append((" / " if words and before else " ") + " ".join(part.replace("&nbsp;", " ").split()))
+        out.append((" / " if words and before else " ") + re.sub(r"(<[^<>]*>)|(?:\s|&nbsp;)+", lambda one: one[1] or " ", part).strip())
         before = before or words
     return "".join(out)
 

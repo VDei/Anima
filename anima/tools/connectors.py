@@ -74,7 +74,9 @@ _BRANDS = (r"(?<!shares of )(?<!shares in )(?<!stock of )(?:(?:visa|maestro)(?=[
            r"(?!(?:['’]s)? (?:shares|stock)\b)")
 _PAYING = rf"(?:payment|card|charge|transaction|purchase|debit|transfer|auto-?pay|{_BRANDS})s?\b"
 _PAYING_UK = rf"(?:платіж|платеж|картк|оплат|транзакц|операці|переказ|списан|{_BRANDS})"
-_DECLINED = r"declined(?! to\b| (?:by )?[\d.,]+ ?%)"  # so do shares, but by 3%, and a speaker declines to comment
+# So do shares, but by 3%. A speaker declines to comment, and a friend to come.
+_DECLINED = (r"declined(?! to (?:comment|say|answer|respond|reply|discuss|disclose|elaborate|give|name|provide|confirm|reveal|speak|be|come|join|attend|meet|help)\b"
+             r"| (?:by )?[\d.,]+ ?%)")
 _WITHIN = r"(?:[^.!?\n]|\.(?=\S))"  # the same sentence: the dots of Booking.com and 12.99 do not end it
 # Nor do those of `Example Inc. was` and `no. 1234`. And a program may have wrapped it, but where a line begins with an address, a list goes on.
 _GOES_ON = r"(?:[^.!?\n]|\.(?=\S|[^\S\n]{1,2}(?-i:[a-zа-яґєії\d]))|\n(?=(?-i:[a-zа-яґєії]))(?!\S{0,64}@)){0,100}"
@@ -138,9 +140,13 @@ def _shell_words(line: str) -> list[str]:
         return line.split()
 
 
+_SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "fish", "ssh"})
+
+
 def needs_a_shell(command: str | list[str]) -> str:
     """Why a command cannot do here what it does in a terminal, or nothing. In a line, `a; b` and `2>/dev/null` count as well, but nothing in quotes
-    or behind a backslash, as in `find -exec cat {} \\;`, and no address with `&` in it. The arguments of a server can hold a `$`: it may know what to do with it.
+    or behind a backslash, as in `find -exec cat {} \\;`, and no address with `&` in it. `$HOME` and `~/cal/*.ics` count where a path can stand, unless the line
+    has a shell of its own. The arguments of a server can hold a `$`: it may know what to do with it.
     """
     first, what = next(iter(command.split() if isinstance(command, str) else command), ""), "A script can hold such a line."
     if re.match(r"\w+=", first):
@@ -148,8 +154,11 @@ def needs_a_shell(command: str | list[str]) -> str:
     elif isinstance(command, str):
         bare = re.sub(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*\"""", "x", command)
         sign = next(iter(re.findall(r"(?<!\S)(?:\d?[<>]+|[|&]+)|;(?!\S)", bare)), "")
-        if not sign and (path := re.search(r"`[^`]*`|\$(?:\w+|\{[^}]*\}|\([^)]*\))", re.sub(r"\\.|'[^']*'", "x", command)) or re.search(r"(?<!\S)(?=[^\s:]*\*)[^\s:]*(?:/|\.ics\b)[^\s:]*", bare)):
-            sign, what = path[0], "Write the whole path, or put the line into a script."
+        if not sign and not any(os.path.basename(word) in _SHELLS for word in command.split()):
+            words, path = bare.split(), re.search(r"""(?<![^\s"=/])(?:`[^`]*`|\$(?:\w+|\{[^}]*\}|\([^)]*\)))""", re.sub(r"\\.|'[^']*'", "x", command))
+            files = (word for before, word in zip(["", *words], words) if re.fullmatch(r"(?=.*\*)(?:[^:]*/[^:]*|[^:]*\.ics)", word) and "-" not in (before[:1], word[:1]))
+            if sign := path[0] if path else next(files, ""):  # behind an option, as in `find -name *.ics`, it is for the program
+                what = "Write the whole path, or put the line into a script."
     else:
         sign = next((word for word in command if re.fullmatch(r"\d?[<>]+|[|&]+|;", word)), "") or first * first.startswith("$")
     return f"The home starts commands without a shell, and only a shell understands '{sign.strip()}'. {what}" if sign else ""
@@ -219,6 +228,27 @@ def names_a_room(config: Config, cmd: list[str]) -> bool:
     return False
 
 
+def _all_words(cmd: list[str]) -> list[str]:
+    """The words of a command, and also those of the line behind `-c`, as in `sh -c "npx server ~"`. There a dot in front of a file only reads this file."""
+    lines = [list(cmd)]
+    for line in lines:  # it grows
+        lines += [[word for before, word in zip([";", *inner], inner) if word != "." or not re.fullmatch(r"[;&|({]+", before)]
+                  for option, inner in ((option, _shell_words(word)) for option, word in zip(line, line[1:])) if re.fullmatch(r"-\w*c|-S", option)]
+    return [word for line in lines for word in line]
+
+
+def _parts(word: str) -> list[str]:
+    """A word, and what can be a path in it: `--root=/home/me`, `/home/me:/data`, `{"root": "/home/me"}`."""
+    return [word, *(part.strip(" \"'") for part in re.split(r"[][{}=,:]", word))]
+
+
+def names_a_place_here(cmd: list[str]) -> bool:
+    """Whether the command names something as seen from where the home was started: a file, a folder or a module (`python3 -m tools.server`) that is
+    there, or a path like `../list.json`."""
+    return any(re.search(r"(?:\A|/)\.\.?(?:/|\Z)", part) or os.path.exists(part) or re.fullmatch(r"\w+(?:\.\w+)+", part) and os.path.exists(f"{part.replace('.', '/')}.py")
+               for word in _all_words(cmd) for part in _parts(word) if part and not os.path.isabs(part))
+
+
 def holds_the_home(config: Config, cmd: list[str]) -> bool:
     """Whether the command names a folder in which the home or its program lies, also as `--root=/home/me` or `/home/me:/data`."""
     program = Path(__file__).parents[1]
@@ -226,11 +256,8 @@ def holds_the_home(config: Config, cmd: list[str]) -> bool:
     def folder(path: Any) -> str:  # a relative one as seen from where a service runs
         return os.path.join(os.path.realpath(os.path.join(program.parent, path)), "").casefold()
 
-    words = list(cmd)
-    for word in words:  # it grows, as a word can be a whole line, as in `sh -c "npx server ~"`
-        if (inner := _shell_words(word)) != [word]:
-            words += inner
-    paths = {os.path.expanduser(re.sub(r"^-\w(?=[~/])", "", part)) for word in words for part in (word, *re.split(r"[][{}=,:]", word))}
+    words = _all_words(cmd)
+    paths = {os.path.expanduser(re.sub(r"^-\w(?=[~/])", "", part)) for word in (*words, *map(os.path.expandvars, words)) for part in _parts(word)}
     named = tuple(folder(path) for path in paths if "/" in path or path in (".", ".."))
     return any(folder(own).startswith(named) for own in (config.home, program))
 
@@ -995,16 +1022,21 @@ def _meetings(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """What takes the time of the creator, each of it once.
 
     A meeting can stand in two calendars, for example because a program copies it from one to the other. It is taken from the one that says most of
-    it, as the link to join and the guests may stand there alone. But what he has picked from a program is his own.
+    it, as the link to join and the guests may stand there alone. But what he has picked from a program is his own, with what the program says of it.
     """
     busy, program = _busy(events), program_hours(events)
+    fields = ("location", "description", "attendees")
     best: dict[tuple[str, str, str], tuple[tuple[bool, int], Any]] = {}
+    fullest: dict[tuple[str, str, str], tuple[int, dict[str, Any]]] = {}
     for e in busy:
         key, own = (e["title"], e["start"], e["end"]), (e.get("_source_id") or "", e["start"][:13]) not in program
-        said = own, sum(len(str(e.get(field) or "")) for field in ("location", "description", "attendees"))
-        if key not in best or said > best[key][0]:
-            best[key] = said, e.get("_source_id")
-    return [e for e in busy if best[e["title"], e["start"], e["end"]][1] == e.get("_source_id")]
+        length = sum(len(str(e.get(field) or "")) for field in fields)
+        if key not in best or (own, length) > best[key][0]:
+            best[key] = (own, length), e.get("_source_id")
+        if key not in fullest or length > fullest[key][0]:
+            fullest[key] = length, e
+    kept = [(e, fullest[key][1]) for e in busy if best[key := (e["title"], e["start"], e["end"])][1] == e.get("_source_id")]
+    return [{**e, **{field: other[field] for field in fields if other.get(field) and not e.get(field)}} for e, other in kept]
 
 
 def detect_calendar_conflicts(

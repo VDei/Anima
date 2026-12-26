@@ -492,6 +492,9 @@ def _self_code(config: Any, being_id: str, act: str, path: str, content: str, re
         part = target.with_name(f".{target.name}.part")
         if (target.read_bytes() if target.exists() else None) != original_bytes:  # by `git pull`
             return {"ok": False, "error": "Not saved: somebody else has changed this file while your edit was being checked. Read it again first."}
+        config.refresh()
+        if not config.server_mode:
+            return {"ok": False, "error": "Not saved: your creator has switched off Server Mode while your edit was being checked."}
         try:
             part.write_text(content, encoding="utf-8")
             if existed:

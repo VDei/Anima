@@ -209,7 +209,7 @@ def test_human_in_the_loop_approval_queue_and_telegram_alert(tmp_path: Path, mon
         assert "/approve 1" in tg_texts[0]
 
         # Approve via slash command -> executes email ONCE, second /approve fails safely!
-        r_ok = world.handle_creator_input("/approve 1", channel="telegram", wake_async=False)
+        r_ok = world.handle_creator_input("/approve #1", channel="telegram", wake_async=False)
         assert r_ok["ok"] and "executed" in r_ok["reply"]
         assert len(sent_emails) == 1 and sent_emails[0]["to"] == "landlord@example.com"
         assert sent_emails[0]["account"] == world.email_channel.smtp_identity()["smtp_account"]

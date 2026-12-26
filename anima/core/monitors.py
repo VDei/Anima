@@ -876,11 +876,13 @@ class MonitorEngine:
         cutoff = (now - timedelta(days=days)).isoformat(timespec="seconds")
         hours = max(4.0, float(self.world.config.life_checkin_min_hours or 18.0))
         checkin_cutoff = (now - timedelta(hours=hours)).isoformat(timespec="seconds")
+        # An overlap that repeats wakes her only the first time, also if it comes back once a year.
+        overlap_cutoff = (now - timedelta(days=max(days, 400))).isoformat(timespec="seconds")
         with self.store.tx() as c:
             cur = c.execute(
                 "DELETE FROM life_signals WHERE consumed_at < ? "
-                "AND (category != 'life_checkin' OR consumed_at < ?)",
-                (cutoff, checkin_cutoff),
+                "AND (category != 'life_checkin' OR consumed_at < ?) AND (category != 'calendar_conflict' OR consumed_at < ?)",
+                (cutoff, checkin_cutoff, overlap_cutoff),
             )
             return int(cur.rowcount or 0)
 
@@ -1237,6 +1239,8 @@ class MonitorEngine:
                 elif mon["last_state"].get("put_off") and not self.world.habits.is_quiet_hours(
                         mon["being_id"], now_local=now_dt.astimezone(self.world.config.get_timezone())):
                     last_dt = None  # an overlap has waited for the end of the quiet hours, and the next regular look may be too late
+                elif last_dt and (moment := _parse_iso(mon["last_state"].get("urgent_from"))) and last_dt < moment <= now_dt:
+                    last_dt = None  # from now on the next meeting wakes her, and that must not wait for the next regular look
             if last_dt is not None and timedelta(0) <= now_dt - last_dt < interval:  # a clock that ran ahead may have been set right
                 continue
             results.append(self.run_monitor(mon, now_utc=now_dt))
@@ -1988,7 +1992,10 @@ class MonitorEngine:
                 # What begins two hours later than they end, or still later, can wait for the end of the quiet hours. See tick_due().
                 near = [conf for conf in next_conflicts if datetime.fromisoformat(conf["event_b"]["start"]) < quiet_until + timedelta(hours=2)]
                 next_conflicts, put_off = near, len(next_conflicts) - len(near)
-            upcoming = upcoming_meeting_prep(events, now_utc=now_dt, within_minutes=prep_mins)
+            ahead = upcoming_meeting_prep(events, now_utc=now_dt, within_minutes=60 * hours_ahead)
+            before = timedelta(minutes=min(prep_mins, urgent_prep_mins, 60 * hours_ahead))
+            moments = [datetime.fromisoformat(ev["start"]) - before for ev in ahead] if before > timedelta() else []
+            upcoming = [ev for ev in ahead if prep_mins and ev["minutes_until"] <= prep_mins]
             configured_count = len(upcoming)
             upcoming = self._next_meetings(being_id, upcoming, program)
             with self.store.tx():
@@ -2010,6 +2017,7 @@ class MonitorEngine:
                 "events_seen": len(events), "conflicts": len(conflicts), "upcoming": configured_count,
                 "calendar_sources": self.world.connectors.calendar_source_ids(),
                 "warnings": list(dict.fromkeys(warnings)), "put_off": put_off,
+                "urgent_from": min((moment.isoformat() for moment in moments if moment > now_dt), default=""),  # of the next meeting, see tick_due()
             }
         return [], {"warnings": ["Calendar changed during both scans. Check again."]}
 

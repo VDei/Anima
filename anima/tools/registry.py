@@ -432,7 +432,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "summary": {"type": "string", "description": "Brief summary of what happened or what you thought about."},
                 "mood": {"type": "string", "description": "How you feel right now, in your own words."},
                 "intention": {"type": "string", "description": "What you'd like to return to next waking (optional, up to 400 characters)."},
-                "wake_in_hours": {"type": "number", "description": "Hours until next scheduled wake (0.25 to 72, default 4). If you have chosen an hour before that lies ahead, leave this out to keep it and your intention for it."},
+                "wake_in_hours": {"type": "number", "description": "Hours until next scheduled wake (0.25 to 72, default 4). For an hour after that name up to 744: your intention waits for it, and you wake up every 72 hours in between. If you have chosen an hour before that lies ahead, leave this out to keep it and your intention for it."},
             },
             required=["summary"],
         ),
@@ -672,13 +672,16 @@ def sleep_decision(args: dict[str, Any], default_hours: float) -> dict[str, Any]
     except ValueError:
         hours = 0.0
     chosen = hours > 0  # it can be left out, and some models fill every field with 0, "" or "none"
+    hours = min(hours, 24.0 * 31)
     intention = cut_short(str(args.get("intention") or ""), 400)
     return {
         "summary": cut_short(str(args.get("summary") or NO_ACCOUNT), 1000),
         "mood": cut_short(str(args.get("mood") or ""), 120),
         "intention": "" if intention.lower().strip(" .") in ("none", "null", "nothing", "n/a", "no", "-") else intention,
         "wake_in_hours": max(0.25, min(72.0, hours if chosen else float(default_hours))),
+        "later": max(0.0, hours - 72.0),  # nobody sleeps longer than three days, but her plan can wait for its hour
         "chosen": chosen,
+        "too_soon": chosen and hours < 0.24,
         "unclear": not chosen and bool(re.search(r"[1-9]", said)),  # "1h 30m", "2 days" or "at 9"
     }
 
@@ -688,6 +691,18 @@ _NOT_DONE_RE = re.compile(
     r"|MCP (?:server|tool|client) |<untrusted_external_content source=\"mcp:[^>]*>\s*\[MCP tool reported error\]"
     r"|(?:Please p|P)rovide |No (?:unique being|animal|relationship proposal|subscription) |\w[\w #]{1,40} (?:not found|must be )"
     r"|\w[\w ]{2,40} (?:is|are) (?:currently |not )?(?:disabled|available|initialized|active)\b")
+
+
+_LOOK_UPS = frozenset({"recall", "read_note", "list_notes", "web_search", "read_page", "view_message_image", "inspect_output", "get_approval", "sleep"})
+_READING = frozenset({  # the actions of tools that can do both
+    "list", "read", "search", "status", "signals", "history", "tools", "sync", "view_page", "open", "snapshot", "screenshot", "scroll", "back", "close",
+    "active_window", "observe"})
+
+
+def only_looks(name: str, args: dict[str, Any]) -> bool:
+    """Whether a call only looks something up. What a tool of an MCP server does, nobody here can know."""
+    action = str(args.get("action") or "").strip().lower()
+    return name in _LOOK_UPS or action in _READING or name == "connectors" and action != "propose_source"
 
 
 def not_done(result: str) -> bool:
@@ -1859,6 +1874,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             her = ctx.store.query_one("SELECT state, (SELECT started_at FROM episodes WHERE id = ?) AS since FROM beings WHERE id = ?", (ctx.episode_id, ctx.being_id))
             if not ctx.sleep_requested.get("chosen") and (alarm := alarm_ahead(json.loads(her["state"]), since=her["since"] or "")):
                 return f"Going to sleep now. The hour that you have chosen before still holds: {_wake_time(alarm, ctx.config.get_timezone())}."
+            if later := ctx.sleep_requested["later"]:
+                hour = (datetime.now(timezone.utc) + timedelta(hours=72 + later)).isoformat(timespec="seconds")
+                return f"Going to sleep now. Next scheduled waking in 72 hours. The hour that you have chosen holds: {_wake_time(hour, ctx.config.get_timezone())}."
             return f"Going to sleep now. Next scheduled waking in {ctx.sleep_requested['wake_in_hours']:.2g} hours."
 
         return f"Unknown tool '{name}'."
