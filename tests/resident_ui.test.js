@@ -15,6 +15,8 @@ async function checkUI(page, base) {
     payload: { from: "owner@example.org", to: "test@example.org", subject: "Hello", body: "Test email" } };
   const sent = [];
   let rejectNext = false;
+  let refusedId;
+  let known = false;
   let approvals = [mail], queue = [];
   const decisions = [];
   let states = 0;
@@ -70,9 +72,11 @@ async function checkUI(page, base) {
       } });
       if (rejectNext) {
         rejectNext = false;
+        refusedId = request.postDataJSON().sent_id;
         return route.fulfill({ status: 413, json: { error: "Request too large" } });
       }
       sent.push(request.postDataJSON());
+      if (known) json = { ok: true, duplicate: true };
     }
     if (["/api/wake", "/api/dream", "/api/train-lora", "/api/export-lora", "/api/briefing"].includes(url)) {
       residentActions.push([url, request.postDataJSON().being_id]);
@@ -254,6 +258,14 @@ async function checkUI(page, base) {
   check(await page.inputValue("#custom-model-input") === "openai:nora", "wrong model displayed");
   await page.waitForFunction(() => document.getElementById("model-dialog").textContent.includes("Unsloth needs a key"), null, { timeout: 3000 })
     .catch(() => errors.push("missing key not mentioned"));
+  const chosen = (names, state) => page.$$eval(names, (all, key) => all.filter((one) => one.getAttribute(key) === "true").map((one) => one.dataset.role || one.dataset.section
+    || one.dataset.tab || one.dataset.lang || one.querySelector(".being-item-name").textContent).join(), state);
+  check(await chosen("#model-role-switch .role-btn", "aria-pressed") === "primary", "a screen reader is not told which circuit is chosen");
+  await page.click('[data-role="background"]');
+  check(await chosen("#model-role-switch .role-btn", "aria-pressed") === "background", "a screen reader hears of the wrong circuit");
+  await page.click('[data-role="primary"]');
+  check([await chosen(".tab", "aria-selected"), await chosen(".lang-btn", "aria-pressed"), await chosen(".being-item", "aria-current")].join() === "letters,en,Nora",
+    "a screen reader is not told what is open");
   await page.fill("#custom-model-input", "openai:updated");
   const applied = page.waitForResponse(base + "/api/model");
   await page.click("#custom-model-form button[type=submit]");
@@ -306,6 +318,41 @@ async function checkUI(page, base) {
   await page.waitForFunction(() => document.getElementById("chat-input").value === "");
   check(sent.length === 2 && sent[1].being_id === "primary" && sent[1].images.length === 1 && sent[1].require_all_images,
     "retried draft lost its recipient or attachment");
+  check(sent[1].sent_id && sent[1].sent_id === refusedId && sent[0].sent_id !== refusedId, "a letter that is sent again looks like another one");
+  // Also if he has written to somebody else in between. But what he types anew is another letter, although it has the same words.
+  const fails = async (words) => {
+    await input.fill(words);
+    rejectNext = true;
+    await page.click("#btn-send");
+    await page.waitForFunction(() => document.querySelector("#toast").textContent === "Request too large");
+    return refusedId;
+  };
+  const goes = async () => {
+    const answered = page.waitForResponse(base + "/api/message");
+    await page.click("#btn-send");
+    await answered;
+    await page.waitForFunction(() => document.getElementById("chat-input").value === "");
+    return sent.at(-1).sent_id;
+  };
+  const toMica = await fails("Yes.");
+  await select("Nora");
+  await page.waitForFunction(() => document.querySelector("#being-name").textContent === "Nora");
+  await input.fill("And you?");
+  await goes();
+  await select("Mica");
+  await page.waitForFunction(() => document.querySelector("#being-name").textContent === "Mica");
+  check(await input.inputValue() === "Yes." && await goes() === toMica, "a letter to somebody else makes another one of this");
+  const before = await fails("Yes.");
+  await input.fill("");
+  await input.fill("Yes.");
+  check(await goes() !== before, "an answer with the same words as one before is taken for a copy of it");
+  known = true;
+  await input.fill("Hello?");
+  await goes();
+  await page.waitForFunction(() => document.querySelector("#toast").textContent.includes("had arrived already"), null, { timeout: 3000 })
+    .catch(() => errors.push("a letter is dropped without a word"));
+  known = false;
+  sent.splice(2);
   // Photos that the home would refuse are not taken, and the page says why.
   const pick = (...sizes) => page.evaluate((all) => {
     const transfer = new DataTransfer();
@@ -450,6 +497,7 @@ async function checkUI(page, base) {
     return document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)?.id === "toast";
   }), "message hidden behind the dialog");
   check((await page.textContent("#settings-monitors-title")).includes("Mica (primary)"), "monitors of an unnamed resident");
+  check(await chosen('[role="tab"][data-section]', "aria-selected") === "monitors", "a screen reader is not told which settings are open");
   check((await page.textContent("#settings-triage-route")).includes("Nora (nora)"), "mail recipient not named");
   await page.click('[data-section="federation"]');
   check((await page.textContent("#badge-federation")).includes("Can't assign"), "closed port shown as active");
@@ -587,6 +635,7 @@ async function checkLivePage(page, base) {
     if (url.startsWith("/api/tts/")) return route.fulfill({ contentType: "audio/wav", body: silence });
     if (changed && url.includes("/files/")) return route.fulfill({ status: 410, json: { error: "The file has been changed since it was sent." } });
     if (url.endsWith("/files/0")) return route.fulfill({ contentType: "image/png", body: picture });
+    if (url === "/api/dream" && dreams.length === 1) await new Promise((done) => { dreamt = done; });
     if (url === "/api/dream") return route.fulfill({ json: dreams.shift() });
     if (url === "/api/beings/nora/letters?before=900") {
       return route.fulfill({ json: { messages: [letter(898, "being", "How are you?", { attachments: [sent("chart.png", "image/png")] }), letter(899, "being", "Words. ".repeat(200))] } });
@@ -684,6 +733,11 @@ async function checkLivePage(page, base) {
   await news();
   check((await place())[1] < 2, "the letter just written is out of sight");
 
+  await page.evaluate(() => window.news("message_to_creator", { being_id: "primary", content: "I am back" }));
+  check(await page.textContent("#news[role=status]") === "Mica: I am back", "a screen reader hears nothing of a letter in the open conversation");
+  await page.evaluate(() => window.news("approval_requested", { summary: "Buy a ticket" }));
+  check((await page.textContent("#news")).endsWith("Buy a ticket"), "a screen reader hears nothing of a request");
+
   // What the home answers to a command stays where it was given.
   await page.fill("#chat-input", "/status");
   await page.click("#btn-send");
@@ -695,10 +749,15 @@ async function checkLivePage(page, base) {
     "the answer to a command moves below newer letters");
 
   // The button for her sleep says what has come of it.
-  for (const words of ["awake or dreaming", "not a readable dream", "episodes: 3 → insights: 1"]) {
+  for (const words of ["awake or dreaming", "not a readable dream"]) {
     await page.click("#btn-dream");
     await says(words, "the page does not say what has come of her sleep: " + words);
   }
+  await page.click("#btn-dream");
+  await news("dream_started");
+  check(await page.isDisabled("#btn-dream"), "a second click reads that nothing was consolidated while it is being done");
+  dreamt();
+  await says("episodes: 3 → insights: 1", "the page does not say that she has slept");
   // An input method needs Enter to confirm a word.
   const devtools = await page.context().newCDPSession(page);
   await page.focus("#chat-input");
@@ -846,11 +905,14 @@ async function checkLivePage(page, base) {
   }
   check(lines.at(-2).endsWith("(in progress)") && lines.at(-1).endsWith("(quiet waking)"), "a waking under way looks like one that is over");
   await page.focus("[data-check-id='5']");
+  activity.habits = { telemetry: { sample_count: 3 }, profile: { preferences: ["No jazz"], open_hypotheses: ["Works at night?"] } };
   activity.life_signals = [{ category: "meeting_prep", severity: "info", title: "Lunch" }];
   activity.pending_approvals = [{ id: 1, being_id: "primary", action_type: "send_email", summary: "Mail", payload: {} }];
   await news();
   check(await page.evaluate(() => document.activeElement.dataset.checkId) === "5", "a refresh takes the focus away");
   check(await page.textContent("#activity-badge") === "1", "the number on the tab is not that of the tab");
+  const known = await page.textContent("#panel-activity");
+  check(known.includes("Preferences: No jazz") && known.includes("Guesses: Works at night?"), "he cannot see what she takes for his wishes");
   const button = await page.locator("[data-check-id='5']").boundingBox();
   await page.mouse.move(button.x + 5, button.y + 5);
   await page.mouse.down();
@@ -1073,6 +1135,8 @@ async function checkLivePage(page, base) {
   await page.fill("#chat-input", "");
   const bar = () => page.$eval("#sidebar", (box) => box.classList.contains("open"));
   const opened = [];
+  // An iPhone makes no click of a tap on a text, unless an element below the body listens for it.
+  await page.evaluate(() => document.body.addEventListener("click", (event) => event.stopPropagation()));
   for (const close of [() => page.mouse.click(330, 300), () => page.keyboard.press("Escape")]) {
     await page.click("#btn-toggle-sidebar");
     opened.push(await bar());
@@ -1080,6 +1144,10 @@ async function checkLivePage(page, base) {
     opened.push(await bar());
   }
   check(opened.join() === "true,false,true,false", "the side bar stays open: " + opened);
+  await page.click("#btn-toggle-sidebar");
+  await page.click("#btn-open-integrations");
+  await page.click("#close-settings-modal");
+  check(!await bar(), "the side bar lies over the page when the settings are closed");
   // Settings with the keyboard: one sees which switch has the focus.
   await page.click("#btn-settings");
   await page.waitForSelector("#settings-dialog[open]");

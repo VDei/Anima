@@ -39,6 +39,7 @@ from anima.store import Store, damage_in
 from anima.tools import registry, server
 from anima.tools.output_buffer import OutputBuffer
 from anima.tools.registry import MONITOR_SETTINGS, TOOL_SCHEMAS, ToolContext, execute_tool
+from anima.tools.skills import SkillManager
 
 from homes import SILENT
 
@@ -1209,6 +1210,23 @@ def test_nor_does_one_that_goes_another_way(tmp_path, monkeypatch, command):
     assert "do not harm yourself" in server._looks_destructive_to_self(command, tmp_path / "anima", room)
 
 
+@pytest.mark.parametrize("command, refused", [
+    ("rm -rf ~/Application\\ Support/Anima", True), ('rm -rf "$HOME/Application Support/Anima/"', True), ("cd ~/Application\\ Support && rm -rf Anima", True),
+    ("rm -rf ../../../../Anima", True), ("cd ~/Application\\ Support/Anima; rm -rf *", True), ("rm -rf ~/*", True), ("sudo rm -rf ~", True), ("rm -rf / --no-preserve-root", True),
+    ("rm -rf build ; ls", False), ("cd ~ && rm -rf old", False), ("rm -rf ~/Application\\ Support/Anima-old", False), ("rm -rf ~/Application\\ Support/old/*", False),
+    ("ls ~/Application\\ Support/Anima && rm notes.txt", False), ("rm -rf *", False),
+    ("cd ~/Application\\ Support/Anima && rm -rf home", True), ("cd ../../..; sudo rm -rf ./home", True), ("cd ~ && rm -rf 'Application Support/Anima'", True),
+    ("if [ -d ~/Application\\ Support/Anima ]; then rm -rf ~/Application\\ Support/Anima; fi", True), ("cd ~/'Application Support'/Anima && time rm -r home/", True),
+    ("rm -rf ~/Application\\ Support/Anima\\ copy", False), ('rm -rf "$HOME/Application Support/Anima copy"', False), ("cd ~/Application\\ Support/Anima && rm -rf home.old", False),
+    ("mkdir home && rm -rf home", False), ("for d in a b; do rm -rf $d; done", False),
+])
+def test_nor_does_one_that_takes_the_whole_home_along(tmp_path, monkeypatch, command, refused):
+    """On a Mac the home lies in a folder of the program, and `remove the old Anima data` means that one."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (room := tmp_path / "Application Support/Anima/home/rooms/primary").mkdir(parents=True)
+    assert bool(server._looks_destructive_to_self(command, room.parents[1], room)) == refused  # it is only judged here, and never run
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="sh")
 @pytest.mark.parametrize("command, folder", [
     ('ls "$ANIMA_HOME/backups" > backups.txt', "rooms/primary"), ("ls backups > /dev/null", "."), ('cat "$ANIMA_HOME/anima.db" > copy.txt', "rooms/primary"),
@@ -1282,7 +1300,7 @@ def source(tmp_path):
     config = Config(home=tmp_path / "home", self_repo_path=str(repo))
 
     def edit(path, old, new):
-        before = (repo / path).read_text()
+        before = server.self_code_action(config, "primary", action="read", path=path)["content"]
         assert old in before
         result = server.self_code_action(config, "primary", action="write", path=path, content=before.replace(old, new, 1))
         assert (repo / path).read_text() == (before.replace(old, new, 1) if result["ok"] else before)
@@ -1366,6 +1384,41 @@ def test_the_trial_of_an_edit_sees_neither_the_keys_nor_the_home_of_the_creator(
     assert str(tmp_path / "home") not in seen and seen.endswith("['', '']\n") and not (tmp_path / "home" / "anima.db").exists()
 
 
+def test_an_edit_has_to_understand_the_settings_of_this_home(source, tmp_path):
+    """The trial began with new ones, and the real home refused its own at the next start."""
+    (tmp_path / "home").mkdir(exist_ok=True)
+    (tmp_path / "home/config.json").write_text('{"quiet_hours_start": 22}')
+    old, new = "cfg._raw = raw\n", "cfg._raw = raw\n                if raw.get('quiet_hours_start') == 22: raise ValueError('It must be a list')\n"
+    result = source("anima/config.py", old, new)
+    assert not result["ok"] and "It must be a list" in result["check_output"]
+
+
+def test_a_slip_in_the_settings_excuses_no_faulty_edit(source, tmp_path):
+    """The trial failed at once, also without her edit. So the edit was not to blame, and after the next start there was no home any more."""
+    (tmp_path / "home").mkdir(exist_ok=True)
+    (tmp_path / "home/config.json").write_text('{"quiet_hours_start": 22,}')
+    result = source("anima/core/world.py", "from ..config import Config", "from .nowhere import x\nfrom ..config import Config")
+    assert result["rolled_back"] and "nowhere" in result["check_output"]
+    assert source("anima/deploy.py", "24/7", "Day and night")["ok"]
+
+
+def test_an_edit_is_tried_with_a_copy_of_the_settings(source, tmp_path):
+    (tmp_path / "home").mkdir(exist_ok=True)
+    (file := tmp_path / "home/config.json").write_text('{"quiet_hours_start": 22}')
+    source("anima/config.py", "cfg._raw = raw\n", "cfg._raw = raw\n                cfg.config_path.write_text('{}')\n")
+    assert file.read_text() == '{"quiet_hours_start": 22}'
+
+
+def test_an_edit_without_a_text_empties_no_file(home, tmp_path):
+    """The page of the creator was blank at once, and she read that the home runs."""
+    (tmp_path / "repo/anima").mkdir(parents=True)
+    (tmp_path / "repo/anima/app.js").write_text("let page;")
+    home.config.self_repo_path, use = str(tmp_path / "repo"), tools_of(home)
+    use("self_code", action="read", path="anima/app.js")
+    assert "'content' is missing" in use("self_code", action="write", path="anima/app.js", text="let better;")
+    assert (tmp_path / "repo/anima/app.js").read_text() == "let page;"
+
+
 def test_self_code_keeps_a_copy_and_rolls_back_if_the_tests_fail(tmp_path):
     repo, config = tmp_path / "repo", Config(home=tmp_path / "home", self_repo_path=str(tmp_path / "repo"))
     for folder in ("anima", "tests"):
@@ -1375,6 +1428,7 @@ def test_self_code_keeps_a_copy_and_rolls_back_if_the_tests_fail(tmp_path):
     (repo / "anima/x.py").write_text("V = 1\n")
     (repo / "tests/test_store.py").write_text("from anima.x import V\ndef test_v(): assert V < 3\n")
     for value, kept in ((3, False), (2, True)):
+        server.self_code_action(config, "primary", action="read", path="anima/x.py")
         result = server.self_code_action(config, "primary", action="write", path="anima/x.py", content=f"V = {value}\n")
         assert result["ok"] == kept and ("1 passed" if kept else "assert 3 < 3") in result["check_output"]
         assert (repo / "anima/x.py").read_text() == f"V = {value if kept else 1}\n"
@@ -1387,8 +1441,41 @@ def small(tmp_path):
     repo, config = tmp_path / "repo", Config(home=tmp_path / "home", self_repo_path=str(tmp_path / "repo"))
     (repo / "anima").mkdir(parents=True)
     (repo / "anima/x.py").write_text("V = 1\n")
-    write = lambda: server.self_code_action(config, "primary", action="write", path="anima/x.py", content="V = 2\n")
-    return SimpleNamespace(repo=repo, file=repo / "anima/x.py", write=write)
+    act = lambda action, who="primary", content="V = 2\n": server.self_code_action(config, who, action=action, path="anima/x.py", content=content)  # noqa: E731
+    act("read")
+    return SimpleNamespace(repo=repo, file=repo / "anima/x.py", act=act, write=lambda: act("write"))
+
+
+def test_an_edit_takes_back_nothing_that_others_have_changed_since_she_read_the_file(small, monkeypatch):
+    """It holds the whole file. Between her reading and her writing there can be an update, and it was gone without a word."""
+    monkeypatch.setattr(server, "_run_self_checks", lambda *args: (True, ""))
+    small.file.write_text("V = 'by git pull'\n")
+    assert "Read it again" in small.write()["error"] and "Read it first" in small.act("write", "nora")["error"]
+    assert small.file.read_text() == "V = 'by git pull'\n"
+    for who in ("primary", "nora"):
+        small.act("read", who)
+    assert small.write()["ok"] and "Read it again" in small.act("write", "nora", "V = 3\n")["error"] and small.write()["ok"]
+
+
+def test_each_edit_is_checked_together_with_the_one_before(small, monkeypatch):
+    """One resident renamed what the other had just begun to use. Both edits passed, and the home did not start any more."""
+    running, most = [], []
+
+    def check(*args):
+        running.append(1)
+        most.append(len(running))
+        time.sleep(0.05)
+        running.pop()
+        return True, ""
+
+    monkeypatch.setattr(server, "_run_self_checks", check)
+    small.act("read", "nora")
+    both = [threading.Thread(target=small.act, args=("write", who)) for who in ("primary", "nora")]
+    for one in both:
+        one.start()
+    for one in both:
+        one.join()
+    assert max(most) == 1
 
 
 def test_an_edit_is_committed_without_the_signature_of_the_owner(small, monkeypatch):
@@ -1539,6 +1626,99 @@ def test_the_journal_shows_as_many_wakings_as_asked_for(home, capsys):
     assert command(home, "journal", "--limit", "35") == 0
     said = capsys.readouterr().out
     assert said.count("Summary: Waking") == 35 and "Waking 39" in said and "Waking 4\n" not in said and "done (2026-01-01 19:00 JST, 0 steps, m)" in said
+
+
+def by_command(home):
+    """`anima model` in a terminal is another process."""
+    with closing(World(Config.load(home.config.home))) as other:
+        other.set_model("openai:other", being_id="primary", role="fallback")
+
+
+def test_nobody_goes_on_looking_for_a_change_after_the_next_attempt_has_worked(home):
+    replies = [ProviderError("HTTP 503: overloaded", status=503), (Reply(tool_calls=[ToolCall(id="1", name="sleep", arguments={"summary": "Quiet."})]), "openai:main")]
+    with patch.object(home.router, "complete_with_failover", side_effect=replies):
+        home.handle_creator_input("Hello?", wake_async=False)
+        assert home.store.query("SELECT key FROM kv WHERE key LIKE 'failed_with:%'") == [{"key": "failed_with:primary"}]
+        with home.store.tx() as c:
+            c.execute("UPDATE beings SET next_wake_at='2001-01-01T00:00:00+00:00'")
+        home.step_once()
+    assert not home.store.query("SELECT key FROM kv WHERE key LIKE 'failed_with:%'")
+
+
+def test_after_a_restart_with_the_right_key_it_does_not_wait_either(home):
+    """He wrote the key into .env and started the home again."""
+    failing, asked = Mock(side_effect=ProviderError("HTTP 401: wrong key", status=401)), Mock(return_value=(Reply(tool_calls=[
+        ToolCall(id="1", name="sleep", arguments={"summary": "Quiet."})]), "openai:main"))
+    with patch.object(home.router, "complete_with_failover", failing):
+        home.handle_creator_input("Hello?", wake_async=False)
+    for key, expected in (("", 0), ("right", 1)):
+        (home.config.home / ".env").write_text(f"OPENAI_API_KEY={key}\n")
+        with closing(World(Config.load(home.config.home))) as again:
+            again.router.complete_with_failover = asked
+            again.step_once()
+        assert asked.call_count == expected and len(home.store.query("SELECT value FROM kv WHERE key LIKE 'failed_with:%'")) == 1 - expected
+
+
+@pytest.mark.parametrize("when", ["she sleeps", "she tries", "her conversation has broken off"])
+@pytest.mark.parametrize("change", [
+    lambda home: home.set_model("openai:other", being_id="primary"), by_command, lambda home: home.config.mutate(lambda c: c.api_keys.update(openai="right")),
+    lambda home: home.config.mutate(lambda c: c.providers.update(openai={"base_url": "http://127.0.0.1:9/v1"})),
+    lambda home: (home.config.home / ".env").write_text("OPENAI_API_KEY=right\n"), None], ids=["model", "command", "key", "address", "key in .env", "nothing"])
+def test_what_has_failed_is_tried_again_as_soon_as_he_has_changed_something(home, change, when):
+    """The server was off, or the key was missing. He corrected that, and his letter waited for the next attempt, up to ten minutes."""
+    asked = []
+
+    def model(*args, messages, **kwargs):
+        if "Connection check" in messages[0]["text"]:
+            raise ProviderError("HTTP 503: overloaded", status=503)
+        asked.append(messages)
+        if when == "her conversation has broken off" and len(asked) == 1:
+            return Reply(tool_calls=[ToolCall(id="1", name="list_notes", arguments={})]), "openai:main"
+        if when == "she tries" and change and len(asked) == 1:
+            change(home)
+        raise ProviderError("HTTP 503: overloaded", status=503)
+
+    with patch.object(home.router, "complete_with_failover", side_effect=model):
+        home.handle_creator_input("Hello?", wake_async=False)
+        before = len(asked)
+        assert before == 1 + (when == "her conversation has broken off")
+        if when != "she tries":
+            home.step_once()
+            assert len(asked) == before
+            if change:
+                change(home)
+        for _ in range(3):  # at once, and only once
+            home.step_once()
+        assert len(asked) == before + bool(change)
+
+
+@pytest.mark.parametrize("way", ["bot", "terminal"])
+def test_whoever_chooses_a_model_without_a_key_is_told(home, capsys, way):
+    """`Set primary model`, and from then on no letter was answered."""
+    if way == "bot":
+        said = home.handle_creator_input("/model anthropic:claude-opus-5-6", wake_async=False)
+        assert said["ok"] and "to `anthropic:claude-opus-5-6`." in said["reply"]
+        said = said["reply"]
+    else:
+        with patch.object(cli, "_world", return_value=home), patch.object(home, "close"):
+            assert cli.main(["model", "anthropic:claude-opus-5-6"]) == 0
+        said = capsys.readouterr().err
+    assert "There is no API key for anthropic here." in said and home.get_being()["model"] == "anthropic:claude-opus-5-6"
+    home.config.api_keys["anthropic"] = "x"
+    assert not home.set_model("anthropic:claude-opus-5-6", being_id="primary")["problem"] and not home.set_model("", being_id="primary", role="fallback")["problem"]
+
+
+def test_the_bot_says_how_many_it_has_left_out(home):
+    ask = lambda command: home.handle_creator_input(command, wake_async=False)["reply"]  # noqa: E731
+    skills = SkillManager(home.config.rooms_dir, "primary")
+    for n in range(12):
+        skills.save_skill(f"steps-{n}", content="Look it up.", summary=f"Steps {n}")
+        home.approvals.create(being_id="primary", action_type="external_action", summary=f"Question {n}")
+    assert ask("/skills").count("`steps-") == 12 and "more" not in ask("/skills")
+    assert ask("/approve").count("Question") == 10 and "… and 2 more. The page and `anima approvals list` show all of them." in ask("/approve")
+    for n in range(12, 35):
+        skills.save_skill(f"steps-{n}", content="Look it up.", summary=f"Steps {n}")
+    assert ask("/skills").count("`steps-") == 30 and "… and 5 more." in ask("/skills")
 
 
 @pytest.mark.parametrize("text, refused", [

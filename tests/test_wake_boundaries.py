@@ -18,7 +18,7 @@ from anima.channels.telegram import TelegramBridge
 from anima.config import Config
 from anima.core.being import create_being_record
 from anima.core.monitors import MAX_WATCHED_BYTES
-from anima.core.world import World
+from anima.core.world import World, _HomeLock
 from anima.providers.base import ProviderError, Reply, ToolCall
 from anima.store import Store
 from anima.tools.registry import ToolContext, execute_tool
@@ -2785,7 +2785,7 @@ def test_failed_settings_write_does_not_restore_removed_values(home, web):
     cfg.morning_briefing_time = "08:59"
     with patch("anima.config.os.replace", side_effect=OSError("disk full")):
         if web:
-            assert post_json(home, "/api/settings", {"telegram_bot_token": "NEW:example"})[0] == 500
+            assert post_json(home, "/api/settings", {"telegram_bot_token": "222:example"})[0] == 500
         else:
             assert not cfg.mutate(lambda c: setattr(c, "telegram_bot_token", "NEW:example"))["ok"]
     assert cfg.mutate(lambda c: setattr(c, "ui_language", "uk"))["ok"]
@@ -4058,7 +4058,7 @@ def test_approval_owner_and_requested_id_are_visible_across_creator_channels(hom
     home.config.save()
     for i in range(22):
         home.approvals.create(being_id=nora if i % 2 else "primary", action_type="external_action",
-                              summary="Same request", payload={"text": "Same message"})
+                              summary="Same request", payload={"text": f"Same message, attempt {i // 2}"})
     assert nora in home.handle_creator_input("/approval 2")["reply"]
     assert nora in home.handle_creator_input("/approve")["reply"]
     telegram = TelegramBridge(home)
@@ -7135,14 +7135,15 @@ def test_activity_shows_decisions_before_newer_unrelated_requests(home, outcome)
     with patch.object(home.email_channel, "send_approved_email", side_effect=[result]):
         home.approvals.decide(item["id"], approve=True)
     view = home.activity_snapshot()
-    assert len(view["pending_approvals"]) == 15
+    assert len(view["pending_approvals"]) == 18  # each of them, as nothing else tells the creator of the oldest
     delivery, = view["recent_deliveries"]
     assert delivery["id"] == item["id"]
     assert delivery["status"] == {"sent": "executed", "timeout": "delivery_unknown", "failed": "failed"}[outcome]
     assert not home.activity_snapshot(nora)["recent_deliveries"]
 
 
-def test_event_stream_refreshes_after_other_process_rejects_an_approval(home):
+@pytest.mark.parametrize("change", ["approval", "settings"])  # `anima computer mode off` changes only config.json
+def test_event_stream_refreshes_after_a_change_of_another_process(home, change):
     import queue
     from anima.web.server import _make_handler
     home.set_paused(True)
@@ -7155,7 +7156,9 @@ def test_event_stream_refreshes_after_other_process_rejects_an_approval(home):
     q = Mock()
     with closing(World(Config.load(home.config.home))) as again:
         def idle(timeout):
-            if q.get.call_count == 2:
+            if q.get.call_count == 2 and change == "settings":
+                assert again.config.mutate(lambda c: setattr(c, "computer_use_mode", "off"))["ok"]
+            elif q.get.call_count == 2:
                 assert again.approvals.decide(item["id"], approve=False)["ok"]
             if q.get.call_count == 4:
                 raise BrokenPipeError
@@ -7167,7 +7170,8 @@ def test_event_stream_refreshes_after_other_process_rejects_an_approval(home):
     assert len(writes) == 4
     assert writes[1] == writes[3] == b": ping\n\n"
     assert b"event: home_status\n" in writes[2]
-    assert not home.activity_snapshot()["pending_approvals"]
+    assert bool(home.activity_snapshot()["pending_approvals"]) == (change == "settings")
+    assert (home.config.computer_use_mode == "off") == (change == "settings")
 
 
 @pytest.mark.parametrize("kind", ["weekly", "daily", "extra"])
@@ -8960,6 +8964,23 @@ def test_wake_must_still_be_due_after_concurrent_monitor_change_during_recall(ho
         assert ("Travel meeting" in prompt(home)) == (change == "normal")
         assert ("Please check the map" in prompt(home)) == (other == "creator")
     assert not home.step_once()
+
+
+@pytest.mark.parametrize("runs", [True, False])
+def test_wait_sleep_says_that_nothing_runs(home, monkeypatch, capsys, runs):
+    """Her waking was cut off when he stopped the service, and it waited for its end until the time was over."""
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET status='awake'")
+    monkeypatch.setattr(cli, "_world", lambda args: home)
+    monkeypatch.setattr(home, "close", Mock())
+    monkeypatch.setattr(cli.time, "sleep", Mock())
+    other = _HomeLock(home.config.home / ".daemon.lock")
+    assert not runs or other.acquire()
+    assert cli.main(["--home", str(home.config.home), "wait-sleep", "--timeout", "1"]) == 1
+    said = capsys.readouterr().err
+    assert "Timed out waiting for" in said and said.count("the home does not seem to run") == int(not runs)
+    if runs:
+        other.release()
 
 
 @pytest.mark.parametrize("active", ["worker", "sending", "wake", "queued"])

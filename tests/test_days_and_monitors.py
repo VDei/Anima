@@ -365,6 +365,44 @@ def test_the_talks_of_a_conference_wake_her_for_a_few_and_his_own_meeting_is_amo
     assert len(signals(home, "calendar_conflict")) == 10  # in the afternoon all that were left came at once
 
 
+def test_what_is_left_of_a_conference_in_the_afternoon_is_not_told_at_once(home):
+    """Five rooms with a talk each hour. As soon as thirty overlaps were left, all of them were told."""
+    calendar(home, *(event(f"Talk {n}-{slot}", NOON + timedelta(hours=slot), 50) for slot in range(8) for n in range(5)))
+    home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 0})
+    for hours in range(-1, 8):
+        home.monitors.tick_due(now_utc=NOON + timedelta(hours=hours))
+    assert len(signals(home)) == 10
+
+
+@pytest.mark.parametrize("shifts", [5, 9])
+def test_two_meetings_of_his_that_collide_are_told_beside_the_shifts_of_his_colleagues(home, shifts):
+    """He has the rota of his ward as a calendar. Its overlaps took all ten places of the day, and of his own two she never heard."""
+    calendar(home, name="own.ics")
+    calendar(home, *(event(f"Shift {n}", NOON - timedelta(hours=4), 8 * 60) for n in range(shifts)), name="rota.ics")
+    home.config.calendar_ics_paths = [str(home.config.home / name) for name in ("own.ics", "rota.ics")]
+    home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 0})
+    for hours in range(23, 19, -1):
+        home.monitors.tick_due(now_utc=NOON - timedelta(hours=hours))
+    paths = home.config.calendar_ics_paths
+    calendar(home, event("Interview", NOON), event("Board", NOON + timedelta(minutes=30)), name="own.ics")
+    home.config.calendar_ics_paths = paths
+    for minutes in (0, 15):  # each look tells at most ten
+        home.monitors.tick_due(now_utc=NOON - timedelta(hours=19) + timedelta(minutes=minutes))
+    assert any("Interview" in row["summary"] and "Board" in row["summary"] for row in home.store.query("SELECT summary FROM life_signals"))
+
+
+def test_the_dentist_is_told_in_a_family_with_a_calendar_for_each(home):
+    """Office, shift, school and so on of five people overlap each day. These ten were all that she heard of."""
+    calendars = [calendar(home, event(f"Work {n}", NOON - timedelta(hours=4), 8 * 60), name=f"{n}.ics") for n in range(5)]
+    home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 0})
+    for hours in (23, 22, 21, 20):
+        if hours == 21:
+            calendar(home, event("Work 0", NOON - timedelta(hours=4), 8 * 60), event("Dentist", NOON), name="0.ics")
+        home.config.calendar_ics_paths = [str(path) for path in calendars]
+        home.monitors.tick_due(now_utc=NOON - timedelta(hours=hours))
+    assert len([row for row in home.store.query("SELECT summary FROM life_signals") if "Dentist" in row["summary"]]) == 5
+
+
 def test_an_overlap_is_found_behind_a_large_conference(home):
     talks = [event(f"Talk {slot}-{n}", NOON + timedelta(hours=slot), 50) for slot in range(8) for n in range(300)]
     calendar(home, event("Trip", NOON - timedelta(hours=1), 700), *talks, event("Dentist", NOON + timedelta(hours=9)))

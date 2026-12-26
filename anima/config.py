@@ -146,6 +146,9 @@ def _read_dotenv(path: Path) -> dict[str, str]:
 _ABSENT = object()  # marks a dict entry that one side of a merge does not have
 
 
+ZONES = "Names look like Europe/Kyiv, and Windows needs `pip install tzdata` for them."
+
+
 def _merge(seen: Any, ours: Any, theirs: Any) -> Any:
     """Three-way merge of one setting: our own change wins, otherwise take theirs. Dicts merge by entry."""
     if isinstance(ours, dict) and isinstance(theirs, dict):
@@ -156,6 +159,26 @@ def _merge(seen: Any, ours: Any, theirs: Any) -> Any:
         }
         return {key: val for key, val in merged.items() if val is not _ABSENT}
     return theirs if ours == seen else ours
+
+
+def _read_settings(text: str, where: Path) -> Any:
+    """Of two entries with one name the last one counts in JSON. But whoever pastes a block above the empty one that stands there already means his own."""
+    twice: set[str] = set()
+
+    def entries(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        found: dict[str, Any] = {}
+        for name, value in pairs:
+            if name in found:
+                twice.add(name)
+            if name not in found or value not in ({}, [], "", None):
+                found[name] = value
+        return found
+
+    settings = json.loads(text, object_pairs_hook=entries)
+    if twice:
+        log.warning("Two entries have the same name in %s: %s. The last one that is not empty counts, and the other one is lost with the next change.",
+                    where, ", ".join(sorted(twice)))
+    return settings
 
 
 def default_home_dir() -> Path:
@@ -255,6 +278,7 @@ class Config:
     _raw: dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)  # parsed config.json
     _disk_stamp: tuple[int, ...] = field(default=(), init=False, repr=False, compare=False)
     _bad_stamp: tuple[int, ...] = field(default=(), init=False, repr=False, compare=False)
+    _odd_zone: str = field(default="", init=False, repr=False, compare=False)  # that was named in the log
     _assigned: set[str] = field(default_factory=set, init=False, repr=False, compare=False)  # set here since the last save
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -419,10 +443,13 @@ class Config:
     def get_timezone(self) -> Any:
         # astimezone().tzinfo captures today's offset only. Calendar arithmetic
         # needs the rules for the date of the event, including DST transitions.
-        env_zone = os.environ.get("TZ", "").lstrip(":")
-        for name in (str(self.user_timezone or "").strip(), env_zone):
+        env_zone, own_zone = os.environ.get("TZ", "").lstrip(":"), str(self.user_timezone or "").strip()
+        for name in (own_zone, env_zone):
             if name and (zone := find_zone(name)):
                 return zone
+            if name and name == own_zone and name != self._odd_zone:
+                self._odd_zone = name
+                log.warning("The time zone '%s' of config.json is unknown here, so the clock of this computer counts. %s", name, ZONES)
         if not env_zone or os.path.isabs(env_zone):
             try:
                 with Path(env_zone or "/etc/localtime").open("rb") as localtime:
@@ -561,7 +588,7 @@ class Config:
         try:
             disk = Config.load(self.home)
         except ValueError as exc:
-            raise OSError(f"{self.config_path} is not valid JSON: {exc}") from exc
+            raise OSError(str(exc) if str(self.config_path) in str(exc) else f"{self.config_path}: {exc}") from exc
         changes: dict[str, Any] = {}
         absent: set[str] = set()
         for name, value in disk._synced.items():
@@ -619,6 +646,9 @@ class Config:
             try:
                 try:
                     os.chmod(tmp_path, 0o600)
+                    if os.name != "nt" and os.geteuid() == 0:  # typed as root, but the service has a user of its own
+                        owner = self.home.stat()
+                        os.chown(tmp_path, owner.st_uid, owner.st_gid)
                 except OSError:
                     pass
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -676,7 +706,10 @@ class Config:
         home_path = Path(home).expanduser().resolve() if home else default_home_dir()
         cfg = cls(home=home_path)
         if cfg.config_path.exists():
-            raw = json.loads(cfg.config_path.read_text(encoding="utf-8"))
+            try:
+                raw = _read_settings(cfg.config_path.read_text(encoding="utf-8"), cfg.config_path)
+            except ValueError as exc:
+                raise ValueError(f"{cfg.config_path} is not valid JSON: {exc}") from None
             if isinstance(raw, dict):
                 cfg._raw = raw
                 for key in (

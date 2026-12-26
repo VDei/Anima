@@ -164,14 +164,19 @@ class ComputerController:
 
     def request_access(self, being_id: str, reason: str, minutes: int = 30) -> dict[str, Any]:
         mins = max(5, min(240, int(minutes or 30)))
+        reason = str(reason or "To help with a task on your desktop.").strip()
+        if len(reason) > 400:
+            raise ValueError(f"The reason has {len(reason)} characters, and there is room for 400, so nobody was asked. Make it shorter.")
         req = {
             "being_id": being_id,
-            "reason": str(reason or "To help with a task on your desktop.").strip()[:400],
+            "reason": reason,
             "minutes": mins,
             "requested_at": datetime.now(timezone.utc).isoformat(),  # tells it from any other
         }
         with self.store.tx():
             requests = self._requests()
+            if same := next((r for r in self._requests(hours=1) if all(r.get(key) == req[key] for key in ("being_id", "reason", "minutes"))), None):
+                return same  # small models repeat themselves. A later one renews it and tells him once more
             late = [r for r in self._requests(hours=48) if r not in requests and r["being_id"] != being_id]
             place = next((n for n, r in enumerate(requests) if r["being_id"] == being_id), len(requests))
             self._save_requests([*requests[:place], req, *requests[place + 1:], *late])
@@ -297,6 +302,8 @@ class ComputerController:
             c.execute("DELETE FROM life_signals WHERE being_id = ? AND dedup_key LIKE 'computer_use:%' "
                       "AND consumed_at IS NULL AND episode_id IS NULL", (being_id,))
 
+        if act in ("click", "double_click", "right_click", "move") and None in (args.get("x"), args.get("y")):
+            return {"ok": False, "error": f"Nothing was done: '{act}' needs both x and y."}
         remote_url = str(getattr(self.config, "computer_use_remote_url", "") or "").strip()
         perform = RemoteComputerClient(remote_url, self.config.get_computer_use_token()).execute_action if remote_url else self.execute_local_action
         granted_at = (self.store.kv_get(KV_GRANT) or {}).get("granted_at")

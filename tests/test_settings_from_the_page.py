@@ -52,6 +52,29 @@ def test_a_value_is_refused_rather_than_cut(home, save, field, longest, too_long
     assert getattr(home.config, field) == longest and not home.config.email_address  # nothing of it was saved
 
 
+@pytest.mark.parametrize("field, never, works, said", [
+    ("telegram_bot_token", "Done! Use 123:abc", "123:abc-DEF_1", "not that of a Telegram bot"), ("telegram_chat_id", "@vlad", "-1001234", "The chat ID is a number"),
+    ("email_allowed_senders", ["me@example.org", "Vlad"], ["Vlad <me@example.org>"], "'Vlad' holds no email address"),
+    ("provider_urls", {"splash": "100.64.0.2:8000/v1"}, {"splash": "http://100.64.0.2:8000/v1"}, "begins with http://"),
+    ("provider_url", {"provider": "splash", "base_url": "100.64.0.2:8000/v1"}, {"provider": "splash", "base_url": "HTTP://100.64.0.2:8000/v1"}, "begins with http://"),
+    ("lora_auto_monthly", True, False, "needs a base model"),
+])
+def test_what_would_never_work_is_not_saved(home, save, field, never, works, said):
+    """`Settings saved`, and then no bot, no letter, no model and no training, and nobody said why."""
+    before = home.config.to_dict()
+    status, answer = save(**{field: never, "ui_language": "uk"})
+    assert status == 400 and said in answer["error"] and home.config.to_dict() == before
+    assert save(**{field: works, "ui_language": "uk"})[0] == 200 and home.config.ui_language == "uk"
+
+
+def test_the_monthly_training_can_be_switched_on_together_with_its_model(home, save):
+    assert save(lora_auto_monthly=True, lora_base_model="some/model")[0] == 200
+    assert save(lora_auto_monthly=True)[0] == 200  # it is there already
+    assert save(lora_auto_monthly=True, lora_base_model="")[0] == save(lora_base_model="")[0] == 400
+    home.config.lora_base_model = ""  # as an earlier build has saved it
+    assert save(ui_language="uk")[0] == save(lora_auto_monthly=False)[0] == 200
+
+
 def test_an_emptied_field_is_really_empty_or_back_at_its_default(home, save):
     usual = home.config.provider_settings("splash")["base_url"]
     assert save(provider_urls={"splash": "http://127.0.0.1:3/v1"}, telegram_chat_id="42", user_timezone="Europe/Kyiv")[0] == 200

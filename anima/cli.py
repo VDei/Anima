@@ -7,6 +7,7 @@ import builtins
 import http.client
 import json
 import logging
+import os
 import re
 import sqlite3
 import sys
@@ -14,12 +15,14 @@ import time
 from pathlib import Path
 from typing import Any, Sequence
 
-from .channels.telegram import TelegramBridge
-from .config import Config
+from .channels.telegram import TelegramBridge, wrong_setting
+from .config import ZONES, Config
+from .core.being import BeingRoom
 from .core.charter import _wake_time
 from .core.world import HomeInUse, World
 from .providers.base import ProviderError
 from .store import age_of_copy, damage_in
+from .timezones import find_zone
 from .web.server import run_ui
 
 
@@ -78,7 +81,7 @@ def cmd_init(args: argparse.Namespace) -> int:
             return 1
         if args.wake:
             print("Running first waking...")
-            res = w.wake_being(being["id"], "birth")
+            res = w.wake_being(being["id"], "manual")
             if res.get("skipped"):
                 print(f"First waking skipped ({res['skipped']}).")
                 return 0 if res["skipped"] == "already_awake" else 1
@@ -159,6 +162,8 @@ def cmd_say(args: argparse.Namespace) -> int:
         if new_replies:
             for m in new_replies:
                 print(m["content"])
+                for file in m["attachments"]:
+                    print(f"[File: {BeingRoom(w.config.rooms_dir, bid).root / str(file.get('room_path') or file.get('filename') or '')}]")
         elif res.get("paused"):
             print("Letter stored. The home is paused, so she will read it after `anima resume`.")
         elif ep.get("skipped"):
@@ -186,6 +191,8 @@ def cmd_model(args: argparse.Namespace) -> int:
         res = w.set_model(args.spec, being_id=None if args.all else _resident_id(w, args.being), role=args.role)
         label = res["model"] or "(cleared)"
         print(f"Set {res['role']} model to `{label}` for: {', '.join(res['updated_beings'])}")
+        if res["problem"]:
+            print(res["problem"], file=sys.stderr)
         return 0
     finally:
         w.close()
@@ -222,7 +229,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     w = _world(args)
     try:
         w.ensure_initialized()
-        print(f"Home: {w.config.home} | Paused: {w.is_paused()} | UI lang: {w.config.ui_language}")
+        print(f"Home: {w.config.home} | Running: {'yes' if w.runs_elsewhere() else 'no (a build from before December 2026 does not show it)'}"
+              f" | Paused: {w.is_paused()} | UI lang: {w.config.ui_language}")
         for b in w.list_beings():
             st = b["state"]
             print(
@@ -412,6 +420,8 @@ def cmd_computer_bridge(args: argparse.Namespace) -> int:
 
     w = _world(args)
     try:
+        if not args.token:
+            _which_token_counts(w.config, w.config.computer_use_token, "COMPUTER_USE_TOKEN")
         token = (args.token or w.config.get_computer_use_token()).strip()
         if not token:
             token = secrets.token_urlsafe(32)
@@ -443,6 +453,8 @@ def cmd_browser_bridge(args: argparse.Namespace) -> int:
     from .tools.browser import LocalPlaywrightController, create_browser_bridge_server, playwright_available
 
     cfg = Config.load(args.home)
+    if not args.token:
+        _which_token_counts(cfg, cfg.browser_bridge_token, "BROWSER_BRIDGE_TOKEN")
     token = (args.token or cfg.get_browser_bridge_token()).strip()
     if not token:
         token = secrets.token_hex(32)
@@ -554,6 +566,9 @@ def cmd_chatgpt(args: argparse.Namespace) -> int:
 def cmd_telegram(args: argparse.Namespace) -> int:
     w = _world(args)
     try:
+        if problem := wrong_setting((args.token or "").strip(), (args.chat_id or "").strip()):
+            print(f"{problem} So nothing was saved.", file=sys.stderr)
+            return 1
         if args.token:
             w.config.telegram_bot_token = args.token.strip()
         if args.chat_id:
@@ -579,6 +594,13 @@ def cmd_telegram(args: argparse.Namespace) -> int:
         return 0
     finally:
         w.close()
+
+
+def _which_token_counts(cfg: Config, saved: str, variable: str) -> None:
+    """The first start of a bridge saves a token of its own. One that is entered in .env later would be ignored without a word."""
+    if saved.strip() and (other := cfg._lookup_env_or_dotenv(variable)) and other != saved.strip():
+        print(f"The token in {cfg.config_path} counts, and not the other one in {variable}. If that one is meant, remove "
+              f"\"{'computer_use_token' if 'COMPUTER' in variable else 'browser_bridge_token'}\" from the file.", file=sys.stderr)
 
 
 def cmd_server_mode(args: argparse.Namespace) -> int:
@@ -610,12 +632,16 @@ def cmd_wait_sleep(args: argparse.Namespace) -> int:
         return 1
     w = _world(args)
     try:
-        deadline = time.monotonic() + float(args.timeout)
+        deadline, told = time.monotonic() + float(args.timeout), False
         while True:
             active = w.work_in_progress()
             if not active:
                 print("All beings are sleeping. No active background tasks or email sends.")
                 return 0
+            if not told and not w.runs_elsewhere():
+                told = True
+                print(f"Waiting for {', '.join(active)}, although the home does not seem to run. If you have stopped it, press Ctrl+C and go on: what was cut off "
+                      "goes on after the next start. If not, just wait: a build from before December 2026 does not show that it runs.", file=sys.stderr, flush=True)
             if time.monotonic() >= deadline:
                 print("Timed out waiting for " + ", ".join(active), file=sys.stderr)
                 return 1
@@ -668,6 +694,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         being = w.ensure_initialized()
         print(f"[OK] Home database: {w.config.db_path}")
         print(f"[OK] Primary being: {being['name']} ({being['model']})")
+        if (zone := str(cfg.user_timezone or "").strip()) and not find_zone(zone):
+            print(f"[WARN] The time zone '{zone}' of config.json is unknown here, so the clock of this computer counts. {ZONES}", file=sys.stderr)
         local = w.router.discover_local_models()
         print(f"[INFO] Local models reachable: {len(local)}")
         for m in local:
@@ -1020,11 +1048,17 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if hasattr(sys.stdout, "reconfigure"):
+    if args.cmd in ("ui", "run", "computer-bridge", "browser-bridge", "chatgpt") and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)  # so that the log of a service shows each line at once, and has it after a stop
     logging.lastResort.setFormatter(_HarmlessLog())  # it writes the warnings to stderr, as nothing here sets up another handler
     try:
-        return int(args.func(args))
+        code = int(args.func(args))
+        if sys.stdout:  # it can be closed, as with `anima pause >&-`
+            sys.stdout.flush()
+        return code
+    except BrokenPipeError:  # the reader has seen enough, as `head` and `grep -q` do
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
     except ValueError as exc:
         # One line is enough for an unknown resident or a model without a name. A damaged file (a kind of ValueError
         # too) says more with the trace, and so does the log of a service.

@@ -517,26 +517,28 @@ def test_mistyped_bot_token_does_not_replace_the_working_one(home: World, monkey
         return verify_bot
 
     monkeypatch.setattr(TelegramBridge, "verify_bot", lambda self: {"result": {"username": "anima_bot"}})
-    _cli(home, "telegram", "--token", "GOOD", "--chat-id", "777")
-    assert (_on_disk(home)["telegram_bot_token"], _on_disk(home)["telegram_chat_id"]) == ("GOOD", "777")
+    _cli(home, "telegram", "--token", "1:GOOD", "--chat-id", "777")
+    assert (_on_disk(home)["telegram_bot_token"], _on_disk(home)["telegram_chat_id"]) == ("1:GOOD", "777")
 
-    args = ["--home", str(home.config.home), "telegram", "--token", "TYPO"]
+    args = ["--home", str(home.config.home), "telegram", "--token", "1:TYPO"]
     for status in (401, 404):
         monkeypatch.setattr(TelegramBridge, "verify_bot", refuse(status))
         assert cli.main(args) == 1
-        assert _on_disk(home)["telegram_bot_token"] == "GOOD"
-        assert "nothing was saved" in capsys.readouterr().err
+        assert _on_disk(home)["telegram_bot_token"] == "1:GOOD"
+        assert "nothing was saved" in capsys.readouterr().err.lower()
 
     monkeypatch.setattr(TelegramBridge, "verify_bot", refuse(503))  # cannot tell: keep it, as when set up offline
     assert cli.main(args) == 1
-    assert _on_disk(home)["telegram_bot_token"] == "TYPO"
+    assert _on_disk(home)["telegram_bot_token"] == "1:TYPO"
+    assert cli.main([*args[:2], "telegram", "--chat-id", "@vlad"]) == 1 and "The chat ID is a number" in capsys.readouterr().err
+    assert _on_disk(home)["telegram_chat_id"] == "777"
 
 
 @pytest.mark.parametrize("token", ["123456:AAH broken", "123456:AAH\nbroken", "123456:AAH\u2026", "123456:\u0410\u0410H"])
 def test_bot_token_damaged_by_copy_and_paste_does_not_replace_the_working_one(home: World, token: str, capsys) -> None:
     assert cli.main(["--home", str(home.config.home), "telegram", "--token", token]) == 1
     assert _on_disk(home)["telegram_bot_token"] == "TEST_TOKEN"
-    assert "nothing was saved" in capsys.readouterr().err
+    assert "nothing was saved" in capsys.readouterr().err.lower()
 
 
 # ---- 2. A bad Telegram update must not hold back the ones behind it ----
@@ -1064,7 +1066,7 @@ def test_bot_starts_once_a_token_is_set(home: World, bot: BotApi, bridge: Telegr
     bot.push(text="hello")
     bridge.start()
     other = Config.load(home.config.home)
-    other.telegram_bot_token = "TEST_TOKEN"
+    other.telegram_bot_token = "1:TEST_TOKEN"
     other.save()
     deadline = time.monotonic() + 10
     while not _letters(home) and time.monotonic() < deadline:
@@ -1085,11 +1087,12 @@ def test_bot_loop_survives_a_token_of_the_wrong_type(home: World, bot: BotApi, b
         return 0
 
     bridge.poll_once = edited_during_the_poll  # type: ignore[method-assign]
+    home.config.telegram_bot_token = "1:TEST_TOKEN"
     bot.push(text="hello")
     bridge.start()
     assert switched_off.wait(10)
     time.sleep(0.1)
-    home.config.telegram_bot_token = "TEST_TOKEN"
+    home.config.telegram_bot_token = "1:TEST_TOKEN"
     deadline = time.monotonic() + 10
     while not _letters(home) and time.monotonic() < deadline:
         time.sleep(0.01)

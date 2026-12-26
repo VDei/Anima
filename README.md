@@ -114,12 +114,14 @@ Anima/
 │   └── web/
 │       ├── server.py          # ThreadingHTTPServer REST API (incl. MCP, peers, monitors) + SSE stream
 │       └── static/            # Editorial Light/Dark Web UI (split-pane settings, safe Markdown, zero innerHTML)
-└── tests/                     # Automated pytest suite (3869 tests)
+└── tests/                     # Automated pytest suite (4042 tests)
 ```
 
 ---
 
 ## Quick Start
+
+In the Terminal of a Mac, type `setopt interactive_comments` first. Without it zsh takes the lines with `#` in these blocks for commands and answers each with an error.
 
 ### 1. Install
 
@@ -231,7 +233,7 @@ anima model --role fallback chatgpt:gpt-6.2-sol
 Federation is enabled by default, but no port opens and nothing is sent until a shared token is set. Set the same `FEDERATION_TOKEN` on both homes, in **Settings → Federation**, in their environments or in local `.env` files, and run each home with `anima ui` or `anima run`. The dedicated listener defaults to `127.0.0.1:8427`. For homes on different devices, set the listen host (`federation_listen_host` in `config.json`) to that device's own Tailscale IP. Use the other home's address and `federation_listen_port` for its peer entry. Both homes need a peer entry to initiate conversations in either direction.
 
 ```bash
-# Replace the example address with the other home's Tailscale IP.
+# Put the Tailscale IP of the other home in place of the example address.
 anima peer add --name tess --url http://100.64.0.2:8427
 anima peer ping --name tess
 ```
@@ -290,7 +292,7 @@ anima doctor [--live]                               # Check DB health & ping con
 
 Five switches decide which of these a resident has: web access, connectors, federation, Computer Use and Server Mode. A tool that is switched off is hidden from her and refused if she calls it anyway. Life Partner mode is not one of them: it only turns automatic briefings, check-ins and the habit profile on and off.
 
-With Server Mode on, which is the default, she has a shell under your user account. It can reach everything you can, so she could change the other switches or decide her own approval requests. Turn Server Mode off (`anima server-mode off`) if the switches and approvals have to bind her. They do not bind her either while she may use the computer on which you open the page of the home. An approval covers the command that you read, not the files that it starts. With Server Mode off, a command that names a file in her room is refused, because she could change that file later. A command can also hide such a path, so approve only what you understand.
+With Server Mode on, which is the default, she has a shell under your user account. It refuses the usual commands that would delete the database of the home, its daily copies or a folder that holds them. That is a guard against accidents and no lock. The shell can reach everything you can, so she could change the other switches or decide her own approval requests. Turn Server Mode off (`anima server-mode off`) if the switches and approvals have to bind her. They do not bind her either while she may use the computer on which you open the page of the home. An approval covers the command that you read, not the files that it starts. With Server Mode off, a command that names a file in her room is refused, because she could change that file later. A command can also hide such a path, so approve only what you understand.
 
 ---
 
@@ -342,6 +344,8 @@ If a letter had to wait because the home was off, she sees when you have written
 
 A letter to a paused home waits until `/resume`. The page and the command line say so when you send it. In Telegram it gets no answer, and `/status` begins with the pause.
 
+Some things the home decides by simple rules and without a model, and such a rule can be wrong. Bills and alarms among the letters are found by words, so an unusual wording waits until she wakes by herself. The language of a voice message is taken from its letters and some common words, so a short text can get the voice of another language. If she writes the same letter to you twice in one waking, the second one is not sent. An entry of a calendar that gives no lasting IDs is known by its title, time and place, so one that has moved counts as a new one. And what is the program of a conference is a matter of numbers, see above.
+
 ## Testing
 
 ```bash
@@ -349,7 +353,7 @@ pip install -e ".[dev]"
 pytest -v
 ```
 
-The test suite (**3869 tests**) verifies SQLite immutability triggers (including `mental_model_history`), multilingual hybrid recall (including `superseded_by` contradiction chains, Ebbinghaus recency/reinforcement, `[[wikilinks]]` 1-hop graph expansion, and Living Mental Models) & semantic embeddings, read-only memory/wikilink graph linting (`anima lint`), sleep dreaming with Living Mental Models + protected `caveat` fields + preserved `message_creator` replies & LoRA export/validation, cross-episode `## Recent Conversation` budgeting & on-demand `view_message_image` security, mid-episode live creator message injection, SQLite FTS5 tool-output offload (`inspect_output`), multi-backend web search (`Tavily → SearXNG → Bing → DuckDuckGo`) & `Tavily Extract`, optional headless Playwright `browser` tool & authenticated `browser-bridge` with SSRF route guards, all 5 multimodal provider adapters (including inline `@effort` reasoning suffix, Splash & Unsloth auto-discovery, strict no-redirect API-key protection, and OpenAI SIWC OAuth PKCE with pure-stdlib RS256 JWKS ID-token verification, `chatgpt.tokens.use.direct` scope check, RFC 7009 revoke, refresh `invalid_grant` handling, and Responses SSE), Jev animals, dual-circuit failover, dynamic `<provider>:auto` local model resolution & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use + DeskDive MCP stdio protocol + authenticated Remote Mac Bridge, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS (improved multi-language detection, speaking rate, full-length OGG_OPUS remux/multi-part delivery, parameter-hashed cache), atomic concurrent Config locking, universal pure-stdlib MCP client (`stdio` scoped-env + `http` JSON/SSE + SSRF guard + HITL `/approve`), GitHub/Calendar/Email connectors, sleep-active monitors, morning briefings, diary check-ins, background subagents, authenticated Tailscale peer federation, redesigned Web UI endpoints & static CSP/DOM safety, and Telegram bridging (Groq Whisper Large V3 Turbo STT, PDF/DOCX/ODT document ingestion & visual PDF page previews, outbound `room_file` document/photo delivery with symlink/traversal guards, GIF/SVG/HTML attachment hardening, non-blocking outbound queue, transactional `update_id` deduplication, race-safe private-only auto-pairing, reply context, and emoji reactions).
+The test suite (**4042 tests**) verifies SQLite immutability triggers (including `mental_model_history`), multilingual hybrid recall (including `superseded_by` contradiction chains, Ebbinghaus recency/reinforcement, `[[wikilinks]]` 1-hop graph expansion, and Living Mental Models) & semantic embeddings, read-only memory/wikilink graph linting (`anima lint`), sleep dreaming with Living Mental Models + protected `caveat` fields + preserved `message_creator` replies & LoRA export/validation, cross-episode `## Recent Conversation` budgeting & on-demand `view_message_image` security, mid-episode live creator message injection, SQLite FTS5 tool-output offload (`inspect_output`), multi-backend web search (`Tavily → SearXNG → Bing → DuckDuckGo`) & `Tavily Extract`, optional headless Playwright `browser` tool & authenticated `browser-bridge` with SSRF route guards, all 5 multimodal provider adapters (including inline `@effort` reasoning suffix, Splash & Unsloth auto-discovery, strict no-redirect API-key protection, and OpenAI SIWC OAuth PKCE with pure-stdlib RS256 JWKS ID-token verification, `chatgpt.tokens.use.direct` scope check, RFC 7009 revoke, refresh `invalid_grant` handling, and Responses SSE), Jev animals, dual-circuit failover, dynamic `<provider>:auto` local model resolution & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use + DeskDive MCP stdio protocol + authenticated Remote Mac Bridge, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS (improved multi-language detection, speaking rate, full-length OGG_OPUS remux/multi-part delivery, parameter-hashed cache), atomic concurrent Config locking, universal pure-stdlib MCP client (`stdio` scoped-env + `http` JSON/SSE + SSRF guard + HITL `/approve`), GitHub/Calendar/Email connectors, sleep-active monitors, morning briefings, diary check-ins, background subagents, authenticated Tailscale peer federation, redesigned Web UI endpoints & static CSP/DOM safety, and Telegram bridging (Groq Whisper Large V3 Turbo STT, PDF/DOCX/ODT document ingestion & visual PDF page previews, outbound `room_file` document/photo delivery with symlink/traversal guards, GIF/SVG/HTML attachment hardening, non-blocking outbound queue, transactional `update_id` deduplication, race-safe private-only auto-pairing, reply context, and emoji reactions).
 
 ---
 

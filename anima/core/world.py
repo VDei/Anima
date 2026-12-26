@@ -56,6 +56,12 @@ def is_creator_command(text: str) -> bool:
     return bool(parts) and parts[0].lower() in _CREATOR_COMMANDS
 
 
+def _listed(title: str, lines: list[str], most: int, command: str) -> str:
+    """A list for the bot, with the number of those that are left out."""
+    more = [f"… and {len(lines) - most} more. The page and `anima {command}` show all of them."] if len(lines) > most else []
+    return "\n".join([title, *lines[:most], *more])
+
+
 class ApprovalBusy(RuntimeError):
     """Retry the Telegram batch after the current decision releases its lock."""
 
@@ -307,6 +313,13 @@ class World:
         self.store.log_event("home_paused" if paused else "home_resumed", {})
         self.publish("home_status", {"paused": bool(paused)})
 
+    def runs_elsewhere(self) -> bool:
+        """Whether another process is the heartbeat of this home. That of main has held no lock."""
+        if not self._daemon_lock.acquire(shared=True):
+            return True
+        self._daemon_lock.release()
+        return False
+
     # ---- Model switching (/model & UI, supporting primary / background / fallback roles) ----
 
     def set_model(
@@ -357,7 +370,8 @@ class World:
                 recover_model_default(self.store, self.config)
         self.store.log_event("model_changed", {"role": role, "model": full, "beings": updated}, being_id=being_id)
         self.publish("model_changed", {"role": role, "model": full, "being_id": being_id, "beings": updated})
-        return {"role": role, "model": full, "provider": prov, "model_name": mname, "updated_beings": updated}
+        problem = self.router.problem_with(full, key_too=True) if full else ""  # it is set all the same: the key can come later
+        return {"role": role, "model": full, "provider": prov, "model_name": mname, "updated_beings": updated, "problem": problem or ""}
 
     # ---- Creator messaging & slash commands (/model, /pause, /dream, /status) ----
 
@@ -376,7 +390,7 @@ class World:
         telegram_context: tuple[str, str] | None = None,
         claim_telegram_command: Callable[[], str] | None = None,
         skip_wake: bool = False,
-        email_seen_keys: tuple[str, ...] = (),
+        seen_keys: tuple[str, ...] = (),
         delivery_current: Callable[[], bool] | None = None,
         pending_downloads: dict[Path, bytes] | None = None,
         reply_later: Callable[[str], None] | None = None,
@@ -452,7 +466,7 @@ class World:
                     "command": "/model",
                     "role": role,
                     "model": res["model"],
-                    "reply": f"Set {role} model for {being['name']} to `{label}`.",
+                    "reply": f"Set {role} model for {being['name']} to `{label}`. {res['problem']}".strip(),
                 }
 
             if cmd in ("/pause", "/resume"):
@@ -623,7 +637,7 @@ class World:
 
             if cmd == "/approve":
                 if not arg.isdigit():
-                    pend = self.approvals.list(status="pending", limit=10)
+                    pend = self.approvals.list(status="pending", limit=-1)
                     if not pend:
                         return {"ok": True, "command": "/approve", "reply": "No pending approvals."}
                     lines = []
@@ -631,7 +645,8 @@ class World:
                         preview = self.approvals.format_payload_preview(p, max_body=160)
                         extra = ("\n  " + preview.replace("\n", "\n  ")) if preview else ""
                         lines.append(f"- #{p['id']} [{p['action_type']}] {p['being_id']} — {p['summary']}{extra}")
-                    return {"ok": True, "command": "/approve", "reply": "Pending approvals (full details: /approval <id>):\n" + "\n".join(lines) + "\nReply `/approve <id>` or `/reject <id>`."}
+                    return {"ok": True, "command": "/approve", "reply": _listed("Pending approvals (full details: /approval <id>):", lines, 10, "approvals list")
+                            + "\nReply `/approve <id>` or `/reject <id>`."}
                 res = self.approvals.decide(int(arg), approve=True, decided_by=channel, check_command=check_command)
                 if claim_telegram_command and res.get("busy"):
                     raise ApprovalBusy()
@@ -661,18 +676,18 @@ class World:
                 return {"ok": True, "command": "/monitors", "reply": "Monitors:\n" + "\n".join(lines)}
 
             if cmd == "/tasks":
-                tasks = self.subagents.list_tasks(bid, limit=8)
+                tasks = self.subagents.list_tasks(bid, limit=15)
                 if not tasks:
                     return {"ok": True, "command": "/tasks", "reply": "No background subagent tasks."}
                 lines = [f"- #{t['id']} [{t['status']}] ({t['steps']}/{t['max_steps']}): {t['goal'][:80]}" for t in tasks]
-                return {"ok": True, "command": "/tasks", "reply": "Background tasks:\n" + "\n".join(lines)}
+                return {"ok": True, "command": "/tasks", "reply": "The newest background tasks:\n" + "\n".join(lines)}
 
             if cmd == "/skills":
                 sks = SkillManager(self.config.rooms_dir, bid).list_skills()
                 if not sks:
                     return {"ok": True, "command": "/skills", "reply": "No playbooks saved in room/skills/ yet."}
-                lines = [f"- `{s['slug']}` — {s['name']}: {s['summary'][:90]}" for s in sks[:12]]
-                return {"ok": True, "command": "/skills", "reply": "Saved skills:\n" + "\n".join(lines)}
+                lines = [f"- `{s['slug']}` — {s['name']}: {s['summary'][:90]}" for s in sks]
+                return {"ok": True, "command": "/skills", "reply": _listed("Saved skills:", lines, 30, "skills")}
 
             if cmd == "/peers":
                 peers = self.federation.list_peers()
@@ -698,8 +713,8 @@ class World:
             self.config.refresh()
             if delivery_current and not delivery_current():
                 return {"ok": False, "skipped": "configuration_changed"}
-            if any(self.store.kv_get(key, False) for key in email_seen_keys):
-                for key in email_seen_keys:
+            if any(self.store.kv_get(key, False) for key in seen_keys):
+                for key in seen_keys:
                     self.store.kv_set(key, True)
                 return {"ok": True, "duplicate": True, "being_id": bid}
             if telegram_update_id is not None:
@@ -730,7 +745,7 @@ class World:
                     ),
                 )
                 msg_id = int(cur.lastrowid)
-                for key in email_seen_keys:
+                for key in seen_keys:
                     self.store.kv_set(key, True)
                 c.execute("UPDATE beings SET wake_requested_at = ? WHERE id = ?", (now, bid))
             else:
@@ -950,6 +965,7 @@ class World:
                 being_now = self.get_being(being_id)
                 if not being_now or not being_now.get("wake_requested_at"):
                     return {"ok": True, "skipped": "automatic_prompt_disabled", "being_id": being_id}
+            ways = self._ways(being_id)
             res = run_episode(
                 store=self.store,
                 memory=self.memory,
@@ -973,6 +989,12 @@ class World:
                 on_event=self.publish,
                 more_letters_expected=lambda: time.monotonic() < self._more_letters_until,
             )
+            with self.store.tx() as c:  # see _try_again_after_a_change()
+                if res.get("ok"):
+                    c.execute("DELETE FROM kv WHERE key = ?", (f"failed_with:{being_id}",))
+                else:
+                    self.store.kv_set(f"failed_with:{being_id}", {
+                        "ways": ways, "until": c.execute("SELECT next_wake_at FROM beings WHERE id = ?", (being_id,)).fetchone()["next_wake_at"]})
             # Trigger automatic dreaming if enough unconsolidated episodes accumulated
             if res.get("ok") and not res.get("skipped") and should_dream(self.store, being_id, threshold=self.config.dream_every_episodes):
                 try:
@@ -1238,7 +1260,7 @@ class World:
             "focus_threads": ((being or {}).get("state") or {}).get("focus_threads") or [],
             "recent_episodes": recent_eps,
             "background_tasks": self.subagents.list_tasks(bid, limit=15) if bid else [],
-            "pending_approvals": self.approvals.list(being_id=bid, status="pending", limit=15) if bid else [],
+            "pending_approvals": self.approvals.list(being_id=bid, status="pending", limit=-1) if bid else [],
             "recent_approvals": self.approvals.list(being_id=bid, limit=15) if bid else [],
             "recent_deliveries": self.approvals.recent_deliveries(bid) if bid else [],
             "email_triage": {
@@ -1343,6 +1365,8 @@ class World:
                         "  SELECT id FROM pending_approvals WHERE status != 'pending'"
                         ")"
                     )
+                    c.execute("DELETE FROM kv WHERE key LIKE 'web_sent:%' AND updated_at < ?",
+                              ((datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds"),))
                 self.store.kv_set("last_proactive_prune_day", today)
             except Exception as exc:
                 log.warning("Daily proactive housekeeping failed: %s", exc)
@@ -1419,8 +1443,31 @@ class World:
                                 "Mostly the disk is full, or the folder for the copies cannot be written.",
                         dedup_key="daily_copy:fails", cooldown_minutes=7 * 24 * 60)
 
+    def _ways(self, being_id: str) -> str:
+        """A fingerprint of what her requests depend on: her models with their addresses and keys."""
+        roles, ways = self.store.query_one("SELECT model, background_model, fallback_model FROM beings WHERE id = ?", (being_id,)) or {}, []
+        for spec in filter(None, roles.values()):
+            try:
+                ways.append(self.router.way_to(spec))
+            except Exception as exc:  # what is wrong with it is told when it is asked
+                ways.append((spec, str(exc)))
+        return hashlib.sha256(json.dumps(ways, sort_keys=True, default=str).encode()).hexdigest()
+
+    def _try_again_after_a_change(self) -> None:
+        """He has chosen another model, or corrected a key or an address. A letter that has failed with the old one does not wait ten minutes any more."""
+        for row in self.store.query("SELECT key, value FROM kv WHERE key >= 'failed_with:' AND key < 'failed_with;'"):
+            being_id, failed = row["key"].partition(":")[2], json.loads(row["value"])
+            if self._ways(being_id) == failed["ways"]:
+                continue
+            with self.store.tx() as c:
+                c.execute("DELETE FROM kv WHERE key = ?", (row["key"],))
+                if c.execute("UPDATE beings SET next_wake_at = ? WHERE id = ? AND status = 'sleeping' AND next_wake_at = ?", (utc_now(), being_id, failed["until"])).rowcount:
+                    c.execute("UPDATE beings SET wake_requested_at = COALESCE(wake_requested_at, ?) WHERE id = ? AND EXISTS "
+                              "(SELECT 1 FROM messages WHERE recipient_id = beings.id AND sender_type = 'creator' AND read_at IS NULL)", (utc_now(), being_id))
+
     def _due(self) -> list[str]:
         """Everybody whose waking is due, first those who were asked for."""
+        self._try_again_after_a_change()
         rows = self.store.query(
             "SELECT id FROM beings "
             "WHERE status IN ('awake','dreaming') OR (status = 'sleeping' AND (wake_requested_at IS NOT NULL OR next_wake_at <= ?)) "
@@ -1517,10 +1564,13 @@ class World:
 
             with self.store.tx() as c:
                 for row in self.store.query(  # only those who went to sleep by the wrong clock
-                    "SELECT id, next_wake_at FROM beings WHERE next_wake_at IS NOT NULL AND (last_wake_at > ? OR EXISTS "
+                    "SELECT id, next_wake_at, state FROM beings WHERE next_wake_at IS NOT NULL AND (last_wake_at > ? OR EXISTS "
                     "(SELECT 1 FROM episodes e WHERE e.being_id = beings.id AND e.ended_at > ?))", (utc_now(), utc_now()),
                 ):
-                    c.execute("UPDATE beings SET next_wake_at = ? WHERE id = ?", (earlier(row["next_wake_at"]), row["id"]))
+                    state = json.loads(row["state"])
+                    state.update(alarm=earlier(state["alarm"]) if state.get("alarm") else "")
+                    c.execute("UPDATE beings SET next_wake_at = ?, state = ? WHERE id = ?",
+                              (earlier(row["next_wake_at"]), json.dumps(state, ensure_ascii=False), row["id"]))
                     if retry := self.store.kv_get(f"signal_retry:{row['id']}"):
                         self.store.kv_set(f"signal_retry:{row['id']}", {key: stamp and earlier(stamp) for key, stamp in retry.items()})
         self._clock = wall, ticks

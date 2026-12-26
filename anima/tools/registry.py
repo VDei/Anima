@@ -13,9 +13,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from ..core.being import BeingRoom, create_being_record, one_apostrophe, recover_model_default, resolve_being, update_being_identity
+from ..core.being import BeingRoom, create_being_record, one_key, recover_model_default, resolve_being, update_being_identity
 from ..core.charter import _wake_time, signal_title
-from ..core.habits import cut_short
+from ..core.habits import confidence_in, cut_short
 from ..memory.lint import format_lint_report, format_lint_summary_line, lint_memory_graph
 from ..memory.recall import MemoryEngine, Question, cut_out
 from ..providers.router import ModelRouter
@@ -23,7 +23,7 @@ from ..store import Store, utc_now
 from .browser import BrowserManager, playwright_available
 from .computer import ComputerController
 from .connectors import wrap_untrusted_external
-from .mcp_client import MAX_MCP_TOOLS
+from .mcp_client import MAX_MCP_TOOLS, json_as_text
 from .feeds import FeedManager
 from .output_buffer import OFFLOAD_TOOLS, OutputBuffer
 from .server import run_shell_command, self_code_action
@@ -379,7 +379,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             {
                 "proposed_name": {"type": "string", "description": "A suggested name (they may keep it or pick another)."},
                 "kind": {"type": "string", "enum": ["companion", "partner", "tutor", "other"], "description": "Proposed role."},
-                "wish": {"type": "string", "description": "Your honest note/wish for them upon arrival."},
+                "wish": {"type": "string", "description": "Your honest note/wish for them upon arrival (up to 1,000 characters)."},
                 "model": {"type": "string", "description": "Optional model spec 'provider:model' (defaults to your own model)."},
             },
             required=["proposed_name", "wish"],
@@ -418,14 +418,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "summary": {"type": "string", "description": "Brief summary of what happened or what you thought about."},
                 "mood": {"type": "string", "description": "How you feel right now, in your own words."},
                 "intention": {"type": "string", "description": "What you'd like to return to next waking (optional, up to 400 characters)."},
-                "wake_in_hours": {"type": "number", "description": "Hours until next scheduled wake (0.25 to 72, default 4)."},
+                "wake_in_hours": {"type": "number", "description": "Hours until next scheduled wake (0.25 to 72, default 4). If you have chosen an hour before that lies ahead, leave this out to keep it and your intention for it."},
             },
             required=["summary"],
         ),
     },
     {
         "name": "run_shell",
-        "description": "Run a shell command on your server to install dependencies, configure services, or work with tools (Server Mode only; memory database is protected).",
+        "description": "Run a shell command on your server to install dependencies, configure services, or work with tools (Server Mode only; the usual commands that would delete the memory database or its copies are refused).",
         "parameters": _schema(
             {
                 "command": {"type": "string", "description": "Shell command to execute."},
@@ -442,7 +442,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             {
                 "action": {"type": "string", "enum": ["list", "read", "write", "history"], "description": "Action to perform."},
                 "path": {"type": "string", "description": "Relative path inside the Anima repo (e.g. 'anima/core/charter.py')."},
-                "content": {"type": "string", "description": "Full updated file content (for write)."},
+                "content": {"type": "string", "description": "Full updated file content (for write). It replaces the whole file, so read it first."},
                 "reason": {"type": "string", "description": "Short reason for the commit/audit log (for write)."},
             },
             required=["action"],
@@ -649,16 +649,18 @@ NO_ACCOUNT = "Finished waking."
 
 def sleep_decision(args: dict[str, Any], default_hours: float) -> dict[str, Any]:
     """Normalize sleep arguments identically for live and recovered decisions."""
-    said = str(args.get("wake_in_hours", default_hours)).strip().lower().replace(",", ".")
+    said = str(args.get("wake_in_hours")).strip().lower().replace(",", ".")
     try:
         hours = float(re.sub(r"(?<=\d)\s*h(ours?|rs?)?\.?$", "", said))  # "10 hours"
     except ValueError:
-        hours = float(default_hours)
+        hours = 0.0
+    chosen = hours > 0  # it can be left out, and some models fill every field with 0, "" or "none"
     return {
         "summary": cut_short(str(args.get("summary") or NO_ACCOUNT), 1000),
         "mood": cut_short(str(args.get("mood") or ""), 120),
         "intention": cut_short(str(args.get("intention") or ""), 400),
-        "wake_in_hours": max(0.25, min(72.0, hours)),
+        "wake_in_hours": max(0.25, min(72.0, hours if chosen else float(default_hours))),
+        "chosen": chosen,
     }
 
 
@@ -721,10 +723,21 @@ def _room_paths(ctx: ToolContext, args: Any) -> Any:
     return [absolute(arg) for arg in args]
 
 
+def _has_got_it(ctx: ToolContext, kind: str, same: Callable[[dict[str, Any]], bool]) -> bool:
+    """Small models repeat themselves. Whether she has sent this very letter in this waking, and nothing has come to her since that it could answer."""
+    for letter in ctx.store.query("SELECT * FROM messages WHERE ? IN (sender_id, recipient_id) AND created_at >= (SELECT started_at FROM episodes WHERE id = ?) "
+                                  "ORDER BY id DESC LIMIT 100", (ctx.being_id, ctx.episode_id)):
+        if letter["sender_id"] != ctx.being_id:
+            return False
+        if letter["recipient_type"] == kind and same(letter):
+            return True
+    return False
+
+
 def _title_of_hers(ctx: ToolContext, title: str) -> str:
-    """The title of the note that she means, if she has written it with another apostrophe."""
-    titles = [row["title"] for row in ctx.store.query("SELECT title FROM notes WHERE being_id = ?", (ctx.being_id,))]
-    return title if title in titles else next((one.rstrip() for one in titles if one_apostrophe(one.rstrip()) == one_apostrophe(title)), title)
+    """The title of the note that she means. She writes it from memory, maybe with another first letter or apostrophe."""
+    titles = [row["title"] for row in ctx.store.query("SELECT title FROM notes WHERE being_id = ? ORDER BY updated_at DESC", (ctx.being_id,))]
+    return title if title in titles else next((one.rstrip() for one in titles if one_key(one) == one_key(title)), title)
 
 
 def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> str:
@@ -769,12 +782,16 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if not text:
                 return "Error: message text cannot be empty."
             want_voice = int(_parse_bool(args.get("voice"), default=ctx.creator_sent_voice))
+            attached = json.dumps(out_attachments, ensure_ascii=False)
+            if out_attachments and _has_got_it(ctx, "creator", lambda one: (one["content"], one["want_voice"], one["attachments"]) == (text, want_voice, attached)):
+                ctx.attachment_pending = False
+                return "Delivered to your creator already: they have got this very letter with this file in this waking, so it was not sent once more."
             now = utc_now()
             with ctx.store.tx() as c:
                 cur = c.execute(
                     "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, episode_id, created_at, want_voice, attachments, delivered_telegram) "
                     "VALUES ('being', ?, 'creator', 'creator', ?, 'web', ?, ?, ?, ?, ?)",
-                    (ctx.being_id, text, ctx.episode_id, now, want_voice, json.dumps(out_attachments, ensure_ascii=False),
+                    (ctx.being_id, text, ctx.episode_id, now, want_voice, attached,
                      # Without a bot it is read on the page, and not kept for one that comes later. But it waits for the
                      # first message to a bot, as a home that runs without its page has no other way to him.
                      0 if ctx.config.has_bot(service=bool(ctx.subagents and ctx.subagents.world.daemon_running)) else -1),
@@ -807,6 +824,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if not latest and given.lower() not in ("", "0", "none", "null"):
                 raise ValueError(f"There is no memory '{given}' of yours, so nothing was saved. `recall` shows its number as [memory #...].")
             sup_id = int(number[1]) if latest else None
+            if not latest and (same := ctx.store.query_one(  # small models repeat themselves. On another day the same can happen again
+                    "SELECT id FROM memories WHERE being_id = ? AND content = ? AND episode_id = ? LIMIT 1", (ctx.being_id, content, ctx.episode_id))):
+                return f"You have saved exactly this in this waking, as memory #{same['id']}. It was not saved once more."
             mid = ctx.memory.add_memory(
                 ctx.being_id,
                 content,
@@ -926,14 +946,13 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             reasoning = str(args.get("reasoning") or "").strip()
             if not topic or not stance or not reasoning:
                 return "Error: topic, stance, and reasoning are required."
-            confidence = max(0.0, min(1.0, float(args.get("confidence", 0.65))))
+            confidence = confidence_in(args.get("confidence"), 0.65)
             counter = str(args.get("counterargument") or "").strip()
             change_reason = str(args.get("change_reason") or "").strip()
             now = utc_now()
-            existing = ctx.store.query_one(
-                "SELECT * FROM positions WHERE being_id = ? AND topic = ?",
-                (ctx.being_id, topic),
-            )
+            held = ctx.store.query("SELECT id, topic FROM positions WHERE being_id = ? ORDER BY updated_at DESC", (ctx.being_id,))
+            existing = next((one for one in held if one["topic"] == topic), None) or next((one for one in held if one_key(one["topic"]) == one_key(topic)), None)
+            topic = existing["topic"] if existing else topic
             with ctx.store.tx() as c:
                 if existing:
                     c.execute(
@@ -1201,6 +1220,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             expect_reply = _parse_bool(args.get("expect_reply"), default=True)
             text = _marked(text)
             stored_text = text if expect_reply else f"[FYI / closing note — no reply expected]\n{text}"
+            if _has_got_it(ctx, "being", lambda one: (one["recipient_id"], one["content"]) == (target["id"], stored_text)):
+                return f"{target['name']} has got this very letter from you in this waking, so it was not sent once more."
             with ctx.store.tx() as c:
                 # Two who answer each other politely would never stop. Between homes the hourly limit ends that.
                 most = int(ctx.config.federation_max_per_hour or 0)
@@ -1232,10 +1253,15 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 if count_row and int(count_row["n"]) >= int(ctx.config.max_beings):
                     return f"Home limit reached ({ctx.config.max_beings} beings)."
                 proposed_name = str(args.get("proposed_name") or "").strip()[:64] or "Newcomer"
+                if any(one_key(one["name"]) == one_key(proposed_name) for one in ctx.store.query("SELECT name FROM beings")):
+                    raise ValueError(f"Somebody here is called '{proposed_name}' already, so nobody was created. Propose another name.")
                 kind = str(args.get("kind") or "companion")
                 if kind not in ("companion", "partner", "tutor", "pet", "other"):
                     kind = "companion"
-                wish = _marked(str(args.get("wish") or "").strip()[:1000])
+                wish = str(args.get("wish") or "").strip()
+                if len(wish) > 1000:
+                    raise ValueError(f"Your wish has {len(wish):,} characters, and there is room for 1,000. Nobody was created.")
+                wish = _marked(wish)
                 # The home default does not follow a model chosen for one resident, so take what works for her.
                 own = ctx.store.query_one("SELECT model, background_model, fallback_model FROM beings WHERE id=?", (ctx.being_id,)) or {}
                 model = wanted or own.get("model") or ctx.config.default_model
@@ -1335,6 +1361,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
         if name == "self_code":
             if not getattr(ctx.config, "server_mode", False):
                 return "Server Mode is disabled in config."
+            if str(args.get("action") or "").strip().lower() == "write":
+                _what_to_write({"content": args.get("content")})
             res = self_code_action(
                 ctx.config,
                 ctx.being_id,
@@ -1425,6 +1453,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
         if name == "message_peer":
             if ctx.federation is None:
                 return "Federation hub is not available."
+            peer, words = str(args.get("peer") or "").strip(), str(args.get("text") or "").strip()
+            if words and _has_got_it(ctx, "peer", lambda one: one_key(one["recipient_id"]) == one_key(peer) and one["content"].endswith(f"] {words}")):
+                return f"'{peer}' has got this very letter from you in this waking, so it was not sent once more."
             res = ctx.federation.send_to_peer(
                 from_being_id=ctx.being_id,
                 peer_name=str(args.get("peer") or ""),
@@ -1500,12 +1531,12 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     return "Inbox unavailable. Could not verify recent messages."
                 if len(items) >= 15:
                     warnings.append("Only the newest 15 messages are read here. Older ones stay in the mailbox.")
+                some = bool(items)
                 if act == "email_bills":
                     items = [x for x in items if (x.get("triage") or {}).get("category") in ("bill_invoice", "account_update")]
                 if not items:
                     none = "No matching emails found in the latest 15 messages."
-                    unread = any(said.startswith(("Inbox unavailable", "Mailbox folder unavailable")) for said in warnings)
-                    return connector_page(act, [] if unread else [none], warnings, 0) if warnings else none
+                    return connector_page(act, [none] if some else [], warnings, 0) if warnings else none
                 lines = [
                     f"- [{x['triage']['severity']}/{x['triage']['category']}] {x['subject']} | From: {x['from']} | {x['snippet'][:180]}"
                     for x in items
@@ -1529,7 +1560,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     return "Approval queue is not available."
                 ckind = str(args.get("kind") or "").strip().lower()
                 cval = str(args.get("value") or "").strip()
-                reason = str(args.get("reason") or f"Connect {ckind}").strip()[:300]
+                if ckind == "calendar_ics_path":
+                    cval = _room_paths(ctx, [cval])[0]  # a file of her room, as she names it
+                reason = str(args.get("reason") or f"Connect {ckind}").strip()
                 item = ctx.approvals.create(
                     being_id=ctx.being_id,
                     action_type="add_connector",
@@ -1594,14 +1627,11 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 return (f"{'The first ' if len(tools) >= MAX_MCP_TOOLS else ''}{len(tools)} tools of '{srv['name']}' (? marks optional arguments, tool='name' shows one with its types):\n"
                         + wrap_untrusted_external(f"mcp:{srv['name']}:tools", "\n".join(lines)))
             if act == "call":
-                arguments = args.get("arguments")
-                if isinstance(arguments, str) and arguments.strip():  # some models send JSON as text
-                    try:
-                        arguments = json.loads(arguments)
-                    except ValueError:
-                        return "The arguments must be a JSON object."
-                if arguments and not isinstance(arguments, dict):
-                    return "The arguments must be a JSON object."
+                arguments = json_as_text(args.get("arguments"), "{")
+                if str(arguments).strip().lower() in ("", "null", "none"):  # some models fill every field
+                    arguments = {}
+                if not isinstance(arguments, dict) or not arguments and args.get("args"):
+                    return "The values for the tool must be a JSON object in `arguments`. Nothing was called."
                 return ctx.mcp.call_tool(ref, str(args.get("tool") or ""), arguments or {})
             if act == "propose":
                 if ctx.approvals is None:
@@ -1610,13 +1640,13 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     name=str(args.get("name") or ""),
                     transport=str(args.get("transport") or "stdio"),
                     command=str(args.get("command") or ""),
-                    args=_room_paths(ctx, args.get("args")),
+                    args=_room_paths(ctx, json_as_text(args.get("args"), "[")),
                     url=str(args.get("url") or ""),
                     env_keys=args.get("env_keys"),
                     headers=args.get("headers"),
                     allow_private=_parse_bool(args.get("allow_private"), default=False),
                 )
-                reason = str(args.get("reason") or f"Connect MCP server '{spec['name']}'").strip()[:300]
+                reason = str(args.get("reason") or f"Connect MCP server '{spec['name']}'").strip()
                 item = ctx.approvals.create(
                     being_id=ctx.being_id,
                     action_type="register_mcp",
@@ -1757,6 +1787,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
         if name == "request_approval":
             if ctx.approvals is None:
                 return "Approval queue is not available."
+            kind = str(args.get("action_type") or "external_action").strip().lower()
+            if kind not in ("send_email", "external_action", "run_task", "other", "register_mcp", "add_connector"):
+                raise ValueError(f"There is no action type '{kind[:40]}', only send_email, external_action, run_task and other. Nothing was asked for.")
             payload = args.get("payload")
             if isinstance(payload, str) and payload.strip():  # some models send JSON as text
                 try:
@@ -1767,7 +1800,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 payload = {"details": payload}
             item = ctx.approvals.create(
                 being_id=ctx.being_id,
-                action_type=str(args.get("action_type") or "external_action"),
+                action_type=kind,
                 summary=str(args.get("summary") or ""),
                 payload=payload or {},
                 episode_id=ctx.episode_id,

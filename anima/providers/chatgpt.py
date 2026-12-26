@@ -904,7 +904,7 @@ class ChatGPTAuth:
             client_id = str(rec.get("client_id") or "").strip()
             expires_at = float(rec.get("expires_at") or 0.0)
             if not token:
-                raise ProviderError("ChatGPT subscription is not connected. Click 'Connect ChatGPT' in Settings or run `anima chatgpt connect`.",
+                raise ProviderError("ChatGPT subscription is not connected. Connect it on the page of the home, under Model, or run `anima chatgpt connect`.",
                                     status=401)
             now_ts = time.time()
             # Avoid duplicate refresh when another thread/process already rotated past failed_token.

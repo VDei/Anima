@@ -1841,8 +1841,7 @@ class MonitorEngine:
     def _next_conflicts(self, being_id: str, conflicts: list[dict[str, Any]], program: set[tuple[str, str]]) -> list[dict[str, Any]]:
         """Of very many overlaps, tell ten new ones at a time, as many as one waking shows.
 
-        Where four or more entries run side by side, every two of them overlap, and in a program many do. Ten of these in a day are
-        enough, and they come after the others.
+        In a program every two entries that run side by side overlap. Ten of these in a day are enough, and they come after the others.
         """
         if not conflicts:
             return []
@@ -1850,22 +1849,24 @@ class MonitorEngine:
         def entries(conflict: dict[str, Any]) -> list[tuple[str, str, str]]:
             return [(conflict[key]["title"], conflict[key]["start"], conflict[key]["end"]) for key in ("event_a", "event_b")]
 
-        beside = Counter(entry for conflict in conflicts for entry in entries(conflict))
-        alone, crowd = {}, {}
-        for conflict in sorted(conflicts, key=lambda conflict: conflict["event_b"]["start"]):
-            of_a_program = len(conflict["_sources"]) < 2 and all(("".join(conflict["_sources"]), start[:13]) in program for _, start, _ in entries(conflict))
-            many = of_a_program or min(beside[entry] for entry in entries(conflict)) > 2
-            (crowd if many else alone)[self._conflict_key(conflict)] = conflict
         self._upgrade_calendar_keys(being_id)
         rows = self.store.query("SELECT id, dedup_key, title, created_at, consumed_at, episode_id FROM life_signals "
                                 "WHERE being_id=? AND category='calendar_conflict' ORDER BY id", (being_id,))
+        yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
+        very_many = len(conflicts) > 30 or any(", one of " in row["title"] and row["created_at"] >= yesterday for row in rows)  # in the afternoon fewer are left
+        # Two entries of one calendar that overlap are no crowd because others of another calendar, like a rota, run beside both of them.
+        beside = {two: Counter(entry for conflict in conflicts if two or len(conflict["_sources"]) < 2 for entry in entries(conflict)) for two in (False, True)}
+        alone, crowd = {}, {}
+        for conflict in sorted(conflicts, key=lambda conflict: conflict["event_b"]["start"]):
+            of_a_program = any((source, start[:13]) in program for source in conflict["_sources"] or [""] for _, start, _ in entries(conflict))
+            many = of_a_program or very_many and min(beside[len(conflict["_sources"]) > 1][entry] for entry in entries(conflict)) > 2
+            (crowd if many else alone)[self._conflict_key(conflict)] = conflict
         unread = [row["id"] for row in rows if row["dedup_key"] in crowd and row["consumed_at"] is None and row["episode_id"] is None]
         surplus = set(unread[10:])  # earlier builds have made an alert for every pair
         with self.store.tx() as c:
             c.executemany("UPDATE life_signals SET consumed_at=?, dedup_key='' WHERE id=? AND consumed_at IS NULL AND episode_id IS NULL",
                           [(utc_now(), one) for one in surplus])
         known = {row["dedup_key"] for row in rows if row["id"] not in surplus}
-        yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
         today = sum(row["id"] in unread or ", one of " in row["title"] and row["created_at"] >= yesterday for row in rows if row["id"] not in surplus)
         # An entry of another calendar among them may be one of the creator's own.
         others = sorted((key for key in crowd if key not in known), key=lambda key: len(crowd[key]["_sources"]) < 2)

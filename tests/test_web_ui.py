@@ -26,6 +26,32 @@ def _req(url: str, method: str = "GET", payload: dict[str, Any] | None = None) -
         return resp.status, dict(resp.headers), resp.read()
 
 
+def test_a_letter_that_the_page_sends_again_arrives_once(tmp_path: Path) -> None:
+    """The home had it, and only its answer got lost on the way to the phone. He pressed Send once more, and she got it twice."""
+    world = World(Config(home=tmp_path, default_model="openai:x"))
+    world.ensure_initialized()
+    world.set_paused(True)
+    srv = create_server(world, host="127.0.0.1", port=0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        def send(text: str, number: Any) -> dict[str, Any]:
+            return json.loads(_req(f"http://127.0.0.1:{srv.server_address[1]}/api/message", method="POST", payload={"text": text, "being_id": "primary", "sent_id": number})[2])
+        assert all(send("When does the train leave?", "17-0.5")["ok"] for _ in range(2))
+        for number in ("18-0.5", None, None, "x" * 500, ["odd"]):  # he may ask the same again, and an older page sends no number
+            assert send("And now?", number)["ok"]
+        assert [m["content"] for m in world.store.query("SELECT content FROM messages ORDER BY id")] == ["When does the train leave?", *["And now?"] * 5]
+        with world.store.tx() as c:
+            c.execute("UPDATE kv SET updated_at='2026-01-01T00:00:00+00:00' WHERE key LIKE 'web_sent:%'")
+        world.set_paused(False)
+        world.router.complete_with_failover = lambda *args, **kwargs: (Reply(text="Quiet."), "openai:x")  # type: ignore[method-assign]
+        world.step_once()
+        assert not world.store.query("SELECT 1 FROM kv WHERE key LIKE 'web_sent:%'")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        world.close()
+
+
 def test_web_ui_api_and_model_switch(tmp_path: Path) -> None:
     cfg = Config(home=tmp_path, default_model="unsloth:dspark-Inkling-2-Mini-Q8_0.gguf")
     world = World(cfg)

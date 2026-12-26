@@ -43,6 +43,7 @@ def test_self_code_automatic_rollback_on_syntax_error(tmp_path: Path) -> None:
     cfg = Config(home=tmp_path / "home", server_mode=True, self_repo_path=str(fake_repo))
 
     # Valid edit succeeds
+    self_code_action(cfg, "primary", action="read", path="anima/sample.py")
     ok = self_code_action(cfg, "primary", action="write", path="anima/sample.py", content="VALUE = 2\n", reason="bump value")
     assert ok["ok"] is True
     assert target.read_text(encoding="utf-8") == "VALUE = 2\n"

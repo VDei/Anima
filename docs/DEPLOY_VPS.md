@@ -31,7 +31,9 @@ sudo useradd -m -s /bin/bash anima
 
 Everything that follows is done as this user (`sudo -iu anima`, or over SSH with a key as in section 7), except the lines with `sudo`, which are for your own account.
 
-**Where the home lives:** its database, rooms and settings are kept in `~/.local/share/anima/home`, on a Mac in `~/Library/Application Support/Anima/home`. This guide uses `~/anima-home` on a server. Choose it before the first `anima` command: put this line at the very beginning of `~/.bashrc`, where commands over SSH find it, too, and log in again. In `.env` it has no effect.
+**On a Mac**, first type `setopt interactive_comments` in the Terminal. Without it zsh takes the lines with `#` in these blocks for commands. They do no harm, but each of them is answered with an error.
+
+**Where the home lives:** its database, rooms and settings are kept in `~/.local/share/anima/home`, on a Mac in `~/Library/Application Support/Anima/home`. This guide uses `~/anima-home` on a server. Choose it before the first `anima` command: put this line at the very beginning of `~/.bashrc`, where commands over SSH find it, too, and log in again. In `.env` it has no effect. On a Mac leave it out and keep the usual folder, as the service of section 6 does not know of it.
 
 ```bash
 export ANIMA_HOME="$HOME/anima-home"
@@ -42,12 +44,14 @@ Then install:
 ```bash
 git clone https://github.com/VDei/Anima.git
 cd Anima
-git config user.name Anima && git config user.email anima@localhost   # each edit of `self_code` is a commit
+git config user.name Anima && git config user.email anima@localhost
 python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
 pip install -e .
 ```
+
+The line with `git config` is for the edits that a resident makes to her own code with `self_code`: each of them is a commit.
 
 ### Optional Voice Speech-to-Text (STT) Packages
 Anima's Telegram bridge automatically tries STT backends in this priority order:
@@ -103,20 +107,20 @@ Install the one matching your host:
 
 Instead of manually writing a unit/plist file, you can install and start the user service directly:
 ```bash
-anima service install --mode ui     # macOS LaunchAgent or Linux user systemd (Web UI + Telegram)
-anima service install --mode run    # Headless daemon (Telegram + background pulse only)
-anima service status                # Inspect running state
-anima service uninstall             # Clean removal
+anima service install --mode ui
 ```
-*(Use `--dry-run` to preview the generated file first.)*
+
+On a Mac this is a LaunchAgent, on Linux a systemd service of your user. It runs the page, Telegram and the background pulse. `--mode run` leaves out the page. Add `--dry-run` to see the generated file first. `anima service status` says whether the service runs, and `anima service uninstall` removes it.
 
 The service is for the home of the shell that installs it, see `ANIMA_HOME` in section 2. Each user can have one such service. If it runs another home already, the command says so and changes nothing.
 
 On Linux this is a service of your own user, so `systemctl --user` needs a login session. Log in over SSH as that user. After `su - anima` or `sudo -iu anima` the command reports "Failed to connect to bus". So that the service starts with the server and stays when you log out, run once:
 
 ```bash
-sudo loginctl enable-linger anima   # the user that runs Anima
+sudo loginctl enable-linger anima
 ```
+
+Here `anima` is the user that runs Anima.
 
 Most servers run in UTC. The daily briefing, the quiet hours and the times that she reads follow the clock of the server until you set **Settings → Timezone (IANA)**, for example `Europe/Kyiv`.
 
@@ -169,7 +173,7 @@ BROWSER_BRIDGE_TOKEN=your-random-hex-token
 COMPUTER_USE_TOKEN=your-random-hex-token
 ```
 
-**Behind a proxy:** set `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` in the environment of the process (in the service unit, see section 6). In `.env` they have no effect. Local, LAN and Tailscale addresses are always reached directly. If only the proxy can look up outside names, add `ANIMA_PROXY_DNS=1` next to them.
+**Behind a proxy:** set `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` in the environment of the process (in the service unit, see section 6). In `.env` they have no effect. Local, LAN and Tailscale addresses are always reached directly. If only the proxy can look up outside names, add `ANIMA_PROXY_DNS=1` next to them. An MCP server that the home starts gets only the variables that are named for it, so name `HTTPS_PROXY` and `NO_PROXY` there as well if it needs the proxy.
 
 ---
 
@@ -219,7 +223,7 @@ Run Anima 24/7 on a cloud VPS while automatically using your Mac's local uncenso
    sudo tailscale up --hostname=anima-vps
    ```
    Open the printed Tailscale login link in your browser to authorize the VPS.
-3. **Point Anima's `splash` and/or `unsloth` providers to your Mac's Tailscale IP** in the `config.json` of the home (or via Web UI **Settings → Splash Base URL / Unsloth Base URL**):
+3. **Point Anima's `splash` and/or `unsloth` providers to your Mac's Tailscale IP** in the `config.json` of the home, in place of the entry `"providers"` that stands there already (or via Web UI **Settings → Splash Base URL / Unsloth Base URL**):
    ```json
    "providers": {
      "splash": {
@@ -407,12 +411,15 @@ launchctl load -w ~/Library/LaunchAgents/com.anima.home.plist
 
 ```bash
 source .venv/bin/activate
-pytest -v                         # Verify all unit & integration tests pass
-anima server-mode status          # Confirm ON (server) or OFF (personal Mac)
-anima models                      # Confirm local/cloud/ChatGPT providers visible
-anima doctor --live               # Live ping to configured model
-anima telegram                    # Confirm @bot username verified
+pytest -v
+anima server-mode status
+anima models
+anima doctor --live
+anima telegram
 ```
+
+All tests pass. Server Mode is ON on a server and OFF on a personal Mac. `anima models` lists your providers, `anima doctor --live` gets an answer from the configured model, and `anima telegram` names your bot.
+
 Then send `"Hello!"` (and a voice note) to your bot in Telegram. The first message pairs the bot with your chat, whoever writes it, so do not wait with it.
 
 ---
@@ -432,15 +439,20 @@ anima wait-sleep --timeout 300
 anima release-note "Added <new ability or improvement> while you slept."
 ```
 
+If you have stopped the service before, leave out `anima wait-sleep`: nothing runs that it could wait for. What was cut off goes on after the next start.
+
 If git says `Not possible to fast-forward`, a resident has changed her own code with `self_code`, which commits each edit. `git pull --rebase` puts her changes on top of the new version. If git reports a `CONFLICT`, go back to the version that ran before with `git rebase --abort`, and do not restart Anima until then. If git complains about local changes or an index with uncommitted changes, it has refused her commits because it did not know her name: set it as in section 2, then `git commit -am "Edits of self_code"` and pull again.
 
 Then restart while everyone is asleep (scheduled next_wake_at stays completely intact), with the command for your kind of service, and look with `anima status`:
 
-| Service | Restart | Stop | Start |
-|---|---|---|---|
-| Section 6a on Linux (`systemctl --user status anima` knows it) | `systemctl --user restart anima` | `systemctl --user stop anima` | `systemctl --user start anima` |
-| The unit of section 6 (`/etc/systemd/system/anima.service`) | `sudo systemctl restart anima` | `sudo systemctl stop anima` | `sudo systemctl start anima` |
-| On a Mac, both kinds | stop and start | `launchctl unload ~/Library/LaunchAgents/com.anima.home.plist` | `launchctl load ~/Library/LaunchAgents/com.anima.home.plist` |
+| Service | Restart | Stop | Start | Log |
+|---|---|---|---|---|
+| Section 6a on Linux (`systemctl --user status anima` knows it) | `systemctl --user restart anima` | `systemctl --user stop anima` | `systemctl --user start anima` | `journalctl --user -u anima` |
+| The unit of section 6 (`/etc/systemd/system/anima.service`) | `sudo systemctl restart anima` | `sudo systemctl stop anima` | `sudo systemctl start anima` | `sudo journalctl -u anima` |
+| On a Mac, both kinds | stop and start | `launchctl unload ~/Library/LaunchAgents/com.anima.home.plist` | `launchctl load ~/Library/LaunchAgents/com.anima.home.plist` | `service.log` in the home, or `~/Library/Logs/anima.log` with the file of section 6 |
+| The phone of section 10 | stop and start | `kill $(cat ~/.termux/anima-daemon.pid)` | `nohup sh ~/.termux/anima-daemon.sh > /dev/null 2>&1 &` | `~/anima-home/service.log` |
+
+On the phone the command ends the home as well only if the script has the line with `trap`. If yours is from an earlier version of this guide, replace it first and end the old home with `pkill -f "anima-home ui"`.
 
 When each being wakes up naturally at her own scheduled time, she wakes up with the new code/capabilities active, receives her natural elapsed `Time sense` (sleep duration + time since last creator exchange), and sees the `Updated While You Slept` note once.
 
@@ -454,10 +466,10 @@ Once a day the home copies its database to `backups/`, also while it is paused, 
 
 1. Run `anima doctor`. It names the home and the copy.
 2. Stop the service with the command from the table in section 9. `anima service status` or `sudo systemctl status anima` must say that it does not run any more: a home that still runs goes on writing into the old database, and these letters are lost.
-3. In the folder of the home, put the damaged database aside and the copy in its place. The files `anima.db-wal` and `anima.db-shm` have to go with it, or they would damage the copy, too:
+3. In the folder of the home that `anima doctor` has named, put the damaged database aside and the copy in its place. The files `anima.db-wal` and `anima.db-shm` have to go with it, or they would damage the copy, too:
 
    ```bash
-   cd ~/anima-home   # the folder that `anima doctor` has named
+   cd ~/anima-home
    aside="damaged-$(date +%Y%m%d-%H%M%S)" && mkdir "$aside" && { mv anima.db* "$aside"/; cp backups/anima-20261225-000012.db anima.db; }
    ```
 4. Run `anima doctor` again. It should say `[OK] Home database`. Then start the service.
@@ -479,8 +491,11 @@ Because Anima has **zero third-party Python runtime dependencies**, it runs nati
    export HF_HUB_DISABLE_XET=1
    cd "$HOME/Anima" || exit 1
    mkdir -p "$ANIMA_HOME"
+   trap 'kill "$home" 2>/dev/null; exit 0' TERM INT
    while true; do
-     "$HOME/Anima/.venv/bin/anima" --home "$HOME/anima-home" ui --no-browser >> "$HOME/anima-home/service.log" 2>&1
+     "$HOME/Anima/.venv/bin/anima" --home "$HOME/anima-home" ui --no-browser >> "$HOME/anima-home/service.log" 2>&1 &
+     home=$!
+     wait "$home"
      sleep 5
    done
    ```

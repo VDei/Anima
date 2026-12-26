@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import random
 import time
-from datetime import datetime, timezone, tzinfo
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
 
 INCLINATIONS = [
@@ -200,7 +200,8 @@ def build_system_prompt(
         federation_peers=federation_peers, has_housemates=bool(other_beings),
     )]
     lines.extend(["", "---", f"# Your Self ({being['name']})"])
-    lines.append(f"- ID: `{being['id']}` | Role: {being['kind']} | Born: {being['created_at'][:10]}")
+    came = "First resident" if being["kind"] == "primary" else f"Invited as: {being['kind']}"  # which is what the other one has wished for
+    lines.append(f"- ID: `{being['id']}` | {came} | Born: {being['created_at'][:10]}")
     if identity.get("inclinations"):
         lines.append(f"- Innate inclinations (random seeds at birth; yours to use or ignore): {', '.join(identity['inclinations'])}")
     if identity.get("narrative"):
@@ -276,7 +277,8 @@ def build_system_prompt(
     if other_beings:
         lines.append("\n## Other Beings in This Home")
         for ob in other_beings:
-            lines.append(f"- **{ob['name']}** (`{ob['id']}`, {ob['kind']}, status: {ob['status']})")
+            first = "first resident, " if ob["kind"] == "primary" else ""
+            lines.append(f"- **{ob['name']}** (`{ob['id']}`, {first}status: {ob['status']}) {ob.get('bond', '')}".rstrip())
 
     return "\n".join(lines).strip()
 
@@ -416,6 +418,13 @@ def signal_entries(signals: list[dict[str, Any]], zone: tzinfo | None = None) ->
     return entries
 
 
+def alarm_ahead(state: dict[str, Any], since: str = "") -> str:
+    """The hour that she has chosen herself, while it lies ahead, or if it did at the time `since`. One in more than three days was set by a wrong clock."""
+    now = datetime.now(timezone.utc)
+    alarm = str(state.get("alarm") or "")
+    return alarm if (since or now.isoformat(timespec="seconds")) < alarm < (now + timedelta(hours=73)).isoformat(timespec="seconds") else ""
+
+
 def build_wake_message(
     *,
     being: dict[str, Any],
@@ -481,6 +490,10 @@ def build_wake_message(
                 parts.append(f"Note left for your arrival (a wish, not an order): {birth_wish}")
     elif state.get("intention"):
         parts.append(f"Intention you left yourself: {state['intention']}")
+
+    if alarm := alarm_ahead(state):
+        parts.append(f"You had chosen to wake up at {_wake_time(alarm, zone)}. That {'and your intention still hold' if state.get('intention') else 'still holds'}, "
+                     "unless you choose other hours with `sleep`.")
 
     if recent_conversation:
         # Keep the newest turns strictly inside RECENT_CONVERSATION_CHAR_BUDGET,

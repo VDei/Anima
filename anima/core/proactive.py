@@ -9,10 +9,12 @@ import shlex
 import smtplib
 from datetime import datetime, timedelta, timezone
 from email.utils import getaddresses
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..store import Store, parse_row_id, utc_now
 from ..tools.connectors import COMMAND_ONLY, ROOM_NEEDS_SERVER_MODE, calendar_address, names_a_room
+from ..tools.web import _is_public_url
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -87,9 +89,12 @@ class ApprovalQueue:
         episode_id: int | None = None,
     ) -> dict[str, Any]:
         atype = str(action_type or "external_action").strip()[:40]
-        summ = _TURNS_RE.sub("", " ".join(str(summary or "").split()))[:500]  # on one line it cannot imitate the preview below it
+        summ = _TURNS_RE.sub("", " ".join(str(summary or "").split()))  # on one line it cannot imitate the preview below it
         if not summ:
             raise ValueError("Approval summary is required.")
+        if len(summ) > 500:
+            raise ValueError(f"The explanation has {len(summ)} characters, and there is room for 500, so nothing was asked for. Make it shorter. "
+                             "`request_approval` can take details in its payload.")
         clean_payload = dict(payload or {})
         if atype == "send_email":
             to = clean_payload.get("to")
@@ -133,6 +138,10 @@ class ApprovalQueue:
                 raise ValueError("calendar_ics_url must start with https://, http:// or webcal://.")
             if len(val) > 1000:
                 raise ValueError("add_connector value is too long (at most 1000 characters).")
+            if kind == "calendar_ics_path" and not Path(val).expanduser().is_absolute():
+                raise ValueError(f"There is no file '{val}' in your room. Name a file of your room, or the whole path of another one.")
+            if kind == "calendar_ics_url" and not (public := _is_public_url(calendar_address(val), resolve_dns=False, check_query_secrets=False))[0]:
+                raise ValueError(f"The home cannot read this calendar: {public[1]}")
             clean_payload = {"kind": kind, "value": val}
             if kind == "calendar_cli_cmd":
                 self._keep_out_of_rooms(shlex.split(val))
@@ -141,6 +150,10 @@ class ApprovalQueue:
             raise ValueError("The request holds a sign that turns the reading direction, so your creator could not see what it really says. Write it without.")
         now = utc_now()
         with self.store.tx() as c:
+            same = c.execute("SELECT id FROM pending_approvals WHERE being_id=? AND action_type=? AND summary=? AND payload=? AND status='pending'",
+                             (being_id, atype, summ, json.dumps(clean_payload, ensure_ascii=False))).fetchone()
+            if same:  # she has asked for the very same already, and he need not decide it twice
+                return self.get(same["id"])
             cur = c.execute(
                 "INSERT INTO pending_approvals(being_id, episode_id, action_type, summary, payload, status, created_at) "
                 "VALUES (?, ?, ?, ?, ?, 'pending', ?)",

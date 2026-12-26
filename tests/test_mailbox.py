@@ -189,6 +189,26 @@ def test_a_lone_carriage_return_does_not_hide_the_sender(home, folder):
     assert not received(home)
 
 
+@pytest.mark.parametrize("entered", [["Me <{}>"], ["{}; work@example.org"], ["work@example.org {}"], ["mailto:{}"], ["  {} "], ["'{}',"]])
+def test_his_address_counts_however_he_has_entered_it(home, folder, entered):
+    """As mail programs show it. His letters were taken for those of a stranger, and nobody heard of them."""
+    home.config.mutate(lambda c: setattr(c, "email_allowed_senders", [one.format(CREATOR) for one in entered]))
+    (folder / "1.eml").write_bytes(letter(f"Me <{CREATOR}>"))
+    (folder / "2.eml").write_bytes(letter("Me <me@example.net>", "Not his"))
+    poll(home)
+    assert [text.split("\n")[0] for text in received(home)] == [f"[Email from Me <{CREATOR}>] Subject: Hello"]
+
+
+@pytest.mark.parametrize("entered", ["sean.o'brien@example.org", "Sean <sean.o'brien@example.org>", "'sean.o'brien@example.org', work@example.org"])
+def test_an_address_with_an_apostrophe_is_his_whole_address(home, folder, entered):
+    """His letters counted as those of a stranger, and brien@example.org as the creator."""
+    home.config.mutate(lambda c: setattr(c, "email_allowed_senders", [entered]))
+    (folder / "1.eml").write_bytes(letter("Sean <sean.o'brien@example.org>"))
+    (folder / "2.eml").write_bytes(letter("Somebody <brien@example.org>", "Not his"))
+    poll(home)
+    assert [text.split("\n")[0] for text in received(home)] == ["[Email from Sean <sean.o'brien@example.org>] Subject: Hello"]
+
+
 @pytest.mark.parametrize("sender", [CREATOR, f"Boss <{CREATOR}>", CREATOR.upper(), f"{encoded('Шеф, Олена')} <{CREATOR}>", f'"Boss, The" <{CREATOR}>'])
 def test_the_creator_is_recognized_in_the_usual_spellings(home, folder, sender):
     (folder / "one.eml").write_bytes(letter(sender))
@@ -889,6 +909,17 @@ def test_she_is_told_that_there_is_no_bill(home, folder, number, warning):
     use = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config, connectors=home.connectors, monitors=home.monitors)
     said = execute_tool(use, "connectors", {"action": "email_bills"})
     assert warning in said and ("No matching emails found in the latest 15 messages." in said) == bool(number)
+
+
+@pytest.mark.skipif(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs file rights")
+@pytest.mark.parametrize("readable", [0, 1])
+def test_nobody_says_that_there_is_no_bill_who_could_not_read_one_letter(home, folder, readable):
+    for n in range(3):
+        (folder / f"{n}.eml").write_bytes(letter("ann@example.org", f"Hello {n}"))
+        (folder / f"{n}.eml").chmod(0o600 if n < readable else 0)
+    use = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config, connectors=home.connectors, monitors=home.monitors)
+    said = execute_tool(use, "connectors", {"action": "email_bills"})
+    assert "Some files could not be read" in said and ("No matching emails found" in said) == bool(readable)
 
 
 def test_urgent_letters_from_a_clock_that_ran_fast_do_not_count(home):

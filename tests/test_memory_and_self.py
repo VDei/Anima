@@ -723,7 +723,8 @@ def test_a_mental_model_to_which_the_model_objects_does_not_end_all_dreams(home)
     home.router.complete_with_failover.side_effect = model
     for _ in range(12):
         home.handle_creator_input("/dream")
-    assert len(home.memory.recent_memories("primary")) > 1 and waiting(home) < 16
+    assert home.store.query_one("SELECT COUNT(*) AS n FROM episodes WHERE trigger='dream' AND status='done'")["n"] > 1 and waiting(home) < 16
+    assert len(home.memory.recent_memories("primary")) == 1  # what she has learned already is not saved again after each dream
     assert home.store.query("SELECT summary FROM mental_models")[0]["summary"].startswith("Anna writes a novel about a body in the cellar. Anna is calm.")
 
 
@@ -848,6 +849,67 @@ def test_a_dream_adds_to_what_it_has_not_seen(home):  # noqa: F811
     assert now["Rhythm"] == ("He writes at night. He was up early.", "Also in summer?") and now["Subject 39"] == ("Something else.", "")
 
 
+@pytest.mark.parametrize("caveat, left", [({}, "Also in summer?"), ({"caveat": None}, "Also in summer?"), ({"caveat": ""}, ""), ({"caveat": "In winter?"}, "In winter?")])
+def test_only_a_dream_that_speaks_of_it_settles_an_open_question(home, caveat, left):  # noqa: F811
+    know(home, ("Vlad", "He writes at night.", "Also in summer?"))
+    wakings(home)
+    dream(home, json.dumps({"mental_models": [{"subject": "vlad", "summary": "He likes to write at night.", "confidence": 80, **caveat}]}))
+    assert [tuple(m.values()) for m in home.store.query("SELECT subject, summary, caveat, confidence FROM mental_models")] == [
+        ("Vlad", "He likes to write at night.", left, 0.8)]
+
+
+@pytest.mark.parametrize("said", ["I like to answer slowly.", ["I like to answer slowly.", "", None], [{"kind": "habit", "insight": "I like to answer slowly.", "importance": 4}, {"importance": 4}]])
+def test_a_dream_is_read_however_it_writes_its_lists(home, said):  # noqa: F811
+    """`{'insight': '...'}` became a memory for ever, and one text without a list left none, while its wakings counted as dreamt."""
+    home.config.life_partner_mode = True
+    home.config.save()
+    wakings(home)
+    dream(home, json.dumps({"insights": said, "focus_threads": said, "creator_profile": {"routines": said}}))
+    assert [m["content"] for m in home.memory.recent_memories("primary")] == ["I like to answer slowly."]
+    assert home.get_being()["state"]["focus_threads"] == home.habits.get_snapshot("primary")["profile"]["routines"] == ["I like to answer slowly."]
+
+
+def test_one_text_in_place_of_a_list_replaces_nothing(home):  # noqa: F811
+    """`"focus_threads": "the novel"` threw away four others, and `"routines": "unchanged"` all that she had learned of him."""
+    home.config.life_partner_mode = True
+    home.config.save()
+    for said in ({"focus_threads": ["Garden", "Spanish"], "creator_profile": {"routines": ["Runs at seven"], "open_hypotheses": ["Likes tea?"]}},
+                 {"insights": "None", "focus_threads": "the novel", "creator_profile": {"routines": "unchanged", "open_hypotheses": ""}},
+                 {"insights": ["Nothing new."], "focus_threads": ["Unchanged"], "creator_profile": {"routines": "Reads at night", "open_hypotheses": ["none"]}},
+                 {"focus_threads": "", "creator_profile": {"routines": None}}):
+        wakings(home)
+        dream(home, json.dumps(said))
+    assert home.get_being()["state"]["focus_threads"] == ["the novel", "Garden", "Spanish"] and not home.memory.recent_memories("primary")
+    assert home.habits.get_snapshot("primary")["profile"] == {"routines": ["Reads at night", "Runs at seven"], "open_hypotheses": ["Likes tea?"]}
+    wakings(home)
+    dream(home, json.dumps({"focus_threads": [], "creator_profile": {"open_hypotheses": []}}))
+    assert home.get_being()["state"]["focus_threads"] == [] == home.habits.get_snapshot("primary")["profile"]["open_hypotheses"]
+
+
+def test_a_dream_leaves_alone_what_was_set_right_meanwhile(home):  # noqa: F811
+    """The clock was three hours fast and was corrected while she dreamt. The dream wrote back her old alarm, and it rang twice."""
+    wakings(home)
+
+    def model(*args, **kwargs):
+        with home.store.tx() as c:
+            c.execute("UPDATE beings SET state=json_set(state, '$.alarm', '2026-12-26T15:00:00+00:00')")
+        return Reply(text=json.dumps({"focus_threads": ["Spanish"], "voice_anchor": "Slowly."})), "openai:main"
+
+    home.router.complete_with_failover.side_effect = model
+    home.handle_creator_input("/dream")
+    being = home.get_being()
+    assert (being["state"]["alarm"], being["state"]["focus_threads"], being["identity"]["voice_anchors"]) == ("2026-12-26T15:00:00+00:00", ["Spanish"], ["Slowly."])
+
+
+def test_a_dream_knows_whose_words_it_reads(home):  # noqa: F811
+    """Her letters stood there as `Creator replies`. So her taste became his."""
+    home.router.complete_with_failover.side_effect = lambda *a, messages, **k: (
+        tool("sleep", summary="He wrote and I answered.") if messages[-1]["role"] == "tool" else tool("message_creator", text="I love jazz."))
+    home.handle_creator_input("What do you like?", wake_async=False)
+    dream(home, DREAM)
+    assert "\nWhat I wrote to my creator: I love jazz.\n" in home.router.complete_with_failover.call_args.kwargs["messages"][0]["text"]
+
+
 def test_a_dream_keeps_as_many_mental_models_as_it_was_asked_for(home):  # noqa: F811
     wakings(home)
     dream(home, json.dumps({"mental_models": [{"subject": f"Friend {n}", "summary": "Kind."} for n in range(8)]}))
@@ -898,6 +960,14 @@ def test_nothing_that_she_says_about_herself_is_cut_in_silence(home, section, va
     assert says in said and "Nothing was changed." in said and home.get_being()["identity"] == before
 
 
+def test_a_wish_for_a_newcomer_is_not_cut(home):  # noqa: F811
+    use = tools_of(home)
+    assert "1,236 characters" in use("create_being", proposed_name="Nora", wish="x" * 1236) and len(home.list_beings()) == 1
+    assert "1,000 characters" in str(next(one for one in TOOL_SCHEMAS if one["name"] == "create_being"))
+    use("create_being", proposed_name="Nora", wish="x" * 1000)
+    assert home.get_being(home.list_beings()[1]["id"])["identity"]["birth_wish"] == "x" * 1000
+
+
 def test_what_fits_is_kept_whole(home):  # noqa: F811
     use = tools_of(home)
     for section, value in (("narrative", "x" * 2000), ("voice_anchor", "y" * 320), ("rules", "\n".join(f"- rule {n}" for n in range(12))),
@@ -925,6 +995,41 @@ def test_a_note_is_read_by_the_title_that_she_gave(home):  # noqa: F811
         use("write_note", title=title, content="She kept the letter.")
         assert "She kept the letter." in use("read_note", title=title)
         assert "She kept the letter." in use("read_note", title=title[:120].strip())  # as the list of her notes shows it
+
+
+def test_a_note_and_its_links_are_found_however_the_title_is_written(home):  # noqa: F811
+    """After 100 days in `Щоденник` she asked for `щоденник`, read that there is none, and began a second diary."""
+    use = tools_of(home)
+    use("write_note", title="Щоденник", content="Перший день.")
+    use("write_note", title="Здоров'я Влада", content="Він спить погано.")
+    assert "Updated note 'Щоденник'" in use("write_note", title="щоденник", content="Другий день. Див. [[здоров\u2019я влада]]", mode="append")
+    assert "Перший день." in use("read_note", title="ЩОДЕННИК") and "Linked notes: [[Здоров'я Влада]]" in use("read_note", title="щоденник")
+    assert "Referenced by (backlinks): [[Щоденник]]" in use("read_note", title="Здоров\u02bcя Влада")
+    assert "Broken" not in use("list_notes", audit=True) and "Orphan" not in use("list_notes", audit=True)
+    use("write_note", title="щоденник ", content="x")
+    assert len(home.store.query("SELECT 1 FROM notes")) == 2
+
+
+def test_what_happens_again_is_remembered_again(home):  # noqa: F811
+    """`Mum has watered the lemon tree` on Monday, and on Thursday it was not saved once more. The date stands beside a memory, and not in it."""
+    for _ in range(3):
+        home.router.complete_with_failover.side_effect = [tool("remember", content="Mum has watered the lemon tree.")] * 2 + [tool("sleep", summary="Quiet.")]
+        home.wake_being("primary", "manual")
+    assert len(home.memory.recent_memories("primary")) == 3
+
+
+@pytest.mark.parametrize("said, saved", [(80, 0.8), (0.8, 0.8), ("90", 0.9), (1, 1.0), ("sure", 0.65), (None, 0.65), (-1, 0.0)])
+def test_a_confidence_can_be_said_in_percent(home, said, saved):  # noqa: F811
+    tools_of(home)("record_position", topic="Free will", stance="It exists.", reasoning="I choose.", confidence=said)
+    assert home.store.query_one("SELECT confidence FROM positions")["confidence"] == saved
+
+
+def test_who_changes_her_mind_does_not_hold_both_views(home):  # noqa: F811
+    use = tools_of(home)
+    use("record_position", topic="Free will", stance="It exists.", reasoning="I choose.")
+    assert "'Free will'" in use("record_position", topic="free will", stance="It is an illusion.", reasoning="I have read Spinoza.")
+    assert [p["stance"] for p in home.store.query("SELECT stance FROM positions")] == ["It is an illusion."]
+    assert len(home.store.query("SELECT 1 FROM position_history WHERE topic='Free will'")) == 2
 
 
 @pytest.mark.parametrize("given, says, kept", [
@@ -1219,6 +1324,20 @@ def test_the_shell_understands_the_command_for_the_training(home, tmp_path):  # 
     command = next(line for line in (folder / "README_TRAIN.md").read_text().splitlines() if line.startswith("mlx_lm.lora"))
     words = shlex.split(command.replace("<your-mlx-base-model>", "model"))
     assert words[words.index("--data") + 1] == str(folder) and words[-2:] == ["--adapter-path", str(folder / "adapters")]
+
+
+def test_the_training_gets_what_she_says_now_and_in_her_own_words(home, tmp_path):  # noqa: F811
+    """It taught her both names of his daughter, the wrong one that she had corrected as well, and the marks that the home puts before a letter."""
+    use, nora = tools_of(home), create_being_record(home.store, name="Nora", kind="partner", parent_id="primary", model="openai:main")["id"]
+    use("remember", content="His daughter is called Olena, I think.", kind="insight")
+    use("remember", content="His daughter is called Alina, not Olena.", kind="insight", supersedes_id=1)
+    with home.store.tx() as c:
+        c.execute("INSERT INTO relationships(from_being_id, to_being_id, proposed_kind, status, created_at, updated_at) VALUES (?, 'primary', 'friend', 'proposed', '', '')", (nora,))
+    use("message_being", to="Nora", text="Thank you, sleep well.", expect_reply=False)
+    use("respond_relationship", from_being_id=nora, decision="accepted")
+    folder = Path(export_lora_dataset(home.store, "primary", tmp_path)["output_dir"])
+    said = {json.loads(line)["messages"][-1]["content"] for part in ("train", "valid") for line in (folder / f"{part}.jsonl").read_text().splitlines()}
+    assert said == {"His daughter is called Alina, not Olena.", "Thank you, sleep well."}
 
 
 @pytest.mark.parametrize("samples", [8, 30, 100])

@@ -195,6 +195,22 @@ def test_a_second_wrong_token_is_told_as_well(home, telegram, caplog):
     assert len([r for r in caplog.records if "Telegram hands out no messages" in r.getMessage()]) == 2
 
 
+@pytest.mark.parametrize("token, chat, said", [
+    ("Use this token: 1:secret-part", "7", "The token is not that of a Telegram bot"), ("1:secret\u2013part", "7", "The token is not that of a Telegram bot"),
+    ("1:secret-part", "@vlad", "The chat ID is a number"), ("1:secret-part", "+380501234567", "The chat ID is a number")])
+def test_the_page_says_why_a_bot_that_cannot_work_is_silent(home, telegram, caplog, token, chat, said):
+    """It was saved without a word, no answer ever came, and the log got the token in clear every four seconds."""
+    home.config.mutate(lambda c: (setattr(c, "telegram_bot_token", token), setattr(c, "telegram_chat_id", chat)))
+    with home.store.tx() as c:
+        c.execute(OLD_LETTER, ("Hello", 0))
+    telegram.start()
+    until(lambda: telegram.problem)
+    time.sleep(0.2)
+    telegram.stop()
+    assert said in telegram.problem and not telegram.sent and "secret" not in caplog.text
+    assert len([r for r in caplog.records if "Telegram hands out no messages" in r.getMessage()]) == 1
+
+
 def test_her_answer_does_not_wait_for_the_end_of_a_long_poll(home, telegram, monkeypatch):
     connect(home)
     home.set_paused(False)

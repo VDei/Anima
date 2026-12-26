@@ -223,6 +223,8 @@ class AnimalHouse:
             raise ValueError("Please choose what kind of animal to adopt (e.g. cat, dog, fox, parrot, hedgehog).")
         if not nm:
             nm = sp.capitalize()
+        if any(one["species"] == sp and one["name"].casefold() == nm.casefold() for one in self.store.query("SELECT species, name FROM animals")):
+            raise ValueError(f"A {sp} called {nm} lives here already, so none was adopted. Choose another name for a second one.")
 
         temps = random.sample(TEMPERAMENTS, 2)
         now = utc_now()

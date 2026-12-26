@@ -133,7 +133,7 @@
       chatgpt_waiting: "Waiting for browser verification…",
       chatgpt_idle: "Opens a verification page in your browser — Anima connects automatically",
       no_animals: "No animals in the home yet. Only a being decides whether to adopt one and which species to choose.",
-      animals_engine_jev: "Jev API connected",
+      animals_engine_jev: "Jev API (a key is set)",
       animals_engine_rule: "Local instinct rules (add TypeSafe Jev key in Settings to enable Jev API)",
       send: "Send",
       composer_placeholder: "Write a message… or type / for commands",
@@ -250,6 +250,7 @@
       lora_done: "Exported LoRA dataset. Samples",
       dream_done: "Sleep consolidated: ",
       dream_busy: "Nothing was consolidated: she is awake or dreaming at the moment.",
+      letter_known: "This letter had arrived already, so it was not sent once more.",
       dream_unreadable: "Nothing was consolidated: the model's answer was not a readable dream.",
       approve: "Approve",
       approve_command: "The approval covers this command. The files that it starts can be changed later.",
@@ -322,6 +323,8 @@
       style_detailed: "detailed",
       habit_routines: "Routines",
       habit_priorities: "Priorities",
+      habit_preferences: "Preferences",
+      habit_hypotheses: "Guesses",
       counterargument: "Counterargument",
       open_check: "Open check",
       superseded: "superseded",
@@ -482,7 +485,7 @@
       chatgpt_waiting: "Очікую підтвердження у браузері…",
       chatgpt_idle: "Відкриє сторінку підтвердження у браузері — Anima підключиться автоматично",
       no_animals: "Тваринок у домі ще немає. Лише сама істота вирішує, чи заводити тваринку і яку саме.",
-      animals_engine_jev: "Jev API підключено",
+      animals_engine_jev: "Jev API (ключ задано)",
       animals_engine_rule: "Локальні інстинкти (додай ключ TypeSafe Jev у Налаштуваннях, щоб увімкнути Jev API)",
       send: "Надіслати",
       composer_placeholder: "Напиши повідомлення… або / для команд",
@@ -599,6 +602,7 @@
       lora_done: "Експортовано LoRA датасет. Прикладів",
       dream_done: "Сон осмислено: ",
       dream_busy: "Нічого не осмислено: вона зараз не спить або вже бачить сон.",
+      letter_known: "Цей лист уже дійшов раніше, тож удруге його не надіслано.",
       dream_unreadable: "Нічого не осмислено: відповідь моделі не вдалося прочитати як сон.",
       approve: "Схвалити",
       approve_command: "Дозвіл стосується лише цієї команди. Файли, які вона запускає, можна змінити й потім.",
@@ -671,6 +675,8 @@
       style_detailed: "докладний",
       habit_routines: "Розпорядок",
       habit_priorities: "Пріоритети",
+      habit_preferences: "Уподобання",
+      habit_hypotheses: "Здогади",
       counterargument: "Контраргумент",
       open_check: "Ще перевірити",
       superseded: "замінено",
@@ -733,6 +739,8 @@
     return keptDraft(id);
   }
   const sending = new Set();
+  const working = new Set();  // buttons at work, each with its resident
+  const unanswered = new Map();  // the last letter to each resident, as long as the home has not answered
   let overview = null;
   let activityData = null;
   let activeTab = "letters";
@@ -745,6 +753,12 @@
 
   const $ = (id) => document.getElementById(id);
   const t = (key) => (I18N[lang] && I18N[lang][key]) || I18N.en[key] || key;
+
+  // On the screen a colour shows what is chosen, and a screen reader needs to be told.
+  function choose(node, on) {
+    node.classList.toggle("active", on);
+    node.setAttribute(node.getAttribute("role") === "tab" ? "aria-selected" : "aria-pressed", String(on));
+  }
 
   const stateWord = (state) => (I18N.en["state_" + state] ? t("state_" + state) : state);
 
@@ -996,7 +1010,7 @@
     });
     applyTheme(themePref);
     document.querySelectorAll(".lang-btn").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.lang === lang);
+      choose(btn, btn.dataset.lang === lang);
     });
     if ($("live-status").textContent) showLive();
     if (homeState && $("btn-pause")) {
@@ -1033,6 +1047,7 @@
           {
             type: "button",
             class: "being-item" + (b.id === activeBeingId ? " active" : ""),
+            ...(b.id === activeBeingId && { "aria-current": "true" }),
             onclick: () => {
               $("sidebar")?.classList.remove("open");
               loadBeing(b.id).catch((err) => showToast(err.message));
@@ -1159,7 +1174,7 @@
     const b = overview?.being || (homeState?.beings || []).find((x) => x.id === activeBeingId);
     if (!b) return;
     const name = b.name || activeBeingId || "Anima";
-    const kind = b.kind || "being";
+    const kind = b.kind === "primary" ? "primary · " : "";  // of the others it is only what somebody has wished for, see Mind & Self
     const status = b.status || "sleeping";
     const statusLabel = t("status_" + status) || status;
     $("being-name").textContent = name;
@@ -1167,7 +1182,7 @@
     $("active-model-label").textContent = b.model || homeState?.default_model || "—";
     const mood = b.state?.mood ? ` · ${b.state.mood}` : "";
     const next = homeState?.paused ? ` · ${t("status_paused")}` : b.next_wake_at ? ` · ${t("next_wake")} ${localTime(b.next_wake_at)}` : "";
-    $("being-meta").textContent = `${kind} · ${statusLabel}${mood}${next}`;
+    $("being-meta").textContent = `${kind}${statusLabel}${mood}${next}`;
     $("home-pulse").classList.toggle("paused", Boolean(homeState?.paused));
     $("btn-pause").textContent = homeState?.paused ? t("resume") : t("pause");
 
@@ -1760,13 +1775,17 @@
     if (ev?.detail > 1) return;  // the second half of a double click may hit a button that has just appeared
     const btn = ev?.currentTarget;
     const again = btn && btn === document.activeElement && refind(btn);
+    const work = `${btn?.id} ${activeBeingId}`;
+    working.add(work);
     if (btn) btn.disabled = true;  // which takes the focus from it
     try {
       await fn();
     } catch (err) {
       showToast(err?.message || t("action_failed"));
     } finally {
+      working.delete(work);
       if (btn) btn.disabled = false;
+      updateResidentControls();
       if (again && document.activeElement === document.body) again()?.focus({ preventScroll: true });
     }
   }
@@ -1930,6 +1949,8 @@
       }));
       if (prof.routines?.length) focusCard.appendChild(el("p", { text: `${t("habit_routines")}: ` + prof.routines.join("; ") }));
       if (prof.life_priorities?.length) focusCard.appendChild(el("p", { text: `${t("habit_priorities")}: ` + prof.life_priorities.join("; ") }));
+      if (prof.preferences?.length) focusCard.appendChild(el("p", { text: `${t("habit_preferences")}: ` + prof.preferences.join("; ") }));
+      if (prof.open_hypotheses?.length) focusCard.appendChild(el("p", { text: `${t("habit_hypotheses")}: ` + prof.open_hypotheses.join("; ") }));
     }
     grid.appendChild(focusCard);
 
@@ -2081,7 +2102,7 @@
     if (!skills.length) {
       skCard.appendChild(el("p", { class: "muted", text: t("act_none") }));
     } else {
-      for (const sk of skills.slice(0, 8)) {
+      for (const sk of skills) {
         skCard.appendChild(el("div", { class: "act-item" }, el("strong", { text: `${sk.name} (${sk.slug})` }), el("p", { class: "muted", text: sk.summary })));
       }
     }
@@ -2156,7 +2177,7 @@
       "btn-slash-trigger", "btn-wake", "btn-quick-briefing", "btn-dream", "btn-lora", "btn-train-lora",
       "btn-briefing", "btn-add-monitor"]) {
       const control = $(id);
-      if (control) control.disabled = blocked;
+      if (control) control.disabled = blocked || working.has(`${id} ${activeBeingId}`);  // a refresh comes in the middle of it
     }
     const busy = blocked || sending.has(activeBeingId);
     $("chat-input").disabled = $("btn-attach-image").disabled = busy;
@@ -2227,7 +2248,7 @@
     $("model-circuit-summary").textContent = `${t("role_primary")}: ${primary}\n${t("role_background")}: ${bg}\n${t("role_fallback")}: ${fb}`;
     $("btn-clear-role").hidden = activeModelRole === "primary";
     document.querySelectorAll("#model-role-switch .role-btn").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.role === activeModelRole);
+      choose(btn, btn.dataset.role === activeModelRole);
     });
   }
 
@@ -2349,7 +2370,7 @@
         method: "POST",
         body: JSON.stringify({ model: spec, role: activeModelRole, being_id: target, apply_all: applyAll }),
       });
-      showToast(`${t("model_switched")}[${res.role}] ${res.model || t("role_cleared")}`);
+      showToast(`${t("model_switched")}[${res.role}] ${res.model || t("role_cleared")}${res.problem ? `. ${res.problem}` : ""}`);
       await loadState();
       if (version !== catalogVersion || !$("model-dialog").open || target !== modelTarget) return;
       renderCircuitSummary();
@@ -2364,7 +2385,7 @@
   function setSettingsSection(sec) {
     activeSettingsSection = sec || "general";
     document.querySelectorAll("#settings-nav .settings-nav-btn").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.section === activeSettingsSection);
+      choose(btn, btn.dataset.section === activeSettingsSection);
     });
     document.querySelectorAll(".settings-pane").forEach((pane) => {
       pane.classList.toggle("active", pane.dataset.pane === activeSettingsSection);
@@ -2730,11 +2751,14 @@
             const payload = JSON.parse(e.data);
             if (evt === "episode_started") showLive("waking_now", "");
             else if (evt === "tool_used") showLive("tool_call", payload.data.tool);
-            else if (evt === "episode_done") showLive("connected", "");
+            else if (evt === "episode_done" || evt === "model_changed") showLive("connected", "");
             else if (evt === "episode_failed") showLive("", payload.data.error || t("action_failed"));
-            else if (evt === "message_to_creator" && (payload.data.being_id !== activeBeingId || activeTab !== "letters") && $("toast").hidden) {
-              showToast(`${residentName(payload.data.being_id)}: ${payload.data.content}`.slice(0, 160));  // the mark stays, and what is shown just now may be an error
-            }
+            else if (evt === "message_to_creator") {
+              const news = `${residentName(payload.data.being_id)}: ${payload.data.content}`;
+              if (payload.data.being_id === activeBeingId && activeTab === "letters") $("news").textContent = news;
+              else if ($("toast").hidden) showToast(news.slice(0, 160));  // the mark stays, and what is shown just now may be an error
+            } else if (evt === "approval_requested") $("news").textContent = `${t("act_approvals")}: ${payload.data.summary}`;
+            else if (evt === "computer_use_requested") $("news").textContent = t("cu_requested");
           } catch (_) {}
           scheduleRefresh();
         });
@@ -2767,8 +2791,8 @@
   });
   $("set-theme-select")?.addEventListener("change", (e) => applyTheme(e.target.value));
   $("btn-toggle-sidebar")?.addEventListener("click", () => $("sidebar")?.classList.toggle("open"));
-  document.addEventListener("click", (e) => {
-    if (!e.target.closest("#sidebar, #btn-toggle-sidebar")) $("sidebar").classList.remove("open");
+  document.querySelector(".workspace").addEventListener("click", (e) => {
+    if (!e.target.closest("#btn-toggle-sidebar")) $("sidebar").classList.remove("open");
   });
 
   document.addEventListener("keydown", (e) => {
@@ -2791,9 +2815,10 @@
   });
 
   document.querySelectorAll(".tab").forEach((btn) => {
+    choose(btn, btn.dataset.tab === activeTab);
     btn.addEventListener("click", () => {
       activeTab = btn.dataset.tab;
-      document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b === btn));
+      document.querySelectorAll(".tab").forEach((b) => choose(b, b === btn));
       document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${activeTab}`));
       if (activeTab === "letters") autoSizeTextarea($("chat-input"));
       if (overview) renderAll();  // letters that he opens are no longer marked
@@ -2840,6 +2865,7 @@
 
   $("chat-input").addEventListener("input", (e) => {
     keepDraft(activeBeingId, e.target.value);
+    unanswered.delete(activeBeingId);  // what he types now is another letter, also if it gets the same words
     autoSizeTextarea(e.target);
     updateSlashMenu();
   });
@@ -2876,13 +2902,18 @@
     const typing = document.activeElement === input;
     const after = overview.messages?.at(-1)?.id || 0;  // somebody else may be shown when the answer comes
     if ($("slash-menu")) $("slash-menu").hidden = true;
+    // The home may have the letter, and only its answer got lost. If he sends it again, it has the same number and arrives once.
+    const letter = JSON.stringify([text, imgs]);
+    const id = unanswered.get(recipient)?.letter === letter ? unanswered.get(recipient).id : `${Date.now()}-${Math.random()}`;
+    unanswered.set(recipient, { letter, id });
     sending.add(recipient);
     updateResidentControls();
     try {
       const res = await api("/api/message", {
         method: "POST",
-        body: JSON.stringify({ text: text || "[Image attached]", being_id: recipient, async: true, images: imgs, require_all_images: true }),
+        body: JSON.stringify({ text: text || "[Image attached]", being_id: recipient, async: true, images: imgs, require_all_images: true, sent_id: id }),
       });
+      unanswered.delete(recipient);
       keepDraft(recipient, "");
       if (recipient === activeBeingId) {
         input.value = "";
@@ -2893,6 +2924,7 @@
         drafts.delete(recipient);
       }
       if (res.paused) showToast(t("home_paused"));
+      if (res.duplicate) showToast(t("letter_known"));
       if (res.reply) {
         commandReplies.push({
           being_id: recipient,
@@ -2977,7 +3009,10 @@
 
   /* ---- Settings Navigation & Resource Actions ---- */
   $("btn-settings").addEventListener("click", () => openSettings("general"));
-  $("btn-open-integrations")?.addEventListener("click", () => openSettings("mcp"));
+  $("btn-open-integrations")?.addEventListener("click", () => {
+    $("sidebar").classList.remove("open");
+    openSettings("mcp");
+  });
   $("close-settings-modal").addEventListener("click", () => $("settings-dialog").close());
   document.querySelectorAll("#settings-nav .settings-nav-btn").forEach((btn) => {
     btn.addEventListener("click", () => setSettingsSection(btn.dataset.section));
@@ -3171,25 +3206,17 @@
 
   $("btn-quick-briefing")?.addEventListener("click", (ev) => runButtonAction(ev, () => requestBriefing(activeBeingId)));
 
-  $("btn-dream").addEventListener("click", async () => {
-    try {
-      const res = await api("/api/dream", { method: "POST", body: JSON.stringify({ being_id: activeBeingId }) });
-      showToast(res.skipped ? t(res.skipped === "busy" ? "dream_busy" : "dream_unreadable")
-        : `${t("dream_done")}${t("dream_episodes")}: ${res.consolidated} → ${t("dream_insights")}: ${(res.insights || []).length}`);
-      await loadBeing();
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
+  $("btn-dream").addEventListener("click", (ev) => runButtonAction(ev, async () => {
+    const res = await api("/api/dream", { method: "POST", body: JSON.stringify({ being_id: activeBeingId }) });
+    showToast(res.skipped ? t(res.skipped === "busy" ? "dream_busy" : "dream_unreadable")
+      : `${t("dream_done")}${t("dream_episodes")}: ${res.consolidated} → ${t("dream_insights")}: ${(res.insights || []).length}`);
+    await loadBeing();
+  }));
 
-  $("btn-lora").addEventListener("click", async () => {
-    try {
-      const res = await api("/api/export-lora", { method: "POST", body: JSON.stringify({ being_id: activeBeingId }) });
-      showToast(`${t("lora_done")}: ${res.total_samples} (${res.output_dir})`);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
+  $("btn-lora").addEventListener("click", (ev) => runButtonAction(ev, async () => {
+    const res = await api("/api/export-lora", { method: "POST", body: JSON.stringify({ being_id: activeBeingId }) });
+    showToast(`${t("lora_done")}: ${res.total_samples} (${res.output_dir})`);
+  }));
 
   $("btn-train-lora").addEventListener("click", (ev) => runButtonAction(ev, async () => {
     showToast(t("lora_train_started"));

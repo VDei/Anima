@@ -10,8 +10,9 @@ import re
 from typing import Any
 
 from ..config import Config
+from ..core.being import one_key
 from ..core.charter import _wake_time, delivered_creator_messages
-from ..core.habits import HabitTracker, cut_short
+from ..core.habits import HabitTracker, confidence_in, cut_short, texts_in
 from ..providers.base import ProviderError
 from ..providers.router import ModelRouter
 from ..store import Store, utc_now
@@ -123,7 +124,7 @@ def consolidate_sleep(
             joined = " / ".join(extra_replies[-2:])
             if len(joined) > 600:
                 joined = joined[:597].rstrip() + "…"
-            replies_line = f"\nCreator replies: {joined}"
+            replies_line = f"\nWhat I wrote to my creator: {joined}"
         digest_parts.append(
             f"Episode #{ep['id']} ({ep['trigger']}, {_wake_time(ep['started_at'], zone)}, mood={ep.get('mood') or '-'}):\n"
             f"Summary: {excerpt or '(quiet waking)'}{replies_line}\n"
@@ -236,26 +237,21 @@ def consolidate_sleep(
     voice_anchor = ""
 
     if parsed:
-        raw_ins = parsed.get("insights")
-        if isinstance(raw_ins, list):
-            insights = [str(x).strip() for x in raw_ins if str(x).strip()][:3]
+        insights = texts_in(parsed.get("insights"))[:3]
         raw_threads = parsed.get("focus_threads")
-        if isinstance(raw_threads, list):
+        if (told := texts_in(raw_threads)) or raw_threads == []:
             unseen = focus_threads if stuck else []  # three of them stay. If only such dreams work, there must be room for something new
-            focus_threads = [*dict.fromkeys([*unseen[:3], *(str(x).strip() for x in raw_threads if str(x).strip()), *unseen[3:]])][:5]
+            told += [] if isinstance(raw_threads, list) else focus_threads  # one text is no new list
+            focus_threads = [*dict.fromkeys([*unseen[:3], *told, *unseen[3:]])][:5]
         raw_mm = parsed.get("mental_models")
         if isinstance(raw_mm, list):
             for item in raw_mm[:8]:
                 if isinstance(item, dict):
                     subj = str(item.get("subject") or "").strip()[:80]
                     summ = cut_short(str(item.get("summary") or ""), 800)
-                    caveat = cut_short(str(item.get("caveat") or ""), 240)
+                    caveat = cut_short(str(item["caveat"]), 240) if item.get("caveat") is not None else None  # not mentioned, and so not answered either
                     if subj and summ:
-                        try:
-                            conf = max(0.0, min(1.0, float(item.get("confidence", 0.7))))
-                        except (TypeError, ValueError):
-                            conf = 0.7
-                        mental_models_in.append({"subject": subj, "summary": summ, "caveat": caveat, "confidence": conf})
+                        mental_models_in.append({"subject": subj, "summary": summ, "caveat": caveat, "confidence": confidence_in(item.get("confidence"), 0.7)})
         if isinstance(parsed.get("creator_profile"), dict):
             creator_profile_in = parsed["creator_profile"]
         if isinstance(parsed.get("voice_anchor"), str):
@@ -301,6 +297,9 @@ def consolidate_sleep(
         placeholders = ",".join("?" for _ in ep_ids)
         c.execute(f"UPDATE episodes SET consolidated = 1 WHERE id IN ({placeholders})", tuple(ep_ids))
 
+        # They can have been changed since the dream began, for example by a clock that was set right.
+        being = c.execute("SELECT identity, state FROM beings WHERE id = ?", (being_id,)).fetchone()
+        identity, state = json.loads(being["identity"]), json.loads(being["state"])
         state["focus_threads"] = focus_threads
         state["last_dream_at"] = now
         if voice_anchor:
@@ -321,9 +320,13 @@ def consolidate_sleep(
             (json.dumps(state, ensure_ascii=False), being_id),
         )
         for mm in mental_models_in:
-            old = c.execute("SELECT summary, caveat FROM mental_models WHERE being_id = ? AND subject = ?", (being_id, mm["subject"])).fetchone()
+            known = c.execute("SELECT subject, summary, caveat FROM mental_models WHERE being_id = ? ORDER BY updated_at DESC", (being_id,)).fetchall()
+            old = next((m for m in known if m["subject"] == mm["subject"]), None) or next((m for m in known if one_key(m["subject"]) == one_key(mm["subject"])), None)
+            mm["subject"] = old["subject"] if old else mm["subject"]
             if old and mm["subject"] not in {m["subject"] for m in existing_models}:  # what the dream has not seen it cannot have refined
                 mm.update(summary=f"{old['summary']} {mm['summary']}", caveat=mm["caveat"] or old["caveat"])
+            if mm["caveat"] is None:
+                mm["caveat"] = old["caveat"] if old else ""
             c.execute(
                 "INSERT INTO mental_models(being_id, subject, summary, caveat, confidence, evidence_count, created_at, updated_at, episode_id) "
                 "VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?) "
@@ -337,6 +340,8 @@ def consolidate_sleep(
                 (being_id, mm["subject"], mm["summary"], mm.get("caveat", ""), mm["confidence"], now, now, dream_ep_id),
             )
         for ins in insights:
+            if c.execute("SELECT 1 FROM memories WHERE being_id = ? AND content = ? AND superseded_by IS NULL LIMIT 1", (being_id, ins)).fetchone():
+                continue  # she has learned it before
             memory.add_memory(being_id, ins, kind="dream", importance=4, tags=["dream", "consolidation"], episode_id=dream_ep_id)
 
     store.log_event(

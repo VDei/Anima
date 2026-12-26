@@ -18,6 +18,25 @@ from ..config import Config
 from ..store import Store, utc_now
 
 
+_NOTHING = {"", "-", "none", "null", "n/a", "nothing", "nothing new", "unchanged", "no change", "no changes"}
+
+
+def texts_in(value: Any) -> list[str]:
+    """A list of texts. Small models also write one text without a list, an object around each of them, or a word for nothing."""
+    items = value if isinstance(value, list) else [value] if isinstance(value, (str, dict)) else []
+    plain = [max((v for v in item.values() if isinstance(v, str)), key=len, default="") if isinstance(item, dict) else str(item or "") for item in items]
+    return [text.strip() for text in plain if text.strip(" .\n").casefold() not in _NOTHING]
+
+
+def confidence_in(value: Any, usual: float) -> float:
+    """From 0 to 1. Some models write 80 for 80 percent."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return usual
+    return max(0.0, min(1.0, number / 100 if number > 1 else number))
+
+
 def cut_short(text: str, limit: int) -> str:
     """A text that is too long ends after a word and with a mark, so that nobody takes it for the whole."""
     text = text.strip()
@@ -240,10 +259,10 @@ class HabitTracker:
             if key not in updates:
                 return
             raw = updates.get(key)
-            if not isinstance(raw, list):
+            if raw is None:
                 return
-            cleaned = [cut_short(str(x), 200) for x in raw if str(x).strip()]
-            if cleaned or allow_clear:
+            cleaned = [cut_short(text, 200) for text in texts_in(raw)] + ([] if isinstance(raw, list) else prof.get(key, []))  # one text is no new list
+            if cleaned or allow_clear and raw == []:
                 prof[key] = list(dict.fromkeys(cleaned))[:cap]
 
         # Read and write under one lock, or the slower of two writers undoes the other.

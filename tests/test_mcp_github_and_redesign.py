@@ -8,12 +8,15 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import closing
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -22,6 +25,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from anima.config import Config
+from anima.core.being import BeingRoom
 from anima.core.charter import CHARTER, DEFAULT_VOICE_SEED, build_system_prompt
 from anima.core.world import World
 from anima.providers.base import Reply, ToolCall
@@ -909,6 +913,32 @@ def test_a_talkative_stdio_server_is_heard(world: World, server_file: str) -> No
         for wrong in ("a=1", "[1]", [1]):
             assert "must be a JSON object" in execute_tool(ctx, "mcp", {**call, "arguments": wrong})
         sent.assert_not_called()
+
+
+@pytest.mark.parametrize("way", [shutil.move, shutil.copytree])
+def test_a_server_from_a_room_is_the_one_in_this_home(tmp_path: Path, way: Any) -> None:
+    """Its whole path is saved. After a move it was gone, and a copy started the program in the room of the first home."""
+    first, second = tmp_path / "first", tmp_path / "second"
+    with closing(World(Config(home=first, default_model="openai:main"))) as world:
+        world.ensure_initialized()
+        (room := BeingRoom(first / "rooms", "primary").root).mkdir(parents=True, exist_ok=True)
+        (room / "notes.py").write_text(f"#!{sys.executable}\n" + SERVER.replace("{got}", "from {__file__} with {sys.argv[2:]}"))
+        (room / "notes.py").chmod(0o700)
+        (room / "plan.ics").write_text("BEGIN:VCALENDAR\nEND:VCALENDAR")
+        file, more = str(room / "notes.py"), [f"--db={room / 'notes.py'}", "--url=https://a.example/rooms/primary/notes.py", str(room / "gone.db")]
+        world.mcp.add_server(name="notes", command=sys.executable, args=[file, "chat", *more])
+        world.mcp.add_server(name="itself", command=file, args=["chat"])
+        world.config.mutate(lambda c: (setattr(c, "calendar_ics_paths", [str(room / "plan.ics")]), setattr(c, "connectors_enabled", True)))
+        assert str(["--db=" + os.path.realpath(file), *more[1:]]) in world.mcp.call_tool("notes", "x", {})  # what stands before the path stays
+    way(first, second)
+    here = f"{os.path.realpath(second)}/rooms/primary/notes.py"
+    with closing(World(Config.load(second))) as world:
+        assert f"from {here} with {[f'--db={here}', *more[1:]]}" in world.mcp.call_tool("notes", "x", {})
+        assert f"from {here} with []" in world.mcp.call_tool("itself", "x", {})
+        (Path(here).parent / "plan.ics").write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:x\nSUMMARY:Tea\nDTSTART:20260317T120000Z\nEND:VEVENT\nEND:VCALENDAR")
+        assert [one["title"] for one in world.connectors.fetch_calendar_events(now_utc=datetime(2026, 3, 17, 9, tzinfo=timezone.utc))] == ["Tea"]
+        world.config.server_mode = False
+        assert "in a resident's room, which she can change" in world.mcp.call_tool("notes", "x", {})
 
 
 def test_a_server_can_save_and_no_part_of_a_key_is_shown(world: World, server_file: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

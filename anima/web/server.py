@@ -19,7 +19,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from ..channels.telegram import TelegramBridge
+from ..channels.email_channel import addresses_in
+from ..channels.telegram import TelegramBridge, wrong_setting
+from ..config import Config
 from ..core.being import BeingRoom
 from ..core.world import HomeInUse, World, is_creator_command
 from ..store import parse_row_id
@@ -36,6 +38,24 @@ _SETTING_LIMITS = {
     "email_smtp_host": 200, "email_address": 200, "email_username": 200, "email_maildir_path": 1000, "federation_instance_name": 60,
     "federation_token": 200, "federation_listen_host": 100,
 }
+
+
+def _would_do_nothing(data: dict[str, Any], config: Config) -> str:
+    """Which setting could be saved, but would never work, and nobody would hear of it."""
+    token, chat_id = (value.strip() if isinstance(value := data.get(key), str) else "" for key in ("telegram_bot_token", "telegram_chat_id"))
+    if problem := wrong_setting(token, chat_id):
+        return problem
+    senders = data.get("email_allowed_senders")
+    if odd := next((text for one in (senders if isinstance(senders, list) else ()) if (text := str(one).strip()) and not addresses_in(text)), ""):
+        return f"Your addresses for letters to the home: '{odd[:80]}' holds no email address."
+    urls = data["provider_urls"].values() if isinstance(data.get("provider_urls"), dict) else ()
+    single = data["provider_url"].get("base_url") if isinstance(data.get("provider_url"), dict) else ""
+    if odd := next((text for one in (*urls, single) if (text := str(one or "").strip()) and not re.match(r"https?://", text, re.IGNORECASE)), ""):
+        return f"The address of a model server begins with http:// or https://, and '{odd[:80]}' does not."
+    monthly, model = data.get("lora_auto_monthly", config.lora_auto_monthly), data.get("lora_base_model", config.lora_base_model)
+    if monthly and not str(model or "").strip() and {"lora_auto_monthly", "lora_base_model"} & set(data):
+        return "The monthly training needs a base model."
+    return ""
 
 
 def _make_handler(world: World, telegram: TelegramBridge | None):
@@ -429,7 +449,10 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 try:
                     # The in-memory bus cannot see CLI/other daemon writes.
                     # data_version changes only for commits on other connections.
-                    revision = world.store.query_one("PRAGMA data_version")
+                    def now() -> tuple[Any, ...]:
+                        world.config.refresh()  # `anima computer mode off` changes only config.json
+                        return world.store.query_one("PRAGMA data_version"), world.config._disk_stamp
+                    revision = now()
                     self.wfile.write(b": connected\n\n")
                     self.wfile.flush()
                     while True:
@@ -439,7 +462,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                             self.wfile.write(chunk)
                             self.wfile.flush()
                         except queue.Empty:
-                            current = world.store.query_one("PRAGMA data_version")
+                            current = now()
                             if current != revision:
                                 revision = current
                                 self.wfile.write(b"event: home_status\ndata: {}\n\n")
@@ -683,6 +706,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     channel="web",
                     wake_async=wake_async,
                     attachments=attachments or None,
+                    seen_keys=(f"web_sent:{str(data['sent_id'])[:80]}",) if data.get("sent_id") else (),
                 )
                 self._send_json(res, 200 if res.get("ok") else 400)
                 return
@@ -810,6 +834,9 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     if len(given) > limit:
                         self._send_json({"ok": False, "error": f"{key}: at most {limit} {'entries' if isinstance(given, list) else 'characters'}."}, 400)
                         return
+                if problem := _would_do_nothing(data, world.config):
+                    self._send_json({"ok": False, "error": problem}, 400)
+                    return
                 changed = False
                 urls_to_clear: list[str] = []
                 with world.config.locked():

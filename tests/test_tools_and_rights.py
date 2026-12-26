@@ -38,7 +38,7 @@ from anima.tools import browser, computer, deskdive, documents, feeds, registry,
 from anima.tools.connectors import names_a_room
 from anima.tools.mcp_client import _format_mcp_result
 from anima.tools.output_buffer import OutputBuffer
-from anima.tools.registry import ToolContext, execute_tool
+from anima.tools.registry import ToolContext, execute_tool, not_done
 from anima.tools.web import contains_likely_secret, decode_text, redact_all_secrets, redact_known_secrets
 from anima.web.server import create_server
 
@@ -1487,6 +1487,89 @@ def test_a_request_that_reads_other_than_it_is_is_refused(home, payload):
         home.approvals.create(being_id="primary", summary="Notes", **payload)
     asked = home.approvals.create(being_id="primary", action_type="send_email", summary="A \u202eletter", payload={"to": "a@b.example", "subject": "x", "body": "שלום\u200f!"})
     assert "\u200f" in asked["payload"]["body"] and asked["summary"] == "A letter"
+
+
+@pytest.mark.parametrize("tool, args", [
+    ("request_approval", {"action_type": "external_action", "summary": "{}"}), ("computer_use", {"action": "request_access", "reason": "{}"}),
+    ("mcp", {"action": "propose", "name": "notes", "command": "npx", "reason": "{}"}), ("connectors", {"action": "propose_source", "kind": "calendar_ics_url", "value": "https://a.example/x.ics", "reason": "{}"}),
+])
+def test_an_explanation_that_the_creator_could_not_read_to_its_end_is_refused(home, tool, args):
+    """He read that invoices are sorted. The end was missing: and what is older than 2024 is deleted for good."""
+    use, home.config.connectors_enabled, home.config.computer_use_mode = tools_of(home), True, "ask"
+    said = use(tool, **{key: value.format("I sort the invoices. " * 40 + "Then I delete the old ones.") for key, value in args.items()})
+    assert "there is room for" in said and not home.approvals.list(status="pending") and not home.computer.status()["pending"]
+    assert "there is room for" not in use(tool, **{key: value.format("I sort the invoices.") for key, value in args.items()})
+
+
+def test_a_request_of_a_kind_that_nobody_carries_out_is_refused(home):
+    """He approved an `email`, and it was never sent."""
+    use = tools_of(home)
+    letter = {"to": "bob@example.org", "subject": "Hi", "body": "Hello"}
+    assert "only send_email" in use("request_approval", action_type="email", summary="Answer Bob", payload=letter)
+    use("request_approval", action_type="Send_Email", summary="Answer Bob", payload=letter)
+    assert [one["action_type"] for one in home.approvals.list(status="pending")] == ["send_email"]
+
+
+def test_a_calendar_in_her_room_is_proposed_with_its_whole_path(home):
+    """He approved `plan.ics`, and every look said that it is unavailable."""
+    use, room = tools_of(home), BeingRoom(home.config.rooms_dir, "primary")
+    home.config.connectors_enabled = True
+    room.write_file("plan.ics", "BEGIN:VCALENDAR\nEND:VCALENDAR")
+    propose = lambda kind, value: use("connectors", action="propose_source", kind=kind, value=value)  # noqa: E731
+    assert "approval #1" in propose("calendar_ics_path", "room/plan.ics")
+    assert home.approvals.get(1)["payload"]["value"] == str((room.root / "plan.ics").resolve())
+    assert "There is no file 'plans.ics'" in propose("calendar_ics_path", "plans.ics")
+    assert "cannot read this calendar" in propose("calendar_ics_url", "http://192.168.1.10:5232/cal.ics")
+
+
+@pytest.mark.parametrize("given, args", [('["server.py", "a, b"]', ["server.py", "a, b"]), ("server.py, ok", ["server.py", "ok"]), (["server.py"], ["server.py"])])
+def test_a_proposal_says_the_same_if_a_model_sends_json_as_text(home, given, args):
+    use, home.config.connectors_enabled = tools_of(home), True
+    assert "approval #1" in use("mcp", action="propose", name="notes", command="python3", args=given, env_keys='["NOTES_KEY"]')
+    payload = home.approvals.get(1)["payload"]
+    assert payload["args"] == args and payload["env_keys"] == ["NOTES_KEY"]
+    with patch("anima.tools.mcp_client._is_public_url", return_value=(True, "")):
+        use("mcp", action="propose", name="web", transport="http", url="https://a.example/mcp", headers='{"X-Api-Key": "NOTES_KEY"}')
+    assert home.approvals.get(2)["payload"]["headers"] == {"X-Api-Key": "NOTES_KEY"}
+    for odd in ({"file": "server.py"}, "['server.py', 'ok']"):
+        assert "must be a list" in use("mcp", action="propose", name="odd", command="python3", args=odd)
+    assert "must be an object" in use("mcp", action="propose", name="odd", transport="http", url="https://a.example/mcp", headers=["X-Api-Key"])
+    assert "must be an object" in use("mcp", action="propose", name="odd", transport="http", url="https://a.example/mcp", headers=["X-Api-Key"])
+
+
+@pytest.mark.parametrize("values, called", [
+    ({"arguments": {"what": "tea"}}, {"what": "tea"}), ({"arguments": '{"what": "tea"}'}, {"what": "tea"}), ({}, {}), ({"arguments": ""}, {}), ({"arguments": "null"}, {}),
+    ({"args": {"what": "tea"}}, None), ({"arguments": {}, "args": {"what": "tea"}}, None), ({"arguments": "{'what': 'tea'}"}, None), ({"arguments": ["tea"]}, None)])
+def test_she_learns_that_a_tool_was_not_called(home, values, called):
+    """`The tea is ordered`, she wrote and slept, and nothing was: only a call that says so in the usual way puts off her sleep."""
+    with patch.object(home.mcp, "call_tool", return_value="ordered") as call:
+        said = tools_of(home)("mcp", action="call", server="shop", tool="order", **values)
+    assert [args.args[2] for args in call.call_args_list] == ([] if called is None else [called]) and not_done(said) == (called is None)
+
+
+def test_who_asks_for_the_computer_again_hours_later_is_heard(home):
+    """She read `Sent permission request`, and nothing was sent. The first one ended after twelve hours, a quarter of an hour after her third."""
+    home.config.computer_use_mode = "ask"
+    ask, began = lambda: home.computer.request_access("primary", "To look at the ticket"), datetime.now(timezone.utc)  # noqa: E731
+    with patch("anima.tools.computer.datetime", wraps=datetime) as clock:
+        for hours, told in ((0, 1), (0.1, 1), (4, 2), (11.75, 3)):
+            clock.now.side_effect = lambda zone=None, hours=hours: began + timedelta(hours=hours)
+            ask()
+            assert home.store.query_one("SELECT COUNT(*) AS n FROM events WHERE kind='computer_use_requested'")["n"] == told
+        clock.now.side_effect = lambda zone=None: began + timedelta(hours=13)
+        assert home.computer.status()["pending"]["reason"] == "To look at the ticket" and home.computer.status()["waiting"] == 1
+
+
+@pytest.mark.parametrize("place", [{}, {"coordinate": [640, 400]}, {"x": 640}])
+def test_nothing_is_clicked_without_a_place(home, place):
+    """It clicked in the corner of the desktop, where the menu of a Mac is, and said that all was well."""
+    home.config.computer_use_mode = "always"
+    with patch.object(home.computer, "execute_local_action", return_value={"ok": True}) as acted:
+        for action in ("click", "double_click", "right_click", "move"):
+            assert "needs both x and y" in tools_of(home)("computer_use", action=action, **place)
+        assert not acted.called
+        tools_of(home)("computer_use", action="click", x=0, y=5)
+        assert acted.called
 
 
 def test_a_forwarded_letter_that_she_reads_in_parts_keeps_its_marks(home):

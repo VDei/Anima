@@ -85,6 +85,11 @@ _CLOSED_LINE_RE = re.compile(rf'{_NAME}(?:<(?:"[^"<>\\]*"|[^"()<>\\])*>{_NAME})*
 _ASIDE_RE = re.compile(r'"(?:[^"\\]|\\.)*"(@?)|\((?:[^()\\]|\\.|\((?:[^()\\]|\\.)*\))*\)', re.DOTALL)  # a quoted part, or a comment
 
 
+def addresses_in(text: str) -> list[str]:
+    """The addresses that he has entered, also as mail programs show them: Me <me@example.org>; work@example.org"""
+    return [one.lstrip("'") for one in re.findall(r"""[^\s<>,;:"()]+@[^\s<>,;:"'()]+""", text)]  # sean.o'brien@example.org is one, and also 'me@example.org'
+
+
 def _decode_header_str(raw: Any) -> str:
     if not raw:
         return ""
@@ -962,9 +967,8 @@ class EmailChannel:
 
     def is_creator_address(self, address: str) -> bool:
         # Only A to Z are the same in both cases, as in the names of domains. str.lower() would also make a k of the Kelvin sign.
-        return bool(address) and address.encode("utf-8", "surrogatepass").lower() in {
-            str(a).strip().encode("utf-8", "surrogatepass").lower() for a in (self.world.config.email_allowed_senders or [])
-        }
+        allowed = addresses_in(" ".join(map(str, self.world.config.email_allowed_senders or [])))
+        return bool(address) and address.encode("utf-8", "surrogatepass").lower() in {one.encode("utf-8", "surrogatepass").lower() for one in allowed}
 
     def _legacy_multipart_seen(self, identity: tuple, attachments: list[dict], parts: list,
                                alternatives: list, reencoded: list[int]) -> bool:
@@ -1178,7 +1182,7 @@ class EmailChannel:
                     pending_downloads=pending,
                     wake_async=wake_async,
                     skip_wake=defer_wake,
-                    email_seen_keys=keys,
+                    seen_keys=keys,
                     delivery_current=lambda: (still_current() and cfg.email_channel_enabled
                                               and self.is_creator_address(sender_addr)),
                 )

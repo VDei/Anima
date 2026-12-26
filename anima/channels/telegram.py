@@ -153,6 +153,15 @@ def _message_parts(text: str) -> list[str]:
     return [part for part in (*parts, text[start:]) if part.strip()]
 
 
+def wrong_setting(token: str, chat_id: str) -> str:
+    """Why the bot can never work with these. An empty one is not set yet."""
+    if token and not re.fullmatch(r"\d+:[\w-]+", token, re.ASCII):
+        return "The token is not that of a Telegram bot. BotFather gives one like 123456:ABC-def, without a blank."
+    if chat_id and not re.fullmatch(r"-?\d+", chat_id, re.ASCII):
+        return "The chat ID is a number, like 123456789, and not a name. Leave it empty, and whoever writes to the bot first is taken for you."
+    return ""
+
+
 class TelegramBridge:
     """Two-way Telegram bridge for Anima.
 
@@ -1801,6 +1810,13 @@ class TelegramBridge:
                 handled += 1
         return handled
 
+    def _report(self, token: str, problem: str, meaning: str = "") -> None:
+        """For the page, and once for the log: it is tried again all the time."""
+        self._last_poll = token, problem
+        if (token, problem) not in self._told_problems:
+            self._told_problems.add((token, problem))
+            log.warning("Telegram hands out no messages: %s%s", problem, meaning)
+
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
@@ -1812,19 +1828,18 @@ class TelegramBridge:
                 try:
                     self.world.config.refresh()  # the heartbeat may be busy with a waking for minutes
                     token = self.world.config.get_telegram_token()
-                    self.deliver_pending()
-                    more = self.poll_once()
-                    self._last_poll = token, ""
-                    self._told_problems.clear()  # if one of them comes back, that is news
-                    if self.enabled:
-                        pause = 0.0 if more else 1.0
+                    if problem := wrong_setting(token, str(self.world.config.telegram_chat_id or "").strip()):
+                        self._report(token, problem)
+                    else:
+                        self.deliver_pending()
+                        more = self.poll_once()
+                        self._last_poll = token, ""
+                        self._told_problems.clear()  # if one of them comes back, that is news
+                        if self.enabled:
+                            pause = 0.0 if more else 1.0
                 except urllib.error.HTTPError as exc:
                     if 400 <= exc.code < 500 and exc.code != 429:
-                        problem = self._error_text(exc)
-                        self._last_poll = token, problem
-                        if (token, problem) not in self._told_problems:  # it is asked again all the time
-                            self._told_problems.add((token, problem))
-                            log.warning("Telegram hands out no messages: %s. 401 and 404 mean that it does not know the token of the bot.", problem)
+                        self._report(token, self._error_text(exc), ". 401 and 404 mean that it does not know the token of the bot.")
                 except Exception as exc:
                     log.debug("Telegram poll error: %s", exc)
                 self._stop.wait(pause)

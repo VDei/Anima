@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any, Callable
 
+from ..core.being import one_key
 from ..store import Store, utc_now
 from .embeddings import EmbeddingClient, dense_cosine
 
@@ -37,9 +38,8 @@ def extract_wikilinks(text: str) -> list[str]:
     out: list[str] = []
     for raw in _WIKILINK_RE.findall(cleaned):
         title = raw.strip()
-        low = title.lower()
-        if title and low not in seen:
-            seen.add(low)
+        if title and one_key(title) not in seen:
+            seen.add(one_key(title))
             out.append(title)
     return out
 
@@ -403,19 +403,19 @@ class MemoryEngine:
             "SELECT title, content FROM notes WHERE being_id = ?",
             (being_id,),
         )
-        title_map = {str(n["title"]).strip().lower(): str(n["title"]) for n in all_notes}
-        self_low = title.strip().lower()
+        title_map = {one_key(n["title"]): str(n["title"]) for n in all_notes}
+        self_low = one_key(title)
         outgoing: list[str] = []
         for target in extract_wikilinks(content):
-            t_low = target.lower()
+            t_low = one_key(target)
             if t_low != self_low and t_low in title_map and title_map[t_low] not in outgoing:
                 outgoing.append(title_map[t_low])
         backlinks: list[str] = []
         for n in all_notes:
             nt = str(n["title"])
-            if nt.strip().lower() == self_low:
+            if one_key(nt) == self_low:
                 continue
-            refs = {r.lower() for r in extract_wikilinks(str(n.get("content") or ""))}
+            refs = {one_key(r) for r in extract_wikilinks(str(n.get("content") or ""))}
             if self_low in refs and nt not in backlinks:
                 backlinks.append(nt)
         return {"outgoing": outgoing, "backlinks": backlinks}
@@ -692,11 +692,11 @@ class MemoryEngine:
                     strong_note_hits.append((nrow, nscore))
 
         strong_note_hits.sort(key=lambda hit: hit[1], reverse=True)
-        ids_by_title = {str(n["title"]).strip().lower(): n["id"] for n in self.store.query(
+        ids_by_title = {one_key(n["title"]): n["id"] for n in self.store.query(
             "SELECT id, title FROM notes WHERE being_id = ?", (being_id,))} if strong_note_hits else {}
         for parent_note, parent_score in strong_note_hits[:3]:
             for target in extract_wikilinks(str(parent_note.get("content") or ""))[:4]:
-                linked_id = ids_by_title.get(target.lower())
+                linked_id = ids_by_title.get(one_key(target))
                 if linked_id is None or linked_id in note_result_ids:
                     continue
                 linked = self.store.query_one("SELECT id, title, content, updated_at FROM notes WHERE id = ?", (linked_id,))

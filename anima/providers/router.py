@@ -271,6 +271,12 @@ class ModelRouter:
             raise ProviderError(f"Provider '{provider}' changed during the request. Retry with current settings.",
                                 retryable=True)
 
+    def way_to(self, model_spec: str) -> tuple[Any, ...]:
+        """What a request to this model depends on: its address, the key, the sign-in to ChatGPT."""
+        spec = parse_model_spec(model_spec)
+        settings, api_key = self._snapshot(spec.provider)
+        return spec.full, settings, api_key, settings.get("kind") == "chatgpt" and self.chatgpt.status()["connected"]
+
     def problem_with(self, model_spec: str, *, key_too: bool = False) -> str:
         """Why this model cannot work here, or "". With `key_too` also if only its key or the sign-in is missing, which can still come."""
         spec = parse_model_spec(model_spec)

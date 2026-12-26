@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 from ..config import Config
+from ..core.being import in_this_home
 from ..store import Store
 from ..timezones import find_zone
 from .web import (
@@ -1555,7 +1556,7 @@ class ConnectorManager:
 
         for index, raw_p in enumerate(sources[0], 1):
             try:
-                p = Path(str(raw_p)).expanduser()
+                p = Path(in_this_home(self.config.rooms_dir, str(raw_p))).expanduser()
                 if not p.is_file():
                     raise ValueError("Missing calendar")
                 if p.stat().st_size > MAX_CALENDAR_BYTES:

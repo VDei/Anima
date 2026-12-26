@@ -47,7 +47,7 @@ def find_deskdive_binary() -> str | None:
     found = shutil.which("deskdive")
     if found:
         return found
-    candidate = Path.home() / ".local" / "bin" / "deskdive"
+    candidate = Path(os.path.expanduser("~")) / ".local" / "bin" / "deskdive"  # Path.home() fails for a user without a folder
     if candidate.exists() and os.access(candidate, os.X_OK):
         return str(candidate)
     return None

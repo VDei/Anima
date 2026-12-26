@@ -54,6 +54,39 @@ def test_a_slip_in_config_json_is_named_and_nothing_is_lost(tmp_path, name, valu
     assert (tmp_path / "config.json").read_text(encoding="utf-8") == before
 
 
+def test_a_block_that_was_pasted_above_the_empty_one_counts(tmp_path, caplog):
+    """The guide gives one for `providers`. JSON keeps the last of two entries, so his did not count, and the next command removed it."""
+    (tmp_path / "config.json").write_text('{"providers": {"splash": {"base_url": "http://100.64.0.2:8000/v1"}}, "ui_allowed_hosts": ["a.example"], "ui_port": 1,\n'
+                                          ' "server_mode": true, "providers": {}, "ui_allowed_hosts": [], "ui_port": 2, "server_mode": false}')
+    cfg = Config.load(tmp_path)
+    assert cfg.provider_settings("splash")["base_url"] == "http://100.64.0.2:8000/v1" and cfg.ui_allowed_hosts == ["a.example"]
+    assert cfg.ui_port == 2 and cfg.server_mode is False  # of two that both say something the last one counts, as everywhere
+    said, = [r.getMessage() for r in caplog.records]
+    assert "same name" in said and "providers, server_mode, ui_allowed_hosts, ui_port. The last one that is not empty counts" in said
+    cfg.save()
+    assert Config.load(tmp_path).ui_allowed_hosts == ["a.example"]
+
+
+def test_a_comma_too_much_is_named_with_its_file(tmp_path, capsys):
+    """It was a trace of 24 lines that did not say which file is meant."""
+    (tmp_path / "config.json").write_text('{"server_mode": true,}')
+    assert cli.main(["--home", str(tmp_path), "status"]) == 2
+    said = capsys.readouterr().err
+    assert len(said.splitlines()) == 1 and f"{tmp_path / 'config.json'} is not valid JSON" in said
+
+
+def test_a_time_zone_that_does_not_exist_is_told(tmp_path, monkeypatch, capsys, caplog):
+    monkeypatch.setenv("TZ", "Europe/Kyiv")
+    write_config(tmp_path, user_timezone="Europe/Kiew", **SILENT)
+    cfg = Config.load(tmp_path)
+    assert [str(cfg.get_timezone()) for _ in range(3)] == ["Europe/Kyiv"] * 3
+    assert len([r for r in caplog.records if "The time zone 'Europe/Kiew' of config.json is unknown here" in r.getMessage()]) == 1
+    cli.main(["--home", str(tmp_path), "doctor"])
+    assert "[WARN] The time zone 'Europe/Kiew' of config.json is unknown here" in capsys.readouterr().err
+    cfg.user_timezone = "Europe/London"
+    assert str(cfg.get_timezone()) == "Europe/London" and len(caplog.records) == 1
+
+
 def test_numbers_as_text_and_empty_values_are_understood(tmp_path):
     write_config(tmp_path, quiet_hours_start="22", tts_speaking_rate="1.1", federation_listen_port="", calendar_ics_paths="", max_beings=None)
     cfg = Config.load(tmp_path)
@@ -73,6 +106,82 @@ def test_a_number_in_quotes_does_not_stop_the_heartbeat(tmp_path, caplog, name):
             c.execute("UPDATE beings SET next_wake_at='2001-01-01T00:00:00+00:00'")
         home.pulse()
         assert home.store.query("SELECT status FROM episodes") == [{"status": "done"}] and "error" not in caplog.text.lower()
+
+
+def test_who_has_a_past_is_not_born_again(tmp_path, monkeypatch, capsys):
+    """`anima init --wake` in a home that was there told her that this is her very first waking."""
+    monkeypatch.setattr("anima.providers.router.ModelRouter.complete_with_failover", lambda *args, **kwargs: (
+        Reply(tool_calls=[ToolCall(id="s", name="sleep", arguments={"summary": "Quiet"})]), "openai:main"))
+    write_config(tmp_path, default_model="openai:main", **SILENT)
+    for _ in range(2):
+        assert cli.main(["--home", str(tmp_path), "init", "--wake"]) == 0
+    with closing(Store(tmp_path / "anima.db")) as store:
+        assert [row["trigger"] for row in store.query("SELECT trigger FROM episodes ORDER BY id")] == ["birth", "manual"]
+
+
+def in_a_pipe(home: Path, command: str) -> subprocess.CompletedProcess:
+    code = str(Path(cli.__file__).parents[1])
+    line = f"set -o pipefail; {shlex.quote(sys.executable)} -m anima --home {shlex.quote(str(home))} {command}"
+    return subprocess.run(["bash", "-c", line], capture_output=True, text=True, timeout=60, cwd=code, env={
+        **os.environ, "HOME": str(home), "PYTHONPATH": os.pathsep.join(filter(None, [code, os.environ.get("PYTHONPATH", "")]))})
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs a shell")
+@pytest.mark.parametrize("command", ["status | grep -q Home", "doctor | head -1", "status | true", "pause | true", "pause >&-"])
+def test_a_command_succeeds_if_its_reader_has_seen_enough(tmp_path, command):
+    write_config(tmp_path, default_model="openai:main", **SILENT)
+    assert cli.main(["--home", str(tmp_path), "init"]) == 0
+    result = in_a_pipe(tmp_path, command)
+    assert (result.returncode, result.stderr) == (0, "")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs a shell")
+def test_and_it_does_what_comes_after_the_first_line(tmp_path):
+    """`anima init --wake | head -1` would have made the home, and no waking."""
+    write_config(tmp_path, default_model="splash:x", providers={"splash": {"base_url": "http://127.0.0.1:9/v1"}}, **SILENT)  # where nobody listens
+    in_a_pipe(tmp_path, "init --wake | true")
+    with closing(Store(tmp_path / "anima.db")) as store:
+        assert [row["trigger"] for row in store.query("SELECT trigger FROM episodes")] == ["birth"]
+
+
+def test_status_says_whether_the_home_runs(tmp_path, capsys):
+    """It said the same after a restart that had failed."""
+    write_config(tmp_path, default_model="openai:main", **SILENT)
+    status = lambda: cli.main(["--home", str(tmp_path), "status"]) or capsys.readouterr().out  # noqa: E731
+    with closing(World(Config.load(tmp_path))) as home:
+        home.ensure_initialized()
+        assert "Running: no" in status()
+        home.start_daemon()
+        assert "Running: yes" in status()
+    assert "Running: no" in status()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="there is no root")
+@pytest.mark.parametrize("user, given", [(0, True), (501, False)])
+def test_settings_that_root_has_saved_stay_with_the_user_of_the_service(tmp_path, monkeypatch, user, given):
+    """The new file belonged to root and was closed to everybody else, so the service did not start any more."""
+    write_config(tmp_path, server_mode=True)
+    cfg, owner, to = Config.load(tmp_path), tmp_path.stat(), []
+    monkeypatch.setattr("anima.config.os.geteuid", lambda: user)
+    monkeypatch.setattr("anima.config.os.chown", lambda path, uid, gid: to.append((uid, gid)))
+    cfg.server_mode = False
+    cfg.save()
+    assert to == [(owner.st_uid, owner.st_gid)] * given and not Config.load(tmp_path).server_mode
+
+
+@pytest.mark.parametrize("command, setting, variable", [
+    ("computer-bridge", "computer_use_token", "COMPUTER_USE_TOKEN"), ("browser-bridge", "browser_bridge_token", "BROWSER_BRIDGE_TOKEN")])
+@pytest.mark.parametrize("entered", ["other", "same", ""])
+def test_a_bridge_says_which_of_two_tokens_counts(tmp_path, monkeypatch, capsys, command, setting, variable, entered):
+    """Its first start has saved one of its own. The one that he entered in .env later was ignored, and the server read `Unauthorized`."""
+    write_config(tmp_path, **{setting: "same"})
+    (tmp_path / ".env").write_text(f"{variable}={entered}\n")
+    server = Mock(server_address=("127.0.0.1", 1), serve_forever=Mock(side_effect=KeyboardInterrupt))
+    monkeypatch.setattr("anima.tools.deskdive.create_bridge_server", Mock(return_value=server))
+    monkeypatch.setattr("anima.tools.browser.create_browser_bridge_server", Mock(return_value=server))
+    monkeypatch.setattr("anima.tools.browser.playwright_available", lambda: True)
+    assert cli.main(["--home", str(tmp_path), command]) == 0
+    assert (f'remove "{setting}" from the file' in capsys.readouterr().err) == (entered == "other")
 
 
 @pytest.mark.parametrize("system, fails, said", [
@@ -196,8 +305,9 @@ def test_what_the_residents_write_is_closed_to_other_users(tmp_path, monkeypatch
 def test_so_it_is_for_a_user_without_a_folder_of_his_own(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", Mock(side_effect=RuntimeError("Could not determine home directory.")))
     (tmp_path / "rooms").mkdir(mode=0o755)
-    with closing(World(Config(home=tmp_path, **SILENT))):
+    with closing(World(Config(home=tmp_path, **SILENT))) as home:
         assert {path.stat().st_mode & 0o777 for path in (tmp_path, tmp_path / "rooms")} == {0o700}
+        assert home.computer.status()  # the page asks for it
 
 
 def test_what_is_saved_is_on_the_disk(tmp_path):

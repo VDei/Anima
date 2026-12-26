@@ -24,7 +24,7 @@ from ..providers.base import ProviderError
 from ..providers.router import ModelRouter
 from ..store import Store, utc_now
 from ..tools.documents import MAX_STATIC_IMAGE_BYTES, media_file, write_private_bytes
-from ..tools.registry import NO_ACCOUNT, ToolContext, available_tools, execute_tool, not_done, sleep_decision
+from ..tools.registry import NO_ACCOUNT, ToolContext, _parse_bool, available_tools, execute_tool, not_done, sleep_decision
 from ..tools.web import contains_likely_secret, redact_all_secrets, scrub_url_credentials
 from .being import BeingRoom
 from .habits import cut_short
@@ -35,6 +35,7 @@ from .charter import (
     _image_attachment_hints,
     _inbox_images,
     _wake_time,
+    alarm_ahead,
     build_system_prompt,
     home_guidance,
     build_wake_message,
@@ -53,6 +54,7 @@ INBOX_HEADER = "(Home) New message(s) arrived while you are awake:"
 ALERTS_HEADER = "(Home) This has come up while you are awake:"
 _CUT_OFF = frozenset({"length", "max_tokens", "max_output_tokens", "incomplete", "model_context_window_exceeded"})  # why a reply ended, in the words of the services
 QUIET = "Quiet waking."
+REFUSED_WHOLE = "The model refused the whole request"
 LETTER_COMMAND = re.compile(r"[\s`*]*/message_creator[`*]*(?::[`*]*\s*|\s+)")  # small models set it as code, or with a colon
 LETTER_OFFER = (  # as earlier builds have made it, see _upgrade_turn()
     "(Home) Your previous text was recorded as private inner thought. "
@@ -753,6 +755,14 @@ def run_episode(
             "SELECT id, name, kind, status FROM beings WHERE id != ? ORDER BY created_at ASC",
             (being_id,),
         )
+        for bond in store.query("SELECT * FROM relationships WHERE ? IN (from_being_id, to_being_id) ORDER BY updated_at", (being_id,)):
+            for other in other_beings:
+                if other["id"] == bond["to_being_id"]:
+                    answer = "it is not answered yet" if bond["status"] == "proposed" else f"the answer is: {bond['status']}"
+                    other["bond"] = f"You proposed to be '{bond['proposed_kind']}', and {answer}."
+                elif other["id"] == bond["from_being_id"]:
+                    answer = "have not answered yet" if bond["status"] == "proposed" else f"have {bond['status']}"
+                    other["bond"] = f"Has proposed to be '{bond['proposed_kind']}', and you {answer}."
         last_ep = store.query_one(
             "SELECT id, started_at, ended_at, status, steps, summary, mood, intention, messages FROM episodes "
             "WHERE being_id = ? AND (status = 'done' OR status = 'failed' AND steps > 0) AND trigger != 'dream' ORDER BY id DESC LIMIT 1",
@@ -846,6 +856,7 @@ def run_episode(
         def compose(
             letters: list[dict[str, Any]], signals: list[dict[str, Any]], shown: list[int], *, history: bool = True, memories: bool = True,
         ) -> str:
+            missing = "the memories that surfaced and your recent conversation" if memories else "your last waking, your plan, your memories, your playbooks and your recent conversation"
             return build_wake_message(
                 being=being if memories else dict(being, state=json.dumps({**state, "intention": ""})),
                 zone=config.get_timezone(),
@@ -863,7 +874,9 @@ def run_episode(
                 relevant_skills=relevant_skills if memories else [],
                 life_signals=signals,
                 included_signal_ids=shown,
-            )
+            ) + ("" if history else f"\n\n(Home) {REFUSED_WHOLE}, so this one is without {missing}. Nothing is lost: `recall` finds letters, notes and memories, "
+                 "but the model may refuse that as well. Your plan stays as it is if you name no other."
+                 + ("" if last_ep and REFUSED_WHOLE in str(last_ep["messages"]) else " Tell your creator about it."))  # once is enough
 
         wake_text = compose(unread, pending_signals, included_signal_ids)
         alerts_due = sum(s["severity"] == "urgent" and s["id"] in included_signal_ids for s in pending_signals)
@@ -1164,6 +1177,12 @@ def run_episode(
         resume.pop("wake_at", None)
         ctx.sleep_requested = None
 
+    def says_it_again(letter: str, *, voice: bool | None = None) -> bool:
+        """Small models repeat themselves. But `Yes.` can be the answer to two questions of his, and he can want a letter as a voice note as well."""
+        sent = store.query("SELECT content, want_voice FROM messages WHERE sender_id=? AND recipient_type='creator' AND episode_id=? ORDER BY id", (being_id, episode_id))
+        return any(one["content"].strip() == letter and voice in (None, bool(one["want_voice"])) for one in sent[resume.get("sent_before", 0):]) and not (
+            len(letter) < 40 and trigger == "creator" and not ctx.messaged_creator and not resume.get("alerts"))
+
     def checkpoint_tool(
         index: int, call_id: str, name: str, arguments: dict[str, Any], *, recovering: bool = False,
     ) -> None:
@@ -1187,6 +1206,9 @@ def run_episode(
                 resume["asleep"] = sleep_decision(arguments, config.default_sleep_hours)
                 result = (f"Sleep deferred. What you write without `message_creator` is not sent. {he_has_got()} "
                           "Call it if something was meant for them. Then call `sleep` again.")
+            elif name == "message_creator" and not attachment and not recovering and says_it_again(
+                    str(arguments.get("text") or "").strip(), voice=_parse_bool(arguments.get("voice"), default=ctx.creator_sent_voice)):
+                result = "Delivered to your creator already: they have got this very letter in this waking, so it was not sent once more."
             else:
                 result = execute_tool(ctx, name, arguments)
             if (name == "message_creator" and not result.startswith("Delivered to your creator")
@@ -1386,9 +1408,7 @@ def run_episode(
                 offered = any(turn["role"] == "user" and turn["text"].startswith("(Home)") and "`/message_creator `" in turn["text"]
                               or turn["role"] == "tool" and str(turn["content"]).startswith("Sleep deferred. What you write") for turn in messages[1:])
                 letter = _letter_in(reply.text) if offered and not any(call.name == "message_creator" for call in reply.tool_calls) else ""
-                if letter and (  # small models repeat themselves, but `Yes.` can be the answer to two questions of his
-                        letter not in delivered_creator_messages(store, being_id, episode_id)[resume.get("sent_before", 0):]
-                        or len(letter) < 40 and trigger == "creator" and not ctx.messaged_creator and not resume.get("alerts")):
+                if letter and not says_it_again(letter):
                     if _was_cut(reply) and not reply.tool_calls and resume.get("unsent", 0) < 2:  # its end is missing
                         resume["unsent"] = resume.get("unsent", 0) + 1
                         nudge_step = resume["offer_step"] = steps
@@ -1503,7 +1523,10 @@ def run_episode(
             break
 
         # Finalize episode
-        sleep_info = ctx.sleep_requested or resume.get("asleep") or {}
+        sleep_info, before = dict(ctx.sleep_requested or resume.get("asleep") or {}), resume.get("asleep") or {}
+        if before.get("chosen") and not sleep_info.get("chosen"):  # she has said it in the call that was put off
+            sleep_info.update(chosen=True, wake_in_hours=before["wake_in_hours"])
+            resume.pop("wake_at", None)
         sent_texts = delivered_creator_messages(store, being_id, episode_id)
         # Journal text stays available for DREAM and the journal view only.
         fallback_text = " / ".join(sent_texts[-2:])[:280]
@@ -1511,7 +1534,6 @@ def run_episode(
             unanswered = f"{fallback_text} (Then {unanswered.removeprefix('No answer: ')})"
         summary = sleep_info.get("summary") or unanswered or fallback_text or QUIET
         mood = sleep_info.get("mood") or state.get("mood") or "calm"
-        intention = sleep_info.get("intention") if "intention" in sleep_info else state.get("intention", "")
         wake_hours = float(sleep_info.get("wake_in_hours") or config.default_sleep_hours)
         ended = utc_now()
         next_wake = resume.get("wake_at") or (datetime.now(timezone.utc) + timedelta(hours=wake_hours)).isoformat(timespec="seconds")
@@ -1519,8 +1541,20 @@ def run_episode(
         # Reload state in case tools modified identity/state
         latest = store.query_one("SELECT state FROM beings WHERE id = ?", (being_id,))
         latest_state = json.loads(latest["state"]) if latest else state
+        # The hour that she has chosen herself holds if another waking came before it, for example a letter. If it has come during this one, she
+        # is woken at once. Her plan holds as long as its hour lies ahead, or if she could not see it.
+        began = min(running["started_at"] if running else now, ended)  # the clock can have been set right meanwhile
+        alarm, planned_later = alarm_ahead(latest_state, since=began), not sleep_info and (being["next_wake_at"] or "") > began
+        intention = sleep_info.get("intention") or before.get("intention") or ""
+        if sleep_info.get("chosen"):
+            alarm, planned_later = next_wake, False
+        elif alarm:
+            next_wake, planned_later = alarm, True
+        if not intention and (planned_later or resume.get("without_habits")):
+            intention = latest_state.get("intention", "")
         latest_state["mood"] = mood
         latest_state["intention"] = intention
+        latest_state["alarm"] = alarm
         latest_state["active_episode_id"] = None
         latest_state["birth_done"] = True
 

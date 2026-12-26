@@ -7,6 +7,7 @@ to grow into actual model weights on local hardware rather than living only in p
 from __future__ import annotations
 
 import json
+import re
 import shlex
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,6 +15,9 @@ from typing import Any
 
 from ..store import Store
 from ..tools.documents import write_private_bytes
+
+
+_WORDS_OF_THE_HOME_RE = re.compile(r"\A\[(?:FYI / closing note|My answer to your proposed relationship)[^\n]*\]\s*")
 
 
 def only_for_the_owner(folder: Path) -> None:
@@ -49,13 +53,13 @@ def export_lora_dataset(store: Store, being_id: str, exports_dir: Path) -> dict[
     for m in msgs:
         if m["recipient_id"] == being_id and m["sender_type"] in ("creator", "being"):
             waiting.setdefault(m["sender_id"], []).append(m["content"])
-        elif m["sender_id"] == being_id and m["recipient_type"] != "peer" and m["content"].strip():
+        elif m["sender_id"] == being_id and m["recipient_type"] != "peer" and (said := _WORDS_OF_THE_HOME_RE.sub("", m["content"]).strip()):
             user_prompt = "\n\n".join(waiting.pop(m["recipient_id"], [])) or "Share what is currently on your mind."
             samples.append({
                 "messages": [
                     {"role": "system", "content": persona_prompt},
                     {"role": "user", "content": user_prompt},
-                    {"role": "assistant", "content": m["content"].strip()},
+                    {"role": "assistant", "content": said},
                 ]
             })
 
@@ -86,7 +90,7 @@ def export_lora_dataset(store: Store, being_id: str, exports_dir: Path) -> dict[
 
     # 4. Dream insights & reflections
     for mem in store.query(
-        "SELECT kind, content FROM memories WHERE being_id = ? AND kind IN ('dream', 'insight') ORDER BY id ASC",
+        "SELECT kind, content FROM memories WHERE being_id = ? AND kind IN ('dream', 'insight') AND superseded_by IS NULL ORDER BY id ASC",  # she has corrected the others
         (being_id,),
     ):
         if len(mem["content"].strip()) < 30:

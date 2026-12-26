@@ -9,7 +9,7 @@ import pytest
 from anima import config, store
 from anima.channels import telegram
 
-KEYS = re.compile(r"_(API_KEY|TOKEN|PASSWORD|URL)(_\d)?$")
+KEYS = re.compile(r"_(API_KEY|TOKEN|PASSWORD|URL)(_\d)?$|(?i:_proxy)$")
 
 
 @pytest.fixture(autouse=True)

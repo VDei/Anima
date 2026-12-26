@@ -11,6 +11,8 @@ Self-preservation ("do not harm yourself") is enforced mechanically:
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import os
 import py_compile
 import re
@@ -23,7 +25,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +34,8 @@ from .mcp_client import _SAFE_BASE_ENV_KEYS
 
 MAX_OUTPUT_CHARS = 16_000
 MAX_FILE_BYTES = 256_000
-_SAVING = threading.Lock()  # two residents can finish an edit of the same file at once
+_EDITING = threading.Lock()  # one edit after the other, so that each is checked together with those before it
+_known: dict[tuple[str, str], str] = {}  # what a resident has last read or written of a file
 
 
 def _repo_root(config: Any) -> Path:
@@ -41,11 +44,15 @@ def _repo_root(config: Any) -> Path:
     return Path(__file__).resolve().parent.parent.parent
 
 
-def _spelled_out(command: str) -> str:
-    """A command with whole paths in place of those like `../../backups`, which mean another folder after each `cd`."""
+_RM_RE = re.compile(r"\s*(?:(?:sudo|then|do|else|time|[{!])\s+)*rm\s")
+
+
+def _spelled_out(command: str, *, names: bool = False) -> str:
+    """A command with whole paths in place of those like `../../backups`, which mean another folder after each `cd`. With `names` also in `rm backups`."""
     here, steps = "/", re.split(r"([;&|()\n]+)", command)
     for n, step in enumerate(steps):
-        words = [os.path.normpath(os.path.join(here, word)) if re.match(r"\.\.?$|[\w./][^/]*/|/", word) else word  # `$f/x` may be anywhere
+        also = r"|(?!(?:sudo|then|do|else|time|rm)$)[\w.*]" if names and _RM_RE.match(step) else ""
+        words = [os.path.normpath(os.path.join(here, word)) if re.match(rf"\.\.?$|[\w./][^/]*/|/{also}", word) else word  # `$f/x` may be anywhere
                  for word in re.split(r"([\s=<>]+)", step)]
         steps[n] = "".join(words)
         if went := re.match(r"\s*cd\s+([^\s-]\S*)", steps[n]):
@@ -56,12 +63,24 @@ def _spelled_out(command: str) -> str:
 def _looks_destructive_to_self(command: str, home: Path, work_dir: Path) -> str | None:
     """Keep her from deleting the home database or its backups by accident. It is no lock: a shell can reach everything."""
     user, place = os.path.realpath(os.path.expanduser("~")).lower(), str(home.resolve()).lower()
-    text = re.sub(r"['\"\\]", "", f"cd {work_dir};{command}".replace("\\\n", " ")).lower()
-    for name, path in (("${home}", user), ("$home", user), ("~/", f"{user}/"), (place, "/@home"), ("${anima_home}", "/@home"), ("$anima_home", "/@home")):
-        text = text.replace(name, path)
-    text = re.sub(r"\bcd(?:[ \t]+~)?[ \t]*(?=[;&|)\n]|$)", f"cd {user}", text)
+
+    def whole(name: Any) -> str:
+        """A blank in the name of a folder, behind a backslash or in quotes, does not divide it."""
+        return str(name).replace(" ", "\0")
+
+    said = re.sub(r"\\ |(['\"])[^'\"\n]*\1", lambda part: whole(part[0]), command.replace("\\\n", " "))
+    text = re.sub(r"['\"\\]", "", f"cd {whole(work_dir)};{said}").lower()
+    for name, path in (("${home}", user), ("$home", user), ("~/", f"{user}/"), ("${anima_home}", place), ("$anima_home", place)):
+        text = text.replace(name, whole(path))
+    text = re.sub(r"\bcd(?:[ \t]+~)?[ \t]*(?=[;&|)\n]|$)", f"cd {whole(user)}", text)
     removes = r"(?<![\w.-])(?:rm|rmdir|unlink|shred|truncate|-delete)(?!\S)"
     whole_home = r"\brm(?: -\S+)* (?:@home/*(?:\*|rooms/*)?|\*)(?:[ ;)]|$)"
+    # The folder of the home, or one above it that takes it along, for example that of the program under `Application Support`.
+    kept = {str(folder) for folder in (Path(place), *Path(place).parents)}
+    for step in re.split(r"[;&|()\n]", _spelled_out(re.sub(r"(?<!\S)~(?![^\s;&|)])", whole(user), text), names=True)):
+        if _RM_RE.match(step) and any((word.removesuffix("*").rstrip("/") or "/").replace("\0", " ") in kept for word in step.split()):
+            return "Refused: Anima's memory database and backups lie in what this would delete ('do not harm yourself')."
+    text = text.replace("\0", " ").replace(place, "/@home")
     # Also as it stands, because there are more ways to change a folder than can be followed here. And once with the real path, for one that
     # leads out of the home and in again. A blank in it would divide it, so otherwise it has a short name.
     for words in (text, _spelled_out(text), _spelled_out(text.replace("/@home", place))):
@@ -306,6 +325,9 @@ try:
             break
         ended.clear()
         over.clear()
+    logging.getLogger().removeHandler(listener)
+    from anima.config import Config
+    Config.load(home / "saved")  # an edit must understand the settings of this home. Last, as they can be damaged themselves
 except BaseException:
     ended.append("broken")
     wrong.append(traceback.format_exc())
@@ -329,6 +351,9 @@ def _what_keeps_it_from_running(tree: Path, env: dict[str, str], db: Path) -> tu
     """Run the home of a source tree for a moment on a folder of its own. Returns how far it has come, and what it says about a failure."""
     with tempfile.TemporaryDirectory(prefix="anima-trial-") as home:
         _copy_tables(db, Path(home) / "anima.db")
+        (Path(home) / "saved").mkdir()
+        with contextlib.suppress(OSError):  # a copy, as an edit can convert them
+            shutil.copyfile(db.with_name("config.json"), Path(home) / "saved" / "config.json")
         said = bytearray()
         trial = subprocess.Popen([sys.executable, "-c", _TRIAL, home], cwd=tree, env={**env, "HOME": home, "ANIMA_HOME": home},
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0)
@@ -399,17 +424,14 @@ def _run_self_checks(tree: Path, rel: Path, original: bytes | None, db: Path) ->
         return False, f"Self-test runner error: {exc}"
 
 
-def self_code_action(
-    config: Any,
-    being_id: str,
-    *,
-    action: str,
-    path: str = "",
-    content: str = "",
-    reason: str = "",
-) -> dict[str, Any]:
-    repo = _repo_root(config)
+def self_code_action(config: Any, being_id: str, *, action: str, path: str = "", content: str = "", reason: str = "") -> dict[str, Any]:
     act = str(action or "").strip().lower()
+    with _EDITING if act == "write" else nullcontext():
+        return _self_code(config, being_id, act, path, content, reason)
+
+
+def _self_code(config: Any, being_id: str, act: str, path: str, content: str, reason: str) -> dict[str, Any]:
+    repo = _repo_root(config)
 
     if act == "list":
         files: list[str] = []
@@ -427,7 +449,9 @@ def self_code_action(
             return {"ok": False, "error": f"File not found: {path}"}
         if target.stat().st_size > MAX_FILE_BYTES:
             return {"ok": False, "error": f"File exceeds {MAX_FILE_BYTES} bytes."}
-        return {"ok": True, "path": str(target.relative_to(repo)), "content": target.read_text(encoding="utf-8", errors="replace")}
+        raw = target.read_bytes()
+        _known[being_id, str(target)] = hashlib.sha256(raw).hexdigest()
+        return {"ok": True, "path": str(target.relative_to(repo)), "content": raw.decode("utf-8", errors="replace")}
 
     if act == "write":
         target = _safe_repo_path(repo, path)
@@ -435,6 +459,9 @@ def self_code_action(
             return {"ok": False, "error": f"Content exceeds {MAX_FILE_BYTES} bytes."}
         existed = target.exists()
         original_bytes = target.read_bytes() if existed else None
+        if existed and (known := _known.get((being_id, str(target)))) != hashlib.sha256(original_bytes).hexdigest():
+            return {"ok": False, "error": "Not saved: " + ("somebody else has changed this file since you read it. Read it again first." if known else
+                                                           "this would replace the whole file, and you have not read it since the home has started. Read it first.")}
 
         # Always keep a timestamped backup copy in home/self-backups/
         if original_bytes is not None:
@@ -463,16 +490,16 @@ def self_code_action(
             }
         target.parent.mkdir(parents=True, exist_ok=True)
         part = target.with_name(f".{target.name}.part")
-        with _SAVING:
-            if (target.read_bytes() if target.exists() else None) != original_bytes:  # by `git pull`, or by another resident
-                return {"ok": False, "error": "Not saved: somebody else has changed this file while your edit was being checked. Read it again first."}
-            try:
-                part.write_text(content, encoding="utf-8")
-                if existed:
-                    shutil.copymode(target, part)
-                os.replace(part, target)
-            finally:
-                part.unlink(missing_ok=True)
+        if (target.read_bytes() if target.exists() else None) != original_bytes:  # by `git pull`
+            return {"ok": False, "error": "Not saved: somebody else has changed this file while your edit was being checked. Read it again first."}
+        try:
+            part.write_text(content, encoding="utf-8")
+            if existed:
+                shutil.copymode(target, part)
+            os.replace(part, target)
+            _known[being_id, str(target)] = hashlib.sha256(target.read_bytes()).hexdigest()
+        finally:
+            part.unlink(missing_ok=True)
 
         committed = False
         if _git_available(repo):

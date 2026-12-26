@@ -15,6 +15,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+from ..core.being import one_key
 from ..store import Store
 from .recall import _WORD_RE, _cosine, _parse_iso, _tokenize_hybrid, extract_wikilinks
 
@@ -77,7 +78,7 @@ def lint_memory_graph(
         "SELECT title, content, created_at, updated_at FROM notes WHERE being_id = ? ORDER BY updated_at ASC",
         (being_id,),
     )
-    title_by_low: dict[str, str] = {str(n["title"]).strip().lower(): str(n["title"]) for n in notes}
+    title_by_low: dict[str, str] = {one_key(n["title"]): str(n["title"]) for n in notes}
     all_titles = [(str(n["title"]), _tokenize_hybrid(str(n["title"]))) for n in notes]
 
     outgoing_valid: dict[str, set[str]] = {low: set() for low in title_by_low}
@@ -87,10 +88,10 @@ def lint_memory_graph(
 
     for n in notes:
         src_title = str(n["title"])
-        src_low = src_title.strip().lower()
+        src_low = one_key(src_title)
         refs = extract_wikilinks(str(n.get("content") or ""))
         for target in refs:
-            t_low = target.strip().lower()
+            t_low = one_key(target)
             if not t_low or t_low == src_low:
                 continue  # ignore self-links (not broken, also do not count as graph edges)
             if t_low in title_by_low:
@@ -115,7 +116,7 @@ def lint_memory_graph(
     connected_count = 0
     for n in notes:
         src_title = str(n["title"])
-        src_low = src_title.strip().lower()
+        src_low = one_key(src_title)
         degree = len(outgoing_valid[src_low]) + len(incoming_valid[src_low])
         if degree > 0:
             connected_count += 1

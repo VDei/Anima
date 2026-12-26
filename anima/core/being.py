@@ -20,6 +20,15 @@ from .charter import DEFAULT_VOICE_SEED, draw_inclinations
 _SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9._\-/ ]+")
 
 
+def in_this_home(rooms_dir: Path, word: str) -> str:
+    """The whole path of a file in a room, also behind `--db=`. If the home was moved or copied since it was saved, the file in the same room here is meant."""
+    before, equals, path = str(word).rpartition("=")
+    for name in re.finditer(r"[/\\]rooms[/\\]", path) if os.path.isabs(path) else ():
+        if os.path.isfile(here := os.path.join(os.path.realpath(rooms_dir), path[name.end():])):
+            return f"{before}{equals}{here}"
+    return word
+
+
 def make_being_id(prefix: str = "being") -> str:
     return f"{prefix}-{uuid.uuid4().hex[:8]}"
 
@@ -29,14 +38,17 @@ def one_apostrophe(name: str) -> str:
     return re.sub("[\u2019\u02bc\u2018`\u00b4]", "'", name)
 
 
+def one_key(name: str) -> str:
+    """The same for each way to write a name or a title: with another first letter, or with another apostrophe."""
+    return one_apostrophe(str(name or "")).strip().casefold()  # SQLite's built-in lower() only handles ASCII
+
+
 def resolve_being(store: Store, ref: str) -> dict[str, Any] | None:
     """An exact ID always wins. A display name is usable only if unambiguous."""
     exact = store.query_one("SELECT * FROM beings WHERE id=?", (ref,))
     if exact:
         return exact
-    # SQLite's built-in lower() only handles ASCII.
-    key = one_apostrophe(str(ref or "")).casefold()
-    matches = [row for row in store.query("SELECT * FROM beings") if one_apostrophe(row["name"]).casefold() == key]
+    matches = [row for row in store.query("SELECT * FROM beings") if one_key(row["name"]) == one_key(ref)]
     return matches[0] if len(matches) == 1 else None
 
 

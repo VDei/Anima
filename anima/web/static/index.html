@@ -236,29 +236,29 @@
 
     <div class="settings-shell">
       <nav class="settings-nav" id="settings-nav" role="tablist">
-        <button type="button" class="settings-nav-btn active" data-section="general">
+        <button type="button" class="settings-nav-btn active" role="tab" data-section="general">
           <span class="snav-ico" aria-hidden="true">✦</span>
           <span data-i18n="snav_general">General & Partner</span>
         </button>
-        <button type="button" class="settings-nav-btn" data-section="models">
+        <button type="button" class="settings-nav-btn" role="tab" data-section="models">
           <span class="snav-ico" aria-hidden="true">◈</span>
           <span data-i18n="snav_models">Models & Voice</span>
         </button>
-        <button type="button" class="settings-nav-btn" data-section="integrations">
+        <button type="button" class="settings-nav-btn" role="tab" data-section="integrations">
           <span class="snav-ico" aria-hidden="true">⊞</span>
           <span data-i18n="snav_integrations">Integrations</span>
         </button>
-        <button type="button" class="settings-nav-btn" data-section="mcp">
+        <button type="button" class="settings-nav-btn" role="tab" data-section="mcp">
           <span class="snav-ico" aria-hidden="true">⬡</span>
           <span data-i18n="snav_mcp">MCP Servers</span>
           <span class="snav-count" id="snav-mcp-count">0</span>
         </button>
-        <button type="button" class="settings-nav-btn" data-section="federation">
+        <button type="button" class="settings-nav-btn" role="tab" data-section="federation">
           <span class="snav-ico" aria-hidden="true">⇄</span>
           <span data-i18n="snav_federation">Federation</span>
           <span class="snav-count" id="snav-peers-count">0</span>
         </button>
-        <button type="button" class="settings-nav-btn" data-section="monitors">
+        <button type="button" class="settings-nav-btn" role="tab" data-section="monitors">
           <span class="snav-ico" aria-hidden="true">◉</span>
           <span data-i18n="snav_monitors">Monitors</span>
         </button>
@@ -500,7 +500,7 @@
                 </div>
                 <div>
                   <label class="field-label" for="set-email-senders" data-i18n="email_senders">Allowed Creator Senders (comma-separated)</label>
-                  <input id="set-email-senders" type="text" placeholder="you@gmail.com">
+                  <textarea id="set-email-senders" rows="2" placeholder="you@gmail.com"></textarea>
                 </div>
                 <div>
                   <label class="field-label" for="set-email-imap" data-i18n="email_imap">IMAP Host</label>
@@ -716,5 +716,6 @@
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <div id="news" class="only-read-aloud" role="status"></div>
 </body>
 </html>

@@ -30,6 +30,7 @@ from collections import deque
 from typing import Any, Callable
 
 from ..config import Config
+from ..core.being import in_this_home
 from ..store import Store, parse_row_id, utc_now
 from .connectors import ROOM_NEEDS_SERVER_MODE, names_a_room, wrap_untrusted_external
 from .web import (
@@ -48,12 +49,23 @@ MAX_MCP_RESULT_CHARS = 200_000
 MAX_MCP_TOOLS = 200
 
 
+def json_as_text(value: Any, begins: str) -> Any:
+    """What stands in it, if a model has sent a list or an object as text."""
+    if isinstance(value, str) and value.strip().startswith(begins):
+        with contextlib.suppress(ValueError):
+            return json.loads(value)
+    return value
+
+
 def _clean_str_list(val: Any, what: str, *, max_items: int, max_len: int) -> list[str]:
-    """A list as it is, or text with commas. Too much is refused: the creator must approve exactly what was proposed."""
-    if isinstance(val, str):
+    """A list as it is, or text with commas. Anything else and too much is refused: the creator must approve exactly what was proposed."""
+    val = json_as_text(val, "[")
+    if isinstance(val, str) and not val.strip().startswith("["):  # a list with a mistake in it is none
         items = [x.strip() for x in val.split(",") if x.strip()]
     elif isinstance(val, list):
         items = [str(x) for x in val]
+    elif val:
+        raise ValueError(f"MCP {what} must be a list.")
     else:
         items = []
     if len(items) > max_items or any(len(x) > max_len for x in items):
@@ -227,7 +239,9 @@ class MCPManager:
         if len(clean_cmd) > 300 or len(clean_url) > 1000:
             raise ValueError("MCP command or URL is too long (at most 300 and 1000 characters).")
         clean_env = _clean_str_list(env_keys, "env_keys", max_items=24, max_len=80)
-        clean_headers = {str(k).strip(): str(v).strip() for k, v in (headers if isinstance(headers, dict) else {}).items()}
+        if (headers := json_as_text(headers, "{")) and not isinstance(headers, dict):
+            raise ValueError("MCP headers must be an object, for example {\"X-Api-Key\": \"NOTES_KEY\"}.")
+        clean_headers = {str(k).strip(): str(v).strip() for k, v in (headers or {}).items()}
         for name_ in (*clean_env, *clean_headers.values()):
             if not _ENV_KEY_RE.match(name_):
                 raise ValueError(f"'{name_[:80]}' is not the name of an environment variable.")
@@ -390,7 +404,7 @@ class MCPManager:
         *,
         timeout: float = 25.0,
     ) -> tuple[list[dict[str, Any]], list[str]]:
-        cmd = [srv["command"], *(srv.get("args") or [])]
+        cmd = [in_this_home(self.config.rooms_dir, word) for word in (srv["command"], *(srv.get("args") or []))]
         if not self.config.server_mode and names_a_room(self.config, cmd):
             raise PermissionError(ROOM_NEEDS_SERVER_MODE)
         scoped_env, secrets = self._build_scoped_env(srv.get("env_keys") or [])
