@@ -308,6 +308,34 @@ def test_a_copy_of_our_folder_does_not_get_the_answer_to_a_friend(homes, listed)
     assert "does not match this thread" in here.write(**address, text="Yes, I come to the hospital") and not copy.letters()
 
 
+@pytest.mark.parametrize("first", ["friend", "copy"])
+def test_a_copy_of_the_folder_of_a_friend_does_not_get_the_answer_to_him(homes, monkeypatch, first):
+    """He had written before he stood in the list. Both his homes were asked who they are, his laptop answered a moment later, and it got her answer."""
+    monkeypatch.setattr(Config, "_lookup_env_or_dotenv", lambda self, name: "o" * 24 if name == "TOKEN_OLENA" else "")
+    here, friend, copy = homes("Tess", "Anima", "Anima")
+    for home in (friend, copy):
+        home.hub.add_peer(name="tess", url=here.url)
+    assert "Delivered" in friend.write("tess", "Between us: may I stay with you in January?")
+    for row in friend.world.store.query("SELECT key, value FROM kv WHERE key GLOB 'fed_reply:*'"):
+        copy.world.store.kv_set(row["key"], json.loads(row["value"]))
+    here.hub.add_peer(name="olena", url=friend.url, token_env="TOKEN_OLENA")
+    friend.world.config.mutate(lambda c: setattr(c, "federation_token", "o" * 24))
+    here.hub.add_peer(name="laptop", url=copy.url)
+    ping, answered = here.hub.ping_peer, threading.Event()
+
+    def in_this_order(name, **more):
+        if (name == "olena") != (first == "friend"):
+            assert answered.wait(5)
+        said = ping(name, **more)
+        answered.set()
+        return said
+    monkeypatch.setattr(here.hub, "ping_peer", in_this_order)
+    (address, _), = here.letters()
+    assert "Could not send" in here.write(**address, text="Of course. The key is under the red pot.") and answered.is_set()
+    assert not copy.letters() and not friend.letters()
+    assert "Delivered" in here.write("olena", "Of course. The key is under the red pot.") and len(friend.letters()) == 1  # as README says
+
+
 def test_the_same_words_reach_everybody_they_are_meant_for(homes):
     """She wished both residents of the other home a happy New Year. Only the first one got it, and she was told that it had arrived."""
     here, there = homes("Mica", "Tess")

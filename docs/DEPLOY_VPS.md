@@ -12,7 +12,7 @@ sudo apt update && sudo apt install -y python3 python3-venv python3-pip git ffmp
 ```
 - **Python 3.10+** is required (`python3 --version`).
 - **`ffmpeg`** is required for local voice-message decoding (Telegram `.ogg` → Whisper) and single-file remuxing of extra-long `OGG_OPUS` voice notes.
-- **`poppler-utils`** (`pdftoppm` / `pdftotext`, or `pkg install poppler` on Android Termux / `brew install poppler` on macOS) enables visual PDF page rendering for Telegram PDF previews and `room_file(action="view_page")`.
+- **`poppler-utils`** (`pdftoppm` / `pdftotext`, or `pkg install poppler` on Android Termux / `brew install poppler` on macOS) enables visual PDF page rendering for the previews of PDFs that come by Telegram or mail and for `room_file(action="view_page")`.
 - **RAM / CPU:** ~60 MB RAM for Anima core; **2 vCPU / 2 GB RAM** recommended if running local CPU speech-to-text (`faster-whisper`).
 
 ### Mac mini / macOS (Apple Silicon)
@@ -76,11 +76,11 @@ Install the one matching your host:
 - **Speaking rate & voice commands:** use `/voice rate <0.25..2.0>` (or Web UI **Settings → Speaking Rate**) and `/voice <VoiceName>` (e.g. `Leda`, `Aoede`, `Kore`). Installing `ffmpeg` also enables seamless single-file remuxing for extra-long `OGG_OPUS` voice notes (otherwise Anima delivers every part sequentially without truncation).
 
 ### Optional Dev / PDF / Self-Test / LoRA / GUI Dependencies
-- **`pypdf`** (recommended for full PDF text extraction, filled-in forms, remarks and visual page detection alongside `poppler-utils`; `pip install "pypdf[crypto]"` also reads encrypted PDFs that open without a password):
+- **`pypdf`** (recommended for full PDF text extraction, filled-in forms, remarks, the addresses of links and visual page detection alongside `poppler-utils`; `pip install "pypdf[crypto]"` also reads encrypted PDFs that open without a password):
   ```bash
   pip install pypdf
   ```
-- **`pytest`** (recommended for `server_mode` automatic test-gated rollback):
+- **`pytest`** (recommended for `server_mode` automatic test-gated rollback, and needed for the tests in sections 8 and 9):
   ```bash
   pip install pytest
   ```
@@ -110,9 +110,11 @@ Instead of manually writing a unit/plist file, you can install and start the use
 anima service install --mode ui
 ```
 
-On a Mac this is a LaunchAgent, on Linux a systemd service of your user. It runs the page, Telegram and the background pulse. `--mode run` leaves out the page. Add `--dry-run` to see the generated file first. `anima service status` says whether the service runs, and `anima service uninstall` removes it.
+On a Mac this is a LaunchAgent, on Linux a systemd service of your user. It runs the page, Telegram and the background pulse. `--mode run` leaves out the page. Add `--dry-run` to see the generated file first. `anima service status` says whether the service runs, and `anima service uninstall` removes it. If you type the command once more, it writes the file anew. It keeps the variables that you have added to the environment there (`Environment=` and `EnvironmentFile=`, on a Mac `EnvironmentVariables`), and names them.
 
-The service is for the home of the shell that installs it, see `ANIMA_HOME` in section 2. Each user can have one such service. If it runs another home already, the command says so and changes nothing.
+The service is for the home of the shell that installs it, see `ANIMA_HOME` in section 2. Each user can have one such service. If it runs another home already, the command says so and changes nothing. If another user of this computer has such a service, too, the page of your home needs a port of its own: before you install the service, set `ui_port` in the `config.json` of your home (`anima init` makes it) to another number, for example 8421.
+
+On a Mac the service runs only while you are logged in and the Mac is awake. For a Mac that should come back by itself, switch on automatic login (not possible with FileVault), "Prevent automatic sleeping when the display is off" and "Start up automatically after a power failure" in the System Settings.
 
 On Linux this is a service of your own user, so `systemctl --user` needs a login session. Log in over SSH as that user. After `su - anima` or `sudo -iu anima` the command reports "Failed to connect to bus". So that the service starts with the server and stays when you log out, run once:
 
@@ -128,7 +130,7 @@ Most servers run in UTC. The daily briefing, the quiet hours and the times that 
 
 ## 3. Environment Variables (`.env`)
 
-Create `/path/to/Anima/.env` (`chmod 600 .env`; ignored by git):
+Create `/path/to/Anima/.env` (`chmod 600 .env`; ignored by git). What stands in the settings counts before `.env`. So enter a renewed key or token where the old one stands, or remove the old one from the `config.json` of the home and restart it. An example:
 
 ```bash
 # --- Telegram Bot (from @BotFather) ---
@@ -173,7 +175,7 @@ BROWSER_BRIDGE_TOKEN=your-random-hex-token
 COMPUTER_USE_TOKEN=your-random-hex-token
 ```
 
-**Behind a proxy:** set `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` in the environment of the process (in the service unit, see section 6). In `.env` they have no effect. Local, LAN and Tailscale addresses are always reached directly. If only the proxy can look up outside names, add `ANIMA_PROXY_DNS=1` next to them. An MCP server that the home starts gets only the variables that are named for it, so name `HTTPS_PROXY` and `NO_PROXY` there as well if it needs the proxy.
+**Behind a proxy:** set `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` in the environment of the process (in the service unit, see section 6, or in the file that `anima service install` has written, see section 6a). In `.env` they have no effect. Local, LAN and Tailscale addresses are always reached directly. If only the proxy can look up outside names, add `ANIMA_PROXY_DNS=1` next to them. An MCP server that the home starts gets only the variables that are named for it, so name `HTTPS_PROXY` and `NO_PROXY` there as well if it needs the proxy.
 
 ---
 
@@ -219,6 +221,7 @@ Run Anima 24/7 on a cloud VPS while automatically using your Mac's local uncenso
 2. **On the Linux VPS:**
    ```bash
    curl -fsSL https://tailscale.com/install.sh | sudo sh
+   sudo apt install -y ufw  # the firewall that section 7 switches on
    sudo ufw allow in on tailscale0
    sudo tailscale up --hostname=anima-vps
    ```
@@ -284,7 +287,7 @@ Let a 24/7 VPS or Android Anima politely request temporary GUI access to your Ma
    anima computer mode ask
    anima computer status
    ```
-   Whenever the being wants to look at your screen or help in an app, she calls `computer_use(action="request_access", reason=...)`. You approve for N minutes via `/allow_computer 30` in Telegram (or the Web UI banner) and can revoke with `/revoke_computer`. Moving your mouse only makes DeskDive pause: the permission holds, and she can go on after you have pressed **Resume** on the display of DeskDive. Before version 0.4.0 of DeskDive she can also end the pause herself with `session_resume`, although she is told to ask you before. The bot carries out one message after the other. **Revoke** on the page and `anima computer revoke` act at once. Give this command to the home that controls the Mac. On the Mac itself it concerns only a home that lives there. To stop the bridge, end `anima computer-bridge` with Ctrl+C. When your Mac is asleep, Anima detects the unreachable port in `1.5s` and reports cleanly that your Mac bridge is offline.
+   Whenever the being wants to look at your screen or help in an app, she calls `computer_use(action="request_access", reason=...)`. You approve for N minutes via `/allow_computer 30` in Telegram (or the Web UI banner) and can revoke with `/revoke_computer`. Moving your mouse only makes DeskDive pause: the permission holds, and she can go on after you have pressed **Resume** on the display of DeskDive. Before version 0.4.0 of DeskDive she can also end the pause herself with `session_resume`, although she is told to ask you before. The bot carries out one message after the other. **Revoke** on the page and `anima computer revoke` act at once. Only a text that the bridge has got already is typed to its end. Give this command to the home that controls the Mac. On the Mac itself it concerns only a home that lives there. To stop the bridge, end `anima computer-bridge` with Ctrl+C. When your Mac is asleep, Anima detects the unreachable port in `1.5s` and reports cleanly that your Mac bridge is offline.
 
 ---
 
@@ -325,6 +328,8 @@ sudo journalctl -u anima -f
 > To open the Web UI safely from your laptop without exposing port `8420` to the public internet, use SSH forwarding (`ssh -L 8420:127.0.0.1:8420 anima@vps`) and run `anima ui --no-browser` instead of `anima run` in `ExecStart`, or reach `127.0.0.1:8420` through Tailscale. `anima ui` does everything that `anima run` does. The two cannot run beside each other in one home. The page has no password, so every program and every user of this server can open it on `127.0.0.1:8420`. Keep `anima run` if others work on the server too.
 
 ### macOS (`LaunchAgent` for Mac mini)
+Like the service of section 6a, this one runs only while you are logged in and the Mac is awake. Section 6a names the settings for a Mac that should come back by itself.
+
 Save `~/Library/LaunchAgents/com.anima.home.plist`:
 
 ```xml
@@ -439,7 +444,7 @@ anima wait-sleep --timeout 300
 anima release-note "Added <new ability or improvement> while you slept."
 ```
 
-If you have stopped the service before, leave out `anima wait-sleep`: nothing runs that it could wait for. What was cut off goes on after the next start.
+If you have stopped the service before, leave out `anima wait-sleep`: nothing runs that it could wait for. What was cut off goes on after the next start, except background tasks: the resident is told and can start them again. So wait for them before you stop the service, if you can.
 
 If git says `Not possible to fast-forward`, a resident has changed her own code with `self_code`, which commits each edit. `git pull --rebase` puts her changes on top of the new version. If git reports a `CONFLICT`, go back to the version that ran before with `git rebase --abort`, and do not restart Anima until then. If git complains about local changes or an index with uncommitted changes, it has refused her commits because it did not know her name: set it as in section 2, then `git commit -am "Edits of self_code"` and pull again.
 
@@ -452,9 +457,11 @@ Then restart while everyone is asleep (scheduled next_wake_at stays completely i
 | On a Mac, both kinds | stop and start | `launchctl unload ~/Library/LaunchAgents/com.anima.home.plist` | `launchctl load ~/Library/LaunchAgents/com.anima.home.plist` | `service.log` in the home, or `~/Library/Logs/anima.log` with the file of section 6 |
 | The phone of section 10 | stop and start | `kill $(cat ~/.termux/anima-daemon.pid)` | `nohup sh ~/.termux/anima-daemon.sh > /dev/null 2>&1 &` | `~/anima-home/service.log` |
 
-If `anima service install` has made your service with an earlier version, type it once more in place of this restart, with the same `--mode`. A service file from before names no `PATH`, and only with it the home finds `npx`, `uvx` and `ffmpeg` where your terminal finds them. If you have written the file yourself, add the `PATH` of section 6, and on Linux run `sudo systemctl daemon-reload` before the restart.
+If `anima service install` has made your service with an earlier version, type it once more in place of this restart, with the same `--mode`. It keeps the variables that you have added to its file. A service file from before names no `PATH`, and only with it the home finds `npx`, `uvx` and `ffmpeg` where your terminal finds them. If you have written the file yourself, add the `PATH` of section 6, and on Linux run `sudo systemctl daemon-reload` before the restart.
 
-On the phone the command ends the home as well only if the script has the line with `trap`. If yours is from an earlier version of this guide, replace it first and end the old home with `pkill -f "anima-home ui"`.
+An MCP server from a room that has saved something under a relative name with an earlier build of this branch has it in the folder where the home was started (for a service the program folder): move the file into the room, where the server runs now.
+
+On the phone the command ends the home as well only if the script has the line with `trap`. If yours is from an earlier version of this guide, replace it first and end the old home with `pkill -f "anima-home ui"`. If the phone has no `tzdata` yet, type `.venv/bin/pip install tzdata` before the tests, see section 10.
 
 When each being wakes up naturally at her own scheduled time, she wakes up with the new code/capabilities active, receives her natural elapsed `Time sense` (sleep duration + time since last creator exchange), and sees the `Updated While You Slept` note once.
 
@@ -464,7 +471,7 @@ Each waking defaults to **`max_steps_per_wake = 50`** plus **`wrapup_steps_per_w
 
 ## 9a. Going Back to a Daily Copy
 
-Once a day the home copies its database to `backups/`, also while it is paused, and looks whether the copy is sound. It keeps the newest 14 copies. A resident with twenty wakings a day adds about half a gigabyte to the database in a year, and each copy is as large as the database, so leave room for fifteen times that. If there is none for one more copy, the oldest make way, down to two, and if there has been no copy for two days, the primary resident is told. If the database is damaged, the name of the copy ends in `-damaged.db`, the log says so, the primary resident gets an urgent alert, and the bot tells you in Telegram. `anima doctor` then names the newest sound copy. If the database is gone altogether, the home does not start, because a new life would push out the old copies one day after the other. Go back to a copy as the user that runs Anima:
+Once a day the home copies its database to `backups/`, also while it is paused, and looks whether the copy is sound. It keeps the newest 14 copies. A resident with twenty wakings a day adds about half a gigabyte to the database in a year, and each copy is as large as the database, so leave room for fifteen times that. If there is none for one more copy, the oldest make way, down to two, and if there has been no copy for two days, the primary resident is told. If the database is damaged, the name of the copy ends in `-damaged.db`, the log says so, the primary resident gets an urgent alert, and the bot tells you in Telegram. `anima doctor` then names the newest sound copy. If it is too damaged to be opened, the home does not start, and the page and the bot are silent. Then the log of the service and every command name the database and `anima doctor`. If the database is gone altogether, the home does not start either, because a new life would push out the old copies one day after the other. Go back to a copy as the user that runs Anima:
 
 1. Run `anima doctor`. It names the home and the copy.
 2. Stop the service with the command from the table in section 9. `anima service status` or `sudo systemctl status anima` must say that it does not run any more: a home that still runs goes on writing into the old database, and these letters are lost.
@@ -484,7 +491,7 @@ Letters and memories that are newer than the copy are lost. The rooms and the se
 
 Because Anima has **zero third-party Python runtime dependencies**, it runs natively inside **Termux** on any spare Android phone (~60 MB RAM) with no proot overhead:
 
-1. In Termux (`pkg install python git openssh`), clone and install Anima into `~/Anima/.venv`, add a small wrapper at `$PREFIX/bin/anima`, and set `ANIMA_HOME="$HOME/anima-home"`.
+1. In Termux (`pkg install python git openssh`), clone and install Anima into `~/Anima/.venv`, type `.venv/bin/pip install tzdata` there, add a small wrapper at `$PREFIX/bin/anima`, and set `ANIMA_HOME="$HOME/anima-home"`. Android has no time zones for Python: without this package every meeting that names one is missing from the calendar, the settings refuse `Europe/Kyiv`, and the tests of section 9 fail.
 2. Create an auto-restarting keepalive daemon `~/.termux/anima-daemon.sh`:
    ```sh
    #!/data/data/com.termux/files/usr/bin/sh

@@ -10,7 +10,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from ..memory.recall import cut_out, foreign_words
+from ..memory.recall import _UNCUT, Question, cut_out, foreign_words
 from ..store import Store, utc_now
 from .connectors import wrap_untrusted_external
 from .documents import UNTRUSTED_DOC_BANNER, wrap_untrusted_document
@@ -42,32 +42,36 @@ def _safe_fts_query(raw: str) -> str:
     tokens = re.findall(r"[\w]{2,}", raw, flags=re.UNICODE)
     if not tokens:
         return ""
-    return " OR ".join(f'"{t}"' for t in tokens[:8])
+    question = Question(raw)
+    # Also `Заставу` if she asks for `застава`. With fewer letters it would be the beginning of too many other words.
+    starts = [(not word.startswith(start), start) for word in question.words[:8] if word[0] < _UNCUT for start in question.beginnings(word) if len(start) > 3]
+    return " OR ".join([*(f'"{t}"' for t in tokens[:8]), *(f'"{start}"*' for _, start in sorted(starts)[:60])])
 
 
 _AROUND_WORDS = "\"'`*.,;:!?()[]{}<>\u00ab\u00bb\u201c\u201d\u201e\u2018\u2019\u201a\u2026"  # she writes "deposit", (deposit) or deposit?
 
 
 def _places(content: str, query: str, limit: int) -> list[tuple[str, int, int]]:
-    """The places of an answer that hold words of a query, those with most of them first, each with its beginning and end.
+    """The places of an answer that hold words of a query, also in another form, those with most of them first, each with its beginning and end.
 
     One line can be the whole answer, as in minified JSON, so a long one is shown only around the match.
     """
     asked = query.lower().strip(_AROUND_WORDS) or query.lower()
     bare = [word.strip(_AROUND_WORDS) or word for word in asked.split()]
-    terms = [word for word in bare if len(word) >= 2] or [" ".join(bare)]
+    terms = [part for word in bare for part in (word, *re.split(r"[/|+=&\u2013\u2014]", word)) if len(part) >= 2] or [" ".join(bare)]
     # As she has written them they count, too, so that `.env` comes before `environment`.
     terms = list(dict.fromkeys(terms + [word for word in query.lower().split() if len(word) >= 2]))[:12]
-    pattern = re.compile("|".join(map(re.escape, terms)), re.IGNORECASE)
+    pattern, question = re.compile("|".join(map(re.escape, terms)), re.IGNORECASE), Question(query)
     found, lines, starts, start = [], [], [], 0
     for n, raw in enumerate(content.splitlines(keepends=True)):
         line, end = raw.rstrip("\r\n"), 0
-        for match in pattern.finditer(line):
-            if match.end() > end:
-                at = max(0, match.start() - 250) if len(line) > 600 else 0
+        for first, last, *_ in sorted([match.span() for match in pattern.finditer(line)] + question.forms_in(line)):
+            if last > end:
+                at = max(0, first - 250) if len(line) > 600 else 0
                 end = at + 600
                 part = line[at:end].lower()
-                found.append((sum(t in part for t in terms) + (asked in part), n, at, start + at))
+                words = {word for _, _, word in question.forms_in(line[at:end])}
+                found.append((max(sum(t in part for t in terms), len(words)) + (asked in part), n, at, start + at))
         lines.append(line)
         starts.append(start)
         start += len(raw)
@@ -246,14 +250,17 @@ class OutputBuffer:
         fts_q = _safe_fts_query(q)
         if not fts_q:
             return f"No searchable terms in query '{q}'."
+        # The best are chosen first. To cut a piece out of every answer that has one of the words takes much longer than to find them.
         rows = self.store.query(
             f"SELECT o.id, o.tool_name, o.label, o.char_count, substr(o.content, 1, 1000) AS start, {MARKED.replace('content', 'o.content')}, "
             "       snippet(tool_outputs_fts, 1, '>>', '<<', '...', 24) AS snip "
             "FROM tool_outputs_fts f "
             "JOIN tool_outputs o ON o.id = f.rowid "
-            "WHERE tool_outputs_fts MATCH ? AND o.being_id = ? "
-            "ORDER BY bm25(tool_outputs_fts) LIMIT ?",
-            (fts_q, being_id, max(1, min(10, int(limit or 5)))),
+            "WHERE tool_outputs_fts MATCH ? AND f.rowid IN ("
+            "    SELECT o.id FROM tool_outputs_fts f JOIN tool_outputs o ON o.id = f.rowid "
+            "    WHERE tool_outputs_fts MATCH ? AND o.being_id = ? ORDER BY bm25(tool_outputs_fts) LIMIT ?) "
+            "ORDER BY bm25(tool_outputs_fts)",
+            (fts_q, fts_q, being_id, max(1, min(10, int(limit or 5)))),
         )
         if not rows:
             return f"No offloaded tool outputs matched '{q}'."

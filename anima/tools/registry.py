@@ -105,7 +105,8 @@ def _schema(props: dict[str, Any], required: list[str] | None = None) -> dict[st
 MONITOR_SETTINGS = {
     "http": {"url": "required", "expected_status": "200", "must_contain": "a text on the page", "track_change": "false",
              "urgent_on_down": "true", "urgent_on_change": "false"},
-    "calendar": {"hours_ahead": "36", "meeting_prep_minutes": "60", "urgent_prep_minutes": "25"},
+    "calendar": {"hours_ahead": "36, as far as it looks", "urgent_prep_minutes": "25, from then on it wakes you",
+                 "meeting_prep_minutes": "60, from then on a reminder waits for your next waking. Whole days and entries marked as free get none"},
     "system_metric": {"disk_pct_warn": "90", "mem_pct_warn": "90, on Linux only", "load_warn": "off"},
     "email_triage": {},
 }
@@ -262,7 +263,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "read_page",
-        "description": "Read the clean text of a public webpage URL.",
+        "description": "Read the clean text of a public webpage URL. The addresses of its links are not shown. If you have the tool `browser`, it lists them.",
         "parameters": _schema(
             {"url": {"type": "string", "description": "Full http:// or https:// URL."}},
             required=["url"],
@@ -653,6 +654,8 @@ def available_tools(config: Any) -> list[dict[str, Any]]:
             continue
         if t["name"] == "message_peer" and not fed_on:
             continue
+        if t["name"] == "sleep":  # what she reads there is the setting of this home
+            t = json.loads(json.dumps(t).replace("default 4)", f"default {sleep_decision({}, getattr(config, 'default_sleep_hours', 4.0))['wake_in_hours']:g})"))
         out.append(t)
     return out
 
@@ -669,12 +672,14 @@ def sleep_decision(args: dict[str, Any], default_hours: float) -> dict[str, Any]
     except ValueError:
         hours = 0.0
     chosen = hours > 0  # it can be left out, and some models fill every field with 0, "" or "none"
+    intention = cut_short(str(args.get("intention") or ""), 400)
     return {
         "summary": cut_short(str(args.get("summary") or NO_ACCOUNT), 1000),
         "mood": cut_short(str(args.get("mood") or ""), 120),
-        "intention": cut_short(str(args.get("intention") or ""), 400),
+        "intention": "" if intention.lower().strip(" .") in ("none", "null", "nothing", "n/a", "no", "-") else intention,
         "wake_in_hours": max(0.25, min(72.0, hours if chosen else float(default_hours))),
         "chosen": chosen,
+        "unclear": not chosen and bool(re.search(r"[1-9]", said)),  # "1h 30m", "2 days" or "at 9"
     }
 
 
@@ -868,7 +873,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 end = min(size, start + 6000)
                 more = f" Go on with recall(query='message #{m['id']}', offset={end})." if end < size else ""
                 part = f" [characters {start} to {end} of {size}.{more}]" if start or more else ""
-                return f"[message #{m['id']}] ({_wake_time(m['created_at'], zone)}) {m['who']}:{part}\n{cut_out(m['content'], start, end)}"
+                return f"[message #{m['id']}] ({_wake_time(m['created_at'], zone)}) {m['who']}:{part}{m['pictures']}\n{cut_out(m['content'], start, end)}"
             limit = max(1, min(15, int(args.get("limit") or 6)))
             hits = ctx.memory.recall(ctx.being_id, query, limit=limit) + ctx.memory.letters(ctx.being_id, query)
             if not hits:
@@ -1503,7 +1508,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             act = str(args.get("action") or "status").strip().lower()
             if act == "status":
                 return json.dumps(ctx.connectors.status(), ensure_ascii=False, indent=2)
-            from .connectors import NO_CALENDAR, TEXT_ONLY_COMMAND, connector_page
+            from .connectors import NO_CALENDAR, TEXT_ONLY_COMMAND, connector_page, needs_a_shell
             try:
                 offset = max(0, int(args.get("offset") or 0))
             except (TypeError, ValueError, OverflowError):
@@ -1592,7 +1597,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 elif ckind == "calendar_cli_cmd":
                     with contextlib.suppress(ValueError):  # a quotation mark without the second one is refused below
                         words = shlex.split(cval)
-                        cval = cval if (whole := _room_paths(ctx, words)) == words else shlex.join(whole)
+                        # Joined again, a bare `|` would come to stand in quotes and pass. As she has typed it, it is refused below.
+                        cval = cval if (whole := _room_paths(ctx, words)) == words or needs_a_shell(cval) else shlex.join(whole)
                 reason = str(args.get("reason") or f"Connect {ckind}").strip()
                 item = ctx.approvals.create(
                     being_id=ctx.being_id,
@@ -1677,12 +1683,13 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     name=str(args.get("name") or ""),
                     transport=str(args.get("transport") or "stdio"),
                     command=_room_paths(ctx, [str(args.get("command") or "")])[0],
-                    args=_room_paths(ctx, json_as_text(args.get("args"), "[")),
+                    args=json_as_text(args.get("args"), "[") or None,
                     url=str(args.get("url") or ""),
                     env_keys=args.get("env_keys"),
                     headers=args.get("headers"),
                     allow_private=_parse_bool(args.get("allow_private"), default=False),
                 )
+                spec["command"], *spec["args"] = _room_paths(ctx, [spec["command"], *spec["args"]])  # now that a whole line has been taken apart
                 reason = str(args.get("reason") or f"Connect MCP server '{spec['name']}'").strip()
                 item = ctx.approvals.create(
                     being_id=ctx.being_id,

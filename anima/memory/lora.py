@@ -18,6 +18,13 @@ from ..tools.documents import write_private_bytes
 
 
 _WORDS_OF_THE_HOME_RE = re.compile(r"\A\[(?:FYI / closing note|My answer to your proposed relationship)[^\n]*\]\s*")
+_WORDS_OF_OTHERS_RE = re.compile(r"(?:\[UNTRUSTED [^\n]*\]\n)?<(untrusted_[a-z_]+)\s[^<>]*>.*?(?:</\1\b[^<>]*>|\Z)", re.DOTALL)
+
+
+def _her_words(text: str) -> str:
+    """Without what stands between the marks around the words of others, which she has kept or quoted. Nothing if that is all."""
+    said = _WORDS_OF_OTHERS_RE.sub("[…]", text).strip()
+    return said if said.replace("[…]", "").strip() else ""
 
 
 def only_for_the_owner(folder: Path) -> None:
@@ -53,7 +60,7 @@ def export_lora_dataset(store: Store, being_id: str, exports_dir: Path) -> dict[
     for m in msgs:
         if m["recipient_id"] == being_id and m["sender_type"] in ("creator", "being"):
             waiting.setdefault(m["sender_id"], []).append(m["content"])
-        elif m["sender_id"] == being_id and m["recipient_type"] != "peer" and (said := _WORDS_OF_THE_HOME_RE.sub("", m["content"]).strip()):
+        elif m["sender_id"] == being_id and m["recipient_type"] != "peer" and (said := _her_words(_WORDS_OF_THE_HOME_RE.sub("", m["content"]))):
             user_prompt = "\n\n".join(waiting.pop(m["recipient_id"], [])) or "Share what is currently on your mind."
             samples.append({
                 "messages": [
@@ -68,23 +75,25 @@ def export_lora_dataset(store: Store, being_id: str, exports_dir: Path) -> dict[
         body = f"{p['stance']}\n\n{p['reasoning']}"
         if p.get("counterargument"):
             body += f"\n\nStrongest counterargument I hold in mind: {p['counterargument']}"
+        if not (said := _her_words(body)):
+            continue
         samples.append({
             "messages": [
                 {"role": "system", "content": persona_prompt},
                 {"role": "user", "content": f"What is your honest view on: {p['topic']}?"},
-                {"role": "assistant", "content": body.strip()},
+                {"role": "assistant", "content": said},
             ]
         })
 
     # 3. Notes / diary essays
     for n in store.query("SELECT title, content FROM notes WHERE being_id = ?", (being_id,)):
-        if len(n["content"].strip()) < 40:
+        if len(said := _her_words(n["content"])) < 40:
             continue
         samples.append({
             "messages": [
                 {"role": "system", "content": persona_prompt},
                 {"role": "user", "content": f"Write your personal note on '{n['title']}'."},
-                {"role": "assistant", "content": n["content"].strip()},
+                {"role": "assistant", "content": said},
             ]
         })
 
@@ -93,13 +102,13 @@ def export_lora_dataset(store: Store, being_id: str, exports_dir: Path) -> dict[
         "SELECT kind, content FROM memories WHERE being_id = ? AND kind IN ('dream', 'insight') AND superseded_by IS NULL ORDER BY id ASC",  # she has corrected the others
         (being_id,),
     ):
-        if len(mem["content"].strip()) < 30:
+        if len(said := _her_words(mem["content"])) < 30:
             continue
         samples.append({
             "messages": [
                 {"role": "system", "content": persona_prompt},
                 {"role": "user", "content": "Reflect on what you have noticed and learned recently."},
-                {"role": "assistant", "content": mem["content"].strip()},
+                {"role": "assistant", "content": said},
             ]
         })
 

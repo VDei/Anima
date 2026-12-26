@@ -406,12 +406,18 @@ def test_no_token_is_used_up_if_its_successor_cannot_be_saved(tmp_path, service)
     assert not asked
 
 
-def test_the_page_says_how_to_sign_in_from_another_computer(tmp_path, monkeypatch):
-    """Through a tunnel his browser is led to his own computer, where nobody listens, and all that he read was "timed out"."""
+@pytest.mark.parametrize("on_the_page", [True, False])
+def test_the_page_says_how_to_sign_in_from_another_computer(tmp_path, monkeypatch, on_the_page):
+    """Through a tunnel his browser is led to his own computer, where nobody listens, and all that he read was "timed out".
+
+    Whoever had typed `--no-browser` read that he should type it.
+    """
     monkeypatch.setattr("anima.providers.chatgpt.CALLBACK_PORT", 0)
+    monkeypatch.setattr("anima.providers.chatgpt.webbrowser.open", Mock())
     auth = ChatGPTAuth(tmp_path)
-    auth.begin_oauth(open_browser=False, timeout=0.0)["thread"].join(10)
-    assert "`anima chatgpt connect --no-browser`" in auth.status()["pending"]["error"]
+    auth.begin_oauth(open_browser=on_the_page, timeout=0.0)["thread"].join(10)
+    said = auth.status()["pending"]["error"]
+    assert "timed out" in said and ("`anima chatgpt connect --no-browser`" in said) == on_the_page
 
 
 def test_a_token_without_the_plan_is_not_used_and_the_page_shows_why(tmp_path, service):
@@ -941,6 +947,38 @@ def test_a_backup_on_ollama_with_a_small_window_does_not_lose_the_letter_that_ca
     assert home.store.query_one("SELECT model FROM episodes ORDER BY id DESC")["model"] == "openai:main"
 
 
+@pytest.mark.parametrize("window, without", [(lambda sizes: 0.8 * max(sizes), "conversation"), (lambda sizes: sizes[1] - 1 if len(sizes) > 1 else 0, "memories")])
+def test_a_backup_on_ollama_that_needs_a_shorter_prompt_answers_at_once(home, service, window, without):
+    """The main model was away for a day. Each of his letters waited two hours for it, although the backup could have answered without the earlier conversation.
+    And his letter is worth more than what she remembers."""
+    asked, sizes = [], []
+    own = ollama(lambda n: window(sizes or [10 ** 9]), STEPS, asked)
+
+    def serve(path, body):
+        if not path.startswith("/api/"):
+            return 503, {}
+        if body and "Connection check" not in body:
+            sizes.append(len(json.dumps(json.loads(body)["messages"][1:])))
+        return own(path, body)
+
+    with home.store.tx() as c:
+        for n in range(6):
+            c.execute("INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at, read_at) "
+                      "VALUES ('creator', 'creator', 'being', 'primary', ?, 'web', '2026-12-01T10:00:00+00:00', '2026-12-01T10:00:00+00:00')", ("We spoke of the garden. " * 12,))
+    for n in range(6):
+        home.memory.add_memory("primary", f"Memory {n}: " + "the river " * 40)
+    connect(home, service(serve), "openai:main")
+    home.set_model("ollama:small", being_id="primary", role="fallback")
+    with home.store.tx() as c:  # both have worked here lately
+        for spec in ("openai:main", "ollama:small"):
+            c.execute("INSERT INTO episodes(being_id, trigger, status, started_at, model, system_prompt, messages, steps) VALUES ('primary', 'manual', 'done', ?, ?, '', '[]', 1)",
+                      (datetime.now(timezone.utc).isoformat(), spec))
+    with patch.object(router_module.time, "sleep"):
+        home.handle_creator_input("Where does Olena meet the ferryman? " + "She has written to me about the river. " * 20, wake_async=False)
+    prompt = json.loads(home.store.query_one("SELECT messages FROM episodes ORDER BY id DESC")["messages"])[0]["text"]
+    assert letters(home) == ["At nine."] and all(asked) and "Not shown" not in prompt and without in prompt.partition("so this one is without")[2]
+
+
 def test_a_plan_ends_also_on_a_model_with_a_small_window(home, service):
     """The home believed that she had not seen her plan, kept it, and he was reminded every four hours, day and night."""
     with home.store.tx() as c:
@@ -997,6 +1035,36 @@ def test_a_background_task_goes_on_when_it_has_become_too_long(home):
     done = home.subagents.start(being_id="primary", goal="Find the ferryman", run_async=False)
     assert done["status"] == "done" and "chapter two" in done["result_summary"] and "Find the ferryman" in asked[-1][0]["text"]
     assert {turn["model"] for turn in asked[-1] if turn["role"] == "assistant"} == {"a:main"}  # so that another one can number its calls anew
+
+
+@pytest.mark.parametrize("words, chapters", [(1200, 12), (140, 20)])  # the results of the second one are too short to be cut
+@pytest.mark.parametrize("other", ["there", "away", "none"])
+def test_a_background_task_that_ollama_finds_too_long_goes_on(home, other, words, chapters):
+    """After twenty steps it ended as failed, and all that it had found was gone, although the main model could have written the report."""
+    asked = []
+
+    def model(candidates, *, messages, may_cut=False, **kwargs):
+        size = sum(len(str(turn.get("content") or turn.get("text"))) for turn in messages)
+        asked.append((tuple(candidates), may_cut))
+        if not candidates:
+            raise ProviderError("No model configured")
+        if candidates[0] == "ollama:own" and size > 9_000 and not may_cut:
+            refusal = ProviderError("HTTP 400: the input length exceeds the context length", status=400)
+            refusal.failures = [("ollama:own", refusal)]
+            raise refusal
+        if candidates[0] == "a:main" and other == "away":
+            raise ProviderError("HTTP 503: overloaded", status=503)
+        read = sum(turn["role"] == "tool" for turn in messages)
+        return (Reply(tool_calls=[ToolCall(str(read), "read_note", {"title": "Chapter"})]) if read < chapters else Reply(text="The ferryman waits in chapter two.")), candidates[0]
+
+    execute_tool(ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config), "write_note", {"title": "Chapter", "content": "word " * words})
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET background_model='ollama:own', model=?", ("ollama:own" if other == "none" else "a:main",))
+    home.router.complete_with_failover = model
+    done = home.subagents.start(being_id="primary", goal="Find the ferryman", run_async=False)
+    assert done["status"] == "done" and "chapter two" in done["result_summary"]
+    assert (("a:main",), False) in asked if other != "none" else (("a:main",), False) not in asked
+    assert any(cut for _, cut in asked) == (other != "there")
 
 
 # ---- what a service says when it cannot answer
@@ -1890,6 +1958,25 @@ def test_a_connection_that_the_browser_opens_ahead_of_time_does_not_block_the_si
     assert b"You can close this tab" in page
     attempt["thread"].join(5)
     assert not attempt["thread"].is_alive()
+
+
+def test_an_address_that_is_not_that_of_the_sign_in_is_refused_aloud(tmp_path, monkeypatch, capsys):
+    """He pasted the address of an earlier attempt, or only the code. The command said nothing for five minutes, and seemed to hang."""
+    monkeypatch.setattr("anima.providers.chatgpt.CALLBACK_PORT", 0)
+    begin, attempt = ChatGPTAuth.begin_oauth, {}
+
+    def pasted():
+        back, state = attempt["redirect_uri"], parse_qs(urllib.parse.urlsplit(attempt["url"]).query)["state"][0]
+        yield from (attempt["url"], "ac_12345", f"{back}?code=ac_12345&state=earlier", f"{back}?code=ac_12345&state={state[:-6]}", "")
+        yield f" {back}?error=access_denied&state={state} "
+
+    lines = pasted()
+    monkeypatch.setattr(ChatGPTAuth, "begin_oauth", lambda self, **asked: attempt.update(begin(self, **asked)) or attempt)
+    monkeypatch.setattr(cli.sys, "stdin", SimpleNamespace(isatty=lambda: True, readline=lambda: next(lines) + "\n"))
+    assert cli.main(["--home", str(tmp_path), "chatgpt", "connect", "--no-browser"]) == 1
+    said = capsys.readouterr().err
+    assert said.count(f"This is not the address of this sign-in. Copy all of it after signing in with the link above. It begins with {attempt['redirect_uri']}\n") == 4
+    assert said.endswith("Failed: access_denied\n")
 
 
 # ---- the command line

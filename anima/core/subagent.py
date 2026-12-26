@@ -14,6 +14,7 @@ import logging
 import re
 import threading
 import uuid
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from ..providers.base import ProviderError
@@ -413,10 +414,23 @@ class SubagentRunner:
                     last = max((i for i, turn in enumerate(messages) if turn["role"] == "assistant"), default=0)
                     shorter = [dict(turn, content=_shorten(turn["content"], 600, "cut short: the conversation was too long for the model"))
                                if i < last and turn["role"] == "tool" and len(turn["content"]) > 800 else turn for i, turn in enumerate(messages)]
-                    if not exc.refused or shorter == messages:
+                    if not exc.refused or shorter == messages and not exc.too_long:
                         raise
+                    complete = partial(self.world.router.complete_with_failover, messages=shorter, **request)
+                    try:
+                        if shorter == messages:
+                            raise exc
+                        reply, used_model = complete(candidates)
+                    except ProviderError as again:
+                        if not again.too_long:
+                            raise
+                        # Ollama says so before another model is asked, see router.py. If there is none that takes it, Ollama may leave out a part.
+                        asked = {spec for spec, error in again.failures if error}
+                        try:
+                            reply, used_model = complete([spec for spec in candidates if spec not in asked])
+                        except ProviderError:
+                            reply, used_model = complete(candidates, may_cut=True)
                     messages = shorter
-                    reply, used_model = self.world.router.complete_with_failover(candidates, messages=messages, **request)
                 if cancelled():
                     status = "cancelled"
                     break

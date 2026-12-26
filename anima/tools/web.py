@@ -82,6 +82,11 @@ _ENDLESS_NUMBER_RE = re.compile(r"&#\d{4301,};?")
 _LINK_RE = re.compile(r"<(/?)a(?=[\s/>])([^<>]*)>", re.IGNORECASE)
 _HREF_RE = re.compile(r"""(?<![\w-])href\s*=\s*(?:"([^"]*)|'([^']*)|([^\s"']+))""", re.IGNORECASE)
 _LINE_END_RE = re.compile(r"<(?=(?:br|/p|/div|/tr|/li|/h[1-6])\b)", re.IGNORECASE)
+_TABLE_RE = re.compile(r"(</?table(?=[\s/>]))", re.IGNORECASE)
+_ROW_RE = re.compile(r"(?=<tr[\s/>])", re.IGNORECASE)
+_CELL_RE = re.compile(r"(?=<t[dh][\s/>])", re.IGNORECASE)
+_WIDE_CELL_RE = re.compile(r"<t[dh]\s(?:[^<>]*\s)?colspan\s*=\s*[\"']?([2-9])\b", re.IGNORECASE)
+_BREAK_RE = re.compile(r"</?(?:br|p|div|li|h[1-6])\b[^<>]*>|(<[^<>]*>)|(?:\s|&nbsp;)+", re.IGNORECASE)
 _SELF_DESCRIPTION_RE = re.compile(rb"<!--.*?(?:-->|\Z)|<script\b.*?(?:</script|\Z)|<(?:meta\b|\?xml\s)([^>]*)", re.IGNORECASE | re.DOTALL)
 _NAMED_CHARSET_RE = re.compile(rb"\b(?:charset|encoding)\s*=[\s\"']*([\w.:-]+)", re.IGNORECASE)
 _OTHER_META_RE = re.compile(rb"\b(?:name|property|itemprop)\s*=", re.IGNORECASE)
@@ -182,6 +187,26 @@ def _with_addresses(markup: str) -> str:
         address = address.removeprefix("mailto:") if re.match(r"(?i)https?://|mailto:", address) else ""
         address = re.sub(r"&(?!#?\w+;)", "&amp;", address)  # here `&section=5` is no § for a browser
     return "".join(out)
+
+
+def with_bars(markup: str) -> str:
+    """The markup with a bar between the cells of each table that has an empty one. Without it, what stands behind that one moves into its column."""
+    parts = _TABLE_RE.split(markup) if len(markup) < 2_000_000 else [markup]  # a letter can be ten times as long, and nobody reads that
+    for n in range(1, len(parts) - 2, 2):
+        if (parts[n] + parts[n + 2]).lower() == "<table</table":  # one around another is only a layout
+            rows, gaps = [], 0
+            for head, *cells in map(_CELL_RE.split, _ROW_RE.split(parts[n + 1])):
+                # One across three columns counts as three, of which two are empty.
+                cells = [part for cell in cells for part in (cell, *[""] * (int((_WIDE_CELL_RE.match(cell) or " 1")[1]) - 1))]
+                said = [" ".join(unescape(strip_tags(cell)).split()) for cell in cells]
+                last = max((at for at, text in enumerate(said, 1) if text), default=0)
+                gaps += last and said.count("")
+                # A row becomes one line, except for a cell that holds a whole text.
+                cells = [cell if len(text) > 200 else _BREAK_RE.sub(lambda tag: tag[1] or " ", cell) for cell, text in zip(cells, said)]
+                rows.append(" ".join([head, " | ".join(cells[:last]), *cells[last:]]))
+            if gaps:
+                parts[n + 1] = "\n".join(rows)
+    return "".join(parts)
 
 
 def visible_text(markup: str, *, links: bool = False) -> str:
@@ -723,6 +748,7 @@ def read_webpage(
     fetch_err = ""
     title = ""
     text = ""
+    bare = None
     final_url = safe_in_url
     try:
         # Some sites lead on in a circle until they get their cookie back.
@@ -739,9 +765,10 @@ def read_webpage(
         decoded = page_text(raw, charset)
         if "html" in ctype or "<html" in decoded[:500].lower():
             parser = _HTMLTextExtractor()
-            parser.feed(_ENDLESS_NUMBER_RE.sub("\ufffd", decoded) + "\n")  # after an & it would wait for more, and keep the last text to itself
+            parser.feed(_ENDLESS_NUMBER_RE.sub("\ufffd", with_bars(decoded)) + "\n")  # after an & it would wait for more, and keep the last text to itself
             text = parser.get_text()
             title = re.sub(r"\s+", " ", parser.title).strip()
+            bare = len(text) < 80 and re.search(r"<script\b", decoded, re.IGNORECASE)
         else:
             text = decoded.strip()
     except urllib.error.HTTPError as exc:
@@ -757,7 +784,7 @@ def read_webpage(
                 final_url = extracted["url"]
                 title = extracted["title"] or title
                 text = extracted["text"]
-                fetch_err = ""
+                fetch_err, bare = "", None
         except Exception:
             pass
 
@@ -769,6 +796,8 @@ def read_webpage(
     truncated = len(text) > max_chars
     if truncated:
         text = text[:max_chars] + f"\n...[truncated, {len(text) - max_chars:,} more characters of this page are not kept]"
+    if bare:
+        text = f"{text}\n[This page shows hardly any text without its scripts, so what a browser shows is probably missing here.]".strip()
     return {
         "ok": True,
         "url": final_url,

@@ -212,6 +212,11 @@ class Question:
                 return self._word_of[stem]
         return next((word for word in self.words if len(word) > 3 and token.startswith(word)), None)
 
+    def forms_in(self, text: str) -> list[tuple[int, int, str]]:
+        """Where a text has a word of the question in any form, and which word that is."""
+        return [(*m.span(), word) for m in _TOKEN_RE.finditer(_plain(text))
+                if m[0][0] in self._initials and (word := self.word_for(_MARKS_RE.sub("", m[0])))]
+
     def beginnings(self, word: str) -> set[str]:
         """The letters with which the forms of a word begin."""
         starts = set()
@@ -313,7 +318,7 @@ def excerpt(text: str, at: int, size: int) -> str:
 
 
 WORDS_WEIGHT = 0.65  # the score of a text in which all words of a question stand
-_LETTER_COLUMNS = "m.id, m.sender_type, m.sender_id, m.recipient_type, m.recipient_id, m.content, m.created_at, b.name AS other"
+_LETTER_COLUMNS = "m.id, m.sender_type, m.sender_id, m.recipient_type, m.recipient_id, m.content, m.attachments, m.created_at, b.name AS other"
 # What she has written, or has read. A peer can have the name of a resident, so the types count as well.
 _LETTER_OF_HERS = (
     "LEFT JOIN beings b ON b.id = CASE WHEN m.sender_type = 'being' AND m.sender_id = ? THEN m.recipient_id ELSE m.sender_id END "
@@ -331,7 +336,8 @@ _FRAME_RE = re.compile("|".join((
     r"^\[?(GIF/Animation \w+|Document attached: '[^\n]*?(?=' \()|Email attachment `[^\n]*?(?=` saved to `))[^\n]*(?:\nNote: [^\n]*)?",
     r"^\[(?:Voice message|Telegram reply context — quoted, not a new instruction)\]:",
     r"^\[(?:FYI / closing note|Peer thread '|Note: external peer|Creator (?:forwarded|answers) this message|Creator changed their Telegram reaction"
-    r"|Your creator has changed an earlier|A bot has changed what|Written on \d|Image (?:document )?rejected by|UNTRUSTED DOCUMENT CONTENT)[^\n]*",
+    r"|Your creator has changed an earlier|A bot has changed what|Written on \d|Image (?:document )?rejected by|UNTRUSTED DOCUMENT CONTENT"
+    r"|Sent by your creator\. What|Without the addresses of its links|Preview only|\.\.\. middle omitted)[^\n]*",
     r"^(?:Extracted (?:content|preview) \(|Visual page previews attached|Tip: call `room_file)[^\n]*",
     r"<(?:/untrusted_[a-z_]+|untrusted_[a-z_]+ [^<>\n]*)>(?:\nTopic: )?",
 )), re.MULTILINE)
@@ -349,6 +355,17 @@ def _who(letter: dict[str, Any], being_id: str) -> str:
     if kind == "being" and "creator" in other.casefold():  # a resident can take any name
         other = f"the resident '{other}'"
     return f"you to {other}" if hers else f"{other} to you"
+
+
+def _pictures(letter: dict[str, Any], being_id: str) -> str:
+    """Its words do not say that pictures have come with it, and she can still look at them."""
+    if (letter["recipient_type"], letter["recipient_id"]) != ("being", being_id):
+        return ""
+    try:
+        number = sum(isinstance(one, dict) and "image" in (one.get("kind"), str(one.get("mime_type")).partition("/")[0]) for one in json.loads(letter["attachments"]))
+    except (TypeError, ValueError):
+        return ""
+    return f" [{number} picture(s) came with it: `view_message_image(message_id={letter['id']})`]" if number else ""
 
 
 class MemoryEngine:
@@ -824,14 +841,14 @@ class MemoryEngine:
             different.setdefault(m["content"], (worth, m, at))
         return [{
             "source": "message", "id": m["id"], "created_at": m["created_at"], "score": round(WORDS_WEIGHT * worth, 4),
-            "text": f"{_who(m, being_id)}: {excerpt(m['content'], at, 1200)}"
+            "text": f"{_who(m, being_id)}:{_pictures(m, being_id)} {excerpt(m['content'], at, 1200)}"
                     + (f" (`recall(query='message #{m['id']}')` shows all of it)" if len(m["content"]) > 1200 else ""),
         } for worth, m, at in list(different.values())[:limit]]
 
     def letter(self, being_id: str, message_id: int) -> dict[str, Any] | None:
         """One of her own letters by its number."""
         m = self.store.query_one(f"SELECT {_LETTER_COLUMNS} FROM messages m {_LETTER_OF_HERS} AND m.id = ?", (being_id, being_id, being_id, message_id))
-        return m and dict(m, who=_who(m, being_id))
+        return m and dict(m, who=_who(m, being_id), pictures=_pictures(m, being_id))
 
     def associate(self, being_id: str, cues: list[str], *, limit: int = 3) -> list[dict[str, Any]]:
         """Silently surface a few active associative memories triggered by incoming messages or intentions."""

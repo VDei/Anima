@@ -1,5 +1,7 @@
 // Run with Node and Playwright installed: node --test tests/resident_ui.test.js
 const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
 
@@ -169,9 +171,10 @@ async function checkUI(page, base) {
   for (const part of ["http://127.0.0.1:9/mcp", "allow_private=true", "Env keys: NOTES_KEY", "X-Key<-$NOTES_KEY"]) {
     check((await banner.textContent()).includes(part), "approval hides " + part);
   }
-  approvals = [{ id: 48, being_id: "nora", action_type: "register_mcp", summary: "Notes", payload: { name: "notes", transport: "stdio", command: "sh", args: ["a"] } }];
+  approvals = [{ id: 48, being_id: "nora", action_type: "register_mcp", summary: "Notes", payload: { name: "notes", transport: "stdio", command: "sh", args: ["a"], holds_home: true } }];
   await refreshBanner();
   check((await banner.textContent()).includes("The files that it starts can be changed later"), "an approval seems to cover more than the command");
+  check((await banner.textContent()).includes("Target: sh a\nThis folder holds the home itself."), "he is not told that a folder holds the home");
   for (const [id, action] of [["44", "reject"], ["49", "approve"]]) {
     approvals = [{ ...mail, id }];
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
@@ -1275,3 +1278,338 @@ async function withPage(options, use, base = "http://127.0.0.1:8000") {
 
 test("late responses and dismissed approvals cannot cross resident views", () => withPage({}, checkUI));
 test("the page stays usable while the home goes on", () => withPage({ timezoneId: "Europe/Kyiv" }, checkLivePage, "http://home.tail1234.ts.net"));
+
+/* A small home for one of the promises below: what it answers, and what a press on the page changes in it (home.pressed). */
+async function smallHome(page, base, { state, life, others = {} } = {}) {
+  const mica = { id: "primary", name: "Mica", model: "openai:0", status: "sleeping" };
+  const home = {
+    posts: [],
+    pressed: () => {},
+    state: { beings: [mica], pending_approvals: [], ...state },
+    life: { being: mica, messages: [], ...life },
+    activity: { being_id: "primary" },
+    // The page shows the data of now. The model is only a mark in the header.
+    async news() {
+      mica.model = `openai:${Number(mica.model.split(":")[1]) + 1}`;
+      await page.evaluate(() => window.news());
+      await page.waitForFunction((model) => document.getElementById("active-model-label").textContent === model, mica.model);
+    },
+  };
+  await page.route(base + "/api/**", async (route) => {
+    const url = route.request().url().slice(base.length);
+    if (route.request().method() === "POST") {
+      home.posts.push(url);
+      await home.pressed(url);
+      return route.fulfill({ json: { ok: true } });
+    }
+    const known = { "/api/state": home.state, "/api/beings/primary": home.life, "/api/activity?being=primary": home.activity, ...others };
+    const answer = known[url] || {};
+    await route.fulfill({ json: typeof answer === "function" ? answer() : answer });
+  });
+  await page.addInitScript(() => {
+    window.EventSource = class extends EventTarget {
+      static OPEN = 1;
+      readyState = 1;
+      constructor() { super(); window.news = () => this.dispatchEvent(new MessageEvent("life_signal", { data: "{}" })); }
+    };
+  });
+  await page.goto(base + "/");
+  await page.waitForFunction(() => document.getElementById("being-name").textContent === "Mica" && !document.getElementById("chat-input").disabled);
+  return home;
+}
+
+// Once this has arrived, a press before it has, too.
+const settled = (page) => page.evaluate(() => fetch("/api/state").then(() => {}));
+const under = (page, [x, y]) => page.evaluate(([left, top]) => {
+  const button = document.elementFromPoint(left, top)?.closest("button");
+  return button && (button.id || button.getAttribute("aria-label"));
+}, [x, y]);
+const middle = async (node) => { const { x, y, width, height } = await node.boundingBox(); return [x + width / 2, y + height / 2]; };
+
+// He tapped twice on "Approve", and had also approved the next request, which he had not read. In the same way the computer went to somebody else,
+// a second server was removed, and a letter was sent that was not finished. With a finger both taps can count as a first click.
+test("a second tap does not decide what has just come under the finger", () => withPage({ viewport: { width: 375, height: 553 } }, async (page, base) => {
+  const home = await smallHome(page, base);
+  const request = (id) => ({ id, being_id: "primary", action_type: "external_action", summary: `Request ${id}`, payload: {} });
+  const computer = (being_id) => ({ mode: "ask", active: true, grants: { nora: "2100-01-01T00:00:00+00:00" }, pending: { being_id, reason: "Draw a plan", minutes: 10 } });
+  const server = (id) => ({ id, name: `server ${id}`, transport: "stdio", command: "x" });
+  const quiet = { pending_approvals: [], computer_use: {}, mcp_servers: [] };
+  for (const [button, next, first, then] of [
+    ["#btn-app-approve", "btn-app-approve", { pending_approvals: [request(2), request(1)] }, { pending_approvals: [request(1)] }],
+    ["#btn-cu-allow", "btn-cu-allow", { computer_use: computer("nora") }, { computer_use: computer("primary") }],
+    ["#settings-mcp-list .danger", "Remove: server 2", { mcp_servers: [server(1), server(2)] }, { mcp_servers: [server(2)] }],
+  ]) {
+    Object.assign(home, { posts: [], pressed: () => Object.assign(home.state, quiet, then) });
+    Object.assign(home.state, quiet, first);
+    await home.news();
+    if (button.includes("mcp")) await page.evaluate(() => document.getElementById("btn-open-integrations").click());
+    const pressed = await page.waitForSelector(button);
+    const place = await middle(pressed);
+    await page.mouse.click(...place);
+    await page.waitForFunction((node) => !node.isConnected, pressed);
+    assert.equal(await under(page, place), next);
+    await page.mouse.click(...place);
+    await settled(page);
+    assert.equal(home.posts.length, 1, `the second tap on ${button} counts: ${home.posts}`);
+  }
+  await page.keyboard.press("Escape");
+
+  // A mail is on its way for some seconds, and meanwhile the next request is shown already.
+  let sent;
+  Object.assign(home, { posts: [], pressed: () => new Promise((done) => { sent = done; }) });
+  Object.assign(home.state, quiet, { pending_approvals: [request(2), request(1)] });
+  await home.news();
+  const approve = await middle(await page.waitForSelector("#btn-app-approve[data-id='2']"));
+  await page.mouse.click(...approve);
+  await page.waitForTimeout(1100);
+  home.state.pending_approvals = [request(1)];
+  await home.news();
+  await page.mouse.click(...approve);
+  await settled(page);
+  assert.deepEqual(home.posts, ["/api/approvals/2/approve"], "a request is approved that he has not read");
+  // After a second it counts.
+  home.pressed = () => Object.assign(home.state, quiet);
+  await page.waitForTimeout(1000);
+  await page.mouse.click(...approve);
+  await page.waitForFunction(() => document.getElementById("approval-banner").hidden);
+  assert.deepEqual(home.posts, ["/api/approvals/2/approve", "/api/approvals/1/approve"]);
+  sent();
+
+  // "Send" lies below "Save", and the cross of the next photo where that of the first one was.
+  home.posts = [];
+  await page.fill("#chat-input", "A letter that is not fini");
+  await page.evaluate(() => document.getElementById("btn-settings").click());
+  const save = await middle(await page.waitForSelector("#settings-form button[type=submit]"));
+  await page.mouse.click(...save);
+  await page.waitForFunction(() => !document.getElementById("settings-dialog").open);
+  assert.equal(await under(page, save), "btn-send");
+  await page.mouse.click(...save);
+  await settled(page);
+  assert.deepEqual(home.posts, ["/api/settings"], "a letter is sent that is not finished");
+  for (const [n, name] of [[1, "cat.png"], [2, "dog.png"]]) {
+    await page.setInputFiles("#chat-image-input", { name, mimeType: "image/png", buffer: Buffer.from("pixels") });
+    await page.waitForFunction((all) => document.querySelectorAll(".attach-chip").length === all && !document.getElementById("btn-send").disabled, n);
+  }
+  const cross = await middle(await page.waitForSelector(".attach-chip button"));
+  for (const left of ["Remove: cat.png", "Remove: dog.png"]) {
+    assert.equal(await under(page, cross), left);
+    await page.mouse.click(...cross);
+  }
+  assert.deepEqual(await page.locator(".attach-chip").allTextContents(), ["\u{1f5bc}\ufe0f dog.png×"], "both photos are gone");
+
+  // A button farther away counts at once, and so does the keyboard. In Safari a press with Enter has a place, too.
+  await page.setViewportSize({ width: 1000, height: 553 });
+  home.posts = [];
+  home.pressed = () => { home.state.pending_approvals.shift(); };
+  home.state.pending_approvals = [request(6), request(5), request(4), request(3)];
+  await home.news();
+  const enter = () => page.$eval("#btn-app-reject", (button) => {
+    const { x, y, width, height } = button.getBoundingClientRect();
+    button.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0, clientX: x + width / 2, clientY: y + height / 2 }));
+  });
+  for (const [id, press] of [[6, () => page.click("#btn-app-approve")], [5, () => page.click("#btn-app-reject")], [4, enter], [3, () => page.press("#btn-app-reject", "Enter")]]) {
+    await page.waitForSelector(`#btn-app-reject[data-id="${id}"]`);
+    await press();
+  }
+  await page.waitForFunction(() => document.getElementById("approval-banner").hidden);
+  assert.deepEqual(home.posts.map((url) => url.slice(15)), ["6/approve", "5/reject", "4/reject", "3/reject"]);
+}));
+
+// Away from home, over a slow line, the photos of the conversation took all connections of his browser. "Send" and "Revoke" waited behind them for most of a minute.
+test("a press does not wait for the photos of the conversation", async () => {
+  const photos = [];  // those that the browser asks for. They come when the test says so
+  let revoked;
+  const pressed = new Promise((done) => { revoked = () => done("at once"); });
+  const being = (id, name) => ({ id, name, model: "openai:x", status: "sleeping" });
+  const people = [being("primary", "Mica"), being("nora", "Nora")];
+  const letters = (who, count) => Array.from({ length: count }, (_, n) => ({ id: n + 1, sender_type: "creator", content: "Look!", attachments: [{ kind: "image", filename: `${who}${n}.png` }] }));
+  const server = http.createServer((request, answer) => {
+    const send = (data) => answer.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(data));
+    if (request.url.startsWith("/api/media/")) return photos.push([request.url.slice(11), () => answer.writeHead(404).end()]);
+    if (request.url === "/api/events") return answer.writeHead(200, { "Content-Type": "text/event-stream" }).write(": connected\n\n");
+    if (request.url === "/api/computer/revoke") revoked();
+    if (request.url === "/api/beings/primary") return send({ being: people[0], messages: letters("mica", 8) });
+    if (request.url === "/api/beings/nora") return send({ being: people[1], messages: letters("nora", 1) });
+    send({ beings: people, being_id: request.url.split("=")[1], pending_approvals: [],
+      computer_use: { mode: "ask", active: true, grants: { nora: "2100-01-01T00:00:00+00:00" } } });
+  });
+  await new Promise((done) => { server.listen(0, "127.0.0.1", done); });
+  try {
+    await withPage({}, async (page, base) => {
+      const asked = async (count) => {
+        for (let n = 0; photos.length < count && n < 300; n++) await page.waitForTimeout(10);
+        await page.waitForTimeout(100);  // no more than these
+        return photos.map(([name]) => name).join();
+      };
+      await page.route(base + "/api/**", (route) => route.continue());
+      await page.goto(base + "/");
+      const first = await asked(2);
+      await page.click("#btn-cu-revoke");
+      assert.equal(await Promise.race([pressed, page.waitForTimeout(3000)]), "at once", "the resident goes on using his computer");
+      assert.equal(first, "mica7.png,mica6.png", "not the two newest photos");
+      assert.equal(await page.$$eval(".msg-img", (all) => all.filter((img) => !img.src && img.offsetWidth).length), 0, "photos that wait for their turn look broken");
+      // Photos of somebody else do not hold up those that he sees now.
+      await page.click('.being-item:has-text("Nora")');
+      await page.waitForFunction(() => document.getElementById("being-name").textContent === "Nora");
+      for (const [, come] of photos.splice(0)) come();
+      assert.equal(await asked(1), "nora0.png", "photos are loaded that nobody sees");
+    }, `http://127.0.0.1:${server.address().port}`);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+// He was reading a long mail that waited for him, or her report, and with every event in the home the text jumped back to its first line.
+test("a long text stays where he reads it", () => withPage({}, async (page, base) => {
+  const long = "A line of a long text.\n".repeat(100);
+  const steps = [{ role: "assistant", thinking: long, tool_calls: [] }, { role: "assistant", text: long, tool_calls: [] }];
+  const home = await smallHome(page, base, { others: {
+    "/api/beings/primary/room?path=report.md": () => ({ content: long }),
+    "/api/beings/primary/wakings/1": () => ({ steps }),
+  } });
+  home.activity.pending_approvals = [{ id: 1, being_id: "primary", action_type: "send_email", summary: "Mail", payload: { body: long } }];
+  home.life.episodes = [{ id: 1, status: "running", trigger: "creator", model: "", steps: 2 }];
+  home.life.room_files = [{ path: "report.md", size: 2000 }];
+  await home.news();
+  for (const [tab, open, at, event] of [
+    ["activity", "", 0, () => { home.activity.life_signals = [{ severity: "info", category: "weather", title: "Rain" }]; }],
+    ["journal", "summary", 1, () => { home.life.episodes = [{ id: 2, status: "running", trigger: "manual", model: "" }, ...home.life.episodes]; }],
+    ["journal", "", 1, () => { home.life.episodes[1].steps = steps.push({ role: "tool", tool_name: "recall", content: "Tea" }); }],
+    ["room", "button", 0, () => { home.life.room_files = [{ path: "new.md", size: 1 }, ...home.life.room_files]; }],
+  ]) {
+    await page.click(`[data-tab="${tab}"]`);
+    if (open) await page.click(`#panel-${tab} ${open}`);
+    const boxes = page.locator(`#panel-${tab} .code-view`);
+    await boxes.nth(at).evaluate((box) => { box.scrollTop = 700; });
+    const answered = open || at ? page.waitForResponse((answer) => /room|wakings/.test(answer.url())) : null;  // what he has opened is fetched anew
+    event();
+    await home.news();
+    await answered;
+    await settled(page);
+    assert.equal(await boxes.nth(at).evaluate((box) => box.scrollTop), 700, `the text jumps in ${tab}`);
+    if (at) assert.equal(await boxes.nth(0).evaluate((box) => box.scrollTop), 0, "another text goes along");
+  }
+}));
+
+// He chose the dark theme, and it was gone again as soon as he looked at another tab in which the page was open, too.
+test("another tab follows the theme that he has chosen, and does not undo it", () => withPage({}, async (page, base) => {
+  const home = await smallHome(page, base);
+  const theme = () => page.evaluate(() => [document.documentElement.dataset.theme, localStorage.getItem("anima_ui_theme")].join());
+  for (const chosen of ["dark", "light"]) {
+    await page.evaluate((name) => localStorage.setItem("anima_ui_theme", name), chosen);  // in the other tab
+    await home.news();
+    assert.equal(await theme(), `${chosen},${chosen}`);
+  }
+  await page.click("#btn-theme");
+  assert.equal(await theme(), ",auto");  // the one after "light"
+}));
+
+// On a phone held sideways, "Send" lay below the edge as long as a request waited, and nothing scrolled. Without a request nothing has to.
+test("on a phone held sideways everything can be reached", () => withPage({}, async (page, base) => {
+  const home = await smallHome(page, base);
+  const waiting = [{ id: 1, being_id: "primary", action_type: "send_email", summary: "Mail", payload: { body: "The heating is cold. ".repeat(30) } }];
+  // How far the page scrolls, whether its tabs are whole, and whether "Send" can be pressed at the end
+  const look = () => page.evaluate(() => {
+    const send = document.getElementById("btn-send"), scrolls = [];
+    for (let box = send.parentElement; box; box = box.parentElement) {
+      if (getComputedStyle(box).overflowY === "auto") {
+        scrolls.push(box.scrollHeight - box.clientHeight);
+        box.scrollTop = box.scrollHeight;
+      }
+    }
+    const { left, top, width, height } = send.getBoundingClientRect(), tab = document.querySelector(".tab");
+    return { scrolls: Math.max(0, ...scrolls), tabs: tab.parentElement.parentElement.clientHeight > tab.offsetHeight,
+      send: [0.1, 0.9].every((part) => send.contains(document.elementFromPoint(left + width / 2, top + height * part))) };
+  });
+  const photo = async (n) => {
+    await page.setInputFiles("#chat-image-input", { name: `IMG_20261226_18300${n}.png`, mimeType: "image/png", buffer: Buffer.from("pixels") });
+    await page.waitForFunction((count) => document.querySelectorAll(".attach-chip").length === count, n);
+  };
+  for (const photos of [0, 1, 4]) {
+    for (let n = await page.locator(".attach-chip").count(); n < photos; n++) await photo(n + 1);
+    for (const requests of [[], waiting]) {
+      home.state.pending_approvals = requests;
+      await home.news();
+      for (const [width, height, usual] of [[667, 331], [844, 340], [800, 300], [375, 667, true], [390, 664, true], [768, 954, true], [1000, 600, true], [1280, 630, true]]) {
+        await page.setViewportSize({ width, height });
+        const { scrolls, tabs, send } = await look();
+        const where = `${width}x${height}, ${photos} photos, ${requests.length} requests`;
+        assert.ok(tabs, `the tabs are cut at ${where}`);
+        assert.ok(send, `"Send" cannot be reached at ${where}`);
+        assert.ok(!usual || !scrolls, `the page scrolls at ${where}`);
+      }
+    }
+  }
+}));
+
+// With the keyboard alone, in a window that takes half of the screen, his first nine stops lay in the closed side bar, where he saw nothing.
+test("the keyboard goes into the side bar only while it is open", () => withPage({ viewport: { width: 800, height: 700 } }, async (page, base) => {
+  const nora = { id: "nora", name: "Nora", model: "openai:nora", status: "sleeping" };
+  const home = await smallHome(page, base, { others: { "/api/beings/nora": { being: nora, messages: [] }, "/api/activity?being=nora": { being_id: "nora" } } });
+  home.state.beings.push(nora);
+  await home.news();
+  const focus = () => page.evaluate(() => document.activeElement.id || document.activeElement.className || document.activeElement.tagName);
+  await page.keyboard.press("Tab");
+  assert.equal(await focus(), "btn-toggle-sidebar");
+  for (const [button, key, then] of [["#btn-wake", "Escape"], [".being-item:not(.active)", "Enter"], ["#btn-open-integrations", "Enter", "Escape"]]) {
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Shift+Tab");
+    assert.equal(await focus(), "btn-open-integrations", "the open side bar cannot be reached");
+    await page.focus(button);
+    await page.keyboard.press(key);
+    if (then) {
+      await page.waitForSelector("#settings-dialog[open]");
+      await page.keyboard.press(then);
+    }
+    await page.waitForFunction(() => getComputedStyle(document.getElementById("sidebar")).visibility === "hidden");
+    assert.equal(await focus(), "btn-toggle-sidebar", `the focus is lost after ${key} on ${button}`);
+  }
+  assert.equal(await page.textContent("#being-name"), "Nora");
+}));
+
+// He copied the code of the first step into a file, and Python answered with an IndentationError: the indentation of the list had come along.
+test("Copy gives the code without the indentation of its list", () => withPage({}, async (page, base) => {
+  const blocks = [
+    ["1. Create the file:\n\n   ```python\n   import os\n\n   for name in os.listdir('.'):\n       print(name)\n   ```\n\n2. Run it.", "import os\n\nfor name in os.listdir('.'):\n    print(name)"],
+    ["- Write:\n\t```make\n\tall:\n\t\tgcc a.c\n\t```", "all:\n\tgcc a.c"],
+    ["Then\n1. ```python\n   if a:\n       b()\n   ```", "if a:\n    b()"],
+    ["1. Change this line:\n   ```python\n       return 1\n   ```", "    return 1"],
+    ["1. Only the fence is indented:\n   ```yaml\na:\n  b: 1\n   ```", "a:\n  b: 1"],
+    ["```\n  as\n it is\n```", "  as\n it is"],
+  ];
+  await smallHome(page, base, { life: { messages: blocks.map(([content], n) => ({ id: n + 1, sender_type: "being", content })) } });
+  await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { value: { writeText: async (text) => { window.copied = text; } } }));
+  for (const [n, [, code]] of blocks.entries()) {
+    await page.locator(".md-code-head button").nth(n).click();
+    assert.equal(await page.evaluate(() => window.copied), code);
+  }
+}));
+
+// A plan read "1. Flights 1. Book until Friday 2. Pay by card 2. Hotel": all points stood at the same edge.
+test("sub-points stand to the right of their point", () => withPage({}, async (page, base) => {
+  const plans = {
+    "1. Flights\n   1. Book until Friday\n   2. Pay by card\n2. Hotel\n\n   - quiet\n\n   - cheap\n3. Papers": "0,1,1,0,1,1,0",
+    "- Clothes\n  - for rain\n    - boots\n  - for the evening\n- Camera": "0,1,2,1,0",
+    "- Tabs\n\t- one\n\t\t- two\n    - blanks\n- End": "0,1,2,1,0",
+    "1. Hotel\n   Ask for:\n   - a quiet room\n   ```\n   code\n   ```\n   - breakfast\n2. Papers": "0,1,1,0",
+    "- One list\n  - sub-point\n\nAnother one:\n\n * apples\n * pears": "0,1,0,0",
+    [Array.from({ length: 30 }, (_, n) => "  ".repeat(n) + "- deep").join("\n")]: [0, 1, 2, 3, 4, ...Array(25).fill(5)].join(),
+  };
+  await smallHome(page, base, { life: { messages: Object.keys(plans).map((content, n) => ({ id: n + 1, sender_type: "being", content })) } });
+  const levels = await page.$$eval(".md-body", (all) => all.map((body) => {
+    const edges = [...body.querySelectorAll("li")].map((point) => point.getBoundingClientRect().left);
+    return edges.map((edge) => Math.round((edge - edges[0]) / 22.5)).join();
+  }));
+  assert.deepEqual(levels, Object.values(plans));
+}));
+
+// A screen reader said no more than "dialog" when he opened the settings or the choice of the model.
+test("the dialogs have a name", () => withPage({}, async (page, base) => {
+  await smallHome(page, base);
+  for (const [button, name] of [["#btn-settings", "Home Settings & Connections"], ["#open-model-modal", "Switch Language Model"]]) {
+    await page.click(button);
+    await page.getByRole("dialog", { name, exact: true }).waitFor({ timeout: 3000 });
+    await page.keyboard.press("Escape");
+  }
+}));

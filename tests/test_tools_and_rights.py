@@ -36,7 +36,7 @@ from anima.config import Config
 from anima.core.being import BeingRoom, create_being_record
 from anima.core.world import World
 from anima.tools import browser, computer, deskdive, documents, feeds, registry, web
-from anima.tools.connectors import names_a_room
+from anima.tools.connectors import command_here, names_a_room
 from anima.tools.mcp_client import _format_mcp_result
 from anima.tools.output_buffer import OutputBuffer
 from anima.tools.registry import ToolContext, execute_tool, not_done
@@ -284,14 +284,38 @@ def test_a_page_in_an_encoding_that_does_not_exist_is_read(monkeypatch, loopback
     assert "Привіт" in web.read_webpage(loopback(Page))["text"]
 
 
+# As pages have it: each cell on a line of its own, and some of them with paragraphs inside.
+PLAN = """<table class="plan"><tr>
+  <th>Medicine</th>
+  <th>Morning</th>
+  <th>Noon</th>
+  <th>Evening</th></tr>
+<tr><td>Aspirin</td>
+  <td>1</td>
+  <td></td>
+  <td>&nbsp;</td></tr>
+<tr><td>Ramipril</td>
+  <td><br></td>
+  <td><p>&nbsp;</p></td>
+  <td><p>1</p></td></tr>
+<tr><td>Potassium</td>
+  <td>1<br>after the meal</td>
+  <td></td>
+  <td>1</td></tr></table>"""
+
+
 @pytest.mark.parametrize("page, text", [
     ("<table><tr><th>Kind</th><th>Price</th></tr><tr><td>Adults</td><td>2</td><td>15.00</td></tr></table>", "Kind Price\n\nAdults 2 15.00"),
+    (PLAN, "Medicine | Morning | Noon | Evening\n\nAspirin | 1\n\nRamipril | | | 1\n\nPotassium | 1 after the meal | | 1"),
+    ("<table><tr><td>Menu</td><td></td><td><table><tr><td>a</td><td></td><td>c</td></tr></table></td></tr></table>", "Menu\n\na | | c"),  # one around another is a layout
+    ("<table><tr><td colspan='3'>Total</td><td>5</td></tr><tr><td></td><td>x</td><td>y</td><td>z</td></tr></table>", "Total | | | 5\n\n| x | y | z"),
     ("<dl><dt>Monday</dt><dd>9</dd><dt>Tuesday</dt><dd>10</dd></dl>", "Monday 9 Tuesday 10"),
     ("<select><option>1</option><option>2</option></select>5 left", "1 2 5 left"),
     ("<p>First.</p><p>Machines for R&D", "First.\n\nMachines for R&D"),  # the parser waits for the rest of such a word
     ("Next bus: 14:05\nMore: https://example.org/t?stop=5&line=7", "Next bus: 14:05\nMore: https://example.org/t?stop=5&line=7"),
 ])
 def test_the_cells_of_a_page_are_read_apart_and_its_last_words_are_not_lost(monkeypatch, loopback, page, text):
+    """Without a sign for an empty cell, `When do I take Ramipril?` could not be answered: the 1 under Evening stood right behind the name."""
     class Page(BaseHTTPRequestHandler):
         def log_message(self, *args): pass
 
@@ -305,6 +329,33 @@ def test_the_cells_of_a_page_are_read_apart_and_its_last_words_are_not_lost(monk
     monkeypatch.setattr(web, "_is_public_ip", lambda ip: True)
     monkeypatch.setattr(web, "_is_public_url", lambda *args, **kw: (True, ""))
     assert web.read_webpage(loopback(Page))["text"] == text
+
+
+@pytest.mark.parametrize("body, tavily, missing", [
+    ("<script src=/app.js></script><noscript>You need to enable JavaScript to run this app.</noscript><div id=root></div>", "", True),
+    ("<header>Menu</header><div class=skeleton></div><script type='application/json'>{\"prices\": [12]}</script>", "", True),
+    ("<div id=root></div><script src=/app.js></script>", "Open daily from 9 to 21, closed on 31 December.", False), ("<p>Closed today.</p>", "", False),
+    ("<script src=/count.js></script><p>Open daily from 9 to 21, closed on 31 December, and on 24 December only until noon.</p>", "", False),
+], ids=["an app", "a frame around nothing", "read by Tavily", "a short page", "a page with a script"])
+def test_a_page_that_its_scripts_fill_does_not_pass_for_an_empty_one(home, monkeypatch, loopback, body, tavily, missing):
+    """`When is the pool open on Friday?` She got the title and nothing below it, and told him that the page names no hours."""
+    class Site(BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+
+        def do_GET(self):
+            page = f"<html><head><title>Pool Sunny Bay</title></head><body>{body}</body></html>".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+
+    monkeypatch.setattr(web, "_is_public_ip", lambda ip: True)
+    monkeypatch.setattr(web, "_is_public_url", lambda *args, **kw: (True, ""))
+    monkeypatch.setattr(web, "_extract_tavily", lambda url, *args, **kw: tavily and {"url": url, "title": "", "text": tavily})
+    monkeypatch.setattr(home.config, "get_tavily_api_key", lambda: "tvly-key")
+    said = tools_of(home)("read_page", url=loopback(Site))
+    assert "Pool Sunny Bay" in said and tavily in said and ("[This page shows hardly any text without its scripts" in said) == missing
 
 
 HOURS = "<html><title>Shop</title><body><p>Open from 9 to 17, and on Saturday from 10 to 14. The entrance is in the yard, behind the green door.</p></body></html>"
@@ -399,7 +450,8 @@ def looked_at():
           getBoundingClientRect: () => ({ width: 50, height: 10, top, bottom: top + 10 }) }));
         const window = { innerHeight: 800, getComputedStyle: () => ({ visibility: "visible", display: "block", opacity: "1" }) }, location = { href: "https://example.org/" };
         const document = { title: "Page", body: { innerText: text }, getElementsByName: (name) => made.filter((el) => el.attributes.name === name),
-          querySelectorAll: (which) => made.filter(which.startsWith("[") ? (el) => which.slice(1, -1) in el.attributes : (el) => el.tagName === "a" ? el.href : el.tagName === "button") };
+          querySelectorAll: (which) => made.filter(which.startsWith("[") ? (el) => which.slice(1, -1) in el.attributes : which === "table" ? (el) => el.tagName === which
+                                                   : (el) => el.tagName === "a" ? el.href : el.tagName === "button") };
         console.log(JSON.stringify({ ...(SCRIPT)(), targets: made.map(({ attributes }) => attributes.target ?? attributes.formtarget ?? null) }));
         """.replace("SCRIPT", browser._DOM_INSPECT_JS)
         done = subprocess.run(["node", "-e", page], input=json.dumps({"elements": elements, "text": text}), capture_output=True, text=True, timeout=30)
@@ -407,6 +459,13 @@ def looked_at():
         return json.loads(done.stdout)
 
     return look
+
+
+def test_an_empty_cell_of_a_table_in_the_browser_keeps_its_place(looked_at):
+    """The tabs that Chromium puts between cells became one blank, so that `Ramipril 1` could be for the morning. In a listing they are only indents."""
+    plan, listing = "Medicine\tMorning\tNoon\tEvening\nAspirin\t1\t\t\nRamipril\t\t\t1", "all:\n\tgcc -o x x.c"
+    seen = looked_at([{"tag": "table", "label": plan}], text=f"My plan\n\n{plan}\n\n\n{listing}")
+    assert seen["text"] == "My plan\n\nMedicine | Morning | Noon | Evening\nAspirin | 1 | | \nRamipril | | | 1\n\nall:\n gcc -o x x.c"
 
 
 def test_a_link_that_asks_for_a_new_window_opens_in_this_one(looked_at):
@@ -607,6 +666,17 @@ def test_an_answer_of_the_python_sdk_is_shown_once(blocks, value):
     assert '"result": []' in _format_mcp_result({"content": [], "structuredContent": {"result": []}})
 
 
+@pytest.mark.parametrize("block, said", [
+    ({"type": "image", "data": "iVBORw0KGgo" * 99, "mimeType": "image/png"}, "[Image block: image/png] (It is not shown to you.)"),
+    ({"type": "audio", "data": "UklGRiQAAAB" * 99, "mimeType": "audio/wav"}, "[Audio block: audio/wav] (It is not shown to you.)"),
+    ({"type": "resource", "resource": {"uri": "file:///report.pdf", "blob": "JVBERi0xLjQ" * 99}}, "[Resource file:///report.pdf] (It is not shown to you.)"),
+    ({"type": "resource", "resource": {"uri": "file:///list.txt", "text": "Milk"}}, "[Resource file:///list.txt]\nMilk"),
+])
+def test_she_is_told_what_of_an_answer_does_not_reach_her(block, said):
+    """She asked a server for a picture of a page, read "[Image block: image/png]" and told him what is on it. A sound filled her prompt with its data."""
+    assert _format_mcp_result({"content": [block]}) == said
+
+
 class Moved(BaseHTTPRequestHandler):
     """/old/... leads to /new/... with the status in its name, /inside to an address of this computer that is not public."""
     seen: list[str] = []
@@ -789,6 +859,61 @@ def test_a_script_of_her_room_is_found_with_and_without_the_name_of_the_folder(h
         assert home.approvals.get(n)["payload"]["args"] == [str(home.config.rooms_dir.resolve() / "primary" / "notes_mcp.py")]
 
 
+@pytest.mark.parametrize("asked, words", [
+    ({"command": "python3 notes_mcp.py --name 'My list'"}, ["python3", "{room}/notes_mcp.py", "--name", "My list"]),
+    ({"command": "python3 room/notes_mcp.py -v", "args": []}, ["python3", "{room}/notes_mcp.py", "-v"]),
+    ({"command": "python3", "args": "notes_mcp.py --name 'My list'"}, ["python3", "{room}/notes_mcp.py", "--name", "My list"]),
+    ({"command": "python3", "args": "notes_mcp.py, --name, My list"}, ["python3", "{room}/notes_mcp.py", "--name", "My list"]),
+    ({"command": "~/My Tools/server"}, ["~/My Tools/server"]), ({"command": "'~/My Tools/server'"}, ["~/My Tools/server"]),
+    ({"command": "'~/My Tools/server' -v"}, ["~/My Tools/server", "-v"]), ({"command": "server", "args": "~/My Tools"}, ["server", "~/My Tools"]),
+    ({"command": "my notes.py"}, ["{room}/my notes.py"]),
+])
+def test_a_line_as_in_a_terminal_is_asked_for_as_it_will_run(home, tmp_path, monkeypatch, asked, words):
+    """He approved "uvx mcp-server-fetch". The home looked for a program with this whole name, and told him to install its service once more."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "My Tools").mkdir()
+    (tmp_path / "My Tools" / "server").write_text("#!/bin/sh")
+    home.config.server_mode = True
+    use = tools_of(home)
+    for name in ("notes_mcp.py", "my notes.py"):
+        use("room_file", action="write", path=name, content="print(1)")
+    assert "approval #1" in use("mcp", action="propose", name="notes", **asked)
+    spec, words = home.approvals.get(1)["payload"], [word.replace("{room}", str(home.config.rooms_dir.resolve() / "primary")) for word in words]
+    shown = " ".join(json.dumps(word) if " " in word else word for word in words)
+    assert [spec["command"], *spec["args"]] == words and f"Target: {shown}\n" in home.approvals.format_payload_preview(home.approvals.get(1))
+    shutil.rmtree(tmp_path / "My Tools")  # what he has read is not taken apart once more when it is entered
+    entered = home.mcp.add_server(**spec)
+    assert [entered["command"], *entered["args"]] == words
+
+
+def test_a_file_in_his_own_folder_is_found_as_in_the_terminal(home, tmp_path, monkeypatch):
+    """`cat ~/work.ics` had worked in his terminal. As calendar command it "ended with the exit code 1"."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "work.ics").write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:x\nSUMMARY:Team\nDTSTART:20260317T120000Z\nEND:VEVENT\nEND:VCALENDAR")
+    home.config.calendar_cli_cmd = "cat ~/work.ics"
+    assert [one["title"] for one in home.connectors.fetch_calendar_events(now_utc=datetime(2026, 3, 17, 9, tzinfo=timezone.utc))] == ["Team"]
+    assert command_here(home.config, ["sh", "~/a.sh", "--db=~/b", "a~"])[0] == ["sh", str(tmp_path / "a.sh"), "--db=~/b", "a~"]
+    assert command_here(home.config, ["/usr/bin/ssh", "nas", "~/a.sh"])[0] == ["/usr/bin/ssh", "nas", "~/a.sh"]  # the folder on the other computer
+
+
+@pytest.mark.parametrize("line, sign", [
+    ("cat work.ics | grep -v Private", "|"), ("cat work.ics >> /tmp/a.ics", ">>"), ("cat work.ics && cat home.ics", "&&"), ("python3 cal.py | head", "|"),
+    ("cat work.ics; cat home.ics", ";"), ("python3 cal.py 2>/dev/null", "2>"), ("find /srv/cal -name '*.ics' -exec cat {} \\;", ""),
+    ("python3 cal.py --between '|' --title \"a | b\"", ""), ("curl -s https://cloud.example.org/work?export&accept=ics", ""),
+])
+def test_a_line_that_only_a_shell_understands_is_not_asked_for(home, line, sign):
+    """He approved a calendar command with `| grep -v Private`, as it works in his terminal. It "ended with the exit code 1", and the one from before was gone."""
+    home.config.server_mode = True
+    use = tools_of(home)
+    use("room_file", action="write", path="cal.py", content="print(1)")
+    said = [use("connectors", action="propose_source", kind="calendar_cli_cmd", value=line)]
+    if f" {sign} " in line:  # for a server the words are clear
+        said += [use("mcp", action="propose", name="cal", command=line), use("mcp", action="propose", name="cal", command="sh", args=line.split())]
+    for one in said:
+        assert (f"starts commands without a shell, and only a shell understands '{sign}'. A script can hold such a line." in one) == bool(sign)
+    assert len(home.approvals.list(status="pending")) == (0 if sign else 1)
+
+
 @pytest.mark.parametrize("line", [
     "cd ~/anima && python3 rooms/primary/a.py", "cd '{home}';cd rooms;cd primary;./a", "cd && cd anima && . rooms/primary/a", "H={home}; sh \"$H/rooms/primary/a\"",
     "cd ~/anima; sh \"$(pwd)/rooms/primary/a\"", "sh {home}/./own/..//rooms/primary/a", "cd ~/link && sh rooms/primary/a", "cd ~/papers && sh hers/a",
@@ -820,6 +945,32 @@ def test_he_is_told_that_a_command_can_start_changed_files(home):
     assert note in show({"action_type": "register_mcp", "payload": command}) and note not in show({"action_type": "register_mcp", "payload": page})
     for kind, told in (("calendar_cli_cmd", True), ("calendar_ics_url", False)):
         assert (note in show({"action_type": "add_connector", "payload": {"kind": kind, "value": "x"}})) == told
+
+
+@pytest.mark.parametrize("command, told", [
+    ("npx -y server-filesystem {user}", True), ("npx -y server-filesystem ~", True), ("server --root={home}/", True), ("npx -y server-filesystem .", True),
+    ("docker run -i --mount type=bind,src={user},dst=/data mcp/filesystem /data", True), ("docker run -v /:/host x", True), ("server {program}/anima", True),
+    ("npx -y server-filesystem {user}/Photos {home}/backups", False), ("uvx mcp-server-fetch --user anima", False),
+])
+def test_he_is_told_that_a_folder_holds_the_home(home, tmp_path, monkeypatch, capsys, command, told):
+    """He had allowed a file server on his own folder, "to sort your photos". The home lies in it, so every resident could read the keys and give
+    herself a shell, and nothing in the request had said so."""
+    program = Path(registry.__file__).parents[2]
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "gone").mkdir()
+    monkeypatch.chdir(tmp_path / "gone")
+    (tmp_path / "gone").rmdir()  # the folder in which the home was started
+    line, use = command.format(user=tmp_path, home=home.config.home, program=program), tools_of(home)
+    use("mcp", action="propose", name="files", command=line, reason="To sort your photos")
+    use("connectors", action="propose_source", kind="calendar_cli_cmd", value=line)
+    note = "\n{0}This folder holds the home itself. Whoever can write there can change every switch.\n"
+    assert cli.main(["--home", str(home.config.home), "approvals", "list"]) == 0
+    assert [capsys.readouterr().out.count(note.format(" " * 4)), home.handle_creator_input("/approve")["reply"].count(note.format("  "))] == [2 * told] * 2
+    for number in (1, 2):
+        assert (note.format("") in home.handle_creator_input(f"/approval {number}")["reply"]) == told
+        assert bool(home.approvals.get(number)["payload"].get("holds_home")) == told  # by which the page knows it
+        home.approvals.decide(number, approve=False)
+    assert "holds the home" not in str(home.store.query("SELECT summary FROM life_signals"))  # in her notice it would only be a hint
 
 
 # ---- what is not hers to see or to do
@@ -941,6 +1092,39 @@ def test_a_query_with_quotation_marks_or_punctuation_finds_its_place(home, query
     assert {"«застава»": "Застава", "застава,": "Застава", '"cancellation fee"': "cancellation fee is", ".env": "in .env", '"5"': "50 EUR"}.get(query, "The deposit is") in first
 
 
+@pytest.mark.parametrize("query, place", [
+    ("refund/cancellation", "A cancellation is free"), ("cancellation|refund policy", "A cancellation is free"), ("refund\u2013cancellation", "A cancellation is free"),
+    ("check-in/check-out", "Check-in from 15:00"), ("price=", "Price: 900 EUR"), ("booking=4711", "Your number is RE4711B"),
+])
+def test_words_that_are_joined_by_a_stroke_are_looked_for_one_by_one(home, query, place):
+    """`No matches for 'refund/cancellation'`, she read, and told him that the rules do not mention it."""
+    rules = ["A cancellation is free until 1 May. After that there is no refund.", *["Some words."] * 400, "Check-in from 15:00.", "Price: 900 EUR", "Your number is RE4711B."]
+    OutputBuffer(home.store).maybe_offload(being_id="primary", episode_id=None, tool_name="read_page", label="rules", content="\n".join(rules))
+    assert place in tools_of(home)("inspect_output", action="search", output_id=1, query=query)
+
+
+LEASE = """Орендну плату в розмірі 18 000 грн орендар вносить до 5 числа кожного місяця.
+Заставу орендодавець повертає протягом 14 днів після здачі ключів.
+За пошкодження меблів і техніки відповідає орендар. Субаренду заборонено.
+Комунальні послуги оплачує орендар за показниками лічильників.
+The deposits are paid back. Both of the cities have the same rules."""
+
+
+@pytest.mark.parametrize("one_line", [False, True])
+@pytest.mark.parametrize("query, place", [
+    ("застава", "Заставу"), ("орендна плата", "Орендну плату"), ("комунальна послуга", "Комунальні послуги"), ("меблі техніка", "меблів і техніки"), ("субаренда", "Субаренду"),
+    ("лічильник", "лічильників"), ("deposit", "deposits"), ("city rules", "cities"),
+])
+def test_a_search_in_an_answer_knows_the_endings_of_words(home, query, place, one_line):
+    """`What does the lease say about the deposit?` She asked for `застава`, as a dictionary has it, and answered that the lease says nothing about it."""
+    filler = [f"Додаток {n}. Опис майна, що належить до приміщення." for n in range(120)]
+    lease = [*filler, *LEASE.split("\n"), *filler]
+    OutputBuffer(home.store).maybe_offload(being_id="primary", episode_id=None, tool_name="read_page", label="lease", content=(" " if one_line else "\n").join(lease))
+    use = tools_of(home)
+    assert place in use("inspect_output", action="search", output_id=1, query=query).partition("\n---\n")[0]
+    assert place in re.sub("<<|>>", "", use("inspect_output", action="search", query=query))
+
+
 @pytest.mark.parametrize("words, missing", [(8_000, ""), (50_000, "50,041 more characters")])
 def test_a_long_page_is_kept_to_its_end_or_she_hears_how_much_is_missing(home, loopback, monkeypatch, words, missing):
     """`What is the deposit?` stood in the last third of the rules. She got the beginning, searched, and read that the page does not mention it."""
@@ -1032,8 +1216,9 @@ def lying_docx(packing):
     ("a.docx", lambda: docx(b'<!DOCTYPE d [<!ENTITY a "' + b"x" * 1_000_000 + b'">]><d><p>' + b"&a;" * 90 + b"</p></d>")),
     ("a.pdf", lambda: pdf(b"begincmap beginbfrange " + b"<21><23>[" * 400_000 + b" endbfrange")),
     ("a.odt", lambda: document("a.odt", "<text:p>" + "<text:s/>" * 1_000_000 + "</text:p>")),
+    ("a.docx", lambda: docx(b"<d><tr>" + b'<tc><gridSpan w:val="9999999"/></tc>' * 200_000 + b"</tr>" + b"<tr/>" * 200_000 + b"</d>")),
 ], ids=["PDF without an end of text", "PDF with open brackets", "PDF with open hex strings", "PDF with many streams", "nested paragraphs", "empty paragraphs", "a wrong size",
-        "a wrong size in another packing", "an entity", "PDF with open lists of letters", "only blanks"])
+        "a wrong size in another packing", "an entity", "PDF with open lists of letters", "only blanks", "wide cells without end"])
 def test_a_small_file_does_not_stop_the_home_or_fill_its_memory(tmp_path, no_helpers, name, make):
     (tmp_path / name).write_bytes(make())
     if name != "a.pdf":
@@ -1111,6 +1296,91 @@ BOX = "<w:p><w:r><w:t>In a box</w:t></w:r></w:p>"
         "the author of a comment in ODT"])
 def test_what_does_not_stand_in_the_text_of_a_document_is_not_read(tmp_path, name, content, text):
     assert read_file(tmp_path, name, document(name, content))["text"] == text
+
+
+def word_row(*cells, wide=1):
+    span = f'<w:tcPr><w:gridSpan w:val="{wide}"/></w:tcPr>'
+    return "<w:tr>" + "".join("<w:tc>" + span * (wide > 1 and not n) + "".join(f"<w:p><w:r><w:t>{line}</w:t></w:r></w:p>" for line in cell.split("\n")) + "</w:tc>"
+                              for n, cell in enumerate(cells)) + "</w:tr>"
+
+
+def odt_row(*cells):
+    return "<table:table-row>" + "".join(cell if cell.startswith("<") else f"<table:table-cell><text:p>{cell}</text:p></table:table-cell>" for cell in cells) + "</table:table-row>"
+
+
+CLAUSE = "The landlord hands over the flat with all keys and without damage, as both of them have seen it on the day before."
+
+
+@pytest.mark.parametrize("name, content, text", [
+    ("a.docx", word_row("Medicine", "Morning", "Noon", "Evening") + word_row("Aspirin", "1", "", "") + word_row("Ramipril", "", "", "1"),
+     "Medicine | Morning | Noon | Evening\nAspirin | 1\nRamipril |  |  | 1"),
+    ("a.docx", word_row("Potassium", "1\nafter the meal", "", "1") + word_row("", "", "") + word_row("Total", "5", wide=3), "Potassium | 1 after the meal |  | 1\nTotal |  |  | 5"),
+    ("a.docx", word_row(f"1. {CLAUSE}\n2. {CLAUSE}", f"1. {CLAUSE}\n2. {CLAUSE}"), f"1. {CLAUSE}\n2. {CLAUSE} | 1. {CLAUSE}\n2. {CLAUSE}"),
+    ("a.docx", word_row("Please note:\nWe are closed on Friday."), "Please note:\nWe are closed on Friday."),
+    ("a.docx", word_row("Menu", "").replace("</w:tc></w:tr>", word_row("a", "", "c") + "</w:tc></w:tr>") + word_row("x", "", "y"), "Menu\na |  | c\nx |  | y"),
+    ("a.odt", odt_row("Ramipril", '<table:table-cell table:number-columns-repeated="2"/>', "1", '<table:table-cell table:number-columns-repeated="16384"/>') * 2,
+     "Ramipril |  |  | 1\nRamipril |  |  | 1"),
+    ("a.odt", odt_row('<table:table-cell table:number-columns-repeated="16384"/>', "x", '<table:table-cell table:number-columns-repeated="-1"/>', "y"), " | " * 20 + "x |  | y"),
+    ("a.html", "<p>My plan</p><table><tr><td>Ramipril</td>\n<td></td>\n<td></td>\n<td>1</td></tr></table>", "My plan\nRamipril | | | 1"),
+], ids=["a plan", "a wide cell", "two languages", "a frame", "a table in a cell", "ODT", "a sheet", "a page"])
+def test_an_empty_cell_of_a_table_in_a_file_keeps_its_place(tmp_path, name, content, text):
+    """In his plan for medicines Ramipril has a 1 under Evening. Each cell was a line of its own and the empty ones were missing, so it read as for the morning."""
+    raw = content.encode() if name == "a.html" else docx(f"<w:document><w:body>{content}</w:body></w:document>") if name == "a.docx" else document(name, content)
+    assert read_file(tmp_path, name, raw)["text"] == text.strip()
+
+
+def test_tables_inside_each_other_are_read_in_time(tmp_path):
+    """Forms can be built like that. If each row took up all that stands in the tables inside it, a file of 15 KB would hold up the home for minutes."""
+    (tmp_path / "a.docx").write_bytes(docx("<d>" + "<tr><tc/><tc>" * 3000 + f"<p><t>{'word ' * 200_000}</t></p>" + "</tc></tr>" * 3000 + "</d>"))
+    before = time.monotonic()
+    assert documents.extract_document_text(tmp_path / "a.docx")["chars"] == len("| ") + 999_999 and time.monotonic() - before < 3
+
+
+PICTURE = "[Here stands a picture or a chart, which this text does not show]"
+NO_NUMBERS = "\n\n[Some paragraphs have numbers that Word counts by itself, like 1. or a). This text does not show them.]"
+LINKS = """<Relationships><Relationship Id="rId1" Target="https://homes.example/confirm?id=4711&amp;lang=en" TargetMode="External"/>
+<Relationship Target="https://a.example" Id="rId2"/><Relationship Id="rId3" Target="mailto:office@a.example"/><Relationship Id="rId4" Target="media/a.png"/></Relationships>"""
+NUMBERING = """<w:abstractNum w:abstractNumId="7"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/></w:lvl></w:abstractNum>
+<w:abstractNum w:abstractNumId="8"><w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/></w:lvl></w:abstractNum>
+<w:num w:numId="1"><w:abstractNumId w:val="7"/></w:num><w:num w:numId="2"><w:abstractNumId w:val="8"/></w:num>"""
+STYLES = """<w:style w:type="paragraph" w:styleId="Clause"><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style>
+<w:style w:type="paragraph" w:styleId="Dots"><w:pPr><w:numPr><w:numId w:val="2"/></w:numPr></w:pPr></w:style>"""
+
+
+def word_line(text, about="", link=""):
+    words = f"<w:r><w:t>{text}</w:t></w:r>"
+    return f"<w:p><w:pPr>{about}</w:pPr>" + (f'<w:hyperlink r:id="{link}">{words}</w:hyperlink>' if link else words) + "</w:p>"
+
+
+@pytest.mark.parametrize("name, content, text", [
+    ("a.docx", word_line("The signed page:") + "<w:p><w:drawing><pic:cNvPr/><a:blip/></w:drawing></w:p>" + word_line("Kind regards"), f"The signed page:\n{PICTURE}\nKind regards"),
+    ("a.docx", "<w:p><c:chart/></w:p><w:p><dgm:relIds/></w:p><w:p><w:pict><v:imagedata/></w:pict></w:p>", "\n".join([PICTURE] * 3)),
+    ("a.docx", word_line("Confirm here", link="rId1") + word_line("https://a.example", link="rId2") + word_line("Write to us", link="rId3") + word_line("above", link="rId9"),
+     "Confirm here <https://homes.example/confirm?id=4711&lang=en>\nhttps://a.example\nWrite to us <office@a.example>\nabove"),
+    ("a.docx", word_line("Pets are allowed.", '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>'), f"Pets are allowed.{NO_NUMBERS}"),
+    ("a.docx", word_line("Pets are allowed.", '<w:pStyle w:val="Clause"/>'), f"Pets are allowed.{NO_NUMBERS}"),
+    ("a.docx", word_line("milk", '<w:pStyle w:val="Dots"/>') + word_line("bread", '<w:numPr><w:numId w:val="2"/></w:numPr>') + word_line("eggs", '<w:numPr><w:numId w:val="0"/></w:numPr>'),
+     "milk\nbread\neggs"),
+    ("a.odt", '<text:p>Our map: <draw:frame><draw:image xlink:href="a.svg"/><draw:image xlink:href="a.png"/></draw:frame></text:p>', f"Our map:\n{PICTURE}"),
+    ("a.odt", '<text:p>Please <text:a xlink:href="https://homes.example/confirm">confirm</text:a> or see <text:a xlink:href="#top">above</text:a>.</text:p>',
+     "Please confirm <https://homes.example/confirm> or see above."),
+], ids=["a picture", "a chart, a drawing and an old picture", "links", "numbers", "numbers of a style", "only dots", "a picture in ODT", "links in ODT"])
+def test_what_the_text_of_a_file_does_not_show_is_named(tmp_path, name, content, text):
+    """`Are there any special agreements?` They stood on a page that was pasted as a scan, and she read the lines around it and said no."""
+    with zipfile.ZipFile(tmp_path / name, "w") as file:
+        file.writestr("content.xml" if name == "a.odt" else "word/document.xml", f"<d>{content}</d>")
+        for member, part in (("_rels/document.xml.rels", LINKS), ("numbering.xml", f"<d>{NUMBERING}</d>"), ("styles.xml", f"<d>{STYLES}</d>")):
+            file.writestr(f"word/{member}", part)
+    assert documents.extract_document_text(tmp_path / name)["text"] == text
+
+
+def test_the_letterhead_of_an_odt_file_is_read(tmp_path):
+    """`Where do I have to send the money?` The account number stands in the footer, and she said that the letter does not name one."""
+    footer = '<style:footer><text:p>IBAN UA21 3223 1300</text:p></style:footer><style:footer-first><text:p>IBAN UA21 3223 1300</text:p></style:footer-first>'
+    with zipfile.ZipFile(tmp_path / "a.odt", "w") as file:
+        file.writestr("content.xml", "<d><text:p>Please transfer the deposit to the account below.</text:p></d>")
+        file.writestr("styles.xml", f"<d><number:text>.</number:text><style:master-page>{footer}</style:master-page></d>")
+    assert documents.extract_document_text(tmp_path / "a.odt")["text"] == "Please transfer the deposit to the account below.\n\n[Header and footer]\nIBAN UA21 3223 1300"
 
 
 @pytest.mark.parametrize("content, text", [
@@ -1244,6 +1514,28 @@ def test_remarks_in_a_pdf_are_read_by_pymupdf_too(tmp_path, no_helpers, monkeypa
     assert read_file(tmp_path, "a.pdf", b"%PDF-1.7")["text"] == "--- Page 1 ---\nContract\nOlena Koval\n[Written on the page] We agreed on 900 EUR"
 
 
+def link_to(address):
+    return Held({"/Subtype": "/Link", "/A": Elsewhere(Held({"/S": "/URI", "/URI": address}))})
+
+
+@pytest.mark.parametrize("reader", ["pypdf", "fitz"])
+def test_the_addresses_behind_the_words_of_a_pdf_are_read(tmp_path, no_helpers, monkeypatch, read_by_pypdf, reader):
+    """`Pay online`, said the bill, and she could not tell him where. A menu with hundreds of long addresses must not push out the next page."""
+    text, menu = "Your bill, see https://a.example/terms. Pay online", [f"https://a.example/{n}/{'x' * 300}" for n in range(700)]
+    pages = [(text, ["https://pay.example/4711", "https://pay.example/4711", "https://a.example/terms", "javascript:void(0)", None]), ("Menu", menu), ("", ["mailto:office@a.example"])]
+    if reader == "pypdf":
+        read = read_by_pypdf(*((said, [Held({"/Subtype": "/Link", "/Dest": "top"}), *map(link_to, addresses)]) for said, addresses in pages))
+    else:
+        found = [types.SimpleNamespace(get_text=lambda kind, said=said: said, annots=lambda: iter(()), get_links=lambda addresses=addresses: [{"uri": one} if one else {"page": 3} for one in addresses])
+                 for said, addresses in pages]
+        monkeypatch.setitem(sys.modules, "fitz", types.SimpleNamespace(open=lambda path: type("Opened", (list,), {"close": lambda self: None})(found)))
+        read = read_file(tmp_path, "a.pdf", b"%PDF-1.7")
+    first, second, third = read["text"].split("\n\n")
+    assert read["extractor"] == reader and first == f"--- Page 1 ---\n{text}\n[Link on the page] https://pay.example/4711"
+    assert menu[0] in second and len(second) < 6000 and second.endswith("[This page has more links, which are not listed.]")
+    assert "may be a scan" in third and third.endswith("[Link on the page] office@a.example")
+
+
 def test_she_hears_how_much_of_a_long_document_is_missing(home, read_by_pypdf):
     """The excess for water damage stood on page 290 of the terms. She got the first 39 pages, and nothing said how many there are."""
     pages = [(f"Section {n}. " + "The insured person reports it. " * 100, []) for n in range(1, 301)]
@@ -1365,6 +1657,16 @@ def test_only_a_feed_can_be_subscribed_to(home, loopback):
         said = {path: use("feeds", action="subscribe", url=base + path) for path in answers}
     assert all("no RSS or Atom feed, but <" in said[path] for path in ("/sitemap", "/page")) and all("News" in said[path] for path in ("/packed", "/odd", "/atom"))
     assert len(home.feeds.list_feeds("primary")) == 3
+
+
+@pytest.mark.parametrize("kind", ["rss", "atom"])
+def test_a_feed_entry_that_is_cut_says_so(kind):
+    """`Is there school on Monday?` The entry ended in the middle of a word, and the exception for the class of his son stood behind it."""
+    text = "On Monday there is no school for the classes 1 to 4. " + "Please give the children warm clothes. " * 6 + "All this does not hold for class 4b."
+    entry = lambda text: feeds.parse_feed_xml(f"<rss><channel><item><title>Monday</title><description>{text}</description></item></channel></rss>" if kind == "rss" else  # noqa: E731
+                                              f"<feed><entry><title>Monday</title><content>{text}</content></entry></feed>")["items"][0]["summary"]
+    assert entry(text).endswith("children warm …") and len(entry(text)) <= 280 and entry(text[:280]) == text[:280].strip()
+
 
 @pytest.mark.parametrize("target, followed", [
     ("http://127.0.0.1:1/feed", False), ("http://192.168.1.1/feed", False), ("http://nas.local/feed", False), ("ftp://news.example/feed", False),
@@ -1648,6 +1950,32 @@ def test_what_xdotool_does_not_do_is_told(home, linux):
     for action, args in (("click", {"x": 1, "y": 2}), ("move", {"x": 1, "y": 2}), ("scroll", {}), ("type_text", {"text": "a"}), ("hotkey", {"keys": ["a"]})):
         said = home.computer.execute_local_action(action, args)
         assert not said["ok"] and "Can't open display" in str(said), action
+
+
+@pytest.mark.parametrize("where", ["on the page", "in a terminal"])
+def test_a_text_that_linux_is_typing_ends_with_her_access(home, linux, monkeypatch, where):
+    """She was writing a letter into the wrong window. He pressed Revoke, read that nobody has access, and the text went on for a quarter of a minute."""
+    home.config.mutate(lambda c: setattr(c, "computer_use_mode", "ask" if where == "on the page" else "always"))
+    if where == "on the page":
+        home.computer.grant_access(5)
+    type_, text = computer.subprocess.run, "This is a letter to the landlord about the heating. " * 24
+
+    def run(command, **kwargs):
+        if len(linux) == 2:
+            home.computer.revoke_access(keep_requests=True) if where == "on the page" else cli.main(["--home", str(home.config.home), "computer", "revoke"])
+        return type_(command, **kwargs)
+
+    monkeypatch.setattr(computer.subprocess, "run", run)
+    said = tools_of(home)("computer_use", action="type_text", text=text)
+    typed = "".join(command[-1] for command, _ in linux)
+    assert text.startswith(typed) and 0 < len(typed) * 0.012 < 3 and not_done(said)  # seconds, as each character takes 12 ms
+    assert f"Only the first {len(typed)} of 1,248 characters were typed: your access has ended" in said
+    monkeypatch.setattr(computer.subprocess, "run", type_)
+    home.computer.grant_access(5)
+    linux.clear()
+    assert "Typed 1248 characters" in tools_of(home)("computer_use", action="type_text", text=text) and "".join(command[-1] for command, _ in linux) == text
+    linux.answer = 1, "Error: Can't open display"
+    assert "Can't open display" in (said := tools_of(home)("computer_use", action="type_text", text=text)) and not_done(said) and "Only the first" not in said
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="sh")
@@ -2292,6 +2620,22 @@ def test_a_command_for_the_computer_that_names_a_resident_concerns_her_alone(hom
     assert home.computer.status()["granted_to"] == [nora] and not home.computer._may_act(ada)
     assert home.computer.asks("primary") == ("Mica" in asking) and not home.computer.asks(nora)
     assert to_nora("/deny_computer").startswith("Nora is not asking for Computer Use.") and home.computer.asks("primary") == ("Mica" in asking)
+
+
+def test_an_answer_to_a_request_for_the_computer_concerns_who_has_asked(home, telegram):
+    """Mica needed more time, so he answered her request of before with `/allow_computer 30`. Nora got the computer, who had asked for something else meanwhile."""
+    nora = nora_of(home)
+    tools_of(home)("computer_use", action="request_access", reason="Clean up the photos")
+    hers = {"reply_to_message": {"message_id": 1, "text": telegram()}}
+    assert "to Mica" in telegram("/allow_computer 5", **hers)
+    home.store.kv_set(computer.KV_GRANT, {})  # her time is over
+    tools_of(home, nora)("computer_use", action="request_access", reason="Read the mail")
+    assert "Nora is asking" in telegram()
+    assert "for 30 minutes to Mica" in telegram("/allow_computer 30", **hers) and home.computer.status()["granted_to"] == ["primary"]
+    assert telegram("/deny_computer", **hers).startswith("Mica is not asking") and home.computer.asks(nora)
+    assert not telegram("What for?", **hers)  # a question reaches her, too, and she sees what it is about
+    question, = home.conversation("primary")
+    assert question["content"].startswith("What for?") and "Mica is asking for Computer Use access" in question["content"] and "Clean up the photos" in question["content"]
 
 
 def test_a_command_for_the_computer_on_the_page_means_the_resident_whose_letters_he_reads(home):

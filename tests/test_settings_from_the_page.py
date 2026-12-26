@@ -1,15 +1,19 @@
 """What the owner changes in the settings of the page is either saved as shown or refused with a reason."""
 
 import json
+import sys
 import threading
 import urllib.error
 import urllib.request
+import zoneinfo
 from contextlib import closing
 
 import pytest
 
+from anima import cli
 from anima.config import Config
 from anima.core.world import World
+from anima.timezones import _first_words, find_zone
 from anima.web.server import create_server
 
 
@@ -58,6 +62,7 @@ def test_a_value_is_refused_rather_than_cut(home, save, field, longest, too_long
     ("provider_urls", {"splash": "100.64.0.2:8000/v1"}, {"splash": "http://100.64.0.2:8000/v1"}, "begins with http://"),
     ("provider_url", {"provider": "splash", "base_url": "100.64.0.2:8000/v1"}, {"provider": "splash", "base_url": "HTTP://100.64.0.2:8000/v1"}, "begins with http://"),
     ("lora_auto_monthly", True, False, "needs a base model"),
+    ("calendar_cli_cmd", "cat work.ics | grep -v Private", "find /srv/cal -name '*.ics' -exec cat {} \\;", "only a shell understands '|'"),
 ])
 def test_what_would_never_work_is_not_saved(home, save, field, never, works, said):
     """`Settings saved`, and then no bot, no letter, no model and no training, and nobody said why."""
@@ -65,6 +70,26 @@ def test_what_would_never_work_is_not_saved(home, save, field, never, works, sai
     status, answer = save(**{field: never, "ui_language": "uk"})
     assert status == 400 and said in answer["error"] and home.config.to_dict() == before
     assert save(**{field: works, "ui_language": "uk"})[0] == 200 and home.config.ui_language == "uk"
+
+
+@pytest.mark.parametrize("phone", [True, False])
+def test_a_phone_without_time_zones_is_told_which_package_brings_them(home, save, monkeypatch, capsys, phone):
+    """Android has none. All meetings of iCloud and Outlook were missing, the page refused Europe/Kyiv, and no text named the package."""
+    if phone:
+        for package in ("tzdata", "tzdata.zoneinfo"):  # it may be installed here
+            monkeypatch.setitem(sys.modules, package, None)
+        zoneinfo.reset_tzpath([])
+        _first_words.cache_clear()
+        find_zone.cache_clear()
+    try:
+        status, answer = save(user_timezone="Europe/Kyiv")
+        assert (status, "Android need `pip install tzdata`" in answer.get("error", "")) == ((400, True) if phone else (200, False))
+        assert cli.main(["--home", str(home.config.home), "doctor"]) == 0
+        assert ("No time zone is known here" in capsys.readouterr().err) == phone
+    finally:
+        zoneinfo.reset_tzpath()
+        _first_words.cache_clear()
+        find_zone.cache_clear()
 
 
 def test_the_monthly_training_can_be_switched_on_together_with_its_model(home, save):

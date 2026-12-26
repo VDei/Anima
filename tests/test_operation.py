@@ -12,7 +12,8 @@ import subprocess
 import sys
 import threading
 import urllib.request
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, suppress
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -39,6 +40,8 @@ def write_config(home: Path, **settings) -> None:
     ("ui_port", [8420], "ui_port must be a number"),
     ("calendar_ics_urls", "https://example.org/a.ics", "calendar_ics_urls must be a JSON list"),
     ("email_allowed_senders", "me@example.org", "email_allowed_senders must be a JSON list"),
+    ("providers", {"splash": "http://100.64.0.2:8000/v1"}, "providers.splash must be a JSON object"),  # the page stayed empty
+    ("providers", "http://100.64.0.2:8000/v1", "providers must be a JSON object"),
 ])
 def test_a_slip_in_config_json_is_named_and_nothing_is_lost(tmp_path, name, value, said):
     write_config(tmp_path, server_mode=True)
@@ -88,12 +91,14 @@ def test_a_time_zone_that_does_not_exist_is_told(tmp_path, monkeypatch, capsys, 
 
 
 def test_numbers_as_text_and_empty_values_are_understood(tmp_path):
-    write_config(tmp_path, quiet_hours_start="22", tts_speaking_rate="1.1", federation_listen_port="", calendar_ics_paths="", max_beings=None)
+    write_config(tmp_path, quiet_hours_start="22", tts_speaking_rate="1.1", federation_listen_port="", calendar_ics_paths="", max_beings=None,
+                 providers={"splash": "", "unsloth": None})
     cfg = Config.load(tmp_path)
     assert (cfg.quiet_hours_start, cfg.tts_speaking_rate) == (22, 1.1)  # and not their text
     saved = cfg.to_dict()
     assert (saved["quiet_hours_start"], saved["tts_speaking_rate"], saved["federation_listen_port"], saved["calendar_ics_paths"],
             saved["max_beings"]) == (22, 1.1, 8427, [], Config(home=tmp_path).max_beings)
+    assert cfg.provider_settings("splash") == Config(home=tmp_path).provider_settings("splash")
 
 
 @pytest.mark.parametrize("name", ["default_sleep_hours", "dream_every_episodes", "max_steps_per_wake"])
@@ -117,6 +122,26 @@ def test_who_has_a_past_is_not_born_again(tmp_path, monkeypatch, capsys):
         assert cli.main(["--home", str(tmp_path), "init", "--wake"]) == 0
     with closing(Store(tmp_path / "anima.db")) as store:
         assert [row["trigger"] for row in store.query("SELECT trigger FROM episodes ORDER BY id")] == ["birth", "manual"]
+
+
+def test_two_first_commands_at_the_same_moment_make_one_resident(tmp_path, monkeypatch, capsys):
+    """He installed the service and typed `anima status` directly after it. Each of them made a resident, and the second one could never be removed."""
+    save, both = Config.save, threading.Barrier(2)
+
+    def wait_and_save(self):
+        with suppress(threading.BrokenBarrierError):
+            both.wait(0.5)  # for the other command, which must not come as far as this
+        save(self)
+
+    with closing(World(Config.load(tmp_path))) as one, closing(World(Config.load(tmp_path))) as other, ThreadPoolExecutor(2) as pool:
+        monkeypatch.setattr(Config, "save", wait_and_save)
+        for made in [pool.submit(world.ensure_initialized, model=model) for world, model in ((one, "openai:one"), (other, "openai:other"))]:
+            assert made.result()["id"] == "primary"
+        resident, = one.list_beings()
+    assert resident["model"] == Config.load(tmp_path).default_model
+    init = World.ensure_initialized
+    monkeypatch.setattr(World, "ensure_initialized", lambda self, **asked: init(self) and init(self, **asked))  # the service is a moment faster
+    assert cli.main(["--home", str(tmp_path / "new"), "init", "--name", "Mica"]) == 1 and "changed nothing" in capsys.readouterr().err
 
 
 def in_a_pipe(home: Path, command: str) -> subprocess.CompletedProcess:
@@ -184,6 +209,24 @@ def test_a_bridge_says_which_of_two_tokens_counts(tmp_path, monkeypatch, capsys,
     assert (f'remove "{setting}" from the file' in capsys.readouterr().err) == (entered == "other")
 
 
+@pytest.mark.parametrize("command, saved, variable, entry", [
+    (["telegram"], {"telegram_bot_token": "1:sk-old"}, "TELEGRAM_BOT_TOKEN", '"telegram_bot_token"'),
+    (["doctor", "--live"], {"api_keys": {"openai": "1:sk-old"}}, "OPENAI_API_KEY", 'the key of "openai"'),
+    (["doctor", "--live"], {"providers": {"openai": {"api_key": "1:sk-old"}}}, "OPENAI_API_KEY", 'the key of "openai"'),
+])
+@pytest.mark.parametrize("entered", ["1:sk-new", "1:sk-old", ""])
+def test_a_renewed_key_beside_the_saved_one_is_not_ignored_without_a_word(tmp_path, monkeypatch, capsys, command, saved, variable, entry, entered):
+    """He put the new one into .env, as README says. The old one in the settings still counted, and he only read "Incorrect API key provided"."""
+    write_config(tmp_path, default_model="openai:main", **saved, **SILENT)
+    (tmp_path / ".env").write_text(f"{variable}={entered}\n")
+    monkeypatch.setattr("anima.channels.telegram.TelegramBridge.verify_bot", lambda self: {"result": {"username": "x"}})
+    monkeypatch.setattr("anima.providers.router.ModelRouter.discover_local_models", lambda self: [])
+    monkeypatch.setattr("anima.providers.router.ModelRouter.complete", lambda *args, **more: Reply(text="Yes"))
+    assert cli.main(["--home", str(tmp_path), *command]) == 0
+    said = "".join(capsys.readouterr())
+    assert (f"the other one in {variable}. If that one is meant, remove {entry} from the file" in said) == (entered == "1:sk-new") and "sk-" not in said
+
+
 @pytest.mark.parametrize("system, fails, said", [
     ("Linux", "daemon-reload", "No medium found"), ("Linux", "restart", "No medium found"), ("Linux", "", ""),
     ("Darwin", "load", "No medium found"), ("Darwin", "list", "No medium found"), ("Darwin", "", ""),
@@ -231,6 +274,54 @@ def services(tmp_path, monkeypatch):
         return tmp_path / ("Library/LaunchAgents/com.anima.home.plist" if system == "Darwin" else ".config/systemd/user/anima.service")
 
     return on
+
+
+@pytest.mark.parametrize("system", ["Darwin", "Linux"])
+def test_what_he_has_added_to_the_environment_of_the_service_stays(tmp_path, services, monkeypatch, capsys, system):
+    """Behind a proxy the guide has him write HTTPS_PROXY into this file, and type the command once more after an update. That cut the home off, without a word."""
+    file, install = services(system), ["--home", str(tmp_path / "a"), "service", "install"]
+
+    def environment():
+        if system == "Darwin":
+            return plistlib.loads(file.read_bytes())["EnvironmentVariables"]
+        unit = re.sub(r"(?m)^#.*\n", "", file.read_text()).replace("\\\n", " ")  # systemd passes over a remark also inside of a line that goes on
+        return dict(word.split("=", 1) for line in re.findall(r"(?m)^Environment=(.*)$", unit) for word in shlex.split(line))
+
+    assert cli.main(install) == 0
+    if system == "Darwin":
+        job = plistlib.loads(file.read_bytes())
+        job["EnvironmentVariables"].update(PATH="/old", HTTPS_PROXY="http://me:p%40ss@proxy:3128/?a=1&b=2", NOTE='two "words" < $HOME', NO_PROXY="localhost")
+        file.write_bytes(plistlib.dumps(job, sort_keys=False))
+    else:
+        file.write_text(file.read_text().replace("ExecStart=", """Environment=PATH=/old HTTPS_PROXY=http://me:p%%40ss@proxy:3128/?a=1&b=2 "NOTE=two \\"words\\" < $HOME" \\
+# NOTE=another \\
+  NO_PROXY='localhost'
+# Environment=NOTE=another
+Environments=NOTE=words
+EnvironmentFile=-%h/my.env
+ExecStart=""", 1))
+    before, texts = environment(), []
+    monkeypatch.setenv("PATH", "/new")
+    capsys.readouterr()
+    for _ in range(3):
+        assert cli.main(install) == 0
+        texts.append(file.read_text())
+    assert environment() == {**before, "PATH": "/new"} and len(before) == 6 and len(set(texts)) == 1
+    assert (system == "Linux") == ("\nEnvironmentFile=-%h/my.env\n" in texts[0])
+    assert cli.main([*install, "--dry-run"]) == 0
+    said = capsys.readouterr().out
+    assert said.count("HTTPS_PROXY, NOTE, NO_PROXY") == 4 and not re.search("proxy:3128|words|localhost", said)  # only the names: some of them are secrets
+    file.write_text(texts[0].replace("</string>", "", 1))  # a slip of his in the plist
+    assert cli.main(install) == 0
+    assert ("Kept from the earlier file: nothing, because it is damaged" in capsys.readouterr().out) == (system == "Darwin")
+
+
+@pytest.mark.parametrize("system", ["Darwin", "Linux"])
+def test_on_a_mac_it_is_said_when_the_service_does_not_run(tmp_path, services, capsys, system):
+    """It stopped when the Mac went to sleep, and after a restart it waited for somebody to log in. He had only read "24/7"."""
+    services(system)
+    assert cli.main(["--home", str(tmp_path / "a"), "service", "install"]) == 0
+    assert ("while you are logged in and the Mac is awake" in capsys.readouterr().out) == (system == "Darwin")
 
 
 @pytest.mark.parametrize("system, broken", [("Linux", "disable"), ("Darwin", "unload")])
@@ -360,6 +451,16 @@ def test_waiting_for_a_home_that_does_not_exist_does_not_create_it(tmp_path, cap
     assert "There is no home in" in capsys.readouterr().err and not (tmp_path / "wrong" / "anima.db").exists()
 
 
+def test_not_all_that_was_cut_off_is_said_to_go_on(tmp_path, capsys):
+    """He stopped the service during her research, and read that what was cut off goes on after the next start. A background task never does."""
+    with closing(World(Config(home=tmp_path, **SILENT))) as home:
+        home.ensure_initialized()
+        with home.store.tx() as c:
+            c.execute("UPDATE beings SET status='awake'")
+    assert cli.main(["--home", str(tmp_path), "wait-sleep", "--timeout", "0"]) == 1
+    assert "goes on after the next start, except background tasks" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("command", [["pause"], ["resume"], ["computer", "revoke"], ["computer", "deny"]])
 def test_what_stops_her_is_not_confirmed_for_a_home_that_is_not_there(tmp_path, command):
     """In a shell without ANIMA_HOME it said "Home paused." and made a new home, while she went on."""
@@ -406,6 +507,45 @@ def test_a_port_that_is_taken_is_named_before_anybody_wakes(tmp_path, monkeypatc
         port = other.getsockname()[1]
         with pytest.raises(SystemExit, match=f"port {port}: .*in use"):
             cli.main(["--home", str(tmp_path), "ui", "--no-browser", "--port", str(port)])
+
+
+@pytest.mark.parametrize("address, said, hint", [
+    ("--port taken", "in use", "that of another user of this computer. `--port` takes another one, or for a service `ui_port` in {config}"),
+    ("--port 99999", "0-65535", "`--port` a number from 1024 to 65535"), ("--host ::1 --port 0", "::1", "`--host` takes an IPv4 address of this computer"),
+])
+def test_what_is_wrong_with_the_address_of_the_page_is_named(tmp_path, address, said, hint):
+    """The service of a second user of the Mac ended at each start, and its log advised `--port`, which a service does not have."""
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", 0))
+        other.listen(1)
+        with pytest.raises(SystemExit) as refused:
+            cli.main(["--home", str(tmp_path), "ui", "--no-browser", *address.replace("taken", str(other.getsockname()[1])).split()])
+    text = str(refused.value)
+    assert said in text and hint.format(config=tmp_path / "config.json") in text and ("open there already" in text) == ("taken" in address)
+
+
+@pytest.mark.parametrize("command", ["computer-bridge", "browser-bridge"])
+def test_so_is_a_port_that_no_bridge_can_have(tmp_path, capsys, command):
+    """`--port 99999` ended in a trace here as well."""
+    assert cli.main(["--home", str(tmp_path), command, "--port", "99999", "--token", "x"]) == 2
+    assert capsys.readouterr().err == f"anima {command}: bind(): port must be 0-65535.\n"
+
+
+@pytest.mark.parametrize("command", [["status"], ["run"], ["ui", "--no-browser", "--port", "0"]])
+@pytest.mark.parametrize("at, damage", [(0, "file is not a database"), (100, "database disk image is malformed")])
+def test_a_home_that_cannot_be_opened_names_the_way_back(tmp_path, monkeypatch, capsys, command, at, damage):
+    """The disk had damaged a page. Each start left 16 lines that ended with "database disk image is malformed", and nothing said what helps."""
+    assert cli.main(["--home", str(tmp_path), "init"]) == 0
+    with (tmp_path / "anima.db").open("r+b") as file:
+        file.seek(at)
+        file.write(b"\xff" * 200)
+    capsys.readouterr()
+    assert cli.main(["--home", str(tmp_path), *command]) == 1
+    said = capsys.readouterr().err
+    assert len(said.splitlines()) == 1 and f"{tmp_path / 'anima.db'} is damaged ({damage}). `anima doctor` names" in said
+    monkeypatch.setattr(cli, "_world", Mock(side_effect=sqlite3.OperationalError("database is locked")))
+    with pytest.raises(sqlite3.OperationalError):  # which is no damage
+        cli.main(["--home", str(tmp_path), "status"])
 
 
 @pytest.mark.parametrize("system", ["Darwin", "Linux"])

@@ -20,7 +20,7 @@ from .config import ZONES, Config
 from .core.being import BeingRoom
 from .core.charter import _wake_time
 from .core.world import HomeInUse, World
-from .providers.base import ProviderError
+from .providers.base import ProviderError, parse_model_spec
 from .store import age_of_copy, damage_in
 from .timezones import find_zone
 from .web.server import run_ui
@@ -72,11 +72,10 @@ def cmd_init(args: argparse.Namespace) -> int:
     try:
         if args.model and (problem := w.router.problem_with(args.model)):
             raise ValueError(problem)
-        made = bool(w.store.query_one("SELECT 1 FROM beings LIMIT 1"))
         being = w.ensure_initialized(primary_name=args.name or "Anima", model=args.model)
         print(f"Anima home ready at: {w.config.home}")
         print(f"Primary being: {being['name']} ({being['id']}) on model `{being['model']}`")
-        if made and (args.name and args.name != being["name"] or args.model and args.model != being["model"]):
+        if args.name and " ".join(args.name.split()) != being["name"] or args.model and args.model != being["model"]:  # another command can have made it just now
             print("This home was there already, so --name and --model have changed nothing. `anima model SPEC` chooses another model.", file=sys.stderr)
             return 1
         if args.wake:
@@ -341,10 +340,14 @@ def cmd_service(args: argparse.Namespace) -> int:
             print(f"The service was not started. {exc}", file=sys.stderr)
             return 1
         print(f"[{res['platform']}] Service file: {res['path']}")
+        if res["kept"]:
+            print(f"Kept from the earlier file{', but not shown here' if args.dry_run else ''}: {', '.join(res['kept'])}")
         if args.dry_run:
             print(res["content"])
         else:
             print("Installed and started 24/7 background service.")
+            if res["platform"] == "macOS":
+                print("It runs while you are logged in and the Mac is awake. Section 6a of docs/DEPLOY_VPS.md says which settings bring it back after a restart.")
         return 0
     if args.action == "uninstall":
         try:
@@ -421,7 +424,7 @@ def cmd_computer_bridge(args: argparse.Namespace) -> int:
     w = _world(args)
     try:
         if not args.token:
-            _which_token_counts(w.config, w.config.computer_use_token, "COMPUTER_USE_TOKEN")
+            _which_token_counts(w.config, w.config.computer_use_token, "COMPUTER_USE_TOKEN", '"computer_use_token"')
         token = (args.token or w.config.get_computer_use_token()).strip()
         if not token:
             token = secrets.token_urlsafe(32)
@@ -454,7 +457,7 @@ def cmd_browser_bridge(args: argparse.Namespace) -> int:
 
     cfg = Config.load(args.home)
     if not args.token:
-        _which_token_counts(cfg, cfg.browser_bridge_token, "BROWSER_BRIDGE_TOKEN")
+        _which_token_counts(cfg, cfg.browser_bridge_token, "BROWSER_BRIDGE_TOKEN", '"browser_bridge_token"')
     token = (args.token or cfg.get_browser_bridge_token()).strip()
     if not token:
         token = secrets.token_hex(32)
@@ -540,6 +543,9 @@ def cmd_chatgpt(args: argparse.Namespace) -> int:
                         break
                     if submit(line):
                         break
+                    if line.strip():
+                        print("This is not the address of this sign-in. Copy all of it after signing in with the link above. "
+                              f"It begins with {started['redirect_uri']}", file=sys.stderr)
             threading.Thread(target=_read_paste, daemon=True).start()
         try:
             started["thread"].join()
@@ -571,6 +577,8 @@ def cmd_telegram(args: argparse.Namespace) -> int:
             return 1
         if args.token:
             w.config.telegram_bot_token = args.token.strip()
+        else:
+            _which_token_counts(w.config, w.config.telegram_bot_token, "TELEGRAM_BOT_TOKEN", '"telegram_bot_token"')
         if args.chat_id:
             w.config.telegram_chat_id = args.chat_id.strip()
         tg = TelegramBridge(w)
@@ -596,11 +604,11 @@ def cmd_telegram(args: argparse.Namespace) -> int:
         w.close()
 
 
-def _which_token_counts(cfg: Config, saved: str, variable: str) -> None:
-    """The first start of a bridge saves a token of its own. One that is entered in .env later would be ignored without a word."""
+def _which_token_counts(cfg: Config, saved: str, variable: str, entry: str) -> None:
+    """What is saved counts first, also the token that the first start of a bridge has made. Another one that is entered in .env would be ignored without a word."""
     if saved.strip() and (other := cfg._lookup_env_or_dotenv(variable)) and other != saved.strip():
-        print(f"The token in {cfg.config_path} counts, and not the other one in {variable}. If that one is meant, remove "
-              f"\"{'computer_use_token' if 'COMPUTER' in variable else 'browser_bridge_token'}\" from the file.", file=sys.stderr)
+        print(f"{cfg.config_path} has {entry}, which counts before the other one in {variable}. If that one is meant, remove {entry} from the file. "
+              "This is noticed at the next start.", file=sys.stderr)
 
 
 def cmd_server_mode(args: argparse.Namespace) -> int:
@@ -641,7 +649,8 @@ def cmd_wait_sleep(args: argparse.Namespace) -> int:
             if not told and not w.runs_elsewhere():
                 told = True
                 print(f"Waiting for {', '.join(active)}, although the home does not seem to run. If you have stopped it, press Ctrl+C and go on: what was cut off "
-                      "goes on after the next start. If not, just wait: a build from before December 2026 does not show that it runs.", file=sys.stderr, flush=True)
+                      "goes on after the next start, except background tasks. She is told of those and can begin them again. "
+                      "If not, just wait: a build from before December 2026 does not show that it runs.", file=sys.stderr, flush=True)
             if time.monotonic() >= deadline:
                 print("Timed out waiting for " + ", ".join(active), file=sys.stderr)
                 return 1
@@ -696,12 +705,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"[OK] Primary being: {being['name']} ({being['model']})")
         if (zone := str(cfg.user_timezone or "").strip()) and not find_zone(zone):
             print(f"[WARN] The time zone '{zone}' of config.json is unknown here, so the clock of this computer counts. {ZONES}", file=sys.stderr)
+        elif not zone and not find_zone("UTC"):  # so there are none at all
+            print(f"[WARN] No time zone is known here, so calendar entries that name one are left out. {ZONES}", file=sys.stderr)
         local = w.router.discover_local_models()
         print(f"[INFO] Local models reachable: {len(local)}")
         for m in local:
             print(f"       - {m['spec']} ({m['base_url']})")
         if args.live:
             print(f"[LIVE] Testing completion on `{being['model']}`...")
+            provider = parse_model_spec(being["model"]).provider
+            settings = cfg.provider_settings(provider)
+            _which_token_counts(cfg, str(cfg.api_keys.get(provider) or settings.get("api_key") or ""), settings.get("api_key_env") or "",
+                                f'the key of "{provider}"')
             try:
                 reply = w.router.complete(
                     being["model"],
@@ -1061,10 +1076,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     except BrokenPipeError:  # the reader has seen enough, as `head` and `grep -q` do
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return 0
-    except ValueError as exc:
+    except sqlite3.DatabaseError as exc:
+        if type(exc) is not sqlite3.DatabaseError:  # for example locked, or no rights
+            raise
+        print(f"anima {args.cmd}: the database {Config.load(args.home).db_path} is damaged ({exc}). `anima doctor` names the newest sound daily copy "
+              "and says how to go back to it.", file=sys.stderr)
+        return 1
+    except (ValueError, OverflowError) as exc:  # OverflowError: a port above 65535
         # One line is enough for an unknown resident or a model without a name. A damaged file (a kind of ValueError
         # too) says more with the trace, and so does the log of a service.
-        if type(exc) is not ValueError or args.cmd in ("ui", "run"):
+        if type(exc) not in (ValueError, OverflowError) or args.cmd in ("ui", "run"):
             raise
         print(f"anima {args.cmd}: {exc}", file=sys.stderr)
         return 2

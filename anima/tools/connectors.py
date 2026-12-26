@@ -69,16 +69,20 @@ _BILL_KW_RE = re.compile(
     re.IGNORECASE,
 )
 # An invitation can be declined as well, and calendars write "Declined: " before its title. So one of these has to stand in the same sentence.
-_PAYING = r"(?:payment|card|charge|transaction|purchase|debit|transfer|auto-?pay)s?\b"
-_PAYING_UK = r"(?:платіж|платеж|картк|оплат|транзакц|операці|переказ|списан)"
-_GOES_ON = r"(?:[^.!?\n]|\.(?=\d)|\n(?=(?-i:[a-zа-яґєії]))){0,100}"  # a program may have wrapped it
+_BRANDS = r"(?:visa|maestro)(?=[\s*•.x-]*\d|\s+ending)|master-?card|amex|american\s+express|paypal"  # an embassy declines a visa, and a maestro an invitation
+_PAYING = rf"(?:payment|card|charge|transaction|purchase|debit|transfer|auto-?pay|{_BRANDS})s?\b"
+_PAYING_UK = rf"(?:платіж|платеж|картк|оплат|транзакц|операці|переказ|списан|{_BRANDS})"
+_DECLINED = r"declined(?! (?:by )?[\d.,]+ ?%)"  # so do shares, but by 3%
+_WITHIN = r"(?:[^.!?\n]|\.(?=\S))"  # the same sentence: the dots of Booking.com and 12.99 do not end it
+# Nor do those of `Example Inc. was` and `no. 1234`. And a program may have wrapped it, but where a line begins with an address, a list goes on.
+_GOES_ON = r"(?:[^.!?\n]|\.(?=\S|[^\S\n]{1,2}(?-i:[a-zа-яґєії\d]))|\n(?=(?-i:[a-zа-яґєії]))(?!\S{0,64}@)){0,100}"
 _BILL_URGENT_RE = re.compile(
     r"\b("
     r"overdue|past\s+due|payment\s+failed|final\s+notice|due\s+today|due\s+tomorrow|suspended|"
-    rf"{_PAYING}{_GOES_ON}\bdeclined|declined [^.!?:\n]{{0,30}}\b(?:{_PAYING}|bank\b)|"
+    rf"{_PAYING}{_GOES_ON}\b{_DECLINED}|{_DECLINED} (?:(?!:){_WITHIN}){{0,30}}\b(?:{_PAYING}|bank\b)|"
     # Not `заборгован`: every bill names a debt, mostly one of nothing.
     r"прострочен|не\s+вдалося\s+списати|терміново\s+сплати|останнє\s+попередження|до\s+оплати\s+сьогодні|"
-    rf"{_PAYING_UK}{_GOES_ON}\bвідхилен|відхилен\w* [^.!?:\n]{{0,30}}\b(?:{_PAYING_UK}|банк)"
+    rf"{_PAYING_UK}{_GOES_ON}\bвідхилен|відхилен\w* (?:(?!:){_WITHIN}){{0,30}}\b(?:{_PAYING_UK}|банк)"
     r")",
     re.IGNORECASE,
 )
@@ -97,11 +101,11 @@ _ACCOUNT_URGENT_RE = re.compile(
     r"(?:new|unusual|suspicious) +(?:sign|log) +in +(?:to|from|on|at|attempt|activity|alert|detected|blocked|prevented)\b|"
     r"(?:signed\s+in|logged\s+in|(?:sign|log)-?in|"
     r"(?:\A(?:[^\n:]{0,40}: )?|(?:an?|the|this|did\s+you)\s+(?:\w+\s+)?|(?:tried|attempt\w*)\s+to\s+)(?:sign|log)\s+in)\b"
-    r"[^.!?\n]{0,40}\b(?:from|on|via|with)\s+(?:an?\s+)?(?:new|unknown|unrecogni[sz]ed|unfamiliar)\s+"
+    rf"{_WITHIN}{{0,40}}\b(?:from|on|via|with)\s+(?:an?\s+)?(?:new|unknown|unrecogni[sz]ed|unfamiliar)\s+"
     r"(?:device|location|browser|computer|ip)|was\s+used\s+to\s+(?:sign|log)\s+in|"
     r"new\s+(?:device|browser)\s+(?:has\s+|just\s+|was\s+)?(?:signed|logged|sign-?in|log-?in)|"
     r"підозріл\w+\s+(?:вхід|активн)|сповіщення\s+(?:системи\s+)?безпеки|новий\s+вхід|вхід\s+з\s+нового|неавторизован|заблоковано|"
-    r"змінено\s+пароль|пароль\b[^.!?\n]{0,60}\bзмінено|злам"
+    rf"змінено\s+пароль|пароль\b{_WITHIN}{{0,60}}\bзмінено|злам"
     r")",
     re.IGNORECASE,
 )
@@ -120,6 +124,7 @@ def wrap_untrusted_external(source: str, text: str) -> str:
 
 ROOM_NEEDS_SERVER_MODE = "This command names a file or folder in a resident's room, which she can change. It runs only with Server Mode on."
 COMMAND_ONLY = "The approval covers this command. The files that it starts can be changed later."
+HOLDS_THE_HOME = "This folder holds the home itself. Whoever can write there can change every switch."
 
 
 def _shell_words(line: str) -> list[str]:
@@ -131,20 +136,35 @@ def _shell_words(line: str) -> list[str]:
         return line.split()
 
 
+def needs_a_shell(command: str | list[str]) -> str:
+    """Why a command cannot do here what it does in a terminal, or nothing. In a line, `a; b` and `2>/dev/null` count as well, but nothing in quotes
+    or behind a backslash, as in `find -exec cat {} \\;`, and no address with `&` in it.
+    """
+    if isinstance(command, str):
+        command = re.findall(r"(?<!\S)(?:\d?[<>]+|[|&]+)|;(?!\S)", re.sub(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*\"""", "x", command))
+    sign = next((word for word in command if re.fullmatch(r"\d?[<>]+|[|&]+|;", word)), "")
+    return f"The home starts commands without a shell, and only a shell understands '{sign}'. A script can hold such a line." if sign else ""
+
+
 def command_here(config: Config, words: list[str], path: str | None = None) -> tuple[list[str], str | None]:
     """A command that the creator has approved, with its files as they stand in this home, and the folder in which it runs.
 
     One from a room runs in this room, as the same line does in her shell. Otherwise `todo.json` would be another file for each of them.
     """
-    cmd = [in_this_home(config.rooms_dir, word) for word in words]
+    # `~` is his own folder, as in a terminal. Behind `ssh` it is the one on the other computer.
+    away = any(os.path.basename(word) == "ssh" for word in words)
+    cmd = [in_this_home(config.rooms_dir, word if away else os.path.expanduser(word)) for word in words]
     if not config.server_mode and names_a_room(config, cmd):
         raise _Unreadable(ROOM_NEEDS_SERVER_MODE)
     if not os.path.dirname(cmd[0]) and not shutil.which(cmd[0], path=path):
         raise _Unreadable(
             f"The program '{cmd[0]}' was not found in the PATH of the home. If the home runs as a service, the creator can type "
-            "`anima service install` once more (with the same `--mode`): the service then gets the PATH of that terminal.")
+            "`anima service install` once more (with the same `--mode`): the service then gets the PATH of that terminal. "
+            "If you have written the service file yourself, add the PATH there.")
     rooms = os.path.join(os.path.realpath(config.rooms_dir), "")
-    room = next((rooms + os.path.dirname(word)[len(rooms):].partition(os.sep)[0] for word in cmd if word.startswith(rooms) and os.path.isfile(word)), None)
+    # The program itself or, if that lies elsewhere, the first file behind it: its script. The files after that are only what it works with.
+    first = next((word for word in (cmd if cmd[0].startswith(rooms) else cmd[1:]) if os.path.isfile(word)), "")
+    room = rooms + os.path.dirname(first)[len(rooms):].partition(os.sep)[0] if first.startswith(rooms) else None
     if room and os.path.dirname(cmd[0]) and not os.path.isfile(os.path.join(room, cmd[0])):
         room = None  # the command is a path from where the home was started
     return cmd, room
@@ -188,6 +208,18 @@ def names_a_room(config: Config, cmd: list[str]) -> bool:
             if place not in starts and len(starts) < 40 and os.path.isdir(place):
                 starts.append(place)
     return False
+
+
+def holds_the_home(config: Config, cmd: list[str]) -> bool:
+    """Whether the command names a folder in which the home or its program lies, also as `--root=/home/me` or `/home/me:/data`."""
+    program = Path(__file__).parents[1]
+
+    def folder(path: Any) -> str:  # a relative one as seen from where a service runs
+        return os.path.join(os.path.realpath(os.path.join(program.parent, path)), "").casefold()
+
+    paths = {os.path.expanduser(part) for word in cmd for part in (word, *re.split("[=,:]", word))}
+    named = tuple(folder(path) for path in paths if "/" in path or path in (".", ".."))
+    return any(folder(own).startswith(named) for own in (config.home, program))
 
 
 def connector_page(
@@ -600,7 +632,7 @@ def _read_components(
             addr = re.sub(r"^mailto:", "", val.strip(), flags=re.IGNORECASE)
             label = _parameter(params, "CN") or addr
             answer = _parameter(params, "PARTSTAT").upper()
-            if addr.lower() in his and answer in ("ACCEPTED", "TENTATIVE", "DECLINED"):  # invited twice, he comes if he has accepted once
+            if addr.lower() in his:  # invited twice, he may come unless he has declined both times
                 cur["declined"] = cur.get("declined", True) and answer == "DECLINED"
             if label:
                 cur["attendees"].append(label[:80] + DECLINED * (answer == "DECLINED"))
@@ -938,11 +970,16 @@ def _expand_components(
 def _meetings(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """What takes the time of the creator: no whole days, and nothing that is free, cancelled or declined by him.
 
-    A meeting that stands in two calendars, for example because a program copies it from one to the other, counts once.
+    A meeting that stands in two calendars, for example because a program copies it from one to the other, counts once. It is taken from the one
+    that says most of it, as the link to join and the guests may stand there alone.
     """
-    sources: dict[tuple[str, str, str], Any] = {}
-    return [e for e in events if not (e.get("all_day") or e.get("transparent") or str(e.get("status") or "").upper() == "CANCELLED")
-            and sources.setdefault((e["title"], e["start"], e["end"]), e.get("_source_id")) == e.get("_source_id")]
+    busy = [e for e in events if not (e.get("all_day") or e.get("transparent") or str(e.get("status") or "").upper() == "CANCELLED")]
+    best: dict[tuple[str, str, str], tuple[int, Any]] = {}
+    for e in busy:
+        key, said = (e["title"], e["start"], e["end"]), sum(len(str(e.get(field) or "")) for field in ("location", "description", "attendees"))
+        if key not in best or said > best[key][0]:
+            best[key] = said, e.get("_source_id")
+    return [e for e in busy if best[e["title"], e["start"], e["end"]][1] == e.get("_source_id")]
 
 
 def detect_calendar_conflicts(
@@ -1022,7 +1059,7 @@ def upcoming_meeting_prep(
 
 def classify_email_triage(subject: str, sender: str, body: str) -> dict[str, Any]:
     """Deterministic zero-LLM email triage for bills/invoices, account/security alerts, and normal mail."""
-    blob = f"{subject}\n{sender}\n{body[:2500]}"
+    blob = f"{subject}\n\n{sender}\n\n{body[:2500]}"  # no sentence goes on from one to the next
     amounts = [(m[1] or m[0]).strip() for m in _AMOUNT_RE.finditer(blob)][:3]
     if _ACCOUNT_URGENT_RE.search(blob):
         return {
@@ -1086,6 +1123,7 @@ class ConnectorManager:
         self.store = store
         self.email_channel = email_channel
         self.on_calendar_read: Callable[..., None] | None = None
+        self._answers: dict[str, dict[tuple[str, Any], bool]] = {}  # by calendar, see _join_answers()
 
     def status(self) -> dict[str, Any]:
         return {
@@ -1576,6 +1614,24 @@ class ConnectorManager:
             if item.get("uid") and "" in known[item["_source_id"]]:
                 item["uid"] = found[item["_source_id"]][_revision_key(item["uid"])]
 
+    def _join_answers(self, components: list[dict[str, Any]], read: set[str]) -> None:
+        """"Declined" is what one address has answered, and a calendar knows only its own. Invited in two of them, he may come unless both have declined.
+
+        What is said of a series holds for each of its days. A copy that names guests, but none that the home knows as him, may be a mirror of the
+        first one and says nothing. Of a calendar that cannot be read now, the answers of its last look still count.
+        """
+        declined = {item["uid"] for item in components if item.get("declined") and item.get("uid")}
+        said: dict[str, dict[tuple[str, Any], bool]] = {source: {} for source in read}
+        for item in components:
+            if item.get("uid") in declined and ("declined" in item or not item["attendees"]):
+                said[item["_source_id"]][item["uid"], item.get("recurrence_id")] = not item.get("transparent") and item.get("status") != "CANCELLED"
+        self._answers = {source: said.get(source, self._answers.get(source, {})) for source in self.calendar_source_ids()}
+        for item in components:
+            if item.get("declined") and item.get("uid"):
+                day, series = (item["uid"], item.get("recurrence_id")), (item["uid"], None)
+                if any(answers.get(day, answers.get(series)) for source, answers in self._answers.items() if source != item["_source_id"]):
+                    item["transparent"] = item["declined"] = False
+
     def fetch_calendar_events(
         self,
         *,
@@ -1704,6 +1760,7 @@ class ConnectorManager:
         if self.calendar_sources() != sources:
             problems.append("Calendar unavailable. Settings changed during the scan.")
             return []
+        self._join_answers(components, {source for source, _ in fingerprints})
         if self.store is not None:
             self._steady_ids(components)
         proof = stamp if stamp is not None else {}

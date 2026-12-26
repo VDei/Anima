@@ -806,7 +806,9 @@ def run_episode(
         try:
             from ..tools.skills import SkillManager
 
-            skill_query = "\n".join(cues + list(state.get("focus_threads") or []) + [trigger])
+            ways = [way for way, sign in (("email", "[Email from "), ("voice message", "[Voice message]"), ("forwarded", "[Creator forwarded this message"))
+                    if any(sign in m["content"] for m in unread)]  # a playbook can be made for them
+            skill_query = "\n".join(cues + list(state.get("focus_threads") or []) + [trigger, *ways])
             relevant_skills = SkillManager(config.rooms_dir, being_id).find_relevant(skill_query, limit=3)
         except Exception:
             relevant_skills = []
@@ -865,6 +867,7 @@ def run_episode(
             missing = "the memories that surfaced and your recent conversation" if memories else "your last waking, your plan, your memories, your playbooks and your recent conversation"
             return build_wake_message(
                 being=being if memories else dict(being, state=json.dumps({**state, "intention": ""})),
+                plan_due=memories and plan_is_due(state, being["next_wake_at"], now),
                 zone=config.get_timezone(),
                 trigger=first_trigger,
                 unread_messages=letters,
@@ -987,7 +990,7 @@ def run_episode(
     nudge_step = resume.get("offer_step")
     ctx.messaged_creator = resume.get("messaged", False)
     # She has planned this waking herself, for a plan or at an hour of her own. He may be waiting for it: "remind me in three hours".
-    planned = first_trigger == "schedule" and bool(state.get("intention") or state.get("alarm"))
+    planned = resume.get("plan_asked", False) or first_trigger == "schedule" and bool(state.get("intention") or state.get("alarm"))
     began = running["started_at"] if running else now
     plan_due = plan_is_due(state, being["next_wake_at"], began)
 
@@ -1000,6 +1003,11 @@ def run_episode(
         return planned and not steps or bool(store.query_one(
             "SELECT 1 FROM messages WHERE read_episode_id = ? UNION ALL "
             "SELECT 1 FROM life_signals WHERE episode_id = ? AND consumed_at IS NULL LIMIT 1", (episode_id, episode_id)))
+
+    def no_room(refusal: ProviderError) -> set[str]:
+        """The models on Ollama that find the conversation too long. They are there, and take a shorter one."""
+        return {spec for spec, error in refusal.failures if error and error.too_long
+                and config.provider_settings(spec.partition(":")[0]).get("kind") == "ollama"}
 
     def shown_self(system: str) -> str:
         return _without_self(system) if resume.get("without_self") else system
@@ -1074,7 +1082,8 @@ def run_episode(
             signals = [s for s in monitors.unconsumed_signals(being_id, limit=100) if s["episode_id"] == episode_id] if monitors is not None else []
         else:
             fresh, signals = unread, [s for s in pending_signals if s["id"] in included_signal_ids]
-        if away == "some" and waited() < timedelta(hours=2):
+        waits = away == "some" and waited() < timedelta(hours=2)
+        if waits and (steps or not no_room(refusal)):
             refusal.waits = True
             raise refusal  # the other model may take it as it is
 
@@ -1123,8 +1132,14 @@ def run_episode(
 
         def search(memories: bool) -> tuple[Any, str, list[dict[str, Any]]] | None:
             """Find what it objects to: the earlier conversation, one of at most six groups, or several of them."""
-            if not steps and (taken := attempt(version([], memories=memories))):
-                return taken
+            if not steps:
+                if taken := attempt(version([], memories=memories)):
+                    return taken
+                if memories and no_room(refusal):  # it is only too long, and his letters matter more than what she remembers
+                    resume["without_habits"] = True
+                    if taken := attempt(version([], memories=False)):
+                        return taken
+                    resume.pop("without_habits")
             size = max(1, -(-len(everything) // 6))
             groups = [everything[i:i + size] for i in range(0, len(everything), size)]
             for group in groups:
@@ -1140,6 +1155,7 @@ def run_episode(
             resume["without_habits"] = True  # for this whole waking
             if taken := search(False):
                 return taken
+        refusal.waits = waits
         raise refusal
 
     def something_came(by: str, number: int = 1) -> None:
@@ -1155,18 +1171,36 @@ def run_episode(
                 resume.get("mixed", False) or alerts or not her_last.get("tool_calls")))  # she took this for her answer
         trigger = by if by == "creator" or trigger not in ANSWERED_TRIGGERS else trigger
         ctx.messaged_creator, nudge_step = False, None
-        resume.update(trigger=trigger, messaged=False, offer_step=None, sent_before=len(delivered_creator_messages(store, being_id, episode_id)))
+        resume.update(trigger=trigger, messaged=False, settled=False, offer_step=None, sent_before=len(delivered_creator_messages(store, being_id, episode_id)))
         if before := resume.pop("asleep", None):  # her plan for the night did not know of it. It counts only if she calls `sleep` again without another
             resume["asleep_before"] = before
 
     def letter_sent() -> None:
         nonlocal nudge_step
         if resume.get("more_due"):  # something is still open
-            resume["more_due"] -= 1
+            resume.update(more_due=resume["more_due"] - 1, settled=True)
             # Her earlier thoughts do not count if she was asked about them, or if all came from him, and she knew it when she wrote her letter.
             if nudge_step is not None or not resume["mixed"]:
                 resume["since"] = len(messages)
             ctx.messaged_creator, nudge_step, resume["offer_step"] = False, None, None
+
+    def plan_forgotten() -> bool:
+        """Something else has woken her at the hour of her plan, which ends with this waking. She has not been asked yet whether it is done."""
+        return plan_due and not planned and not resume.get("without_habits") and steps < max_steps
+
+    def ask_for_plan() -> str:
+        nonlocal nudge_step, planned
+        planned, ctx.messaged_creator, nudge_step = True, False, None  # from now on this waking is for her plan, too
+        resume.update(plan_asked=True, messaged=False, settled=False, offer_step=None, since=len(messages))
+        return f"The hour of your plan has come: \"{state['intention']}\". If it still matters and is not done yet, do it now."
+
+    def unanswered_yet() -> bool:
+        """She was shown something that counts as read with her next reply, or he may wait for a word of hers. An empty reply is no answer to that."""
+        return shown_now() or (trigger in ANSWERED_TRIGGERS or planned) and not ctx.messaged_creator
+
+    def owed() -> bool:
+        """So she is asked again, unless he has got a letter about a part of it, or the model has been asked often enough."""
+        return shown_now() or unanswered_yet() and not resume.get("settled")
 
     def he_has_got() -> str:
         """Said whenever she is asked whether something was meant for him, so that she neither forgets a letter nor sends it twice."""
@@ -1175,12 +1209,15 @@ def run_episode(
             "from you in this waking: " + " / ".join(f'"{cut_short(text, 100)}"' for text in sent[-3:]) if sent else "nothing from you in this waking") + "."
 
     def unsent_text(index: int) -> bool:
-        """She is about to sleep, but he waits for a word of hers, and something that she has written may have been meant for him."""
-        calls = next((turn.get("tool_calls") or [] for turn in reversed(messages) if turn["role"] == "assistant"), [])
+        """She is about to sleep, but he waits for a word of hers, and something that she has written may have been meant for him.
+
+        In a waking of her own only what stands beside `sleep` can be, and only if she has a plan: each question costs a request with all that she has read."""
+        reply = next((turn for turn in reversed(messages) if turn["role"] == "assistant"), {})
+        calls, promised = reply.get("tool_calls") or [], planned and bool(state.get("intention")) and bool(str(reply.get("text") or "").strip())
         sent = delivered_creator_messages(store, being_id, episode_id)[resume.get("sent_before", 0):]  # the same words can be meant for what came later
         thoughts = [turn for turn in messages[resume.get("since", 0):] if turn["role"] == "assistant" and str(turn.get("text") or "").strip()
                     and _letter_in(turn["text"]) not in sent and not any(call["name"] == "message_creator" for call in turn.get("tool_calls") or [])]
-        return (bool(thoughts) and (trigger in ANSWERED_TRIGGERS or planned) and not ctx.messaged_creator and nudge_step is None and steps < max_steps
+        return (bool(thoughts) and (trigger in ANSWERED_TRIGGERS or promised) and not ctx.messaged_creator and nudge_step is None and steps < max_steps
                 and not any(call["name"] == "message_creator" for call in calls[index + 1:]))
 
     def left_undone() -> bool:
@@ -1198,7 +1235,7 @@ def run_episode(
         """Small models repeat themselves. But `Yes.` can be the answer to two questions of his, and he can want a letter as a voice note as well."""
         sent = store.query("SELECT content, want_voice FROM messages WHERE sender_id=? AND recipient_type='creator' AND episode_id=? ORDER BY id", (being_id, episode_id))
         return any(one["content"].strip() == letter and voice in (None, bool(one["want_voice"])) for one in sent[resume.get("sent_before", 0):]) and not (
-            len(letter) < 40 and trigger == "creator" and not ctx.messaged_creator and not resume.get("alerts"))
+            len(letter) < 40 and trigger == "creator" and not ctx.messaged_creator and not resume.get("alerts") and not resume.get("plan_asked"))
 
     def checkpoint_tool(
         index: int, call_id: str, name: str, arguments: dict[str, Any], *, recovering: bool = False,
@@ -1206,7 +1243,7 @@ def run_episode(
         nonlocal nudge_step
         if name == "sleep" and (before := resume.get("asleep") or resume.get("asleep_before")):  # what she has said in the call that was put off still holds
             said = sleep_decision(arguments, config.default_sleep_hours)
-            if not said["chosen"] and before.get("chosen"):
+            if not said["chosen"] and not said["unclear"] and before.get("chosen"):
                 arguments = {**arguments, "wake_in_hours": before["wake_in_hours"]}
             if not said["intention"] and (resume.get("asleep") or not said["chosen"]):
                 arguments = {**arguments, "intention": before.get("intention") or ""}
@@ -1224,6 +1261,13 @@ def run_episode(
                 not_yet(sleep_decision(arguments, config.default_sleep_hours))
                 result = ("Sleep deferred. Another call of this reply has failed or was cut off: see above. Find out what has become of it before you "
                           "repeat it, or call `sleep` if it no longer matters.")
+            elif name == "sleep" and not resume.get("hours_asked") and steps < max_steps and sleep_decision(arguments, config.default_sleep_hours)["unclear"]:
+                resume.update(hours_asked=True, asleep=sleep_decision(arguments, config.default_sleep_hours))  # once, and then the usual hours hold
+                result = (f"Sleep deferred. `wake_in_hours` is a number of hours, for example 1.5 or 48, and {str(arguments['wake_in_hours'])[:60]!r} is none. "
+                          "Call `sleep` again.")
+            elif name == "sleep" and plan_forgotten() and not sleep_decision(arguments, config.default_sleep_hours)["intention"]:
+                resume["asleep"] = sleep_decision(arguments, config.default_sleep_hours)
+                result = f"Sleep deferred. {ask_for_plan()} Then call `sleep` again."
             elif name == "sleep" and unsent_text(index):
                 nudge_step = resume["offer_step"] = steps  # once: she may stay silent, but should do so on purpose
                 resume["asleep"] = sleep_decision(arguments, config.default_sleep_hours)
@@ -1342,10 +1386,8 @@ def run_episode(
                 try:
                     reply, used_model, taken = gentler(exc, ask, system)
                 except ProviderError as refusal:
-                    no_room = {spec for spec, error in refusal.failures if error and error.too_long
-                               and config.provider_settings(spec.partition(":")[0]).get("kind") == "ollama"}
-                    others = [spec for spec in candidates if spec not in no_room]
-                    if not no_room or refusal.waits or steps and not others:
+                    others = [spec for spec in candidates if spec not in no_room(refusal)]
+                    if not no_room(refusal) or refusal.waits or steps and not others:
                         raise
                     if not steps:
                         # Even the shortest beginning does not fit into the window of this model. Ollama can leave out a part of it, so it may, for
@@ -1361,7 +1403,7 @@ def run_episode(
                 messages[:] = taken  # saved with the reply; checkpoint_tool shares this list
             # An empty reply is no decision to stay silent. Mostly a thought has used up all the tokens that a reply may have.
             for more in (1, 2):
-                if reply.tool_calls or reply.text.strip() or not (_was_cut(reply) or _was_spoiled(reply) or shown_now()):
+                if reply.tool_calls or reply.text.strip() or not (_was_cut(reply) or _was_spoiled(reply) or owed()):
                     break
                 cut = _was_cut(reply)
                 hint = ("(Home) Your last reply reached its limit of length while you were still thinking, so nothing was said or done. Think briefly, then act."
@@ -1373,19 +1415,25 @@ def run_episode(
                     if not exc.refused:
                         raise
                     break  # the server does not allow that many
-            silent_key, unanswered = f"silent:{being_id}" + ":plan" * (trigger == "schedule"), ""  # his letter has its own attempts
+            tried_key, unanswered = f"tried:{being_id}", ""
             silent = not reply.tool_calls and not reply.text.strip()
-            if silent and (shown_now() or trigger in ANSWERED_TRIGGERS and not ctx.messaged_creator or planned and idle()):
+            if silent and unanswered_yet():
                 unanswered = (f"No answer: {used_model} returned nothing, also when asked again"
                               + (" (it used up its tokens with thinking)." if _was_cut(reply) else "."))
-                if shown_now():
-                    # What she was shown counts as read with this reply. So it goes back into the queue, but not for ever.
-                    before = store.kv_get(silent_key, 0)
-                    store.kv_set(silent_key, (before + 1) % 3)  # the next letter has its own attempts
-                    if before < 2:
-                        raise ProviderError(unanswered, retryable=True)
-            elif store.kv_get(silent_key, 0):
-                store.kv_set(silent_key, 0)
+            if silent and owed():
+                # What she was shown counts as read with this reply. So it goes back into the queue, or the conversation goes on in ten minutes, but only
+                # twice. A new letter and a new alert have attempts of their own.
+                newest = [row["id"] for row in store.query(
+                    "SELECT MAX(id) AS id FROM messages WHERE read_episode_id = ? UNION ALL "
+                    "SELECT MAX(id) FROM life_signals WHERE episode_id = ? AND consumed_at IS NULL", (episode_id, episode_id))]
+                tried, before = store.kv_get(tried_key) or (0, None)
+                tried = tried + 1 if before == newest else 1
+                store.kv_set(tried_key, [tried, newest] if tried < 3 else None)
+                if tried < 3:
+                    raise ProviderError(unanswered, retryable=True)
+                resume["settled"] = True
+            elif store.kv_get(tried_key):
+                store.kv_set(tried_key, None)
             if used_model != preferred and on_event:
                 on_event("model_failover", {
                     "being_id": being_id,
@@ -1555,14 +1603,14 @@ def run_episode(
                     "(Home) " + ("Your letter was delivered. " if sent_as_text else "" if silent else "Your previous text was not sent. It stays in your journal as an inner thought. ")
                     + f"{he_has_got()} If there is something for them that they have not got, call `message_creator`. If tool calls are unavailable, "
                     "you may instead start your next reply with `/message_creator ` followed only by the letter you want to send. "
-                    "You can also call `sleep` or simply stay silent.")})
+                    "If you prefer to stay silent, call `sleep` or say so.")})
                 with store.tx() as c:
                     c.execute(
                         "UPDATE episodes SET messages=?, resume_state=? WHERE id=?",
                         (json.dumps(messages, ensure_ascii=False), json.dumps(resume), episode_id),
                     )
                 continue
-            if not silent and (_was_cut(reply) or _was_spoiled(reply)) and resume.get("broke_off", 0) < 2 and steps < max_steps:
+            if not silent and not sent_as_text and (_was_cut(reply) or _was_spoiled(reply)) and resume.get("broke_off", 0) < 2 and steps < max_steps:
                 resume["broke_off"] = resume.get("broke_off", 0) + 1  # this is no decision to end the waking either
                 messages.append({"role": "user", "text": (
                     "(Home) Your last reply broke off after these words, so what you wanted to do then was not done. "
@@ -1573,11 +1621,8 @@ def run_episode(
                         (json.dumps(messages, ensure_ascii=False), json.dumps(resume), episode_id),
                     )
                 continue
-            if plan_due and not planned and not resume.get("plan_asked") and not resume.get("without_habits") and steps < max_steps:
-                # His letter or an alert has woken her at the hour of her plan. It ends with this waking, so she is asked whether it is done.
-                resume["plan_asked"] = True
-                messages.append({"role": "user", "text": (
-                    f"(Home) The hour of your plan has come: \"{state['intention']}\". If it is not done yet, do it now. Otherwise call `sleep`.")})
+            if plan_forgotten():
+                messages.append({"role": "user", "text": f"(Home) {ask_for_plan()} Otherwise call `sleep`."})
                 with store.tx() as c:
                     c.execute(
                         "UPDATE episodes SET messages=?, resume_state=? WHERE id=?",
@@ -1593,7 +1638,7 @@ def run_episode(
         fallback_text = " / ".join(sent_texts[-2:])[:280]
         if unanswered and fallback_text:
             unanswered = f"{fallback_text} (Then {unanswered.removeprefix('No answer: ')})"
-        summary = sleep_info.get("summary") or unanswered or fallback_text or QUIET
+        summary = unanswered or sleep_info.get("summary") or fallback_text or QUIET
         mood = sleep_info.get("mood") or state.get("mood") or "calm"
         wake_hours = float(sleep_info.get("wake_in_hours") or config.default_sleep_hours)
         ended = utc_now()
@@ -1607,9 +1652,9 @@ def run_episode(
         alarm = alarm_ahead(latest_state, since=min(began, ended))  # the clock can have been set right meanwhile
         # Her plan holds until its hour, and then ends with the first waking in which she has done anything, whatever has woken her: a model can
         # return nothing or only words. It also ends whenever she goes to sleep without a new one, unless she could not see it.
-        still_open = not sleep_info and (not plan_due or idle())
+        still_open = bool(unanswered) or not sleep_info and (not plan_due or idle())
         if sleep_info.get("chosen"):
-            alarm, still_open = next_wake, False
+            alarm, still_open = next_wake, bool(unanswered)
         elif alarm:
             next_wake, still_open = alarm, True
         intention = sleep_info.get("intention") or ""

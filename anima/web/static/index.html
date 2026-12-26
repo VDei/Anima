@@ -169,10 +169,10 @@
   </div>
 
   <!-- Model Switcher Dialog -->
-  <dialog id="model-dialog" class="modal modal-medium">
+  <dialog id="model-dialog" class="modal modal-medium" aria-labelledby="model-dialog-title">
     <div class="modal-head">
       <div>
-        <h2 data-i18n="model_dialog_title">Switch Language Model</h2>
+        <h2 id="model-dialog-title" data-i18n="model_dialog_title">Switch Language Model</h2>
         <p class="modal-sub" data-i18n="model_dialog_desc">
           Personality, memory, and identity remain intact when switching models.
         </p>
@@ -226,10 +226,10 @@
   </dialog>
 
   <!-- Modern Split-Pane Settings Dialog (Linear / Raycast Style) -->
-  <dialog id="settings-dialog" class="modal modal-wide">
+  <dialog id="settings-dialog" class="modal modal-wide" aria-labelledby="settings-title">
     <div class="modal-head">
       <div>
-        <h2 data-i18n="settings_title">Home Settings & Connections</h2>
+        <h2 id="settings-title" data-i18n="settings_title">Home Settings & Connections</h2>
         <p class="modal-sub" data-i18n="settings_subtitle">Configure autonomy, models, integrations, MCP servers, Tailscale peers, and monitors.</p>
       </div>
       <button type="button" class="icon-btn" id="close-settings-modal" data-i18n-label="close" aria-label="Close">×</button>
@@ -515,7 +515,7 @@
                   <input id="set-email-smtp" type="text" placeholder="smtp.gmail.com">
                 </div>
               </div>
-              <p class="muted" data-i18n="email_senders_hint">Letters from the allowed senders count as yours, unless your mail provider marks them as forged (dmarc=fail).</p>
+              <p class="muted" data-i18n="email_senders_hint">Letters from the allowed senders count as yours, unless your mail provider marks them as forged (dmarc=fail). Before anything that cannot be undone she asks once more.</p>
               <div>
                 <label class="field-label" for="set-email-maildir" data-i18n="email_maildir">Local Maildir Path (optional offline inbox)</label>
                 <input id="set-email-maildir" type="text" placeholder="/home/anima/maildir">
@@ -569,7 +569,7 @@
                 <button type="button" class="chip small-chip" data-preset="filesystem">+ Filesystem MCP</button>
                 <button type="button" class="chip small-chip" data-preset="http">+ Custom HTTP MCP</button>
               </div>
-              <p class="muted" data-i18n="mcp_pages_hint">Through a server that opens web pages every resident can read this page with all letters, and with a browser also decide on it.</p>
+              <p class="muted" data-i18n="mcp_pages_hint">Through a server that opens web pages every resident can read this page with all letters, and with a browser also decide on it. A server that can write in a folder that holds the home can change every switch.</p>
               <div class="two-col">
                 <div>
                   <label class="field-label" for="mcp-name" data-i18n="mcp_name">Server Name</label>

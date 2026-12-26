@@ -243,8 +243,9 @@ def _calendar_windows(cfg: dict[str, Any], *, saved: bool = False) -> tuple[int,
             raise ValueError(f"Calendar config.{key} must be an integer >= {minimum}.")
         return value
 
-    return (number("hours_ahead", 36, 1), number("meeting_prep_minutes", 60),
-            number("urgent_prep_minutes", 25))
+    hours, urgent = number("hours_ahead", 36, 1), number("urgent_prep_minutes", 25)
+    # Who sets only the urgent one gets it: the usual 60 of the other must not cut it. Nothing is seen beyond the hours.
+    return hours, number("meeting_prep_minutes", max(60, min(urgent, 60 * hours))), urgent
 
 
 _FIELD_RE = re.compile(r"<input\b", re.IGNORECASE)
@@ -1408,6 +1409,8 @@ class MonitorEngine:
                 cooldown_minutes=cooldown,
                 wake_if_urgent=True,
             )
+            if sig["deduped"]:  # she has heard of this text a while ago, and of another one since. If it stays, the first look after the cooldown tells it
+                new_state.update(content_hash=before, hash_of=kept["hash_of"])
             emitted.append(sig)
         return emitted, new_state
 

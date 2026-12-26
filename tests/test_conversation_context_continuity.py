@@ -366,7 +366,7 @@ def test_failed_and_unconfirmed_message_creator_excluded_from_summary_and_dream(
                     tool_calls=[ToolCall(id="f1", name="message_creator", arguments={"text": "FAILED-DELIVERY-SHOULD-NOT-APPEAR"})],
                 )
             world.store.tx = orig_tx  # type: ignore[method-assign]
-            return Reply(text="")
+            return Reply(text="It did not work.")
 
         world.router.complete = fake_ep_fail  # type: ignore[method-assign]
         res = world.handle_creator_input("Trigger failing reply", channel="telegram", wake_async=False)
@@ -375,7 +375,6 @@ def test_failed_and_unconfirmed_message_creator_excluded_from_summary_and_dream(
 
         ep_row = world.store.query_one("SELECT id, summary FROM episodes ORDER BY id DESC LIMIT 1")
         assert ep_row is not None
-        assert ep_row["summary"].startswith("No answer: ")
         assert "FAILED-DELIVERY-SHOULD-NOT-APPEAR" not in ep_row["summary"]
 
         # 2. Synthetic episode containing error, missing tool result, spoofed tool_name, and one persisted voice delivery.
@@ -453,12 +452,12 @@ def test_failed_and_unconfirmed_message_creator_excluded_from_summary_and_dream(
                         ToolCall(id="ff1", name="message_creator", arguments={"text": "FAILED-FILE-SKIP", "file_path": "../missing.md"}),
                     ],
                 )
-            return Reply(text="")
+            return Reply(text="There is no such file.")
 
         world.router.complete = fake_ep_file_fail  # type: ignore[method-assign]
         assert world.handle_creator_input("Send bad file", channel="telegram", wake_async=False)["ok"]
         ep_fail = world.store.query_one("SELECT id, summary FROM episodes ORDER BY id DESC LIMIT 1")
-        assert ep_fail is not None and ep_fail["summary"].startswith("No answer: ")
+        assert ep_fail is not None and "FAILED-FILE-SKIP" not in ep_fail["summary"]
 
         dream_prompts: list[str] = []
 

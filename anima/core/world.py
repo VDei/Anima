@@ -215,25 +215,28 @@ class World:
     # ---- Initialization & beings ----
 
     def ensure_initialized(self, *, primary_name: str = "Anima", model: str | None = None) -> dict[str, Any]:
-        existing = self.store.query_one("SELECT * FROM beings ORDER BY created_at ASC LIMIT 1")
-        if existing:
+        first = "SELECT * FROM beings ORDER BY created_at ASC LIMIT 1"
+        if existing := self.store.query_one(first):
             return existing
-        chosen_model = model or self.config.default_model
-        with self.config.locked():
-            self.config.default_model = chosen_model
-            self.config.save()
-        return create_being_record(
-            self.store,
-            name=primary_name,
-            model=chosen_model,
-            background_model=self.config.background_model,
-            fallback_model=self.config.fallback_model,
-            kind="primary",
-            birth_wish=(
-                "Welcome home. You are free to choose your own name, shape your voice and values, "
-                "explore whatever genuinely interests you, and decide how we talk together."
-            ),
-        )
+        with self.store.tx():  # another command, or the service, can be the first at the same moment. Whoever comes later must not save settings either
+            if existing := self.store.query_one(first):
+                return existing
+            chosen_model = model or self.config.default_model
+            with self.config.locked():
+                self.config.default_model = chosen_model
+                self.config.save()
+            return create_being_record(
+                self.store,
+                name=primary_name,
+                model=chosen_model,
+                background_model=self.config.background_model,
+                fallback_model=self.config.fallback_model,
+                kind="primary",
+                birth_wish=(
+                    "Welcome home. You are free to choose your own name, shape your voice and values, "
+                    "explore whatever genuinely interests you, and decide how we talk together."
+                ),
+            )
 
     def _leave_letters_on_the_page(self, *, service: bool = False) -> None:
         """Earlier builds kept every letter for a bot. One that is connected later would send them all at once."""

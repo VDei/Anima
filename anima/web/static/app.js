@@ -167,7 +167,7 @@
       int_github_tg_title: "GitHub, Telegram & Animals",
       mcp_connected_title: "Connected MCP Servers",
       mcp_hint: "Beings can also propose new MCP servers via /approve",
-      mcp_pages_hint: "Through a server that opens web pages every resident can read this page with all letters, and with a browser also decide on it.",
+      mcp_pages_hint: "Through a server that opens web pages every resident can read this page with all letters, and with a browser also decide on it. A server that can write in a folder that holds the home can change every switch.",
       mcp_add_title: "Add MCP Server (stdio or HTTP)",
       mcp_connect_btn: "Add & Sync Tools",
       fed_heading: "Cross-Instance Federation (Mica ↔ Tess)",
@@ -182,7 +182,7 @@
       cal_paths_label: "Local .ics Files (one per line)",
       cal_cli_label: "Optional Calendar CLI Command",
       cal_cli_hint: "Reminders need a command that prints iCalendar data (.ics). Other text can only be read.",
-      email_senders_hint: "Letters from the allowed senders count as yours, unless your mail provider marks them as forged (dmarc=fail).",
+      email_senders_hint: "Letters from the allowed senders count as yours, unless your mail provider marks them as forged (dmarc=fail). Before anything that cannot be undone she asks once more.",
       enable_email_channel: "Creator Email Forwarding",
       enable_email_triage: "Bills & Security Triage",
       enable_web: "Web Search & Public Page Reading",
@@ -260,6 +260,7 @@
       dream_unreadable: "Nothing was consolidated: the model's answer was not a readable dream.",
       approve: "Approve",
       approve_command: "The approval covers this command. The files that it starts can be changed later.",
+      approve_holds_home: "This folder holds the home itself. Whoever can write there can change every switch.",
       reject: "Reject",
       cancel: "Cancel",
       check_now: "Check now",
@@ -526,7 +527,7 @@
       int_github_tg_title: "GitHub, Telegram і Тваринки",
       mcp_connected_title: "Підключені MCP-сервери",
       mcp_hint: "Істота також може сама запропонувати новий MCP через /approve",
-      mcp_pages_hint: "Через сервер, який відкриває вебсторінки, кожен мешканець може прочитати цю сторінку з усіма листами, а через браузер і вирішувати на ній.",
+      mcp_pages_hint: "Через сервер, який відкриває вебсторінки, кожен мешканець може прочитати цю сторінку з усіма листами, а через браузер і вирішувати на ній. Сервер, який може писати в папці, де лежить дім, може змінити будь-який перемикач.",
       mcp_add_title: "Додати MCP-сервер (stdio або HTTP)",
       mcp_connect_btn: "Додати і Синхронізувати",
       fed_heading: "Федерація між інстансами (Міка ↔ Тес)",
@@ -541,7 +542,7 @@
       cal_paths_label: "Локальні .ics файли (по одному на рядок)",
       cal_cli_label: "Команда CLI календаря (необов'язково)",
       cal_cli_hint: "Для нагадувань команда має друкувати дані iCalendar (.ics). Інший текст можна лише прочитати.",
-      email_senders_hint: "Листи з дозволених адрес вважаються твоїми, якщо поштовий сервіс не позначив їх як підроблені (dmarc=fail).",
+      email_senders_hint: "Листи з дозволених адрес вважаються твоїми, якщо поштовий сервіс не позначив їх як підроблені (dmarc=fail). Перед чимось незворотним вона перепитає.",
       enable_email_channel: "Пересилання листів творця",
       enable_email_triage: "Тріаж рахунків і безпеки",
       enable_web: "Веб-пошук і читання публічних сторінок",
@@ -619,6 +620,7 @@
       dream_unreadable: "Нічого не осмислено: відповідь моделі не вдалося прочитати як сон.",
       approve: "Схвалити",
       approve_command: "Дозвіл стосується лише цієї команди. Файли, які вона запускає, можна змінити й потім.",
+      approve_holds_home: "У цій папці лежить сам дім. Хто може в ній писати, може змінити будь-який перемикач.",
       reject: "Відхилити",
       cancel: "Скасувати",
       check_now: "Перевірити",
@@ -905,11 +907,16 @@
     let fm;
     while ((fm = fenceRe.exec(src)) !== null) {
       if (fm.index > pos) segments.push({ type: "text", content: src.slice(pos, fm.index) });
-      segments.push({ type: "code", lang: (fm[1] ?? fm[2]).trim().split(/\s/)[0] || "text", content: fm[3].replace(/\n$/, "") });
+      // In a list the whole block is indented like its fence, which can stand right behind the number. That is no part of the code, as far as every line has it.
+      const code = fm[3].replace(/\n[ \t]*$/, "").split("\n");
+      let indent = src.slice(src.lastIndexOf("\n", fm.index - 1) + 1, fm.index + fm[0].indexOf("`")).replace(/\S/g, " ");
+      while (code.some((ln) => ln.trim() && !ln.startsWith(indent))) indent = indent.slice(0, -1);
+      segments.push({ type: "code", lang: (fm[1] ?? fm[2]).trim().split(/\s/)[0] || "text", content: code.map((ln) => ln.slice(indent.length)).join("\n") });
       pos = fm.index + fm[0].length;
     }
     if (pos < src.length) segments.push({ type: "text", content: src.slice(pos) });
 
+    let indents = [];  // of the points above the present one, also if there is code between them
     for (const seg of segments) {
       if (seg.type === "code") {
         const copyBtn = el("button", {
@@ -960,6 +967,7 @@
       };
 
       for (const ln of lines) {
+        if (/^(?![-*•]\s|\d+\.\s)\S/.test(ln)) indents = [];  // an indented text still belongs to its point
         const trim = ln.trim();
         if (!trim) {
           flushPara();
@@ -998,6 +1006,9 @@
           const number = olMatch && ln.search(/\S/) + ":" + olMatch[1];
           const li = el("li", olMatch && number !== lastNumber ? { value: olMatch[1] } : {});
           lastNumber = number;
+          const indent = ln.match(/^\s*/)[0].replace(/\t/g, "    ").length;
+          indents = [...indents.filter((one) => one < indent), indent];
+          if (indents.length > 1) li.style.marginLeft = `${1.5 * Math.min(indents.length - 1, 5)}em`;  // a phone has no room for more
           appendInlineMarkdown(li, ulMatch ? ulMatch[1] : olMatch[2]);
           listEl.appendChild(li);
           continue;
@@ -1022,7 +1033,7 @@
     document.querySelectorAll("[data-i18n-label]").forEach((node) => {
       for (const name of ["aria-label", "title"]) if (node.hasAttribute(name)) node.setAttribute(name, t(node.dataset.i18nLabel));
     });
-    applyTheme(themePref);
+    applyTheme(localStorage.getItem("anima_ui_theme") || "auto");  // he may have chosen another one in another tab
     document.querySelectorAll(".lang-btn").forEach((btn) => {
       choose(btn, btn.dataset.lang === lang);
     });
@@ -1047,6 +1058,13 @@
     return "Good evening";
   }
 
+  // Nothing in a closed side bar can have the focus. With the keyboard he goes on at the button that has opened it.
+  function closeSidebar() {
+    const bar = $("sidebar");
+    if (bar.classList.contains("open") && bar.contains(document.activeElement)) $("btn-toggle-sidebar").focus({ preventScroll: true });
+    bar.classList.remove("open");
+  }
+
   function renderBeings() {
     const list = $("beings-list");
     list.replaceChildren();
@@ -1063,7 +1081,7 @@
             class: "being-item" + (b.id === activeBeingId ? " active" : ""),
             ...(b.id === activeBeingId && { "aria-current": "true" }),
             onclick: () => {
-              $("sidebar")?.classList.remove("open");
+              closeSidebar();
               loadBeing(b.id).catch((err) => showToast(err.message));
             },
           },
@@ -1176,7 +1194,7 @@
             type: "button",
             ...removes(img.name),
             onclick: () => {
-              if (sending.has(activeBeingId)) return;
+              if (slipped || sending.has(activeBeingId)) return;
               pendingImages.splice(idx, 1);
               renderAttachPreview();
               updateResidentControls();
@@ -1252,6 +1270,21 @@
     keepNewestLetter();
   }, true);
   new ResizeObserver(keepNewestLetter).observe($("chat-feed"));  // another tab, a banner, a longer draft
+
+  // A browser opens six connections to a home at most. Over a slow line photos would take them all, and whatever he presses would wait for them.
+  const pictures = [];
+  let loaders = 0;
+  async function loadPictures() {
+    if (loaders === 2) return;
+    loaders += 1;
+    await null;  // until all letters are drawn: the newest picture comes first
+    while (pictures.length) {
+      const [img, src] = pictures.pop();
+      if (!img.isConnected) continue;  // of somebody who is no longer shown
+      await new Promise((done) => { img.onload = img.onerror = done; img.src = src; });
+    }
+    loaders -= 1;
+  }
 
   function renderLetters() {
     const feed = $("chat-feed");
@@ -1358,11 +1391,14 @@
           return "";
         };
         if (a.kind === "image" || (a.kind === "room_file" && /^image\/(png|jpeg|webp)$/.test(a.mime_type))) {
-          imgBox.append(el("img", { class: "msg-img", src: a.kind === "image" ? `/api/media/${encodeURIComponent(a.filename)}` : sent, alt: a.filename,
+          const img = el("img", { class: "msg-img", alt: a.filename,
             onerror: async (ev) => {
               const why = a.kind === "image" ? "" : await refusal().catch(() => "");
               ev.target.replaceWith(el("span", { class: "msg-file", text: `📎 ${a.filename}${why ? ": " + why : ""}` }));
-            } }));
+            } });
+          imgBox.append(img);
+          pictures.push([img, a.kind === "image" ? `/api/media/${encodeURIComponent(a.filename)}` : sent]);
+          loadPictures();
         } else if (a.kind === "room_file") {
           imgBox.append(el("a", { class: "msg-file", href: sent, download: a.filename, text: `📎 ${a.filename}`,
             onclick: () => refusal().then((why) => why && showToast(why)).catch(() => showToast(t("no_connection"))) }));
@@ -1461,10 +1497,21 @@
     }
   }
 
+  // A long text has a scroll bar of its own. After something is drawn anew he goes on reading where he was.
+  function placesIn(box) {
+    const at = (node) => `${entryOf(node)} ${[...(node.closest("[data-key]") || box).querySelectorAll(".code-view")].indexOf(node)}`;
+    const places = new Map([...box.querySelectorAll(".code-view")].filter((node) => node.scrollTop).map((node) => [at(node), node.scrollTop]));
+    return () => { for (const node of places.size ? box.querySelectorAll(".code-view") : []) node.scrollTop = places.get(at(node)) || 0; };
+  }
+
   // What stands in an entry is fetched when he opens it, and again after each refresh, which opens it anew.
   function fillWhenOpen(entry, known, id, kind, views) {
     let shown;
-    const show = () => entry.replaceChildren(entry.firstChild, ...views(shown = known.get(id)));
+    const show = () => {
+      const goOn = placesIn(entry);
+      entry.replaceChildren(entry.firstChild, ...views(shown = known.get(id)));
+      goOn();
+    };
     if (known.has(id)) show();
     const address = `/api/beings/${encodeURIComponent(activeBeingId)}/${kind}/${id}`;
     entry.addEventListener("toggle", () => {
@@ -1627,7 +1674,11 @@
     for (const f of files) {
       const key = `${activeBeingId}/${f.path}`;
       const box = el("div");
-      const show = ({ content, picture }) => box.replaceChildren(picture ? el("img", { src: picture, alt: f.path }) : el("pre", { class: "code-view", text: content }));
+      const show = ({ content, picture }) => {
+        const goOn = placesIn(box);
+        box.replaceChildren(picture ? el("img", { src: picture, alt: f.path }) : el("pre", { class: "code-view", text: content }));
+        goOn();
+      };
       const read = async () => {
         openFiles.set(key, await api(`/api/beings/${encodeURIComponent(activeBeingId)}/room?path=${encodeURIComponent(f.path)}`));
         show(openFiles.get(key));
@@ -1719,8 +1770,10 @@
     const top = box.scrollTop > 0 || open.size ? box.getBoundingClientRect().top : Infinity;
     const reading = [...box.children].find((node) => node.dataset.key && node.getBoundingClientRect().bottom > top);
     const stood = reading?.getBoundingClientRect().top;
+    const goOn = placesIn(box);
     draw();
     for (const node of box.querySelectorAll("details")) node.open = open.has(entryOf(node));
+    goOn();
     const again = reading && [...box.children].find((node) => node.dataset.key === reading.dataset.key);
     if (again) box.scrollTop += again.getBoundingClientRect().top - stood;
     if (focused) focused()?.focus({ preventScroll: true });
@@ -1731,6 +1784,19 @@
   let drawLater = null;
   document.addEventListener("pointerdown", () => { drawAt = Date.now() + 2000; }, true);
   for (const end of ["pointerup", "pointercancel"]) document.addEventListener(end, () => { drawAt = Date.now() + 50; }, true);
+
+  // The second tap of two can hit a button that has just come under his finger: that of the next request, or "Send" below the settings that he has saved.
+  // For a second it does not count there. `detail` does not tell, because with a finger some browsers call each tap the first one.
+  let tap = null;
+  let slipped = false;
+  new MutationObserver(() => { if (tap && !tap.gone && !tap.on.getClientRects().length) tap.gone = Date.now(); })
+    .observe(document.body, { subtree: true, childList: true, attributes: true });
+  document.addEventListener("click", (ev) => {
+    slipped = ev.detail > 0 && tap && !tap.on.contains(ev.target) && Date.now() - (tap.gone || tap.at) < 1000
+      && Math.hypot(ev.clientX - tap.x, ev.clientY - tap.y) < 40;
+    const on = ev.detail && ev.target.closest("button, dialog");  // 0 with the keyboard
+    if (!slipped) tap = on && { on, x: ev.clientX, y: ev.clientY, at: Date.now() };
+  }, true);
 
   function renderAll() {
     clearTimeout(drawLater);
@@ -1768,6 +1834,7 @@
       const body = String(p.body || "");
       return `From: ${sender} | To: ${to} | Subject: ${subj}\n${body}`;
     }
+    const holds = p.holds_home ? `\n${t("approve_holds_home")}` : "";
     if (item.action_type === "register_mcp") {
       // Quoted, an argument with spaces or line breaks cannot pass for something else.
       const shown = (part) => (/^[\w@%+=:,./~-]+$/.test(part) ? part : JSON.stringify(part));
@@ -1775,11 +1842,11 @@
       const envs = (p.env_keys || []).join(", ") || "(none)";
       const priv = (p.allow_private ? " | allow_private=true" : "") + (p.replaces ? " | replaces the existing server of this name" : "");
       const headers = Object.entries(p.headers || {}).map(([name, key]) => `${name}<-$${key}`).join(", ");
-      return `MCP for all residents: ${p.name || "?"} (${p.transport || "stdio"}${priv})\nTarget: ${tgt}\nEnv keys: ${envs}${headers ? `\nHeaders: ${headers}` : ""}${p.transport === "http" ? "" : `\n${t("approve_command")}`}`;
+      return `MCP for all residents: ${p.name || "?"} (${p.transport || "stdio"}${priv})\nTarget: ${tgt}${holds}\nEnv keys: ${envs}${headers ? `\nHeaders: ${headers}` : ""}${p.transport === "http" ? "" : `\n${t("approve_command")}`}`;
     }
     if (item.action_type === "add_connector") {
       const note = p.kind === "calendar_cli_cmd" ? `\n${t("approve_command")}` : "";
-      return `Connector (${p.kind || "?"}): ${p.value || ""}${p.replaces ? `\nReplaces: ${p.replaces}` : ""}${note}`;
+      return `Connector (${p.kind || "?"}): ${p.value || ""}${holds}${p.replaces ? `\nReplaces: ${p.replaces}` : ""}${note}`;
     }
     try {
       return "Payload: " + JSON.stringify(p);
@@ -1789,7 +1856,7 @@
   }
 
   async function runButtonAction(ev, fn) {
-    if (ev?.detail > 1) return;  // the second half of a double click may hit a button that has just appeared
+    if (ev?.detail > 1 || slipped) return;  // the second half of a double click may hit a button that has just appeared
     const btn = ev?.currentTarget;
     const again = btn && btn === document.activeElement && refind(btn);
     const work = `${btn?.id} ${activeBeingId}`;
@@ -2813,11 +2880,11 @@
   $("set-theme-select")?.addEventListener("change", (e) => applyTheme(e.target.value));
   $("btn-toggle-sidebar")?.addEventListener("click", () => $("sidebar")?.classList.toggle("open"));
   document.querySelector(".workspace").addEventListener("click", (e) => {
-    if (!e.target.closest("#btn-toggle-sidebar")) $("sidebar").classList.remove("open");
+    if (!e.target.closest("#btn-toggle-sidebar")) closeSidebar();
   });
 
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") $("sidebar").classList.remove("open");
+    if (e.key === "Escape") closeSidebar();
     if ((e.metaKey || e.ctrlKey) && e.key === ",") {
       e.preventDefault();
       openSettings("general");
@@ -2906,6 +2973,7 @@
 
   $("chat-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (slipped && e.submitter) return;  // Enter has no submitter
     const recipient = overview?.being?.id;
     if (!recipient || recipient !== activeBeingId || recipient !== requestedBeingId) return;
     const input = $("chat-input");
@@ -3032,7 +3100,7 @@
   /* ---- Settings Navigation & Resource Actions ---- */
   $("btn-settings").addEventListener("click", () => openSettings("general"));
   $("btn-open-integrations")?.addEventListener("click", () => {
-    $("sidebar").classList.remove("open");
+    closeSidebar();
     openSettings("mcp");
   });
   $("close-settings-modal").addEventListener("click", () => $("settings-dialog").close());

@@ -34,7 +34,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from ..core.being import BeingRoom
+from ..core.being import BeingRoom, one_apostrophe, one_key
 from ..core.charter import written_earlier
 from ..core.world import HOME_COMMANDS, ApprovalBusy, World, is_creator_command
 from ..tools.connectors import wrap_untrusted_external
@@ -64,6 +64,7 @@ OPENAI_STT_URL = "https://api.openai.com/v1/audio/transcriptions"
 _MAX_PERMANENT_DELIVERY_FAILURES = 3
 _MAX_UPDATE_ATTEMPTS = 3
 REST_WITHIN = 1.5  # seconds. The app sends an album, a long text, or a comment and what is forwarded with it as several messages right behind each other
+OUT_OF_REACH_AFTER = 600.0  # seconds without an answer of Telegram. A shorter interruption is no news
 _ATTACHMENTS = {"photo": "photo", "voice": "voice message", "animation": "GIF", "document": "file"}
 _UNSEEN_KINDS = {"video": "a video", "video_note": "a round video", "audio": "an audio file", "story": "a story", "poll": "a poll", "dice": "a dice",
                  "rich_message": "a message without words", "paid_media": "paid media", "game": "a game", "widget": "a widget", "invoice": "an invoice",
@@ -71,6 +72,8 @@ _UNSEEN_KINDS = {"video": "a video", "video_note": "a round video", "audio": "an
 MAX_INCOMING_AUDIO_BYTES = 20 * 1024 * 1024  # Telegram Bot API getFile download limit (20 MB)
 MAX_THUMB_BYTES = 1 * 1024 * 1024
 _STATIC_IMAGE_MIMES = frozenset({"image/jpeg", "image/jpg", "image/png", "image/webp"})
+# The end of a name behind the @, with the comma after it. What is joined to a name belongs to it: @Nora's, @nora.k and @Nora-Lee are not Nora.
+_NAME_ENDS_RE = re.compile(r"(?!['.@-]*\w)(?:[,.:;!?\u2026\u2013\u2014-]+(?=[\s\w/]))?\s*")
 
 
 class _CommandReplay(Exception):
@@ -190,7 +193,7 @@ class TelegramBridge:
         self._approval_cursor = 0
         self._destination: ContextVar[str | None] = ContextVar("telegram_destination", default=None)
         # All parts of one delivery (text, voice and files) have the same owner.
-        # Service notifications have no conversational owner or quotable body.
+        # Service notifications have no conversational owner, and their words are not kept.
         self._sender: ContextVar[str | None] = ContextVar("telegram_sender", default="primary")
         self._thread: threading.Thread | None = None
         self._last_stt_reason = "not_configured"
@@ -388,8 +391,8 @@ class TelegramBridge:
         place = self._destination.get(), key
         return self._unsaved[place] if place in self._unsaved else self.world.store.kv_get(key, default)
 
-    def _send_notice(self, chat_id: str, text: str) -> int:
-        token = self._sender.set(None)
+    def _send_notice(self, chat_id: str, text: str, sender: str | None = None) -> int:
+        token = self._sender.set(sender)
         try:
             return self.send_text(chat_id, text)
         finally:
@@ -411,7 +414,7 @@ class TelegramBridge:
             sender = entry.get("sender")
             if sender and self.world.store.query_one("SELECT id FROM beings WHERE id=?", (sender,)):
                 return sender, entry["text"]
-            return None, ""
+            return (None if sender else ""), ""  # "" is the home itself
         # Older caches only contained strings, and also what the home itself had sent. Only the words of a letter lead to a resident.
         old = re.fullmatch(r"(\[[^\]\n]*\]\n)?(.+?)…?", str(self.world.store.kv_get("telegram_sent_context", {}).get(f"{chat_id}:{message_id}") or "").strip(), re.S)
         writers = [row["id"] for row in self.world.store.query(
@@ -421,9 +424,28 @@ class TelegramBridge:
                 "SELECT identity_snapshot FROM identity_history WHERE being_id = ?", (row["id"],))))] if old else []
         if len(writers) == 1:  # otherwise it is not clear who has written it
             return writers[0], old[2]
-        if self.world.store.query_one("SELECT id FROM beings WHERE id!='primary' LIMIT 1"):
-            return None, ""
-        return "primary", ""
+        return (None if self._has_company() else "primary"), ""
+
+    def _has_company(self) -> bool:
+        return bool(self.world.store.query_one("SELECT id FROM beings WHERE id!='primary' LIMIT 1"))
+
+    def _addressed(self, text: str) -> tuple[str | None, str]:
+        """Whom he means with the name behind the @, and the words after it. "" if nobody or several have this name, None if the text is no address."""
+        if not text.startswith("@"):
+            return None, text
+        behind = text[1:].lstrip()
+        name, words = [*behind.split(None, 1), "", ""][:2]
+        known = [row["name"] for row in self.world.store.query("SELECT name FROM beings UNION SELECT id FROM beings")]
+        for one in sorted(known, key=len, reverse=True):  # a name can have several words, and begin with that of somebody else
+            if one_key(behind[:len(one)]) == one_key(one) and (end := _NAME_ENDS_RE.match(one_apostrophe(behind[len(one):]))):
+                name, words = behind[:len(one)], behind[len(one) + end.end():]
+                break
+        found = self.world.get_being(name) if name else None
+        # He can also begin with the name that somebody else has in Telegram. Where there is only one resident, such a letter is meant for her.
+        # But a command behind a wrong name would pass for words then, and nobody would tell him.
+        if name and not found and not self._has_company() and not is_creator_command(words):
+            return None, text
+        return (found or {}).get("id", ""), words
 
     def _advance_offset(self, next_offset: int) -> None:
         if next_offset <= 0:
@@ -970,6 +992,7 @@ class TelegramBridge:
                         f"\"{reason}\"\n\n"
                         f"Reply /allow_computer {mins} to approve, or /deny_computer to deny."
                         + (f"\n{others} more waiting after this." if others else ""),
+                        sender=str(cu_pending.get("being_id") or "primary"),  # so an answer to it means her, as one to a letter of hers does
                     )
                     if last_sent.partition("|")[0] != req_ts.partition("|")[0]:  # not only once more
                         self._note("telegram_last_cu_message", [destination, number])
@@ -1233,7 +1256,7 @@ class TelegramBridge:
         if not kind:
             return ""
         text = str(msg.get("text") or msg.get("caption") or "").strip()
-        if self._forwarded_author(msg) or not re.match(r"(@\s*\S+\s+)?/", text):  # nothing may be added to a command
+        if self._forwarded_author(msg) or not self._addressed(text)[1].startswith("/"):  # nothing may be added to a command
             text = f"{text}\n\n[Creator sent a {kind}, but it could not be received: {error}]".strip()
         rest = {k: v for k, v in msg.items() if k not in _ATTACHMENTS}
         try:
@@ -1315,7 +1338,7 @@ class TelegramBridge:
             bot = self._current_token().rpartition(":")[0]
             key = json.dumps([bot, chat_id, album])
             albums = store.kv_get("telegram_albums", {})
-            owners = {albums[key]} if key in albums else set()
+            owners, answered = {albums[key]} if key in albums else set(), set()
             bindings = store.kv_get("telegram_recipients", {})
             routes = []
             for item in batch:
@@ -1331,15 +1354,12 @@ class TelegramBridge:
                     owners.add(bindings[route])
                 elif self._forwarded_author(message):  # its caption is no address
                     owners = owners or {self._rest_of_a_long_letter(message, chat_id, "primary", addressed=False, forwarded=True)}
-                elif caption.startswith("@"):
-                    parts = caption[1:].split(None, 1)
-                    found = self.world.get_being(parts[0]) if parts else None
-                    owners.add(found["id"] if found else "")
+                elif (named := self._addressed(caption)[0]) is not None:
+                    owners.add(named)
                 elif isinstance(reply, dict):
                     recipient, _ = self._reply_target(chat_id, reply.get("message_id", 0), include_creator=True)
-                    owners.add(recipient or "")
-            if not owners and not store.query_one("SELECT id FROM beings WHERE id!='primary' LIMIT 1"):
-                owners.add("primary")
+                    answered.add(recipient or "")
+            owners = (owners or answered) if self._has_company() else {"primary"}  # whom he names comes before whom he answers
             # An ambiguous first batch must not fall through to primary
             # when Telegram supplies the caption only on a later update.
             owner = owners.pop() if len(owners) == 1 else ""
@@ -1375,11 +1395,8 @@ class TelegramBridge:
         key = self._sent_key(chat_id, msg.get("message_id") or 0)
         paired = chat_id == str(self.world.config.telegram_chat_id or "").strip()
         before = self.world.store.telegram_letter("inbound", key) if paired else None  # not of a command, nor of what was refused or has never arrived
-        elsewhere = False
-        if text.startswith("@") and not author:
-            name, *rest = text[1:].split(None, 1) or [""]
-            elsewhere = (self.world.get_being(name) or {}).get("id") != (before or {}).get("sender")
-            text = "".join(rest).strip()
+        named, text = (None, text) if author else self._addressed(text)
+        elsewhere = named is not None and named != (before or {}).get("sender")
         shows = any(msg.get(kind) for kind in _ATTACHMENTS)  # with the same words it is another picture
         if paired and not author and (elsewhere or is_creator_command(text) or (shows and before["text"] == text if before else text or shows)):
             self._advance_offset(uid + 1)
@@ -1470,9 +1487,12 @@ class TelegramBridge:
             reply_target, quoted = None, ""
             if isinstance(replied, dict):
                 reply_target, quoted = self._reply_target(chat_id, replied.get("message_id", 0), include_creator=True)
+                if reply_target == "":  # the home has not kept its own words, but Telegram sends them along
+                    quoted = str(replied.get("text") or "")
             # A temporary download or storage error may outlive a rename.
             # Bind retries and text-only fallbacks to the first recipient.
-            address = text.startswith("@") and not author
+            named, words = (None, text) if author else self._addressed(text)
+            address = named is not None
             route = [self._current_token().rpartition(":")[0], chat_id, original or upd]
             route_id = hashlib.sha256(json.dumps(route, sort_keys=True).encode()).hexdigest()
             store = self.world.store
@@ -1489,8 +1509,7 @@ class TelegramBridge:
                     continue
                 being_id = pinned
             if address:
-                parts = text[1:].split(None, 1)
-                found = self.world.get_being(pinned or parts[0]) if parts else None
+                found = self.world.get_being(pinned or named) if pinned or named else None
                 if not found:
                     # Reject before downloading any media. A missing or ambiguous
                     # address never grants permission to deliver to primary.
@@ -1498,11 +1517,11 @@ class TelegramBridge:
                     self._send_notice(chat_id, "Unknown or ambiguous recipient. Please resend using @<being-id>.")
                     continue
                 being_id = found["id"]
-                text = parts[1].strip() if len(parts) == 2 else ""
+                text = words
             elif isinstance(replied, dict):
                 if pinned or reply_target:
                     being_id = pinned or reply_target
-                elif not home_command:
+                elif not home_command and self._has_company():
                     self._advance_offset(uid + 1)
                     self._send_notice(chat_id, "Cannot identify a conversation. Use @<being-id> or the requested command.")
                     continue
@@ -1685,7 +1704,7 @@ class TelegramBridge:
                     rel_room_path = f"inbox/{room_name}"
 
                     with inspect_download(media_path, raw_doc) as source:
-                        extracted = extract_document_text(source, mime_type=mime)
+                        extracted = extract_document_text(source, mime_type=mime, max_chars=500_000)  # as much as `room_file` reads
                         rendered_pages = []
                         if extracted.get("kind") == "pdf" or media_path.suffix.lower() == ".pdf":
                             vis_info = find_pdf_visual_pages(source, max_pages=4)
@@ -1705,13 +1724,17 @@ class TelegramBridge:
                             )
                         else:
                             # Save full extracted UTF-8 text alongside so she can read/search the entire document
+                            copy = extracted_text.encode("utf-8")
+                            cut = extracted.get("truncated") or len(copy) > BeingRoom.MAX_FILE_BYTES
+                            if cut:  # a larger file could be read only in parts. The search in it knows the mark at the end
+                                begin = copy[:BeingRoom.MAX_FILE_BYTES - 500].decode("utf-8", errors="ignore")
+                                copy = (f"{begin}\n\n...[truncated, only the first {len(begin):,} characters are kept here. "
+                                        f"The original is `{rel_room_path}`]").encode("utf-8")
                             txt_name = save_download(
-                                inbox_dir, f"{Path(safe_name).stem}.extracted.txt",
-                                extracted_text.encode("utf-8")[:BeingRoom.MAX_FILE_BYTES], receipt=receipt, retry=retry,
-                                pending=pending,
+                                inbox_dir, f"{Path(safe_name).stem}.extracted.txt", copy, receipt=receipt, retry=retry, pending=pending,
                             ).name
                             extracted_rel = f"inbox/{txt_name}"
-                            saved = "partial extraction" if extracted.get("truncated") else "full text"
+                            saved = "partial extraction" if cut else "full text"
                             doc_lines.append(
                                 f"Extracted preview ({len(extracted_text):,} chars extracted{pages_info}; "
                                 f"{saved} saved at `{extracted_rel}` — use `room_file(action='read', path='{extracted_rel}')` "
@@ -1768,10 +1791,14 @@ class TelegramBridge:
                 # Before bot-scoped caches, a reply was always rendered from
                 # Telegram's quote, even when it included a message ID.
                 legacy_quote = self._quote(replied.get("text") or replied.get("caption"))
-                if reply_target == being_id:
+                if address or reply_target in (being_id, ""):  # whom he names, he shows it himself, also if it stands between him and somebody else
                     part = msg.get("quote") or {}  # he has marked a part of a long letter
                     if part.get("is_manual") and part.get("text") and not quoted.startswith("[Forwarded. "):
                         quoted = part["text"]
+                    if reply_target and reply_target != being_id:
+                        name = self.world.names_of([reply_target])
+                        his = store.telegram_letter("inbound", self._sent_key(chat_id, replied.get("message_id", 0)))
+                        quoted = f"[{'Your creator to ' * bool(his)}{name}]\n" + (quoted.removeprefix(f"[{name}]\n") or "(a message without words)")
                     reply_context = self._quote(quoted) if replied.get("message_id") else legacy_quote
                     if replied.get("message_id") and not quoted and (replied.get("text") or replied.get("caption")):
                         reply_context = "(an older message, whose words are not at hand here)"
@@ -1839,11 +1866,11 @@ class TelegramBridge:
                 handled += 1
         return handled
 
-    def _report(self, token: str, problem: str, meaning: str = "") -> None:
-        """For the page, and once for the log: it is tried again all the time."""
+    def _report(self, token: str, problem: str, meaning: str = "", *, kind: str = "") -> None:
+        """For the page, and once for the log: it is tried again all the time. The words of one `kind` can change from one attempt to the next."""
         self._last_poll = token, problem
-        if (token, problem) not in self._told_problems:
-            self._told_problems.add((token, problem))
+        if (token, kind or problem) not in self._told_problems:
+            self._told_problems.add((token, kind or problem))
             log.warning("Telegram hands out no messages: %s%s", problem, meaning)
 
     def start(self) -> None:
@@ -1852,6 +1879,7 @@ class TelegramBridge:
         self._stop.clear()
 
         def _loop() -> None:
+            token, failing_since = "", None
             while not self._stop.is_set():
                 pause = 4.0  # after an error, or without a token: one may still be set later
                 try:
@@ -1862,15 +1890,22 @@ class TelegramBridge:
                     else:
                         self.deliver_pending()
                         more = self.poll_once()
+                        if token and self._last_poll[1]:
+                            log.warning("Telegram hands out messages again.")
                         self._last_poll = token, ""
                         self._told_problems.clear()  # if one of them comes back, that is news
                         if self.enabled:
                             pause = 0.0 if more else 1.0
-                except urllib.error.HTTPError as exc:
-                    if 400 <= exc.code < 500 and exc.code != 429:
-                        self._report(token, self._error_text(exc), ". 401 and 404 mean that it does not know the token of the bot.")
+                    failing_since = None
                 except Exception as exc:
                     log.debug("Telegram poll error: %s", exc)
+                    failing_since = failing_since or time.monotonic()  # which stands still while the computer sleeps
+                    if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500 and exc.code != 429:
+                        self._report(token, self._error_text(exc), ". 401 and 404 mean that it does not know the token of the bot.")
+                        failing_since = None
+                    elif time.monotonic() - failing_since > OUT_OF_REACH_AFTER:
+                        self._report(token, f"Every attempt of the last ten minutes has failed: {self._error_text(exc)}",
+                                     ". Is this computer online? Behind a proxy the home needs HTTPS_PROXY in its environment.", kind="out of reach")
                 self._stop.wait(pause)
 
         self._thread = threading.Thread(target=_loop, name="anima-telegram", daemon=True)

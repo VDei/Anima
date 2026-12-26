@@ -745,8 +745,9 @@ class ChatGPTAuth:
                 return
 
             if not got_callback.is_set():
-                _set_attempt_status({"state": "error", "error": "Sign-in timed out. If the home runs on another computer than your browser, "
-                                                                "use `anima chatgpt connect --no-browser` there."})
+                _set_attempt_status({"state": "error", "error": "Sign-in timed out. " + (
+                    "If the home runs on another computer than your browser, use `anima chatgpt connect --no-browser` there."
+                    if open_browser else "Type the command again and use its new link.")})
                 return
 
             cb = result_box.get("params") or {}

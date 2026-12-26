@@ -384,6 +384,7 @@ a:hover { text-decoration: underline; }
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  overflow-y: auto;  /* on a phone held sideways a request and the letters do not fit one below the other */
   background: var(--bg);
 }
 
@@ -565,6 +566,7 @@ a:hover { text-decoration: underline; }
 
 /* ---- Segmented Tab Strip ---- */
 .nav-strip {
+  flex: none;  /* or the tabs are cut before the page scrolls */
   padding: 8px 24px;
   border-bottom: 1px solid var(--border);
   background: var(--bg);
@@ -618,7 +620,7 @@ a:hover { text-decoration: underline; }
 
 /* ---- Main Panels ---- */
 .main {
-  flex: 1;
+  flex: 1 0 200px;  /* the letter box needs that much */
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -950,6 +952,7 @@ a:hover { text-decoration: underline; }
   display: flex;
   flex-direction: column;
   gap: 8px;
+  overflow-y: auto;  /* four photos need more */
   transition: border-color 0.15s, box-shadow 0.15s;
 }
 .composer:focus-within {
@@ -1450,6 +1453,7 @@ input:focus, select:focus, .settings-group textarea:focus {
   border: 1px solid var(--border);
   object-fit: cover;
 }
+.msg-img:not([src]) { display: none; }  /* it waits for its turn, and would look broken */
 .card img { max-width: 100%; margin-top: 6px; border-radius: 10px; }
 .attach-preview { display: flex; flex-wrap: wrap; gap: 6px; }
 .attach-chip {
@@ -1534,10 +1538,11 @@ details summary {
     width: 270px;
     z-index: 40;
     transform: translateX(-105%);
-    transition: transform 0.2s ease;
+    visibility: hidden;  /* or the focus of the keyboard wanders through what nobody sees */
+    transition: transform 0.2s ease, visibility 0.2s;
     box-shadow: var(--shadow-lg);
   }
-  .sidebar.open { transform: translateX(0); }
+  .sidebar.open { transform: translateX(0); visibility: visible; transition: transform 0.2s ease; }  /* the keyboard can go there at once */
   .mobile-only { display: inline-flex; }
   .topbar { padding: 10px 14px; gap: 8px; }
   .nav-strip { padding: 6px 14px; overflow-x: auto; }

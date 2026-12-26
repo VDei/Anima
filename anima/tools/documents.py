@@ -14,6 +14,7 @@ import contextlib
 import errno
 import hashlib
 import html
+import itertools
 import json
 import mimetypes
 import os
@@ -30,9 +31,9 @@ import zipfile
 import zlib
 from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
-from typing import Any
+from typing import Any, Iterable
 
-from .web import guess_charset, page_text, visible_text
+from .web import guess_charset, page_text, unescape, visible_text, with_bars
 
 MAX_DOC_BYTES = 20 * 1024 * 1024
 MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024
@@ -583,9 +584,18 @@ def _extract_pdf_stdlib(raw: bytes, *, max_chars: int) -> tuple[str, int | None,
     return text, page_count, partial
 
 
-def _written_in(page: Any) -> list[str]:
-    """What somebody has filled into the fields of a page, typed onto it or remarked beside it. pypdf keeps that apart from the text."""
+def _links(addresses: Iterable[Any], text: str) -> list[str]:
+    """The addresses behind the words of a page, each once, unless it stands there anyway. They must not push out the words of the next pages."""
+    known = dict.fromkeys(one.removeprefix("mailto:") for one in addresses if isinstance(one, str) and _ADDRESS_RE.match(one))
+    lines = [f"[Link on the page] {one}" for one in itertools.islice(known, 500) if one not in text]
+    kept = [line for line, size in zip(lines, itertools.accumulate(map(len, lines))) if size <= 5000]
+    return kept + ["[This page has more links, which are not listed.]"] * (len(kept) < len(lines) or len(known) > 500)
+
+
+def _written_in(page: Any, text: str) -> list[str]:
+    """What somebody has filled into the fields of a page, typed onto it or remarked beside it, and where its links lead. pypdf keeps that apart from the text."""
     found: dict[int, tuple[Any, str]] = {}  # one field can stand on the page several times, as three boxes to choose from do
+    links: list[Any] = []
     with contextlib.suppress(Exception):  # a broken list must not cost the text of the page
         for one in page["/Annots"]:
             with contextlib.suppress(Exception):  # nor a broken entry the others
@@ -594,14 +604,17 @@ def _written_in(page: Any) -> list[str]:
                     note = note if "/T" in note else note["/Parent"]
                     said, label = note["/V"], note["/TU"] if "/TU" in note else note["/T"]  # as the form shows it, or as programs know it
                     name = f"Filled in: {str(label)[:200]}"
-                elif note["/Subtype"] not in ("/Link", "/Popup"):
+                elif note["/Subtype"] == "/Link":
+                    links.append(note["/A"]["/URI"])
+                    continue
+                elif note["/Subtype"] != "/Popup":
                     said = note["/Contents"]
                 else:
                     continue
                 said = ", ".join(map(str, said)) if isinstance(said, list) else said
                 if isinstance(said, str) and said.strip() and said != "/Off":  # and not the certificate of a digital signature
                     found[id(note)] = note, f"[{name}] {said}"
-    return [line for _, line in found.values()]
+    return [line for _, line in found.values()] + _links(links, text)
 
 
 def _with(written: list[str], text: str) -> str:
@@ -619,7 +632,8 @@ def _extract_pdf(path: Path, *, max_chars: int) -> dict[str, Any]:
             chunks: list[str] = []
             acc = 0
             for idx, page in enumerate(reader.pages):
-                txt = _with(_written_in(page), (page.extract_text() or "").strip())
+                txt = (page.extract_text() or "").strip()
+                txt = _with(_written_in(page, txt), txt)
                 if txt:
                     part = f"--- Page {idx + 1} ---\n{txt}"
                     chunks.append(part)
@@ -662,10 +676,12 @@ def _extract_pdf(path: Path, *, max_chars: int) -> dict[str, Any]:
             chunks = []
             acc = 0
             for idx, page in enumerate(doc):
-                txt, remarks = (page.get_text("text") or "").strip(), []
+                txt, remarks, links = (page.get_text("text") or "").strip(), [], []
                 with contextlib.suppress(Exception):  # sticky notes, for example. What is typed onto the page stands in its text already
                     remarks = [note.info["content"] for note in page.annots() if note.type[1] != "FreeText"]
-                txt = _with([f"[Written on the page] {said}" for said in remarks if said.strip()], txt)
+                with contextlib.suppress(Exception):
+                    links = [link.get("uri") for link in page.get_links()]
+                txt = _with([f"[Written on the page] {said}" for said in remarks if said.strip()] + _links(links, txt), txt)
                 if txt:
                     part = f"--- Page {idx + 1} ---\n{txt}"
                     chunks.append(part)
@@ -776,21 +792,36 @@ _FORMULA_PARTS = {"num": "(", "den": "/(", "sup": "^(", "sub": "_("}  # one half
 _BETWEEN_WORDS = {"tab": "\t", "ptab": "\t", "br": "\n", "cr": "\n", "line-break": "\n", "s": " ", "noBreakHyphen": "-", "sym": "\ufffd", **_FORMULA_PARTS}
 _NOT_SHOWN = {"del", "moveFrom", "tracked-changes", "Fallback"}  # what was deleted or moved away, and a second copy for old programs
 _BESIDE_THE_TEXT = {"frame", "note", "annotation"}  # their own paragraphs count, but not the number of a footnote or the name of a picture
-_BESIDE_THE_BODY = {"Header and footer": r"word/(?:header|footer)\d*\.xml", "Footnotes": r"word/(?:foot|end)notes\.xml", "Comments": r"word/comments\.xml"}  # files of their own in Word
+_BESIDE_THE_BODY = {  # files of their own
+    "docx": {"Header and footer": r"word/(?:header|footer)\d*\.xml", "Footnotes": r"word/(?:foot|end)notes\.xml", "Comments": r"word/comments\.xml"},
+    "odt": {"Header and footer": r"styles\.xml"},
+}
+_ROWS, _CELLS = {"tr", "table-row"}, {"tc", "table-cell", "covered-table-cell"}
+_PICTURES = {"blip", "imagedata", "image", "chart", "relIds"}  # the last one is for SmartArt
+_PICTURE = "[Here stands a picture or a chart, which this text does not show]"
+_ADDRESS_RE = re.compile(r"https?://|mailto:", re.IGNORECASE)
 
 
-def _read_paragraphs(data: bytes, kind: str) -> list[str]:
-    """The paragraphs of a document, each of them once, also one inside another, as in a text box or a footnote.
+def _more_columns(number: str | None) -> int:
+    """How many columns a cell takes beside its own. In a sheet it can be thousands."""
+    return min(20, int(number)) - 1 if number and re.fullmatch(r"[1-9]\d{0,8}", number) else 0
 
-    They are taken while the file is read: as a tree, 20 KB of a zip can need gigabytes.
+
+def _read_paragraphs(data: bytes, kind: str, targets: dict[str, str], counted: set[str]) -> list[str]:
+    """The paragraphs of a document, each of them once, also one inside another, as in a text box or a footnote. The cells of a row are one line.
+
+    They are taken while the file is read: as a tree, 20 KB of a zip can need gigabytes. `targets` are the addresses of the links in a Word file.
+    `counted` gets the lists and styles of its paragraphs, which can have numbers.
     """
     lines: list[str] = []
     begun: list[tuple[int, list[str]]] = []  # paragraphs that have not ended: their place in `lines` and their text so far
-    depth = hidden = 0
+    rows: list[list[int]] = []  # the rows that have not ended: where each of their cells begins in `lines`
+    links: list[tuple[str, int]] = []  # the links that have not ended: their address, and where their words begin in the paragraph
+    depth = hidden = more = 0
     is_text = kind == "odt"  # in a Word file only what stands in a `t`, and not where a picture is or how a field is counted
 
-    def begin(tag: str, _attributes: Any) -> None:
-        nonlocal depth, hidden, is_text
+    def begin(tag: str, attributes: dict[str, str]) -> None:
+        nonlocal depth, hidden, is_text, more
         depth += 1
         if depth > MAX_XML_DEPTH:
             raise ValueError("too many elements inside each other")
@@ -802,10 +833,27 @@ def _read_paragraphs(data: bytes, kind: str) -> list[str]:
             lines.append("")
         elif begun and name in _BETWEEN_WORDS:
             begun[-1][1].append(_BETWEEN_WORDS[name])
+        elif name in _PICTURES and lines[-1:] != [_PICTURE]:  # ODT files hold some of them in two forms
+            lines.append(_PICTURE)
+        elif name in ("hyperlink", "a"):
+            address = attributes.get("xlink:href") or targets.get(attributes.get("r:id", ""), "")
+            links.append((address.removeprefix("mailto:") if _ADDRESS_RE.match(address) else "", len(begun[-1][1]) if begun else 0))
+        elif name in ("numId", "pStyle"):
+            counted.add(f"{name} {attributes.get('w:val')}")
+        elif name in _ROWS:
+            for around in rows[-1:]:  # a table with another one inside is only a layout
+                around.clear()
+            rows.append([])
+            more = 0
+        elif rows and name in _CELLS and len(rows[-1]) < 1000:
+            rows[-1].append(len(lines))
+            more = _more_columns(attributes.get("table:number-columns-repeated"))
+        elif rows and name == "gridSpan":
+            more = _more_columns(attributes.get("w:val"))
         is_text = kind == "odt" or name == "t"
 
     def finish(tag: str) -> None:
-        nonlocal depth, hidden, is_text
+        nonlocal depth, hidden, is_text, more
         depth -= 1
         is_text = kind == "odt"
         name = tag.rpartition(":")[2]
@@ -817,6 +865,19 @@ def _read_paragraphs(data: bytes, kind: str) -> list[str]:
                 lines[place] = "".join(text).strip()
         elif begun and name in _FORMULA_PARTS:
             begun[-1][1].append(")")
+        elif name in ("hyperlink", "a"):
+            address, start = links.pop()
+            if begun and address and address not in "".join(begun[-1][1][start:]):
+                begun[-1][1].append(f" <{address}>")
+        elif rows and name in _CELLS and len(rows[-1]) < 1000:
+            rows[-1] += [len(lines)] * more
+            more = 0
+        elif name in _ROWS:
+            starts = rows.pop()
+            if len(starts) > 1:
+                cells = ["\n".join(filter(None, lines[start:end])) for start, end in zip(starts, [*starts[1:], len(lines)])]
+                # One line, unless a cell holds a whole text, as in a contract in two languages.
+                lines[starts[0]:] = [" | ".join(cell if len(cell) > 200 else " ".join(cell.split()) for cell in cells).rstrip(" |")]
 
     def refuse(*_: Any) -> None:
         raise ValueError("these documents define no entities")  # a short one can stand for gigabytes
@@ -827,6 +888,34 @@ def _read_paragraphs(data: bytes, kind: str) -> list[str]:
     parser.CharacterDataHandler = lambda text: begun[-1][1].append(text) if begun and is_text and not hidden else None
     parser.Parse(data, True)
     return [line for line in lines if line]
+
+
+def _small_part(zf: zipfile.ZipFile, name: str) -> str:
+    """A file of the archive, or nothing if it has none of this name."""
+    with contextlib.suppress(Exception):
+        if zf.getinfo(name).compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            with zf.open(name) as stream:
+                return stream.read(1_000_000).decode("utf-8", errors="replace")
+    return ""
+
+
+def _targets(zf: zipfile.ZipFile, member: str) -> dict[str, str]:
+    """The addresses of the links in a file of Word, which stand in another one."""
+    entries = re.findall(r"<Relationship(\s[^<>]*)>", _small_part(zf, f"word/_rels/{member.rpartition('/')[2]}.rels"))
+    return {known.get("Id", ""): unescape(known.get("Target", "")) for known in (dict(re.findall(r'\s(\w+)="([^"]*)"', entry)) for entry in entries)}
+
+
+def _has_numbers(zf: zipfile.ZipFile, counted: set[str]) -> bool:
+    """Whether one of these lists and styles of Word has numbers or letters, and not only dots."""
+    numbering = _small_part(zf, "word/numbering.xml")
+    kinds = {number[1] for one in re.split(r"<w:abstractNum(?=\s)", numbering)[1:]
+             if (number := re.search(r'\sw:abstractNumId="(\d+)"', one)) and re.search(r'<w:numFmt\s+w:val="(?!bullet|none)', one)}
+    lists = {f"numId {number}" for number, of in re.findall(r'<w:num\s[^<>]*?w:numId="(\d+)"[^<>]*>\s*<w:abstractNumId\s+w:val="(\d+)"', numbering) if of in kinds}
+    for style in re.split(r"<w:style(?=\s)", _small_part(zf, "word/styles.xml"))[1:]:
+        name, of = re.search(r'\sw:styleId="([^"]*)"', style), re.search(r'<w:numId\s+w:val="(\d+)"', style)
+        if name and of and f"numId {of[1]}" in lists:
+            lists.add(f"pStyle {unescape(name[1])}")
+    return not lists.isdisjoint(counted)
 
 
 def _extract_zip_xml_doc(path: Path, kind: str, member: str, *, max_chars: int) -> dict[str, Any]:
@@ -842,15 +931,18 @@ def _extract_zip_xml_doc(path: Path, kind: str, member: str, *, max_chars: int) 
                 return {"ok": False, "kind": kind, "text": "", "pages": None, "truncated": False, "extractor": "stdlib-zip", "note": f"Missing {member} in {kind} archive."}
             if zf.getinfo(member).compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):  # the others are unpacked as a whole
                 return {"ok": False, "kind": kind, "text": "", "pages": None, "truncated": False, "extractor": "stdlib-zip", "note": f"{member} is packed in a way that a {kind} does not use."}
+            counted: set[str] = set()
             with zf.open(member) as stream:  # the sizes above are only what the file says of itself
-                lines = _read_paragraphs(stream.read(MAX_UNCOMPRESSED_ZIP_BYTES), kind)
-            for title, names in _BESIDE_THE_BODY.items() if kind == "docx" else ():
+                lines = _read_paragraphs(stream.read(MAX_UNCOMPRESSED_ZIP_BYTES), kind, _targets(zf, member), counted)
+            for title, names in _BESIDE_THE_BODY[kind].items():
                 beside: list[str] = []
                 for info in [i for i in infos if re.fullmatch(names, i.filename) and i.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)][:12]:
                     with contextlib.suppress(Exception), zf.open(info) as stream:  # the body is worth more than all of them
-                        beside += _read_paragraphs(stream.read(1_000_000), kind)
+                        beside += _read_paragraphs(stream.read(1_000_000), kind, _targets(zf, info.filename), counted)
                 if beside:  # the first page often has a header of its own with the same words
                     lines += [f"\n[{title}]", *dict.fromkeys(beside)]
+            if lines and _has_numbers(zf, counted):
+                lines.append("\n[Some paragraphs have numbers that Word counts by itself, like 1. or a). This text does not show them.]")
         full = _normalize_whitespace("\n".join(lines))
         if not full:
             return {"ok": False, "kind": kind, "text": "", "pages": None, "truncated": False, "extractor": "stdlib-zip", "note": "Document contained no extractable text."}
@@ -898,7 +990,7 @@ def extract_document_text(
             return {"ok": False, "kind": "binary", "text": "", "pages": None, "truncated": False, "extractor": "", "note": "File appears to be binary (contains null bytes)."}
         decoded = page_text(raw, None)
         if suffix in (".html", ".htm") or "html" in mime:
-            decoded = visible_text(decoded)
+            decoded = visible_text(with_bars(decoded))
         full = _normalize_whitespace(decoded)
         return {
             "ok": bool(full),
@@ -959,6 +1051,23 @@ def find_pdf_visual_pages(path: Path, *, max_pages: int = 4, scan_limit: int = 6
 
     # Fallback when pypdf is unavailable: preview page 1
     return {"total_pages": 0, "visual_pages": [], "selected_pages": [1]}
+
+
+def pages_not_shown(path: str, extracted: dict[str, Any], visual: dict[str, Any], shown: list[int]) -> str:
+    """What to say about the pages of a PDF that hold an image or hardly any text and have not come as a picture. Nothing if she has got it as a whole."""
+    total, left = visual.get("total_pages") or extracted.get("pages") or 0, set(visual.get("visual_pages") or [])
+    read = [int(page) for page in re.findall(r"^--- Page (\d+) ---$", extracted["text"], re.MULTILINE)]
+    if read and not visual.get("total_pages"):  # without pypdf only the text says something: which pages have none
+        left = set(range(1, 1 + (read[-1] if extracted["truncated"] else total))).difference(read)
+    left -= set(shown)
+    if total < 2 or not left and (extracted["ok"] or total == len(shown)):
+        return ""
+    others = "with images or hardly any text: " + ", ".join(map(str, sorted(left)[:12])) + " and others" * (len(left) > 12)
+    call = f"`room_file(action='view_page', path='{path}', page=N)`"
+    if not shown:
+        return f"Tip: call {call} if visual page rendering is installed. It has {total} pages{f', some of them {others}' * bool(left)}."
+    return (f"Visual page previews attached as images: page(s) {', '.join(map(str, shown))} of {total}{f' (additional pages {others})' * bool(left)}. "
+            f"To inspect any other page visually, call {call}.")
 
 
 def render_pdf_pages(

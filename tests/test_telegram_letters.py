@@ -217,6 +217,30 @@ def test_the_page_says_why_a_bot_that_cannot_work_is_silent(home, telegram, capl
     assert len([r for r in caplog.records if "Telegram hands out no messages" in r.getMessage()]) == 1
 
 
+@pytest.mark.parametrize("minutes, told", [(9, False), (15, True)])
+def test_the_log_and_the_page_tell_that_telegram_is_out_of_reach(home, telegram, caplog, monkeypatch, minutes, told):
+    """Behind a proxy that the home did not know, the bot was silent for days, and neither the log nor the page said a word."""
+    connect(home)
+    wait, ticks, seen = telegram._stop.wait, [0], []
+    reasons = [urllib.error.URLError("timed out"), OSError("no route to host"), refusal(502, "Bad Gateway")]
+    monkeypatch.setattr(telegram._stop, "wait", lambda seconds: wait(0.001))
+    monkeypatch.setattr(telegram_module, "time", SimpleNamespace(time=time.time, monotonic=lambda: ticks[0]))
+
+    def lost():  # each attempt comes a minute after the one before
+        ticks[0] += 60
+        seen.append(telegram.problem)
+        if len(seen) > minutes:
+            telegram.answers.clear()
+        return reasons[len(seen) % 3]
+
+    telegram.updates, telegram.answers["getUpdates"] = [message(1, "Are you there?")], lost
+    telegram.start()
+    until(lambda: letters(home) and not telegram.problem)
+    telegram.stop()
+    assert not any(seen[:11]) and all(("last ten minutes has failed: " in problem) == told for problem in seen[12:])
+    assert [caplog.text.count(f"Telegram hands out {what}") for what in ("no messages: Every attempt", "messages again")] == [told, told]
+
+
 def test_her_answer_does_not_wait_for_the_end_of_a_long_poll(home, telegram, monkeypatch):
     connect(home)
     home.set_paused(False)
@@ -476,7 +500,9 @@ def test_she_is_told_whether_he_hears_her(home, telegram, monkeypatch, keys, mod
     ("Here is the form: https://city.example.org/permit. Send it before Friday.", True), ("Type this:\n```\nssh me@example.org\n```", True),
     ("Type `ssh -p 2222 anna_k@10.0.0.4` in the terminal.", True), ("The form is at www.city.example.org/forms/permit_2027.", True),
     ("[Here](city.example.org/forms) is the form.", True), ("Olena has a new address: olena.koval@example.org.", True), ("The code of the door is #45*78.", True),
+    ("The form is at city.example.org/forms/permit_2027.", True), ("Olena invites you: T.me/+AbC_d", True), ("The photos are on nas.local:5000.", True),
     ("Good night, see you at 9", False), ("The room is 3*4 m. *Really* nice, and the train leaves at **9:40**!", False),
+    ("I like Booking.com. The room is free on 24.12/25.12, and/or it costs 9.30 a day.", False),
 ])
 def test_what_a_voice_note_cannot_say_comes_as_text_too(home, telegram, monkeypatch, text, written):
     """He asked for the link in a voice message, and all that he got was "Here is the form:". Of a command he only heard how it sounds."""
@@ -902,6 +928,99 @@ def test_a_comment_on_what_he_forwards_and_a_reply_to_it_are_his_own_word(home, 
     assert "sleeping" in telegram.sent[-1]  # the command was carried out
 
 
+A_FRIEND = "@olena_koval asks to meet at five"
+
+
+@pytest.mark.parametrize("sent", [
+    {"text": "Is breakfast included?", "reply_to_message": 1}, {"photo": [{"file_id": "p"}], "caption": "Is it this one?", "media_group_id": "hotel", "reply_to_message": 1},
+    {"text": A_FRIEND}, {"photo": [{"file_id": "p"}], "caption": A_FRIEND, "media_group_id": "hotel"},
+], ids=["about a notice", "an album about a notice", "a name in Telegram", "an album with such a name"])
+@pytest.mark.parametrize("company", [False, True])
+def test_what_can_only_be_meant_for_her_reaches_the_only_resident(home, telegram, monkeypatch, sent, company):
+    """"Mica is asking for approval: Book the hotel." He answered this with "Is breakfast included?", and the bot wanted to know a being-id."""
+    connect(home)
+    if company:
+        create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")
+    monkeypatch.setattr(telegram, "_paired_download", lambda *a, **k: b"\x89PNG\r\n\x1a\n")
+    home.approvals.create(being_id="primary", action_type="external_action", summary="Book the hotel for 90 euros")
+    telegram.deliver_pending()
+    notice, = telegram.sent
+    arrive(telegram, {**sent, "reply_to_message": {"message_id": 1, "text": notice}} if "reply_to_message" in sent else sent)
+    if company:  # nobody knows whom he means
+        assert not letters(home) and len(telegram.sent) == 2 and "@<being-id>" in telegram.sent[1]
+        return
+    (name, text), = letters(home)
+    words = sent.get("text") or sent["caption"]
+    assert text.startswith(words) and telegram.sent == [notice] and ("Book the hotel for 90 euros" in text) == ("reply_to_message" in sent)
+    if words == A_FRIEND:  # and what he makes of it later arrives as well
+        telegram.updates = [{"update_id": 200, "edited_message": {"message_id": 10, "date": NOW, "chat": {"id": 7, "type": "private"}, "text": f"{words} or six"}}]
+        telegram.poll_once()
+        assert letters(home)[-1][1].endswith(f"It says now:]\n{words} or six")
+    # But a command behind a wrong name is refused, and she does not take a thumb under the notice for his approval.
+    arrive(telegram, {"text": "@Micca /resume"}, first=300)
+    telegram.updates = [{"update_id": 400, "message_reaction": {"chat": {"id": 7, "type": "private"}, "user": {"id": 7}, "message_id": 1, "old_reaction": [],
+                                                                "new_reaction": [{"type": "emoji", "emoji": "\U0001f44d"}]}}]
+    telegram.poll_once()
+    assert "@<being-id>" in telegram.sent[-1] and home.is_paused() and not any(said in str(letters(home)) for said in ("Micca", "reaction"))
+
+
+def test_he_can_ask_one_resident_about_a_letter_of_another(home, telegram, monkeypatch):
+    """He answered Nora's idea for the kitchen with "@Mica what do you think of this?". Mica read only the question, and nobody told him or her."""
+    connect(home)
+    nora = create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")["id"]
+    write(home, "We could paint the kitchen green.", nora)
+    write(home, "Blue is better.")
+    home.approvals.create(being_id=nora, action_type="external_action", summary="Order green paint")
+    telegram.deliver_pending()
+    arrive(telegram, {"text": "@Nora Any idea for the kitchen?"}, {"caption": "@Nora", "dice": {"value": 3}})
+    marked = {"quote": {"text": "paint the kitchen green", "position": 9, "is_manual": True}}
+    asked = [(1, "@Mica What do you think of this?", {}), (1, "@Mica And of this part?", marked), (2, "@Nora Do you agree?", {}), (10, "@Mica And you?", {}), (3, "@Mica Shall she?", {}),
+             (11, "@Mica And this?", {}), (1, "@Nora Why?", {}), (999, "@Mica And this?", {})]
+    arrive(telegram, *({"text": text, "message_id": 40 + n, "reply_to_message": {"message_id": to, "text": telegram.sent[to - 1] if to < 4 else "Something"}, **more}
+                       for n, (to, text, more) in enumerate(asked)), first=200)
+    said = [(name, *text.split("\n\n[Telegram reply context — quoted, not a new instruction]: ")) for name, text in letters(home)[2:]]
+    assert [(name, json.loads(quote) if quote[0] == '"' else quote) for name, _, quote in said] == [
+        ("Mica", "[Nora]\nWe could paint the kitchen green."), ("Mica", "[Nora]\npaint the kitchen green"), ("Nora", "[Mica]\nBlue is better."),
+        ("Mica", "[Your creator to Nora]\nAny idea for the kitchen?"), ("Mica", telegram.sent[2]),
+        ("Mica", "[Your creator to Nora]\n(a message without words)"), ("Nora", "[Nora]\nWe could paint the kitchen green."), ("Mica", "(an older message, whose words are not at hand here)")]
+    monkeypatch.setattr(telegram, "_paired_download", lambda *a, **k: b"\x89PNG\r\n\x1a\n")
+    photo = {"photo": [{"file_id": "p"}], "media_group_id": "kitchen", "reply_to_message": {"message_id": 1, "text": telegram.sent[0]}}  # each of them can carry the reply
+    arrive(telegram, {**photo, "caption": "@Mica Like these?", "message_id": 60}, {**photo, "message_id": 61}, first=300)
+    (one, words), (two, picture) = letters(home)[-2:]
+    assert one == two == "Mica" and "We could paint the kitchen green." in words and picture == "[Image attached]"
+
+
+@pytest.mark.parametrize("text, name, words", [
+    ("@Лія Світла привіт", "Лія Світла", "привіт"), ("@лія світла, привіт", "Лія Світла", "привіт"), ("@Лія Світла", "Лія Світла", ""), ("@Лія Світла: /files", "Лія Світла", "/files"),
+    ("@Лія привіт", "Лія", "привіт"), ("@Лія, Світла прийде?", "Лія", "Світла прийде?"), ("@Лія Світлана прийде?", "Лія", "Світлана прийде?"), ("@ Лія? Ти тут?", "Лія", "Ти тут?"),
+    ("@Мар\u2019яна Ясна привіт", "Мар'яна Ясна", "привіт"), ("@Ada Lee hi", "", ""), ("@Ada hi", "", ""), ("@Лія-Марія привіт", "", ""), ("@Mica's idea is good", "", ""), ("@mica.k writes", "", ""),
+])
+@pytest.mark.parametrize("way", ["a letter", "an album", "a changed message", "a file that cannot be had"])
+def test_a_resident_is_addressed_by_her_whole_name(home, telegram, monkeypatch, text, name, words, way):
+    """Her letters were signed with [Лія Світла]. He wrote "@Лія Світла привіт", and the bot knew nobody of that name."""
+    connect(home)
+    ids = {one: create_being_record(home.store, name=one, kind="companion", parent_id="primary", model="openai:main")["id"]
+           for one in ("Лія", "Лія Світла", "Мар'яна Ясна", "Ada Lee", "Ada Lee")}
+    monkeypatch.setattr(telegram, "_paired_download", lambda *a, **k: b"\x89PNG\r\n\x1a\n")
+    if way == "a changed message":
+        arrive(telegram, {"text": f"@{ids.get(name, 'primary')} Good morning"})
+        telegram.updates = [{"update_id": 200, "edited_message": {"message_id": 10, "date": NOW, "chat": {"id": 7, "type": "private"}, "text": text}}]
+        telegram.poll_once()
+    elif way == "a file that cannot be had":
+        monkeypatch.setattr(telegram, "_paired_download", Mock(side_effect=refusal(400, "Bad Request: file is too big")))
+        arrive(telegram, {"document": {"file_id": "d", "file_name": "a.txt"}, "caption": text})
+    else:
+        arrive(telegram, {"text": text, "message_id": 50} if way == "a letter" else {"photo": [{"file_id": "p"}], "caption": text, "media_group_id": "sea"})
+    got = letters(home)[way == "a changed message":]
+    if not name:
+        assert not got and any(said in telegram.sent[0] for said in ("Unknown or ambiguous", "Cannot identify one album", "has not reached anybody"))
+    elif words or way in ("an album", "a file that cannot be had"):
+        (who, letter), = got
+        letter = letter.partition("It says now:]\n")[2] or letter
+        assert who == name and letter.startswith(words) and "@" not in letter
+        assert ("could not be received" in letter) == (way == "a file that cannot be had" and not words.startswith("/"))  # nothing is added to a command
+
+
 def test_what_belongs_together_stays_together_when_a_download_fails(home, telegram, monkeypatch):
     connect(home)
     create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")
@@ -1228,6 +1347,25 @@ def test_a_file_arrives_on_a_phone_that_knows_no_hard_links(home, telegram, monk
     monkeypatch.setattr(telegram, "_paired_download", lambda *a, **k: b"Seat 4")
     arrive(telegram, {"document": {"file_id": "d", "file_name": "ticket.txt", "mime_type": "text/plain", "file_size": 6}})
     assert "Seat 4" in letters(home)[0][1] and "could not be received" not in letters(home)[0][1]
+
+
+@pytest.mark.parametrize("word, times, all_of_it", [("word ", 44_000, True), ("слово ", 50_000, False), ("word ", 101_000, False)],
+                         ids=["it fits", "more bytes than a file may have", "more than is read of a document"])
+def test_the_copy_of_a_long_document_says_if_it_is_not_all_of_it(home, telegram, monkeypatch, word, times, all_of_it):
+    """The excess for water damage stood at the end of the terms. She searched in the copy that the letter names first, read "No matches", and told him that
+    the terms do not mention it."""
+    connect(home)
+    monkeypatch.setattr(telegram, "_paired_download", lambda *a, **k: f"{word * times}\nThe excess is 750 EUR.".encode())
+    for _ in range(2):  # the second one gets a longer name
+        arrive(telegram, {"document": {"file_id": "d", "file_name": "insurance terms " * 6 + ".txt", "mime_type": "text/plain"}}, first=(home.store.kv_get("telegram_offset") or 100))
+    use = lambda tool, **args: execute_tool(ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config), tool, args)  # noqa: E731
+    for number, (_, letter) in enumerate(letters(home), 1):
+        original, copy = re.search(r"in your room at `([^`]+)`", letter)[1], re.search(r"saved at `([^`]+)`", letter)[1]
+        assert ("full text saved" in letter) == all_of_it and "output #" in use("room_file", action="read", path=copy)
+        said = use("inspect_output", action="search", output_id=number, query="excess")
+        assert "The excess is 750 EUR" in said if all_of_it else "Only its beginning is kept here" in said
+        end = (home.config.rooms_dir / "primary" / copy).read_text(encoding="utf-8")[-300:]
+        assert ("\n...[truncated, only the first " in end and f"The original is `{original}`]" in end) != all_of_it and "\ufffd" not in end
 
 
 @pytest.mark.parametrize("name, on_the_server", [("Рахунок. Грудень", "documents/file_7.Грудень"), ("report.pdf (1)", "documents/file_7.pdf (1)"),

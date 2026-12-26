@@ -790,6 +790,11 @@ def test_web_requests_about_mcp_servers_are_checked_like_the_others(world: World
         assert _req(f"{base}/local/toggle", "POST", {})[0] == 400
         assert world.mcp.get_server("local")["enabled"]
         assert _req(f"{base}/{'9' * 30}/delete", "POST", {})[0] == 404
+        # The page sends an empty list if he has typed the whole line into the field of the command.
+        assert _req(base, "POST", {"name": "fetch", "command": "uvx mcp-server-fetch", "args": [], "sync": False})[0] == 200
+        assert [world.mcp.get_server("fetch")[key] for key in ("command", "args")] == ["uvx", ["mcp-server-fetch"]]
+        status, _, body = _req(base, "POST", {"name": "work", "command": "cat work.ics | grep Team", "args": [], "sync": False})
+        assert status == 400 and b"only a shell understands '|'" in body and not world.mcp.get_server("work")
     finally:
         srv.shutdown()
         srv.server_close()
@@ -1221,6 +1226,23 @@ def test_a_server_of_her_own_has_the_same_files_as_her_shell(world: World, tmp_p
     assert f"\n{on_the_list}\n" in said
 
 
+def test_a_command_from_outside_that_gets_a_file_of_a_room_finds_its_own_files(world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """After an update his calendar ended "with the exit code 127", and a server of his could not open its own script: both ran in her room now,
+    because one of their arguments was a file there."""
+    (room := world.config.rooms_dir.resolve() / "primary").mkdir(parents=True, exist_ok=True)
+    (tools := tmp_path / "program" / "tools").mkdir(parents=True)
+    monkeypatch.chdir(tools.parent)
+    (room / "plan.ics").write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:x\nSUMMARY:Dentist\nDTSTART:20260317T120000Z\nEND:VEVENT\nEND:VCALENDAR")
+    (tools / "server.py").write_text(SERVER, encoding="utf-8")
+    (tools / "show.sh").write_text('cat "$1"', encoding="utf-8")
+    world.mcp.add_server(name="plans", command=sys.executable, args=["tools/server.py", "chat", str(room / "plan.ics")])
+    assert "ї {}" in world.mcp.call_tool("plans", "x", {})
+    world.config.mutate(lambda c: (setattr(c, "connectors_enabled", True), setattr(c, "calendar_cli_cmd", f"sh tools/show.sh '{room}/plan.ics'")))
+    assert [one["title"] for one in world.connectors.fetch_calendar_events(now_utc=datetime(2026, 3, 17, 9, tzinfo=timezone.utc))] == ["Dentist"]
+    # The other way round it runs in the room: the first file is the program, and it lies there.
+    assert connectors.command_here(world.config, ["sh", str(room / "plan.ics"), "tools/show.sh"])[1] == str(room)
+
+
 def test_no_spelling_of_a_room_gets_around_server_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     config = Config(home=tmp_path / "Application Support" / "Anima", server_mode=False)
     room = config.rooms_dir / "primary"
@@ -1385,7 +1407,7 @@ def test_a_program_that_the_service_does_not_find_is_named_with_the_remedy(
     world.mcp.add_server(name="github", command=command, args=["-y", "@modelcontextprotocol/server-github"])
     trouble = world.mcp.sync_tools("github")["error"]
     assert f"'{command}'" in trouble and world.mcp.list_servers()[0]["last_error"] == trouble
-    assert ("not found in the PATH of the home" in trouble and "`anima service install`" in trouble) == old_service
+    assert ("not found in the PATH of the home" in trouble and "`anima service install`" in trouble and "service file yourself" in trouble) == old_service
 
 
 @pytest.mark.parametrize("web", [True, False])

@@ -344,9 +344,17 @@ class ComputerController:
         if granted_at != self._granted_at:
             self._granted_at = granted_at
             perform("session_resume", {})
-        return perform(act, args)
+        if act != "type_text" or remote_url:
+            return perform(act, args)
 
-    def execute_local_action(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
+        def may_go_on() -> bool:
+            self.config.refresh()  # `anima computer revoke` is another process
+            return self._may_act(being_id)
+
+        return self.execute_local_action(act, args, may_go_on=may_go_on)
+
+    def execute_local_action(self, action: str, args: dict[str, Any], *, may_go_on: Callable[[], bool] | None = None) -> dict[str, Any]:
+        """`may_go_on` is asked now and then while a long text is typed. A bridge does not know it: the permission is in the home that has sent the text."""
         act = str(action or "").strip().lower()
         if isinstance(args.get("keys"), str):
             args = {**args, "keys": [k.strip() for k in args["keys"].replace("+", ",").split(",") if k.strip()]}
@@ -380,7 +388,7 @@ class ComputerController:
                 dy = args.get("dy")
                 return self._scroll(sys_name, dx, int(dy) if dy is not None else 0 if dx else -3)
             if act == "type_text":
-                return self._type_text(sys_name, str(args.get("text") or ""))
+                return self._type_text(sys_name, str(args.get("text") or ""), may_go_on)
             if act == "hotkey":
                 return self._hotkey(sys_name, list(args.get("keys") or []))
             return {"ok": False, "error": f"Unknown computer_use action '{act}'."}
@@ -523,7 +531,7 @@ class ComputerController:
             return {"ok": ok, "message": f"Scrolled (dx={dx}, dy={dy})." if ok else out}
         return {"ok": False, "error": "xdotool not installed."}
 
-    def _type_text(self, sys_name: str, text: str) -> dict[str, Any]:
+    def _type_text(self, sys_name: str, text: str, may_go_on: Callable[[], bool] | None = None) -> dict[str, Any]:
         if not text:
             return {"ok": False, "error": "Text cannot be empty."}
         if sys_name == "Darwin":
@@ -532,8 +540,15 @@ class ComputerController:
             ok, out = _osascript('tell application "System Events" to keystroke "v" using {command down}')
             return {"ok": ok, "message": f"Typed {len(text)} characters." if ok else out}
         if shutil.which("xdotool"):
-            ok, out = _xdotool("type", "--clearmodifiers", "--", text, timeout=10 + len(text) / 20)  # it waits 12 ms after each character
-            return {"ok": ok, "message": f"Typed {len(text)} characters." if ok else out}
+            size = 50 if may_go_on else len(text)  # it waits 12 ms after each character, and the creator can end her access meanwhile
+            for at in range(0, len(text), size):
+                if at and not may_go_on():
+                    ok, out = False, "your access has ended meanwhile."
+                else:
+                    ok, out = _xdotool("type", "--clearmodifiers", "--", text[at:at + size], timeout=10 + size / 20)
+                if not ok:
+                    return {"ok": False, "error": f"Only the first {at:,} of {len(text):,} characters were typed: {out}" if at else out}
+            return {"ok": True, "message": f"Typed {len(text)} characters."}
         return {"ok": False, "error": "xdotool not installed."}
 
     def _hotkey(self, sys_name: str, keys: list[str]) -> dict[str, Any]:

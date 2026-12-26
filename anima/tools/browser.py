@@ -70,7 +70,10 @@ _DOM_INSPECT_JS = r"""
     items.push({ ref, kind, label, href });
     ref += 1;
   }
-  const bodyText = (document.body ? document.body.innerText : '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+  // Between two cells of a table stands a tab, also behind an empty one. In a listing it is only an indent.
+  let shown = document.body ? document.body.innerText : '';
+  for (const table of document.querySelectorAll('table')) shown = shown.replace(table.innerText, (rows) => rows.replace(/\t/g, ' | '));
+  const bodyText = shown.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
   return {
     url: location.href,
     title: (document.title || '').trim(),

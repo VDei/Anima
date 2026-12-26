@@ -62,6 +62,33 @@ def _home_of(service: Path) -> str:
         return ""
 
 
+_OURS = ("ANIMA_HOME", "HF_HUB_DISABLE_XET", "PATH")  # the variables that the file itself sets
+
+
+def _his_variables(service: Path) -> dict[str, str]:
+    """What he has added to the environment in the earlier service file, for example HTTPS_PROXY: each name with its line for the new one."""
+    if not service.exists():
+        return {}
+    if service.suffix == ".plist":
+        try:
+            named = plistlib.loads(service.read_bytes()).get("EnvironmentVariables") or {}
+            return {name: f"    <key>{escape(name)}</key><string>{escape(str(value))}</string>\n" for name, value in named.items() if name not in _OURS}
+        except Exception:
+            return {"nothing, because it is damaged": ""}
+    kept: dict[str, str] = {}
+    unit = re.sub(r"(?m)^[ \t]*[#;].*\n", "", service.read_text(encoding="utf-8", errors="replace"))
+    for setting, said in re.findall(r"(?m)^[ \t]*((?:Pass|Unset)?Environment|EnvironmentFile)[ \t]*=((?:[^\\\n]|\\[\s\S])*)", unit):
+        said = said.replace("\\\n", " ").strip()  # a line can go on in the next one
+        if setting != "Environment":
+            kept[f"{setting}={said}"] = f"{setting}={said}\n"
+            continue
+        # One line can set several variables. Each stays as it is written: the quotes, `%` and the backslashes mean something to systemd.
+        for word in re.findall(r"""(?:[^ \t"'\\]|\\.|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|["'\\].*)+""", said):
+            if (name := re.match(r"""["']?([A-Za-z_]\w*)["']?=""", word)) and name[1] not in _OURS:
+                kept[name[1]] = f"Environment={word}\n"
+    return kept
+
+
 def _keep_the_other(service: Path, home: Path) -> None:
     """There is one service, so that of a second home would silently take the place of the first."""
     if (other := _home_of(service)) and Path(other).expanduser().resolve() != home.resolve():
@@ -86,6 +113,7 @@ def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False) 
     if sys_name == "Darwin":
         plist_dir = Path.home() / "Library" / "LaunchAgents"
         plist_path = plist_dir / f"{MAC_LABEL}.plist"
+        kept = _his_variables(plist_path)
         arg_xml = "\n    ".join(f"<string>{escape(a)}</string>" for a in args)
         log_out = escape(str(config.home / "service.log"))
         content = (
@@ -99,6 +127,7 @@ def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False) 
             f'    <key>ANIMA_HOME</key><string>{escape(str(config.home))}</string>\n'
             f'    <key>HF_HUB_DISABLE_XET</key><string>1</string>\n'
             f'    <key>PATH</key><string>{escape(path)}</string>\n'
+            + "".join(kept.values() if not dry_run else ()) +  # a dry run is for the eyes, and some of them are secrets
             f'  </dict>\n'
             f'  <key>StandardOutPath</key><string>{log_out}</string>\n'
             f'  <key>StandardErrorPath</key><string>{log_out}</string>\n'
@@ -113,11 +142,12 @@ def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False) 
             subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True)
             _call("launchctl", "load", "-w", str(plist_path))
             _call("launchctl", "list", MAC_LABEL)  # `load` may report an error and still exit with 0
-        return {"ok": True, "platform": "macOS", "path": str(plist_path), "content": content, "loaded": not dry_run}
+        return {"ok": True, "platform": "macOS", "path": str(plist_path), "content": content, "loaded": not dry_run, "kept": list(kept)}
 
     # Linux user systemd service (~/.config/systemd/user/anima.service)
     unit_dir = Path.home() / ".config" / "systemd" / "user"
     unit_path = unit_dir / LINUX_UNIT
+    kept = _his_variables(unit_path)
     exec_line = " ".join(_unit_word(arg).replace("$", "$$") for arg in args)
     content = (
         "[Unit]\n"
@@ -129,6 +159,7 @@ def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False) 
         f"Environment={_unit_word(f'ANIMA_HOME={config.home}')}\n"
         "Environment=HF_HUB_DISABLE_XET=1\n"
         f"Environment={_unit_word(f'PATH={path}')}\n"
+        + "".join(kept.values() if not dry_run else ()) +
         f"ExecStart={exec_line}\n"
         "Restart=always\n"
         "RestartSec=5\n\n"
@@ -142,7 +173,7 @@ def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False) 
         _call("systemctl", "--user", "daemon-reload")
         _call("systemctl", "--user", "enable", LINUX_UNIT)
         _call("systemctl", "--user", "restart", LINUX_UNIT)  # `enable --now` leaves a running one with the old file
-    return {"ok": True, "platform": "Linux", "path": str(unit_path), "content": content, "loaded": not dry_run}
+    return {"ok": True, "platform": "Linux", "path": str(unit_path), "content": content, "loaded": not dry_run, "kept": list(kept)}
 
 
 def uninstall_service() -> dict[str, Any]:

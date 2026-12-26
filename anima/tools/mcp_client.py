@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import signal
 import sqlite3
 import subprocess
@@ -32,7 +33,7 @@ from typing import Any, Callable
 from ..config import Config
 from ..core.habits import cut_short
 from ..store import Store, parse_row_id, utc_now
-from .connectors import command_here, wrap_untrusted_external
+from .connectors import command_here, needs_a_shell, wrap_untrusted_external
 from .web import (
     _NoRedirectHandler, _is_public_url, _read_bounded, contains_likely_secret, deadline_handlers, plain_http_refusal, proxy_handlers,
     redact_all_secrets, redact_known_secrets,
@@ -47,6 +48,7 @@ _SAFE_BASE_ENV_KEYS = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "
 MAX_MCP_RESPONSE_BYTES = 20_000_000  # a screenshot is sent as text
 MAX_MCP_RESULT_CHARS = 200_000
 MAX_MCP_TOOLS = 200
+_NOT_SHOWN = "(It is not shown to you.)"  # said about a picture, a sound and a file alike
 
 
 def json_as_text(value: Any, begins: str) -> Any:
@@ -55,6 +57,11 @@ def json_as_text(value: Any, begins: str) -> Any:
         with contextlib.suppress(ValueError):
             return json.loads(value)
     return value
+
+
+def _typed(line: str) -> list[str]:
+    """The words of a line as in a terminal. The path of something that exists is one word, also with a blank in it."""
+    return [line] if os.path.exists(os.path.expanduser(line)) else shlex.split(line)
 
 
 def _clean_str_list(val: Any, what: str, *, max_items: int, max_len: int) -> list[str]:
@@ -142,9 +149,10 @@ def _format_mcp_result(result: dict[str, Any]) -> str:
                 res = item["resource"]
                 uri = res.get("uri") or ""
                 txt = res.get("text") or ""
-                parts.append(f"[Resource {uri}]\n{txt}".strip())
-            elif btype == "image":
-                parts.append(f"[Image block: {item.get('mimeType') or 'image'}]")
+                unseen = f" {_NOT_SHOWN}" if res.get("blob") and not txt else ""
+                parts.append(f"[Resource {uri}]{unseen}\n{txt}".strip())
+            elif btype in ("image", "audio"):
+                parts.append(f"[{btype.capitalize()} block: {item.get('mimeType') or btype}] {_NOT_SHOWN}")
             else:
                 parts.append(json.dumps(item, ensure_ascii=False))
         data = result.get("structuredContent")
@@ -243,6 +251,12 @@ class MCPManager:
         if trans not in ("stdio", "http"):
             raise ValueError("MCP transport must be 'stdio' or 'http'.")
         clean_cmd = str(command or "").strip()
+        if trans == "stdio":  # it may be written as in a terminal
+            if isinstance(args, str) and "," not in args and not args.strip().startswith("["):
+                args = _typed(args.strip()) or None
+            # An empty list says that the line has been taken apart already. The creator may have approved it since, so it stays as it is.
+            if args is None and "\n" not in clean_cmd:
+                clean_cmd, *args = _typed(clean_cmd) or [""]
         clean_args = _clean_str_list(args, "arguments", max_items=40, max_len=1000)
         clean_url = str(url or "").strip()
         if len(clean_cmd) > 300 or len(clean_url) > 1000:
@@ -262,6 +276,8 @@ class MCPManager:
                 raise ValueError("stdio MCP server requires a non-empty 'command' (e.g. 'npx' or 'python3').")
             if any(ord(ch) < 32 for ch in clean_cmd) or any("\x00" in arg for arg in clean_args):
                 raise ValueError("MCP command contains forbidden control characters.")
+            if refusal := needs_a_shell([clean_cmd, *clean_args]):
+                raise ValueError(refusal)
             clean_url = ""
         else:
             if not clean_url.startswith(("http://", "https://")) or any(ch in clean_url for ch in ("\r", "\n", "\x00")):

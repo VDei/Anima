@@ -461,6 +461,7 @@ def build_wake_message(
     life_signals: list[dict[str, Any]] | None = None,
     included_signal_ids: list[int] | None = None,
     habit_hint: str = "",
+    plan_due: bool = False,
     zone: tzinfo | None = None,
 ) -> str:
     now_local = datetime.now(zone).strftime("%Y-%m-%d %H:%M %Z").strip()
@@ -508,6 +509,8 @@ def build_wake_message(
                 parts.append(f"Note left for your arrival (a wish, not an order): {birth_wish}")
     elif state.get("intention"):
         parts.append(f"Intention you left yourself: {state['intention']}")
+    if plan_due:
+        parts.append("The hour for it has come.")
 
     if alarm := alarm_ahead(state):
         parts.append(f"You had chosen to wake up at {_wake_time(alarm, zone)}. That {'and your intention still hold' if state.get('intention') else 'still holds'}, "

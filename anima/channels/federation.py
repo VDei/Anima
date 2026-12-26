@@ -628,7 +628,7 @@ class FederationHub:
         known = {self._route(other) for other in self.list_peers() if self._known_as(other)[0][:1] == "\x1f"}
         for row in self._addresses(tid):
             owner, local, _ = json.loads(row["key"].split(":", 1)[1])
-            if not (self._is_another_home(peer, owner) or owner in known or owner[:1] == "\x1f" and self.store.kv_get(f"fed_guest:{owner}")):
+            if not (self._is_another_home(peer, owner) or owner in known or owner[:1] in "\x00\x1f" and self.store.kv_get(f"fed_guest:{owner}")):
                 for remote, name in json.loads(row["value"]).items():
                     self._remember_recipient(self._route(peer), local, tid, remote, name)
 

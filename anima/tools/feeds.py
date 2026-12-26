@@ -7,6 +7,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from typing import Any
 
+from ..core.habits import cut_short
 from ..store import Store, utc_now
 from .web import USER_AGENT, PublicHops, _is_public_url, _read_bounded, ascii_url, deadline_handlers, page_text, strip_tags, unescape, unpacked
 
@@ -68,7 +69,7 @@ def parse_feed_xml(raw_xml: str | bytes, *, limit: int = 8) -> dict[str, Any]:
                         it["published"] = (sub.text or "").strip()[:32]
                     elif st in ("description", "summary", "encoded"):
                         if not it["summary"]:
-                            it["summary"] = _plain(sub)[:280]
+                            it["summary"] = cut_short(_plain(sub), 280)
                 if it["title"] or it["link"]:
                     items.append(it)
     elif kind != "feed":  # a sitemap, for example, or a page
@@ -95,7 +96,7 @@ def parse_feed_xml(raw_xml: str | bytes, *, limit: int = 8) -> dict[str, Any]:
                             it["published"] = (sub.text or "").strip()[:32]
                     elif st in ("summary", "content"):
                         if not it["summary"]:
-                            it["summary"] = _plain(sub)[:280]
+                            it["summary"] = cut_short(_plain(sub), 280)
                 it["link"] = links.get("alternate") or next(iter(links.values()), "")
                 if it["title"] or it["link"]:
                     items.append(it)

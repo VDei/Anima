@@ -146,7 +146,8 @@ def strip_markdown_for_speech(text: str) -> str:
 
 def leaves_something_out(text: str) -> bool:
     """Whether a voice note of this text would lack an address or a code, or could not spell it. He needs them in writing."""
-    return bool(re.search(r"`|~~~|https?://|\bwww\.|\]\(|\S@\S|#\d|\d#", text))  # also #45*78, the code of a door
+    # Also gov.ua/forms/12, t.me/+AbC and nas.local:5000, but not Booking.com, which he can remember. And #45*78, the code of a door.
+    return bool(re.search(r"`|~~~|https?://|\bwww\.|(?i:\w\.[a-z]{2,}(?:/\S|:\d))|\]\(|\S@\S|#\d|\d#", text))
 
 
 def detect_language_code(text: str, default: str = "uk-UA") -> str:

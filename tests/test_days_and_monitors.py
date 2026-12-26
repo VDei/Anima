@@ -146,6 +146,22 @@ def test_an_interval_of_an_hour_does_not_miss_meetings(home):
     assert any(s["severity"] == "urgent" for s in signals(home, "meeting_prep"))
 
 
+@pytest.mark.parametrize("config, waits, wakes", [({}, 55, 25), ({"urgent_prep_minutes": 120}, None, 115), ({"meeting_prep_minutes": 120}, 115, 25),
+                                                  ({"urgent_prep_minutes": 10 ** 15, "hours_ahead": 2}, None, 115)])
+def test_who_wants_to_be_woken_earlier_needs_one_setting(home, config, waits, wakes):
+    """She had set two hours and told him that it is done. The other setting cut them to one, and no text said that there are two."""
+    calendar(home, event("Interview", NOON))
+    home.monitors.add_monitor(kind="calendar", name="Calendar", config=config)
+    told = {}
+    for minutes in range(130, 0, -5):
+        home.monitors.tick_due(now_utc=NOON - timedelta(minutes=minutes))
+        for signal in signals(home, "meeting_prep"):
+            told.setdefault(signal["severity"], minutes)
+    assert (told.get("normal"), told["urgent"]) == (waits, wakes)
+    settings = tools_of(home)("monitor", action="add", name="x", kind="calendar", config={"minutes": 120})
+    assert "urgent_prep_minutes (25, from then on it wakes you)" in settings and "a reminder waits for your next waking" in settings
+
+
 def test_a_monitor_with_a_time_from_the_future_is_due(home):
     calendar(home)
     home.monitors.add_monitor(kind="calendar", name="Calendar")
@@ -282,6 +298,19 @@ def test_a_meeting_in_two_calendars_is_told_once_although_one_of_them_fails_now_
     told = sorted((s["category"], s["severity"], json.loads(s["detail"]).get("title", "")) for s in home.store.query("SELECT * FROM life_signals"))
     assert told == [("calendar_conflict", "urgent", ""), ("meeting_prep", "normal", "Dentist"), ("meeting_prep", "normal", "Planning"),
                     ("meeting_prep", "urgent", "Dentist"), ("meeting_prep", "urgent", "Planning")]
+
+
+@pytest.mark.parametrize("order", [1, -1], ids=["the plain one first", "the plain one last"])
+def test_of_two_copies_of_a_meeting_the_one_with_the_link_is_told(home, order):
+    """A program had copied only its title and time into the first calendar. The reminder had no link, and she said that there is none."""
+    soon, link = datetime.now(timezone.utc) + timedelta(minutes=20), "https://meet.example/abc-defg-hij"
+    copies = [calendar(home, event("a", soon, SUMMARY="Budget"), name="private.ics"),
+              calendar(home, event("b", soon, SUMMARY="Budget", DESCRIPTION=f"Join: {link}", **{"ATTENDEE;CN=Olena": "mailto:olena@example.org"}), name="work.ics")]
+    home.config.calendar_ics_paths = list(map(str, copies[::order]))
+    home.monitors.run_monitor(home.monitors.add_monitor(kind="calendar", name="Calendar"))
+    reminder, = (row["summary"] for row in home.store.query("SELECT summary FROM life_signals"))
+    for said in (reminder, tools_of(home)("connectors", action="meeting_prep")):
+        assert link in said and "Attendees: Olena" in said
 
 
 @pytest.mark.parametrize("missing, problem", [("email_maildir_path", "No mailbox is set up yet."), ("email_triage_enabled", "switched off in the settings"), ("", "")])
@@ -501,10 +530,11 @@ def test_a_zone_is_found_by_its_old_and_its_new_name(monkeypatch, tmp_path):
     """Debian has moved the old names to a package of their own, and Google still sends Europe/Kiev."""
     assert all(find_zone(name) and ZoneInfo(usual) for name, usual in _USUAL_NAMES.items())
     summer = datetime(2026, 7, 1, tzinfo=timezone.utc)
+    roots = (*zoneinfo.TZPATH, *getattr(sys.modules.get("tzdata.zoneinfo"), "__path__", ()))  # a phone has only the package
     for here, asked in (("Europe/Kyiv", "Europe/Kiev"), ("Europe/Kiev", "Europe/Kyiv")):
         folder = tmp_path / here.replace("/", "_")
         (folder / "Europe").mkdir(parents=True)
-        source = next(path for path in (Path(root) / name for root in zoneinfo.TZPATH for name in (here, asked)) if path.is_file())
+        source = next(path for path in (Path(root) / name for root in roots for name in (here, asked)) if path.is_file())
         (folder / here).write_bytes(source.read_bytes())
         with monkeypatch.context() as patched:
             patched.setitem(sys.modules, "tzdata", None)
@@ -615,7 +645,8 @@ def test_the_briefing_of_a_full_day_names_every_meeting_and_the_conflict(home):
 
 
 @pytest.mark.parametrize("known, free", [("his address for letters", True), ("his link of Google", True), ("only the link of his wife", False), ("nothing", False),
-                                         ("two addresses for letters, and he has accepted at the other one", False)])
+                                         ("two addresses for letters, and he has accepted at the other one", False),
+                                         ("two addresses for letters, and he has not answered at the other one", False)])
 def test_a_meeting_that_he_has_declined_takes_none_of_his_time(home, site, network, known, free):
     """He had solved the overlap by declining one of the two. She was told of it all the same, and woken for the meeting."""
     def invited(name, start, ben, olena):
@@ -624,7 +655,7 @@ def test_a_meeting_that_he_has_declined_takes_none_of_his_time(home, site, netwo
     entries = [invited("Budget", NOON, "ACCEPTED", "ACCEPTED"), invited("Demo", NOON + timedelta(minutes=30), "DECLINED", "ACCEPTED"),
                invited("Talk", NOON + timedelta(minutes=90), "ACCEPTED", "DECLINED")]
     if "two" in known:
-        entries[1] = entries[1].replace("END:", "ATTENDEE;PARTSTAT=ACCEPTED:mailto:office@example.org\nEND:")
+        entries[1] = entries[1].replace("END:", f"ATTENDEE;PARTSTAT={'ACCEPTED' if 'accepted' in known else 'NEEDS-ACTION'}:mailto:office@example.org\nEND:")
     calendar(home, *entries)
     if "link" in known:
         whose = "olena%40example.org" if "wife" in known else "ben%40example.com"
@@ -638,6 +669,38 @@ def test_a_meeting_that_he_has_declined_takes_none_of_his_time(home, site, netwo
     assert ("Event: Demo" in reminders) == bool(signals(home, "calendar_conflict")) == (not free)
     shown = home.connectors.format_calendar_summary(now_utc=NOON)["untrusted_text"]
     assert f"13:30 UTC{' (declined)' * free}: Demo [with Olena, Ben (declined)" in shown and "14:30 UTC: Talk [with Olena (declined), Ben]" in shown
+
+
+@pytest.mark.parametrize("case, comes", [("she has declined", True), ("she has declined this day of the series", True), ("she has declined, and his calendar names nobody", True),
+                                         ("he has declined, and the other calendar is a mirror of his", False)])
+def test_an_invitation_in_two_calendars_is_declined_only_if_both_say_so(home, site, network, case, comes):
+    """His wife was invited as well, and has declined later than he had accepted. He got no reminder of his own appointment, and the overlap was not told."""
+    def talk(ben, olena, day, start=NOON, **more):
+        return event("Talk", start, LAST_MODIFIED=f"2026030{day}T080000Z", **{f"ATTENDEE;PARTSTAT={ben}": "mailto:ben@example.com",
+                                                                            f"ATTENDEE;PARTSTAT={olena};CN=Olena": "mailto:olena@example.org"}, **more)
+
+    his, hers = [talk("ACCEPTED", "DECLINED", 1)], [talk("ACCEPTED", "DECLINED", 2)]
+    if "series" in case:
+        weekly = {"start": NOON - timedelta(days=7), "RRULE": "FREQ=WEEKLY"}
+        his, hers = [talk("ACCEPTED", "ACCEPTED", 1, **weekly)], [talk("ACCEPTED", "ACCEPTED", 1, **weekly), talk("ACCEPTED", "DECLINED", 2, RECURRENCE_ID=dates(NOON, 1))]
+    elif "nobody" in case:
+        his = [event("Talk", NOON, LAST_MODIFIED="20260301T080000Z")]
+    elif "mirror" in case:
+        his = hers = [talk("DECLINED", "ACCEPTED", 1)]
+    first, second = "/calendar/ical/ben%40example.com/private-1/basic.ics", "/mirror.ics" if "mirror" in case else "/calendar/ical/olena%40example.org/private-2/basic.ics"
+    entries, away = {first: his, second: [*hers, event("Dentist", NOON + timedelta(minutes=30))]}, set()
+    site.body = property(lambda page: b"" if page.path in away else "\n".join(["BEGIN:VCALENDAR", *entries[page.path], "END:VCALENDAR"]).encode())
+    home.config.calendar_ics_urls = [f"http://calendar.example:{site.port}{path}" for path in entries]
+    home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 180, "urgent_prep_minutes": 60})
+    told = []
+    for hours in (4, 3, 2, 1):
+        away.update([first] if hours == 2 and comes else [])  # for a moment his calendar cannot be read, and that is no news
+        home.monitors.tick_due(now_utc=NOON - timedelta(hours=hours))
+        away.clear()
+        told += [f"{hours} {row['severity']}" for row in home.store.query("SELECT severity FROM life_signals WHERE consumed_at IS NULL AND summary LIKE '%Talk%'")]
+        an_hour_later(home)
+    assert told == ["4 urgent", "3 normal", "1 urgent"] * comes  # the overlap, and two reminders
+    assert ("(declined): Talk" in home.connectors.format_calendar_summary(now_utc=NOON)["untrusted_text"]) != comes
 
 
 @pytest.mark.parametrize("field, minutes", [("DESCRIPTION", 20), ("DESCRIPTION", 600), ("LOCATION", 20)])
@@ -1035,6 +1098,20 @@ def test_a_page_has_changed_when_its_text_has_and_not_when_only_its_source_has(h
         site.body = f'<meta name="csrf-token" content="{look}"><script nonce="{look}">at = {look}</script><p id="p{look}">Price: {text}</p>'.encode()
         told += [look for s in home.monitors.run_monitor(price)["signals"] if s["created"]]
     assert told == [4]
+
+
+@pytest.mark.parametrize("wakes", [False, True])
+@pytest.mark.parametrize("texts, heard", [("Sold out, In stock, Sold out" + ", In stock" * 6, [1, 2, 5]), ("Sold out, In stock, " * 5, [1, 2, 5, 6, 9])], ids=["it stays", "by turns"])
+def test_a_page_that_changes_back_within_the_cooldown_is_told_when_that_is_over(home, site, texts, heard, wakes):
+    """The tickets were back, sold out and back again within the hour. The last that he heard was that they are sold out."""
+    tickets = home.monitors.add_monitor(kind="http", name="Tickets", config={"url": site.url, "allow_private": True, "track_change": True, "urgent_on_change": wakes})
+    told = []
+    for look, text in enumerate(filter(None, texts.split(", "))):
+        site.body = f"<p>{text}</p>".encode()
+        told += [look for s in home.monitors.run_monitor(tickets)["signals"] if s["created"]]
+        with home.store.tx() as c:  # a good quarter of an hour goes by
+            c.execute("UPDATE life_signals SET created_at=strftime('%Y-%m-%dT%H:%M:%S+00:00', created_at, '-16 minutes')")
+    assert told == heard and bool(home.get_being()["wake_requested_at"]) == wakes
 
 
 @pytest.mark.parametrize("kind, page", [

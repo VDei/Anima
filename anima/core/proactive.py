@@ -14,7 +14,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..store import Store, parse_row_id, utc_now
-from ..tools.connectors import COMMAND_ONLY, ROOM_NEEDS_SERVER_MODE, TEXT_ONLY_COMMAND, calendar_address, names_a_room
+from ..tools.connectors import (
+    COMMAND_ONLY, HOLDS_THE_HOME, ROOM_NEEDS_SERVER_MODE, TEXT_ONLY_COMMAND, calendar_address, holds_the_home, names_a_room, needs_a_shell,
+)
 from ..tools.mcp_client import no_value
 from ..tools.web import _is_public_url
 
@@ -57,6 +59,8 @@ class ApprovalQueue:
                 body_v = body_v[:max_body].rstrip() + "…"
             sender = payload.get("from") or "(unverified)"
             return f"From: {sender}\nTo: {to_v}\nSubject: {subj_v}\nBody: {body_v}"
+        # He reads it while he decides. In the notice that she gets afterwards it would only be a hint.
+        holds = f"\n{HOLDS_THE_HOME}" if payload.get("holds_home") and item.get("status") == "pending" else ""
         if atype == "register_mcp":
             name = str(payload.get("name") or "")
             trans = str(payload.get("transport") or "stdio")
@@ -70,11 +74,11 @@ class ApprovalQueue:
             hdrs = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
             hdr_line = f"\nHeaders: {', '.join(f'{k}<-${v}' for k, v in hdrs.items())}" if hdrs else ""
             note = "" if trans == "http" else f"\n{COMMAND_ONLY}"
-            return f"MCP Server for all residents: {name} ({trans}{priv})\nTarget: {target}\nEnv keys: {envs}{hdr_line}{note}"
+            return f"MCP Server for all residents: {name} ({trans}{priv})\nTarget: {target}{holds}\nEnv keys: {envs}{hdr_line}{note}"
         if atype == "add_connector":
             kind = str(payload.get("kind") or "")
             val = str(payload.get("value") or "")
-            return (f"Connector ({kind}): {val}" + (f"\nReplaces: {payload['replaces']}" if payload.get("replaces") else "")
+            return (f"Connector ({kind}): {val}{holds}" + (f"\nReplaces: {payload['replaces']}" if payload.get("replaces") else "")
                     + (f"\n{COMMAND_ONLY}" if kind == "calendar_cli_cmd" else ""))
         raw_j = json.dumps(payload, ensure_ascii=False)
         if max_body is not None and len(raw_j) > max_body:
@@ -128,7 +132,7 @@ class ApprovalQueue:
                 headers=clean_payload.get("headers") if isinstance(clean_payload.get("headers"), dict) else None,
                 allow_private=bool(clean_payload.get("allow_private", False)),
             )
-            self._keep_out_of_rooms([clean_payload["command"], *clean_payload["args"]])
+            self._look_through(clean_payload, [clean_payload["command"], *clean_payload["args"]])
         elif atype == "add_connector":
             kind = str(clean_payload.get("kind") or "").strip().lower()
             val = str(clean_payload.get("value") or "").strip()
@@ -146,7 +150,9 @@ class ApprovalQueue:
                 raise ValueError(f"The home cannot read this calendar: {public[1]}")
             clean_payload = {"kind": kind, "value": val}
             if kind == "calendar_cli_cmd":
-                self._keep_out_of_rooms(shlex.split(val))
+                if refusal := needs_a_shell(val):
+                    raise ValueError(refusal)
+                self._look_through(clean_payload, shlex.split(val))
         # In the text of a letter they can be right, as in Hebrew, and its reader sees the same as he does.
         if _TURNS_RE.search(clean_payload["to"] if atype == "send_email" else json.dumps(clean_payload, ensure_ascii=False)):
             raise ValueError("The request holds a sign that turns the reading direction, so your creator could not see what it really says. Write it without.")
@@ -269,9 +275,12 @@ class ApprovalQueue:
         elif action == "add_connector" and payload.get("kind") == "calendar_cli_cmd" and command not in ("", payload.get("value")):
             payload["replaces"] = command
 
-    def _keep_out_of_rooms(self, command: list[str]) -> None:
+    def _look_through(self, payload: dict[str, Any], command: list[str]) -> None:
+        """Which folders a command names: a room is refused, and of one that holds the home he is told."""
         if not self.world.config.server_mode and names_a_room(self.world.config, command):
             raise ValueError(ROOM_NEEDS_SERVER_MODE)
+        if holds_the_home(self.world.config, command):
+            payload["holds_home"] = True
 
     def decide(
         self,

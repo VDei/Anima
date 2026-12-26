@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import ipaddress
 import json
@@ -21,11 +22,12 @@ from typing import Any
 
 from ..channels.email_channel import addresses_in
 from ..channels.telegram import TelegramBridge, wrong_setting
-from ..config import Config
+from ..config import ZONES, Config
 from ..core.being import BeingRoom
 from ..core.world import HomeInUse, World, is_creator_command
 from ..store import parse_row_id
 from ..timezones import find_zone
+from ..tools.connectors import needs_a_shell
 from ..tools.documents import MAX_STATIC_IMAGE_BYTES, resolve_safe_room_attachment, validate_static_image_bytes
 from ..tools.web import _LOCAL_SUFFIXES
 
@@ -52,6 +54,8 @@ def _would_do_nothing(data: dict[str, Any], config: Config) -> str:
     single = data["provider_url"].get("base_url") if isinstance(data.get("provider_url"), dict) else ""
     if odd := next((text for one in (*urls, single) if (text := str(one or "").strip()) and not re.match(r"https?://", text, re.IGNORECASE)), ""):
         return f"The address of a model server begins with http:// or https://, and '{odd[:80]}' does not."
+    if isinstance(command := data.get("calendar_cli_cmd"), str) and (problem := needs_a_shell(command)):
+        return problem
     monthly, model = data.get("lora_auto_monthly", config.lora_auto_monthly), data.get("lora_base_model", config.lora_base_model)
     if monthly and not str(model or "").strip() and {"lora_auto_monthly", "lora_base_model"} & set(data):
         return "The monthly training needs a base model."
@@ -581,7 +585,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         name=str(data.get("name") or ""),
                         transport=str(data.get("transport") or "stdio"),
                         command=str(data.get("command") or ""),
-                        args=data.get("args"),
+                        args=data.get("args") or None,
                         url=str(data.get("url") or ""),
                         env_keys=data.get("env_keys"),
                         headers=data.get("headers") if isinstance(data.get("headers"), dict) else None,
@@ -833,7 +837,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 if "user_timezone" in data:
                     zone = data["user_timezone"]
                     if not isinstance(zone, str) or zone.strip() and not find_zone(zone.strip()):
-                        self._send_json({"ok": False, "error": "Use a valid IANA time zone or leave it blank."}, 400)
+                        self._send_json({"ok": False, "error": f"Use a valid IANA time zone or leave it blank. {ZONES}"}, 400)
                         return
                 for key, limit in _SETTING_LIMITS.items():  # cut in half, a command or path would look saved
                     given = data.get(key)
@@ -1085,9 +1089,12 @@ def run_ui(world: World, *, host: str | None = None, port: int | None = None, op
     tg = TelegramBridge(world)
     try:
         server = create_server(world, host=host, port=port, telegram=tg)
-    except OSError as exc:
-        raise SystemExit(f"The page cannot use port {world.config.ui_port if port is None else port}: {exc.strerror or exc}. "
-                         "Maybe the home is open there already. `--port` takes another one.") from None
+    except (OSError, OverflowError) as exc:  # OverflowError: there is no port 99999
+        hint = ("Maybe the home is open there already, or that of another user of this computer. `--port` takes another one, or for a service "
+                f"`ui_port` in {world.config.config_path}." if getattr(exc, "errno", 0) == errno.EADDRINUSE
+                else "`--host` takes an IPv4 address of this computer, and `--port` a number from 1024 to 65535.")
+        raise SystemExit(f"The page cannot use {host or world.config.ui_host}, port {world.config.ui_port if port is None else port}: "
+                         f"{str(getattr(exc, 'strerror', '') or exc).rstrip('.')}. {hint}") from None
     try:
         world.start_background()
     except HomeInUse as exc:

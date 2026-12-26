@@ -146,7 +146,7 @@ def _read_dotenv(path: Path) -> dict[str, str]:
 _ABSENT = object()  # marks a dict entry that one side of a merge does not have
 
 
-ZONES = "Names look like Europe/Kyiv, and Windows needs `pip install tzdata` for them."
+ZONES = "Names look like Europe/Kyiv. Windows and Android need `pip install tzdata` in the .venv of Anima for them, and then a restart of the home."
 
 
 def _merge(seen: Any, ours: Any, theirs: Any) -> Any:
@@ -757,8 +757,12 @@ class Config:
                             if isinstance(val, bool) or not isinstance(val, int) or val < 0:
                                 val = 14
                         setattr(cfg, key, val)
-                if isinstance(raw.get("providers"), dict):
-                    cfg.providers = raw["providers"]
+                if entries := raw.get("providers"):
+                    odd = "providers" if not isinstance(entries, dict) else next(
+                        (f"providers.{name}" for name, one in entries.items() if one and not isinstance(one, dict)), "")
+                    if odd:
+                        raise ValueError(f'{odd} must be a JSON object, as in "providers": {{"splash": {{"base_url": "http://100.64.0.7:8000/v1"}}}}')
+                    cfg.providers = entries
                 if isinstance(raw.get("api_keys"), dict):
                     cfg.api_keys = raw["api_keys"]
         cfg._synced = cfg._settings()

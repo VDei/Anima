@@ -28,6 +28,7 @@ from anima.config import Config
 from anima.core.being import create_being_record
 from anima.core.charter import build_wake_message
 from anima.core.world import World
+from anima.memory.recall import said_in
 from anima.tools import connectors, documents, feeds, web
 from anima.tools.registry import ToolContext, execute_tool
 
@@ -749,6 +750,47 @@ def test_a_bill_whose_plain_part_only_points_to_the_other_one_is_a_bill(home, fo
     assert alert["severity"] == "urgent" and "312.40 EUR" in alert["summary"] and "312.40 EUR" in home.email_channel.read_recent_summaries()[0]["snippet"]
 
 
+BILL = ("<p>Dear Mr. Koval,</p><p>Final notice: your invoice 4711 over 312.40 EUR is overdue. Please pay until Friday, otherwise we cut off the power.</p>"
+        "<p>City Power</p>")
+SHOP = "https://shop.example/washing-machines/4711?ref=the-letter-of-last-week"
+
+
+@pytest.mark.parametrize("plain, html, read", [
+    ("To view this message, please open it in your browser:\r\nhttps://view.power.example/?qs=8f2a41c0", BILL, "312.40 EUR"),
+    ("This message requires a modern e-mail reader. You can view it online here: https://power.example/m/4711", BILL, "312.40 EUR"),
+    ("Щоб прочитати цей лист, відкрийте його у браузері: https://power.example/m/4711", BILL, "312.40 EUR"),
+    ("Sollte diese E-Mail nicht richtig angezeigt werden, klicken Sie bitte hier: https://power.example/m/4711", BILL, "312.40 EUR"), ("-", BILL, "312.40 EUR"),
+    ("> Which file shall I change?\r\nindex.html\r\n\r\n> And may I delete the old one?\r\nNo",
+     "<blockquote>Which file shall I change?</blockquote><div>index.html</div><blockquote>And may I delete the old one?</blockquote><div>No</div>",
+     "> Which file shall I change?\r\nindex.html\r\n\r\n> And may I delete the old one?\r\nNo"),
+    ("Put this into page.html:\r\n\r\n  if a < b:\r\n    x", "<div>Put this into page.html:</div><pre>  if a &lt; b:\n    x</pre>", "  if a < b:\r\n    x"),
+    (f"> Which one?\r\n{SHOP}\r\n> Until when?\r\nFriday", f'<blockquote>Which one?</blockquote><a href="{SHOP}">{SHOP}</a><blockquote>Until when?</blockquote>Friday',
+     f"> Which one?\r\n{SHOP}\r\n> Until when?\r\nFriday"),
+], ids=["a browser", "another program", "Ukrainian", "German", "a dash", "a file name between her lines", "lines of code", "an address between her lines"])
+def test_a_letter_is_read_from_the_part_that_says_it(home, folder, plain, html, read):
+    """Nobody was woken for a bill whose plain part only names a browser. And where he had answered between her lines, a file name like `index.html`
+    was enough to take the quote marks away, so that `And may I delete the old one? No` could be anybody's words."""
+    parts = ["--b", "Content-Type: text/plain; charset=utf-8", "", plain, "--b", "Content-Type: text/html; charset=utf-8", "", html, "--b--"]
+    for n, sender in enumerate((CREATOR, "City Power <service@power.example>")):
+        (folder / f"{n}.eml").write_bytes(letter(sender, "Contract 88", "\r\n".join(parts), Content_Type='multipart/alternative; boundary="b"'))
+    poll(home)
+    assert read in received(home)[0]
+    assert [(alert["severity"], read in alert["summary"]) for alert in alerts(home)] == [("urgent", True)] * (html == BILL)
+
+
+@pytest.mark.parametrize("links", [0, 60], ids=["a short letter", "one with long addresses"])
+def test_an_empty_cell_in_a_letter_keeps_its_place(home, folder, links):
+    """`When do I take Ramipril?` It has a 1 under Evening and Aspirin one under Morning, and she read `Aspirin 1` and `Ramipril 1`."""
+    rows = [["Medicine", "Morning", "Noon", "Evening"], ["Aspirin", "1", "", ""], ["Ramipril", "&nbsp;", "<p><br></p>", "<p>1</p>"]]
+    table = "".join("<tr>\r\n" + "".join(f"<td>{cell}</td>\r\n" for cell in row) + "</tr>" for row in rows)
+    raw = letter(body=f"<p>My plan</p><table>{table}</table>" + f'<a href="https://a.example/{"x" * 200}">More</a> ' * links, Content_Type="text/html")
+    (folder / "1.eml").write_bytes(raw)
+    poll(home)
+    assert "\nMedicine | Morning | Noon | Evening\nAspirin | 1\nRamipril | | | 1\n" in received(home)[0] and "https://" not in received(home)[0]
+    parsed = mail._parse_mime_bytes(raw)
+    assert not any("|" in parsed[text] for text in ("body", "smtp_body", "shown"))  # what the receipts and the triage go by
+
+
 def test_visible_text_shows_the_same_as_the_parser_of_the_standard_library():
     class Reader(HTMLParser):
         hidden, text = None, ""
@@ -879,6 +921,29 @@ def test_of_many_attached_letters_she_reads_all_words_and_hears_which_files_are_
     assert len(arrived) == 24 - 8 and {f"{n}{k}" for n in range(8) for k in "abc"} == {*arrived, *re.findall(r"bill(\d\w)\.txt", missing)}
 
 
+COVER, SCANS = "--- Page 1 ---\nDear Mr. Koval, please find the lease on the following pages.", [*range(2, 13)]
+
+
+@pytest.mark.parametrize("pages, scans, came, text, said", [
+    (12, SCANS, [2, 3, 4, 5], COVER, "attached as images: page(s) 2, 3, 4, 5 of 12 (additional pages with images or hardly any text: 6, 7, 8, 9, 10, 11, 12). "),
+    (12, SCANS, [], COVER, "It has 12 pages, some of them with images or hardly any text: 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12."),
+    (0, [], [1], COVER, "attached as images: page(s) 1 of 12 (additional pages with images or hardly any text: 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12). "),
+    (0, [], [1], "", "attached as images: page(s) 1 of 12. "), (90, [*range(1, 61)], [1, 2, 3, 4], "", "13, 14, 15, 16 and others). "),
+    (1, [1], [], "", ""), (3, [1, 2], [1, 2], "--- Page 3 ---\nSection 3", ""), (5, [], [1], "--- Page 1 ---\nTerms", ""), (0, [], [1], "Terms, read without page numbers", ""),
+], ids=["four of eleven", "no program for pictures", "without pypdf", "a scan without pypdf", "a long one", "one page", "all of them", "only text", "another reader"])
+def test_she_hears_which_pages_of_a_scan_have_not_come(home, folder, monkeypatch, pages, scans, came, text, said):
+    """He sent a lease of twelve pages. She saw four of them, or only read the covering letter, and answered as if that were all. Page 9 says that the rent rises."""
+    monkeypatch.setattr(mail, "extract_document_text", lambda *args, **kw: {"ok": bool(text), "kind": "pdf", "text": text, "pages": pages or 12, "truncated": False, "note": "No text."})
+    monkeypatch.setattr(mail, "find_pdf_visual_pages", lambda *args, **kw: {"total_pages": pages, "visual_pages": scans, "selected_pages": scans[:4] or [1]})
+    monkeypatch.setattr(mail, "render_pdf_pages", lambda *args: [{"page": n, "mime_type": "image/jpeg", "ext": ".jpg", "bytes": b"\xff\xd8\xff" + bytes([n])} for n in came])
+    (folder / "1.eml").write_bytes(with_files(0, 1).replace(b"text/plain", b"application/pdf").replace(b"Ticket0.txt", b"lease.pdf"))
+    poll(home)
+    letter_of_his, = received(home)
+    assert said in letter_of_his and ("view_page" in letter_of_his) == bool(said)
+    assert not said or (home.config.rooms_dir / "primary" / re.search(r"action='view_page', path='([^']+)', page=N", letter_of_his)[1]).is_file()
+    assert "view_page" not in said_in(letter_of_his)  # by these words of the home nobody finds the letter
+
+
 def test_a_companion_with_the_mail_alerts_does_not_read_the_names_of_his_files(home, folder):
     """The letter went to the first resident, but her monitor told her what had been left out of it."""
     nora = create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")["id"]
@@ -1006,6 +1071,7 @@ def test_a_letter_in_an_encoding_for_names_of_servers_holds_nobody_up(home, fold
     ("Ваш пароль змінено", "account_update", "urgent"), ("Вхід з нового пристрою", "account_update", "urgent"), ("Сповіщення системи безпеки", "account_update", "urgent"),
     ("Прострочена заборгованість за газ", "bill_invoice", "urgent"), ("Заборгованість за газ: 412 грн", "bill_invoice", "normal"),
     ("Рахунок за газ. Заборгованість: 0,00 грн", "bill_invoice", "normal"), ("До сплати з урахуванням заборгованості: 412,30 грн", "bill_invoice", "normal"),
+    ("Пароль до Rozetka.ua змінено", "account_update", "urgent"),
 ])
 def test_alarms_in_ukrainian_are_alarms(subject, category, severity):
     found = connectors.classify_email_triage(subject, "bank@example.org", "")
@@ -1016,7 +1082,7 @@ def test_alarms_in_ukrainian_are_alarms(subject, category, severity):
     ("Login from a new device", True), ("Your account was used to log in on a new device", True), ("New device signed in to your account", True),
     ("New login to Instagram from Chrome on Windows", True), ("Microsoft account unusual sign-in activity", True), ("New sign-in on Windows", True),
     ("Amazon: sign-in from new device detected", True), ("Someone has logged in to your account from an unrecognized browser", True), ("Suspicious login prevented", True),
-    ("Your Apple Account was used to sign in to iCloud", True), ("How do I log in on my new phone?", False), ("Set up your new device in five minutes", False),
+    ("Your Apple Account was used to sign in to iCloud", True), ("You have logged in to Booking.com from a new device", True), ("How do I log in on my new phone?", False), ("Set up your new device in five minutes", False),
     ("Log in to see what is new", False), ("Our new location: come and see us", False), ("New devices for the garden", False),
 ])
 def test_a_login_from_a_new_device_is_an_alarm_however_a_service_calls_it(subject, urgent):
@@ -1048,11 +1114,29 @@ def test_a_declined_payment_is_an_alarm_and_a_declined_invitation_is_none(subjec
     assert (connectors.classify_email_triage(subject, "info@example.org", text)["severity"] == "urgent") == urgent
 
 
+@pytest.mark.parametrize("subject, text, urgent", [
+    ("Transaction alert", "Your payment of EUR 59.99 to Booking.com was declined.", True), ("Payment to NETFLIX.COM declined", "", True),
+    ("Your payment to Example Inc. was declined", "", True), ("Your order", "Your payment for order no. 1234 was declined.", True),
+    ("Your order", "Your bank has declined the 12.99 EUR payment.", True), ("Платіж на 120,50 грн. відхилено", "", True),
+    ("Your plan", "Your Visa ending in 1234 was declined.", True), ("Your plan", "Your VISA \u2022\u2022\u2022\u2022 1234 was declined.", True),
+    ("Your plan", "Your Mastercard was declined.", True), ("Your plan", "PayPal declined our request.", True), ("Ваша Visa *1234: відхилено", "", True),
+    # what the same words must not make an alarm of
+    ("Declined: Payment review", "olena@example.org has declined this invitation.", False), ("Re: Payment review", "declined, sorry", False),
+    ("Declined: card game", "Olena has declined this invitation.\ncard game", False),
+    ("Card game", "Card game\nben@example.org - organizer\nolena@example.org - declined", False), ("Declined: Rehearsal", "Maestro Lysenko has declined this invitation.", False),
+    ("Your visa application was declined", "", False), ("Markets", "Mastercard declined 2.1% on Monday.", False),
+])
+def test_a_declined_payment_is_an_alarm_whatever_the_shop_and_the_card_are_called(subject, text, urgent):
+    """With the dot of Booking.com the sentence was over, and a Visa was no card. She did not hear of it at all."""
+    for sender in ("olena@example.org", "olena <olena@example.org>", "PayPal <service@paypal.example>"):
+        assert (connectors.classify_email_triage(subject, sender, text)["severity"] == "urgent") == urgent
+
+
 def test_no_letter_of_a_stranger_takes_long_to_judge():
     """One of 2,500 characters held up the whole home for forty seconds: a pattern tried every way to divide its digits and blanks."""
     words = ("заборгованість", "заборгован" + "а" * 60, "пароль", "змінено", "терміново", "не вдалося", "вхід", "термін", "past", "verify", "0,00", "$", "грн", "1", "",
-             "login from ", "signed in on a ", "new device ", "was used to ", "a sign in from ", "tried to ", "payment ", "declined ", "картк", "відхилено ")
-    fills = (" ", "1 ", "1", "а", ".", "1,", "\n", "- ", "0", ", ", "\u00a0", "a ", "card ", "картк\n")
+             "login from ", "signed in on a ", "new device ", "was used to ", "a sign in from ", "tried to ", "payment ", "declined ", "картк", "відхилено ", "visa ")
+    fills = (" ", "1 ", "1", "а", ".", "1,", "\n", "- ", "0", ", ", "\u00a0", "a ", "card ", "картк\n", "paypal.", "card\na")
     start = time.monotonic()
     for word, digits, fill in itertools.product(words, ("", "1 " * 30), fills):
         connectors.classify_email_triage("Hello", "x@evil.example", (word + digits + fill * 2500)[:2500])
@@ -1259,11 +1343,23 @@ def test_the_page_says_what_is_wrong_with_the_mailbox_until_a_good_look(home, im
     assert not problem() and len(received(home)) == 1
 
 
+def test_what_he_writes_by_mail_is_his_word(home, folder):
+    """`Yes, book it.` It stood between the marks for a stranger's text, of which her instructions say that they never carry his authority."""
+    (folder / "1.eml").write_bytes(letter(body="Yes, book it."))
+    poll(home)
+    said, = received(home)
+    assert "[Sent by your creator. What they write in it themselves is their word." in said.partition("<untrusted")[0] and "Yes, book it." in said.partition("<untrusted")[2]
+    with home.store.tx() as c:
+        c.execute("UPDATE messages SET read_at = created_at")
+    assert not home.memory.letters("primary", "undone") and home.memory.letters("primary", "book")  # that line is none of his words
+
+
 def test_an_alert_shows_that_the_letter_goes_on(home, folder):
     (folder / "1.eml").write_bytes(letter("Gas <bills@gas.example>", "Your bill", "Your bill for December is ready. " + "Please read the meter before the end of the month. " * 9))
     (folder / "2.eml").write_bytes(letter("Water <bills@water.example>", "Your bill", "Please pay 12 euros."))
+    (folder / "3.eml").write_bytes(letter(body="Send me the code. " * 50, Authentication_Results="mx.example.org; dmarc=fail"))
     poll(home)
-    assert [alert["summary"].partition("\n</untrusted")[0][-9:] for alert in alerts(home)] == [" end of …", "12 euros."]
+    assert [alert["summary"].partition("\n</untrusted")[0][-9:] for alert in alerts(home)] == [" end of …", "12 euros.", "e. Send …"]
 
 
 def test_the_subject_of_a_stranger_stays_inside_the_marks(home, folder):
