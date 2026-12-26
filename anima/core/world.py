@@ -222,12 +222,13 @@ class World:
             ),
         )
 
-    def _leave_letters_on_the_page(self) -> None:
+    def _leave_letters_on_the_page(self, *, service: bool = False) -> None:
         """Earlier builds kept every letter for a bot. One that is connected later would send them all at once."""
-        if self.store.kv_get("upgrade:telegram_letters"):
-            return
+        token = self.config.get_telegram_token()
+        if self.store.kv_get("upgrade:telegram_letters") or not token and self.config.has_bot(service=service):
+            return  # the service may know the token, and decides it when it starts
         with self.store.tx() as c:
-            if not self.config.has_bot():
+            if not token:
                 c.execute("UPDATE messages SET delivered_telegram = -1 "
                           "WHERE sender_type = 'being' AND recipient_type = 'creator' AND delivered_telegram = 0")
             self.store.kv_set("upgrade:telegram_letters", True)
@@ -1434,6 +1435,7 @@ class World:
                     self.monitors.dismiss_disabled_prompts(locked_being=bid)
                 finally:
                     lock.release()
+            self._leave_letters_on_the_page(service=True)
             self.follow_federation_settings(retry=True)
             self._daemon_started = True
         except BaseException:

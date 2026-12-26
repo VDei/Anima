@@ -9,6 +9,7 @@ import threading
 import time
 import urllib.error
 from contextlib import closing
+from datetime import datetime
 from unittest.mock import Mock
 
 import pytest
@@ -23,6 +24,7 @@ from anima.tools.registry import ToolContext, execute_tool
 
 from homes import SILENT
 
+NOW = int(time.time())
 OLD_LETTER = ("INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at, delivered_telegram) "
               "VALUES ('being', 'primary', 'creator', 'creator', ?, 'web', '2026-11-01T10:00:00+00:00', ?)")
 
@@ -231,6 +233,29 @@ def test_letters_from_before_the_bot_stay_on_the_page(home):
         write(again, "Now with a bot")
         assert bridge.deliver_pending() == 1 and sent[1:] == ["Now with a bot"]
         assert [m["content"] for m in again.conversation("primary")] == ["From November", "Before the bot", "Waiting for you", "Now with a bot"]
+
+
+def test_letters_that_he_has_read_on_the_page_do_not_come_to_the_next_bot(home):
+    """The number of the chat stays in the settings when the bot is gone, or comes along to another computer without the token."""
+    connect(home)
+    home.config.mutate(lambda c: setattr(c, "telegram_bot_token", ""))
+    write(home, "Written by a command, which may not know the token of the service")
+    home.start_daemon()
+    context = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config, subagents=home.subagents)
+    assert "Delivered" in execute_tool(context, "message_creator", {"text": "Read on the page"})
+    connect(home)
+    bridge, sent = bridge_of(home)
+    while bridge.deliver_pending():
+        pass
+    assert sent == ["Written by a command, which may not know the token of the service"]
+
+
+def test_an_upgraded_home_without_a_token_leaves_its_old_letters_on_the_page(home):
+    home.config.mutate(lambda c: setattr(c, "telegram_chat_id", "7"))
+    with upgraded(home, ("From November", 0)) as again:
+        assert again.store.query_one("SELECT delivered_telegram AS n FROM messages")["n"] == 0  # a command cannot decide that
+        again.start_daemon()
+        assert again.store.query_one("SELECT delivered_telegram AS n FROM messages")["n"] == -1
 
 
 @pytest.mark.parametrize("chat", ["7", ""])
@@ -562,7 +587,7 @@ def test_a_voice_is_written_down_by_whisper_only_if_the_newer_model_does_not_do_
 
 
 def arrive(telegram, *messages, first=100):
-    telegram.updates = [{"update_id": first + n, "message": {"message_id": 10 + n, "date": 1000, "chat": {"id": 7, "type": "private"}, **m}}
+    telegram.updates = [{"update_id": first + n, "message": {"message_id": 10 + n, "date": NOW, "chat": {"id": 7, "type": "private"}, **m}}
                         for n, m in enumerate(messages)]
     telegram.poll_once()
 
@@ -575,7 +600,7 @@ def letters(home):
 def test_a_long_letter_that_the_app_has_cut_goes_to_one_resident(home, telegram):
     connect(home)
     create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")
-    arrive(telegram, {"text": "@Nora " + "a" * 4080}, {"text": "b" * 4090}, {"text": "the end"}, {"text": "And one for Mica", "date": 1009})
+    arrive(telegram, {"text": "@Nora " + "a" * 4080}, {"text": "b" * 4090}, {"text": "the end"}, {"text": "And one for Mica", "date": NOW + 9})
     assert [(name, text[:3]) for name, text in letters(home)] == [("Nora", "aaa"), ("Nora", "bbb"), ("Nora", "the"), ("Mica", "And")]
     arrive(telegram, {"text": "@Nora short", "message_id": 50}, {"text": "For Mica", "message_id": 51}, {"text": "c" * 4090, "message_id": 52},
            {"text": "Also for Mica", "message_id": 53}, first=200)
@@ -650,7 +675,7 @@ def test_a_letter_with_lists_and_tables_arrives_in_words(home, telegram, blocks,
     connect(home)
     arrive(telegram, {"rich_message": {"blocks": blocks}})
     assert letters(home) == [("Mica", text)]
-    telegram.updates = [{"update_id": 200, "edited_message": {"message_id": 10, "date": 1, "chat": {"id": 7, "type": "private"}, "rich_message": {"blocks": [para("Never mind")]}}}]
+    telegram.updates = [{"update_id": 200, "edited_message": {"message_id": 10, "date": NOW, "chat": {"id": 7, "type": "private"}, "rich_message": {"blocks": [para("Never mind")]}}}]
     telegram.poll_once()
     assert letters(home)[1][1].endswith("It says now:]\nNever mind")
 
@@ -732,7 +757,7 @@ def test_what_he_has_written_himself_elsewhere_is_his_own_word_but_no_command(ho
 def test_a_comment_on_what_he_forwards_and_a_reply_to_it_are_his_own_word(home, telegram):
     connect(home)
     create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")
-    arrive(telegram, {"text": "@Nora what does he want?"}, {**FORWARDED, "text": "/status"}, {**FORWARDED, "text": "Later", "date": 1009})
+    arrive(telegram, {"text": "@Nora what does he want?"}, {**FORWARDED, "text": "/status"}, {**FORWARDED, "text": "Later", "date": NOW + 9})
     assert [name for name, _ in letters(home)] == ["Nora", "Nora", "Mica"]
     asked = {"reply_to_message": {"message_id": 11, "text": "/status", **FORWARDED}}
     arrive(telegram, {**asked, "text": "Answer him politely", "message_id": 40}, {**asked, "text": "/status", "message_id": 41}, first=200)
@@ -779,7 +804,7 @@ def test_a_message_that_he_changes_later_arrives_again(home, telegram, monkeypat
     download = Mock(return_value=b"PNG")
     monkeypatch.setattr(telegram, "_paired_download", download)
     arrive(telegram, {"text": "@Nora The train leaves at six"}, {"text": "/status"}, {"photo": [{"file_id": "p"}], "caption": "Our garden"})
-    chat = {"date": 1000, "edit_date": 1060, "chat": {"id": 7, "type": "private"}}
+    chat = {"date": NOW, "edit_date": NOW + 60, "chat": {"id": 7, "type": "private"}}
     changes = [{"message_id": 10, "text": "@Nora The train leaves at six"}, {"message_id": 10, "text": "@Nora The train leaves at seven"},  # at first only its preview
                {"message_id": 11, "text": "/resume"}, {"message_id": 12, "photo": [{"file_id": "p"}], "caption": "Our garden in May"},
                {"message_id": 3, "text": "An old message"}, {"message_id": 10, "text": "@Nora The train leaves at seven"},
@@ -798,7 +823,7 @@ def test_a_change_at_the_end_of_a_long_message_arrives(home, telegram, length):
     arrive(telegram, {"text": f"{plan}We meet at ten."})
     for n, end in enumerate(["We meet at ten.", "We meet at noon.", "We meet at noon."]):
         telegram.updates = [{"update_id": 200 + n, "edited_message": {
-            "message_id": 10, "date": 1000, "edit_date": 1060, "chat": {"id": 7, "type": "private"}, "text": f"{plan}{end}"}}]
+            "message_id": 10, "date": NOW, "edit_date": NOW + 60, "chat": {"id": 7, "type": "private"}, "text": f"{plan}{end}"}}]
         telegram.poll_once()
     assert [text[-12:] for _, text in letters(home)] == ["meet at ten.", "eet at noon."]
 
@@ -837,6 +862,38 @@ def test_a_reply_to_a_letter_from_before_the_update_finds_it(home, telegram, com
     (who, yes), *rest = letters(home)
     assert who == ("Nora" if companion else "Mica") and "And the roses?" in yes and "Yes, please" in yes
     assert "Approval #3" not in str(rest) and len(rest) == (not companion)  # with two residents nobody knows whom he asks about it
+
+
+@pytest.mark.parametrize("former, sent_by", [("[Nora]\n", "Nora"), ("[Old Nora]\n", "Nora"), ("[Tess]\n", "Tess"), ("[Anima]\n", ""), ("[Somebody]\n", ""), ("", "Mica")],
+                         ids=["Nora", "her former name", "Tess", "both had it", "nobody", "the primary"])
+def test_a_reply_to_words_that_several_have_written_goes_to_her_whose_name_stood_there(home, telegram, former, sent_by):
+    connect(home)
+    ids = []
+    for names in (["Anima", "Old Nora", "Nora"], ["Anima", "Tess"]):
+        ids.append(create_being_record(home.store, name=names[0], kind="companion", parent_id="primary", model="openai:main")["id"])
+        for name in names[1:]:
+            execute_tool(ToolContext(home.store, home.memory, ids[-1], None, home.config.rooms_dir, home.config), "update_self", {"section": "name", "value": name})
+    for being_id in (*ids, "primary"):
+        write(home, "Good night! Shall I wake you at seven?", being_id)
+    home.store.kv_set("telegram_sent_context", {"7:4": f"{former}Good night!"})
+    arrive(telegram, {"text": "Yes, please", "reply_to_message": {"message_id": 4, "text": "Good night!"}, "message_id": 9001})
+    assert [who for who, _ in letters(home)] == ([sent_by] if sent_by else [])
+
+
+@pytest.mark.parametrize("how", ["new", "changed"])
+@pytest.mark.parametrize("hours", [0, 9])
+def test_a_message_that_had_to_wait_says_when_it_was_written(home, telegram, how, hours):
+    """The computer was off in the night, and `tomorrow` is today."""
+    connect(home)
+    written = NOW - hours * 3600
+    arrive(telegram, {"text": "Remind me tomorrow of the dentist", "date": written, "message_id": 10})
+    if how == "changed":
+        telegram.updates = [{"update_id": 500, "edited_message": {"message_id": 10, "date": NOW, "edit_date": written, "chat": {"id": 7, "type": "private"}, "text": "Remind me tomorrow"}}]
+        telegram.poll_once()
+    line = f"[Written on {datetime.fromtimestamp(written, home.config.get_timezone()):%Y-%m-%d %H:%M}"
+    assert (line in letters(home)[-1][1]) == bool(hours) == ("Written on" in letters(home)[-1][1])
+    arrive(telegram, {"text": "/model openai:other", "date": NOW - 9 * 3600, "message_id": 11}, first=900)
+    assert home.get_being()["model"] == "openai:other"  # a command stays as it is
 
 
 def test_letters_that_an_earlier_build_has_noted_are_kept_for_good(home, telegram):

@@ -33,7 +33,7 @@ CREATOR = "boss@example.com"
 
 
 class MailServer:
-    """IMAP on loopback. `box` maps a UID to dict(raw, size, fail, day, end)."""
+    """IMAP on loopback. `box` maps a UID to dict(raw, size, fail, day, end, seen)."""
 
     def __init__(self, box, validity=1):
         self.box, self.validity, self.asked = box, validity, []
@@ -63,12 +63,12 @@ class MailServer:
                     if rest.startswith("CAPABILITY"):
                         say("* CAPABILITY IMAP4rev1\r\n")
                     elif rest.startswith("EXAMINE"):
-                        say(f"* {len(self.box)} EXISTS\r\n* OK [UIDVALIDITY {self.validity}] ok\r\n")
+                        say(f"* {len(self.box)} EXISTS\r\n* OK [UIDVALIDITY {self.validity}] ok\r\n* OK [UIDNEXT {max(self.box, default=0) + 1}] ok\r\n")
                     elif rest.startswith("UID SEARCH"):
                         first = re.search(r"UID (\d+):\*", rest)
                         since = re.search(r"SINCE (\S+)", rest)
                         day = datetime.strptime(since[1], "%d-%b-%Y").date() if since else None
-                        say("* SEARCH " + " ".join(str(uid) for uid, m in sorted(self.box.items()) if (not first or uid >= int(first[1]))
+                        say("* SEARCH " + " ".join(str(uid) for uid, m in sorted(self.box.items()) if (not first or uid >= int(first[1])) and not ("UNSEEN" in rest and m.get("seen"))
                                                    and (not day or m.get("day", datetime.now().date()) >= day)) + "\r\n")
                     elif rest.startswith("UID FETCH"):
                         uid = int(rest.split()[2])
@@ -787,6 +787,35 @@ def test_a_letter_with_many_pictures_that_an_earlier_build_has_delivered_does_no
     assert len(received(home)) == 1
 
 
+@pytest.mark.parametrize("before", [{}, {1: "read"}, {1: "read", 2: "unread"}], ids=["empty", "all read", "one unread"])
+def test_a_letter_that_he_has_opened_elsewhere_arrives_all_the_same(home, imap, before):
+    """He looks in her mailbox whether it has arrived. Only at the first look the home cannot tell what is new."""
+    box = {number: dict(raw=letter(subject=f"It was {state}"), seen=state == "read") for number, state in before.items()}
+    imap(box)
+    poll(home, 2)
+    box.update({3: dict(raw=letter(subject="Two"), seen=True), 4: dict(raw=letter(subject="Three"))})
+    poll(home, 2)
+    assert [re.search(r"Subject: (.*)", said)[1] for said in received(home)] == ["It was unread"] * ("unread" in before.values()) + ["Two", "Three"]
+
+
+@pytest.mark.parametrize("days, shown", [(0, False), (3, True)])
+def test_a_letter_that_had_to_wait_says_when_it_was_written(home, folder, days, shown):
+    """The home was off over the weekend, and `tomorrow` was yesterday."""
+    written = datetime.now(timezone.utc) - timedelta(days=days)
+    (folder / "1.eml").write_bytes(letter(body="Remind me tomorrow", date=written))
+    poll(home)
+    said, = received(home)
+    assert (f"[Written on {written.astimezone(home.config.get_timezone()):%Y-%m-%d %H:%M}" in said) == shown == ("Written on" in said)
+
+
+def test_she_is_told_that_only_the_newest_letters_are_read(home, folder):
+    use = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config, connectors=home.connectors, monitors=home.monitors)
+    for number in range(15):
+        assert "Only the newest 15" not in execute_tool(use, "connectors", {"action": "email_bills"})
+        (folder / f"{number}.eml").write_bytes(letter("shop@example.org", f"Invoice {number}", "Please pay 9 EUR"))
+    assert all("Only the newest 15 messages are read here." in execute_tool(use, "connectors", {"action": action}) for action in ("email_bills", "email_inbox"))
+
+
 # ---- approved letters
 
 def approve(home, **payload):
@@ -858,6 +887,33 @@ def test_only_a_letter_that_really_came_back_is_reported(home, folder, smtp, not
     (folder / "1.eml").write_bytes(notice)
     poll(home)
     assert [a["title"] for a in alerts(home)[before:]] == ["The approved letter #1 to ann@firm.example came back"] * back
+
+
+@pytest.mark.parametrize("quotes", ["its ID", "its subject", "nothing"])
+def test_of_two_letters_to_one_address_the_right_one_has_come_back(home, folder, smtp, quotes):
+    """The first notice comes only after days, and meanwhile a second letter has arrived there."""
+    approve(home, to="ann@firm.example", subject="Rent contract")
+    first = smtp.send_message.call_args.args[0]
+    approve(home, to="ann@firm.example", subject="Birthday")
+    before = len(alerts(home))
+    said = {"its ID": f"Message-ID: {first['Message-ID']}", "its subject": "Subject: Rent  contract", "nothing": ""}[quotes]
+    (folder / "1.eml").write_bytes(letter(DAEMON, "failure notice", f"<ann@firm.example>: no such user.\r\n{said}"))
+    poll(home)
+    assert [a["title"] for a in alerts(home)[before:]] == [f"The approved letter #{2 if quotes == 'nothing' else 1} to ann@firm.example came back"]
+
+
+def test_what_she_has_sent_him_does_not_come_back_as_his_own_word(home, folder, smtp):
+    """The home watches his own mailbox, because the bills arrive there."""
+    home.config.mutate(lambda c: setattr(c, "email_address", CREATOR))
+    approve(home, to=CREATOR, body="Shall I go on? Your Mica")
+    before = len(alerts(home))
+    (folder / "1.eml").write_bytes(smtp.send_message.call_args.args[0].as_bytes())
+    (folder / "2.eml").write_bytes(letter(body="Yes, go on"))
+    poll(home)
+    assert len(received(home)) == 1 and "Yes, go on" in received(home)[0] and len(alerts(home)) == before
+    (folder / "3.eml").write_bytes(letter("tess@example.net", "Invoice 7", "Please pay 9 EUR", Message_ID="<1.2.3.anima0123456789abcdef@example.net>"))  # of another home
+    poll(home)
+    assert len(alerts(home)) == before + 1
 
 
 def test_a_notice_without_end_is_read_only_at_its_beginning(home, folder, smtp):

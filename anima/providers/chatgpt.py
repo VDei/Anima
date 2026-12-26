@@ -531,6 +531,8 @@ class ChatGPTAuth:
             disc_epoch = int(cleaned["auth_epoch"])
             self._save(cleaned)
 
+        if not (rt or at):
+            return {"ok": True, "revoked": False, "signed_out": True, "revoke_error": ""}
         token_to_revoke = rt or at
         hint = "refresh_token" if rt else "access_token"
         revoked, revoke_error = self._revoke_remote(token_to_revoke, cid, token_type_hint=hint)

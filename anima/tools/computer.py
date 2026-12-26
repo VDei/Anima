@@ -257,15 +257,21 @@ class ComputerController:
 
     def execute(self, being_id: str, action: str, args: dict[str, Any]) -> dict[str, Any]:
         act = str(action or "").strip().lower()
+        def shown() -> dict[str, Any]:
+            """Without what the others have asked for."""
+            state = self.status()
+            own = next((r for r in self._requests() if r["being_id"] == being_id), None) if state["mode"] == "ask" else None
+            return {**state, "active": self._may_act(being_id), "pending": own}
+
         if act == "status":
-            return {"ok": True, **self.status()}
+            return {"ok": True, **shown()}
 
         if act == "request_access":
             st = self.status()
             if st["mode"] == "off":
                 return {"ok": False, "error": "Computer Use is turned off in Settings."}
             if self._may_act(being_id):
-                return {"ok": True, "message": "Computer Use is already active.", **st}
+                return {"ok": True, "message": "Computer Use is already active.", **shown()}
             req = self.request_access(
                 being_id,
                 str(args.get("reason") or "Requesting temporary desktop control."),

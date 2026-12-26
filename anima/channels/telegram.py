@@ -11,6 +11,7 @@ Hardened against:
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import http.client
 import json
@@ -32,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from ..core.being import BeingRoom
+from ..core.charter import written_earlier
 from ..core.world import HOME_COMMANDS, ApprovalBusy, World, is_creator_command
 from ..tools.connectors import wrap_untrusted_external
 from ..tools.documents import (
@@ -399,11 +401,13 @@ class TelegramBridge:
             return None, ""
         # Older caches only contained strings, and also what the home itself had sent. Only the words of a letter lead to a resident.
         old = re.fullmatch(r"(\[[^\]\n]*\]\n)?(.+?)…?", str(self.world.store.kv_get("telegram_sent_context", {}).get(f"{chat_id}:{message_id}") or "").strip(), re.S)
-        letter = old and self.world.store.query_one(
-            "SELECT sender_id FROM messages WHERE sender_type='being' AND recipient_type='creator' AND (sender_id != 'primary') = ? "
-            "AND instr(content, ?) > 0 ORDER BY id DESC LIMIT 1", (bool(old[1]), old[2]))
-        if letter:
-            return letter["sender_id"], old[2]
+        writers = [row["id"] for row in self.world.store.query(
+            "SELECT DISTINCT b.id, b.name FROM messages m JOIN beings b ON b.id = m.sender_id WHERE m.sender_type='being' AND m.recipient_type='creator' "
+            "AND (b.id != 'primary') = ? AND instr(m.content, ?) > 0", (bool(old[1]), old[2]))
+            if not old[1] or old[1][1:-2] in (row["id"], row["name"], *(json.loads(past["identity_snapshot"]).get("name") for past in self.world.store.query(
+                "SELECT identity_snapshot FROM identity_history WHERE being_id = ?", (row["id"],))))] if old else []
+        if len(writers) == 1:  # otherwise it is not clear who has written it
+            return writers[0], old[2]
         if self.world.store.query_one("SELECT id FROM beings WHERE id!='primary' LIMIT 1"):
             return None, ""
         return "primary", ""
@@ -1332,10 +1336,15 @@ class TelegramBridge:
         res: dict[str, Any] = {}
         if before and text and text != before["text"]:  # it also comes if only the picture of a link has changed
             res = self.world.handle_creator_input(
-                f"[Your creator has changed an earlier message. It says now:]\n{text}", being_id=before["sender"], channel="telegram",
+                self._dated(f"[Your creator has changed an earlier message. It says now:]\n{text}", msg), being_id=before["sender"], channel="telegram",
                 telegram_update_id=uid, telegram_context=(key, text), delivery_current=self._delivery_current, advance_telegram_offset=uid + 1)
         self._advance_offset(uid + 1)
         return bool(res.get("ok")) and not res.get("duplicate")
+
+    def _dated(self, text: str, msg: dict[str, Any]) -> str:
+        with contextlib.suppress(TypeError, ValueError, OverflowError, OSError):
+            return f"{text}\n\n{written_earlier(msg.get('edit_date') or msg.get('date'), self.world.config.get_timezone())}".strip()
+        return text
 
     def _handle_updates(
         self, updates: list[dict[str, Any]], *, original: dict[str, Any] | None = None,
@@ -1737,7 +1746,7 @@ class TelegramBridge:
 
             try:
                 res = self.world.handle_creator_input(
-                    caption_command or text,
+                    caption_command or (text if is_creator_command(text) else self._dated(text, msg)),
                     reply_context=reply_context,
                     legacy_reply_context=legacy_quote,
                     being_id=being_id,

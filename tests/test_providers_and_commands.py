@@ -36,7 +36,7 @@ from anima.providers.base import ProviderError, Reply, ToolCall, http_json
 from anima.providers.chatgpt import PLAN_SCOPE, ApiKey, ChatGPTAuth, complete_chatgpt, needs_responses
 from anima.providers.router import ModelRouter
 from anima.store import Store, damage_in
-from anima.tools import server
+from anima.tools import registry, server
 from anima.tools.output_buffer import OutputBuffer
 from anima.tools.registry import MONITOR_SETTINGS, TOOL_SCHEMAS, ToolContext, execute_tool
 
@@ -503,9 +503,9 @@ def test_what_the_cloud_refuses_goes_to_a_local_model_without_tools_too(home, se
     assert letters(home) == ["It was a dark night."]
 
 
-@pytest.mark.parametrize("looked_up", [False, True])
+@pytest.mark.parametrize("looked_up", [False, True, "in vain"])
 def test_a_model_without_tools_invents_no_report_of_a_task(home, service, looked_up):
-    """The one that can look things up is away for a moment. What is known already may still be written down."""
+    """The one that can look things up is away for a moment. What is known already may still be written down. A search that has failed is nothing."""
     asked = []
 
     def serve(path, body):
@@ -514,13 +514,16 @@ def test_a_model_without_tools_invents_no_report_of_a_task(home, service, looked
             return (400, {"error": "gemma3 does not support tools"}) if body.get("tools") or not body else (200, {"message": {"content": "The museum is open on Sundays."}})
         asked.append(body)
         if len(asked) == 1 and looked_up:
-            return 200, {"choices": [{"message": {"tool_calls": [{"id": "1", "function": {"name": "list_notes", "arguments": "{}"}}]}}]}
+            tool = {"name": "list_notes", "arguments": "{}"} if looked_up is True else {"name": "web_search", "arguments": '{"query": "museum"}'}
+            return 200, {"choices": [{"message": {"tool_calls": [{"id": "1", "function": tool}]}}]}
         return 503, {"error": "overloaded"}
 
     connect(home, service(serve), "openai:cloud")
     home.set_model("ollama:gemma3", being_id="primary", role="fallback")
-    task = home.subagents.start(being_id="primary", goal="Is the museum open on Sundays?", run_async=False)
-    assert task["status"] == ("done" if looked_up else "failed") and ("open on Sundays" if looked_up else "Nothing was looked up") in task["result_summary"]
+    with patch.object(registry, "web_search", return_value={"ok": False, "error": "All search backends returned nothing", "results": []}):
+        task = home.subagents.start(being_id="primary", goal="Is the museum open on Sundays?", run_async=False)
+    assert len(asked) > bool(looked_up)
+    assert task["status"] == ("done" if looked_up is True else "failed") and ("open on Sundays" if looked_up is True else "Nothing was looked up") in task["result_summary"]
 
 
 @pytest.mark.parametrize("model, why", [
@@ -1486,6 +1489,7 @@ def test_a_provider_that_does_not_exist_is_refused(home, wrong):
 
 
 @pytest.mark.parametrize("name, taken", [("claude", False), ("Gemini", False), ("sonnet 5", False), ("chatgpt", False), ("fallback claude", False),
+                                         ("sonnet-5.6", False), ("opus5.6", False), ("gpt5", False), ("o3", False), ("gpt-oss-20b", True),
                                          ("unsloth:claude", True), ("qwen3-30b", True), ("auto", True), ("gemini-pro", True), ("claude-opus-5-6@high", True)])
 def test_a_name_alone_must_be_the_full_name_of_a_model(home, name, taken):
     """It is looked for on Unsloth Studio, which most owners do not have."""

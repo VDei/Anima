@@ -118,6 +118,15 @@ def test_bridges_and_the_own_search_never_send_their_token_to_the_proxy(proxy, h
     assert proxy.seen == ["http://peer.example.org/"]
 
 
+def test_a_model_on_a_computer_in_the_house_is_asked_directly(proxy):
+    from anima.providers.base import ProviderError
+    from anima.providers.openai_compat import complete_openai_compat
+    for url in ("http://mac.local:8000/v1", "https://api.example.org/v1"):
+        with pytest.raises(ProviderError):
+            complete_openai_compat(base_url=url, api_key="secret", model="qwen3", system="", messages=[{"role": "user", "text": "Hello"}], tools=[], timeout=2)
+    assert proxy.direct == ["192.168.1.13"] and proxy.seen == ["api.example.org:443"]
+
+
 def test_the_proxy_gets_neither_too_much_nor_too_little(proxy):
     """While Tailscale is off its names are unknown. And some networks answer outside names with an address of their own."""
     gone = "http://gone.tail1.ts.net:9000/"

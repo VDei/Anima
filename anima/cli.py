@@ -47,8 +47,10 @@ def _is_lost(cfg: Config) -> bool:
     return bool(_copies(cfg)) and not (cfg.db_path.exists() and cfg.db_path.stat().st_size)
 
 
-def _world(args: argparse.Namespace) -> World:
+def _world(args: argparse.Namespace, *, existing: bool = False) -> World:
     cfg = Config.load(args.home)
+    if existing and not cfg.db_path.exists() and not _is_lost(cfg):  # what stops her must not be confirmed for a home that is not there
+        raise SystemExit(f"There is no home in {cfg.home}. Name the right one with --home or ANIMA_HOME.")
     if _is_lost(cfg):
         raise SystemExit(f"The database {cfg.db_path} is missing or empty, but there are daily copies of it. `anima doctor` says how to go "
                          f"back to one. To begin a new life in this home, move the folder {cfg.backups_dir} away first.")
@@ -354,7 +356,7 @@ def cmd_service(args: argparse.Namespace) -> int:
 
 
 def cmd_computer(args: argparse.Namespace) -> int:
-    w = _world(args)
+    w = _world(args, existing=args.action in ("allow", "deny", "revoke"))
     try:
         w.ensure_initialized()
         if args.action == "status":
@@ -483,7 +485,9 @@ def cmd_chatgpt(args: argparse.Namespace) -> int:
         return 0
     if action == "disconnect":
         res = auth.disconnect()
-        if res.get("revoked"):
+        if res.get("signed_out"):
+            print(f"No ChatGPT sign-in was stored in this home ({cfg.home}), so nothing has been disconnected.")
+        elif res.get("revoked"):
             print("Disconnected ChatGPT subscription (remote session revoked).")
         else:
             err = res.get("revoke_error") or "unknown error"
@@ -589,7 +593,7 @@ def cmd_server_mode(args: argparse.Namespace) -> int:
 
 
 def cmd_pause(args: argparse.Namespace, paused: bool) -> int:
-    w = _world(args)
+    w = _world(args, existing=True)
     try:
         w.set_paused(paused)
         print("Home paused." if paused else "Home resumed.")

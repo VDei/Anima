@@ -301,6 +301,8 @@ def _who(letter: dict[str, Any], being_id: str) -> str:
     hers = letter["sender_type"] == "being" and letter["sender_id"] == being_id
     kind, name = (letter["recipient_type"], letter["recipient_id"]) if hers else (letter["sender_type"], letter["sender_id"])
     other = {"creator": "your creator", "peer": f"{name} in another home"}.get(kind) or letter["other"] or name
+    if kind == "being" and "creator" in other.casefold():  # a resident can take any name
+        other = f"the resident '{other}'"
     return f"you to {other}" if hers else f"{other} to you"
 
 

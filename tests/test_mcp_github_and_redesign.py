@@ -687,6 +687,12 @@ def test_github_lists_say_when_there_is_more_and_skip_pull_requests(world: World
     assert "Issue #1:" in out and "page 2 could not be read" in out
 
 
+@pytest.mark.parametrize("action", ["github_issues", "github_prs"])
+def test_that_no_entry_is_open_does_not_say_that_there_is_none(world: World, monkeypatch: pytest.MonkeyPatch, action: str) -> None:
+    _github(monkeypatch, {"repos/a/b/issues": [[]], "repos/a/b/pulls": [[]]})
+    assert "Closed and merged ones are not listed here." in execute_tool(_context(world), "connectors", {"action": action, "repo": "a/b"})
+
+
 def test_a_token_without_notifications_is_told_which_one_has_them(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     world.config.mutate(lambda c: setattr(c, "github_token", "github_pat_mine"))
     said = []

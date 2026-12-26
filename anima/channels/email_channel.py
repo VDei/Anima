@@ -9,6 +9,7 @@ non-allowlisted inbox mail (bills/account updates), and creator-approved outboun
 from __future__ import annotations
 
 import base64
+import contextlib
 import email
 import email.feedparser
 import email.header
@@ -32,6 +33,7 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+from ..core.charter import written_earlier
 from ..store import utc_now
 from ..tools.connectors import classify_email_triage, wrap_untrusted_external
 from ..tools.documents import (
@@ -235,6 +237,11 @@ def _senders(msg: Any, raw_bytes: bytes) -> list[tuple[str, bool]]:
     only = named if _in_its_place(line) == {named} else ""
     return [(_readable(only or sender), len(_from_lines(raw_bytes)) == 1 and bool(only)), (_readable(named or sender), bool(named)), (sender, agreed),
             (former[0] if former else "", len(lines) == len(former) == 1)]
+
+
+def _letter_id(to: str, subject: str, body: str) -> str:
+    """Stands in the Message-ID of a letter that she sends, so that the home knows it again when it comes back."""
+    return "anima" + hashlib.sha256(repr((to, subject, body)).encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
 
 def _delivery_report(msg: Any) -> str | None:
@@ -501,15 +508,19 @@ class EmailChannel:
             said += [parsed["report"], *(file["bytes"][:20_000].decode("utf-8", "replace") for file in parsed["attachments"])]
         elif not _POSTMASTER_RE.search(parsed["from_raw"]) or _ON_ITS_WAY_RE.search(parsed["subject"]):
             return None
-        text = "\n".join(part[:50_000] for part in said).lower()  # a notice names the address near its beginning
+        text = " ".join(" ".join(part[:50_000] for part in said).lower().split())  # a notice names the address near its beginning
+        found = []
         for row in self.world.store.query(
             "SELECT id, being_id, payload FROM pending_approvals WHERE action_type = 'send_email' "
             "AND status IN ('executed', 'delivery_unknown') ORDER BY id DESC LIMIT 100"
         ):
-            to = email.utils.parseaddr(str(json.loads(row["payload"]).get("to") or ""))[1].lower()
+            sent = json.loads(row["payload"])
+            letter = [str(sent.get(field) or "") for field in ("to", "subject", "body")]
+            to, subject = email.utils.parseaddr(letter[0])[1].lower(), " ".join(letter[1].lower().split())
             if to and re.search(rf"(?<![\w.+-]){re.escape(to)}(?![\w-]|\.\w)", text):
-                return {**row, "to": to}
-        return None
+                named = subject and re.search(rf"(?<!\w){re.escape(subject)}(?!\w)", text)
+                found.append((0 if _letter_id(*letter) in text else 1 if named else 2, len(found), {**row, "to": to}))
+        return min(found)[2] if found else None  # a notice mostly quotes the head of the letter. Otherwise it is taken for the newest one to this address
 
     def _allow_triage_urgent_wake(self, sender_addr: str) -> bool:
         """Rate-limit urgent email-triage wakes (max 3/hr per sender, 6/hr global) to block wake-DoS."""
@@ -706,15 +717,13 @@ class EmailChannel:
                 uidvalidity = uv_raw.decode("ascii", errors="replace").strip() if isinstance(uv_raw, bytes) else str(uv_raw).strip()
             cursor_key = f"email_imap_cursor:{hashlib.sha256(f'{host}:{port}:{user}'.encode('utf-8')).hexdigest()[:16]}"
             saved_cursor = self.world.store.kv_get(cursor_key, {}) if (only_unseen_imap and skip_seen) else {}
-            last_uid = 0
+            last_uid = None  # there has been no look yet
             if isinstance(saved_cursor, dict) and str(saved_cursor.get("uidvalidity") or "") == uidvalidity:
-                try:
-                    last_uid = int(saved_cursor.get("last_uid") or 0)
-                except (TypeError, ValueError):
-                    last_uid = 0
+                with contextlib.suppress(KeyError, TypeError, ValueError):
+                    last_uid = int(saved_cursor["last_uid"])
 
-            if only_unseen_imap and skip_seen and last_uid > 0:
-                status, data = conn.uid("SEARCH", None, "UID", f"{last_uid + 1}:*", "UNSEEN")
+            if last_uid is not None:
+                status, data = conn.uid("SEARCH", None, "UID", f"{last_uid + 1}:*")  # also what somebody has opened already
             elif incremental:  # thousands of unread letters are nothing unusual
                 since = imaplib.Time2Internaldate(self._first_look() - OLD_NEWS)[1:12]
                 status, data = conn.uid("SEARCH", None, "UNSEEN", "SINCE", since)
@@ -730,13 +739,16 @@ class EmailChannel:
             for u in uids_raw:
                 try:
                     uid_int = int(u)
-                    if not (only_unseen_imap and skip_seen and uid_int <= last_uid):
+                    if last_uid is None or uid_int > last_uid:
                         parsed_uids.append(uid_int)
                 except ValueError:
                     warn("Partial inbox. Invalid IMAP search result.")
                     continue
             if not parsed_uids:
-                return [], None
+                following = conn.response("UIDNEXT")[1] if incremental and last_uid is None and not uids_raw else None
+                if following and following[0] and following[0].isdigit():  # all that is here has been read, and what comes from now on is new
+                    cursor_update = {"key": cursor_key, "uidvalidity": uidvalidity, "last_uid": int(following[0]) - 1, "previous": saved_cursor}
+                return [], cursor_update
             # For incremental polling, advance chronologically from oldest unseen; for recent summaries, take newest.
             parsed_uids.sort()
             batch = parsed_uids if incremental else parsed_uids[-max_fetch:][::-1]
@@ -1112,7 +1124,9 @@ class EmailChannel:
                                                        alternatives, reencoded) for reading in readings for box in boxes for mid in set(ids))
             # Earlier builds remembered only the Message-ID. Such a receipt stands for one letter.
             former = self._seen_key(msg_id)
-            if seen or self.world.store.kv_get(former, False):
+            # What she has sent him herself comes back if the home watches his own mailbox. It is not his word.
+            own = re.search(r"\.anima[0-9a-f]{16}@", msg_id) and self.is_creator_address(parsed["sender_addr"])
+            if own or seen or self.world.store.kv_get(former, False):
                 with self.world.store.tx() as c:
                     c.execute("DELETE FROM kv WHERE key=?", (former,))
                     for key in keys:
@@ -1139,6 +1153,10 @@ class EmailChannel:
                     raise RuntimeError("Mailbox settings changed during attachment processing. Retry on next poll.")
                 # A forwarded letter has a stranger's subject. On one line it cannot imitate another letter.
                 header_line = " ".join(f"[Email from {parsed['from_raw']}] Subject: {parsed['subject']}".split())
+                with contextlib.suppress(TypeError, ValueError, OverflowError, OSError):  # without a readable date
+                    written = email.utils.parsedate_to_datetime(parsed["date_raw"])
+                    earlier = written_earlier((written if written.tzinfo else written.replace(tzinfo=timezone.utc)).timestamp(), cfg.get_timezone())
+                    header_line += f"\n{earlier}" if earlier else ""
                 if parsed["omissions"]:
                     warnings.extend(parsed["omissions"])
                     header_line += "\n[Incomplete email. " + " ".join(parsed["omissions"]) + "]"
@@ -1301,7 +1319,7 @@ class EmailChannel:
         msg["From"] = from_addr
         msg["To"] = clean_to
         msg["Date"] = email.utils.format_datetime(datetime.now(timezone.utc))
-        msg["Message-ID"] = email.utils.make_msgid(domain=email.utils.parseaddr(from_addr)[1].rpartition("@")[2] or "anima.local")
+        msg["Message-ID"] = email.utils.make_msgid(_letter_id(to_addr, subject, body), domain=email.utils.parseaddr(from_addr)[1].rpartition("@")[2] or "anima.local")
         msg["Subject"] = str(subject or "(no subject)").replace("\r", "").replace("\n", " ")[:200]
         msg.set_content(str(body or ""))
         tls_ctx = ssl.create_default_context()

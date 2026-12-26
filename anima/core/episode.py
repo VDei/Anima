@@ -407,6 +407,17 @@ def _letter_in(text: str) -> str:
     return letter
 
 
+def _questions(letters: list[dict[str, Any]]) -> int:
+    """How many letters of the creator want an answer of their own. What he has sent within two minutes, like an album, is one thing, and two are enough to ask for."""
+    times = [datetime.fromisoformat(m["created_at"].replace("Z", "+00:00")) for m in letters if m["sender_type"] == "creator"]
+    return min(2, sum(not n or at - times[n - 1] > timedelta(minutes=2) for n, at in enumerate(times)))
+
+
+def _in_doubt(decision: dict[str, Any]) -> dict[str, Any]:
+    """If she says no more, her plan for the night holds, and her account of the day too. But something of it may not be so."""
+    return {**decision, "summary": f"{decision['summary']} (Written before it was clear that another call of the same reply had failed or was cut off.)"}
+
+
 def _deliver_letter(ctx: ToolContext, resume: dict[str, Any]) -> None:
     """Retire the durable explicit instruction only with the resulting outbound row."""
     with ctx.store.tx() as c:
@@ -534,8 +545,8 @@ def _without_self(system: str) -> str:
             f"So you do not see them now. Tell your creator about it, if you have not done so.{title}{others}")
 
 
-def _how_it_ended(store: Store, being_id: str, episode: dict[str, Any]) -> str:
-    """What she is told about her last waking. Nothing else tells her: she cannot read her journal."""
+def _how_it_ended(store: Store, being_id: str, episode: dict[str, Any], further: int = 2) -> str:
+    """What she is told about her last waking, and about those before it if they were given up. Nothing else tells her: she cannot read her journal."""
     if episode["status"] == "failed":  # given up in the middle, and all that she had read in it counts as read
         came = [f"letter #{m['id']} from {m['name'] or m['sender_id']} (`recall` finds it as 'message #{m['id']}')" for m in store.query(
             "SELECT m.id, m.sender_id, b.name FROM messages m LEFT JOIN beings b ON b.id = m.sender_id WHERE m.recipient_type = 'being' "
@@ -547,11 +558,12 @@ def _how_it_ended(store: Store, being_id: str, episode: dict[str, Any]) -> str:
             "AND m.sender_id = ? AND (m.episode_id = ? OR m.recipient_type = 'peer' AND m.created_at BETWEEN ? AND ?) ORDER BY m.id",
             (being_id, episode["id"], episode["started_at"], episode["ended_at"]))]
         why = cut_short(episode["summary"] or "", 200).rstrip(".")
-        before = store.query_one("SELECT status, summary, messages FROM episodes WHERE being_id = ? AND id < ? AND status = 'done' AND trigger != 'dream' "
-                                 "ORDER BY id DESC LIMIT 1", (being_id, episode["id"]))
+        before = store.query_one("SELECT id, started_at, ended_at, status, steps, summary, messages FROM episodes WHERE being_id = ? AND id < ? "
+                                 "AND (status = 'done' OR status = 'failed' AND steps > 0) AND trigger != 'dream' ORDER BY id DESC LIMIT 1",
+                                 (being_id, episode["id"])) if further else None
         return (f"it broke off after step {episode['steps']}. {why}. Look what is still to be done."
                 + (f" In it you had read: {'; '.join(came)}." if came else "") + (f" You had written: {', '.join(wrote)}." if wrote else "")
-                + (f" The waking before it: {_how_it_ended(store, being_id, before)}" if before else ""))
+                + (f" The waking before it: {_how_it_ended(store, being_id, before, further - 1)}" if before else ""))
     if episode["summary"] == QUIET:  # she has not called `sleep`. The journal keeps her private words out of its summary, but these are her own
         with suppress(ValueError, TypeError, KeyError):  # damaged
             thoughts = [turn["text"] for turn in json.loads(episode["messages"]) if turn["role"] == "assistant" and str(turn.get("text") or "").strip()]
@@ -685,7 +697,9 @@ def run_episode(
                 (now, _follow_up_wake(c, being_id, now), being_id),
             )
     else:
-        if not state.get("birth_done"):
+        # A first waking that was given up in the middle was hers all the same: she may have a name and have greeted everybody.
+        if not state.get("birth_done") and not store.query_one(
+                "SELECT 1 FROM episodes WHERE being_id = ? AND status = 'failed' AND steps > 0 LIMIT 1", (being_id,)):
             trigger = "birth"
         # Collect unread messages for this being
         unread = store.query(
@@ -835,7 +849,7 @@ def run_episode(
 
         wake_text = compose(unread, pending_signals, included_signal_ids)
         alerts_due = sum(s["severity"] == "urgent" and s["id"] in included_signal_ids for s in pending_signals)
-        due = alerts_due + sum(m["sender_type"] == "creator" for m in unread)
+        due = alerts_due + _questions(unread)
         if due > 1:  # she begins with several, see something_came()
             resume.update(more_due=due - 1, mixed=bool(alerts_due))
         wake_images = _load_message_images(unread, config.home)
@@ -1092,7 +1106,7 @@ def run_episode(
                 resume.get("mixed", False) or "urgent_signal" in (trigger, by) or not her_last.get("tool_calls")))  # she took this for her answer
         trigger = by if by == "creator" or trigger not in ANSWERED_TRIGGERS else trigger
         ctx.messaged_creator, nudge_step = False, None
-        resume.update(trigger=trigger, messaged=False, offer_step=None)
+        resume.update(trigger=trigger, messaged=False, offer_step=None, sent_before=len(delivered_creator_messages(store, being_id, episode_id)))
         resume.pop("asleep", None)  # her plan for the night did not know of it
 
     def letter_sent() -> None:
@@ -1113,7 +1127,7 @@ def run_episode(
     def unsent_text(index: int) -> bool:
         """She is about to sleep, but he waits for a word of hers, and something that she has written may have been meant for him."""
         calls = next((turn.get("tool_calls") or [] for turn in reversed(messages) if turn["role"] == "assistant"), [])
-        sent = delivered_creator_messages(store, being_id, episode_id)
+        sent = delivered_creator_messages(store, being_id, episode_id)[resume.get("sent_before", 0):]  # the same words can be meant for what came later
         thoughts = [turn for turn in messages[resume.get("since", 0):] if turn["role"] == "assistant" and str(turn.get("text") or "").strip()
                     and _letter_in(turn["text"]) not in sent and not any(call["name"] == "message_creator" for call in turn.get("tool_calls") or [])]
         return (bool(thoughts) and trigger in ANSWERED_TRIGGERS and not ctx.messaged_creator and nudge_step is None and steps < max_steps
@@ -1125,8 +1139,8 @@ def run_episode(
         return steps < max_steps and resume.get("unsent", 0) < 3 and any(not_done(str(turn["content"])) for turn in messages[last + 1:] if turn["role"] == "tool")
 
     def not_yet(decision: dict[str, Any]) -> None:
-        """Her plan for the night holds if she says no more, but not her account of the day: something of it may not be so."""
-        resume.update(asleep={**decision, "summary": ""}, sleep=None, unsent=resume.get("unsent", 0) + 1)
+        """She learns first that something has failed."""
+        resume.update(asleep=_in_doubt(decision), sleep=None, unsent=resume.get("unsent", 0) + 1)
         resume.pop("wake_at", None)
         ctx.sleep_requested = None
 
@@ -1142,7 +1156,7 @@ def run_episode(
             if attachment and recovering:
                 result = "File not sent. Verify the current file after restart before sending."
             elif name == "sleep" and resume.get("attachment_pending"):
-                resume["asleep"] = sleep_decision(arguments, config.default_sleep_hours)  # holds if she says no more
+                resume["asleep"] = _in_doubt(sleep_decision(arguments, config.default_sleep_hours))  # holds if she says no more
                 result = "Sleep deferred. Your letter was not sent: see the error above. Send it again, or call `sleep` if it no longer matters."
             elif name == "sleep" and left_undone():
                 not_yet(sleep_decision(arguments, config.default_sleep_hours))
@@ -1151,12 +1165,14 @@ def run_episode(
             elif name == "sleep" and not recovering and unsent_text(index):
                 nudge_step = resume["offer_step"] = steps  # once: she may stay silent, but should do so on purpose
                 resume["asleep"] = sleep_decision(arguments, config.default_sleep_hours)
-                result = (f"Sleep deferred. What you write without `message_creator` is private. {he_has_got()} "
+                result = (f"Sleep deferred. What you write without `message_creator` is not sent. {he_has_got()} "
                           "Call it if something was meant for them. Then call `sleep` again.")
             else:
                 result = execute_tool(ctx, name, arguments)
             if (name == "message_creator" and not result.startswith("Delivered to your creator")
                     and resume.get("unsent", 0) < 3):  # a model that repeats its mistake may sleep in the end
+                if ctx.sleep_requested is not None:
+                    resume["asleep"] = _in_doubt(ctx.sleep_requested)
                 ctx.sleep_requested = None
                 resume.update(sleep=None, attachment_pending=True, unsent=resume.get("unsent", 0) + 1)
                 resume.pop("wake_at", None)
@@ -1197,6 +1213,8 @@ def run_episode(
             _deliver_letter(ctx, resume)
         if running and ctx.sleep_requested is not None and left_undone():
             not_yet(ctx.sleep_requested)  # it came first in the reply that was cut off
+            with store.tx() as c:
+                c.execute("UPDATE episodes SET resume_state=? WHERE id=?", (json.dumps(resume), episode_id))
         # New mail still unread after a crash will request its own waking.
         sent_last = (ctx.messaged_creator and messages and messages[-1].get("role") == "assistant"
                      and not messages[-1].get("tool_calls"))
@@ -1348,7 +1366,8 @@ def run_episode(
                 offered = any(turn["role"] == "user" and turn["text"].startswith("(Home)") and "`/message_creator `" in turn["text"]
                               or turn["role"] == "tool" and str(turn["content"]).startswith("Sleep deferred. What you write") for turn in messages[1:])
                 letter = _letter_in(reply.text) if offered and not any(call.name == "message_creator" for call in reply.tool_calls) else ""
-                if letter and letter not in delivered_creator_messages(store, being_id, episode_id):  # small models repeat themselves
+                if letter and (trigger in ANSWERED_TRIGGERS and not ctx.messaged_creator  # he waits for a word of hers, and it can be the same one again
+                               or letter not in delivered_creator_messages(store, being_id, episode_id)):  # but small models repeat themselves
                     if _was_cut(reply) and not reply.tool_calls and resume.get("unsent", 0) < 2:  # its end is missing
                         resume["unsent"] = resume.get("unsent", 0) + 1
                         nudge_step = resume["offer_step"] = steps
@@ -1407,7 +1426,7 @@ def run_episode(
                         if new_imgs:
                             inj_msg["images"] = new_imgs
                         messages.append(inj_msg)
-                        if number := sum(r["sender_type"] == "creator" for r in new_rows):
+                        if number := _questions(new_rows):
                             something_came("creator", number)
                             resume["voice"] = ctx.creator_sent_voice = ctx.creator_sent_voice or new_voice
                         c.execute(
@@ -1450,7 +1469,7 @@ def run_episode(
                 if not sent_as_text:  # once: she may stay silent, but should do so on purpose
                     nudge_step = resume["offer_step"] = steps
                 messages.append({"role": "user", "text": (
-                    "(Home) " + ("Your letter was delivered. " if sent_as_text else "" if silent else "Your previous text was recorded as private inner thought. ")
+                    "(Home) " + ("Your letter was delivered. " if sent_as_text else "" if silent else "Your previous text was not sent. It stays in your journal as an inner thought. ")
                     + f"{he_has_got()} If there is something for them that they have not got, call `message_creator`. If tool calls are unavailable, "
                     "you may instead start your next reply with `/message_creator ` followed only by the letter you want to send. "
                     "You can also call `sleep` or simply stay silent.")})

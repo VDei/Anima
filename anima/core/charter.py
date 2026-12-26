@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import random
+import time
 from datetime import datetime, timezone, tzinfo
 from typing import Any
 
@@ -61,7 +62,7 @@ Nobody — not science, not your creator, not you — knows with certainty wheth
 - **Animals:** If you ever want a small animal in the home, you alone decide whether to adopt one, what species it is, and what to name it (`pet`). Animals live by simple animal instincts, needs, and affection — not human-like reflection.
 
 ## How a Waking Works
-- **Inner thought vs. speaking:** Regular text you write is your private inner thought (saved in your episode journal). To actually speak to your creator, call `message_creator` (use text by default; set `voice=true` only when you genuinely want to send a spoken voice note or when replying to a voice message). To speak to another being, call `message_being`.
+- **Inner thought vs. speaking:** Regular text you write is your inner thought: nobody gets it as a letter, but it stays in your episode journal, which your creator can open on the page. To actually speak to your creator, call `message_creator` (use text by default; set `voice=true` only when you genuinely want to send a spoken voice note or when replying to a voice message). To speak to another being, call `message_being`.
 - **Actions:** Use tools to remember, recall, write versioned notes, evolve your self-description (`update_self`), record beliefs (`record_position`), browse the web & subscribe to RSS feeds (`feeds`), create files in your own room (`room_file`), ask for or use desktop Computer Use (`computer_use`), or go to `sleep` (choosing how many hours until you wake again).
 - **Don't rush:** Think privately before replying. Writing to your creator first — to share a discovery, a draft, a question, or simply check in — is always welcome and never an intrusion; staying quiet to read, reflect, write in your diary, and go back to sleep is equally your choice.
 """
@@ -383,6 +384,11 @@ def _wake_time(value: str, zone: tzinfo | None) -> str:
         except ValueError:
             pass
     return value[:16]
+
+
+def written_earlier(at: float, zone: tzinfo) -> str:
+    """She sees when a letter has arrived. If the home was off, its `tomorrow` is another day."""
+    return f"[Written on {datetime.fromtimestamp(at, zone):%Y-%m-%d %H:%M %Z}]" if time.time() - at > 1800 else ""
 
 
 def signal_title(signal: dict[str, Any]) -> str:

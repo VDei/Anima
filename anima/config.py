@@ -356,9 +356,9 @@ class Config:
             return self.telegram_bot_token.strip()
         return self._lookup_env_or_dotenv("TELEGRAM_BOT_TOKEN")
 
-    def has_bot(self) -> bool:
-        """The token can stand in the environment of the service alone. So a command that does not know it goes by the chat, which is saved in the settings."""
-        return bool(self.get_telegram_token() or str(self.telegram_chat_id or "").strip())
+    def has_bot(self, *, service: bool) -> bool:
+        """The token can stand in the environment of the service alone. So a command, which may not know it, goes by the chat, which is saved in the settings."""
+        return bool(self.get_telegram_token() or not service and str(self.telegram_chat_id or "").strip())
 
     def get_google_tts_keys(self) -> list[tuple[str, str]]:
         """Return ordered (slot_label, api_key) pairs for Google Cloud TTS (multi-account rotation)."""

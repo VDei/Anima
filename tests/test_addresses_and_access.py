@@ -394,6 +394,9 @@ def test_the_page_opens_only_under_names_that_belong_to_the_home(home, host, kno
     ("https://anima.example.org:8443", None, "https://anima.example.org", True), ("https://anima.example.org", None, [], False),
     ("https://page.example", "cross-site", ["anima.example.org"], False), ("https://page.example", None, ["anima.example.org"], False),
     ("https://page.example", "same-site", [], False), ("null", None, ["anima.example.org"], False),
+    # a browser of before 2023 does not say where a request comes from
+    ("http://192.168.1.20", None, [], True), ("https://vps.tail1.ts.net", None, [], True), ("http://192.168.1.20", "cross-site", [], False),
+    ("http://192.168.1.20", "same-site", [], False),
 ])
 def test_the_page_can_be_used_behind_a_proxy_that_names_itself(home, origin, says, own, allowed):
     """nginx and Apache put the address of the home into Host, if nobody tells them otherwise. The page opened, but nothing could be sent."""
@@ -405,6 +408,10 @@ def test_the_page_can_be_used_behind_a_proxy_that_names_itself(home, origin, say
         connection.request("POST", "/api/pause", '{"paused": true}', {"Origin": origin, "Content-Type": "application/json", **({"Sec-Fetch-Site": says} if says else {})})
         assert connection.getresponse().status == (200 if allowed else 403) and home.is_paused() is allowed
         connection.close()
+        if not own and not says:  # another device could send this kind without asking first
+            connection.request("POST", "/api/pause", '{"paused": false}', {"Origin": origin, "Content-Type": "text/plain"})
+            assert connection.getresponse().status == 403
+            connection.close()
     finally:
         server.shutdown()
         server.server_close()

@@ -274,7 +274,7 @@ class ModelRouter:
         if provider not in known:
             return f"There is no provider '{provider}'. Known are {', '.join(known)}."
         # A name alone is looked for on Unsloth Studio. That is right for qwen3-30b, but after `/model claude` nobody would ever answer. Full names have a number.
-        if provider == "unsloth" and ":" not in model_spec and model.lower() != "auto" and (" " in model or not re.search(r"\d", model)):
+        if provider == "unsloth" and ":" not in model_spec and model.lower() != "auto" and (" " in model or not re.search(r"\d", model) or re.match(r"(?i)(?:claude|sonnet|opus|haiku|gemini|chatgpt|gpt|o)-?\d", model)):
             return (f"'{model}' is not the full name of a model. Write provider:model, for example anthropic:claude-opus-5-6, or unsloth:{model} if you mean that. "
                     f"Known providers are {', '.join(known)}.")
         if key_too and settings["kind"] == "chatgpt" and not self.chatgpt.status()["connected"]:

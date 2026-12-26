@@ -230,6 +230,23 @@ def test_waiting_for_a_home_that_does_not_exist_does_not_create_it(tmp_path, cap
     assert "There is no home in" in capsys.readouterr().err and not (tmp_path / "wrong" / "anima.db").exists()
 
 
+@pytest.mark.parametrize("command", [["pause"], ["resume"], ["computer", "revoke"], ["computer", "deny"]])
+def test_what_stops_her_is_not_confirmed_for_a_home_that_is_not_there(tmp_path, command):
+    """In a shell without ANIMA_HOME it said "Home paused." and made a new home, while she went on."""
+    with pytest.raises(SystemExit, match="There is no home in"):
+        cli.main(["--home", str(tmp_path / "wrong"), *command])
+    assert not (tmp_path / "wrong" / "anima.db").exists()
+    cli.main(["--home", str(tmp_path), "init", "--name", "Mica"])
+    assert cli.main(["--home", str(tmp_path), *command]) == 0
+
+
+def test_a_sign_in_that_was_never_there_is_not_disconnected(tmp_path, capsys):
+    cli.main(["--home", str(tmp_path), "init", "--name", "Mica"])
+    capsys.readouterr()
+    assert cli.main(["--home", str(tmp_path), "chatgpt", "disconnect"]) == 0
+    assert "nothing has been disconnected" in capsys.readouterr().out
+
+
 def test_the_log_of_a_service_has_each_line_at_once(tmp_path):
     """Python holds the lines back if nobody looks on, and they were lost with the stop."""
     script = ("import os, signal, sys\nfrom anima import cli\nfrom anima.core.world import World\n"

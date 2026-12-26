@@ -10,6 +10,7 @@ import socket
 import sqlite3
 import urllib.parse
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from ..core.being import BeingRoom, create_being_record, recover_model_default, resolve_being, update_being_identity
@@ -489,7 +490,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "connectors",
         "description": (
             "Read-only external resource connectors: Calendar (today/upcoming/conflicts/meeting prep), "
-            "Email (inbox/bills triage), GitHub (repo overview, PRs, issues, notifications), "
+            "Email (inbox/bills triage), GitHub (repo overview, open PRs, open issues, notifications), "
             "or propose adding a new calendar/connector source for creator approval."
         ),
         "parameters": _schema(
@@ -767,7 +768,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     (ctx.being_id, text, ctx.episode_id, now, want_voice, json.dumps(out_attachments, ensure_ascii=False),
                      # Without a bot it is read on the page, and not kept for one that comes later. But it waits for the
                      # first message to a bot, as a home that runs without its page has no other way to him.
-                     0 if ctx.config.has_bot() else -1),
+                     0 if ctx.config.has_bot(service=bool(ctx.subagents and ctx.subagents.world.daemon_running)) else -1),
                 )
                 msg_id = int(cur.lastrowid)
             ctx.messaged_creator = True
@@ -1192,16 +1193,23 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             text = _marked(text)
             stored_text = text if expect_reply else f"[FYI / closing note — no reply expected]\n{text}"
             with ctx.store.tx() as c:
+                # Two who answer each other politely would never stop. Between homes the hourly limit ends that.
+                most = int(ctx.config.federation_max_per_hour or 0)
+                an_hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
+                enough = bool(expect_reply and most and c.execute(
+                    "SELECT COUNT(*) FROM messages WHERE sender_type='being' AND sender_id=? AND recipient_type='being' AND recipient_id=? AND requests_wake=1 "
+                    "AND created_at > ?", (ctx.being_id, target["id"], an_hour_ago)).fetchone()[0] >= most)
                 c.execute(
                     "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, episode_id, created_at, requests_wake) "
                     "VALUES ('being', ?, 'being', ?, ?, 'internal', ?, ?, ?)",
-                    (ctx.being_id, target["id"], stored_text, ctx.episode_id, now, int(expect_reply)),
+                    (ctx.being_id, target["id"], stored_text, ctx.episode_id, now, int(expect_reply and not enough)),
                 )
-                if expect_reply:
+                if expect_reply and not enough:
                     c.execute("UPDATE beings SET wake_requested_at = ? WHERE id = ?", (now, target["id"]))
             if ctx.on_event:
                 ctx.on_event("message_between_beings", {"from": ctx.being_id, "to": target["id"], "content": text, "expect_reply": expect_reply})
-            closing_note = " (closing/FYI, will see on next natural wake)" if not expect_reply else ""
+            closing_note = (" (closing/FYI, will see on next natural wake)" if not expect_reply else
+                            f" (after {most} letters in an hour this one does not wake her, she reads it in her next waking)" if enough else "")
             return f"Sent message to {target['name']} (`{target['id']}`){closing_note}."
 
         if name == "create_being":
@@ -1481,6 +1489,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     items = em_chan.read_recent_summaries(limit=15, warnings=warnings)
                 except Exception:
                     return "Inbox unavailable. Could not verify recent messages."
+                if len(items) >= 15:
+                    warnings.append("Only the newest 15 messages are read here. Older ones stay in the mailbox.")
                 if act == "email_bills":
                     items = [x for x in items if (x.get("triage") or {}).get("category") in ("bill_invoice", "account_update")]
                 if not items:
@@ -1499,7 +1509,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     offset=offset,
                 )
                 page = connector_page(f"github:{gh['repo'] or 'notifications'}", gh["lines"], [], offset, limit=25,
-                                      empty="No matching items found.")
+                                      empty="Nothing found." if act == "github_notifications" else "None is open. Closed and merged ones are not listed here.")
                 if gh["more"] and "Repeat this connector action" not in page:
                     page += f"\nMore results. Repeat this connector action with offset={len(gh['lines'])}."
                 return gh["notice"] + "\n" + page

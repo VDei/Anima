@@ -685,7 +685,7 @@ class FederationHub:
         if route := kept():
             return route, ""
         return "", "The selected peer does not match this thread." + (
-            " It began before the peer had a token of its own. Write to the peer without a thread_id." * any(self.store.kv_get(f"fed_guest:{o}") for o in owners))
+            " It began before the peer had a token of its own. Write to the peer without a thread_id." * any(self._is_another_home(peer, o) for o in owners))
 
     def _reply_target(self, peer: str, local: str, tid: str, requested: str) -> str:
         addresses = self.store.kv_get(self._reply_key(peer, local, tid), {}) if tid else {}

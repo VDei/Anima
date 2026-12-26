@@ -1175,6 +1175,8 @@ class MonitorEngine:
                 new_state["failed_reads"] = prev_state.get("failed_reads", 0) + 1
                 new_state["calendar_sources"] = self.world.connectors.calendar_source_ids()
 
+        if kind == "calendar" and new_state.get("failed_reads", 0) > 2:
+            self._wake_for_known_meetings(bid, now_dt, _calendar_windows(cfg, saved=True)[2])
         last_alert = now if any(s.get("created") for s in emitted) else None
         with self.store.tx() as c:
             if not still_current():
@@ -1279,7 +1281,7 @@ class MonitorEngine:
                 charset = headers.get_content_charset() if headers else None
                 body = _read_bounded(resp, MAX_WATCHED_BYTES, timeout=PAGE_SECONDS)
                 text = page_text(body, charset)
-                is_page = "html" in str(headers.get("Content-Type") if headers else "").lower() or "<html" in text[:500].lower()
+                is_page = "<html" in text[:500].lower() or "html" in str(headers.get("Content-Type") if headers else "").lower() and not text.lstrip().startswith("<?xml")
                 if time.monotonic() - asked >= PAGE_SECONDS:  # we have hung up, which looks like the end of the page
                     raise TimeoutError(f"the page took longer than {PAGE_SECONDS:.0f} seconds")
                 return text
@@ -1341,7 +1343,7 @@ class MonitorEngine:
             return [], {"status": status, "latency_ms": ms, "down": False, "error": inspection_error[:200],
                         "content_hash": prev_state.get("content_hash", "")}
         shown = _seen_text(body_text) if is_page else body_text  # the source of a page has form tokens and the like, which are new at every look
-        missing = must_contain and must_contain not in body_text and " ".join(must_contain.split()) not in shown.replace("\n", " ")
+        missing = must_contain and must_contain not in body_text and " ".join(must_contain.split()) not in (shown if is_page else visible_text(body_text)).replace("\n", " ")
         is_down = bool((status != expected) or err_msg or missing)
         here = cfg.get("allow_private") and urllib.parse.urlsplit(url).hostname in ("localhost", "127.0.0.1", "::1")
         if is_down and not status and not told and not here:
@@ -1355,7 +1357,7 @@ class MonitorEngine:
         # baseline for change detection after the site recovers.
         content_hash = prev_state.get("content_hash", "")
         if not is_down and track_change:
-            content_hash = _text_hash(shown)
+            content_hash = "seen:" + _text_hash(shown)
         new_state = {
             "status": status,
             "latency_ms": ms,
@@ -1383,7 +1385,7 @@ class MonitorEngine:
             emitted.append(sig)
         elif (track_change and prev_state.get("content_hash") and content_hash and prev_state["content_hash"] != content_hash
                 # Earlier builds have compared the source, and read it as UTF-8, only its beginning, as the header alone says, or with fewer characters.
-                and prev_state["content_hash"] not in [_text_hash(body_text), _text_hash(visible_text(body_text)), *(_text_hash(decode_text(*read)) for read in (
+                and prev_state["content_hash"] not in [_text_hash(shown), _text_hash(body_text), _text_hash(visible_text(body_text)), *(_text_hash(decode_text(*read)) for read in (
                     (body, None), (body[:250_000], None), (body, charset), (body, page_charset(body, charset))))]):
             sig = self.record_signal(
                 still_current=still_current,
@@ -1971,6 +1973,17 @@ class MonitorEngine:
                 "warnings": list(dict.fromkeys(warnings)), "put_off": put_off,
             }
         return [], {"warnings": ["Calendar changed during both scans. Check again."]}
+
+    def _wake_for_known_meetings(self, being_id: str, now: datetime, urgent_minutes: int) -> None:
+        """A calendar cannot be read. A reminder that waits for her next waking must not wait beyond its meeting."""
+        with self.store.tx() as c:
+            for row in c.execute("SELECT id, detail FROM life_signals WHERE being_id=? AND severity='normal' AND consumed_at IS NULL "
+                                 "AND episode_id IS NULL AND dedup_key LIKE 'cal_prep:%'", (being_id,)).fetchall():
+                with contextlib.suppress(KeyError, TypeError, ValueError):  # a damaged record must not stop the calendar
+                    detail = json.loads(row["detail"])
+                    if timedelta() <= datetime.fromisoformat(detail["start"]) - now <= timedelta(minutes=urgent_minutes):
+                        c.execute("UPDATE life_signals SET severity='urgent', dedup_key=? WHERE id=?", (self._prep_key(detail, "urgent"), row["id"]))
+                        c.execute("UPDATE beings SET wake_requested_at=COALESCE(wake_requested_at, ?) WHERE id=?", (utc_now(), being_id))
 
     def _request_calendar_scan(self, being_id: str, *, retry_incomplete: bool = False) -> None:
         """Invalidate an in-flight result as well as the saved interval."""

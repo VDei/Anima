@@ -11,6 +11,7 @@ Pure Python stdlib:
 from __future__ import annotations
 
 import calendar
+import contextlib
 import hashlib
 import json
 import math
@@ -31,7 +32,7 @@ from ..config import Config
 from ..store import Store
 from ..timezones import find_zone
 from .web import (
-    PublicHops, SameServer, _is_public_url as _web_is_public_url, _read_bounded, deadline_handlers, redact_all_secrets, redact_known_secrets,
+    PublicHops, SameServer, _is_public_url as _web_is_public_url, _read_bounded, deadline_handlers, decode_text, redact_all_secrets, redact_known_secrets,
 )
 
 RDATE_GROUP_GAP = 12 * 3600
@@ -184,9 +185,9 @@ def calendar_address(url: Any) -> str:
     return re.sub(r"(?i)^webcals?://", "https://", str(url).strip())
 
 
-def _joined(raw: bytes) -> str:
+def _joined(raw: bytes, charset: str | None = None) -> str:
     """Some programs fold a line inside a letter (RFC 5545, 3.1), so the lines have to be joined before they are decoded."""
-    return re.sub(rb"\r?\n[ \t]", b"", raw).decode("utf-8", errors="replace")
+    return decode_text(re.sub(rb"\r?\n[ \t]", b"", raw), charset)
 
 
 def _unfold_ics_lines(raw: str) -> list[str]:
@@ -438,6 +439,11 @@ def _read_components(
                 try:
                     if "duration_raw" in cur:
                         cur["duration"] = _parse_ics_duration(cur["duration_raw"])
+                    if cur.get("all_day"):  # with an empty span it is a whole day all the same
+                        if cur.get("end_dt") == cur.get("start_dt"):
+                            cur.pop("end_dt", None)
+                        if not any(cur.get("duration", ())):
+                            cur.pop("duration", None)
                     if cur.get("end_dt") and cur.get("start_dt") and cur["end_dt"] < cur["start_dt"]:
                         raise ValueError("Calendar entry ends before its start")
                     if not cur.get("start_dt") and cur.get("status") != "CANCELLED":
@@ -493,7 +499,7 @@ def _read_components(
         elif prop == "RECURRENCE-ID":
             original, _, _ = _parse_ics_dt(val, params, default_tz=default_tz)
             if original:
-                cur["recurrence_id"] = original
+                cur["recurrence_id"], cur["recurrence_day"] = original, val.strip()
                 if _parameter(params, "RANGE").upper() == "THISANDFUTURE":
                     cur["future"] = True
             else:
@@ -522,6 +528,22 @@ def _read_components(
         elif prop == "DURATION":
             cur["duration_raw"] = val.strip()
 
+    # Exchange and KOrganizer sometimes name only the day of an exception, as a date or as midnight.
+    series = {item["uid"]: item for item in components if item.get("uid") and item.get("start_dt") and not item.get("recurrence_id") and not item.get("all_day")}
+    for item in components:
+        if not (whole := series.get(item.get("uid", ""))):
+            continue
+        tz = default_tz if whole["tz"] is timezone.utc else whole["tz"]  # a day is one where he lives
+
+        def slot(day: str) -> datetime:
+            return datetime.combine(datetime.strptime(day[:8], "%Y%m%d"), at.timetz()).astimezone(timezone.utc)
+
+        with contextlib.suppress(OverflowError):  # at the end of the calendar
+            at = whole["start_dt"].astimezone(tz)
+            if at.hour or at.minute:
+                if re.fullmatch(r"\d{8}(T000000)?", item.get("recurrence_day", "")):
+                    item["recurrence_id"] = slot(item["recurrence_day"])
+                item["exdates"] = [(f"{slot(raw):%Y%m%dT%H%M%SZ}", "") if re.fullmatch(r"\d{8}(T000000)?", raw) else (raw, params) for raw, params in item.get("exdates", ())]
     return components
 
 
@@ -1187,6 +1209,8 @@ class ConnectorManager:
         # revision. Adding or removing another calendar cannot revoke it.
         origins: dict[str, dict[str, set[str]]] = {}
         unseen = (-1, "", False)
+        shapes: dict[str, dict[str, str]] = {}  # what the winning copy says, whenever and by whomever it was exported
+        said: dict[tuple[str, str], str] = {}
         for item in components:
             if not item.get("uid"):
                 continue
@@ -1194,13 +1218,17 @@ class ConnectorManager:
             series = ranks.setdefault(uid, {})
             slot = digest(item["recurrence_id"]) if item.get("recurrence_id") else ""
             observed = _revision_rank(item)
+            shape = digest([item.get(key) for key in (
+                "start_dt", "end_dt", "duration_raw", "rrule", "status", "summary", "transparent", "exdates", "rdates", "future")])[:16]
             if not slot and (source := item.get("_source_id")):
                 by_source = masters.setdefault(uid, {})
-                by_source[source] = max(observed, by_source.get(source, unseen))
+                if observed > by_source.get(source, unseen):
+                    by_source[source], said[uid, source] = observed, shape
             witnesses = origins.setdefault(uid, {}).setdefault(slot, set())
             if observed > series.get(slot, unseen):
                 witnesses.clear()
                 series[slot] = observed
+                shapes.setdefault(uid, {})[slot] = shape
             if observed == series[slot] and item.get("_source_id"):
                 witnesses.add(item["_source_id"])
 
@@ -1252,6 +1280,12 @@ class ConnectorManager:
                         removed.update((uid, slot) for slot in older)
                         continue  # verified deletion
                     series = ranks.setdefault(uid, {})
+                    for slot, shape in previous.get("shapes", {}).get(uid, {}).items():
+                        value = _saved_rank(older.get(slot, 0))
+                        if shapes.get(uid, {}).get(slot) == shape and series[slot] < value and series[slot][0] == value[0] and not value[2]:
+                            series[slot] = value  # it says the same, and only its export was earlier
+                            if not slot:
+                                masters[uid] = {source: value if said[uid, source] == shape else rank for source, rank in masters.get(uid, {}).items()}
                     master = series.get("", unseen)
                     owners = previous_origins.get(uid, {})
                     if not same_sources:
@@ -1313,6 +1347,7 @@ class ConnectorManager:
                             ranges[uid].pop(slot, None)
                         missing.setdefault(uid, set()).add(slot)
                         series[slot] = value
+                        shapes.setdefault(uid, {})[slot] = previous.get("shapes", {}).get(uid, {}).get(slot, "")
                         origins.setdefault(uid, {})[slot] = witnesses
                     master_sources = origins.get(uid, {}).get("", set())
                     if master_sources and master_sources <= verified:
@@ -1396,7 +1431,7 @@ class ConnectorManager:
             current = {
                 "sources": sources, "ranks": {uid: slots for uid, slots in ranks.items() if slots},
                 "exclusions": exclusions,
-                "ranges": ranges,
+                "ranges": ranges, "shapes": shapes,
                 "masters": {uid: values for uid, values in masters.items() if values},
                 "removed": sorted(removed),
                 "origins": {uid: {slot: sorted(ids) for slot, ids in series.items()}
@@ -1412,6 +1447,27 @@ class ConnectorManager:
                 self.store.kv_set("calendar_revisions", dict(current, order=order))
                 self.store.kv_set("calendar_snapshot", proof["digest"])
         return components
+
+    def _steady_ids(self, components: list[dict[str, Any]]) -> None:
+        """Many libraries give every entry a new random ID at each export. In such a calendar its title and its start tell from then on which one it is."""
+        found: dict[str, dict[str, str]] = {}
+        for item in components:
+            if item.get("uid") and (not item.get("recurrence_id") or _revision_key(item["uid"]) not in found.get(item["_source_id"], {})):
+                found.setdefault(item["_source_id"], {})[_revision_key(item["uid"])] = _revision_key((item.get("summary"), item.get("start_dt")))
+        sources = self.calendar_source_ids()
+        with self.store.tx():
+            before = self.store.kv_get("calendar_ids", {})
+            known = {source: before[source] for source in sources if source in before}
+            for source, now in found.items():
+                ids = known.get(source, {})
+                if "" not in ids:
+                    passing = ids and not ids.keys() & now.keys() and set(ids.values()) & set(now.values())
+                    known[source] = {"": "new at each export"} if passing else dict(sorted(now.items())[:50])
+            if known != before:
+                self.store.kv_set("calendar_ids", known)
+        for item in components:
+            if item.get("uid") and "" in known[item["_source_id"]]:
+                item["uid"] = found[item["_source_id"]][_revision_key(item["uid"])]
 
     def fetch_calendar_events(
         self,
@@ -1492,8 +1548,8 @@ class ConnectorManager:
                 req = urllib.request.Request(calendar_address(url), headers={"User-Agent": "Anima/1.0 CalendarConnector"})
                 opener = urllib.request.build_opener(PublicHops(), *deadline_handlers(15.0, public_only=True))  # each has its own 15 seconds
                 with opener.open(req, timeout=15) as resp:
-                    raw = _read_bounded(resp, MAX_CALENDAR_BYTES, timeout=15.0)
-                add_ics(_joined(raw), "ics_url", self._source_id("url", url))
+                    raw, charset = _read_bounded(resp, MAX_CALENDAR_BYTES, timeout=15.0), resp.headers.get_content_charset()
+                add_ics(_joined(raw, charset), "ics_url", self._source_id("url", url))
             except Exception as exc:
                 problems.append(f"Remote calendar #{index} unavailable." + (f" {TOO_LARGE}" if "byte limit" in str(exc) else ""))
 
@@ -1537,6 +1593,8 @@ class ConnectorManager:
         if self.calendar_sources() != sources:
             problems.append("Calendar unavailable. Settings changed during the scan.")
             return []
+        if self.store is not None:
+            self._steady_ids(components)
         proof = stamp if stamp is not None else {}
         proof["digest"] = _revision_key((sources, fingerprints, problems))
         changes = []

@@ -94,9 +94,9 @@ def fetch_feed(url: str, *, limit: int = 8, timeout: float = 15.0) -> dict[str, 
         with urllib.request.build_opener(PublicHops(), *deadline_handlers(2 * timeout, public_only=True)).open(req, timeout=timeout) as resp:
             raw, charset = _read_bounded(resp, MAX_FEED_BYTES, 2 * timeout), resp.headers.get_content_charset()
         try:  # without a charset in the header, the one in the first line of the XML counts
-            parsed = parse_feed_xml(raw if b"\0" in raw[:4] else page_text(raw, charset), limit=limit)  # the parser knows UTF-16 itself
+            parsed = parse_feed_xml(raw if b"\0" in raw[:4] else page_text(raw, charset).lstrip(), limit=limit)  # the parser knows UTF-16 itself
         except ET.ParseError:  # the header may be wrong
-            parsed = parse_feed_xml(page_text(raw, None), limit=limit)
+            parsed = parse_feed_xml(page_text(raw, None).lstrip(), limit=limit)
         return {"ok": True, "url": url, **parsed}
     except Exception as exc:
         return {"ok": False, "url": url, "error": f"Feed error: {exc}", "items": []}

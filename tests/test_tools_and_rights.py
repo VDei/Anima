@@ -1052,8 +1052,9 @@ def test_feeds_beyond_the_eighth_are_named_and_old_encodings_are_read(home, loop
             text = '<?xml version="1.0" encoding="{}"?>' + RSS.format("Новини Львова").replace("{", "")
             coding, header = {"/cp1251": ("windows-1251", ""), "/header": ("windows-1251", "; charset=windows-1251"), "/utf8": ("utf-8", ""),
                               "/gb": ("gb2312", ""), "/utf16": ("utf-16", ""), "/wrong": ("utf-8", "; charset=utf-16"),
-                              "/odd": ("x-nobody", "; charset=x-nobody")}[self.path]
-            body = text.replace("{}", coding).encode("utf-8" if coding == "x-nobody" else coding)
+                              "/odd": ("x-nobody", "; charset=x-nobody"), "/blank": ("windows-1251", "; charset=windows-1251"), "/blank-wrong": ("utf-8", "; charset=utf-16")}[self.path]
+            body = "\r\n " + text.replace("{}", "utf-8") if "/blank" in self.path else text  # what a template has printed before it, and in its head
+            body = body.replace("{}", coding).encode("utf-8" if coding == "x-nobody" else coding)
             self.send_response(200)
             self.send_header("Content-Type", "application/xml" + header)
             self.send_header("Content-Length", str(len(body)))
@@ -1062,7 +1063,7 @@ def test_feeds_beyond_the_eighth_are_named_and_old_encodings_are_read(home, loop
 
     base = loopback(Site)
     with patch.object(feeds, "_is_public_url", return_value=(True, "")), patch.object(feeds, "deadline_handlers", return_value=[]):
-        assert [feeds.fetch_feed(base + path)["title"] for path in ("/cp1251", "/header", "/utf8", "/gb", "/utf16", "/wrong")] == ["Новини Львова"] * 6
+        assert [feeds.fetch_feed(base + path)["title"] for path in ("/cp1251", "/header", "/utf8", "/gb", "/utf16", "/wrong", "/blank", "/blank-wrong")] == ["Новини Львова"] * 8
         assert not feeds.fetch_feed(base + "/odd")["ok"] or feeds.fetch_feed(base + "/odd")["title"] == "Новини Львова"
     with home.store.tx() as c:
         for n in range(10):
@@ -1447,6 +1448,16 @@ def test_an_answer_in_telegram_concerns_the_request_that_was_announced(home, tel
     home.computer.deny_access()  # on the page
     assert "Nobody is waiting" in telegram("/allow_computer 30") and not home.computer.status()["active"]
     assert "to all residents" in telegram("/allow_computer 30")
+
+
+def test_what_one_has_asked_for_is_no_business_of_the_others(home):
+    nora = tools_of(home, nora_of(home))
+    tools_of(home)("computer_use", action="request_access", reason="Read the letters of the doctor")
+    assert "doctor" in tools_of(home)("computer_use", action="status")
+    assert "doctor" not in nora("computer_use", action="status")
+    home.computer.grant_access(30)
+    assert ['"active": true' in use("computer_use", action="status") for use in (tools_of(home), nora)] == [True, False]
+    assert home.computer.status()["active"]  # the page shows it
 
 
 def hours_ago(hours):

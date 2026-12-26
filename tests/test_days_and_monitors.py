@@ -87,6 +87,21 @@ def test_a_read_that_fails_once_does_not_cost_the_reminder(home):
             assert [s["severity"] for s in signals(home, "meeting_prep") if not s["consumed_at"]] == ["urgent"]
 
 
+@pytest.mark.parametrize("gone_for", [2, 50])
+def test_a_calendar_that_fails_before_the_meeting_does_not_cost_the_reminder(home, gone_for):
+    """She had it for her next waking, and the server went away before it became urgent."""
+    path = calendar(home, event("Interview", NOON), event("Lunch", NOON + timedelta(hours=1)))
+    home.monitors.add_monitor(kind="calendar", name="Calendar")
+    text, urgent = path.read_text(), []
+    for minutes in range(60, 5, -1):
+        path.write_text(text[:40] if minutes <= 50 and minutes > 50 - gone_for else text)
+        home.monitors.tick_due(now_utc=NOON - timedelta(minutes=minutes))
+        if [s for s in signals(home, "meeting_prep") if s["severity"] == "urgent"] and not urgent:
+            urgent = [minutes, home.get_being()["wake_requested_at"]]
+    assert 10 <= urgent[0] <= 25 and urgent[1]
+    assert len([s for s in signals(home, "meeting_prep") if s["severity"] == "urgent"]) == 1
+
+
 def test_a_calendar_check_that_breaks_down_is_repeated_soon(home):
     calendar(home, event("Interview", NOON))
     home.monitors.add_monitor(kind="calendar", name="Calendar")
@@ -513,6 +528,76 @@ def test_a_calendar_link_of_icloud_is_read(home):
     assert home.config.calendar_ics_urls == [link] and looked_up.call_args[0][0] == "https://p47-caldav.icloud.com/published/2/MTk"
 
 
+@pytest.mark.parametrize("kept", [0, 5, 20, 180], ids=lambda minutes: f"a cache of {minutes} minutes")
+def test_a_calendar_that_numbers_its_entries_anew_at_each_export_tells_an_overlap_once(home, kept):
+    """As a script does that builds it with a library. She was woken every half an hour, or never heard of the meeting."""
+    home.monitors.add_monitor(kind="calendar", name="Calendar")
+    told = []
+    for minutes in range(0, 24 * 60, 5):
+        if not minutes % (kept or 5):
+            calendar(home, *(event(name, NOON + timedelta(minutes=late), SUMMARY=name).replace(f"UID:{name}", f"UID:{name}{minutes}") for name, late in (("Interview", 0), ("Dentist", 30))))
+        told += [(24 - minutes / 60, s["category"]) for look in home.monitors.tick_due(now_utc=NOON - timedelta(hours=24, minutes=-minutes))
+                 for s in home.store.query("SELECT category FROM life_signals WHERE consumed_at IS NULL")]
+        an_hour_later(home)
+    assert [category for _, category in told].count("calendar_conflict") <= 2 and min(at for at, category in told if category == "meeting_prep") <= 1
+
+
+@pytest.mark.parametrize("kinds", [("DTSTAMP",), ("LAST-MODIFIED", "DTSTAMP")])
+def test_an_older_copy_of_the_same_calendar_hides_nothing(home, kinds):
+    """The link leads to two servers, and one answers with the export of an hour ago."""
+    home.monitors.add_monitor(kind="calendar", name="Calendar")
+    for minutes in range(0, 120, 5):
+        exported = NOON - timedelta(hours=3 if minutes % 10 else 2)
+        calendar(home, event("Interview", NOON, SEQUENCE=0, **{kind: f"{exported:%Y%m%dT%H%M%SZ}" for kind in kinds}))
+        home.monitors.tick_due(now_utc=NOON - timedelta(hours=2, minutes=-minutes))
+        state = home.monitors.list_monitors()[0]["last_state"]
+        assert state["events_seen"] == 1 and not state["warnings"]
+    moved = event("Interview", NOON + timedelta(hours=5), SEQUENCE=0, DTSTAMP=f"{NOON - timedelta(hours=4):%Y%m%dT%H%M%SZ}")
+    calendar(home, moved)  # but what says something else is an old version
+    assert not home.connectors.fetch_calendar_events(now_utc=NOON)
+
+
+@pytest.mark.parametrize("exception", ["EXDATE;VALUE=DATE:20260318", "EXDATE;TZID={zone}:20260318T000000", "EXDATE;TZID={zone}:20260318T100000",
+                                       "RECURRENCE-ID;VALUE=DATE:20260318", "RECURRENCE-ID;TZID={zone}:20260318T000000", "RECURRENCE-ID;TZID={zone}:20260318T100000"])
+@pytest.mark.parametrize("zone", ["Europe/Kyiv", "America/New_York"])
+def test_an_exception_that_names_only_the_day_is_one(home, zone, exception):
+    """So do Exchange and KOrganizer. Then the meeting that had been moved stood in the day twice."""
+    home.config.user_timezone = "Europe/Kyiv"
+    series = ["BEGIN:VEVENT", "UID:team", "SUMMARY:Team", f"DTSTART;TZID={zone}:20260316T100000", "DURATION:PT30M", "RRULE:FREQ=DAILY;COUNT=5"]
+    exception = exception.format(zone=zone)
+    lines = [*series, exception, "END:VEVENT"] if "EXDATE" in exception else [
+        *series, "END:VEVENT", "BEGIN:VEVENT", "UID:team", "SUMMARY:Team", exception, f"DTSTART;TZID={zone}:20260318T150000", "DURATION:PT30M", "END:VEVENT"]
+    calendar(home, *lines)
+    starts = [datetime.fromisoformat(e["start"]).astimezone(ZoneInfo(zone)) for e in home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(days=2), hours_ahead=24 * 9)]
+    assert [f"{at:%d %H}" for at in starts] == ["16 10", "17 10", *(["18 15"] if "RECURRENCE" in exception else []), "19 10", "20 10"]
+
+
+@pytest.mark.parametrize("line", ["EXDATE;VALUE=DATE:99991231", "RECURRENCE-ID;VALUE=DATE:99991231", "DTSTART:99991231T235900Z"])
+def test_an_exception_at_the_end_of_the_calendar_hides_no_other_entry(home, line):
+    home.config.user_timezone = "America/New_York"
+    calendar(home, event("Interview", NOON), "BEGIN:VEVENT", "UID:x", "SUMMARY:x", *([] if "DTSTART" in line else ["DTSTART;TZID=America/New_York:20260316T220000"]), "RRULE:FREQ=DAILY;COUNT=1",
+             *(["END:VEVENT", "BEGIN:VEVENT", "UID:x", "SUMMARY:x", "DTSTART;TZID=America/New_York:20260316T230000"] if "RECURRENCE" in line else []), line, "END:VEVENT")
+    assert "Interview" in [e["title"] for e in home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(hours=1))]
+
+
+@pytest.mark.parametrize("start, exception, left", [
+    ("20260316T213000Z", "EXDATE;VALUE=DATE:20260317", ["16 23", "18 23"]),  # 23:30 in Kyiv
+    ("20260316T223000Z", "EXDATE;VALUE=DATE:20260318", ["17 00", "19 00"]),  # 00:30 of the next day there
+    ("20260316T220000Z", "EXDATE:20260317T220000Z", ["17 00", "19 00"]), ("20260316T230000Z", "EXDATE:20260318T000000Z", ["17 01", "18 01", "19 01"]),
+])
+def test_the_day_of_an_exception_is_a_day_where_he_lives(home, start, exception, left):
+    home.config.user_timezone = "Europe/Kyiv"
+    calendar(home, "BEGIN:VEVENT", "UID:x", "SUMMARY:Late call", f"DTSTART:{start}", "DURATION:PT30M", "RRULE:FREQ=DAILY;COUNT=3", exception, "END:VEVENT")
+    events = home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(days=2), hours_ahead=24 * 9)
+    assert [f"{datetime.fromisoformat(e['start']).astimezone(ZoneInfo('Europe/Kyiv')):%d %H}" for e in events] == left
+
+
+@pytest.mark.parametrize("end", ["DTEND;VALUE=DATE:20260318", "DTEND;VALUE=DATE:20260317", "DURATION:PT0S", "DURATION:P1D", ""])
+def test_an_entry_of_a_whole_day_lasts_a_day_whatever_its_end_says(home, end):
+    calendar(home, "BEGIN:VEVENT", "UID:x", "SUMMARY:Paper collection", "DTSTART;VALUE=DATE:20260317", *([end] if end else []), "END:VEVENT")
+    assert [e["title"] for e in home.connectors.fetch_calendar_events(now_utc=NOON)] == ["Paper collection"]
+
+
 # ---- monitors that see nothing, or something else
 
 def test_a_monitor_that_sees_nothing_says_so_in_every_list(home, capsys):
@@ -674,6 +759,33 @@ def test_other_files_and_the_fields_of_a_page_are_watched_too(home, site, kind, 
     assert told == [3]
 
 
+def test_a_file_that_its_server_calls_a_page_is_watched_too(home, site):
+    """Many servers send every answer as text/html."""
+    price = home.monitors.add_monitor(kind="http", name="Price", config={"url": site.url, "allow_private": True, "track_change": True})
+    told = []
+    for look, rate in enumerate(["1.07"] * 3 + ["1.08"] * 3):
+        site.body = f'<?xml version="1.0" encoding="UTF-8"?>\n<rates><Cube currency="USD" rate="{rate}"/></rates>'.encode()
+        told += [look for s in home.monitors.run_monitor(price)["signals"] if s["created"]]
+    assert told == [3]
+
+
+def test_the_first_button_of_a_page_is_a_change(home, site):
+    """Without it the page looks to this build as it did to an earlier one, which saw no buttons, so that a free slot was no news."""
+    slots = home.monitors.add_monitor(kind="http", name="Doctor", config={"url": site.url, "allow_private": True, "track_change": True})
+    told = []
+    for look in range(4):
+        site.body = b"<p>Monday, 10:00</p>" + b"<input type=submit value=Book>" * (look > 1)
+        told += [look for s in home.monitors.run_monitor(slots)["signals"] if s["created"]]
+    assert told == [2]
+
+
+@pytest.mark.parametrize("text, there", [("Smith & Sons", True), ("Є в наявності", True), ("Smith & Co", False)])
+def test_a_text_in_a_file_is_found_as_it_is_read(home, site, text, there):
+    site.kind, site.body = "text/xml; charset=utf-8", "<shop>Smith &amp; Sons</shop><stock>Є   в\nнаявності</stock>".encode()
+    shop = home.monitors.add_monitor(kind="http", name="Shop", config={"url": site.url, "allow_private": True, "must_contain": text})
+    assert bool(home.monitors.run_monitor(shop)["signals"]) != there
+
+
 def test_a_page_full_of_open_fields_is_read_in_time():
     started = time.monotonic()
     for page in ("<input" * 300_000, "<input value=" * 150_000 + ">", '<input value="' * 150_000, "<input " + "type = " * 200_000 + ">" + "<input>" * 100_000):
@@ -832,6 +944,14 @@ def test_so_does_a_calendar_link(home, site, network, monkeypatch, fill, seen, s
     warnings = []
     events = home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(hours=1), hours_ahead=3, warnings=warnings)
     assert [e["title"].encode() for e in events] == [title] * seen and said in " ".join(warnings) and bool(warnings) != seen
+
+
+@pytest.mark.parametrize("kind", ["text/calendar; charset=windows-1251", "text/calendar"])
+def test_a_calendar_link_is_read_in_its_own_encoding(home, site, network, kind):
+    entry = "\r\n".join(["BEGIN:VCALENDAR", *event("x", NOON, SUMMARY="Нарада відділу").split("\n"), "END:VCALENDAR"])
+    site.kind, site.body = kind, entry.encode("windows-1251" if "charset" in kind else "utf-8")
+    home.config.calendar_ics_urls = [f"http://calendar.example:{site.port}/a.ics"]
+    assert [e["title"] for e in home.connectors.fetch_calendar_events(now_utc=NOON)] == ["Нарада відділу"]
 
 
 def test_a_command_that_prints_text_is_no_calendar(home):

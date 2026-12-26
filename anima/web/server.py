@@ -134,7 +134,9 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
 
         def _known_host(self) -> bool:
             """A page of another site can make its own name lead to this computer, but it cannot take one of these."""
-            name = self._host_of(self.headers.get("Host"))
+            return self._opens_under(self._host_of(self.headers.get("Host")))
+
+        def _opens_under(self, name: str | None) -> bool:
             if name is None:
                 return False
             try:
@@ -162,7 +164,8 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 req_host = str(self.headers.get("Host") or "").strip().lower()
                 origin_host = str(parsed_origin.netloc or "").strip().lower()
                 # A reverse proxy may put its own address into Host. The browser itself then says that the page has sent it, or he has entered the name.
-                if not req_host or origin_host != req_host and sec_site != "same-origin" and self._host_of(origin) not in self._own_names():
+                if not req_host or origin_host != req_host and sec_site != "same-origin" and self._host_of(origin) not in self._own_names() and not (
+                        not sec_site and str(self.headers.get("Content-Type") or "").startswith("application/json") and self._opens_under(self._host_of(origin))):
                     return False, 403, "Cross-origin POST requests are blocked."
             ctype = str(self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
             raw_len = str(self.headers.get("Content-Length") or "0").strip()

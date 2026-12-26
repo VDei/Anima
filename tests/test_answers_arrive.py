@@ -831,7 +831,7 @@ def test_a_letter_about_an_alert_is_no_answer_to_his_question(home, first, how):
         if len(messages) == 1:
             dentist(home)
             return tool("list_notes")
-        if "private inner thought" in str(last.get("text")) or "Sleep deferred" in str(last.get("content")):
+        if "inner thought" in str(last.get("text")) or "Sleep deferred" in str(last.get("content")):
             return tool("message_creator", text=second)
         sent = letters_to_creator(home)
         if not sent:
@@ -906,7 +906,7 @@ def test_the_second_answer_is_offered_as_a_letter_too(home, news, as_text):  # n
             dentist(home) if news == "an alert" else home.handle_creator_input("And which platform?", skip_wake=True)
             return tool("list_notes")
         said = [turn["text"] for turn in messages if turn["role"] == "assistant" and turn["text"]]
-        if "private inner thought" in last:
+        if "inner thought" in last:
             offers.append(last)
             return (Reply(text=f"/message_creator {said[-1]}"), MAIN) if as_text else tool("message_creator", text=said[-1])
         todo = [text for text in ("At nine.", "Number two.") if text not in said]
@@ -964,26 +964,73 @@ def test_a_letter_about_something_else_does_not_stand_for_a_private_answer(home,
 
 @pytest.mark.parametrize("together", ["at the start", "later"])
 def test_two_letters_that_came_together_are_two_questions(home, together):  # noqa: F811
-    """She answers one after the other, each in plain text, and takes the offer for each."""
+    """He has written the second one some time after the first. She answers one after the other, each in plain text, and takes the offer for each."""
     offers = []
 
     def model(*args, messages, **kwargs):
         last = str(messages[-1].get("text"))
         if len(messages) == 1 and together == "later":
-            comes(home, 0, "letter")
-            comes(home, 1, "letter")
+            two_letters()
             return tool("list_notes")
         said = [turn["text"] for turn in messages if turn["role"] == "assistant" and turn["text"]]
-        if "private inner thought" in last:
+        if "inner thought" in last:
             offers.append(last)
             return tool("message_creator", text=said[-1])
         return (Reply(text=f"Answer {len(said)}"), MAIN) if len(said) < 2 else tool("sleep")
 
-    for number in range(2) if together == "at the start" else ():
-        comes(home, number, "letter")
+    def two_letters():
+        for number in range(2):
+            comes(home, number, "letter")
+            with home.store.tx() as c:
+                c.execute("UPDATE messages SET created_at = ? WHERE id = (SELECT MAX(id) FROM messages)",
+                          ((datetime.now(timezone.utc) - timedelta(minutes=10 - 5 * number)).isoformat(timespec="seconds"),))
+
+    if together == "at the start":
+        two_letters()
     home.router.complete_with_failover.side_effect = model
     home.wake_being("primary", "creator" if together == "at the start" else "manual")
     assert letters_to_creator(home) == ["Answer 0", "Answer 1"] and len(offers) == 2
+
+
+@pytest.mark.parametrize("last", ["", "That is all."])
+@pytest.mark.parametrize("together", ["at the start", "later"])
+def test_an_album_is_one_question(home, together, last):  # noqa: F811
+    """So are three short messages in a row. Each photo counted, and a model without tools wrote one letter for each."""
+    def album():
+        for number in range(4):
+            comes(home, number, "letter")
+
+    steps = iter([*([lambda: (album(), tool("list_notes"))[1]] if together == "later" else []), lambda: tool("message_creator", text="What beautiful photos!"), lambda: (Reply(text=last), MAIN)])
+    home.router.complete_with_failover.side_effect = lambda *a, **k: next(steps)()
+    if together == "at the start":
+        album()
+    home.wake_being("primary", "creator" if together == "at the start" else "manual")
+    assert home.store.query_one("SELECT status, steps, summary FROM episodes") == {"status": "done", "steps": 2 + (together == "later"), "summary": "What beautiful photos!"}
+
+
+@pytest.mark.parametrize("kinds, letters", [(["letter"] * 5, 2), (["letter", "resident"], 1)])
+def test_of_many_letters_two_at_most_want_an_answer_of_their_own(home, kinds, letters):  # noqa: F811
+    """After a day without the home there are twenty. And what a resident has written is no question of his."""
+    for number, kind in enumerate(kinds):
+        with home.store.tx() as c:
+            c.execute("INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at) VALUES (?, ?, 'being', 'primary', 'Hello', 'web', ?)",
+                      ("creator" if kind == "letter" else "being", "creator" if kind == "letter" else "nora",
+                       (datetime.now(timezone.utc) - timedelta(minutes=100 - 10 * number)).isoformat(timespec="seconds")))
+    home.router.complete_with_failover.side_effect = lambda *a, messages, **k: (Reply(text=f"/message_creator Answer {len(messages)}" if len(messages) > 1 else "Hm"), MAIN)
+    home.wake_being("primary", "creator")
+    assert len(letters_to_creator(home)) == letters
+
+
+@pytest.mark.parametrize("how", ["as text", "beside sleep"])
+def test_the_same_words_can_answer_two_questions(home, how):  # noqa: F811
+    """But a small model that only repeats itself sends no letter that nobody waits for."""
+    as_text, plain = lambda: (Reply(text="/message_creator Yes."), MAIN), lambda: (Reply(text="/message_creator Yes.", tool_calls=tool("sleep")[0].tool_calls), MAIN)
+    first = [lambda: (Reply(text="Yes."), MAIN), as_text] if how == "as text" else [lambda: tool("message_creator", text="Yes.")]
+    steps = iter([*first[:-1], lambda: (comes(home, 1, "letter"), first[-1]())[1], *([] if how == "as text" else [plain]), *[as_text] * 3])
+    home.router.complete_with_failover.side_effect = lambda *a, **k: next(steps, lambda: tool("sleep"))()
+    comes(home, 0, "letter")
+    home.wake_being("primary", "creator")
+    assert letters_to_creator(home) == ["Yes.", "Yes."]
 
 
 def test_letters_as_text_are_not_taken_for_private_words(home):  # noqa: F811
@@ -1120,18 +1167,33 @@ def test_after_a_restart_she_learns_what_was_cut_off_before_she_sleeps(home, mon
     assert "Interrupted by restart" in json.dumps(seen[1]) and home.store.query_one("SELECT summary FROM episodes")["summary"].startswith("I do not know")
 
 
+def test_a_waking_that_was_cut_off_and_is_refused_from_then_on_is_given_up(home, monkeypatch):  # noqa: F811
+    """The decision to sleep was taken back only in memory, so the attempts were not counted, and all his letters waited behind it."""
+    calls = [*tool("sleep", summary="Done")[0].tool_calls, ToolCall(id="1", name="message_peer", arguments={"peer": "tess", "text": "Hello"})]
+    home.router.complete_with_failover.side_effect = lambda *a, messages, **k: (Reply(tool_calls=calls), MAIN) if len(messages) == 1 else (_ for _ in ()).throw(FLAGGED)
+    with monkeypatch.context() as patched, contextlib.suppress(Killed):
+        patched.setattr("anima.core.episode.execute_tool", lambda ctx, name, args: (_ for _ in ()).throw(Killed) if name == "message_peer" else execute_tool(ctx, name, args))
+        home.wake_being("primary", "manual")
+    for _ in range(5):
+        home.wake_being("primary", "manual")
+    assert home.store.query_one("SELECT status FROM episodes ORDER BY id")["status"] == "failed"
+
+
 @pytest.mark.parametrize("last", ["There is no Mirra here, so nobody feeds the cat tonight.", ""])
 @pytest.mark.parametrize("first", ["the call", "sleep"])
-def test_what_has_failed_is_not_told_as_done_in_her_next_waking(home, first, last):  # noqa: F811
-    """She does not call `sleep` a second time. Her plan for the night holds, but her account of the day was wrong."""
-    both = [ToolCall(id="1", name="message_being", arguments={"to": "Mirra", "text": "Feed the cat"}), *tool("sleep", summary="I have asked Mira", wake_in_hours=9)[0].tool_calls]
+@pytest.mark.parametrize("call", ["message", "letter"])
+def test_what_has_failed_is_not_told_as_done_in_her_next_waking(home, call, first, last):  # noqa: F811
+    """She does not call `sleep` a second time. Her plan for the night holds, and so does her account of the day, but something in it may be wrong."""
+    failing = ToolCall(id="1", name="message_creator", arguments={"text": "Here it is", "file_path": "contract.jpg"}) if call == "letter" else (
+        ToolCall(id="1", name="message_being", arguments={"to": "Mirra", "text": "Feed the cat"}))
+    both = [failing, *tool("sleep", summary="I have asked Mira. The tickets are still open", wake_in_hours=9)[0].tool_calls]
     home.router.complete_with_failover.side_effect = [(Reply(tool_calls=both if first == "the call" else both[::-1]), MAIN), *[(Reply(text=last), MAIN)] * 3]
     home.wake_being("primary", "manual")
     assert 8.9 < (datetime.fromisoformat(home.get_being("primary")["next_wake_at"]) - datetime.now(timezone.utc)).total_seconds() / 3600 < 9.1
     home.router.complete_with_failover.side_effect = answer
     home.wake_being("primary", "manual")
     prompt = conversation(home)[0]["text"]
-    assert "I have asked Mira" not in prompt and last in prompt
+    assert "The tickets are still open (Written before it was clear that another call of the same reply had failed or was cut off.)" in prompt
 
 
 # ---- what she knows of her last waking
@@ -1146,7 +1208,8 @@ def test_her_last_thought_comes_back_if_she_has_not_called_sleep(home):  # noqa:
     assert home.store.query_one("SELECT summary FROM episodes")["summary"] == "Quiet waking."
 
 
-def test_she_learns_that_a_waking_was_given_up_and_what_she_had_read_in_it(home):  # noqa: F811
+@pytest.mark.parametrize("again", [False, True])
+def test_she_learns_that_a_waking_was_given_up_and_what_she_had_read_in_it(home, again):  # noqa: F811
     nora = create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model=MAIN)["id"]
     home.router.complete_with_failover.side_effect = lambda *a, **k: tool("sleep", summary="I promised to remind him of the passport", intention="At five, remind him")
     home.wake_being("primary", "manual")
@@ -1165,9 +1228,15 @@ def test_she_learns_that_a_waking_was_given_up_and_what_she_had_read_in_it(home)
     home.router.complete_with_failover.side_effect = answer
     home.wake_being("primary", "manual")
     prompt = conversation(home)[0]["text"]
+    if again:  # a second one in a row does not hide what she had read in the first
+        with home.store.tx() as c:
+            c.execute("UPDATE episodes SET status='failed', summary='Too long' WHERE id = (SELECT MAX(id) FROM episodes)")
+        home.wake_being("primary", "manual")
+        prompt = conversation(home)[0]["text"]
+        assert "Too long. Look what is still to be done." in prompt and prompt.count("it broke off after step") == 2
     assert "it broke off after step 1. " in prompt and "letter #1 from Nora" in prompt and "Creator approved: Order the gutter; Email (bill_invoice)." in prompt
     assert "You had written: message #2 to Nora, message #3 to Tess." in prompt
-    assert "The waking before it: I promised to remind him of the passport" in prompt and "At five, remind him" in prompt
+    assert "The waking before it: I promised to remind him of the passport" in prompt and ("At five, remind him" in prompt or again)
 
 
 def test_the_last_steps_are_announced_once_and_counted_rightly(home):  # noqa: F811

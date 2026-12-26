@@ -88,6 +88,16 @@ def test_an_answer_reaches_its_author_among_homes_of_one_name(homes, pinged, mom
     assert "Delivered" in server.write("mac", "Hello") and "Delivered" in phone.write("mac", "Thanks")  # both can go on writing
 
 
+def test_nobody_is_told_to_send_an_answer_to_another_home_of_the_same_name(homes):
+    """The phone is not in the list. `Write to the peer without a thread_id` led to the server."""
+    mac, phone, server = homes("Anima", "Anima", "Anima")
+    mac.hub.add_peer(name="anima", url=server.url)
+    phone.hub.add_peer(name="mac", url=mac.url)
+    assert mac.hub.ping_peer("anima")["ok"] and "Delivered" in phone.write("mac", "What did the doctor say?")
+    said = mac.write(**mac.letters()[-1][0], text="All is well")
+    assert "does not match this thread" in said and "without a thread_id" not in said and not server.letters()
+
+
 @pytest.mark.parametrize("change", ["address", "again", "alias", "token"])
 def test_a_home_whose_entry_was_changed_can_go_on_writing(homes, change):
     here, there = homes("Tess", "Anima")

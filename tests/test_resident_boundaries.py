@@ -72,6 +72,24 @@ def test_peer_thought_never_becomes_a_creator_letter(home, final):
     assert "Private journal entry" in journal["messages"]
 
 
+def test_two_residents_who_answer_each_other_politely_come_to_rest(home):
+    """Each letter woke the other one, day and night. After 60 in an hour the next ones wait until she wakes by herself."""
+    nora = home.get_being("Nora")["id"]
+    use = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config)
+    said = [execute_tool(use, "message_being", {"to": "Nora", "text": f"Thank you, {n}", "expect_reply": True}) for n in range(62)]
+    assert ["does not wake her" in text for text in said] == [False] * 60 + [True] * 2
+    asked = home.store.query("SELECT requests_wake FROM messages WHERE recipient_id=? ORDER BY id", (nora,))
+    assert [row["requests_wake"] for row in asked] == [1] * 60 + [0] * 2
+    back = ToolContext(home.store, home.memory, nora, None, home.config.rooms_dir, home.config)
+    assert "does not wake" not in execute_tool(back, "message_being", {"to": "Mica", "text": "Hello", "expect_reply": True})  # counted for each direction
+    for when, wakes in ((datetime.now(timezone.utc).isoformat(timespec="seconds"), False), ("2026-01-01T00:00:00+00:00", True)):
+        with home.store.tx() as c:
+            c.execute("UPDATE messages SET created_at=?", (when,))
+            c.execute("UPDATE beings SET wake_requested_at=NULL")
+        said = execute_tool(use, "message_being", {"to": "Nora", "text": "Good morning", "expect_reply": True})
+        assert ("does not wake her" not in said) == wakes == bool(home.get_being("Nora")["wake_requested_at"])
+
+
 def test_silence_is_a_valid_choice_even_at_step_limit(home):
     home.config.max_steps_per_wake = 2
     home.config.wrapup_steps_per_wake = 0

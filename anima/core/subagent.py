@@ -11,13 +11,14 @@ blocking her main conversation, while staying safe for phone/VPS hosting:
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import uuid
 from typing import TYPE_CHECKING, Any
 
 from ..store import Store, utc_now
 from ..tools.output_buffer import OutputBuffer
-from ..tools.registry import ToolContext, available_tools, execute_tool
+from ..tools.registry import ToolContext, available_tools, execute_tool, not_done
 from .episode import _was_cut
 
 if TYPE_CHECKING:
@@ -40,6 +41,10 @@ SUBAGENT_ALLOWED_TOOLS = frozenset({
 
 
 EMPTY_ANSWER = "(Subagent) Your last answer was empty. Go on, or write your complete final report now."
+
+
+def _found_nothing(result: str) -> bool:
+    return not_done(result) or result.startswith("Blocked: ") or bool(re.search(r"<untrusted_web_content[^>]*>\s*(?:Search|Page) error:", result[:1500]))
 
 
 def _filter_subagent_tool_call(name: str, args: dict[str, Any]) -> tuple[bool, str]:
@@ -413,7 +418,7 @@ class SubagentRunner:
                 steps += 1
                 if reply.tool_calls and is_final_forced_wrapup:
                     raise ValueError("No final report: the model requested tools on its last step.")
-                if reply.without_tools and not any(turn["role"] == "tool" for turn in messages):  # it would write its report from its own head
+                if reply.without_tools and not any(turn["role"] == "tool" and not _found_nothing(turn["content"]) for turn in messages):  # it would write its report from its own head
                     raise ValueError(f"Nothing was looked up: {used_model} cannot call tools, and no other model has answered.")
                 if reply.tool_calls:
                     messages.append({

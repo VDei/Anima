@@ -42,6 +42,7 @@ Then install:
 ```bash
 git clone https://github.com/VDei/Anima.git
 cd Anima
+git config user.name Anima && git config user.email anima@localhost   # each edit of `self_code` is a commit
 python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
@@ -148,6 +149,9 @@ GEMINI_API_KEY=AIza...
 ANTHROPIC_API_KEY=sk-ant-...
 OPENAI_API_KEY=sk-...
 OPENROUTER_API_KEY=sk-or-...
+
+# --- Optional: GitHub (private repositories and notifications) ---
+GITHUB_TOKEN=ghp_...
 
 # --- Optional: Password of the mailbox from Settings -> Integrations (for Gmail an app password) ---
 ANIMA_EMAIL_PASSWORD=...
@@ -356,7 +360,7 @@ launchctl load -w ~/Library/LaunchAgents/com.anima.home.plist
 ## 7. Server Mode, SSH Hardening & Safety Checklist
 
 - **Dedicated non-root user & Ed25519 key-only SSH:**
-  Create a dedicated `anima` user, install your Ed25519 public key into `/home/anima/.ssh/authorized_keys`, verify key login, then harden `/etc/ssh/sshd_config.d/99-anima-hardening.conf`:
+  After this step root cannot log in any more, and the user `anima` cannot use `sudo`. So first make sure that an account of your own can do both. If you only have root, make one: `adduser you && usermod -aG sudo you`. Put your Ed25519 public key into `/home/you/.ssh/authorized_keys`, and into `/home/anima/.ssh/authorized_keys` as well. Try `ssh you@<VPS_IP>` with `sudo -v`, and `ssh anima@<VPS_IP>`, in a second window. Then write `/etc/ssh/sshd_config.d/00-anima-hardening.conf`. The first value that sshd finds counts, and many providers switch password login on in `50-cloud-init.conf`, so rename the file if an earlier version of this guide has called it `99-anima-hardening.conf`:
   ```text
   PermitRootLogin no
   PasswordAuthentication no
@@ -366,7 +370,7 @@ launchctl load -w ~/Library/LaunchAgents/com.anima.home.plist
   X11Forwarding no
   MaxAuthTries 3
   ```
-  Validate with `sudo sshd -t && sudo systemctl reload ssh`.
+  Check it with `sudo sshd -t && sudo sshd -T | grep -i ^passwordauthentication`, which has to say `no`. Then `sudo systemctl reload ssh`.
 - **Firewall & brute-force protection:**
   ```bash
   sudo apt install -y ufw fail2ban
@@ -428,7 +432,7 @@ anima wait-sleep --timeout 300
 anima release-note "Added <new ability or improvement> while you slept."
 ```
 
-If git says `Not possible to fast-forward`, a resident has changed her own code with `self_code`, which commits each edit. `git pull --rebase` puts her changes on top of the new version.
+If git says `Not possible to fast-forward`, a resident has changed her own code with `self_code`, which commits each edit. `git pull --rebase` puts her changes on top of the new version. If git reports a `CONFLICT`, go back to the version that ran before with `git rebase --abort`, and do not restart Anima until then. If git complains about local changes or an index with uncommitted changes, it has refused her commits because it did not know her name: set it as in section 2, then `git commit -am "Edits of self_code"` and pull again.
 
 Then restart while everyone is asleep (scheduled next_wake_at stays completely intact), with the command for your kind of service, and look with `anima status`:
 
@@ -474,6 +478,7 @@ Because Anima has **zero third-party Python runtime dependencies**, it runs nati
    export ANIMA_HOME="$HOME/anima-home"
    export HF_HUB_DISABLE_XET=1
    cd "$HOME/Anima" || exit 1
+   mkdir -p "$ANIMA_HOME"
    while true; do
      "$HOME/Anima/.venv/bin/anima" --home "$HOME/anima-home" ui --no-browser >> "$HOME/anima-home/service.log" 2>&1
      sleep 5
@@ -481,4 +486,4 @@ Because Anima has **zero third-party Python runtime dependencies**, it runs nati
    ```
 3. Hook `~/.termux/anima-daemon.sh` into `~/.termux/boot/start-server.sh` (alongside `termux-wake-lock` and `sshd`) so Anima survives reboots automatically.
 4. *(Important for multiple Anima instances):* Always run `anima chatgpt connect --no-browser` separately on each host rather than copying `chatgpt_auth.json` between servers — OpenAI OAuth refresh tokens rotate on use.
-5. *(Optional — link local Mac Splash & Unsloth to Android over Tailscale):* Enable `AllowTcpForwarding yes` in Termux `sshd_config` (keeping `GatewayPorts no` so forwarded ports stay on `127.0.0.1`), and run a macOS `LaunchAgent` with `ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -R 127.0.0.1:8000:127.0.0.1:8000 -R 127.0.0.1:8888:127.0.0.1:8888 <android_ssh_alias>`. When your Mac sleeps, ports `8000`/`8888` close and Anima fails over to cloud in <1 ms; when your Mac wakes, `launchd` reconnects automatically.
+5. *(Optional — link local Mac Splash & Unsloth to Android over Tailscale):* Enable `AllowTcpForwarding yes` in Termux `sshd_config` (keeping `GatewayPorts no` so forwarded ports stay on `127.0.0.1`), add `ClientAliveInterval 15` and `ClientAliveCountMax 2` there, and run a macOS `LaunchAgent` with `ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -R 127.0.0.1:8000:127.0.0.1:8000 -R 127.0.0.1:8888:127.0.0.1:8888 <android_ssh_alias>`. A Mac that falls asleep says goodbye to nobody, but with these two lines its ports `8000`/`8888` close after about half a minute, and Anima fails over to cloud at once; when your Mac wakes, `launchd` reconnects automatically.

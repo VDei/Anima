@@ -46,6 +46,21 @@ def home(tmp_path, monkeypatch):
         yield world
 
 
+def test_a_first_waking_that_broke_off_is_not_begun_again(home):
+    """She has greeted him and taken her name. The next waking said that she had just been born, and she greeted him once more."""
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET state='{}'")
+    home.router.complete_with_failover.side_effect = lambda *a, messages, **k: tool("message_creator", text="Hello, I am Mica.") if len(messages) == 1 else (
+        _ for _ in ()).throw(ProviderError("HTTP 400: content policy", status=400))
+    for _ in range(6):
+        if home.store.query_one("SELECT 1 FROM episodes WHERE status='failed'"):
+            break
+        home.wake_being("primary", "schedule")
+    home.router.complete_with_failover.side_effect = answer
+    home.wake_being("primary", "schedule")
+    assert [(e["trigger"], e["status"]) for e in home.store.query("SELECT trigger, status FROM episodes ORDER BY id")] == [("birth", "failed"), ("schedule", "done")]
+
+
 @pytest.mark.parametrize("cleaned", [True, False])
 def test_a_tool_answer_that_cannot_be_saved_is_not_fetched_for_ever(home, monkeypatch, cleaned):
     from anima.core import episode
