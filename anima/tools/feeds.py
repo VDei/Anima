@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 from typing import Any
 
 from ..store import Store, utc_now
-from .web import USER_AGENT, PublicHops, _is_public_url, _read_bounded, deadline_handlers, page_text, strip_tags, unescape
+from .web import USER_AGENT, PublicHops, _is_public_url, _read_bounded, ascii_url, deadline_handlers, page_text, strip_tags, unescape
 
 MAX_FEED_BYTES = 1_000_000
 
@@ -25,8 +25,27 @@ def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1].lower() if "}" in tag else tag.lower()
 
 
+class _Builder(ET.TreeBuilder):
+    """A feed can define entities that stand for others, and a short one then unfolds to a hundred times its size."""
+
+    size = 0
+
+    def _count(self, *texts: str) -> None:
+        self.size += sum(map(len, texts))
+        if self.size > MAX_FEED_BYTES:
+            raise ValueError(f"The text of the feed has more than {MAX_FEED_BYTES:,} characters.")
+
+    def start(self, tag: str, attrs: dict[str, str]) -> ET.Element:
+        self._count("<x/>", *attrs.values())  # an entity can stand for elements too, and each takes at least so much of a feed
+        return super().start(tag, attrs)
+
+    def data(self, data: str) -> None:
+        self._count(data)
+        super().data(data)
+
+
 def parse_feed_xml(raw_xml: str | bytes, *, limit: int = 8) -> dict[str, Any]:
-    root = ET.fromstring(raw_xml)
+    root = ET.fromstring(raw_xml, parser=ET.XMLParser(target=_Builder()))
     kind = _local(root.tag)
     title = ""
     items: list[dict[str, str]] = []
@@ -87,7 +106,7 @@ def fetch_feed(url: str, *, limit: int = 8, timeout: float = 15.0) -> dict[str, 
     if not ok:
         return {"ok": False, "url": url, "error": err, "items": []}
     req = urllib.request.Request(
-        url,
+        ascii_url(url),
         headers={"User-Agent": USER_AGENT, "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml"},
     )
     try:

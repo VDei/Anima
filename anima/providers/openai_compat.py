@@ -10,7 +10,6 @@ import re
 import uuid
 from typing import Any
 
-from ..tools.web import proxy_handlers
 from .base import ProviderError, Reply, ToolCall, Usage, http_json, safe_json_loads, split_think_tags
 
 
@@ -115,7 +114,7 @@ def complete_openai_compat(
     if extra_body:
         payload.update(extra_body)
 
-    data = http_json(url, headers=headers, payload=payload, timeout=timeout, bypass_proxy=local or bool(proxy_handlers(url)))
+    data = http_json(url, headers=headers, payload=payload, timeout=timeout, bypass_proxy=local)
     choices = data.get("choices") or []
     choice = choices[0] if choices else {}
     if error := data.get("error") or choice.get("error") or choice.get("finish_reason") == "error":  # OpenRouter says so with status 200

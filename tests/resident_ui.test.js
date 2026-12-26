@@ -571,6 +571,7 @@ async function checkLivePage(page, base) {
   let changed = false;
   let refuse = false;
   let dreamt;
+  let wholeDiary = { content: "It begins. It ends.", versions: [{ content: "It began.", saved_at: minute(1) }] };
   const dreams = [{ skipped: "busy" }, { skipped: "empty_reply" }, { consolidated: 3, insights: ["Trains"] }];
   const asked = [];
   const slowSteps = [];
@@ -593,7 +594,8 @@ async function checkLivePage(page, base) {
     if (url.startsWith("/api/beings/primary/room?path=")) {
       return route.fulfill({ json: url.endsWith(".png") ? { picture: "data:image/png;base64," + picture.toString("base64") } : { content: "Dear tenant" } });
     }
-    if (url === "/api/beings/primary/notes/2") return route.fulfill({ json: { versions: [{ content: "Before", saved_at: minute(1) }] } });
+    if (url === "/api/beings/primary/notes/2") return route.fulfill({ json: { content: "Text", versions: [{ content: "Before", saved_at: minute(1) }] } });
+    if (url === "/api/beings/primary/notes/4") return route.fulfill({ json: wholeDiary });
     if (url === "/api/beings/primary/wakings/7") {
       await new Promise((resolve) => { slowSteps.push(resolve); });
       return route.fulfill({ json: { steps: [{ role: "assistant", text: "Hello", tool_calls: [] }] } });
@@ -810,6 +812,26 @@ async function checkLivePage(page, base) {
   await page.evaluate(() => getSelection().selectAllChildren(document.querySelector("#panel-notes h3")));
   await news();
   check(await page.evaluate(() => String(getSelection())) === "Note 3", "a refresh takes away a selection in a note that has not changed");
+  life.notes = [{ id: 4, title: "Diary", content: "It begins. …", whole: 1500, versions: 1 }, ...life.notes];
+  await news();
+  const diary = page.locator("#panel-notes .card:nth-child(1)");
+  await diary.locator("summary").nth(0).click();
+  await page.waitForFunction(() => document.querySelector("#panel-notes .card").textContent.includes("It ends."), null, { timeout: 3000 })
+    .catch(() => errors.push("the end of a long note cannot be read"));
+  // Its earlier versions are a part of their own: they do not open with it, and both show what she writes meanwhile.
+  life.notes = [{ id: 5, title: "Shopping", content: "Milk", versions: 0 }, ...life.notes];
+  await news();
+  const parts = () => page.$$eval("#panel-notes .card:nth-child(2) details", (all) => all.map((part) => part.open).join());
+  check(await parts() === "true,false", "an open part of a note opens the other one");
+  await page.locator("#panel-notes .card:nth-child(2) summary").nth(1).click();
+  await page.waitForSelector("#panel-notes .card:nth-child(2) pre", { timeout: 3000 }).catch(() => errors.push("the earlier versions of a long note do not come"));
+  wholeDiary = { content: "It begins. It goes on.", versions: [{ content: "It ends.", saved_at: minute(2) }] };
+  life.notes = life.notes.map((note) => (note.id === 4 ? { ...note, whole: 1600, versions: 2 } : note));
+  await news();
+  await page.waitForFunction(() => {
+    const [whole, versions] = document.querySelectorAll("#panel-notes .card:nth-child(2) details");
+    return whole.textContent.includes("It goes on.") && versions.textContent.includes("It ends.");
+  }, null, { timeout: 3000 }).catch(() => errors.push("an open part of a note shows what was there before"));
   await tab("activity");
   check((await page.textContent("#panel-activity")).includes("Calendar file #1 unavailable."), "a monitor that sees nothing looks fine");
   activity.monitors = [monitor, { ...monitor, id: 6, name: "Shop", problem: "", last_state: { down: true, error: "HTTP Error 503" } },
@@ -1009,6 +1031,7 @@ async function checkLivePage(page, base) {
   }), "nothing tells that a request goes on below");
   state.computer_use = { mode: "ask", active: false };
   life.room_files = [{ path: "letters/2026-12-25-from-the-landlord-about-the-heating.txt", size: 10 }, { path: "photo.png", size: 10 }];
+  life.older_files = 20;
   await news();
   await tab("room");
   check(await page.$$eval("#panel-room .section-row .btn", (all) => all.length && all.every((btn) => btn.offsetHeight < 40)), "the word on a button is broken");

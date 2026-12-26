@@ -6,6 +6,7 @@ import plistlib
 import re
 import shlex
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -21,7 +22,7 @@ from anima import cli, deploy
 from anima.config import Config
 from anima.core.world import World, _HomeLock
 from anima.providers.base import Reply, ToolCall
-from anima.store import Store
+from anima.store import SCHEMA, Store
 from anima.web.server import create_server
 
 from homes import SILENT
@@ -181,10 +182,29 @@ def test_init_refuses_a_provider_that_does_not_exist(tmp_path, capsys):
     assert cli.main(["--home", str(tmp_path), "init", "--model", "anthropic:claude-opus-5-6"]) == 0
 
 
-def test_what_the_residents_write_is_closed_to_other_users(tmp_path):
-    (tmp_path / "rooms").mkdir(mode=0o755)  # an earlier build has made it
+def test_what_the_residents_write_is_closed_to_other_users(tmp_path, monkeypatch):
+    """So are the locks. Whoever could open one kept the home from starting."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    for home in (tmp_path / "anima", tmp_path):  # his own folder stays as it is
+        (home / "rooms").mkdir(parents=True, mode=0o755)  # an earlier build has made it
+        home.chmod(0o755)
+        with closing(World(Config(home=home, **SILENT))):
+            assert (home / "rooms").stat().st_mode & 0o777 == 0o700
+            assert home.stat().st_mode & 0o777 == (0o755 if home == tmp_path else 0o700)
+
+
+def test_so_it_is_for_a_user_without_a_folder_of_his_own(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", Mock(side_effect=RuntimeError("Could not determine home directory.")))
+    (tmp_path / "rooms").mkdir(mode=0o755)
     with closing(World(Config(home=tmp_path, **SILENT))):
-        assert (tmp_path / "rooms").stat().st_mode & 0o777 == 0o700
+        assert {path.stat().st_mode & 0o777 for path in (tmp_path, tmp_path / "rooms")} == {0o700}
+
+
+def test_what_is_saved_is_on_the_disk(tmp_path):
+    """After a power cut a letter was gone that Telegram had handed over some seconds before."""
+    with closing(sqlite3.connect(tmp_path / "x.db")) as db:
+        db.executescript(SCHEMA)
+        assert (db.execute("PRAGMA synchronous").fetchone()[0], db.execute("PRAGMA fullfsync").fetchone()[0]) == (2, 1)
 
 
 @pytest.mark.parametrize("system, written", [

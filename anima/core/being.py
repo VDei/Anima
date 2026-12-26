@@ -24,14 +24,19 @@ def make_being_id(prefix: str = "being") -> str:
     return f"{prefix}-{uuid.uuid4().hex[:8]}"
 
 
+def one_apostrophe(name: str) -> str:
+    """Each keyboard has another one for Мар'яна, and a model writes what it likes."""
+    return re.sub("[\u2019\u02bc\u2018`\u00b4]", "'", name)
+
+
 def resolve_being(store: Store, ref: str) -> dict[str, Any] | None:
     """An exact ID always wins. A display name is usable only if unambiguous."""
     exact = store.query_one("SELECT * FROM beings WHERE id=?", (ref,))
     if exact:
         return exact
     # SQLite's built-in lower() only handles ASCII.
-    key = str(ref or "").casefold()
-    matches = [row for row in store.query("SELECT * FROM beings") if row["name"].casefold() == key]
+    key = one_apostrophe(str(ref or "")).casefold()
+    matches = [row for row in store.query("SELECT * FROM beings") if one_apostrophe(row["name"]).casefold() == key]
     return matches[0] if len(matches) == 1 else None
 
 

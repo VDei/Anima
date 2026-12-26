@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import time
 import urllib.parse
 
 from ..config import Config
@@ -43,6 +44,7 @@ class EmbeddingClient:
         self.store = store
         self.config = config
         self.problem = ""  # why the last text got no vector
+        self._away: tuple[Any, float] = (None, 0.0)  # a server that does not answer, and until when it is left alone
 
     @property
     def model_spec(self) -> str:
@@ -57,11 +59,17 @@ class EmbeddingClient:
         cleaned = text.strip()[:4000]
         if not spec_str or not cleaned:
             return None
+        server = None
         try:
+            server = spec_str, self.config.provider_settings(parse_model_spec(spec_str).provider).get("base_url")
+            if self._away[0] == server and time.monotonic() < self._away[1]:
+                return None
             vector = self._ask(spec_str, cleaned)
             problem = "" if vector else "the answer holds none"
         except Exception as exc:
             vector, problem = None, str(exc)
+            if getattr(exc, "unreachable", False) or getattr(exc, "status", None) == 408:  # each text would wait as long for it
+                self._away = server, time.monotonic() + 180
         if problem and problem != self.problem:
             log.warning("The embedding model %s gives no vector: %s", spec_str, problem)
         self.problem = problem

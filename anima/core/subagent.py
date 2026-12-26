@@ -44,7 +44,7 @@ EMPTY_ANSWER = "(Subagent) Your last answer was empty. Go on, or write your comp
 
 
 def _found_nothing(result: str) -> bool:
-    return not_done(result) or result.startswith("Blocked: ") or bool(re.search(r"<untrusted_web_content[^>]*>\s*(?:Search|Page) error:", result[:1500]))
+    return not_done(result) or result.startswith(("Blocked: ", "No matching memories", "No web search results")) or bool(re.search(r"<untrusted_web_content[^>]*>\s*(?:Search|Page) error:", result[:1500]))
 
 
 def _filter_subagent_tool_call(name: str, args: dict[str, Any]) -> tuple[bool, str]:

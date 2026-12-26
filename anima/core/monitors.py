@@ -42,6 +42,7 @@ from ..tools.connectors import (
     STALE_REVISION,
     TEXT_ONLY_COMMAND,
     _is_public_url,
+    _meetings,
     _revision_key,
     calendar_address,
     detect_calendar_conflicts,
@@ -50,7 +51,7 @@ from ..tools.connectors import (
     wrap_untrusted_external,
 )
 from ..tools.web import (
-    NotPublicError, PublicHops, _NoRedirectHandler, _read_bounded, deadline_handlers, decode_text, page_charset, page_text, proxy_handlers, visible_text,
+    NotPublicError, PublicHops, _NoRedirectHandler, _read_bounded, ascii_url, deadline_handlers, decode_text, page_charset, page_text, proxy_handlers, visible_text,
 )
 
 if TYPE_CHECKING:
@@ -435,13 +436,13 @@ class MonitorEngine:
         cutoff = (now.astimezone(timezone.utc) - timedelta(hours=4)).isoformat(timespec="seconds")
         if self.store.query_one(
             "SELECT 1 FROM life_signals WHERE being_id=? AND category='briefing' "
-            "AND (consumed_at IS NULL OR (episode_id IS NOT NULL AND consumed_at > ?)) LIMIT 1",
-            (being_id, cutoff),
+            "AND (consumed_at IS NULL OR (episode_id IS NOT NULL AND consumed_at BETWEEN ? AND ?)) LIMIT 1",
+            (being_id, cutoff, (now.astimezone(timezone.utc) + timedelta(minutes=2)).isoformat(timespec="seconds")),  # not from a clock that ran fast
         ):
             return True
         for key in ("last_briefing_at", "last_manual_briefing_at"):
             queued = _parse_iso(self.store.kv_get(f"{key}:{being_id}"))
-            if queued and now - queued < timedelta(hours=4):
+            if queued and timedelta(minutes=-2) < now - queued < timedelta(hours=4):
                 return True
         return False
 
@@ -1176,7 +1177,8 @@ class MonitorEngine:
                 new_state["calendar_sources"] = self.world.connectors.calendar_source_ids()
 
         if kind == "calendar" and new_state.get("failed_reads", 0) > 2:
-            self._wake_for_known_meetings(bid, now_dt, _calendar_windows(cfg, saved=True)[2])
+            with contextlib.suppress(ValueError, OverflowError):  # a setting that an earlier build has accepted
+                self._wake_for_known_meetings(bid, now_dt, min(_calendar_windows(cfg, saved=True)[1:]))
         last_alert = now if any(s.get("created") for s in emitted) else None
         with self.store.tx() as c:
             if not still_current():
@@ -1257,6 +1259,7 @@ class MonitorEngine:
         if (must_contain and prev_state.get("down") and prev_state.get("status") == expected
                 and not prev_state.get("validated_baseline")):
             prev_state = dict(prev_state, content_hash="")
+        kept = {key: prev_state.get(key) or "" for key in ("content_hash", "hash_of")}
 
         # No answer at all is mostly the fault of the own network. So such a site is looked at again after one and after two
         # minutes before it is reported, and other servers are tried. That comes first, as the network may come back meanwhile.
@@ -1295,7 +1298,7 @@ class MonitorEngine:
             try:
                 ok, reason = _is_public_url(url, raise_dns_error=True)
                 if not ok:
-                    return [], {"error": reason, "content_hash": prev_state.get("content_hash", "")}
+                    return [], {"error": reason, **kept}
             except ConnectionError as exc:
                 err_msg, unknown_name = str(exc), True
         if still_current and not still_current():
@@ -1312,7 +1315,7 @@ class MonitorEngine:
                     *deadline_handlers(PAGE_SECONDS, public_only=not private),
                     urllib.request.HTTPCookieProcessor(),  # some sites lead on in a circle until they get their cookie back
                 )
-                req = urllib.request.Request(url, headers={"User-Agent": "Anima/1.0 Monitor"})
+                req = urllib.request.Request(ascii_url(url), headers={"User-Agent": "Anima/1.0 Monitor"})
                 with opener.open(req, timeout=PAGE_SECONDS) as resp:
                     status = int(resp.status)
                     body_text = inspect_body(resp)
@@ -1330,7 +1333,7 @@ class MonitorEngine:
             except Exception as exc:
                 blocked = exc if isinstance(exc, NotPublicError) else getattr(exc, "reason", None)
                 if isinstance(blocked, NotPublicError):  # not an outage, also if the site leads to such an address
-                    return [], {"error": str(blocked), "content_hash": prev_state.get("content_hash", "")}
+                    return [], {"error": str(blocked), **kept}
                 err_msg, unknown_name = str(exc), isinstance(getattr(exc, "reason", None), socket.gaierror)
                 if time.monotonic() - asked >= PAGE_SECONDS:
                     err_msg = f"No complete answer within {PAGE_SECONDS:.0f} seconds"
@@ -1340,8 +1343,7 @@ class MonitorEngine:
 
         emitted: list[dict[str, Any]] = []
         if inspection_error:
-            return [], {"status": status, "latency_ms": ms, "down": False, "error": inspection_error[:200],
-                        "content_hash": prev_state.get("content_hash", "")}
+            return [], {"status": status, "latency_ms": ms, "down": False, "error": inspection_error[:200], **kept}
         shown = _seen_text(body_text) if is_page else body_text  # the source of a page has form tokens and the like, which are new at every look
         missing = must_contain and must_contain not in body_text and " ".join(must_contain.split()) not in (shown if is_page else visible_text(body_text)).replace("\n", " ")
         is_down = bool((status != expected) or err_msg or missing)
@@ -1350,18 +1352,20 @@ class MonitorEngine:
             # The home has no connection if it finds no other name, or if none of several servers answers. A single one may be down, too.
             cut_off = not answered and (not found or found > 1 and not unknown_name)
             if cut_off or silent < (2 if answered or unknown_name else 3):
-                return [], {"status": prev_state.get("status", 0), "latency_ms": ms, "content_hash": prev_state.get("content_hash", ""),
+                return [], {"status": prev_state.get("status", 0), "latency_ms": ms, **kept,
                             "validated_baseline": prev_state.get("validated_baseline", False), "down": bool(prev_state.get("down")),
                             "error": err_msg[:200], "failed_reads": silent + 1}
         # A maintenance page may return 200. Only validated content is a
         # baseline for change detection after the site recovers.
-        content_hash = prev_state.get("content_hash", "")
+        before = kept["content_hash"].removeprefix("seen:")  # one build has written it so
+        content_hash, hash_of = before, kept["hash_of"]
         if not is_down and track_change:
-            content_hash = "seen:" + _text_hash(shown)
+            content_hash, hash_of = _text_hash(shown), "seen"
         new_state = {
             "status": status,
             "latency_ms": ms,
             "content_hash": content_hash,
+            "hash_of": hash_of,
             "validated_baseline": bool(content_hash),
             "down": is_down,
             "error": err_msg[:200],
@@ -1383,18 +1387,18 @@ class MonitorEngine:
                 wake_if_urgent=True,
             )
             emitted.append(sig)
-        elif (track_change and prev_state.get("content_hash") and content_hash and prev_state["content_hash"] != content_hash
+        elif (track_change and before and content_hash and before != content_hash
                 # Earlier builds have compared the source, and read it as UTF-8, only its beginning, as the header alone says, or with fewer characters.
-                and prev_state["content_hash"] not in [_text_hash(shown), _text_hash(body_text), _text_hash(visible_text(body_text)), *(_text_hash(decode_text(*read)) for read in (
-                    (body, None), (body[:250_000], None), (body, charset), (body, page_charset(body, charset))))]):
+                and (kept["hash_of"] == "seen" or before not in [_text_hash(body_text), _text_hash(visible_text(body_text)), *(
+                    _text_hash(decode_text(*read)) for read in ((body, None), (body[:250_000], None), (body, charset), (body, page_charset(body, charset))))])):
             sig = self.record_signal(
                 still_current=still_current,
                 being_id=being_id,
                 category="metric_alert",
                 severity="urgent" if urgent_on_change else "normal",
                 title=f"Monitor '{name}' content changed",
-                summary=wrap_untrusted_external(f"monitor:{name}", f"URL: {url}\nContent hash changed ({prev_state['content_hash']} -> {content_hash})."),
-                detail={"monitor": name, "url": url, "old_hash": prev_state["content_hash"], "new_hash": content_hash},
+                summary=wrap_untrusted_external(f"monitor:{name}", f"URL: {url}\nContent hash changed ({before} -> {content_hash})."),
+                detail={"monitor": name, "url": url, "old_hash": before, "new_hash": content_hash},
                 dedup_key=f"http_chg:{name}:{content_hash}",
                 cooldown_minutes=cooldown,
                 wake_if_urgent=True,
@@ -1828,14 +1832,20 @@ class MonitorEngine:
                 self.store.kv_set(key, changes)
         self._dismiss_pending(stale)
 
-    def _next_conflicts(self, being_id: str, conflicts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    @staticmethod
+    def _program_hours(events: list[dict[str, Any]]) -> set[tuple[str, str]]:
+        """Where more than six entries of a calendar begin within an hour, it is a program, as of a conference."""
+        begin = Counter((ev.get("_source_id") or "", ev["start"][:13]) for ev in _meetings(events))
+        return {hour for hour, number in begin.items() if number > 6}
+
+    def _next_conflicts(self, being_id: str, conflicts: list[dict[str, Any]], program: set[tuple[str, str]]) -> list[dict[str, Any]]:
         """Of very many overlaps, tell ten new ones at a time, as many as one waking shows.
 
-        Where four or more entries run side by side, as at a conference, every two of them overlap. Ten of these in a day are
+        Where four or more entries run side by side, every two of them overlap, and in a program many do. Ten of these in a day are
         enough, and they come after the others.
         """
-        if len(conflicts) <= 30:
-            return conflicts
+        if not conflicts:
+            return []
 
         def entries(conflict: dict[str, Any]) -> list[tuple[str, str, str]]:
             return [(conflict[key]["title"], conflict[key]["start"], conflict[key]["end"]) for key in ("event_a", "event_b")]
@@ -1843,7 +1853,9 @@ class MonitorEngine:
         beside = Counter(entry for conflict in conflicts for entry in entries(conflict))
         alone, crowd = {}, {}
         for conflict in sorted(conflicts, key=lambda conflict: conflict["event_b"]["start"]):
-            (crowd if min(beside[entry] for entry in entries(conflict)) > 2 else alone)[self._conflict_key(conflict)] = conflict
+            of_a_program = len(conflict["_sources"]) < 2 and all(("".join(conflict["_sources"]), start[:13]) in program for _, start, _ in entries(conflict))
+            many = of_a_program or min(beside[entry] for entry in entries(conflict)) > 2
+            (crowd if many else alone)[self._conflict_key(conflict)] = conflict
         self._upgrade_calendar_keys(being_id)
         rows = self.store.query("SELECT id, dedup_key, title, created_at, consumed_at, episode_id FROM life_signals "
                                 "WHERE being_id=? AND category='calendar_conflict' ORDER BY id", (being_id,))
@@ -1854,13 +1866,33 @@ class MonitorEngine:
                           [(utc_now(), one) for one in surplus])
         known = {row["dedup_key"] for row in rows if row["id"] not in surplus}
         yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
-        today = len(unread) + sum(bool(row["consumed_at"] or row["episode_id"]) and ", one of " in row["title"] and row["created_at"] >= yesterday
-                                  for row in rows)
+        today = sum(row["id"] in unread or ", one of " in row["title"] and row["created_at"] >= yesterday for row in rows if row["id"] not in surplus)
         # An entry of another calendar among them may be one of the creator's own.
         others = sorted((key for key in crowd if key not in known), key=lambda key: len(crowd[key]["_sources"]) < 2)
         new = [conflict for key, conflict in alone.items() if key not in known]
         new += [dict(crowd[key], _crowd=len(crowd)) for key in others[:max(0, 10 - today)]]
         return [conflict for key, conflict in {**alone, **crowd}.items() if key in known] + new[:10]
+
+    def _next_meetings(self, being_id: str, upcoming: list[dict[str, Any]], program_hours: set[tuple[str, str]]) -> list[dict[str, Any]]:
+        """Ten at a time, as many as one waking shows, first those that do not begin together with many others.
+
+        Ten of a program in a day are enough, and they come after the others.
+        """
+        minute = Counter((*ev["_sources"], ev["start"]) for ev in upcoming)
+        own, program = [], []
+        for ev in sorted(upcoming, key=lambda ev: minute[(*ev["_sources"], ev["start"])]) if len(upcoming) > 10 else upcoming:
+            (program if ("".join(ev["_sources"]), ev["start"][:13]) in program_hours else own).append(ev)
+        if not program:
+            return own[:10]
+        told = set()
+        for row in self.store.query("SELECT detail FROM life_signals WHERE being_id=? AND category='meeting_prep' AND created_at >= ?",
+                                    (being_id, (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds"))):
+            with contextlib.suppress(KeyError, TypeError, ValueError):  # a damaged record must not stop the calendar
+                if (detail := json.loads(row["detail"])).get("program"):
+                    told.add(self._prep_key(detail, ""))
+        known = [ev for ev in program if self._prep_key(ev, "") in told]
+        new = [ev for ev in program if self._prep_key(ev, "") not in told][:max(0, 10 - len(told))]
+        return own[:10] + [dict(ev, program=True) for ev in known + new]
 
     @staticmethod
     def _conflict_key(conflict: dict[str, Any]) -> str:
@@ -1941,7 +1973,8 @@ class MonitorEngine:
             if not still_current():
                 return [], {}
             conflicts = detect_calendar_conflicts(events, now_utc=now_dt)
-            next_conflicts = self._next_conflicts(being_id, conflicts)
+            program = self._program_hours(events)  # the whole hour counts, and not what is left of it now
+            next_conflicts = self._next_conflicts(being_id, conflicts, program)
             put_off = 0
             if quiet_until := self.world.habits.quiet_until(being_id, now_local=now_dt.astimezone(self.world.config.get_timezone())):
                 # What begins two hours later than they end, or still later, can wait for the end of the quiet hours. See tick_due().
@@ -1949,9 +1982,7 @@ class MonitorEngine:
                 next_conflicts, put_off = near, len(next_conflicts) - len(near)
             upcoming = upcoming_meeting_prep(events, now_utc=now_dt, within_minutes=prep_mins)
             configured_count = len(upcoming)
-            if configured_count > 10:  # not more than one waking shows, first those that do not begin together with many others
-                begin = Counter((*ev["_sources"], ev["start"]) for ev in upcoming)
-                upcoming = sorted(upcoming, key=lambda ev: begin[(*ev["_sources"], ev["start"])])[:10]
+            upcoming = self._next_meetings(being_id, upcoming, program)
             with self.store.tx():
                 if not still_current():
                     return [], {}

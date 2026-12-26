@@ -63,14 +63,15 @@ _ACTION_REQUEST_RE = re.compile(
     r"\b("
     r"please\s+(?:check|send|look|run|review|help|update|verify)|"
     r"can\s+you|could\s+you|would\s+you|need\s+you\s+to|let\s+me\s+know|"
-    r"можеш|глянь|перевір|надішли|допоможи|зроби|подивись|скажи|розкажи|потрібно"
+    r"можеш|можете|глянь(?:те)?|перевір(?:те)?|надішл(?:и|іть)|допомож(?:и|іть)|зроб(?:и|іть)|подив(?:ись|ися|іться)|скаж(?:и|іть)|"
+    r"розкаж(?:и|іть)|потріб(?:но|на|ні|ен)"
     r")\b",
     re.IGNORECASE,
 )
 _ALERT_SIGNAL_RE = re.compile(
     r"\b("
     r"error|fail|failed|failure|crash|crashed|down|alert|warning|critical|urgent|disk|oom|outage|incident|"
-    r"помилка|впав|впала|критичн|термінов|збій|аварі"
+    r"помилк\w*|впа[влд]\w*|критичн\w*|термінов\w*|збі[йї]\w*|збо[їює]\w*|аварі\w*"
     r")\b",
     re.IGNORECASE,
 )
@@ -127,6 +128,11 @@ def _home_key(name: Any, home_id: Any) -> str:
 def _said(text: Any) -> str:
     """What another home has answered. It can be anything, so it is marked before a resident reads it."""
     return wrap_untrusted_external("peer:error", str(text)[:1000])
+
+
+def _shown(name: str) -> str:
+    """A name that cannot end the mark in which it stands. A model reads it, so Мар'яна keeps her apostrophe."""
+    return html.escape(name, quote=False).replace('"', "&quot;")
 
 
 def _clean_single_line(val: Any, limit: int = 120) -> str:
@@ -764,7 +770,8 @@ class FederationHub:
         kv_key = f"fed_rl:{direction}:{peer_key.lower()}"
         with self.store.tx():
             raw = self.store.kv_get(kv_key, [])
-            stamps = [float(t) for t in raw if isinstance(t, (int, float)) and (now - float(t)) < 3600.0] if isinstance(raw, list) else []
+            # One that lies ahead was noted while the clock ran fast.
+            stamps = [float(t) for t in raw if isinstance(t, (int, float)) and -60 < now - float(t) < 3600.0] if isinstance(raw, list) else []
             if stamps and cooldown > 0 and (now - stamps[-1]) < cooldown:
                 wait = int(cooldown - (now - stamps[-1])) + 1
                 return False, f"Federation cooldown active for '{shown or peer_key}' ({wait}s remaining)."
@@ -1134,7 +1141,7 @@ class FederationHub:
 
         # Escape for presentation only. Replacing punctuation before lookup
         # can turn an instance name into an unrelated registered alias.
-        safe_name = html.escape(from_name)
+        safe_name = _shown(from_name)
         peer_key = _home_key(from_inst, payload.get("from_instance_id"))
         has_id = peer_key.startswith("\x1f")
         # The token proves from which entry a letter comes, or that it is from none that has a token of its own. The ID and the name are only what
@@ -1216,7 +1223,7 @@ class FederationHub:
                 now_t = time.time()
                 global_cap = max(2, max_per_hour * 2)
                 g_raw = self.store.kv_get("fed_rl:in:_global", [])
-                g_stamps = [float(t) for t in g_raw if isinstance(t, (int, float)) and (now_t - float(t)) < 3600.0] if isinstance(g_raw, list) else []
+                g_stamps = [float(t) for t in g_raw if isinstance(t, (int, float)) and -60 < now_t - float(t) < 3600.0] if isinstance(g_raw, list) else []
                 if len(g_stamps) >= global_cap:
                     return {"ok": False, "status_code": 429, "error": f"Global federation inbound hourly limit ({global_cap}/hr) reached."}
             ok_rl, err_rl = self._check_rate_limit("in", peer_key, commit=True, shown=from_inst)
@@ -1271,7 +1278,7 @@ class FederationHub:
             # This is plain text in a model prompt. JSON preserves punctuation
             # exactly when the resident copies the address into message_peer.
             alias = peer["name"] if peer else from_inst
-            safe_inst = html.escape(alias)
+            safe_inst = _shown(alias)
             address = json.dumps({"peer": alias, "thread_id": tid, "to_being": remote_id}, ensure_ascii=False)
             address = address.replace("<", "\\u003c").replace(">", "\\u003e")
             framed = (

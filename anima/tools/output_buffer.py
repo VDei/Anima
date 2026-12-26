@@ -10,6 +10,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from ..memory.recall import cut_out, foreign_words
 from ..store import Store, utc_now
 from .connectors import wrap_untrusted_external
 from .documents import UNTRUSTED_DOC_BANNER, wrap_untrusted_document
@@ -20,6 +21,7 @@ PREVIEW_HEAD = 1400
 PREVIEW_TAIL = 300
 OFFLOAD_TOOLS = {"read_page", "run_shell", "web_search", "feeds", "browser", "mcp"}
 WEB_UNTRUSTED_TOOLS = frozenset({"read_page", "web_search", "feeds"})
+MARKED = "instr(content, '<untrusted_') > 0 AS marked"  # words of others stand in it between marks of their own, as in a letter that she has kept
 
 
 def _framed(row: dict[str, Any], label: str, text: str, secret: str, *, kind: str = "") -> str:
@@ -31,6 +33,8 @@ def _framed(row: dict[str, Any], label: str, text: str, secret: str, *, kind: st
         return wrap_untrusted_external(f"{tool}:{label}", text)
     if tool == "room_file" and UNTRUSTED_DOC_BANNER in str(row["start"]):  # a document of somebody else, not her own notes
         return wrap_untrusted_document(label, text)
+    if row["marked"]:
+        return wrap_untrusted_external(f"{tool}:{label}", text)
     return text
 
 
@@ -41,14 +45,14 @@ def _safe_fts_query(raw: str) -> str:
     return " OR ".join(f'"{t}"' for t in tokens[:8])
 
 
-def _places(content: str, query: str, limit: int) -> list[str]:
-    """The places of an answer that hold words of a query, those with most of them first.
+def _places(content: str, query: str, limit: int) -> list[tuple[str, int, int]]:
+    """The places of an answer that hold words of a query, those with most of them first, each with its beginning and end.
 
     One line can be the whole answer, as in minified JSON, so a long one is shown only around the match.
     """
     terms = list(dict.fromkeys(t.lower() for t in re.findall(r"\S+", query) if len(t) >= 2))[:12] or [query.lower()]
     pattern = re.compile("|".join(map(re.escape, terms)), re.IGNORECASE)
-    found, lines, start = [], [], 0
+    found, lines, starts, start = [], [], [], 0
     for n, raw in enumerate(content.splitlines(keepends=True)):
         line, end = raw.rstrip("\r\n"), 0
         for match in pattern.finditer(line):
@@ -58,19 +62,23 @@ def _places(content: str, query: str, limit: int) -> list[str]:
                 part = line[at:end].lower()
                 found.append((sum(t in part for t in terms) + (query.lower() in part), n, at, start + at))
         lines.append(line)
+        starts.append(start)
         start += len(raw)
     places = []
     for _, n, at, offset in sorted(found, key=lambda place: -place[0])[:limit]:
         rows = []
         for i in range(max(0, n - 1), min(len(lines), n + 2)):
             line = lines[i]
+            if i != n and re.fullmatch(r"</?untrusted_[a-z_]+[^<>]*>", line):
+                continue  # what stands between such marks gets some of its own
             if i != n:
                 rows.append(f"L{i + 1}: {line[:300]}{'…' * (len(line) > 300)}")
             elif len(line) <= 600:
                 rows.append(f"L{i + 1}: {line}")
             else:
                 rows.append(f"L{i + 1}, offset {offset}: {'…' * (at > 0)}{line[at:at + 600]}{'…' * (at + 600 < len(line))}")
-        places.append("\n".join(rows))
+        last = min(len(lines), n + 2) - 1
+        places.append(("\n".join(rows), starts[max(0, n - 1)], starts[last] + len(lines[last])))
     return places
 
 
@@ -115,6 +123,8 @@ class OutputBuffer:
         lines = content.count("\n") + 1
         head = content[:PREVIEW_HEAD].rstrip()
         tail = content[-PREVIEW_TAIL:].lstrip() if len(content) > PREVIEW_HEAD + PREVIEW_TAIL else ""
+        if force and "<untrusted_" in content:
+            head, tail = cut_out(content, 0, PREVIEW_HEAD), tail and cut_out(content, len(content) - PREVIEW_TAIL, len(content))
         parts = [
             head,
             f"\n... [{len(content):,} chars / {lines} lines offloaded to SQLite FTS5 as output #{out_id} ({clean_label})] ...",
@@ -185,7 +195,7 @@ class OutputBuffer:
 
     def read_slice(self, being_id: str, output_id: int, *, offset: int = 0, limit: int = 3000, secret: str = "") -> str:
         row = self.store.query_one(
-            "SELECT id, tool_name, label, content, substr(content, 1, 1000) AS start, char_count FROM tool_outputs WHERE id = ? AND being_id = ?",
+            f"SELECT id, tool_name, label, content, substr(content, 1, 1000) AS start, char_count, {MARKED} FROM tool_outputs WHERE id = ? AND being_id = ?",
             (int(output_id), being_id),
         )
         if not row:
@@ -199,7 +209,8 @@ class OutputBuffer:
         header = f"[Output #{row['id']} · {row['tool_name']} · {safe_label} · chars {start}..{end} of {row['char_count']}]\n"
         if not chunk:
             return header + "(end of output)"
-        return header + _framed(row, safe_label, chunk, secret)
+        framed = _framed(dict(row, marked=0), safe_label, chunk, secret)
+        return header + (cut_out(text, start, end) if row["marked"] and framed == chunk and foreign_words(text, start, end) else framed)
 
     def search(self, being_id: str, query: str, *, output_id: int | None = None, limit: int = 5, secret: str = "") -> str:
         q = str(query or "").strip()
@@ -208,23 +219,27 @@ class OutputBuffer:
 
         if output_id is not None:
             row = self.store.query_one(
-                "SELECT id, tool_name, label, content, substr(content, 1, 1000) AS start FROM tool_outputs WHERE id = ? AND being_id = ?",
+                f"SELECT id, tool_name, label, content, substr(content, 1, 1000) AS start, {MARKED} FROM tool_outputs WHERE id = ? AND being_id = ?",
                 (int(output_id), being_id),
             )
             if not row:
                 return f"Output #{output_id} not found."
-            hits = _places(str(row["content"]), q, max(1, min(12, int(limit or 5))))
+            text = str(row["content"])
+            hits = _places(text, q, max(1, min(12, int(limit or 5))))
             if not hits:
                 return f"No matches for '{q}' in output #{output_id}."
             safe_label = redact_all_secrets(str(row["label"]), secret)
-            joined = "\n---\n".join(hits)
-            return f"Matches in output #{output_id} ({safe_label}):\n\n" + _framed(row, safe_label, joined, secret)
+            joined = "\n---\n".join(hit for hit, _, _ in hits)
+            framed = _framed(dict(row, marked=0), safe_label, joined, secret)
+            if row["marked"] and framed == joined:  # the marks stand around what others have written, and not around her own words beside it
+                framed = "\n---\n".join(_framed(dict(row, marked=foreign_words(text, start, end)), safe_label, hit, secret) for hit, start, end in hits)
+            return f"Matches in output #{output_id} ({safe_label}):\n\n{framed}"
 
         fts_q = _safe_fts_query(q)
         if not fts_q:
             return f"No searchable terms in query '{q}'."
         rows = self.store.query(
-            "SELECT o.id, o.tool_name, o.label, o.char_count, substr(o.content, 1, 1000) AS start, "
+            f"SELECT o.id, o.tool_name, o.label, o.char_count, substr(o.content, 1, 1000) AS start, {MARKED.replace('content', 'o.content')}, "
             "       snippet(tool_outputs_fts, 1, '>>', '<<', '...', 24) AS snip "
             "FROM tool_outputs_fts f "
             "JOIN tool_outputs o ON o.id = f.rowid "

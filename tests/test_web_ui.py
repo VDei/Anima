@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import unicodedata
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -596,6 +597,10 @@ def test_telegram_pdf_docx_text_documents_and_room_reading(tmp_path: Path, monke
 
     assert sanitize_filename("../../etc/passwd") == "passwd"
     assert sanitize_filename("C:\\Users\\test\\Звіт 2026.pdf") == "Звіт 2026.pdf"
+    assert sanitize_filename(unicodedata.normalize("NFD", "Мій договір і їжа é.pdf")) == "Мій договір і їжа é.pdf"  # as a Mac writes it
+    for name in ("क्रिया समझौता.txt", "สัญญาเช่าบ้าน.txt", "ভাড়া চুক্তি.txt"):  # their vowels are signs
+        assert sanitize_filename(name) == unicodedata.normalize("NFC", name) and "_" in sanitize_filename(name, composed=False)
+    assert sanitize_filename("list ❤️ of <gifts>.txt") == "list _ of _gifts_.txt"
 
     world = World(Config(home=tmp_path, telegram_bot_token="TEST_TOKEN", telegram_chat_id="555"))
     world.ensure_initialized()

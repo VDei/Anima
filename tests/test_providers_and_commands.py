@@ -103,6 +103,7 @@ def day(monkeypatch):
             return super().now(tz) + timedelta(days=cls.days)
 
     monkeypatch.setattr(store_module, "datetime", Clock)
+    monkeypatch.setattr("anima.core.world.datetime", Clock)
     return lambda days: setattr(Clock, "days", days)
 
 
@@ -126,6 +127,71 @@ def fill(store):
 
 def copies(folder):
     return {path.name: not damage_in(path) for path in folder.iterdir()}
+
+
+def test_a_computer_that_falls_asleep_in_the_middle_of_an_answer_is_noticed(service):
+    """It says goodbye to nobody, and the home waited for a quarter of an hour. Now the system asks it for a sign of life."""
+    opened, connect_to = [], socket.create_connection
+    with patch.object(socket, "create_connection", side_effect=lambda *a, **k: opened.append(connect_to(*a, **k)) or opened[-1]):
+        def answers(path, body):
+            sock, = opened
+            assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+            return 200, {name: sock.getsockopt(socket.IPPROTO_TCP, getattr(socket, name)) for name in ("TCP_KEEPINTVL", "TCP_KEEPCNT") if hasattr(socket, name)}
+
+        assert http_json(service(answers), payload={}) == {name: value for name, value in (("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3)) if hasattr(socket, name)}
+
+
+def test_without_room_the_oldest_copies_make_way_for_a_new_one(home, day):
+    """From the day on which the disk was full there were no copies any more, and nobody was told."""
+    fill(home.store)
+    for n in range(-9, -3):
+        day(n)
+        home.store.backup(home.config.backups_dir)
+    day(0)
+    size, room = home.config.db_path.stat().st_size, 6
+    with patch.object(shutil, "disk_usage", side_effect=lambda path: SimpleNamespace(free=size * (room - len(copies(path)) + 0.5))):
+        newest = home.store.backup(home.config.backups_dir)
+    left = sorted(copies(home.config.backups_dir))
+    assert left[-1] == newest.name and len(left) == 6
+    day(1)
+    with patch.object(shutil, "disk_usage", return_value=SimpleNamespace(free=0)):
+        home.store.backup(home.config.backups_dir)
+    assert len(copies(home.config.backups_dir)) == 3  # two stay in any case
+
+
+def test_the_copies_of_a_damaged_database_make_way_first(home, day):
+    """On a small disk one more of them each day pushed out a sound copy of a week ago."""
+    fill(home.store)
+    size, folder = home.config.db_path.stat().st_size, home.config.backups_dir
+    with patch.object(shutil, "disk_usage", side_effect=lambda path: SimpleNamespace(free=size * (6 - len(list(folder.iterdir())) + 0.5))):
+        for n in range(5):
+            day(n)
+            home.store.backup(folder)
+        with patch.object(store_module, "damage_in", return_value="broken"):
+            for n in range(5, 12):
+                day(n)
+                newest = home.store.backup(folder)
+    assert sum("damaged" not in path.name for path in folder.iterdir()) == 5 and [path for path in folder.iterdir() if "damaged" in path.name] == [newest]
+
+
+def test_she_hears_of_it_if_there_are_no_copies_for_days(home, day):
+    """Also in a home that has never had one. But one attempt that fails after a fortnight without the home is no news yet."""
+    copy, told = home.store.backup, lambda: home.store.query("SELECT summary FROM life_signals WHERE title LIKE '%no daily copies%' ORDER BY id")
+    for n, works, number in ((0, False, 0), (1, False, 0), (2, False, 1), (3, False, 1), (4, True, 1), (20, False, 1), (21, True, 1), (30, False, 1), (32, False, 2)):
+        day(n)
+        home._backup_from = 0
+        with patch.object(home.store, "backup", side_effect=copy if works else OSError("No space left on device")):
+            home._daily_copy()
+        assert len(told()) == number, n
+    first, second = (row["summary"] for row in told())
+    assert "There has never been one. " in first and "No space left on device" in first and "it was in order again" in first
+    assert "The last one is from " in second and "in order again" not in second
+
+
+def test_a_paused_home_makes_its_copies_too(home):
+    home.set_paused(True)
+    home.step_once()
+    assert list(copies(home.config.backups_dir).values()) == [True]
 
 
 def test_the_heartbeat_makes_the_daily_backup(home):
@@ -503,7 +569,7 @@ def test_what_the_cloud_refuses_goes_to_a_local_model_without_tools_too(home, se
     assert letters(home) == ["It was a dark night."]
 
 
-@pytest.mark.parametrize("looked_up", [False, True, "in vain"])
+@pytest.mark.parametrize("looked_up", [False, True, "in vain", "found nothing", "there is none"])
 def test_a_model_without_tools_invents_no_report_of_a_task(home, service, looked_up):
     """The one that can look things up is away for a moment. What is known already may still be written down. A search that has failed is nothing."""
     asked = []
@@ -514,16 +580,20 @@ def test_a_model_without_tools_invents_no_report_of_a_task(home, service, looked
             return (400, {"error": "gemma3 does not support tools"}) if body.get("tools") or not body else (200, {"message": {"content": "The museum is open on Sundays."}})
         asked.append(body)
         if len(asked) == 1 and looked_up:
-            tool = {"name": "list_notes", "arguments": "{}"} if looked_up is True else {"name": "web_search", "arguments": '{"query": "museum"}'}
+            tool = {"name": "list_notes", "arguments": "{}"} if looked_up is True else {"name": "web_search" if looked_up == "in vain" else "recall", "arguments": '{"query": "museum"}'}
+            tool = {"name": "connectors", "arguments": '{"action": "email_bills"}'} if looked_up == "there is none" else tool
             return 200, {"choices": [{"message": {"tool_calls": [{"id": "1", "function": tool}]}}]}
         return 503, {"error": "overloaded"}
 
     connect(home, service(serve), "openai:cloud")
     home.set_model("ollama:gemma3", being_id="primary", role="fallback")
-    with patch.object(registry, "web_search", return_value={"ok": False, "error": "All search backends returned nothing", "results": []}):
+    home.config.connectors_enabled = True
+    with patch.object(registry, "web_search", return_value={"ok": False, "error": "All search backends returned nothing", "results": []}), \
+            patch.object(home.email_channel, "read_recent_summaries", return_value=[]):
         task = home.subagents.start(being_id="primary", goal="Is the museum open on Sundays?", run_async=False)
+    known = looked_up in (True, "there is none")  # that there is no bill is an answer as well
     assert len(asked) > bool(looked_up)
-    assert task["status"] == ("done" if looked_up is True else "failed") and ("open on Sundays" if looked_up is True else "Nothing was looked up") in task["result_summary"]
+    assert task["status"] == ("done" if known else "failed") and ("open on Sundays" if known else "Nothing was looked up") in task["result_summary"]
 
 
 @pytest.mark.parametrize("model, why", [
@@ -1469,6 +1539,14 @@ def test_the_journal_shows_as_many_wakings_as_asked_for(home, capsys):
     assert command(home, "journal", "--limit", "35") == 0
     said = capsys.readouterr().out
     assert said.count("Summary: Waking") == 35 and "Waking 39" in said and "Waking 4\n" not in said and "done (2026-01-01 19:00 JST, 0 steps, m)" in said
+
+
+@pytest.mark.parametrize("text, refused", [
+    ("Вибач, я не можу з цим допомогти.", True), ("На жаль, я не можу виконати цей запит.", True), ("Я не можу допомогти з цим запитом.", True),
+    ("Це суперечить політиці використання.", True), ("Це суперечить політиці компанії, тож він пішов.", False), ("Сусід порушує правила безпеки.", False),
+])
+def test_refusals_in_ukrainian_are_recognized(text, refused):
+    assert router_module.is_model_refusal(Reply(text=text)) == refused
 
 
 def test_nobody_loses_her_primary_model_by_switching_it_off(home):

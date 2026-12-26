@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import queue
+import re
 import sqlite3
 import threading
 import time
@@ -113,9 +114,15 @@ class World:
     def __init__(self, config: Config) -> None:
         self.config = config
         self.config.home.mkdir(parents=True, exist_ok=True)
-        with contextlib.suppress(OSError):  # what the residents write is closed to the other users of the computer
-            self.config.rooms_dir.mkdir(exist_ok=True)
-            self.config.rooms_dir.chmod(0o700)
+        # What the residents write is closed to the other users of the computer, and so are the locks, which anybody who can open them could hold.
+        own = None
+        with contextlib.suppress(OSError, RuntimeError):  # RuntimeError: a user without a folder of his own, as in some containers
+            own = Path.home().resolve()
+        for folder in (self.config.home, self.config.rooms_dir):
+            with contextlib.suppress(OSError):
+                folder.mkdir(exist_ok=True)
+                if folder.resolve() != own:
+                    folder.chmod(0o700)
         self.store = Store(config.db_path)
         recover_model_default(self.store, config)
         recover_downloads(self.store, config.home)
@@ -1112,10 +1119,17 @@ class World:
             r["attachments"] = parsed
         return rows
 
-    def note_versions(self, being_id: str, note_id: int) -> list[dict[str, Any]]:
-        """The newest earlier versions of a note. All of them together would be megabytes at every refresh of the page."""
-        return self.store.query("SELECT content, saved_at FROM note_versions WHERE being_id = ? AND note_id = ? ORDER BY id DESC LIMIT 10",
-                                (being_id, note_id))
+    @staticmethod
+    def _beginning(note: str) -> str:
+        """The first 1000 characters or so. Half a link would lead somewhere else, so the last word is left out if it is cut."""
+        cut = re.search(r"\s\S{0,300}$|https?://\S*$", note[:1000])
+        return f"{note[:cut.start() if cut else 1000]} …"
+
+    def whole_note(self, being_id: str, note_id: int) -> dict[str, Any]:
+        """All of a note, and its newest earlier versions. Those of all notes together would be megabytes at every refresh of the page."""
+        note = self.store.query_one("SELECT content FROM notes WHERE being_id = ? AND id = ?", (being_id, note_id)) or {"content": ""}
+        return {"content": note["content"], "versions": self.store.query(
+            "SELECT content, saved_at FROM note_versions WHERE being_id = ? AND note_id = ? ORDER BY id DESC LIMIT 10", (being_id, note_id))}
 
     def waking_steps(self, being_id: str, episode_id: int) -> list[dict[str, Any]]:
         """What the journal shows of a waking when somebody opens it."""
@@ -1140,6 +1154,9 @@ class World:
             "(SELECT MIN(COUNT(*), 10) FROM note_versions WHERE note_id = notes.id) AS versions FROM notes WHERE being_id = ? ORDER BY updated_at DESC",
             (bid,),
         )
+        for note in notes:  # see whole_note()
+            note["whole"] = len(note["content"]) if len(note["content"]) > 1000 else None
+            note["content"] = self._beginning(note["content"]) if note["whole"] else note["content"]
         positions = self.store.query(
             "SELECT * FROM positions WHERE being_id = ? ORDER BY updated_at DESC",
             (bid,),
@@ -1154,7 +1171,7 @@ class World:
             "FROM episodes WHERE being_id = ? ORDER BY id DESC LIMIT 20",
             (bid,),
         )
-        room = BeingRoom(self.config.rooms_dir, bid)
+        files = BeingRoom(self.config.rooms_dir, bid).list_files()  # tens of thousands after a `git clone`
         rels = self.store.query(
             "SELECT r.*, bf.name AS from_name, bt.name AS to_name FROM relationships r "
             "JOIN beings bf ON bf.id = r.from_being_id JOIN beings bt ON bt.id = r.to_being_id "
@@ -1173,7 +1190,8 @@ class World:
             "mental_models": mental_models,
             "memories": memories,
             "episodes": episodes,
-            "room_files": room.list_files(),
+            "room_files": sorted(sorted(files, key=lambda file: file["modified"])[-500:], key=lambda file: file["path"]),
+            "older_files": max(0, len(files) - 500),
             "relationships": rels,
             "animals": self.animals.list_animals(),
             "feeds": self.feeds.list_feeds(bid),
@@ -1260,6 +1278,7 @@ class World:
         ):
             self.subagents.recover_orphaned_tasks()
         if self.is_paused():
+            self._daily_copy()  # letters still come in
             return []
 
         # Another process can exit after committing a report but before notifying us.
@@ -1328,21 +1347,7 @@ class World:
             except Exception as exc:
                 log.warning("Daily proactive housekeeping failed: %s", exc)
 
-        # Daily automatic backup
-        if self.store.kv_get("last_backup_day") != today and time.monotonic() >= self._backup_from:
-            try:
-                damaged = self.store.backup(self.config.backups_dir).name.endswith("-damaged.db")
-                self.store.kv_set("last_backup_day", today)
-                if damaged and not self.store.kv_get("database_damaged"):  # once, until a copy is sound again
-                    log.error("The database %s is damaged. `anima doctor` names the newest sound copy.", self.config.db_path)
-                    self.monitors.record_signal(
-                        being_id="primary", category="metric_alert", severity="urgent", title="The database of this home is damaged",
-                        summary="The daily copy has found it. All letters and memories are in this database, and it does not get well by itself. "
-                                "Tell your creator to run `anima doctor` soon: it names the newest sound copy and says how to go back to it.")
-                self.store.kv_set("database_damaged", damaged)
-            except Exception as exc:
-                self._backup_from = time.monotonic() + 3600  # each attempt fills a disk that is too small
-                log.warning("Daily backup failed: %s", exc)
+        self._daily_copy()
 
         # Daily automatic TTS cache retention sweep (preserves pending messages & active syntheses)
         tts_today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -1381,6 +1386,38 @@ class World:
             else:
                 threading.Thread(target=train, name="anima-lora", daemon=True).start()
         return results
+
+    def _daily_copy(self) -> None:
+        now = datetime.now(timezone.utc)
+        today, last = f"{now:%Y-%m-%d}", self.store.kv_get("last_backup_day")
+        if last == today or time.monotonic() < self._backup_from:
+            return
+        try:
+            damaged = self.store.backup(self.config.backups_dir).name.endswith("-damaged.db")
+            self.store.kv_set("last_backup_day", today)
+            if self.store.kv_get("copies_fail_since"):
+                self.store.kv_set("copies_fail_since", "")
+                self.monitors._is_over("primary", "daily_copy")
+            if damaged and not self.store.kv_get("database_damaged"):  # once, until a copy is sound again
+                log.error("The database %s is damaged. `anima doctor` names the newest sound copy.", self.config.db_path)
+                self.monitors.record_signal(
+                    being_id="primary", category="metric_alert", severity="urgent", title="The database of this home is damaged",
+                    summary="The daily copy has found it. All letters and memories are in this database, and it does not get well by itself. "
+                            "Tell your creator to run `anima doctor` soon: it names the newest sound copy and says how to go back to it.")
+            self.store.kv_set("database_damaged", damaged)
+        except Exception as exc:
+            self._backup_from = time.monotonic() + 3600  # each attempt fills a disk that is too small
+            log.warning("Daily backup failed: %s", exc)
+            since = min(self.store.kv_get("copies_fail_since") or today, today)
+            with contextlib.suppress(sqlite3.Error):  # on a full disk nothing can be noted either
+                self.store.kv_set("copies_fail_since", since)
+                if since < f"{now - timedelta(days=1):%Y-%m-%d}":
+                    self.monitors.record_signal(
+                        being_id="primary", category="metric_alert", severity="normal", title="There are no daily copies of this home any more",
+                        summary=f"{f'The last one is from {last}' if last else 'There has never been one'}. Since {since} each attempt has failed: {exc}. "
+                                "All letters and memories are in one database, and without a copy they are lost with it. Tell your creator. "
+                                "Mostly the disk is full, or the folder for the copies cannot be written.",
+                        dedup_key="daily_copy:fails", cooldown_minutes=7 * 24 * 60)
 
     def _due(self) -> list[str]:
         """Everybody whose waking is due, first those who were asked for."""

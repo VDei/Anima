@@ -23,6 +23,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import unicodedata
 import uuid
 import xml.parsers.expat
 import zipfile
@@ -171,13 +172,16 @@ _TEXT_EXTENSIONS = frozenset({
 })
 
 
-def sanitize_filename(raw_name: str | None, *, default_ext: str = "") -> str:
+def sanitize_filename(raw_name: str | None, *, default_ext: str = "", composed: bool = True) -> str:
     """Return a safe, cross-platform basename (no directory traversal or control chars)."""
     name = str(raw_name or "").replace("\\", "/").split("/")[-1].strip()
+    if composed:  # a Mac writes й and é as two signs, and the second one is no letter
+        name = unicodedata.normalize("NFC", name)
     name = re.sub(r"[\x00-\x1f\x7f]+", "", name)
     name = name.replace("..", ".")
-    # Preserve Unicode letters/digits plus safe punctuation
-    name = re.sub(r"[^\w.\- ()]+", "_", name, flags=re.UNICODE).strip(" ._")
+    # Preserve Unicode letters/digits plus safe punctuation, and the vowel signs of Hindi, Thai and others, but not the sign that colors an emoji.
+    signs = {sign for sign in name if composed and unicodedata.category(sign) in ("Mn", "Mc") and not "\ufe00" <= sign <= "\ufe0f"}
+    name = re.sub(rf"[^\w.\- (){''.join(signs)}]+", "_", name).strip(" ._")
     if not name:
         ext = default_ext if (default_ext.startswith(".") or not default_ext) else f".{default_ext}"
         return f"document{ext}"
@@ -558,6 +562,8 @@ def _extract_pdf_stdlib(raw: bytes, *, max_chars: int) -> tuple[str, int | None,
     # Which font a text belongs to is not followed, so one encoding has to do for all of them. Hardly any file names both.
     mac, windows = (any(name in part for part in (raw, *streams)) for name in (b"/MacRomanEncoding", b"/WinAnsiEncoding"))
     codec = "cp1252" if windows else "mac_roman" if mac else "utf-8"
+    if any(b"/afii100" in part for part in (raw, *streams)):  # a font names its Cyrillic letters, which stand at the places of windows-1251
+        codec = "cp1251"
     signs, strange = _pdf_lists([part for part in streams if b"begincmap" in part], codec)
     for stream_data in streams:
         for piece in _extract_pdf_text_from_content_stream(stream_data, codec, signs):

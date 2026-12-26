@@ -3913,9 +3913,10 @@ def test_read_only_lookup_never_creates_unrequested_alerts(home):
     assert not home.get_being()["wake_requested_at"]
 
 @pytest.mark.parametrize("count", [2, 19, 34])
-def test_local_delivery_keeps_corrections_after_instructions_across_batches(home, count):
+def test_local_delivery_keeps_corrections_after_instructions_across_batches(home, monkeypatch, count):
     import os
     from pathlib import Path
+    monkeypatch.setattr("anima.channels.email_channel.FOLDER_BATCH", 15)
     mailbox(home, "creator@example.org", "Original")
     inbox = Path(home.config.email_maildir_path)
     (inbox / "test.eml").unlink()

@@ -5,6 +5,7 @@ import json
 import re
 import socket
 import threading
+import time
 import urllib.error
 import uuid
 from unittest.mock import patch
@@ -96,6 +97,29 @@ def test_nobody_is_told_to_send_an_answer_to_another_home_of_the_same_name(homes
     assert mac.hub.ping_peer("anima")["ok"] and "Delivered" in phone.write("mac", "What did the doctor say?")
     said = mac.write(**mac.letters()[-1][0], text="All is well")
     assert "does not match this thread" in said and "without a thread_id" not in said and not server.letters()
+
+
+def test_a_name_with_an_apostrophe_is_shown_as_it_is(homes):
+    here, there = homes("Tess", "Дар'я <b>")
+    there.hub.add_peer(name="tess", url=here.url)
+    assert "Delivered" in there.write("tess", "Good morning")
+    letter = here.world.store.query_one("SELECT sender_id, content FROM messages")
+    assert letter["sender_id"].startswith("Дар'я &lt;b&gt;@") and "from Дар'я &lt;b&gt;@" in letter["content"]
+
+
+@pytest.mark.parametrize("hours", [24, 24 * 400])
+def test_a_clock_that_has_run_fast_holds_up_no_letter(homes, monkeypatch, hours):
+    """Until the wrong date was reached, each one failed with a cooldown."""
+    here, there = homes("Tess", "Mica")
+    there.hub.add_peer(name="tess", url=here.url)
+    for home in (here, there):
+        home.world.config.mutate(lambda c: (setattr(c, "federation_cooldown_seconds", 5), setattr(c, "federation_max_per_hour", 60)))
+    now = time.time
+    with monkeypatch.context() as fast:
+        fast.setattr(time, "time", lambda: now() + 3600 * hours)
+        assert "Delivered" in there.write("tess", "One")
+    assert "Delivered" in there.write("tess", "Two")
+    assert "cooldown" in there.write("tess", "Three")
 
 
 @pytest.mark.parametrize("change", ["address", "again", "alias", "token"])

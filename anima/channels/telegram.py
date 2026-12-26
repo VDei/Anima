@@ -24,6 +24,7 @@ import ssl
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from contextvars import ContextVar, copy_context
@@ -144,9 +145,10 @@ def _message_parts(text: str) -> list[str]:
     parts, start, room = [], 0, 4000
     for at, char in enumerate(text):
         size = 1 + (char > "\uffff")
-        if size > room:
-            parts.append(text[start:at])
-            start, room = at, 4000
+        if size > room:  # not inside a word or a link, if there is a better place in the second half
+            cut = next((place + 1 for end in "\n " if (place := text.rfind(end, start + 2000, at)) >= 0), at)
+            parts.append(text[start:cut])
+            start, room = cut, 4000 - sum(1 + (one > "\uffff") for one in text[cut:at])
         room -= size
     return [part for part in (*parts, text[start:]) if part.strip()]
 
@@ -1011,6 +1013,7 @@ class TelegramBridge:
         if self.world.config.get_telegram_token().rpartition(":")[0] != bot:
             return 0  # The old bot still owns this unacknowledged batch.
         updates = data.get("result") or []
+        self._tell_of_a_gap(bot, news=bool(updates))
         handled = 0
         if not updates:
             legacy_key = f"telegram_legacy_cutoff:{bot}"
@@ -1253,15 +1256,16 @@ class TelegramBridge:
 
     @staticmethod
     def _forwarded_author(msg: dict[str, Any]) -> str:
-        """Who wrote the message, if the creator only forwards it."""
-        origin = msg.get("forward_origin") or {}
+        """Who wrote the message, if the creator only forwards it, or has let a bot write it."""
+        def named(who: dict[str, Any]) -> str:
+            name = " ".join(str(who[key]) for key in ("first_name", "last_name", "title") if who.get(key))
+            return f"{name} (@{who['username']})" if who.get("username") else name
+
+        origin, bot = msg.get("forward_origin") or {}, (named(msg["via_bot"]) or "unknown") if msg.get("via_bot") else ""
         if not origin and not msg.get("forward_date"):
-            return ""
+            return bot
         who = origin.get("sender_user") or origin.get("sender_chat") or origin.get("chat") or {}
-        name = " ".join(str(who[key]) for key in ("first_name", "last_name", "title") if who.get(key))
-        if who.get("username"):
-            name += f" (@{who['username']})"
-        return name or f"{origin.get('sender_user_name') or 'somebody'} (account hidden)"
+        return (named(who) or f"{origin.get('sender_user_name') or 'somebody'} (account hidden)") + (f" with the bot {bot}" if bot else "")
 
     def _rest_of_a_long_letter(self, msg: dict[str, Any], chat_id: str, being_id: str, *, addressed: bool, forwarded: bool) -> str:
         """The Telegram app cuts a letter of more than 4096 characters, at a paragraph if there is one in the second half. Only the first part says
@@ -1325,19 +1329,36 @@ class TelegramBridge:
                 store.kv_set("telegram_recipients", dict(list(bindings.items())[-256:]))
             return owner or None
 
+    def _tell_of_a_gap(self, bot: str, *, news: bool) -> None:
+        """Telegram keeps what he writes for 24 hours, and shows it as sent all the same."""
+        store, key, now = self.world.store, f"telegram_last_look:{bot}", time.time()
+        last = float(store.kv_get(key) or now)
+        if store.kv_get(key) and abs(now - last) < 600 and not news:  # the last look is saved now and then, but what has arrived must not count as lost
+            return
+        store.kv_set(key, now)
+        chat = str(self.world.config.telegram_chat_id or "").strip()
+        if chat and now - last > 86_400:
+            off, gone = (f"{datetime.fromtimestamp(at, self.world.config.get_timezone()):%Y-%m-%d %H:%M}" for at in (last, now - 86_400))
+            self._send_notice(chat, f"This home has had no connection to Telegram since {off}. Telegram keeps messages for 24 hours only, so what you wrote "
+                                    f"here before {gone} has not arrived. Please send it again if it still matters.")
+
     def _handle_edit(self, uid: int, msg: dict[str, Any]) -> bool:
         """The creator has changed a message. What she has read cannot be taken back, so the new text comes as a letter of its own."""
         text, chat_id = self._text_of(msg), str((msg.get("chat") or {}).get("id") or "")
-        if text.startswith("@"):
+        author = self._forwarded_author(msg)  # a bot can change what it has written for him
+        if text.startswith("@") and not author:
             text = "".join(text.split(None, 1)[1:]).strip()
         key = self._sent_key(chat_id, msg.get("message_id") or 0)
         paired = chat_id == str(self.world.config.telegram_chat_id or "").strip()
         before = self.world.store.telegram_letter("inbound", key) if paired else None  # not of a command
         res: dict[str, Any] = {}
-        if before and text and text != before["text"]:  # it also comes if only the picture of a link has changed
+        known_as = f"[Forwarded. Written by {author}] {text}" if author else text
+        if before and text and before["text"] not in (text, known_as):  # it also comes if only the picture of a link or a button has changed
+            shown = wrap_untrusted_external("telegram:forwarded", f"Written by {author}\n\n{text}") if author else text
+            who = "A bot has changed what it had written for your creator" if author else "Your creator has changed an earlier message"
             res = self.world.handle_creator_input(
-                self._dated(f"[Your creator has changed an earlier message. It says now:]\n{text}", msg), being_id=before["sender"], channel="telegram",
-                telegram_update_id=uid, telegram_context=(key, text), delivery_current=self._delivery_current, advance_telegram_offset=uid + 1)
+                self._dated(f"[{who}. It says now:]\n{shown}", msg), being_id=before["sender"], channel="telegram",
+                telegram_update_id=uid, telegram_context=(key, known_as), delivery_current=self._delivery_current, advance_telegram_offset=uid + 1)
         self._advance_offset(uid + 1)
         return bool(res.get("ok")) and not res.get("duplicate")
 
@@ -1460,7 +1481,8 @@ class TelegramBridge:
                     self._advance_offset(uid + 1)
                     self._send_notice(chat_id, "The original recipient is unavailable. Please resend using @<being-id>.")
                     continue
-            if ((msg.get("forward_origin") or {}).get("sender_user") or {}).get("id") == msg["chat"]["id"] and not is_creator_command(text):
+            if (((msg.get("forward_origin") or {}).get("sender_user") or {}).get("id") == msg["chat"]["id"] and not msg.get("via_bot")
+                    and not is_creator_command(text)):
                 author = ""  # his own words from another chat. But a command has to be given here
             telegram_context = None
             if isinstance(msg.get("message_id"), int) and msg["message_id"] > 0:
@@ -1744,9 +1766,11 @@ class TelegramBridge:
                 self._advance_offset(uid + 1)
                 return route_id
 
+            # An earlier build may have read it and not told Telegram so. Then it is recognized by its words.
+            known = store.query_one("SELECT 1 FROM messages WHERE telegram_update_id=? AND substr(content, 1, length(?))=?", (uid, text, text))
             try:
                 res = self.world.handle_creator_input(
-                    caption_command or (text if is_creator_command(text) else self._dated(text, msg)),
+                    caption_command or (text if known or is_creator_command(text) else self._dated(text, msg)),
                     reply_context=reply_context,
                     legacy_reply_context=legacy_quote,
                     being_id=being_id,

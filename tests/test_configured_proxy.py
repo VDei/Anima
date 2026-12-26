@@ -121,10 +121,13 @@ def test_bridges_and_the_own_search_never_send_their_token_to_the_proxy(proxy, h
 def test_a_model_on_a_computer_in_the_house_is_asked_directly(proxy):
     from anima.providers.base import ProviderError
     from anima.providers.openai_compat import complete_openai_compat
-    for url in ("http://mac.local:8000/v1", "https://api.example.org/v1"):
+    from anima.providers.openai_compat import list_openai_compat_models
+    for url in ("http://mac.local:8000/v1", "https://api.tavily.com/v1"):  # the network leads this name to an address of its own
         with pytest.raises(ProviderError):
             complete_openai_compat(base_url=url, api_key="secret", model="qwen3", system="", messages=[{"role": "user", "text": "Hello"}], tools=[], timeout=2)
-    assert proxy.direct == ["192.168.1.13"] and proxy.seen == ["api.example.org:443"]
+        with pytest.raises(ProviderError):
+            list_openai_compat_models(url, api_key="secret", local=False)
+    assert proxy.direct == ["192.168.1.13"] * 2 and proxy.seen == ["api.tavily.com:443"] * 2
 
 
 def test_the_proxy_gets_neither_too_much_nor_too_little(proxy):

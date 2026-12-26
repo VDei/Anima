@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import re
+import socket
 import ssl
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
+
+from ..tools.web import proxy_handlers
 
 
 class ProviderError(RuntimeError):
@@ -189,6 +193,36 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
 
 
+class _Watched:
+    """A connection whose other end is asked for a sign of life. A computer that falls asleep in the middle of an answer says goodbye to nobody.
+    One that is only busy answers by itself."""
+
+    def connect(self) -> None:
+        super().connect()  # type: ignore[misc]
+        for level, name, value in ((socket.SOL_SOCKET, "SO_KEEPALIVE", 1), (socket.IPPROTO_TCP, "TCP_KEEPIDLE", 30), (socket.IPPROTO_TCP, "TCP_KEEPALIVE", 30),
+                                   (socket.IPPROTO_TCP, "TCP_KEEPINTVL", 10), (socket.IPPROTO_TCP, "TCP_KEEPCNT", 3)):
+            with contextlib.suppress(AttributeError, OSError):  # not every system has all of them
+                self.sock.setsockopt(level, getattr(socket, name), value)  # type: ignore[attr-defined]
+
+
+class _HTTPConnection(_Watched, http.client.HTTPConnection):
+    pass
+
+
+class _HTTPSConnection(_Watched, http.client.HTTPSConnection):
+    pass
+
+
+class _HTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: Any) -> Any:
+        return self.do_open(_HTTPConnection, req)
+
+
+class _HTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: Any) -> Any:
+        return self.do_open(_HTTPSConnection, req, context=self._context)
+
+
 def http_json(
     url: str,
     *,
@@ -206,12 +240,13 @@ def http_json(
     if headers:
         req_headers.update(headers)
 
-    handlers: list[Any] = [_NoRedirectHandler()]
-    if bypass_proxy:
+    handlers: list[Any] = [_NoRedirectHandler(), _HTTPHandler()]
+    # A server of his own network speaks plain http. The services outside speak https, and there the proxy decides where a name leads.
+    if bypass_proxy or url.startswith("http://") and proxy_handlers(url):
         handlers.append(urllib.request.ProxyHandler({}))
     if url.startswith("https://"):
         ctx = ssl.create_default_context()
-        handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        handlers.append(_HTTPSHandler(context=ctx))
     opener = urllib.request.build_opener(*handlers)
 
     try:

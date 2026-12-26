@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from ..core.being import BeingRoom, create_being_record, recover_model_default, resolve_being, update_being_identity
+from ..core.being import BeingRoom, create_being_record, one_apostrophe, recover_model_default, resolve_being, update_being_identity
 from ..core.charter import _wake_time, signal_title
 from ..core.habits import cut_short
 from ..memory.lint import format_lint_report, format_lint_summary_line, lint_memory_graph
@@ -644,6 +644,9 @@ def available_tools(config: Any) -> list[dict[str, Any]]:
     return out
 
 
+NO_ACCOUNT = "Finished waking."
+
+
 def sleep_decision(args: dict[str, Any], default_hours: float) -> dict[str, Any]:
     """Normalize sleep arguments identically for live and recovered decisions."""
     said = str(args.get("wake_in_hours", default_hours)).strip().lower().replace(",", ".")
@@ -652,7 +655,7 @@ def sleep_decision(args: dict[str, Any], default_hours: float) -> dict[str, Any]
     except ValueError:
         hours = float(default_hours)
     return {
-        "summary": cut_short(str(args.get("summary") or "Finished waking."), 1000),
+        "summary": cut_short(str(args.get("summary") or NO_ACCOUNT), 1000),
         "mood": cut_short(str(args.get("mood") or ""), 120),
         "intention": cut_short(str(args.get("intention") or ""), 400),
         "wake_in_hours": max(0.25, min(72.0, hours)),
@@ -716,6 +719,12 @@ def _room_paths(ctx: ToolContext, args: Any) -> Any:
         return arg
 
     return [absolute(arg) for arg in args]
+
+
+def _title_of_hers(ctx: ToolContext, title: str) -> str:
+    """The title of the note that she means, if she has written it with another apostrophe."""
+    titles = [row["title"] for row in ctx.store.query("SELECT title FROM notes WHERE being_id = ?", (ctx.being_id,))]
+    return title if title in titles else next((one.rstrip() for one in titles if one_apostrophe(one.rstrip()) == one_apostrophe(title)), title)
 
 
 def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> str:
@@ -839,7 +848,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             return "\n".join(lines)
 
         if name == "write_note":
-            title = str(args.get("title") or "").strip()[:120]
+            title = _title_of_hers(ctx, str(args.get("title") or "").strip()[:120])
             content, mode = _what_to_write(args)
             if not title:
                 return "Error: title cannot be empty."
@@ -863,7 +872,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             return f"Created note '{title}'."
 
         if name == "read_note":
-            title = str(args.get("title") or "").strip()[:120].rstrip()  # as `write_note` has saved it
+            title = _title_of_hers(ctx, str(args.get("title") or "").strip()[:120].rstrip())  # as `write_note` has saved it
             row = ctx.store.query_one(
                 "SELECT title, content, updated_at FROM notes WHERE being_id = ? AND rtrim(title) = ?",
                 (ctx.being_id, title),
@@ -1196,7 +1205,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 # Two who answer each other politely would never stop. Between homes the hourly limit ends that.
                 most = int(ctx.config.federation_max_per_hour or 0)
                 an_hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
-                enough = bool(expect_reply and most and c.execute(
+                enough = bool(expect_reply and most > 0 and c.execute(
                     "SELECT COUNT(*) FROM messages WHERE sender_type='being' AND sender_id=? AND recipient_type='being' AND recipient_id=? AND requests_wake=1 "
                     "AND created_at > ?", (ctx.being_id, target["id"], an_hour_ago)).fetchone()[0] >= most)
                 c.execute(
@@ -1494,7 +1503,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 if act == "email_bills":
                     items = [x for x in items if (x.get("triage") or {}).get("category") in ("bill_invoice", "account_update")]
                 if not items:
-                    return connector_page(act, [], warnings, 0) if warnings else "No matching emails found in the latest 15 messages."
+                    none = "No matching emails found in the latest 15 messages."
+                    unread = any(said.startswith(("Inbox unavailable", "Mailbox folder unavailable")) for said in warnings)
+                    return connector_page(act, [] if unread else [none], warnings, 0) if warnings else none
                 lines = [
                     f"- [{x['triage']['severity']}/{x['triage']['category']}] {x['subject']} | From: {x['from']} | {x['snippet'][:180]}"
                     for x in items

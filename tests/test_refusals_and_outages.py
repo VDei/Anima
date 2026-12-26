@@ -57,8 +57,11 @@ def test_a_first_waking_that_broke_off_is_not_begun_again(home):
             break
         home.wake_being("primary", "schedule")
     home.router.complete_with_failover.side_effect = answer
-    home.wake_being("primary", "schedule")
-    assert [(e["trigger"], e["status"]) for e in home.store.query("SELECT trigger, status FROM episodes ORDER BY id")] == [("birth", "failed"), ("schedule", "done")]
+    for told in (True, False):  # she may have done nothing yet but look around
+        home.wake_being("primary", "schedule")
+        first = home.router.complete_with_failover.call_args.kwargs["messages"][0]["text"]
+        assert ("You are new here. If you have not done so yet, choose a name" in first) == told == ("message #1 to your creator" in first)
+    assert [(e["trigger"], e["status"]) for e in home.store.query("SELECT trigger, status FROM episodes ORDER BY id")] == [("birth", "failed"), ("schedule", "done"), ("schedule", "done")]
 
 
 @pytest.mark.parametrize("cleaned", [True, False])

@@ -67,7 +67,11 @@ _UK_WORDS = frozenset({
 _RU_WORDS = frozenset({
     "что", "это", "очень", "привет", "спасибо", "сейчас", "может", "также", "если",
     "чтобы", "она", "они", "здесь", "хорошо", "когда", "почему", "нужно", "будет",
-    "его", "пожалуйста", "тоже", "просто", "можно", "дела",
+    "его", "пожалуйста", "тоже", "можно", "дела",
+})
+_EN_WORDS = frozenset({  # none of them is a word of the others
+    "the", "and", "are", "you", "your", "this", "that", "with", "for", "how", "what", "from", "they", "have",
+    "is", "it", "of", "hello", "please", "thanks", "today",
 })
 _ES_WORDS = frozenset({
     "hola", "gracias", "como", "cómo", "estás", "esta", "está", "esto", "para", "pero",
@@ -88,6 +92,9 @@ _PL_WORDS = frozenset({
     "ale", "już", "bardzo", "też", "może", "tutaj", "dobrze", "dzisiaj", "jeden", "przez",
     "przy", "oraz", "lub", "czyli", "gdzie", "kiedy", "tylko", "jeszcze", "wszystko",
 })
+_LATIN = {  # with the letters that only this one of them has
+    "en-US": (_EN_WORDS, ""), "pl-PL": (_PL_WORDS, "łąęśćżźń"), "de-DE": (_DE_WORDS, "ß"), "es-ES": (_ES_WORDS, "ñ"), "fr-FR": (_FR_WORDS, "çœ"),
+}
 _POLISH_ASCII_BIGRAMS = ("cz", "sz", "rz", "dz", "dź", "dż", "ch")
 
 
@@ -156,9 +163,9 @@ def detect_language_code(text: str, default: str = "uk-UA") -> str:
             return "ru-RU"
         uk_hits = len(words & _UK_WORDS)
         ru_hits = len(words & _RU_WORDS)
-        if ru_hits > uk_hits:
-            return "ru-RU"
-        return "uk-UA"
+        if ru_hits != uk_hits:
+            return "ru-RU" if ru_hits > uk_hits else "uk-UA"
+        return "ru-RU" if default == "ru-RU" else "uk-UA"  # a sentence that tells nothing is in the language of its letter
 
     if lat > 0:
         if any(ch in low for ch in "łąęśćżźń"):
@@ -174,15 +181,28 @@ def detect_language_code(text: str, default: str = "uk-UA") -> str:
             "de-DE": len(words & _DE_WORDS) + (1 if any(ch in low for ch in "äöü") and len(words & _DE_WORDS) >= 1 else 0),
             "es-ES": len(words & _ES_WORDS) + (1 if any(ch in low for ch in "áéíóú") and len(words & _ES_WORDS) >= 1 else 0),
             "fr-FR": len(words & _FR_WORDS) + (1 if any(ch in low for ch in "àâèêîôûé") and len(words & _FR_WORDS) >= 1 else 0),
+            "en-US": len(words & _EN_WORDS),
         }
         best_lang, best_score = max(scores.items(), key=lambda kv: kv[1])
         if best_score >= 2:
             return best_lang
         if scores["pl-PL"] == 1 and any(bg in low for bg in _POLISH_ASCII_BIGRAMS):
             return "pl-PL"
-        return "en-US"
+        return "en-US" if default in ("uk-UA", "ru-RU") else default
 
     return default
+
+
+def _letter_language(sentences: list[str]) -> str:
+    """The language of a letter, by its words but not by names: François, Las Vegas or «Мы» can stand in a letter of any language."""
+    found = [word for sent in sentences for n, word in enumerate(re.findall(r"\w+", sent)) if not n or word[0].islower()]
+    if (lang := detect_language_code(" ".join(found))) in ("uk-UA", "ru-RU"):
+        return lang
+    words, small = {word.lower() for word in found}, {word for word in found if word[0].islower()}
+    count = {code: len(words & listed | {word for word in small if set(word) & set(letters)}) for code, (listed, letters) in _LATIN.items()}
+    count["es-ES"] += 2 * any(mark in sent for sent in sentences for mark in "¿¡")
+    best = max(count, key=lambda code: count[code])
+    return best if count[best] > 1 or best == "pl-PL" else "en-US"  # one word can be borrowed, as jalapeños
 
 
 def split_chunks(text: str, max_bytes: int = MAX_CHUNK_BYTES) -> list[str]:
@@ -247,7 +267,7 @@ def split_chunks_mixed_language(
         lang = detect_language_code(cleaned)
         return [(c, lang) for c in split_chunks(cleaned, max_bytes=max_bytes)]
 
-    default_lang = detect_language_code(cleaned)
+    default_lang = _letter_language(sentences)
     runs: list[tuple[str, str]] = []
     for sent in sentences:
         sent_lang = detect_language_code(sent, default=default_lang)

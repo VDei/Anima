@@ -385,7 +385,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         self._send_json({"error": str(exc)}, 404)
                     return
                 if len(parts) == 5 and parts[3] == "notes":
-                    self._send_json({"versions": world.note_versions(urllib.parse.unquote(parts[2]), parse_row_id(parts[4]) or 0)})
+                    self._send_json(world.whole_note(urllib.parse.unquote(parts[2]), parse_row_id(parts[4]) or 0))
                     return
                 if len(parts) == 5 and parts[3] == "wakings":
                     self._send_json({"steps": world.waking_steps(urllib.parse.unquote(parts[2]), parse_row_id(parts[4]) or 0)})
@@ -787,7 +787,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 world.publish("settings_updated", {"chatgpt": cgpt})
                 self._send_json({
                     "ok": True,
-                    "revoked": bool(res.get("revoked")),
+                    "revoked": bool(res.get("revoked") or res.get("signed_out")),
                     "revoke_error": str(res.get("revoke_error") or ""),
                     "chatgpt": cgpt,
                 })

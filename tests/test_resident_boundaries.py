@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from anima.config import Config
-from anima.core.being import create_being_record
+from anima.core.being import create_being_record, resolve_being
 from anima.core.world import World
 from anima.providers.base import Reply, ToolCall
 from anima.tools.registry import ToolContext, execute_tool
@@ -88,6 +88,24 @@ def test_two_residents_who_answer_each_other_politely_come_to_rest(home):
             c.execute("UPDATE beings SET wake_requested_at=NULL")
         said = execute_tool(use, "message_being", {"to": "Nora", "text": "Good morning", "expect_reply": True})
         assert ("does not wake her" not in said) == wakes == bool(home.get_being("Nora")["wake_requested_at"])
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_without_a_limit_each_letter_wakes(home, limit):
+    home.config.federation_max_per_hour = limit
+    use = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config)
+    said = [execute_tool(use, "message_being", {"to": "Nora", "text": f"Letter {n}", "expect_reply": True}) for n in range(70)]
+    assert not [text for text in said if "does not wake" in text] and home.get_being("Nora")["wake_requested_at"]
+
+
+def test_a_name_is_known_with_any_apostrophe(home):
+    """Each keyboard has another one, and the bot answered that it does not know her."""
+    create_being_record(home.store, name="Дар'я", kind="companion", parent_id="primary", model="openai:nora")
+    assert {resolve_being(home.store, name)["name"] for name in ("Дар'я", "дар\u2019я", "Дар\u02bcя", "ДАР`Я")} == {"Дар'я"}
+    use = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config)
+    execute_tool(use, "write_note", {"title": "Сім'я", "content": "Мама"})
+    assert "Updated note 'Сім'я'" in execute_tool(use, "write_note", {"title": "Сім\u2019я", "content": "Тато", "mode": "append"})
+    assert "Мама\nТато" in execute_tool(use, "read_note", {"title": "Сім\u02bcя"})
 
 
 def test_silence_is_a_valid_choice_even_at_step_limit(home):

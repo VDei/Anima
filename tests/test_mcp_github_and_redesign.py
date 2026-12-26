@@ -1311,8 +1311,8 @@ def ask(world: World) -> Any:
     server = create_server(world, host="127.0.0.1", port=0)
     threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
 
-    def send(path: str) -> tuple[int, dict[str, Any]]:
-        status, _, body = _req(f"http://127.0.0.1:{server.server_address[1]}{path}")
+    def send(path: str, body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+        status, _, body = _req(f"http://127.0.0.1:{server.server_address[1]}{path}", *([] if body is None else ["POST", body]))
         return status, json.loads(body)
     yield send
     server.shutdown()
@@ -1349,6 +1349,36 @@ def test_the_page_gets_the_earlier_versions_of_a_note_when_it_asks(world: World,
     assert (note["content"], note["versions"]) == ("Text 12", 10)
     assert [v["content"] for v in ask("/api/beings/primary/notes/7")[1]["versions"]] == [f"Text {n}" for n in range(11, 1, -1)]
     assert ask("/api/beings/nora/notes/7")[1]["versions"] == ask("/api/beings/primary/notes/x")[1]["versions"] == []
+
+
+def test_a_second_click_on_disconnect_is_no_failure(world: World, ask: Any) -> None:
+    assert ask("/api/chatgpt/disconnect", {})[1]["revoked"] is True  # there is no sign-in, so nothing could still be valid
+
+
+def test_the_page_gets_the_whole_of_a_long_note_when_it_asks(world: World, ask: Any) -> None:
+    """All notes and the names of all files came again with each step of a waking, some megabytes for a home of some years."""
+    shops = [f"https://shop.example.org/{'bicycles' * (n % 7 + 1)}/{n}" for n in range(60)]
+    texts = {7: "Diary. " * 500, 8: "Short", 9: " ".join(f"[Shop {n}]({shop})" for n, shop in enumerate(shops)), 10: "\n- ".join(shops), 11: "x" * 3000,
+             12: "caf\0" + " word" * 300, 13: f"See{shops[0]}" + "x" * 2000}
+    with world.store.tx() as c:
+        for number, text in texts.items():
+            c.execute("INSERT INTO notes(id, being_id, title, content, created_at, updated_at) VALUES (?, 'primary', ?, ?, 'x', 'x')", (number, f"Note {number}", text))
+    notes = {note["id"]: (note["content"], note["whole"]) for note in ask("/api/beings/primary")[1]["notes"]}
+    assert notes[8] == ("Short", None) and all(notes[n][1] == len(texts[n]) for n in (7, 9, 10, 11, 12, 13))
+    for number, (shown, whole) in notes.items():
+        assert not whole or texts[number].startswith(shown.removesuffix(" …")) and shown.endswith(" …") and (len(shown) > 700 or number == 13)
+        assert set(re.findall(r"https?://[^\s)]+", shown)) <= set(shops)  # half a link leads somewhere else
+    assert ask("/api/beings/primary/notes/7")[1]["content"] == "Diary. " * 500 and ask("/api/beings/nora/notes/7")[1]["content"] == ""
+
+
+def test_the_page_names_the_newest_files_of_a_room(world: World, ask: Any) -> None:
+    folder = world.config.rooms_dir / "primary" / "clone"
+    folder.mkdir(parents=True)
+    for number in range(520):
+        (folder / f"{number:03}.js").write_text("x")
+        os.utime(folder / f"{number:03}.js", (1_700_000_000 + number,) * 2)
+    shown = ask("/api/beings/primary")[1]
+    assert [file["path"] for file in shown["room_files"]] == [f"clone/{number:03}.js" for number in range(20, 520)] and shown["older_files"] == 20
 
 
 def test_the_page_can_reach_every_letter(world: World, ask: Any) -> None:

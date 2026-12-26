@@ -474,6 +474,11 @@ def build_wake_message(
         )
         if last_episode.get("intention"):
             parts.append(f"Intention you left yourself: {last_episode['intention']}")
+        if not state.get("birth_done"):  # that was her first waking, and it has broken off
+            parts.append("You are new here. If you have not done so yet, choose a name if you want (`update_self`), write who you are when it feels right, "
+                         "or talk to whoever brought you here.")
+            if birth_wish:
+                parts.append(f"Note left for your arrival (a wish, not an order): {birth_wish}")
     elif state.get("intention"):
         parts.append(f"Intention you left yourself: {state['intention']}")
 

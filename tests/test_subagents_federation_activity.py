@@ -406,6 +406,10 @@ def test_peer_dialogue_expect_reply_thread_tracking_and_external_closing(tmp_pat
     assert _looks_like_closing("Got it, thanks! Talk soon.") is True
     assert _looks_like_closing("Дякую! А ти перевірила логи?") is False
     assert _looks_like_closing("Дякую, глянь будь ласка ще диск на сервері.") is False
+    for request in ("Ок, термінова аварія!", "Ок, але терміново", "Добре, сервер критично", "Дякую! Перевірте сервер", "Добре, надішліть рахунок", "Дякую, помилки знову"):
+        assert _looks_like_closing(request) is False, request
+    for goodbye in ("Дякую, рада допомогти!", "Дякую, перевірила", "Ок, зробив", "Дякую, розкажу"):
+        assert _looks_like_closing(goodbye) is True, goodbye
 
     # 2. federation_max_per_hour=0 & cooldown=0 truly mean unlimited
     w = World(Config(

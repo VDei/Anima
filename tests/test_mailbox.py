@@ -12,6 +12,8 @@ import re
 import socket
 import threading
 import time
+import unicodedata
+import urllib.parse
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
@@ -787,15 +789,16 @@ def test_a_letter_with_many_pictures_that_an_earlier_build_has_delivered_does_no
     assert len(received(home)) == 1
 
 
-@pytest.mark.parametrize("before", [{}, {1: "read"}, {1: "read", 2: "unread"}], ids=["empty", "all read", "one unread"])
-def test_a_letter_that_he_has_opened_elsewhere_arrives_all_the_same(home, imap, before):
-    """He looks in her mailbox whether it has arrived. Only at the first look the home cannot tell what is new."""
-    box = {number: dict(raw=letter(subject=f"It was {state}"), seen=state == "read") for number, state in before.items()}
+def test_what_he_has_read_in_his_own_mailbox_is_no_news(home, imap):
+    """Nor are his answers to others, of which some programs put a read copy into the inbox."""
+    box = {number: dict(raw=letter(*what), seen=number != 2) for number, what in enumerate([
+        ("shop@example.org", "Invoice 77 is overdue", "Please pay 9 EUR"), ("news@example.org", "Unread news", "Hello"),
+        ("shop@example.org", "Invoice 78 is overdue", "Please pay 9 EUR"), (CREATOR, "Note to myself", "Wake me at 6 tomorrow")], 1)}
     imap(box)
     poll(home, 2)
-    box.update({3: dict(raw=letter(subject="Two"), seen=True), 4: dict(raw=letter(subject="Three"))})
+    box.update({5: dict(raw=letter(CREATOR, "Re: Dinner", "Yes, please, and do not tell anybody", To="ann@firm.example"), seen=True), 6: dict(raw=letter(subject="Please"))})
     poll(home, 2)
-    assert [re.search(r"Subject: (.*)", said)[1] for said in received(home)] == ["It was unread"] * ("unread" in before.values()) + ["Two", "Three"]
+    assert len(received(home)) == 1 and "Subject: Please" in received(home)[0] and not alerts(home)
 
 
 @pytest.mark.parametrize("days, shown", [(0, False), (3, True)])
@@ -814,6 +817,83 @@ def test_she_is_told_that_only_the_newest_letters_are_read(home, folder):
         assert "Only the newest 15" not in execute_tool(use, "connectors", {"action": "email_bills"})
         (folder / f"{number}.eml").write_bytes(letter("shop@example.org", f"Invoice {number}", "Please pay 9 EUR"))
     assert all("Only the newest 15 messages are read here." in execute_tool(use, "connectors", {"action": action}) for action in ("email_bills", "email_inbox"))
+
+
+def test_a_letter_with_a_file_of_a_mac_does_not_come_twice_after_the_update():
+    """Its й is two signs. The name is shown as it should be, but the receipt keeps what earlier builds have made of it."""
+    raw = letter(Content_Type='multipart/mixed; boundary="b"', body="\r\n".join([
+        "--b", "Content-Type: text/plain", "", "Hi", "--b", "Content-Type: application/pdf",
+        f"Content-Disposition: attachment; filename*=utf-8''{urllib.parse.quote(unicodedata.normalize('NFD', 'Мій.pdf'))}", "", "x", "--b--"]))
+    file, = mail._parse_entry(raw)["attachments"]
+    assert file["filename"] == "Мій.pdf" and file["receipt_name"] == "Міи_.pdf"
+
+
+def test_the_receipts_of_a_letter_without_end_are_short():
+    """Each was made from the whole text, and there can be hundreds. On a small server the home was killed again at every start."""
+    found = mail._parse_entry(letter("x@evil.example", "Log", "A line of the log.\r\n" * 60_000))
+    assert len(found["body"]) == len(found["smtp_body"]) == 64 and len(found["shown"]) > mail.MAX_RECEIPT_TEXT
+
+
+def test_a_large_folder_is_read_within_a_few_looks(home, folder):
+    """A year of mail took hours at fifteen letters for each heartbeat, and what he wrote meanwhile came last."""
+    for number in range(620):
+        (folder / f"{number:04}.eml").write_bytes(letter("news@example.org", f"News {number}", date=datetime(2026, 1, 1, tzinfo=timezone.utc)))
+    (folder / "new.eml").write_bytes(letter(subject="Please"))
+    poll(home, 3)
+    assert ["Please" in said for said in received(home)] == [True]
+
+
+@pytest.mark.parametrize("kind, body", [
+    ("text/plain; charset=punycode", "{}"),
+    ("multipart/report; boundary=r", "--r\r\nContent-Type: message/delivery-status\r\n\r\nContent-Type: text/plain; charset=punycode\r\n{}\r\n--r--"),
+], ids=["a letter", "a notice of a mail server"])
+def test_a_letter_in_an_encoding_for_names_of_servers_holds_nobody_up(home, folder, kind, body):
+    """Python takes the square of its length to read it. One letter of a stranger stopped the heartbeat for hours, and again after each start."""
+    (folder / "1.eml").write_bytes(letter("x@evil.example", "Hello", body.format("é-" + "b" * 400_000), Content_Type=kind))
+    (folder / "2.eml").write_bytes(letter(subject="Please"))
+    start = time.monotonic()
+    poll(home)
+    assert time.monotonic() - start < 5 and "Please" in received(home)[0]
+
+
+@pytest.mark.parametrize("subject, category, severity", [
+    ("Ваш пароль змінено", "account_update", "urgent"), ("Вхід з нового пристрою", "account_update", "urgent"), ("Сповіщення системи безпеки", "account_update", "urgent"),
+    ("Заборгованість за газ: 412 грн", "bill_invoice", "urgent"), ("Рахунок за газ. Заборгованість: 0,00 грн", "bill_invoice", "normal"),
+    ("Рахунок за газ. Заборгованість відсутня", "bill_invoice", "normal"), ("Рахунок за воду, сплачено без заборгованості", "bill_invoice", "normal"),
+    ("Рахунок за газ. У вас немає заборгованості, до сплати 95,10 грн", "bill_invoice", "normal"),
+    ("Рахунок за газ. Заборгованість відсутня, до сплати 95,10 грн", "bill_invoice", "normal"),
+    ("Рахунок за газ. Заборгованість на початок місяця\n0,00 грн\nДо сплати\n412,30 грн", "bill_invoice", "normal"),
+    ("Рахунок за газ. Заборгованість 0,00 Нараховано 412,30 грн", "bill_invoice", "normal"), ("Рахунок. Поточна заборгованість: 0 гривень", "bill_invoice", "normal"),
+    ("Рахунок. Заборгованість погашена. До сплати за грудень: 310,00 грн", "bill_invoice", "normal"),
+    ("Рахунок. Заборгованість станом на 01.12.2026: 1 250,40 грн, пеня 0,00 грн", "bill_invoice", "urgent"),
+    ("Рахунок. Заборгованість 1.250,40 грн", "bill_invoice", "urgent"), ("Рахунок. Заборгованість 820 гривень, субсидія 0 грн", "bill_invoice", "urgent"),
+])
+def test_alarms_in_ukrainian_are_alarms(subject, category, severity):
+    found = connectors.classify_email_triage(subject, "bank@example.org", "")
+    assert (found["category"], found["severity"]) == (category, severity)
+
+
+@pytest.mark.parametrize("number, warning", [(5, ""), (15, "Only the newest 15"), (5, "eight-attachment limit"), (0, "Mailbox folder unavailable")])
+def test_she_is_told_that_there_is_no_bill(home, folder, number, warning):
+    """Unless the mailbox cannot be read."""
+    for n in range(number):
+        (folder / f"{n}.eml").write_bytes(letter("ann@example.org", f"Hello {n}"))
+    if "attachment" in warning:
+        picture = "--b\r\nContent-Type: image/png\r\nContent-Disposition: attachment; filename={}.png\r\n\r\nx\r\n"
+        (folder / "0.eml").write_bytes(letter("ann@example.org", "Garden", "".join(picture.format(n) for n in range(10)) + "--b--", Content_Type="multipart/mixed; boundary=b"))
+    if not number:
+        home.config.mutate(lambda c: setattr(c, "email_maildir_path", str(folder / "gone")))
+    use = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config, connectors=home.connectors, monitors=home.monitors)
+    said = execute_tool(use, "connectors", {"action": "email_bills"})
+    assert warning in said and ("No matching emails found in the latest 15 messages." in said) == bool(number)
+
+
+def test_urgent_letters_from_a_clock_that_ran_fast_do_not_count(home):
+    """For as long as it had been ahead, an alarm of his bank woke nobody."""
+    allowed, now = home.email_channel._allow_triage_urgent_wake, time.time()
+    with patch.object(mail.time, "time", return_value=now + 24 * 3600):
+        assert [allowed("bank@example.org") for _ in range(4)] == [True, True, True, False]
+    assert allowed("bank@example.org")
 
 
 # ---- approved letters

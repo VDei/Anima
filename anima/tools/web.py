@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import codecs
+import contextlib
 import html
 import http.client
 import ipaddress
@@ -89,6 +90,8 @@ _LARGER_CHARSETS = {"ascii": "cp1252", "iso8859-1": "cp1252", "iso8859-9": "cp12
 def decode_text(raw: bytes, charset: str | None) -> str:
     """Text of a page or a letter. Whoever has sent it can name any charset, also one that does not exist."""
     try:
+        if codecs.lookup(charset or "utf-8").name in ("punycode", "idna"):  # for the names of servers. A long text would take hours
+            charset = None
         text = raw.decode(charset or "utf-8", errors="replace")
     except (LookupError, ValueError):
         text = raw.decode("utf-8", errors="replace")
@@ -454,6 +457,15 @@ def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     )
 
 
+def ascii_url(url: str) -> str:
+    """Browsers show an address in its own letters, as in /wiki/Львів, and encode them before they ask for it. urllib does not."""
+    before, place, rest = re.fullmatch(r"(?s)([^/?#]*//|)([^/?#]*)(.*)", url).groups()
+    with contextlib.suppress(UnicodeError):
+        user, host, port = re.fullmatch(r"(?s)(.*@|)(.*?)(:\d*|)", place).groups()
+        place = place if host.isascii() else user + host.encode("idna").decode() + port
+    return before + place + urllib.parse.quote(rest, safe="".join(map(chr, range(33, 127))))
+
+
 def _left_to_proxy(parsed: urllib.parse.ParseResult) -> bool:
     """Opt-in for networks where only the proxy can look up outside names. The proxy then connects, never this computer."""
     return (os.environ.get("ANIMA_PROXY_DNS") == "1" and parsed.scheme in urllib.request.getproxies()
@@ -678,7 +690,7 @@ def read_webpage(
         return {"ok": False, "url": safe_in_url, "error": reason}
 
     req = urllib.request.Request(
-        url,
+        ascii_url(url),
         headers={"User-Agent": USER_AGENT, "Accept": "text/html,text/plain;q=0.9,*/*;q=0.5"},
     )
     fetch_err = ""

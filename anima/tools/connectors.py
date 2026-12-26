@@ -24,6 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from bisect import bisect_left, bisect_right
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
@@ -32,12 +33,13 @@ from ..config import Config
 from ..store import Store
 from ..timezones import find_zone
 from .web import (
-    PublicHops, SameServer, _is_public_url as _web_is_public_url, _read_bounded, deadline_handlers, decode_text, redact_all_secrets, redact_known_secrets,
+    PublicHops, SameServer, _is_public_url as _web_is_public_url, _read_bounded, ascii_url, deadline_handlers, decode_text, redact_all_secrets, redact_known_secrets,
 )
 
 RDATE_GROUP_GAP = 12 * 3600
 MAX_CALENDAR_BYTES = 20_000_000  # the link of Google holds all the years
-TOO_LARGE = "It has more than 20 MB."
+MAX_ENTRIES = 50_000
+TOO_LARGE = "It has more than 20 MB or 50,000 entries."
 MAX_BESIDE, MAX_OVERLAPS, MAX_COUNTED = 25, 100_000, 500_000  # whoever publishes a calendar must not be able to hold up the home with it
 MAX_FOUND, MAX_DATES = 100_000, 50_000  # repetitions in the requested time, and single dates, in one calendar
 MAX_RULE, MAX_NAME = 300, 1000  # characters of a repeat rule, and of a title or an ID
@@ -61,7 +63,11 @@ _BILL_KW_RE = re.compile(
 _BILL_URGENT_RE = re.compile(
     r"\b("
     r"overdue|past\s+due|payment\s+failed|declined|final\s+notice|due\s+today|due\s+tomorrow|suspended|"
-    r"прострочен|не\s+вдалося\s+списати|терміново\s+сплати|останнє\s+попередження|відхилен|до\s+оплати\s+сьогодні"
+    r"прострочен|не\s+вдалося\s+списати|терміново\s+сплати|останнє\s+попередження|відхилен|до\s+оплати\s+сьогодні|"
+    # Every bill names a debt, mostly of nothing. It counts if an amount other than zero follows in the same sentence.
+    r"(?<!без )(?<!нема )(?<!немає )(?<!не має )(?<!відсутня )заборгован\w*"
+    r"(?:(?!грн|грив|₴|uah|відсутн|нема|0[.,]00)(?:[^.!?\n]|\.(?=\d))){0,60}?"
+    r"(?<![\d.,])(?!0+(?:[.,]0+)*(?![\d.,]))\d[\d\s]*(?:[.,]\d+)*\s*(?:грн|грив|₴|uah)"
     r")",
     re.IGNORECASE,
 )
@@ -76,7 +82,8 @@ _ACCOUNT_KW_RE = re.compile(
 _ACCOUNT_URGENT_RE = re.compile(
     r"\b("
     r"security\s+alert|unauthorized|compromised|suspended|locked|new\s+sign-?in|unusual\s+login|password\s+changed|"
-    r"підозрілий\s+вхід|неавторизован|заблоковано|змінено\s+пароль|злам"
+    r"підозріл\w+\s+(?:вхід|активн)|сповіщення\s+(?:системи\s+)?безпеки|новий\s+вхід|вхід\s+з\s+нового|неавторизован|заблоковано|"
+    r"змінено\s+пароль|пароль\b[^.!?\n]{0,60}\bзмінено|злам"
     r")",
     re.IGNORECASE,
 )
@@ -187,7 +194,10 @@ def calendar_address(url: Any) -> str:
 
 def _joined(raw: bytes, charset: str | None = None) -> str:
     """Some programs fold a line inside a letter (RFC 5545, 3.1), so the lines have to be joined before they are decoded."""
-    return decode_text(re.sub(rb"\r?\n[ \t]", b"", raw), charset)
+    raw = re.sub(rb"\r?\n[ \t]", b"", raw)
+    with contextlib.suppress(UnicodeDecodeError):  # as the standard says, and other text is hardly ever valid UTF-8. The header may be wrong
+        return raw.decode("utf-8")
+    return decode_text(raw, charset)
 
 
 def _unfold_ics_lines(raw: str) -> list[str]:
@@ -217,7 +227,7 @@ def _content_line(line: str) -> tuple[str, str, str]:
             quoted = not quoted
         elif not quoted and char == ":":
             prop, _, params = line[:i].partition(";")
-            return prop.strip().upper(), params, line[i + 1:]
+            return prop.strip().upper(), params[:MAX_NAME], line[i + 1:]  # a very long one would fill the memory in _parameter()
     return "", "", ""
 
 
@@ -1209,8 +1219,8 @@ class ConnectorManager:
         # revision. Adding or removing another calendar cannot revoke it.
         origins: dict[str, dict[str, set[str]]] = {}
         unseen = (-1, "", False)
-        shapes: dict[str, dict[str, str]] = {}  # what the winning copy says, whenever and by whomever it was exported
-        said: dict[tuple[str, str], str] = {}
+        shapes: dict[str, dict[str, str]] = {}  # what the winning copy says, whenever it was exported. The end stands for title, start and free or not
+        showing: dict[tuple[str, str], set[str]] = {}  # all calendars that have this entry now
         for item in components:
             if not item.get("uid"):
                 continue
@@ -1218,17 +1228,18 @@ class ConnectorManager:
             series = ranks.setdefault(uid, {})
             slot = digest(item["recurrence_id"]) if item.get("recurrence_id") else ""
             observed = _revision_rank(item)
-            shape = digest([item.get(key) for key in (
-                "start_dt", "end_dt", "duration_raw", "rrule", "status", "summary", "transparent", "exdates", "rdates", "future")])[:16]
-            if not slot and (source := item.get("_source_id")):
-                by_source = masters.setdefault(uid, {})
-                if observed > by_source.get(source, unseen):
-                    by_source[source], said[uid, source] = observed, shape
+            if source := item.get("_source_id"):
+                showing.setdefault((uid, slot), set()).add(source)
+                if not slot:
+                    by_source = masters.setdefault(uid, {})
+                    by_source[source] = max(observed, by_source.get(source, unseen))
             witnesses = origins.setdefault(uid, {}).setdefault(slot, set())
             if observed > series.get(slot, unseen):
                 witnesses.clear()
                 series[slot] = observed
-                shapes.setdefault(uid, {})[slot] = shape
+                shapes.setdefault(uid, {})[slot] = digest([item.get(key) for key in (
+                    "start_dt", "end_dt", "duration_raw", "rrule", "status", "summary", "transparent", "exdates", "rdates", "future")])[:16] + digest(
+                    [item.get("summary"), item.get("start_dt"), bool(item.get("transparent"))])[:8]
             if observed == series[slot] and item.get("_source_id"):
                 witnesses.add(item["_source_id"])
 
@@ -1266,6 +1277,10 @@ class ConnectorManager:
             same_sources = previous.get("sources") == sources
             known = previous.get("ranks", {})
             previous_origins = previous.get("origins", {})
+            said = previous.get("shapes", {})
+            saved_floors = previous.get("floors")
+            if saved_floors is None:  # the build that first saved the shapes gave a copy the stamp of another calendar
+                saved_floors = {uid: {} for uid in known} if said else previous.get("masters", {})
             removed = {tuple(key) for key in previous.get("removed", ())}
             if known:
                 # Compare each detached occurrence with its own last revision.
@@ -1280,14 +1295,19 @@ class ConnectorManager:
                         removed.update((uid, slot) for slot in older)
                         continue  # verified deletion
                     series = ranks.setdefault(uid, {})
-                    for slot, shape in previous.get("shapes", {}).get(uid, {}).items():
-                        value = _saved_rank(older.get(slot, 0))
-                        if shapes.get(uid, {}).get(slot) == shape and series[slot] < value and series[slot][0] == value[0] and not value[2]:
-                            series[slot] = value  # it says the same, and only its export was earlier
-                            if not slot:
-                                masters[uid] = {source: value if said[uid, source] == shape else rank for source, rank in masters.get(uid, {}).items()}
-                    master = series.get("", unseen)
                     owners = previous_origins.get(uid, {})
+                    older = dict(older)
+                    for slot in older.keys() & series.keys():
+                        value, now_said, was_said = _saved_rank(older[slot]), shapes[uid][slot], said.get(uid, {}).get(slot, "")
+                        if series[slot] < value and series[slot][0] == value[0] and not value[2]:
+                            if owners.get(slot) and not showing.get((uid, slot), set()).intersection(owners[slot]):
+                                # The times of two calendars cannot be compared: Outlook gives that of the export. But while a calendar cannot be
+                                # read, a copy with another title or time in the other one would look like a change.
+                                if authorized.intersection(owners[slot]) <= verified_sources or was_said[16:] in ("", now_said[16:]):
+                                    older[slot] = series[slot]
+                            elif now_said[:16] == was_said[:16]:
+                                series[slot] = value  # an older export that says the same
+                    master = series.get("", unseen)
                     if not same_sources:
                         # Old caches without per-slot attribution are only
                         # usable while their exact source set is unchanged.
@@ -1300,7 +1320,7 @@ class ConnectorManager:
                     # while the feed that cancelled one slot rolls back.
                     # Compare each witness against its own last master.
                     observed = masters.setdefault(uid, {})
-                    floors = previous.get("masters", {}).get(uid)
+                    floors = saved_floors.get(uid)
                     if floors is None:
                         floors = {source: prior_master for source in owners.get("", ())}
                     rolled_back = set()
@@ -1347,7 +1367,7 @@ class ConnectorManager:
                             ranges[uid].pop(slot, None)
                         missing.setdefault(uid, set()).add(slot)
                         series[slot] = value
-                        shapes.setdefault(uid, {})[slot] = previous.get("shapes", {}).get(uid, {}).get(slot, "")
+                        shapes.setdefault(uid, {})[slot] = said.get(uid, {}).get(slot, "")
                         origins.setdefault(uid, {})[slot] = witnesses
                     master_sources = origins.get(uid, {}).get("", set())
                     if master_sources and master_sources <= verified:
@@ -1365,7 +1385,7 @@ class ConnectorManager:
                                 owners_left -= verified
                                 if not owners_left:
                                     continue
-                            if owners_left & rolled_back:
+                            if owners_left & rolled_back and shapes.get(uid, {}).get("", "")[:16] != said.get(uid, {}).get("", "")[:16]:  # else it is complete
                                 changes.append({"stale_uid": uid, "stale_slot": slot})
                             if owners_left or same_sources:
                                 exclusions.setdefault(uid, {})[slot] = _exclusion_rank(value)
@@ -1432,7 +1452,7 @@ class ConnectorManager:
                 "sources": sources, "ranks": {uid: slots for uid, slots in ranks.items() if slots},
                 "exclusions": exclusions,
                 "ranges": ranges, "shapes": shapes,
-                "masters": {uid: values for uid, values in masters.items() if values},
+                "floors": {uid: values for uid, values in masters.items() if values},
                 "removed": sorted(removed),
                 "origins": {uid: {slot: sorted(ids) for slot, ids in series.items()}
                             for uid, series in origins.items()},
@@ -1449,11 +1469,17 @@ class ConnectorManager:
         return components
 
     def _steady_ids(self, components: list[dict[str, Any]]) -> None:
-        """Many libraries give every entry a new random ID at each export. In such a calendar its title and its start tell from then on which one it is."""
+        """Many libraries give every entry a new random ID at each export. In such a calendar its title, time and place tell from then on which one it is."""
         found: dict[str, dict[str, str]] = {}
         for item in components:
             if item.get("uid") and (not item.get("recurrence_id") or _revision_key(item["uid"]) not in found.get(item["_source_id"], {})):
-                found.setdefault(item["_source_id"], {})[_revision_key(item["uid"])] = _revision_key((item.get("summary"), item.get("start_dt")))
+                found.setdefault(item["_source_id"], {})[_revision_key(item["uid"])] = _revision_key([item["_source_id"], *(
+                    item.get(key) for key in ("summary", "start_dt", "end_dt", "duration_raw", "location"))])
+        for ids in found.values():  # those that differ only in their notes are numbered
+            alike: Counter[str] = Counter()
+            for uid, name in ids.items():
+                ids[uid] = _revision_key((name, alike[name])) if alike[name] else name
+                alike[name] += 1
         sources = self.calendar_source_ids()
         with self.store.tx():
             before = self.store.kv_get("calendar_ids", {})
@@ -1517,6 +1543,8 @@ class ConnectorManager:
                 or upper.count("BEGIN:VEVENT") != upper.count("END:VEVENT")
             ):
                 raise ValueError("Incomplete calendar")
+            if upper.count("BEGIN:VEVENT") > MAX_ENTRIES:
+                raise ValueError(TOO_LARGE)
             fingerprints.append((source_id, _revision_key(raw)))
             before, unread = len(problems), set()
             for component in _read_components(raw, source, default_tz, problems, unread):
@@ -1537,21 +1565,21 @@ class ConnectorManager:
                     problems.append(f"Calendar file #{index} unavailable. {TOO_LARGE}")
                     continue
                 add_ics(_joined(p.read_bytes()), p.name, self._source_id("file", raw_p))
-            except (OSError, ValueError, OverflowError, RuntimeError):
-                problems.append(f"Calendar file #{index} unavailable.")
+            except (OSError, ValueError, OverflowError, RuntimeError) as exc:
+                problems.append(f"Calendar file #{index} unavailable." + f" {TOO_LARGE}" * (str(exc) == TOO_LARGE))
 
         for index, url in enumerate(sources[1], 1):
             try:
                 ok, _ = _is_public_url(calendar_address(url))
                 if not ok:
                     raise ValueError("Invalid calendar URL")
-                req = urllib.request.Request(calendar_address(url), headers={"User-Agent": "Anima/1.0 CalendarConnector"})
+                req = urllib.request.Request(ascii_url(calendar_address(url)), headers={"User-Agent": "Anima/1.0 CalendarConnector"})
                 opener = urllib.request.build_opener(PublicHops(), *deadline_handlers(15.0, public_only=True))  # each has its own 15 seconds
                 with opener.open(req, timeout=15) as resp:
                     raw, charset = _read_bounded(resp, MAX_CALENDAR_BYTES, timeout=15.0), resp.headers.get_content_charset()
                 add_ics(_joined(raw, charset), "ics_url", self._source_id("url", url))
             except Exception as exc:
-                problems.append(f"Remote calendar #{index} unavailable." + (f" {TOO_LARGE}" if "byte limit" in str(exc) else ""))
+                problems.append(f"Remote calendar #{index} unavailable." + f" {TOO_LARGE}" * ("byte limit" in str(exc) or str(exc) == TOO_LARGE))
 
         cli_cmd = str(sources[2] or "").strip()
         if cli_cmd:
@@ -1587,8 +1615,8 @@ class ConnectorManager:
                                         "start": now.isoformat(timespec="seconds"),
                                         "end": (now + timedelta(hours=1)).isoformat(timespec="seconds"),
                                     })
-            except Exception:
-                problems.append("Calendar command unavailable.")
+            except Exception as exc:
+                problems.append("Calendar command unavailable." + f" {TOO_LARGE}" * (str(exc) == TOO_LARGE))
 
         if self.calendar_sources() != sources:
             problems.append("Calendar unavailable. Settings changed during the scan.")

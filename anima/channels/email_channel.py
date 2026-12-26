@@ -61,6 +61,8 @@ MAX_PARTS = 2000
 MAX_SECONDS = 3  # to take a letter apart
 MAX_HEADER = 4000  # characters that are looked at
 BATCH = 15
+FOLDER_BATCH = 300  # files are read in a moment, and the newest stand at the end of the queue
+MAX_RECEIPT_TEXT = 1_000_000  # characters
 ATTEMPTS = 5  # at a letter that cannot be read, before the later ones are read without it
 OLD_NEWS = timedelta(days=14)  # how far back the first look into a mailbox goes
 _FAILED_CHECK_RE = re.compile(r"\bdmarc\s*=\s*fail\b", re.IGNORECASE)
@@ -249,7 +251,8 @@ def _delivery_report(msg: Any) -> str | None:
     for part in msg.get_payload() if msg.get_content_type() == "multipart/report" and msg.is_multipart() else ():
         if part.get_content_type() in ("message/delivery-status", "message/global-delivery-status"):
             fields = [f"{key}: {value}" for block in part.walk() for key, value in block.raw_items()]
-            return "\n".join(fields + [str(block.get_payload()) for block in part.walk() if not block.is_multipart()])
+            return "\n".join(fields + [decode_text(block.get_payload(decode=True) or b"", block.get_content_charset())
+                                       for block in part.walk() if not block.is_multipart()])
     return None
 
 
@@ -339,7 +342,7 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
                          for head, field in (("Content-Disposition", "filename"), ("Content-Type", "name")) if "\ufffd" in fname]
                 raw_attachments.append({
                     "filename": next((sanitize_filename(str(name)) for name in named if name), known_as),
-                    "receipt_name": known_as,
+                    "receipt_name": sanitize_filename(_decode_header_str(fname) or "attachment", composed=False),  # as earlier builds have read it
                     "mime_type": ctype,
                     "inside": inside,
                     "bytes": payload,
@@ -362,6 +365,8 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
         return text, ctype == "text/plain", smtp_text, shown
 
     body, _, smtp_body, shown = read_part(msg)
+    if len(body) > MAX_RECEIPT_TEXT:  # they serve only the receipts, and there can be hundreds of these, each made from the whole text
+        body = smtp_body = hashlib.sha256(body.strip().replace("\r\n", "\n").encode("utf-8", "replace")).hexdigest()
 
     omissions = [f"{len(names)} attachment(s) exceeded the {limit} limit: {', '.join(names[:8])}{' and others' * (len(names) > 8)}."
                  for limit, names in (("file size", oversized), ("eight-attachment", excess)) if names]
@@ -408,9 +413,9 @@ def _too_large(head: bytes, size: int) -> bytes:
     return "\r\n".join([*kept, "", note]).encode("utf-8", "surrogateescape")
 
 
-def _is_full(entries: list[tuple[bytes, str]]) -> bool:
+def _is_full(entries: list[tuple[bytes, str]], batch: int = BATCH) -> bool:
     """Whether these letters are enough for one look into the mailbox. The large ones would fill the memory of a small server."""
-    return len(entries) >= BATCH or sum(len(raw) for raw, _ in entries) > 2 * MAX_LETTER_BYTES
+    return len(entries) >= batch or sum(len(raw) for raw, _ in entries) > 2 * MAX_LETTER_BYTES
 
 
 def _parse_entry(raw: bytes) -> dict[str, Any] | None:
@@ -530,8 +535,9 @@ class EmailChannel:
         k_sender = f"email_triage_wake_rl:{sender_hash}"
         k_global = "email_triage_wake_rl:__global__"
         with self.world.store.tx():
-            s_hits = [float(t) for t in (self.world.store.kv_get(k_sender, []) or []) if float(t) >= cutoff]
-            g_hits = [float(t) for t in (self.world.store.kv_get(k_global, []) or []) if float(t) >= cutoff]
+            # Times that lie ahead are from a clock that ran fast and has been set right since.
+            s_hits, g_hits = ([float(t) for t in (self.world.store.kv_get(key, []) or []) if cutoff <= float(t) < now_ts + 60]
+                              for key in (k_sender, k_global))
             if len(s_hits) >= 3 or len(g_hits) >= 6:
                 self.world.store.kv_set(k_sender, s_hits)
                 self.world.store.kv_set(k_global, g_hits)
@@ -678,7 +684,7 @@ class EmailChannel:
             for _, _, rp, fkey in candidates:
                 if skip_seen and self.world.store.kv_get(fkey, False):
                     continue
-                if not take(fkey, (rp, fkey), read_file) or (_is_full(entries) if incremental else len(entries) >= max_fetch):
+                if not take(fkey, (rp, fkey), read_file) or (_is_full(entries, FOLDER_BATCH) if incremental else len(entries) >= max_fetch):
                     finish(False)
                     break  # Only deliver the ordered prefix before a gap.
             else:
@@ -717,13 +723,15 @@ class EmailChannel:
                 uidvalidity = uv_raw.decode("ascii", errors="replace").strip() if isinstance(uv_raw, bytes) else str(uv_raw).strip()
             cursor_key = f"email_imap_cursor:{hashlib.sha256(f'{host}:{port}:{user}'.encode('utf-8')).hexdigest()[:16]}"
             saved_cursor = self.world.store.kv_get(cursor_key, {}) if (only_unseen_imap and skip_seen) else {}
-            last_uid = None  # there has been no look yet
+            last_uid = 0
             if isinstance(saved_cursor, dict) and str(saved_cursor.get("uidvalidity") or "") == uidvalidity:
-                with contextlib.suppress(KeyError, TypeError, ValueError):
-                    last_uid = int(saved_cursor["last_uid"])
+                try:
+                    last_uid = int(saved_cursor.get("last_uid") or 0)
+                except (TypeError, ValueError):
+                    last_uid = 0
 
-            if last_uid is not None:
-                status, data = conn.uid("SEARCH", None, "UID", f"{last_uid + 1}:*")  # also what somebody has opened already
+            if only_unseen_imap and skip_seen and last_uid > 0:
+                status, data = conn.uid("SEARCH", None, "UID", f"{last_uid + 1}:*", "UNSEEN")
             elif incremental:  # thousands of unread letters are nothing unusual
                 since = imaplib.Time2Internaldate(self._first_look() - OLD_NEWS)[1:12]
                 status, data = conn.uid("SEARCH", None, "UNSEEN", "SINCE", since)
@@ -739,16 +747,13 @@ class EmailChannel:
             for u in uids_raw:
                 try:
                     uid_int = int(u)
-                    if last_uid is None or uid_int > last_uid:
+                    if not (only_unseen_imap and skip_seen and uid_int <= last_uid):
                         parsed_uids.append(uid_int)
                 except ValueError:
                     warn("Partial inbox. Invalid IMAP search result.")
                     continue
             if not parsed_uids:
-                following = conn.response("UIDNEXT")[1] if incremental and last_uid is None and not uids_raw else None
-                if following and following[0] and following[0].isdigit():  # all that is here has been read, and what comes from now on is new
-                    cursor_update = {"key": cursor_key, "uidvalidity": uidvalidity, "last_uid": int(following[0]) - 1, "previous": saved_cursor}
-                return [], cursor_update
+                return [], None
             # For incremental polling, advance chronologically from oldest unseen; for recent summaries, take newest.
             parsed_uids.sort()
             batch = parsed_uids if incremental else parsed_uids[-max_fetch:][::-1]

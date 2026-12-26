@@ -101,6 +101,9 @@ class ComputerController:
     def _grants(self) -> dict[str, str]:
         """Until when each resident may act. An empty name stands for all of them."""
         grant = self.store.kv_get(KV_GRANT) or {}
+        if str(grant.get("granted_at") or "") > (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(timespec="seconds"):
+            self.store.kv_set(KV_GRANT, {})  # given while the clock ran fast, so it would last as much longer, or begin anew then
+            return {}
         valid: dict[str, str] = {}
         for who, until in (grant.get("beings") or {"": grant.get("until")}).items():
             try:

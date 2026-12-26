@@ -2,6 +2,7 @@
 
 import contextlib
 import json
+import re
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
@@ -1008,6 +1009,97 @@ def test_an_album_is_one_question(home, together, last):  # noqa: F811
     assert home.store.query_one("SELECT status, steps, summary FROM episodes") == {"status": "done", "steps": 2 + (together == "later"), "summary": "What beautiful photos!"}
 
 
+@pytest.mark.parametrize("kinds", [["alert"] * 3, ["letter", "alert", "alert"]])
+def test_a_model_that_repeats_itself_sends_one_letter_about_several_alerts(home, kinds):  # noqa: F811
+    """They ask nothing. With three pages down he got the same letter three times."""
+    for number, kind in enumerate(kinds):
+        comes(home, number, kind)
+    home.router.complete_with_failover.side_effect = lambda *a, messages, **k: (Reply(text="/message_creator I look after it" if len(messages) > 1 else "I look after it"), MAIN)
+    home.wake_being("primary", "creator" if "letter" in kinds else "urgent_signal")
+    assert letters_to_creator(home) == ["I look after it"]
+
+
+def test_a_sleep_without_words_hides_nothing_of_the_waking(home):  # noqa: F811
+    """The home put its own `Finished waking.` in the place of her account, and her letter was no longer in the journal."""
+    calls = [ToolCall(id="1", name="message_creator", arguments={"text": "Good night!"}), ToolCall(id="2", name="message_being", arguments={"to": "Mirra", "text": "Hi"}),
+             ToolCall(id="3", name="sleep", arguments={})]
+    home.router.complete_with_failover.side_effect = [(Reply(tool_calls=calls), MAIN), (Reply(text="There is no Mirra here."), MAIN), (Reply(text=""), MAIN)]
+    comes(home, 0, "letter")
+    home.wake_being("primary", "creator")
+    assert home.store.query_one("SELECT status, summary FROM episodes") == {"status": "done", "summary": "Good night!"}
+
+
+@pytest.mark.parametrize("apart, letters", [(3, 2), (0, 1)])
+@pytest.mark.parametrize("quoted", ["", "\n[Written on 2026-99-99 99:99]"])
+def test_the_letters_of_a_night_are_as_many_questions_as_he_has_written(home, apart, letters, quoted):  # noqa: F811
+    """They arrive in one second when the computer wakes up. Anybody can write such a line, also one that is no date."""
+    for hours in (0, apart):
+        home.handle_creator_input(f"{hours} o'clock?{quoted}\n\n[Written on 2026-01-0{1 + bool(quoted)} 0{hours}:30 CET]", skip_wake=True)
+    home.router.complete_with_failover.side_effect = lambda *a, messages, **k: (Reply(text=f"/message_creator Answer {len(messages)}" if len(messages) > 1 else "Hm"), MAIN)
+    home.wake_being("primary", "creator")
+    assert len(letters_to_creator(home)) == (1 if quoted else letters)
+
+
+def test_letters_that_have_piled_up_come_in_portions(home):  # noqa: F811
+    """After a pause of two weeks all of them were pushed into one waking. The model refused that, and most of them counted as read."""
+    for number in range(100):
+        home.handle_creator_input(f"Letter <{number}> " + "word " * 180, skip_wake=True)
+    shown = []
+
+    def model(*args, messages, **kwargs):
+        new = [int(n) for n in re.findall(r"Letter <(\d+)>", " ".join(turn["text"] for turn in messages[1:] if turn["role"] == "user") + messages[0]["text"].partition("## Unread Messages")[2])]
+        shown.append(new)
+        return tool("list_notes") if len(messages) < 4 else tool("message_creator", text="Thank you") if len(messages) < 6 else tool("sleep")
+
+    home.router.complete_with_failover.side_effect = model
+    for _ in range(4):
+        home.step_once()
+    assert max(map(len, shown)) == 40 and {n for new in shown for n in new} == set(range(100))
+    assert not home.store.query("SELECT 1 FROM messages WHERE read_at IS NULL AND recipient_id='primary'")
+
+
+def test_a_long_chat_that_he_forwards_is_read_as_one(home):  # noqa: F811
+    """After forty of its messages she got an answer to write. The rest came in the next waking, where his question was out of sight."""
+    for number in range(90):
+        home.handle_creator_input(f"[Creator forwarded this] Line <{number}>" if number else "What have we agreed on?", skip_wake=True)
+    known = []
+
+    def model(*args, messages, **kwargs):
+        text = " ".join(turn["text"] for turn in messages if turn["role"] == "user")
+        known.append(len(set(re.findall(r"Line <(\d+)>", text))) * ("What have we agreed on?" in text))
+        return tool("list_notes") if len(messages) < 6 else tool("message_creator", text="To meet on Saturday") if len(messages) < 8 else tool("sleep")
+
+    home.router.complete_with_failover.side_effect = model
+    home.step_once()
+    assert known[-1] == 89 and letters_to_creator(home) == ["To meet on Saturday"]
+
+
+def test_what_he_writes_while_she_works_reaches_her_also_after_forty_letters(home):  # noqa: F811
+    """`Stop!` came to her when the work was over."""
+    heard = []
+
+    def model(*args, messages, **kwargs):
+        heard.append(messages[-1]["text"] if messages[-1]["role"] == "user" else "")
+        if len(heard) > 45:
+            return tool("sleep") if len(heard) > 46 else tool("message_creator", text="I have stopped")
+        home.handle_creator_input(f"Remark {len(heard)}. " + "word " * 160, skip_wake=True)
+        return tool("list_notes")
+
+    home.router.complete_with_failover.side_effect = model
+    home.handle_creator_input("Clean up my notes", wake_async=False)
+    assert [f"Remark {n}. " in text for n, text in enumerate(heard[1:46], 1)] == [True] * 45
+
+
+@pytest.mark.parametrize("letter, times", [("Yes.", 2), ("The train leaves at 9:40, and bring the blue scarf for Olha.", 1)])
+def test_one_letter_for_two_questions_of_a_night_comes_once(home, letter, times):  # noqa: F811
+    """A small model repeats it when the home asks whether there is more. Only a short answer can be meant twice."""
+    for hours in (0, 3):
+        home.handle_creator_input(f"{hours} o'clock?\n\n[Written on 2026-01-01 0{hours}:30 CET]", skip_wake=True)
+    home.router.complete_with_failover.side_effect = lambda *a, messages, **k: (Reply(text=f"/message_creator {letter}" if len(messages) > 1 else letter), MAIN)
+    home.wake_being("primary", "creator")
+    assert letters_to_creator(home) == [letter] * times
+
+
 @pytest.mark.parametrize("kinds, letters", [(["letter"] * 5, 2), (["letter", "resident"], 1)])
 def test_of_many_letters_two_at_most_want_an_answer_of_their_own(home, kinds, letters):  # noqa: F811
     """After a day without the home there are twenty. And what a resident has written is no question of his."""
@@ -1019,6 +1111,16 @@ def test_of_many_letters_two_at_most_want_an_answer_of_their_own(home, kinds, le
     home.router.complete_with_failover.side_effect = lambda *a, messages, **k: (Reply(text=f"/message_creator Answer {len(messages)}" if len(messages) > 1 else "Hm"), MAIN)
     home.wake_being("primary", "creator")
     assert len(letters_to_creator(home)) == letters
+
+
+@pytest.mark.parametrize("second, times", [("letter", 2), ("alert", 1)])
+def test_the_same_words_can_answer_a_question_that_comes_while_she_writes(home, second, times):  # noqa: F811
+    """She had only thought her first `Yes.` then. But nobody waits for a second one if it was an alert that came."""
+    steps = iter([lambda: (comes(home, 1, second), (Reply(text="Yes."), MAIN))[1], *[lambda: (Reply(text="/message_creator Yes."), MAIN)] * 4])
+    home.router.complete_with_failover.side_effect = lambda *a, **k: next(steps, lambda: tool("sleep"))()
+    comes(home, 0, "letter")
+    home.wake_being("primary", "creator")
+    assert letters_to_creator(home) == ["Yes."] * times
 
 
 @pytest.mark.parametrize("how", ["as text", "beside sleep"])
@@ -1194,6 +1296,7 @@ def test_what_has_failed_is_not_told_as_done_in_her_next_waking(home, call, firs
     home.wake_being("primary", "manual")
     prompt = conversation(home)[0]["text"]
     assert "The tickets are still open (Written before it was clear that another call of the same reply had failed or was cut off.)" in prompt
+    assert last in prompt  # what she has understood since
 
 
 # ---- what she knows of her last waking

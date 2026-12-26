@@ -21,6 +21,8 @@ log = logging.getLogger("anima.proactive")
 
 
 HOME_ACTIONS = ("register_mcp", "add_connector")  # approved, they are carried out by the home and not by the resident
+# Behind one of these signs a line is shown from right to left, and he would read another command than the one that is started.
+_TURNS_RE = re.compile("[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 _SMTP_CLAIM = "Approved. Delivery unconfirmed. Verify the sent mailbox before retrying."
 
 
@@ -85,7 +87,7 @@ class ApprovalQueue:
         episode_id: int | None = None,
     ) -> dict[str, Any]:
         atype = str(action_type or "external_action").strip()[:40]
-        summ = " ".join(str(summary or "").split())[:500]  # on one line it cannot imitate the preview below it
+        summ = _TURNS_RE.sub("", " ".join(str(summary or "").split()))[:500]  # on one line it cannot imitate the preview below it
         if not summ:
             raise ValueError("Approval summary is required.")
         clean_payload = dict(payload or {})
@@ -134,6 +136,9 @@ class ApprovalQueue:
             clean_payload = {"kind": kind, "value": val}
             if kind == "calendar_cli_cmd":
                 self._keep_out_of_rooms(shlex.split(val))
+        # In the text of a letter they can be right, as in Hebrew, and its reader sees the same as he does.
+        if _TURNS_RE.search(clean_payload["to"] if atype == "send_email" else json.dumps(clean_payload, ensure_ascii=False)):
+            raise ValueError("The request holds a sign that turns the reading direction, so your creator could not see what it really says. Write it without.")
         now = utc_now()
         with self.store.tx() as c:
             cur = c.execute(

@@ -222,6 +222,7 @@
       no_memories: "No saved memories yet.",
       no_episodes: "No wake episodes yet.",
       no_room_files: "Her personal room has no files yet.",
+      older_files: "Older files that are not listed here",
       no_local_models: "No running local server detected right now (start Splash, Unsloth Studio, Ollama, or LM Studio and click Refresh).",
       creator: "You",
       system: "Home",
@@ -238,6 +239,7 @@
       mental_models_heading: "Living Mental Models",
       memories_heading: "Immutable Memories",
       versions: "Previous versions",
+      whole_note: "Whole note, characters",
       inner_thought: "Inner thought",
       tool_call: "Tool",
       connected: "Home alive · listening",
@@ -245,7 +247,7 @@
       waking_now: "Thinking…",
       model_switched: "Model switched to ",
       saved: "Settings saved",
-      lora_done: "Exported LoRA dataset: ",
+      lora_done: "Exported LoRA dataset. Samples",
       dream_done: "Sleep consolidated: ",
       dream_busy: "Nothing was consolidated: she is awake or dreaming at the moment.",
       dream_unreadable: "Nothing was consolidated: the model's answer was not a readable dream.",
@@ -315,6 +317,9 @@
       habit_samples: "Samples",
       habit_quiet: "Quiet",
       habit_style: "Style",
+      style_concise: "concise",
+      style_balanced: "balanced",
+      style_detailed: "detailed",
       habit_routines: "Routines",
       habit_priorities: "Priorities",
       counterargument: "Counterargument",
@@ -340,7 +345,6 @@
       model_context: "ctx",
       dream_episodes: "episodes",
       dream_insights: "insights",
-      lora_samples: "samples",
       theme_switch: "Switch theme",
       menu: "Toggle sidebar",
       ui_language: "Interface language",
@@ -567,6 +571,7 @@
       no_memories: "Збережених спогадів ще немає.",
       no_episodes: "Пробуджень ще не було.",
       no_room_files: "У її кімнаті ще немає файлів.",
+      older_files: "Старіших файлів, яких тут не показано",
       no_local_models: "Локальний сервер моделей не знайдено (запусти Splash, Unsloth Studio, Ollama або LM Studio і натисни Оновити).",
       creator: "Ти",
       system: "Дім",
@@ -583,6 +588,7 @@
       mental_models_heading: "Живі ментальні моделі",
       memories_heading: "Незнищувана пам'ять",
       versions: "Попередні версії",
+      whole_note: "Уся нотатка, знаків",
       inner_thought: "Внутрішня думка",
       tool_call: "Інструмент",
       connected: "Дім працює · на зв'язку",
@@ -590,7 +596,7 @@
       waking_now: "Думає…",
       model_switched: "Модель змінено на ",
       saved: "Налаштування збережено",
-      lora_done: "Експортовано LoRA датасет: ",
+      lora_done: "Експортовано LoRA датасет. Прикладів",
       dream_done: "Сон осмислено: ",
       dream_busy: "Нічого не осмислено: вона зараз не спить або вже бачить сон.",
       dream_unreadable: "Нічого не осмислено: відповідь моделі не вдалося прочитати як сон.",
@@ -660,6 +666,9 @@
       habit_samples: "Спостережень",
       habit_quiet: "Тихі години",
       habit_style: "Стиль",
+      style_concise: "стислий",
+      style_balanced: "помірний",
+      style_detailed: "докладний",
       habit_routines: "Розпорядок",
       habit_priorities: "Пріоритети",
       counterargument: "Контраргумент",
@@ -669,7 +678,7 @@
       animal_energy: "Енергія",
       animal_hunger: "Голод",
       animal_by: "через",
-      animal_adopted: "живе з",
+      animal_adopted: "опікується",
       animal_bonds: "прив'язаність",
       animal_events: "Останні події",
       cu_requested: "Запит на Computer Use",
@@ -685,7 +694,6 @@
       model_context: "контекст",
       dream_episodes: "епізодів",
       dream_insights: "висновків",
-      lora_samples: "прикладів",
       theme_switch: "Змінити тему",
       menu: "Бічна панель",
       ui_language: "Мова інтерфейсу",
@@ -739,6 +747,9 @@
   const t = (key) => (I18N[lang] && I18N[lang][key]) || I18N.en[key] || key;
 
   const stateWord = (state) => (I18N.en["state_" + state] ? t("state_" + state) : state);
+
+  // An emoji takes two places in a string.
+  const initialOf = (name) => ([...String(name || "").trim()][0] || "A").toUpperCase();
 
   // On the clock of the one who reads it. The home stores UTC.
   function localTime(stamp) {
@@ -1013,7 +1024,7 @@
     list.replaceChildren();
     for (const b of (homeState?.beings || [])) {
       const st = b.status || "sleeping";
-      const initial = String(b.name || "A").trim().slice(0, 1).toUpperCase();
+      const initial = initialOf(b.name);
       const item = el(
         "li",
         { "data-key": b.id },
@@ -1152,7 +1163,7 @@
     const status = b.status || "sleeping";
     const statusLabel = t("status_" + status) || status;
     $("being-name").textContent = name;
-    if ($("being-avatar")) $("being-avatar").textContent = name.trim().slice(0, 1).toUpperCase();
+    if ($("being-avatar")) $("being-avatar").textContent = initialOf(name);
     $("active-model-label").textContent = b.model || homeState?.default_model || "—";
     const mood = b.state?.mood ? ` · ${b.state.mood}` : "";
     const next = homeState?.paused ? ` · ${t("status_paused")}` : b.next_wake_at ? ` · ${t("next_wake")} ${localTime(b.next_wake_at)}` : "";
@@ -1221,7 +1232,7 @@
     };
     const b = overview?.being || { name: "Anima", status: "sleeping" };
     const bName = b.name || "Anima";
-    const initial = bName.trim().slice(0, 1).toUpperCase();
+    const initial = initialOf(bName);
     const msgs = [];
     const replies = commandReplies.filter((r) => r.being_id === activeBeingId);
     for (const m of overview?.messages || []) {  // a reply of the home stays between the letters where it was given
@@ -1420,20 +1431,20 @@
 
   // What stands in an entry is fetched when he opens it, and again after each refresh, which opens it anew.
   function fillWhenOpen(entry, known, id, kind, views) {
-    const show = () => entry.replaceChildren(entry.firstChild, ...views(known.get(id)));
+    let shown;
+    const show = () => entry.replaceChildren(entry.firstChild, ...views(shown = known.get(id)));
     if (known.has(id)) show();
     const address = `/api/beings/${encodeURIComponent(activeBeingId)}/${kind}/${id}`;
     entry.addEventListener("toggle", () => {
       if (!entry.open) return;
       api(address).then((answer) => {
-        const news = entry.children.length < 2 || JSON.stringify(answer) !== JSON.stringify(known.get(id));  // it can have come for the entry before
         known.set(id, answer);
-        if (news) show();
+        if (JSON.stringify(answer) !== JSON.stringify(shown)) show();
       }).catch((err) => showToast(err.message));
     });
   }
 
-  const noteVersions = new Map();  // of the notes that he has opened
+  const wholeNotes = new Map();  // those that he has opened
 
   function renderNotes() {
     const panel = $("panel-notes");
@@ -1451,12 +1462,14 @@
         el("p", { class: "muted", text: localTime(n.updated_at) }),
         renderMarkdown(n.content),
       );
-      if (n.versions) {
-        const det = el("details", {}, el("summary", { text: `${t("versions")} (${n.versions})` }));
-        fillWhenOpen(det, noteVersions, n.id, "notes", (note) => note.versions.map((v) =>
-          el("pre", { class: "code-view", text: `[${localTime(v.saved_at)}]\n${v.content}` })));
+      const add = (part, summary, views) => {
+        const det = el("details", { "data-key": `note${n.id}-${part}` }, el("summary", { text: summary }));
+        fillWhenOpen(det, wholeNotes, n.id, "notes", views);
         card.appendChild(det);
-      }
+      };
+      if (n.whole) add("whole", `${t("whole_note")} (${n.whole})`, (note) => [renderMarkdown(note.content)]);
+      if (n.versions) add("versions", `${t("versions")} (${n.versions})`, (note) => note.versions.map((v) =>
+        el("pre", { class: "code-view", text: `[${localTime(v.saved_at)}]\n${v.content}` })));
       panel.appendChild(card);
     }
   }
@@ -1604,6 +1617,7 @@
         el("div", { class: "card", "data-key": key }, el("div", { class: "section-row" }, el("strong", { text: `${f.path} (${f.size} B)` }), btn), box),
       );
     }
+    if (overview.older_files) panel.appendChild(el("p", { class: "muted", text: `${t("older_files")}: ${overview.older_files}` }));
   }
 
   function renderAnimals() {
@@ -1707,7 +1721,7 @@
     redraw($("panel-positions"), [overview?.positions, overview?.mental_models, overview?.memories], renderPositions);
     redraw($("panel-journal"), overview?.episodes, renderJournal);
     redraw($("panel-animals"), [homeState?.jev_configured, overview?.animals || homeState?.animals], renderAnimals);
-    redraw($("panel-room"), overview?.room_files, renderRoom);
+    redraw($("panel-room"), [overview?.room_files, overview?.older_files], renderRoom);
     renderApprovalBanner();
     if ($("settings-dialog")?.open) redraw($("settings-form"), [homeState, act?.monitors, act?.email_triage], renderSettingsDynamicLists);
   }
@@ -1912,7 +1926,7 @@
       const qh = tel.quiet_hours || [23, 8];
       focusCard.appendChild(el("p", {
         class: "muted",
-        text: `${t("habit_samples")}: ${tel.sample_count || 0} · ${t("habit_quiet")}: ${String(qh[0]).padStart(2, "0")}:00–${String(qh[1]).padStart(2, "0")}:00 · ${t("habit_style")}: ${tel.style_hint || "balanced"}`,
+        text: `${t("habit_samples")}: ${tel.sample_count || 0} · ${t("habit_quiet")}: ${String(qh[0]).padStart(2, "0")}:00–${String(qh[1]).padStart(2, "0")}:00 · ${t("habit_style")}: ${t(`style_${tel.style_hint || "balanced"}`)}`,
       }));
       if (prof.routines?.length) focusCard.appendChild(el("p", { text: `${t("habit_routines")}: ` + prof.routines.join("; ") }));
       if (prof.life_priorities?.length) focusCard.appendChild(el("p", { text: `${t("habit_priorities")}: ` + prof.life_priorities.join("; ") }));
@@ -3171,7 +3185,7 @@
   $("btn-lora").addEventListener("click", async () => {
     try {
       const res = await api("/api/export-lora", { method: "POST", body: JSON.stringify({ being_id: activeBeingId }) });
-      showToast(`${t("lora_done")}${res.total_samples} ${t("lora_samples")} (${res.output_dir})`);
+      showToast(`${t("lora_done")}: ${res.total_samples} (${res.output_dir})`);
     } catch (err) {
       showToast(err.message);
     }

@@ -172,9 +172,13 @@ def word_stems(word: str) -> frozenset[str]:
             instead = instead if ending == "en" else ("",)  # written, but not planning and plane
         if len(stem) > 2 and stem[-1] in _CYRILLIC_CONSONANTS and stem[-2] in "іїоеє":
             stem = stem[:-2] + stem[-1]  # кіт and кота, Київ and Києва, ранок and ранку
-        stems.update(stem + more for more in instead)
+        elif stem.endswith("ост"):
+            stem = stem[:-3] + "іст"  # вартість and вартості
         if ending == "і":
-            stems.update(stem[:-1] + hard for hard, soft in _BEFORE_I.items() if stem[-1] == soft)
+            stems.update(stem[:-1] + hard for hard, soft in _BEFORE_I.items() if stem[-1] == soft)  # донька and доньці
+        if stem.endswith("ьц"):
+            stem = stem[:-2] + "ц"  # палець and пальці
+        stems.update(stem + more for more in instead)
     return frozenset(stems or {word})
 
 
@@ -213,7 +217,9 @@ class Question:
         for stem in word_stems(word):
             starts.add(stem[:-1] if len(stem) > 3 and stem[-1] in "ey" else stem)
             if stem[-1] in _CYRILLIC_CONSONANTS:
-                starts.update(stem[:-1] + vowel + stem[-1] for vowel in "іїоеє")
+                starts.update(stem[:-1] + vowel + stem[-1] for vowel in "іїоеєь")
+            if stem.endswith("іст"):
+                starts.add(stem[:-3] + "ост")
             if stem[-1] in _BEFORE_I:
                 starts.update(stem[:-1] + vowel + _BEFORE_I[stem[-1]] + "і" for vowel in ("", *"іїоеє"))
         if word in self._before:
@@ -256,11 +262,28 @@ class Question:
         return (0.6 * share(found) + 0.4 * near, at) if found else (0.0, 0)
 
 
+# The marks around the words of somebody else. An opening one without an attribute is only mentioned, as in her instructions.
+_MARK_RE = re.compile(r"<(?:(/)|(?=untrusted_[a-z_]+\s))(untrusted_[a-z_]+)\b[^<>]*>")
+
+
+def foreign_words(text: str, start: int, end: int) -> bool:
+    """Whether a part of a text holds words that stand between such marks."""
+    opened = None
+    for tag in _MARK_RE.finditer(text):
+        if not tag[1]:
+            opened = opened or tag
+        elif opened and opened[2] == tag[2]:
+            if text[max(opened.end(), start):min(tag.start(), end)].strip():
+                return True
+            opened = None
+    return bool(opened and text[max(opened.end(), start):end].strip())
+
+
 def cut_out(text: str, start: int, end: int) -> str:
     """A part of a text. If it lies within the words of somebody else, it keeps the marks around them."""
     opened = before = None
     first, last = start, end
-    for tag in re.finditer(r"<(/?)(untrusted_[a-z_]+)\b[^<>]*>", text):
+    for tag in _MARK_RE.finditer(text):
         if tag.end() > end:  # nobody can read half a mark
             last = min(end, tag.start())
             break

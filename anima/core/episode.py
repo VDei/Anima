@@ -7,6 +7,7 @@ stops mid-waking, the next run resumes cleanly without re-executing unfinished t
 from __future__ import annotations
 
 import base64
+import itertools
 import json
 import logging
 import re
@@ -23,7 +24,7 @@ from ..providers.base import ProviderError
 from ..providers.router import ModelRouter
 from ..store import Store, utc_now
 from ..tools.documents import MAX_STATIC_IMAGE_BYTES, media_file, write_private_bytes
-from ..tools.registry import ToolContext, available_tools, execute_tool, not_done, sleep_decision
+from ..tools.registry import NO_ACCOUNT, ToolContext, available_tools, execute_tool, not_done, sleep_decision
 from ..tools.web import contains_likely_secret, redact_all_secrets, scrub_url_credentials
 from .being import BeingRoom
 from .habits import cut_short
@@ -129,10 +130,18 @@ def _drain_mid_episode_messages(
                 "SELECT m.*, b.name AS sender_name FROM messages m "
                 "LEFT JOIN beings b ON b.id = m.sender_id "
                 "WHERE m.recipient_type = 'being' AND m.recipient_id = ? AND m.read_at IS NULL "
-                "ORDER BY m.id ASC",
+                "ORDER BY m.id ASC LIMIT 200",
                 (being_id,),
             ).fetchall()
         ]
+        if len(rows) > 5:  # what he writes while she works always reaches her
+            # Letters that have piled up in a pause are more than a model takes at once, and the rest gets another waking.
+            # A forwarded chat is as many, but short ones, and belongs together.
+            count, size = c.execute("SELECT COUNT(*), COALESCE(SUM(length(content)), 0) FROM messages WHERE recipient_type = 'being' AND recipient_id = ? "
+                                    "AND read_at >= (SELECT started_at FROM episodes WHERE id = ?)", (being_id, episode_id)).fetchone()
+            sizes = itertools.accumulate((len(r["content"]) for r in rows), initial=size)
+            next(sizes)
+            rows = [r for n, (r, so_far) in enumerate(zip(rows, sizes), count + 1) if n <= 40 or so_far <= 24_000]
         if not rows:
             return [], [], False
         ids = tuple(int(r["id"]) for r in rows)
@@ -409,13 +418,21 @@ def _letter_in(text: str) -> str:
 
 def _questions(letters: list[dict[str, Any]]) -> int:
     """How many letters of the creator want an answer of their own. What he has sent within two minutes, like an album, is one thing, and two are enough to ask for."""
-    times = [datetime.fromisoformat(m["created_at"].replace("Z", "+00:00")) for m in letters if m["sender_type"] == "creator"]
-    return min(2, sum(not n or at - times[n - 1] > timedelta(minutes=2) for n, at in enumerate(times)))
+    def written(letter: dict[str, Any]) -> datetime:
+        with suppress(ValueError, TypeError):  # those of a whole night arrive at once, see written_earlier()
+            return datetime.fromisoformat(re.search(r"^\[Written on ([\d-]{10} [\d:]{5})", letter["content"], re.MULTILINE)[1] + "+00:00")
+        return datetime.fromisoformat(letter["created_at"].replace("Z", "+00:00"))
+
+    times = [written(m) for m in letters if m["sender_type"] == "creator"]
+    return min(2, sum(not n or abs(at - times[n - 1]) > timedelta(minutes=2) for n, at in enumerate(times)))
+
+
+IN_DOUBT = " (Written before it was clear that another call of the same reply had failed or was cut off.)"
 
 
 def _in_doubt(decision: dict[str, Any]) -> dict[str, Any]:
     """If she says no more, her plan for the night holds, and her account of the day too. But something of it may not be so."""
-    return {**decision, "summary": f"{decision['summary']} (Written before it was clear that another call of the same reply had failed or was cut off.)"}
+    return {**decision, "summary": f"{decision['summary']}{IN_DOUBT}" if decision["summary"] != NO_ACCOUNT else ""}
 
 
 def _deliver_letter(ctx: ToolContext, resume: dict[str, Any]) -> None:
@@ -564,12 +581,13 @@ def _how_it_ended(store: Store, being_id: str, episode: dict[str, Any], further:
         return (f"it broke off after step {episode['steps']}. {why}. Look what is still to be done."
                 + (f" In it you had read: {'; '.join(came)}." if came else "") + (f" You had written: {', '.join(wrote)}." if wrote else "")
                 + (f" The waking before it: {_how_it_ended(store, being_id, before, further - 1)}" if before else ""))
-    if episode["summary"] == QUIET:  # she has not called `sleep`. The journal keeps her private words out of its summary, but these are her own
+    account = str(episode["summary"] or "")
+    if account == QUIET or account.endswith(IN_DOUBT):  # she has not called `sleep`, or not again. The journal keeps her inner words out of its summary
         with suppress(ValueError, TypeError, KeyError):  # damaged
             thoughts = [turn["text"] for turn in json.loads(episode["messages"]) if turn["role"] == "assistant" and str(turn.get("text") or "").strip()]
             if thoughts:
-                return f"it ended without `sleep`. Your last thought was: {cut_short(thoughts[-1], 600)}"
-    return episode["summary"]
+                return f"{'it ended without `sleep`.' if account == QUIET else account} Your last thought was: {cut_short(thoughts[-1], 600)}"
+    return account
 
 
 def _goes_on_later(store: Store, episode_id: int, resume: dict[str, Any], exc: Exception, *, away: str) -> bool:
@@ -851,7 +869,7 @@ def run_episode(
         alerts_due = sum(s["severity"] == "urgent" and s["id"] in included_signal_ids for s in pending_signals)
         due = alerts_due + _questions(unread)
         if due > 1:  # she begins with several, see something_came()
-            resume.update(more_due=due - 1, mixed=bool(alerts_due))
+            resume.update(more_due=due - 1, mixed=bool(alerts_due), alerts=bool(alerts_due))
         wake_images = _load_message_images(unread, config.home)
         first_msg: dict[str, Any] = {"role": "user", "text": wake_text}
         if wake_images:
@@ -1099,11 +1117,13 @@ def run_episode(
         """Letters of the creator or alerts were put into the conversation, as if they had woken her. He waits for a word of hers again."""
         nonlocal trigger, nudge_step
         if trigger not in ANSWERED_TRIGGERS or ctx.messaged_creator:
-            resume.update(since=len(messages), more_due=number - 1, mixed=by == "urgent_signal")  # what she has written before was about something else
+            alert = by == "urgent_signal"
+            resume.update(since=len(messages), more_due=number - 1, mixed=alert, alerts=alert)  # what she has written before was about something else
         else:  # something is still open, and her letter about one of them may be no answer to the other
             her_last = next(turn for turn in reversed(messages) if turn["role"] == "assistant")
-            resume.update(more_due=resume.get("more_due", 0) + number, mixed=(
-                resume.get("mixed", False) or "urgent_signal" in (trigger, by) or not her_last.get("tool_calls")))  # she took this for her answer
+            alerts = resume.get("alerts", False) or "urgent_signal" in (trigger, by)
+            resume.update(more_due=resume.get("more_due", 0) + number, alerts=alerts, mixed=(
+                resume.get("mixed", False) or alerts or not her_last.get("tool_calls")))  # she took this for her answer
         trigger = by if by == "creator" or trigger not in ANSWERED_TRIGGERS else trigger
         ctx.messaged_creator, nudge_step = False, None
         resume.update(trigger=trigger, messaged=False, offer_step=None, sent_before=len(delivered_creator_messages(store, being_id, episode_id)))
@@ -1366,8 +1386,9 @@ def run_episode(
                 offered = any(turn["role"] == "user" and turn["text"].startswith("(Home)") and "`/message_creator `" in turn["text"]
                               or turn["role"] == "tool" and str(turn["content"]).startswith("Sleep deferred. What you write") for turn in messages[1:])
                 letter = _letter_in(reply.text) if offered and not any(call.name == "message_creator" for call in reply.tool_calls) else ""
-                if letter and (trigger in ANSWERED_TRIGGERS and not ctx.messaged_creator  # he waits for a word of hers, and it can be the same one again
-                               or letter not in delivered_creator_messages(store, being_id, episode_id)):  # but small models repeat themselves
+                if letter and (  # small models repeat themselves, but `Yes.` can be the answer to two questions of his
+                        letter not in delivered_creator_messages(store, being_id, episode_id)[resume.get("sent_before", 0):]
+                        or len(letter) < 40 and trigger == "creator" and not ctx.messaged_creator and not resume.get("alerts")):
                     if _was_cut(reply) and not reply.tool_calls and resume.get("unsent", 0) < 2:  # its end is missing
                         resume["unsent"] = resume.get("unsent", 0) + 1
                         nudge_step = resume["offer_step"] = steps

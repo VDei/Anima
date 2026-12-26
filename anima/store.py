@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import tempfile
 import threading
@@ -36,7 +37,8 @@ def utc_now() -> str:
 SCHEMA = """
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
-PRAGMA synchronous = NORMAL;
+PRAGMA synchronous = FULL;  -- a letter that Telegram has handed over is there after a power cut, too
+PRAGMA fullfsync = ON;  -- without it a Mac leaves the last seconds in the cache of its disk
 
 CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
@@ -812,6 +814,9 @@ class Store:
         _remove_unfinished(backups_dir)
         for path in backups_dir.glob("anima-*.db"):  # earlier builds have left them readable for everybody
             _only_for_the_owner(path)
+        copies = [copy for kind in ("-damaged", "") for copy in sorted(backups_dir.glob(f"anima-????????-??????{kind}.db"), key=age_of_copy)]
+        while len(copies) > 2 and shutil.disk_usage(backups_dir).free < 1.2 * self.db_path.stat().st_size:
+            copies.pop(0).unlink(missing_ok=True)  # there is no room, and a copy of today is worth more than the oldest one
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         fd, part = tempfile.mkstemp(prefix=f"anima-{stamp}-", suffix=".part", dir=backups_dir)  # 0600
         os.close(fd)
