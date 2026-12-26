@@ -74,7 +74,7 @@ _DOM_INSPECT_JS = r"""
   let shown = document.body ? document.body.innerText : '';
   for (const table of document.querySelectorAll('table')) {
     const all = table.innerText;  // a cell that is not shown gives its source instead, which does not stand here
-    const listing = [...table.querySelectorAll('td, th')].some((cell) => !cell.querySelector('table') && cell.innerText.includes('\t') && all.includes(cell.innerText));
+    const listing = [...table.querySelectorAll('td, th')].some((cell) => !cell.querySelector('table') && /\t.*\S|\S.*\t/.test(cell.innerText) && all.includes(cell.innerText));
     if (!listing) shown = shown.replace(all, (rows) => rows.replace(/\t/g, ' | '));
   }
   const bodyText = shown.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();

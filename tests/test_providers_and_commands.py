@@ -808,6 +808,23 @@ def test_the_effort_reaches_each_service_in_its_own_words(tmp_path, service, mod
     assert {key: value for key, value in got.items() if key not in usual} == expected
 
 
+@pytest.mark.parametrize("line, key", [("sk-1", "sk-1"), ("sk-1  # the key of my work", "sk-1"), ('"sk-1" # work', "sk-1"), ("'sk #1'", "sk #1"), ("sk#1", "sk#1"), ('"sk-1', "sk-1"), ("", ""),
+                                       ("  # put your key here", ""), ("#1", "#1"), (" sk-1 ", "sk-1")])
+@pytest.mark.parametrize("begins", ["# mine\nexport ", "\ufeff"], ids=["remark", "windows"])
+def test_a_remark_behind_a_key_is_none_of_it(tmp_path, monkeypatch, line, key, begins):
+    """The shell, Docker and other programs end the value there. Here it was sent along, and the service said that the key is wrong."""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    (tmp_path / ".env").write_text(f"{begins}OPENAI_API_KEY={line}\n", encoding="utf-8")
+    assert Config(home=tmp_path).get_api_key("openai") == key
+
+
+def test_a_key_for_other_services_of_google_does_not_count_before_the_one_for_gemini(tmp_path, monkeypatch):
+    monkeypatch.setenv("GOOGLE_API_KEY", "for-maps")
+    assert Config(home=tmp_path).get_api_key("gemini") == "for-maps"
+    (tmp_path / ".env").write_text("GEMINI_API_KEY=for-gemini\n")
+    assert Config(home=tmp_path).get_api_key("gemini") == "for-gemini"
+
+
 # ---- a conversation that is too long
 
 def ollama(window, steps, asked):

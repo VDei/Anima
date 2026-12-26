@@ -317,6 +317,24 @@ ExecStart=""", 1))
 
 
 @pytest.mark.parametrize("system", ["Darwin", "Linux"])
+def test_a_key_that_only_his_shell_knows_is_named_when_the_service_is_installed(tmp_path, services, monkeypatch, capsys, system):
+    """`export OPENAI_API_KEY=...` stood in his shell, as OpenAI tells people. In the terminal she answered. The service had no key, and no letter got an answer any more."""
+    services(system)
+    (home := tmp_path / "a").mkdir()
+    (home / ".env").write_text("ANTHROPIC_API_KEY=x\n")
+    Config(home=home, telegram_bot_token="1:x").save()
+    for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "TELEGRAM_BOT_TOKEN", "GROQ_API_KEY", "GITHUB_TOKEN"):
+        monkeypatch.setenv(name, "secret-value")
+    for more in ([], ["--dry-run"]):
+        assert cli.main(["--home", str(home), "service", "install", *more]) == 0
+        said = capsys.readouterr().out
+        assert "Only this shell knows GROQ_API_KEY, OPENAI_API_KEY, and the service does not." in said and "secret-value" not in said
+    for name in ("OPENAI_API_KEY", "GROQ_API_KEY"):
+        monkeypatch.delenv(name)
+    assert cli.main(["--home", str(home), "service", "install"]) == 0 and "Only this shell" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("system", ["Darwin", "Linux"])
 def test_on_a_mac_it_is_said_when_the_service_does_not_run(tmp_path, services, capsys, system):
     """It stopped when the Mac went to sleep, and after a restart it waited for somebody to log in. He had only read "24/7"."""
     services(system)

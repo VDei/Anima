@@ -7,6 +7,7 @@ import logging
 import os
 import copy
 import platform
+import re
 import tempfile
 import threading
 from contextlib import contextmanager
@@ -127,7 +128,7 @@ def _read_dotenv(path: Path) -> dict[str, str]:
     if not path.exists() or not path.is_file():
         return out
     try:
-        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        for raw in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
             line = raw.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
@@ -135,7 +136,8 @@ def _read_dotenv(path: Path) -> dict[str, str]:
                 line = line[7:].strip()
             k, v = line.split("=", 1)
             k = k.strip()
-            v = v.strip().strip('"').strip("'")
+            quoted = re.fullmatch(r"""\s*(["'])(.*?)\1\s*(?:#.*)?""", v)
+            v = quoted[2] if quoted else re.sub(r"\s+#.*", "", v).strip().strip('"').strip("'")  # a remark behind the value is none of it, as in a shell
             if k:
                 out[k] = v
     except OSError:
@@ -335,33 +337,22 @@ class Config:
         if ps.get("api_key"):
             return str(ps["api_key"])
         # 3. Environment variable or local .env file
-        env_var = ps.get("api_key_env") or ""
-        if env_var and os.environ.get(env_var):
-            return os.environ[env_var]
-        if provider_name == "gemini" and os.environ.get("GOOGLE_API_KEY"):
-            return os.environ["GOOGLE_API_KEY"]
-        for env_file in (self.home / ".env", Path(__file__).resolve().parent.parent / ".env"):
-            vals = _read_dotenv(env_file)
-            if env_var and vals.get(env_var):
-                return vals[env_var]
-            if provider_name == "gemini" and vals.get("GOOGLE_API_KEY"):
-                return vals["GOOGLE_API_KEY"]
+        for name in self._names_of_key(provider_name):
+            if key := os.environ.get(name) or self._lookup_dotenv(name):
+                return key
         return ""
+
+    def _names_of_key(self, provider_name: str) -> list[str]:
+        """The variables that can hold the key of a service. One for Google can be meant for its other services, so it counts after his own for Gemini."""
+        named = self.provider_settings(provider_name).get("api_key_env") or ""
+        return [name for name in (named, "GOOGLE_API_KEY" if provider_name == "gemini" else "") if name]
 
     def get_typesafe_key(self) -> str:
         if self.typesafe_api_key:
             return self.typesafe_api_key
         if self.api_keys.get("typesafe"):
             return self.api_keys["typesafe"]
-        for var in ("ANIMA_TYPESAFE_API_KEY", "TYPESAFE_API_KEY"):
-            if os.environ.get(var):
-                return os.environ[var]
-        for env_file in (self.home / ".env", Path(__file__).resolve().parent.parent / ".env"):
-            vals = _read_dotenv(env_file)
-            for var in ("ANIMA_TYPESAFE_API_KEY", "TYPESAFE_API_KEY"):
-                if vals.get(var):
-                    return vals[var]
-        return ""
+        return self._lookup_env_or_dotenv("ANIMA_TYPESAFE_API_KEY") or self._lookup_env_or_dotenv("TYPESAFE_API_KEY")
 
     def _lookup_env_or_dotenv(self, var: str) -> str:
         if os.environ.get(var):
@@ -374,6 +365,20 @@ class Config:
             if vals.get(var):
                 return vals[var].strip()
         return ""
+
+    def only_in_this_shell(self) -> list[str]:
+        """The names of the keys that the home would take from the environment of this shell. A service does not have them."""
+        found: list[str] = []
+        probe = copy.copy(self)
+        probe._lookup_env_or_dotenv = lambda var: found.append(var) or "" if os.environ.get(var) and not self._lookup_dotenv(var) else ""  # type: ignore[method-assign]
+        for provider in {**PROVIDER_PRESETS, **self.providers}:
+            names = self._names_of_key(provider)
+            if not (self.api_keys.get(provider) or self.provider_settings(provider).get("api_key") or any(map(self._lookup_dotenv, names))):
+                found += filter(os.environ.get, names)
+        for getter in (probe.get_typesafe_key, probe.get_telegram_token, probe.get_google_tts_keys, probe.get_groq_api_key, probe.get_tavily_api_key, probe.get_searxng_url,
+                       probe.get_federation_token, probe.get_email_password, probe.get_computer_use_token, probe.get_browser_bridge_url, probe.get_browser_bridge_token):
+            getter()
+        return sorted(set(found))
 
     def get_telegram_token(self) -> str:
         if self.telegram_bot_token.strip():

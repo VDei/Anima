@@ -122,6 +122,9 @@ class ComputerController:
     def _grants(self) -> dict[str, str]:
         """Until when each resident may act. An empty name stands for all of them."""
         grant = self.store.kv_get(KV_GRANT) or {}
+        if grant and str(self.config.computer_use_mode or "ask").lower() != "ask":
+            self.store.kv_set(KV_GRANT, {})  # he has ended it with the switch, and it must not come back with `ask`
+            return {}
         if str(grant.get("granted_at") or "") > (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(timespec="seconds"):
             self.store.kv_set(KV_GRANT, {})  # given while the clock ran fast, so it would last as much longer, or begin anew then
             return {}
@@ -136,8 +139,8 @@ class ComputerController:
         return valid
 
     def _may_act(self, being_id: str) -> bool:
-        mode = str(self.config.computer_use_mode or "ask").lower()
-        return mode == "always" or mode == "ask" and not {"", being_id}.isdisjoint(self._grants())
+        mode, grants = str(self.config.computer_use_mode or "ask").lower(), self._grants()
+        return mode == "always" or mode == "ask" and not {"", being_id}.isdisjoint(grants)
 
     def _requests(self, *, hours: int = 12) -> list[dict[str, Any]]:
         """What the creator has not decided yet, oldest first and one for each resident. After half a day she can ask again."""
@@ -172,7 +175,7 @@ class ComputerController:
     def status(self) -> dict[str, Any]:
         mode = str(self.config.computer_use_mode or "ask").lower()
         requests = self._requests() if mode == "ask" else []
-        grants = self._grants() if mode == "ask" else {}
+        grants = self._grants()
         remote_url = str(getattr(self.config, "computer_use_remote_url", "") or "").strip()
         backend = "remote" if remote_url else self.active_local_backend()
         return {

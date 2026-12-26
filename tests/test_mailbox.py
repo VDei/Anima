@@ -1136,7 +1136,9 @@ def test_a_declined_payment_is_an_alarm_and_a_declined_invitation_is_none(subjec
     ("Card game", "Card game\nben@example.org - organizer\nolena@example.org - declined", False), ("Declined: Rehearsal", "Maestro Lysenko has declined this invitation.", False),
     ("Your visa application was declined", "", False), ("Markets", "Mastercard declined 2.1% on Monday.", False), ("The morning", "PayPal declined to comment.", False),
     ("Your order", "Your bank declined to authorize the payment.", True), ("Your card", "Your card was declined to protect you from fraud.", True),
-    ("Our trip", "I sent it with PayPal, and Tom declined to come.", False), ("The morning", "Shares of PayPal declined on Friday.", False), ("The morning", "PayPal’s shares declined after that.", False),
+    ("Your order", "Your bank declined to confirm the payment.", True), ("Your order", "Your card issuer declined to provide an authorization for this payment.", True),
+    ("Payment declined to Example GmbH", "", True), ("The morning", "Prosecutors declined to press charges against the officer.", False),
+    ("The morning", "Mastercard declined to lower its fees.", False), ("Our trip", "I sent it with PayPal, and Tom declined to come.", False), ("The morning", "Shares of PayPal declined on Friday.", False), ("The morning", "PayPal’s shares declined after that.", False),
 ])
 def test_a_declined_payment_is_an_alarm_whatever_the_shop_and_the_card_are_called(subject, text, urgent):
     """With the dot of Booking.com the sentence was over, and a Visa was no card. She did not hear of it at all."""

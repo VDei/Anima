@@ -416,8 +416,8 @@ class MCPManager:
             if not _ENV_KEY_RE.match(k):
                 continue
             val = self._resolve_secret(k)
-            if val:
-                env[k] = val
+            if val:  # the server may run in another folder than the home
+                env[k] = os.path.abspath(val) if re.search(r"[./]", val) and os.path.isfile(val) else val
                 if _is_secret(k, val):
                     secrets.append(val)
         return env, secrets

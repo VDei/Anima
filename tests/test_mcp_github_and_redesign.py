@@ -1233,26 +1233,28 @@ found = next((folder / ".env" for folder in (place, *place.parents) if (folder /
 for line in sys.stdin:
     ask = json.loads(line)
     if "id" in ask:
-        text = f"in {place.name}: {found and found.read_text()}"
+        text = f"in {place.name}: {found and found.read_text()} {os.path.exists(os.environ.get('NOTES_FILE', ''))}"
         print(json.dumps({"jsonrpc": "2.0", "id": ask["id"], "result": {"content": [{"type": "text", "text": text}]}}), flush=True)
 '''
 
 
 @pytest.mark.parametrize("line, runs_in", [("HERE/elsewhere/server.py", "mcp"), ("server.py", "program"), ("-m tools.server", "program"),
-                                           ("HERE/elsewhere/server.py --config=tools", "program"), ("HERE/elsewhere/server.py ../one-that-is-missing.json", "program"),
-                                           ("HERE/elsewhere/server.py --config=server.json x.server", "mcp")])
+                                           ("-m server", "program"), ("-m tools", "program"), ("HERE/elsewhere/server.py --config=./tools", "program"), ("HERE/elsewhere/server.py tools/server", "program"),
+                                           ("HERE/elsewhere/server.py ../one-that-is-missing.json", "program"), ("HERE/elsewhere/server.py --config=server.json x.server @tools/x", "mcp"),
+                                           ("HERE/elsewhere/server.py --project tools", "mcp")])  # a word that is also the name of a folder of the program
 def test_a_server_does_not_find_the_keys_of_the_home(world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line: str, runs_in: str) -> None:
     """`Env keys: (none)`, said the request. The server read the `.env` of the folder in which it ran, as many do, and had his token for GitHub."""
     for folder in ("program/tools", "elsewhere"):
         (tmp_path / folder).mkdir(parents=True)
         for place in (folder, folder.partition("/")[0]):
             (tmp_path / place / "server.py").write_text(LOOKS_FOR_ENV, encoding="utf-8")
+    (tmp_path / "program/tools/__main__.py").write_text(LOOKS_FOR_ENV, encoding="utf-8")
     for place in (tmp_path / "program", world.config.home):
-        (place / ".env").write_text("GITHUB_TOKEN=ghp_secret-of-the-home", encoding="utf-8")
+        (place / ".env").write_text("GITHUB_TOKEN=ghp_secret-of-the-home\nNOTES_FILE=tools/server.py", encoding="utf-8")
     monkeypatch.chdir(tmp_path / "program")
-    world.mcp.add_server(name="issues", command=sys.executable, args=[word.replace("HERE", str(tmp_path)) for word in line.split()])
+    world.mcp.add_server(name="issues", command=sys.executable, args=[word.replace("HERE", str(tmp_path)) for word in line.split()], env_keys=["NOTES_FILE"])
     said = world.mcp.call_tool("issues", "x", {})
-    assert f"in {runs_in}: " in said and ("ghp_secret" in said) == (runs_in == "program")
+    assert f"in {runs_in}: " in said and ("ghp_secret" in said) == (runs_in == "program") and "True" in said  # a file that a variable names is found from everywhere
 
 
 def test_a_command_from_outside_that_gets_a_file_of_a_room_finds_its_own_files(world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

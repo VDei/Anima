@@ -349,6 +349,9 @@ def cmd_service(args: argparse.Namespace) -> int:
             print("Installed and started 24/7 background service.")
             if res["platform"] == "macOS":
                 print("It runs while you are logged in and the Mac is awake. Section 6a of docs/DEPLOY_VPS.md says which settings bring it back after a restart.")
+        if alone := [name for name in cfg.only_in_this_shell() if name not in res["kept"]]:
+            print(f"Only this shell knows {', '.join(alone)}, and the service does not. What the home needs of it belongs into {Path(__file__).resolve().parents[1] / '.env'} "
+                  "or into the settings of the page.")
         return 0
     if args.action == "uninstall":
         try:
@@ -396,6 +399,7 @@ def cmd_computer(args: argparse.Namespace) -> int:
                 return 1
             w.config.computer_use_mode = args.value
             w.config.save()
+            w.computer.status()  # another mode ends a permission for some minutes
             print(f"Computer Use mode set to `{args.value}` in {w.config.config_path}")
             return 0
         if args.action == "backend":

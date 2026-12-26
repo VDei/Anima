@@ -885,10 +885,10 @@
         const a = el("a", { href: m[3], target: "_blank", rel: "noopener noreferrer", text: m[2] });
         parent.appendChild(a);
       } else if (tok.startsWith("http://") || tok.startsWith("https://")) {
-        let cleanUrl = tok.replace(/[.,;:!?"»”]+$/, "");
-        while (cleanUrl.endsWith(")") && cleanUrl.split(")").length > cleanUrl.split("(").length) {
-          cleanUrl = cleanUrl.slice(0, -1).replace(/[.,;:!?"»”]+$/, "");
-        }
+        const signs = /[.,;:!?"'»”“’…|]+$/;
+        let cleanUrl = tok.replace(signs, "");
+        const open = () => ({ ")": "(", "]": "[" })[cleanUrl.slice(-1)];  // of the bracket at the end
+        while (open() && cleanUrl.split(cleanUrl.slice(-1)).length > cleanUrl.split(open()).length) cleanUrl = cleanUrl.slice(0, -1).replace(signs, "");
         const trailing = tok.slice(cleanUrl.length);
         parent.appendChild(el("a", { href: cleanUrl, target: "_blank", rel: "noopener noreferrer", text: cleanUrl }));
         if (trailing) parent.appendChild(document.createTextNode(trailing));

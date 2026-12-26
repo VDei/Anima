@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import calendar
 import contextlib
+import glob
 import hashlib
 import http.client
 import json
@@ -74,9 +75,9 @@ _BRANDS = (r"(?<!shares of )(?<!shares in )(?<!stock of )(?:(?:visa|maestro)(?=[
            r"(?!(?:['’]s)? (?:shares|stock)\b)")
 _PAYING = rf"(?:payment|card|charge|transaction|purchase|debit|transfer|auto-?pay|{_BRANDS})s?\b"
 _PAYING_UK = rf"(?:платіж|платеж|картк|оплат|транзакц|операці|переказ|списан|{_BRANDS})"
-# So do shares, but by 3%. A speaker declines to comment, and a friend to come.
-_DECLINED = (r"declined(?! to (?:comment|say|answer|respond|reply|discuss|disclose|elaborate|give|name|provide|confirm|reveal|speak|be|come|join|attend|meet|help)\b"
-             r"| (?:by )?[\d.,]+ ?%)")
+# So do shares, but by 3%. Whoever declines to do something is a bank only if it is this.
+_DECLINED = (r"declined(?! to (?!(?:authori[sz]e|approve|process|honou?r|complete|clear|accept|confirm|fund|settle|protect|prevent|avoid)\b|(?-i:[A-Z])"
+             r"|(?:give|provide|grant|issue)\b[^.!?\n]{0,30}\b(?:approval|authori[sz]ation))| (?:by )?[\d.,]+ ?%)")
 _WITHIN = r"(?:[^.!?\n]|\.(?=\S))"  # the same sentence: the dots of Booking.com and 12.99 do not end it
 # Nor do those of `Example Inc. was` and `no. 1234`. And a program may have wrapped it, but where a line begins with an address, a list goes on.
 _GOES_ON = r"(?:[^.!?\n]|\.(?=\S|[^\S\n]{1,2}(?-i:[a-zа-яґєії\d]))|\n(?=(?-i:[a-zа-яґєії]))(?!\S{0,64}@)){0,100}"
@@ -143,22 +144,43 @@ def _shell_words(line: str) -> list[str]:
 _SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "fish", "ssh"})
 
 
+def _read_here(line: str) -> Iterator[str]:
+    """The words of a line, without those that another shell reads: the one behind `sh -c`, and all behind `ssh`."""
+    shell = option = ""
+    with contextlib.suppress(ValueError):  # a quotation mark without the second one
+        for word in shlex.split(line):
+            if shell == "ssh":
+                return
+            if not shell or not re.fullmatch(r"-\w*c\w*", option):
+                yield word
+            shell, option = os.path.basename(word) if os.path.basename(word) in _SHELLS else shell, word
+
+
+def _changed_by_a_shell(command: str) -> Iterator[str]:
+    """What a shell would put something else in place of, before it starts the program."""
+    outside = re.sub(r"\\.|'[^']*'", "x", command)  # between double quotes it does so, too
+    for word in _read_here(outside):
+        if re.search(r"`|\$[({]", word):
+            yield next(iter(re.findall(r"`[^`]*`|\$\([^)]*\)|\$\{[^}]*\}", outside)), word)
+        elif os.path.expandvars(word) != word:
+            yield next(name for name in re.findall(r"\$\w+", word) if name[1:] in os.environ)
+    for word in _read_here(re.sub(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*\"""", "x", command)):
+        if re.search(r"\{[^{}]*(?:,|\.\.)[^{}]*\}", word) or re.search(r"[*?[]", word) and next(glob.iglob(os.path.expanduser(word)), ""):
+            yield word
+
+
 def needs_a_shell(command: str | list[str]) -> str:
-    """Why a command cannot do here what it does in a terminal, or nothing. In a line, `a; b` and `2>/dev/null` count as well, but nothing in quotes
-    or behind a backslash, as in `find -exec cat {} \\;`, and no address with `&` in it. `$HOME` and `~/cal/*.ics` count where a path can stand, unless the line
-    has a shell of its own. The arguments of a server can hold a `$`: it may know what to do with it.
+    """Why a command cannot do here what it does in a terminal, or nothing. In a line, everything counts that a shell would act upon, but nothing in quotes
+    or behind a backslash, as in `find -exec cat {} \\;`, and no address with `&` in it. The arguments of a server can hold a `$`: it may know what to do with it.
     """
     first, what = next(iter(command.split() if isinstance(command, str) else command), ""), "A script can hold such a line."
     if re.match(r"\w+=", first):
         sign, what = f"{first} ", "Begin the line with `env`."
     elif isinstance(command, str):
         bare = re.sub(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*\"""", "x", command)
-        sign = next(iter(re.findall(r"(?<!\S)(?:\d?[<>]+|[|&]+)|;(?!\S)", bare)), "")
-        if not sign and not any(os.path.basename(word) in _SHELLS for word in command.split()):
-            words, path = bare.split(), re.search(r"""(?<![^\s"=/])(?:`[^`]*`|\$(?:\w+|\{[^}]*\}|\([^)]*\)))""", re.sub(r"\\.|'[^']*'", "x", command))
-            files = (word for before, word in zip(["", *words], words) if re.fullmatch(r"(?=.*\*)(?:[^:]*/[^:]*|[^:]*\.ics)", word) and "-" not in (before[:1], word[:1]))
-            if sign := path[0] if path else next(files, ""):  # behind an option, as in `find -name *.ics`, it is for the program
-                what = "Write the whole path, or put the line into a script."
+        sign = next(iter(re.findall(r"\d?[<>]+|\|+|(?<!\S)&+|;(?!\S)", bare)), "")
+        if not sign and (sign := next(_changed_by_a_shell(command), "")):
+            what = "Write the whole path, or put the line into a script."
     else:
         sign = next((word for word in command if re.fullmatch(r"\d?[<>]+|[|&]+|;", word)), "") or first * first.startswith("$")
     return f"The home starts commands without a shell, and only a shell understands '{sign.strip()}'. {what}" if sign else ""
@@ -229,11 +251,16 @@ def names_a_room(config: Config, cmd: list[str]) -> bool:
 
 
 def _all_words(cmd: list[str]) -> list[str]:
-    """The words of a command, and also those of the line behind `-c`, as in `sh -c "npx server ~"`. There a dot in front of a file only reads this file."""
+    """The words of a command, and also those that stand in one of them, as in `sh -c "npx server ~"` or `--dirs "/data ~"`.
+
+    In the line of a shell a dot in front of a file only reads this file. In any other text a lone dot or stroke is no folder."""
     lines = [list(cmd)]
     for line in lines:  # it grows
-        lines += [[word for before, word in zip([";", *inner], inner) if word != "." or not re.fullmatch(r"[;&|({]+", before)]
-                  for option, inner in ((option, _shell_words(word)) for option, word in zip(line, line[1:])) if re.fullmatch(r"-\w*c|-S", option)]
+        for option, word in zip(["", *line], line):
+            if (inner := _shell_words(word)) != [word]:
+                of_a_shell = bool(re.fullmatch(r"-\w*c\w*|-S", option))
+                lines.append([one for before, one in zip([";", *inner], inner)
+                              if one not in ("./" if not of_a_shell else "." if re.fullmatch(r"[;&|({]+", before) else "")])
     return [word for line in lines for word in line]
 
 
@@ -243,10 +270,13 @@ def _parts(word: str) -> list[str]:
 
 
 def names_a_place_here(cmd: list[str]) -> bool:
-    """Whether the command names something as seen from where the home was started: a file, a folder or a module (`python3 -m tools.server`) that is
-    there, or a path like `../list.json`."""
-    return any(re.search(r"(?:\A|/)\.\.?(?:/|\Z)", part) or os.path.exists(part) or re.fullmatch(r"\w+(?:\.\w+)+", part) and os.path.exists(f"{part.replace('.', '/')}.py")
-               for word in _all_words(cmd) for part in _parts(word) if part and not os.path.isabs(part))
+    """Whether the command names something as seen from where the home was started: a path that leads to something there (`server.py`, `dist/index`), one
+    like `../list.json`, or a module (`python3 -m server`). A bare word like `docs` is mostly the name of something else, although the program has such a folder."""
+    words = _all_words(cmd)
+    paths = [part for word in words for part in _parts(word) if re.search(r"[./]", part) and not os.path.isabs(part)]
+    modules = [word.replace(".", "/") for option, word in zip(words, words[1:]) if option == "-m"]
+    return any(re.search(r"(?:\A|/)\.\.?(?:/|\Z)", path) for path in paths) or any(
+        os.path.exists(path + end) for path in paths + modules for end in ("", ".py", "/__main__.py", ".js", ".mjs", ".cjs", "/index.js"))
 
 
 def holds_the_home(config: Config, cmd: list[str]) -> bool:
@@ -1036,7 +1066,8 @@ def _meetings(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if key not in fullest or length > fullest[key][0]:
             fullest[key] = length, e
     kept = [(e, fullest[key][1]) for e in busy if best[key := (e["title"], e["start"], e["end"])][1] == e.get("_source_id")]
-    return [{**e, **{field: other[field] for field in fields if other.get(field) and not e.get(field)}} for e, other in kept]
+    borrowed = [(e, other, {field: other[field] for field in fields if other.get(field) and not e.get(field)}) for e, other in kept]
+    return [{**e, **more, "_also": other.get("_source_id")} if more else e for e, other, more in borrowed]
 
 
 def detect_calendar_conflicts(
@@ -1106,7 +1137,7 @@ def upcoming_meeting_prep(
                 "extra_starts": e.get("extra_starts"),
                 "sequence": e.get("sequence", 0),
                 "revision_time": e.get("revision_time", ""),
-                "_sources": [e["_source_id"]] if e.get("_source_id") else [],
+                "_sources": [source for source in (e.get("_source_id"), e.get("_also")) if source],
                 "location": e.get("location", ""),
                 "attendees": e.get("attendees") or [],
                 "description": e.get("description", ""),
@@ -1785,7 +1816,8 @@ class ConnectorManager:
                     argv, room = command_here(self.config, words)
                     res = subprocess.run(argv, cwd=room, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
                     if res.returncode:
-                        raise _Unreadable(f"It ended with the exit code {res.returncode}.")
+                        raise _Unreadable(f"It ended with the exit code {res.returncode}." + (
+                            " Its line holds something that only a shell understands, and the home starts commands without one." if needs_a_shell(cli_cmd) else ""))
                     if b"BEGIN:VCALENDAR" in res.stdout.upper():
                         add_ics(_joined(res.stdout), "cli", self._source_id("cli", cli_cmd))
                     else:

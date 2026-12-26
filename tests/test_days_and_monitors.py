@@ -353,6 +353,23 @@ def test_what_he_has_picked_from_a_program_is_his_own(home, order, number):
     assert {(one["location"], one["description"]) for one in reminders} == {("Hall 2", "Bring a towel")}
 
 
+def test_a_reminder_of_what_he_has_picked_comes_once_although_the_program_is_away_for_a_moment(home):
+    """For some minutes the hall was missing, so the talk counted as a changed one, and as changed again when it was back. She was woken three times."""
+    classes = [event(str(n), NOON, SUMMARY=f"Class {n}", LOCATION="Hall 2", DESCRIPTION="Bring a towel") for n in range(8)]
+    calendars = [calendar(home, event("mine", NOON, SUMMARY="Class 7"), name="own.ics"), calendar(home, *classes, name="gym.ics")]
+    home.config.calendar_ics_paths, whole = list(map(str, calendars)), calendars[1].read_text()
+    home.monitors.add_monitor(kind="calendar", name="Calendar")
+    for minutes in range(60, 0, -1):
+        calendars[1].write_text(whole[:200] if 9 < minutes < 24 or minutes == 45 else whole)
+        home.monitors.tick_due(now_utc=NOON - timedelta(minutes=minutes))
+        with home.store.tx() as c:  # she has read it
+            c.execute("INSERT OR IGNORE INTO episodes(id, being_id, trigger, status, started_at, model, system_prompt, messages) "
+                      "VALUES (1, 'primary', 'schedule', 'done', '2026-01-01', '', '', '[]')")
+            c.execute("UPDATE life_signals SET episode_id=1, consumed_at=COALESCE(consumed_at, created_at)")
+    told = [row["severity"] for row in home.store.query("SELECT severity, detail FROM life_signals WHERE category='meeting_prep' ORDER BY id") if json.loads(row["detail"])["title"] == "Class 7"]
+    assert told == ["normal", "urgent"]
+
+
 @pytest.mark.parametrize("missing, problem", [("email_maildir_path", "No mailbox is set up yet."), ("email_triage_enabled", "switched off in the settings"), ("", "")])
 def test_a_mail_monitor_that_sees_no_mail_says_so(home, missing, problem):
     folder = home.config.home / "mail"
@@ -1478,6 +1495,7 @@ def test_who_can_connect_a_calendar_is_told_how(home):
     ("urls", "https://nas.example/olena/a.ics", 200, "leads into a private network"), ("urls", "https://olena:olena@calendar.example/a.ics", 200, "embedded credentials"),
     ("urls", "http://calendar.example:9/olena/a.ics", 200, "Connection refused."), ("paths", "/olena/a.ics", 200, "There is no such file."),
     ("cmd", "no-such-program --user olena", 200, "'no-such-program' was not found in the PATH of the home."), ("cmd", "cat /olena", 200, "It ended with the exit code 1."),
+    ("cmd", "cat /olena$HOME", 200, "It ended with the exit code 1. Its line holds something that only a shell understands"),
 ])
 def test_a_calendar_that_cannot_be_read_says_why_and_not_where(home, site, network, monkeypatch, kind, source, status, said):
     """Nine different mistakes gave the same words. The address of a calendar is a secret, and whatever its server says are the words of a stranger."""

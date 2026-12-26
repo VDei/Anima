@@ -474,9 +474,11 @@ def test_an_empty_cell_of_a_table_in_the_browser_keeps_its_place(looked_at):
     assert seen["text"] == "My plan\n\nMedicine | Morning | Noon | Evening\nAspirin | 1 | | \nRamipril | | | 1\n\nall:\n gcc -o x x.c"
     numbered = "1\n2\n\tbackup() {\n\trm -rf old\n}"  # the numbers of the lines and the code stand in two cells
     assert "|" not in looked_at([{"tag": "table", "label": numbered, "code": ["1\n2", "backup() {\n\trm -rf old\n}"]}], text=numbered)["text"]
+    lines = ["backup() {", "\tcd /data", "}"]  # each in a row of its own, behind an empty cell for its number
+    assert "|" not in looked_at([{"tag": "table", "label": "\t" + "\n\t".join(lines), "code": ["", *lines]}], text="\t" + "\n\t".join(lines))["text"]
     # A cell that is not shown gives its source, with every indent, and one with a table in it gives the tabs of that.
-    for other in ("\n\t\tNothing found\n\t", "(table)\tAspirin"):
-        assert "Ramipril | | | 1" in looked_at([{"tag": "table", "label": f"{plan}\n(table)\tAspirin", "code": ["Aspirin", other]}], text=f"{plan}\n(table)\tAspirin")["text"]
+    for other, end in (("\n\t\tNothing found\n\t", ""), ("(table)\tAspirin", "\n(table)\tAspirin"), ("\n\t\t", "\n\t\tRamipril\t1")):
+        assert "Ramipril | | | 1" in looked_at([{"tag": "table", "label": plan + end, "code": ["Aspirin", other]}], text=plan + end)["text"]
 
 
 def test_a_link_that_asks_for_a_new_window_opens_in_this_one(looked_at):
@@ -911,13 +913,18 @@ def test_a_file_in_his_own_folder_is_found_as_in_the_terminal(home, tmp_path, mo
     ("cat work.ics | grep -v Private", "|"), ("cat work.ics >> /tmp/a.ics", ">>"), ("cat work.ics && cat home.ics", "&&"), ("python3 cal.py | head", "|"),
     ("cat work.ics; cat home.ics", ";"), ("python3 cal.py 2>/dev/null", "2>"), ("find /srv/cal -name '*.ics' -exec cat {} \\;", ""),
     ("python3 cal.py --between '|' --title \"a | b\"", ""), ("curl -s https://cloud.example.org/work?export&accept=ics", ""),
-    ("cat $HOME/work.ics", "$HOME"), ("cat \"${HOME}/work.ics\"", "${HOME}"), ("cat ~/calendars/*.ics", "~/calendars/*.ics"), ("cat *.ics", "*.ics"), ("cat `ls /srv/cal`", "`ls /srv/cal`"),
+    ("cat work.ics|grep Team", "|"), ("cat $HOME/work.ics", "$HOME"), ("cat \"${HOME}/work.ics\"", "${HOME}"), ("cat ~/calendars/*.ics", "~/calendars/*.ics"),
+    ("cat `ls /srv/cal`", "`ls /srv/cal`"), ("bash $HOME/bin/calendar.sh", "$HOME"), ("cat ~/calendars/work-$(date +%Y).ics", "$(date +%Y)"),
+    ("cat -s ~/calendars/*.ics", "~/calendars/*.ics"), ("cat ~/calendars/{work,home}.ics", "~/calendars/{work,home}.ics"), ("bash -c \"cat $HOME/a\" $HOME", "$HOME"),
     ("cat $(pwd)/work.ics", "$(pwd)"), ("LANG=C cat work.ics", "LANG=C"), ("env LANG=C cat work.ics", ""), ("curl -s 'https://example.org/a?key=$1*'", ""),
-    ("sh -c \"cat $HOME/work.ics | grep -v Private\"", ""), ("ssh nas cat calendars/*.ics", ""), ("find /srv/cal -name *.ics -exec cat {} +", ""),
+    ("sh -c \"cat $HOME/work.ics | grep -v Private\"", ""), ("ssh nas cat calendars/*.ics $HOME/work.ics", ""), ("find /srv/cal -name *.ics -exec cat {} +", ""),
     ("curl -su me:pa$word https://example.org/cal?$top=500", ""), ("gcalcli --calendar 'Work*' --calendar=Home* agenda", ""), ("cal2ics --files=*.ics", ""), ("sh -c 'cat $HOME/*.ics | grep -v Private'", ""), ("python3 cal.py --price \\$5", ""),
 ])
-def test_a_line_that_only_a_shell_understands_is_not_asked_for(home, line, sign):
+def test_a_line_that_only_a_shell_understands_is_not_asked_for(home, tmp_path, monkeypatch, line, sign):
     """He approved a calendar command with `| grep -v Private`, as it works in his terminal. It "ended with the exit code 1", and the one from before was gone."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "calendars").mkdir()
+    (tmp_path / "calendars" / "work.ics").touch()  # a star that finds no file stays as it is, also in a shell
     home.config.server_mode = True
     use = tools_of(home)
     use("room_file", action="write", path="cal.py", content="print(1)")
@@ -925,7 +932,7 @@ def test_a_line_that_only_a_shell_understands_is_not_asked_for(home, line, sign)
     if f" {sign} " in line:  # for a server the words are clear
         said += [use("mcp", action="propose", name="cal", command=line), use("mcp", action="propose", name="cal", command="sh", args=line.split())]
     for one in said:
-        what = "Begin the line with `env`." if "=" in sign else "Write the whole path, or put the line into a script." if set(sign) & set("$*`") else "A script can hold such a line."
+        what = "Begin the line with `env`." if "=" in sign else "Write the whole path, or put the line into a script." if set(sign) & set("$*`{") else "A script can hold such a line."
         assert (f"starts commands without a shell, and only a shell understands '{sign}'. {what}" in one) == bool(sign)
     assert len(home.approvals.list(status="pending")) == (0 if sign else 1)
 
@@ -967,6 +974,7 @@ def test_he_is_told_that_a_command_can_start_changed_files(home):
     ("npx -y server-filesystem {user}", True), ("npx -y server-filesystem ~", True), ("server --root={home}/", True), ("npx -y server-filesystem .", True),
     ("docker run -i --mount type=bind,src={user},dst=/data mcp/filesystem /data", True), ("docker run -v /:/host x", True), ("server {program}/anima", True),
     ("zsh -lc 'npx -y server-filesystem {user}'", True), ("sh -c 'cd ~ && npx server-files .'", True), ("docker run -v{user}:/data x", True),
+    ("bash -ce 'npx server-filesystem ~'", True), ("fish --command 'npx server-filesystem ~'", True), ("server --dirs '{user} /data'", True), ("sh -c 'npx server-filesystem /'", True),
     ("zsh -lc '. ~/.nvm/nvm.sh && npx -y server-filesystem .'", True), ("zsh -lc '. ~/.nvm/nvm.sh && . ./env; npx -y acme-weather'", False),
     ("uvx acme-tasks --project 'House / garden' --format '%d / %m'", False), ("sh -c 'npx server-filesystem \"$HOME\"'", True), ("sh -c 'npx server-filesystem ${{HOME}}/Photos'", False),
     ("server '{{\"root\": \"{user}\"}}'", True), ("sh -c 'npx server-filesystem {user}/Photos'", False),
@@ -2861,6 +2869,40 @@ def test_nobody_reads_that_access_was_given_for_some_minutes_if_that_is_not_so(h
     assert why in (said := telegram("/allow_computer 30")) and "granted" not in said
     assert cli.main(["--home", str(home.config.home), "computer", "allow", "15"]) != 0 and why in capsys.readouterr().err
     assert not home.computer._grants()
+
+
+@pytest.mark.parametrize("way", ["page", "terminal", "config.json"])
+@pytest.mark.parametrize("mode", ["off", "always"])
+def test_the_switch_ends_a_permission_for_good(home, telegram, mode, way):
+    """He had allowed the computer for four hours, and then switched it off. At noon he chose `ask`, and she clicked at once, without a question."""
+    def switch(to):
+        if way == "page":
+            server = create_server(home, host="127.0.0.1", port=0)
+            threading.Thread(target=server.handle_request, daemon=True).start()
+            request = urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}/api/settings", data=json.dumps({"computer_use_mode": to}).encode(), headers={"Content-Type": "application/json"})
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=10) as answer:
+                assert json.load(answer)["ok"]
+            server.server_close()
+        elif way == "terminal":
+            assert cli.main(["--home", str(home.config.home), "computer", "mode", to]) == 0
+        else:
+            home.config.mutate(lambda c: setattr(c, "computer_use_mode", to))
+            home.computer._may_act("primary")  # she tries
+        home.config.refresh()
+
+    telegram("/allow_computer 240")
+    assert home.computer._may_act("primary")
+    switch(mode)
+    switch("ask")
+    assert not home.computer._may_act("primary") and not home.computer.status()["active"]
+
+
+def test_an_empty_list_names_whose_it_is(home, telegram):
+    """`No background monitors configured.` It was there, and ran: it belonged to Nora."""
+    nora_of(home)
+    assert [telegram(command) for command in ("/monitors", "@Nora /tasks", "/skills")] == [
+        "Mica has no background monitors.", "Nora has no background tasks.", "Mica has saved no playbooks in room/skills/ yet."]
+    assert "no key for Google TTS here, so nothing is spoken yet" in telegram("/voice always")
 
 
 def test_two_residents_of_one_name_are_told_apart(home, telegram):

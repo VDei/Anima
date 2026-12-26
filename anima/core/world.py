@@ -550,7 +550,8 @@ class World:
                     res = save_voice("tts_voice_mode", "always")
                     if not res.get("ok"):
                         return {"ok": False, "command": "/voice", "reply": f"Failed to save voice setting: {res.get('error')}"}
-                    return {"ok": True, "command": "/voice", "reply": "Voice mode set to `always` (every message gets a voice note too)."}
+                    return {"ok": True, "command": "/voice", "reply": "Voice mode set to `always` (every message gets a voice note too)." + (
+                        "" if self.config.get_google_tts_keys() else " There is no key for Google TTS here, so nothing is spoken yet.")}
                 if sub in ("off", "false", "0"):
                     res = save_voice("tts_voice_mode", "off")
                     if not res.get("ok"):
@@ -682,7 +683,7 @@ class World:
             if cmd == "/monitors":
                 mons = self.monitors.list_monitors(bid)
                 if not mons:
-                    return {"ok": True, "command": "/monitors", "reply": "No background monitors configured."}
+                    return {"ok": True, "command": "/monitors", "reply": f"{being['name']} has no background monitors."}
                 lines = [" - ".join(filter(None, (f"- #{m['id']} [{m['kind']}] {m['name']} ({'on' if m['enabled'] else 'off'}, every {m['interval_minutes']}m)",
                                                   self.monitors.last_look(m)))) for m in mons]
                 return {"ok": True, "command": "/monitors", "reply": "Monitors:\n" + "\n".join(lines)}
@@ -690,14 +691,14 @@ class World:
             if cmd == "/tasks":
                 tasks = self.subagents.list_tasks(bid, limit=15)
                 if not tasks:
-                    return {"ok": True, "command": "/tasks", "reply": "No background subagent tasks."}
+                    return {"ok": True, "command": "/tasks", "reply": f"{being['name']} has no background tasks."}
                 lines = [f"- #{t['id']} [{t['status']}] ({t['steps']}/{t['max_steps']}): {t['goal'][:80]}" for t in tasks]
                 return {"ok": True, "command": "/tasks", "reply": "The newest background tasks:\n" + "\n".join(lines)}
 
             if cmd == "/skills":
                 sks = SkillManager(self.config.rooms_dir, bid).list_skills()
                 if not sks:
-                    return {"ok": True, "command": "/skills", "reply": "No playbooks saved in room/skills/ yet."}
+                    return {"ok": True, "command": "/skills", "reply": f"{being['name']} has saved no playbooks in room/skills/ yet."}
                 lines = [f"- `{s['slug']}` — {s['name']}: {s['summary'][:90]}" for s in sks]
                 return {"ok": True, "command": "/skills", "reply": _listed("Saved skills:", lines, 30, "skills")}
 
@@ -1592,7 +1593,7 @@ class World:
         too_late = (datetime.now(timezone.utc) + timedelta(hours=max(73, self.config.default_sleep_hours + 1))).isoformat(timespec="seconds")
         if ticks - self._opened > 600 and self.store.query_one("SELECT 1 FROM beings WHERE next_wake_at > ? LIMIT 1", (too_late,)):
             with self.store.tx() as c:
-                c.execute("UPDATE beings SET next_wake_at = ? WHERE next_wake_at > ?", (utc_now(), too_late))
+                c.execute("UPDATE beings SET next_wake_at = ?, state = json_set(state, '$.alarm', '', '$.plan_until', json('{}')) WHERE next_wake_at > ?", (utc_now(), too_late))
         return ticks >= self._network_from
 
     def pulse(self, *, wait: bool = True) -> None:

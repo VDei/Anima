@@ -12,11 +12,11 @@ import socket
 import sqlite3
 import urllib.parse
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any, Callable
 
 from ..core.being import BeingRoom, create_being_record, one_key, recover_model_default, resolve_being, update_being_identity
-from ..core.charter import _wake_time, alarm_ahead, signal_title
+from ..core.charter import _wake_time, alarm_holds, signal_title
 from ..core.habits import confidence_in, cut_short
 from ..memory.lint import format_lint_report, format_lint_summary_line, lint_memory_graph
 from ..memory.recall import MemoryEngine, Question, cut_out
@@ -432,7 +432,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "summary": {"type": "string", "description": "Brief summary of what happened or what you thought about."},
                 "mood": {"type": "string", "description": "How you feel right now, in your own words."},
                 "intention": {"type": "string", "description": "What you'd like to return to next waking (optional, up to 400 characters)."},
-                "wake_in_hours": {"type": "number", "description": "Hours until next scheduled wake (0.25 to 72, default 4). For an hour after that name up to 744: your intention waits for it, and you wake up every 72 hours in between. If you have chosen an hour before that lies ahead, leave this out to keep it and your intention for it."},
+                "wake_in_hours": {"type": "number", "description": "Hours until next scheduled wake (0.25 to 72, default 4). If you have chosen an hour before and it lies ahead, leave this out to keep it and your intention for it. A shorter sleep keeps them, too."},
+                "wake_at": {"type": "string", "description": "The time on the clock instead of hours, as `18:00`, or `2026-12-31 08:30` for another day within a year. Use it if somebody counts on a time. Until a day that is more than 72 hours away your intention waits, and you wake up as usual."},
             },
             required=["summary"],
         ),
@@ -663,27 +664,70 @@ def available_tools(config: Any) -> list[dict[str, Any]]:
 NO_ACCOUNT = "Finished waking."
 
 
-def sleep_decision(args: dict[str, Any], default_hours: float) -> dict[str, Any]:
+_NOTHING = frozenset({"", "none", "null", "nothing", "n/a", "no", "-"})  # as models fill a field that they do not need
+_CLOCK_RE = re.compile(r"(?:(\d{4})-(\d\d)-(\d\d)[T ]\s*)?(\d{1,2})(?::(\d\d))?(?::\d\d(?:\.\d+)?)?\s*(?:([ap])\.?m\.?)?\s*(z|utc|gmt|[+-]\d\d:?\d\d)?(?:\s*[a-z]{3,5})?", re.IGNORECASE)
+
+
+def hours_until(said: str, now: datetime, zone: tzinfo | None) -> float:
+    """From now until a time on the clock of the creator: `18:00` is the next one, `2026-12-31 08:30` that of this day. 0 if it is none or has gone by."""
+    match = _CLOCK_RE.fullmatch(said)
+    if not match or not (match[5] or match[6]):  # 9 can be hours as well
+        return 0.0
+    named = (match[7] or "").upper().replace(":", "")
+    here = now.astimezone(timezone.utc if named in ("Z", "UTC", "GMT") else datetime.strptime(named, "%z").tzinfo if named else zone)
+    day = {"year": int(match[1]), "month": int(match[2]), "day": int(match[3])} if match[1] else {}
+    try:
+        at = here.replace(hour=int(match[4]) % 12 + 12 * (match[6] in "pP") if match[6] else int(match[4]), minute=int(match[5] or 0), second=0, microsecond=0, fold=0, **day)
+        at += timedelta(days=not day and at <= here)
+        return max(0.0, (at - now) / timedelta(hours=1))
+    except (ValueError, OverflowError):
+        return 0.0
+
+
+def sleep_decision(args: dict[str, Any], default_hours: float, zone: tzinfo | None = None) -> dict[str, Any]:
     """Normalize sleep arguments identically for live and recovered decisions."""
-    said = str(args.get("wake_in_hours")).strip().lower().replace(",", ".")
+    said, clock = str(args.get("wake_in_hours")).strip().lower().replace(",", "."), str(args.get("wake_at") or "").strip()
+    clock = "" if clock.lower() in _NOTHING else clock
     try:
         minutes = re.fullmatch(r"([\d.]+)\s*m(?:in(?:ute)?s?)?\.?", said)
         hours = float(minutes[1]) / 60 if minutes else float(re.sub(r"(?<=\d)\s*h(ours?|rs?)?\.?$", "", said))  # "30 minutes", "10 hours"
     except ValueError:
         hours = 0.0
+    if clock:
+        hours = hours_until(clock, datetime.now(timezone.utc), zone)
     chosen = hours > 0  # it can be left out, and some models fill every field with 0, "" or "none"
-    hours = min(hours, 24.0 * 31)
+    too_far, hours = hours > 24 * 366, min(hours, 24.0 * 366)
+    nap = max(0.25, min(72.0, hours if chosen and not (clock and hours > 72) else float(default_hours)))
     intention = cut_short(str(args.get("intention") or ""), 400)
     return {
         "summary": cut_short(str(args.get("summary") or NO_ACCOUNT), 1000),
         "mood": cut_short(str(args.get("mood") or ""), 120),
-        "intention": "" if intention.lower().strip(" .") in ("none", "null", "nothing", "n/a", "no", "-") else intention,
-        "wake_in_hours": max(0.25, min(72.0, hours if chosen else float(default_hours))),
-        "later": max(0.0, hours - 72.0),  # nobody sleeps longer than three days, but her plan can wait for its hour
+        "intention": "" if intention.lower().strip(" .") in _NOTHING else intention,
+        "wake_in_hours": nap,
+        "later": hours - nap if hours > 72 else 0.0,  # nobody sleeps longer than three days, but her plan can wait for its hour
+        "wake_at": clock,
         "chosen": chosen,
         "too_soon": chosen and hours < 0.24,
-        "unclear": not chosen and bool(re.search(r"[1-9]", said)),  # "1h 30m", "2 days" or "at 9"
+        "too_far": too_far,
+        "unclear": not chosen and bool(clock or re.search(r"[1-9]", said)),  # "1h 30m", "2 days" or "at 9"
     }
+
+
+def hours_problem(decision: dict[str, Any], args: dict[str, Any], zone: tzinfo | None) -> str:
+    """Why she is asked once more about the hours that she has named, or nothing. If she repeats them, they hold as far as they can."""
+    if decision["too_soon"]:
+        return "You wake up in 15 minutes at the earliest. If somebody counts on an earlier time, tell them now."
+    if decision["too_far"]:
+        return "A year is the most. If somebody counts on that day, tell them, or write it down in a note."
+    if decision["unclear"] and decision["wake_at"]:
+        return f"`wake_at` is a time on the clock that lies ahead, for example `18:00` or `2026-12-31 08:30`, and {decision['wake_at'][:60]!r} is none."
+    if decision["unclear"]:
+        return f"`wake_in_hours` is a number of hours, for example 1.5 or 48, and {str(args['wake_in_hours'])[:60]!r} is none. `wake_at` takes a time on the clock."
+    now = datetime.now(timezone.utc)
+    hour = (now + timedelta(hours=decision["wake_in_hours"] + decision["later"])).astimezone(zone)
+    if decision["chosen"] and not decision["wake_at"] and hour.utcoffset() != now.astimezone(zone).utcoffset():
+        return f"The clocks change before that, so you would wake up at {hour:%Y-%m-%d %H:%M}. If you have meant another time, name it as `wake_at`."
+    return ""
 
 
 _NOT_DONE_RE = re.compile(
@@ -1870,14 +1914,17 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             )
 
         if name == "sleep":
-            ctx.sleep_requested = sleep_decision(args, ctx.config.default_sleep_hours)
+            ctx.sleep_requested = sleep_decision(args, ctx.config.default_sleep_hours, ctx.config.get_timezone())
             her = ctx.store.query_one("SELECT state, (SELECT started_at FROM episodes WHERE id = ?) AS since FROM beings WHERE id = ?", (ctx.episode_id, ctx.being_id))
-            if not ctx.sleep_requested.get("chosen") and (alarm := alarm_ahead(json.loads(her["state"]), since=her["since"] or "")):
-                return f"Going to sleep now. The hour that you have chosen before still holds: {_wake_time(alarm, ctx.config.get_timezone())}."
-            if later := ctx.sleep_requested["later"]:
-                hour = (datetime.now(timezone.utc) + timedelta(hours=72 + later)).isoformat(timespec="seconds")
-                return f"Going to sleep now. Next scheduled waking in 72 hours. The hour that you have chosen holds: {_wake_time(hour, ctx.config.get_timezone())}."
-            return f"Going to sleep now. Next scheduled waking in {ctx.sleep_requested['wake_in_hours']:.2g} hours."
+            nap, later = ctx.sleep_requested["wake_in_hours"], ctx.sleep_requested["later"]
+            hour = (datetime.now(timezone.utc) + timedelta(hours=nap + later)).isoformat(timespec="seconds")
+            alarm = alarm_holds(json.loads(her["state"]), ctx.sleep_requested, hour, since=her["since"] or "")
+            said = f"Next scheduled waking in {nap:.2g} hours." if ctx.sleep_requested["chosen"] or not alarm else ""
+            if alarm:
+                said += f" The hour that you have chosen before still holds: {_wake_time(alarm, ctx.config.get_timezone())}."
+            elif later:
+                said += f" The hour that you have chosen holds: {_wake_time(hour, ctx.config.get_timezone())}."
+            return f"Going to sleep now. {said.strip()}"
 
         return f"Unknown tool '{name}'."
     except Exception as exc:

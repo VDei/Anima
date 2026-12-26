@@ -24,7 +24,7 @@ from ..providers.base import ProviderError
 from ..providers.router import ModelRouter
 from ..store import Store, utc_now
 from ..tools.documents import MAX_STATIC_IMAGE_BYTES, media_file, write_private_bytes
-from ..tools.registry import NO_ACCOUNT, ToolContext, _parse_bool, available_tools, execute_tool, not_done, only_looks, sleep_decision
+from ..tools.registry import NO_ACCOUNT, ToolContext, _parse_bool, available_tools, execute_tool, hours_problem, not_done, only_looks, sleep_decision
 from ..tools.web import contains_likely_secret, redact_all_secrets, scrub_url_credentials
 from .being import BeingRoom
 from .habits import cut_short
@@ -36,6 +36,7 @@ from .charter import (
     _inbox_images,
     _wake_time,
     alarm_ahead,
+    alarm_holds,
     plan_is_due,
     build_system_prompt,
     home_guidance,
@@ -1061,7 +1062,7 @@ def run_episode(
             """How long the letters and reminders have been without an answer. They can have waited before, for a pause or for this waking."""
             since = store.query_one(
                 "SELECT MIN(started_at) AS at FROM episodes WHERE being_id = ? AND id > "
-                "(SELECT COALESCE(MAX(id), 0) FROM episodes WHERE being_id = ? AND status = 'done')", (being_id, being_id),
+                "(SELECT COALESCE(MAX(id), 0) FROM episodes WHERE being_id = ? AND status = 'done' AND resume_state NOT LIKE '%\"letters_wait\": true%')", (being_id, being_id),
             )["at"] if not steps else resume.get("broke_since") if turned_down_before() else None
             return datetime.now(timezone.utc) - datetime.fromisoformat((since or utc_now()).replace("Z", "+00:00"))
 
@@ -1215,6 +1216,15 @@ def run_episode(
         """Something else has woken her at the hour of her plan, which ends with this waking. She has not been asked yet whether it is done."""
         return plan_due and not planned and not plan_unseen() and steps < max_steps
 
+    def drops_plan(decision: dict[str, Any]) -> str:
+        """The hour of a plan that lies ahead and would be gone with this decision. Many models name some hours and some intention each time."""
+        plan, alarm = state.get("intention", ""), alarm_ahead(state, since=began)
+        if not plan or not alarm or plan_unseen() or resume.get("drop_asked") or steps >= max_steps:
+            return ""
+        hour = (datetime.now(timezone.utc) + timedelta(hours=decision["wake_in_hours"] + decision["later"])).isoformat(timespec="seconds")
+        kept = plan.strip(" .") in decision["intention"] if decision["intention"] else alarm_holds(state, decision, hour, since=began)
+        return "" if kept else alarm
+
     def ask_for_plan() -> str:
         nonlocal nudge_step, planned
         planned, ctx.messaged_creator, nudge_step = True, False, None  # from now on this waking is for her plan, too
@@ -1278,14 +1288,17 @@ def run_episode(
         return any(one["content"].strip() == letter and voice in (None, bool(one["want_voice"])) for one in sent[resume.get("sent_before", 0):]) and not (
             len(letter) < 40 and trigger == "creator" and not ctx.messaged_creator and not resume.get("alerts") and not resume.get("plan_asked"))
 
+    def decide(arguments: dict[str, Any]) -> dict[str, Any]:
+        return sleep_decision(arguments, config.default_sleep_hours, config.get_timezone())
+
     def checkpoint_tool(
         index: int, call_id: str, name: str, arguments: dict[str, Any], *, recovering: bool = False,
     ) -> None:
         nonlocal nudge_step
         if name == "sleep" and (before := resume.get("asleep") or resume.get("asleep_before")):  # what she has said in the call that was put off still holds
-            said = sleep_decision(arguments, config.default_sleep_hours)
+            said = decide(arguments)
             if not said["chosen"] and not said["unclear"] and before.get("chosen"):
-                arguments = {**arguments, "wake_in_hours": before["wake_in_hours"] + before.get("later", 0)}
+                arguments = {**arguments, "wake_in_hours": before["wake_in_hours"] + before.get("later", 0), "wake_at": before.get("wake_at", "")}
             if not said["intention"] and (resume.get("asleep") or not said["chosen"]):
                 arguments = {**arguments, "intention": before.get("intention") or ""}
         # Only a local delivery holds the transaction across execution.
@@ -1296,27 +1309,30 @@ def run_episode(
             if attachment and recovering:
                 result = "File not sent. Verify the current file after restart before sending."
             elif name == "sleep" and resume.get("attachment_pending"):
-                resume["asleep"] = _in_doubt(sleep_decision(arguments, config.default_sleep_hours))  # holds if she says no more
+                resume["asleep"] = _in_doubt(decide(arguments))  # holds if she says no more
                 result = "Sleep deferred. Your letter was not sent: see the error above. Send it again, or call `sleep` if it no longer matters."
             elif name == "sleep" and left_undone():
-                not_yet(sleep_decision(arguments, config.default_sleep_hours))
+                not_yet(decide(arguments))
                 result = ("Sleep deferred. Another call of this reply has failed or was cut off: see above. Find out what has become of it before you "
                           "repeat it, or call `sleep` if it no longer matters.")
             elif name == "sleep" and not resume.get("hours_asked") and steps < max_steps and (
-                    (decision := sleep_decision(arguments, config.default_sleep_hours))["unclear"] or decision["too_soon"]):
-                resume.update(hours_asked=True, asleep=decision)  # once, and then the usual hours hold
-                result = ("Sleep deferred. You wake up in 15 minutes at the earliest. If somebody counts on an earlier time, tell them now. Then call `sleep` again."
-                          if decision["too_soon"] else
-                          f"Sleep deferred. `wake_in_hours` is a number of hours, for example 1.5 or 48, and {str(arguments['wake_in_hours'])[:60]!r} is none. "
-                          "Call `sleep` again.")
+                    problem := hours_problem(decide(arguments), arguments, config.get_timezone())):
+                resume.update(hours_asked=True, asleep=decide(arguments))  # once, and then the usual hours hold
+                result = f"Sleep deferred. {problem} Then call `sleep` again."
             elif name == "sleep" and unsent_text(index):
                 nudge_step = resume["offer_step"] = steps  # once: she may stay silent, but should do so on purpose
-                resume["asleep"] = sleep_decision(arguments, config.default_sleep_hours)
+                resume["asleep"] = decide(arguments)
                 result = (f"Sleep deferred. What you write without `message_creator` is not sent. {he_has_got()} "
                           "Call it if something was meant for them. Then call `sleep` again.")
-            elif name == "sleep" and plan_forgotten() and sleep_decision(arguments, config.default_sleep_hours)["intention"] != state["intention"]:
-                resume["asleep"] = sleep_decision(arguments, config.default_sleep_hours)  # what she has named for the next time still holds
+            elif name == "sleep" and plan_forgotten() and decide(arguments)["intention"] != state["intention"]:
+                resume["asleep"] = decide(arguments)  # what she has named for the next time still holds
                 result = f"Sleep deferred. {ask_for_plan()} Then call `sleep` again."
+            elif name == "sleep" and (alarm := drops_plan(decide(arguments))):
+                resume["drop_asked"] = True  # once
+                for part in ("asleep", "asleep_before"):  # if she says no more than `sleep`, she keeps it
+                    resume.pop(part, None)
+                result = (f"Sleep deferred. With this call your plan for {_wake_time(alarm, config.get_timezone())} is gone: \"{state['intention']}\". If it still matters, "
+                          "leave out the hours and put it into any new `intention` as well. Then call `sleep` again.")
             elif name == "message_creator" and not attachment and not recovering and says_it_again(
                     str(arguments.get("text") or "").strip(), voice=_parse_bool(arguments.get("voice"), default=ctx.creator_sent_voice)):
                 result = "Delivered to your creator already: they have got this very letter in this waking, so it was not sent once more."
@@ -1687,14 +1703,15 @@ def run_episode(
         wake_hours = float(sleep_info.get("wake_in_hours") or config.default_sleep_hours)
         ended = utc_now()
         next_wake = resume.get("wake_at") or (datetime.now(timezone.utc) + timedelta(hours=wake_hours)).isoformat(timespec="seconds")
-        hour = (datetime.fromisoformat(next_wake) + timedelta(hours=float(sleep_info.get("later") or 0))).isoformat(timespec="seconds")  # that she has named
+        # The hour that she has named. The timer has lost the fraction of its last second.
+        hour = (datetime.fromisoformat(next_wake) + timedelta(hours=float(sleep_info.get("later") or 0), microseconds=999_000)).isoformat(timespec="seconds")
 
         # Reload state in case tools modified identity/state
         latest = store.query_one("SELECT state FROM beings WHERE id = ?", (being_id,))
         latest_state = json.loads(latest["state"]) if latest else state
         # The hour that she has chosen herself holds if another waking came before it, for example a letter. If it has come during this one, she
         # is woken at once.
-        alarm = alarm_ahead(latest_state, since=min(began, ended))  # the clock can have been set right meanwhile
+        alarm = alarm_holds(latest_state, sleep_info, hour, since=min(began, ended))  # the clock can have been set right meanwhile
         # Her plan holds until its hour, and then ends with the first waking in which she has done anything, whatever has woken her: a model can
         # return nothing or only words. It also ends whenever she goes to sleep without a new one, unless she could not see it.
         # If no model has a word for it, she tries again for half a day.
@@ -1702,11 +1719,12 @@ def run_episode(
         first_silence = (latest_state.get("silent_since") or {}).get(plan) or ended
         gave_up = bool(unanswered) and not carried_out() and first_silence > half_a_day
         still_open = gave_up or not sleep_info and (not plan_due or idle())
-        if sleep_info.get("chosen"):
-            alarm, still_open = hour, gave_up
-        elif alarm:
+        if alarm:  # until an hour that is more than three days away she wakes up as usual
+            near = alarm < (datetime.now(timezone.utc) + timedelta(hours=72)).isoformat(timespec="seconds")
+            next_wake = min(alarm, next_wake) if sleep_info.get("chosen") or not near else alarm
             hour, still_open = alarm, True
-            next_wake = min(alarm, (datetime.now(timezone.utc) + timedelta(hours=72)).isoformat(timespec="seconds"))
+        elif sleep_info.get("chosen"):
+            alarm, still_open = hour, gave_up
         intention = sleep_info.get("intention") or ""
         kept = {}
         if not intention and (still_open or plan_unseen()):
@@ -1714,7 +1732,7 @@ def run_episode(
         latest_state["mood"] = mood
         latest_state["intention"] = intention
         latest_state["plan_until"] = {intention: kept.get(intention) or hour} if intention else {}
-        latest_state["silent_since"] = {plan: first_silence} if gave_up and intention == plan else {}
+        latest_state["silent_since"] = {plan: first_silence} if gave_up and plan_due and intention == plan else {}
         latest_state["alarm"] = alarm
         latest_state["active_episode_id"] = None
         latest_state["birth_done"] = True
@@ -1726,7 +1744,9 @@ def run_episode(
             c.execute("UPDATE life_signals SET episode_id=NULL WHERE episode_id=? AND consumed_at IS NULL", (episode_id,))
             # A request can both arrive and be withdrawn during a live
             # thought. Reconcile under the same lock as the sleep decision.
-            follow_up = _follow_up_wake(c, being_id, ended)
+            follow_up = _follow_up_wake(c, being_id, ended, backoff_after=inbox_at_start if resume.get("letters_wait") else None)
+            if resume.get("letters_wait"):  # they are tried again in ten minutes, as after a failure
+                next_wake = min(next_wake, (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(timespec="seconds"))
             # The media folder has the pictures of the letters. Every daily backup would hold another copy.
             for turn in messages:
                 turn.pop("images", None)

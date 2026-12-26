@@ -1021,6 +1021,18 @@ def test_a_resident_is_addressed_by_her_whole_name(home, telegram, monkeypatch, 
         assert ("could not be received" in letter) == (way == "a file that cannot be had" and not words.startswith("/"))  # nothing is added to a command
 
 
+def test_a_message_that_holds_only_a_name_shows_her_what_he_answers(home, telegram):
+    """Mica wrote that the dentist has moved. He answered with `@Nora`, as people do to show a message to somebody. Nora got nothing, and nobody said so."""
+    connect(home)
+    nora = create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")["id"]
+    write(home, "The dentist has moved to Friday.")
+    telegram.deliver_pending()
+    arrive(telegram, {"text": "@Nora", "message_id": 40, "reply_to_message": {"message_id": 1, "text": telegram.sent[0]}}, {"text": "@nora", "message_id": 41})
+    (who, words), = letters(home)
+    assert who == "Nora" and words.startswith("[Creator shows you this message]") and "[Mica]\\nThe dentist has moved to Friday." in words
+    assert "holds only a name, so nobody has got it" in telegram.sent[-1] and home.store.query_one("SELECT COUNT(*) AS n FROM messages WHERE recipient_id=?", (nora,))["n"] == 1
+
+
 def test_what_belongs_together_stays_together_when_a_download_fails(home, telegram, monkeypatch):
     connect(home)
     create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")

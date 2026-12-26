@@ -1045,6 +1045,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     if changed:
                         try:
                             world.config.save()
+                            world.computer.status()  # another mode ends a permission for some minutes
                         except OSError as exc:
                             vars(world.config).update(_cfg_snapshot)
                             self._send_json({"ok": False, "error": f"Failed to persist settings: {exc}"}, 500)

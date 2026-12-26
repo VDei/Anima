@@ -112,6 +112,8 @@ anima service install --mode ui
 
 On a Mac this is a LaunchAgent, on Linux a systemd service of your user. It runs the page, Telegram and the background pulse. `--mode run` leaves out the page. Add `--dry-run` to see the generated file first. `anima service status` says whether the service runs, and `anima service uninstall` removes it. If you type the command once more, it writes the file anew. It keeps the variables that you have added to the environment there (`Environment=` and `EnvironmentFile=`, on a Mac `EnvironmentVariables`), and names them.
 
+The service does not see the variables of your shell. A key that you have only exported there belongs into `.env` (see section 3) or into the settings of the page. The command names such keys.
+
 The service is for the home of the shell that installs it, see `ANIMA_HOME` in section 2. Each user can have one such service. If it runs another home already, the command says so and changes nothing. If another user of this computer has such a service, too, the page of your home needs a port of its own: before you install the service, set `ui_port` in the `config.json` of your home (`anima init` makes it) to another number, for example 8421.
 
 On a Mac the service runs only while you are logged in and the Mac is awake. For a Mac that should come back by itself, switch on automatic login (not possible with FileVault), "Prevent automatic sleeping when the display is off" and "Start up automatically after a power failure" in the System Settings.
@@ -459,7 +461,7 @@ Then restart while everyone is asleep (scheduled next_wake_at stays completely i
 
 If `anima service install` has made your service with an earlier version, type it once more in place of this restart, with the same `--mode`. It keeps the variables that you have added to its file. A service file from before names no `PATH`, and only with it the home finds `npx`, `uvx` and `ffmpeg` where your terminal finds them. If you have written the file yourself, add the `PATH` of section 6, and on Linux run `sudo systemctl daemon-reload` before the restart.
 
-An MCP server that has saved something under a relative name with an earlier build of this branch has it in the folder where the home was started (for a service the program folder). Move the file to where the server runs now: into the room if it is from a room, and else into the folder `mcp` of the home.
+An MCP server that has saved something under a relative name with an earlier build of this branch has it in the folder where the home was started (for a service the program folder). Move the file to where the server runs now: into the room if it is from a room, and else into the folder `mcp` of the home. A server whose command names a file as seen from there, like `python3 tools/server.py`, still runs there, so its files stay.
 
 On the phone the command ends the home as well only if the script has the line with `trap`. If yours is from an earlier version of this guide, replace it first and end the old home with `pkill -f "anima-home ui"`. If the phone has no `tzdata` yet, type `.venv/bin/pip install tzdata` before the tests, see section 10.
 

@@ -1809,6 +1809,13 @@ class TelegramBridge:
                     "telegram:quoted", f"Written by {self._forwarded_author({'forward_origin': origin})}\n\n{words}")
                 text = f"{text}\n\n[Creator answers this message from another chat]\n{self._dated(shown, origin)}".strip()
 
+            if address and not text and not attachments:
+                if not reply_context:
+                    self._advance_offset(uid + 1)
+                    self._send_notice(chat_id, "This message holds only a name, so nobody has got it. Please send the name and your words together, as a new message.")
+                    continue
+                text = "[Creator shows you this message]"
+
             bot = self._current_token().rpartition(":")[0]
 
             def claim_command() -> str:
