@@ -72,6 +72,14 @@ def test_what_would_never_work_is_not_saved(home, save, field, never, works, sai
     assert save(**{field: works, "ui_language": "uk"})[0] == 200 and home.config.ui_language == "uk"
 
 
+def test_a_calendar_command_of_an_earlier_build_does_not_hold_up_the_other_settings(home, save):
+    """`python3 cal.py 2>/dev/null` works, as the script ignores the last word. The page sends it with every `Save`, and his quiet hours were not saved."""
+    old = "python3 cal.py 2>/dev/null"
+    home.config.mutate(lambda c: setattr(c, "calendar_cli_cmd", old))
+    assert save(calendar_cli_cmd=old, quiet_hours_start=21)[0] == 200 and home.config.quiet_hours_start == 21
+    assert save(calendar_cli_cmd=old + " -v")[0] == 400 and home.config.calendar_cli_cmd == old
+
+
 @pytest.mark.parametrize("phone", [True, False])
 def test_a_phone_without_time_zones_is_told_which_package_brings_them(home, save, monkeypatch, capsys, phone):
     """Android has none. All meetings of iCloud and Outlook were missing, the page refused Europe/Kyiv, and no text named the package."""
@@ -102,6 +110,9 @@ def test_the_monthly_training_can_be_switched_on_together_with_its_model(home, s
 
 def test_an_emptied_field_is_really_empty_or_back_at_its_default(home, save):
     usual = home.config.provider_settings("splash")["base_url"]
+    home.config.providers["splash"] = None  # as somebody has written it into config.json
+    assert save(provider_urls={"splash": ""})[0] == save(provider_url={"provider": "splash", "base_url": "http://127.0.0.1:2/v1"})[0] == 200
+    home.config.providers["splash"] = None
     assert save(provider_urls={"splash": "http://127.0.0.1:3/v1"}, telegram_chat_id="42", user_timezone="Europe/Kyiv")[0] == 200
     assert home.config.provider_settings("splash")["base_url"] == "http://127.0.0.1:3/v1"
     assert save(provider_urls={"splash": ""}, telegram_chat_id="", user_timezone="")[0] == 200

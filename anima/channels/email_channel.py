@@ -874,7 +874,7 @@ class EmailChannel:
                 "subject": parsed["subject"],
                 "from": parsed["from_raw"],
                 "date": date,
-                "snippet": parsed["shown"][:350],
+                "snippet": cut_short(parsed["shown"], 350),
                 "attachment_names": [a["filename"] for a in parsed["attachments"]],
                 "triage": triage,
             })

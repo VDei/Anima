@@ -54,7 +54,7 @@ def _would_do_nothing(data: dict[str, Any], config: Config) -> str:
     single = data["provider_url"].get("base_url") if isinstance(data.get("provider_url"), dict) else ""
     if odd := next((text for one in (*urls, single) if (text := str(one or "").strip()) and not re.match(r"https?://", text, re.IGNORECASE)), ""):
         return f"The address of a model server begins with http:// or https://, and '{odd[:80]}' does not."
-    if isinstance(command := data.get("calendar_cli_cmd"), str) and (problem := needs_a_shell(command)):
+    if isinstance(command := data.get("calendar_cli_cmd"), str) and command.strip() != config.calendar_cli_cmd and (problem := needs_a_shell(command)):
         return problem
     monthly, model = data.get("lora_auto_monthly", config.lora_auto_monthly), data.get("lora_base_model", config.lora_base_model)
     if monthly and not str(model or "").strip() and {"lora_auto_monthly", "lora_base_model"} & set(data):
@@ -1028,7 +1028,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         pname = str(data["provider_url"].get("provider") or "").strip().lower()
                         purl = str(data["provider_url"].get("base_url") or "").strip()
                         if pname and purl:
-                            world.config.providers.setdefault(pname, {})["base_url"] = purl
+                            world.config.providers[pname] = {**(world.config.providers.get(pname) or {}), "base_url": purl}
                             urls_to_clear.append(pname)
                             changed = True
                     if isinstance(data.get("provider_urls"), dict):
@@ -1037,9 +1037,9 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                             if not pname or not isinstance(raw_url, str):
                                 continue
                             if raw_url.strip():
-                                world.config.providers.setdefault(pname, {})["base_url"] = raw_url.strip()
+                                world.config.providers[pname] = {**(world.config.providers.get(pname) or {}), "base_url": raw_url.strip()}
                             else:  # emptied: back to the usual address
-                                world.config.providers.get(pname, {}).pop("base_url", None)
+                                (world.config.providers.get(pname) or {}).pop("base_url", None)
                             urls_to_clear.append(pname)
                             changed = True
                     if changed:

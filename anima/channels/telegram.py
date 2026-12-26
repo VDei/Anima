@@ -1739,7 +1739,7 @@ class TelegramBridge:
                                 f"Extracted preview ({len(extracted_text):,} chars extracted{pages_info}; "
                                 f"{saved} saved at `{extracted_rel}` — use `room_file(action='read', path='{extracted_rel}')` "
                                 f"or `room_file(action='read', path='{rel_room_path}')` to read more):\n"
-                                f"{wrap_untrusted_document(safe_name, extracted_text[:2200] + chr(10) + '...[preview truncated]')}"
+                                f"{wrap_untrusted_document(safe_name, extracted_text[:3200] + chr(10) + '...[preview truncated]')}"
                             )
                     elif extracted.get("note"):
                         doc_lines.append(f"Note: {extracted['note']}")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import builtins
+import errno
 import http.client
 import json
 import logging
@@ -1081,6 +1082,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise
         print(f"anima {args.cmd}: the database {Config.load(args.home).db_path} is damaged ({exc}). `anima doctor` names the newest sound daily copy "
               "and says how to go back to it.", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        if args.cmd not in ("computer-bridge", "browser-bridge") or exc.errno not in (errno.EADDRINUSE, errno.EADDRNOTAVAIL, errno.EACCES):
+            raise
+        print(f"anima {args.cmd}: {args.host}, port {args.port} cannot be used: {exc.strerror}. Maybe a bridge runs already. `--port` takes another one.", file=sys.stderr)
         return 1
     except (ValueError, OverflowError) as exc:  # OverflowError: a port above 65535
         # One line is enough for an unknown resident or a model without a name. A damaged file (a kind of ValueError

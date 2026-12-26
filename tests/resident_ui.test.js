@@ -511,9 +511,10 @@ async function checkUI(page, base) {
   // While one server is still starting, the next one can be typed in and is not lost.
   await page.click('[data-section="mcp"]');
   await page.fill("#mcp-name", "slow");
+  await page.fill("#mcp-args", "-y @acme/notes");
   const slow = page.waitForRequest(base + "/api/mcp");
   await page.click("#btn-add-mcp");
-  await slow;
+  check((await slow).postDataJSON().args === "-y @acme/notes", "arguments with a blank between them become one");
   await page.fill("#mcp-name", "next");
   await page.click("#settings-form button[type=submit]");
   check(await page.isVisible("#mcp-name") && !saves.length, "second entry dropped by Save");
@@ -820,6 +821,15 @@ async function checkLivePage(page, base) {
     img.dispatchEvent(new Event("load"));
   });
   check((await place())[1] < 2, "a picture pushes the newest letter out of sight");
+  await page.evaluate(() => {
+    document.querySelector('.lang-btn[data-lang="uk"]').click();  // all letters are drawn anew, and the list is shorter until the picture is there
+    const img = document.querySelector("#chat-feed img");
+    img.style.minHeight = "400px";
+    img.closest("#chat-feed").dispatchEvent(new Event("scroll"));
+    img.dispatchEvent(new Event("load"));
+  });
+  check((await place())[1] < 2, "another language pushes the newest letter out of sight");
+  await page.evaluate(() => document.querySelector('.lang-btn[data-lang="en"]').click());
 
   // The page is open on another device over plain http, where browsers offer no clipboard to it.
   await last.locator(".md-code-head button").first().click();
@@ -1413,6 +1423,15 @@ test("a second tap does not decide what has just come under the finger", () => w
   }
   await page.waitForFunction(() => document.getElementById("approval-banner").hidden);
   assert.deepEqual(home.posts.map((url) => url.slice(15)), ["6/approve", "5/reject", "4/reject", "3/reject"]);
+
+  // So does the next button of the side bar, which has stood there all along.
+  home.posts = [];
+  const [wake, briefing] = [await page.locator("#btn-wake").boundingBox(), await page.locator("#btn-quick-briefing").boundingBox()];
+  assert.ok(briefing.y - wake.y - wake.height < 30);
+  await page.mouse.click(wake.x + 20, wake.y + wake.height - 4);
+  await page.mouse.click(briefing.x + 20, briefing.y + 4);
+  await settled(page);
+  assert.equal(home.posts.length, 2, `the second press is dropped: ${home.posts}`);
 }));
 
 // Away from home, over a slow line, the photos of the conversation took all connections of his browser. "Send" and "Revoke" waited behind them for most of a minute.

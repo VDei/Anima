@@ -734,7 +734,7 @@ def test_telegram_pdf_docx_text_documents_and_room_reading(tmp_path: Path, monke
         assert "Привіт із DOCX документа!" in rows[1]["content"]
 
         # 3. Long document saves extracted text sidecar & gives preview; room_file(read) auto-offloads >8000 chars
-        assert "inbox/big_notes.extracted.txt" in rows[2]["content"]
+        assert "inbox/big_notes.extracted.txt" in rows[2]["content"] and long_txt_bytes.decode()[:3200] in rows[2]["content"]
         assert (tmp_path / "rooms" / "primary" / "inbox" / "big_notes.extracted.txt").exists()
 
         # 4. Oversized document (>20 MB) is honestly reported instead of silently dropped

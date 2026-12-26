@@ -1017,9 +1017,11 @@ def test_a_letter_that_had_to_wait_says_when_it_was_written(home, folder, days, 
 def test_the_inbox_says_when_a_letter_was_written(home, folder, header, told):
     """`Are there open bills?` One of two years ago stood there like that of yesterday, and what came today she could not say."""
     home.config.mutate(lambda c: setattr(c, "user_timezone", "Europe/Kyiv"))
-    (folder / "1.eml").write_bytes(letter("shop@example.org", "Your bill", "Your invoice over 88.00 EUR is overdue.", Date=header))
+    (folder / "1.eml").write_bytes(letter("shop@example.org", "Your bill", "Your invoice over 88.00 EUR is overdue. " + "Please pay it. " * 40, Date=header))
     use = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config, connectors=home.connectors, monitors=home.monitors)
-    assert all(f"| From: shop@example.org | {told}" in execute_tool(use, "connectors", {"action": action}) for action in ("email_bills", "email_inbox"))
+    for action in ("email_bills", "email_inbox"):
+        said = execute_tool(use, "connectors", {"action": action})
+        assert f"| From: shop@example.org | {told}" in said and said.count("Please pay it.") < 12 and " …" in said  # and that it goes on
 
 
 def test_she_is_told_that_only_the_newest_letters_are_read(home, folder):
@@ -1124,7 +1126,8 @@ def test_a_declined_payment_is_an_alarm_and_a_declined_invitation_is_none(subjec
     ("Declined: Payment review", "olena@example.org has declined this invitation.", False), ("Re: Payment review", "declined, sorry", False),
     ("Declined: card game", "Olena has declined this invitation.\ncard game", False),
     ("Card game", "Card game\nben@example.org - organizer\nolena@example.org - declined", False), ("Declined: Rehearsal", "Maestro Lysenko has declined this invitation.", False),
-    ("Your visa application was declined", "", False), ("Markets", "Mastercard declined 2.1% on Monday.", False),
+    ("Your visa application was declined", "", False), ("Markets", "Mastercard declined 2.1% on Monday.", False), ("The morning", "PayPal declined to comment.", False),
+    ("The morning", "Shares of PayPal declined on Friday.", False), ("The morning", "PayPal’s shares declined after that.", False),
 ])
 def test_a_declined_payment_is_an_alarm_whatever_the_shop_and_the_card_are_called(subject, text, urgent):
     """With the dot of Booking.com the sentence was over, and a Visa was no card. She did not hear of it at all."""

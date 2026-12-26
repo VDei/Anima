@@ -1570,7 +1570,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     none = "No matching emails found in the latest 15 messages."
                     return connector_page(act, [none] if some else [], warnings, 0) if warnings else none
                 lines = [
-                    f"- [{x['triage']['severity']}/{x['triage']['category']}] {x['subject']} | From: {x['from']} | {x.get('date') or 'no date'} | {x['snippet'][:180]}"
+                    f"- [{x['triage']['severity']}/{x['triage']['category']}] {x['subject']} | From: {x['from']} | {x.get('date') or 'no date'} | {cut_short(x['snippet'], 180)}"
                     for x in items
                 ]
                 urgent = [x["triage"]["severity"] == "urgent" for x in items]

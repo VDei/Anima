@@ -1246,13 +1246,14 @@
 
   // The newest letter stays in view until somebody scrolls up to read.
   let followLetters = true;
+  let feedTop = 0;
   function toNewestLetter() {
     followLetters = true;
     const feed = $("chat-feed");
     if (!feed.querySelector(".chat-empty")) feed.scrollTop = feed.scrollHeight;
+    feedTop = feed.scrollTop;  // a list that was drawn anew can be shorter, and that is no scrolling up
   }
   const keepNewestLetter = () => { if (followLetters) toNewestLetter(); };
-  let feedTop = 0;
   $("chat-feed").addEventListener("scroll", () => {
     const feed = $("chat-feed");
     if (!feed.clientHeight) return;
@@ -1792,10 +1793,10 @@
   new MutationObserver(() => { if (tap && !tap.gone && !tap.on.getClientRects().length) tap.gone = Date.now(); })
     .observe(document.body, { subtree: true, childList: true, attributes: true });
   document.addEventListener("click", (ev) => {
-    slipped = ev.detail > 0 && tap && !tap.on.contains(ev.target) && Date.now() - (tap.gone || tap.at) < 1000
+    slipped = ev.detail > 0 && tap?.gone && !tap.on.contains(ev.target) && Date.now() - tap.gone < 1000
       && Math.hypot(ev.clientX - tap.x, ev.clientY - tap.y) < 40;
     const on = ev.detail && ev.target.closest("button, dialog");  // 0 with the keyboard
-    if (!slipped) tap = on && { on, x: ev.clientX, y: ev.clientY, at: Date.now() };
+    if (!slipped) tap = on && { on, x: ev.clientX, y: ev.clientY };
   }, true);
 
   function renderAll() {
@@ -3131,13 +3132,12 @@
 
   $("btn-add-mcp")?.addEventListener("click", (ev) => runButtonAction(ev, async () => {
     const transport = $("mcp-transport").value;
-    const argsList = $("mcp-args").value.split(",").map((x) => x.trim()).filter(Boolean);
     const envList = $("mcp-env-keys").value.split(",").map((x) => x.trim()).filter(Boolean);
     const res = await addEntry("mcp", "/api/mcp", {
       name: $("mcp-name").value.trim(),
       transport,
       command: $("mcp-command").value.trim(),
-      args: argsList,
+      args: $("mcp-args").value.trim(),  // the home takes it apart, also a line as in a terminal
       url: $("mcp-url").value.trim(),
       env_keys: envList,
       allow_private: $("mcp-allow-private").checked,

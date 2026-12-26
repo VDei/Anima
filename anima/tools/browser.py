@@ -72,7 +72,10 @@ _DOM_INSPECT_JS = r"""
   }
   // Between two cells of a table stands a tab, also behind an empty one. In a listing it is only an indent.
   let shown = document.body ? document.body.innerText : '';
-  for (const table of document.querySelectorAll('table')) shown = shown.replace(table.innerText, (rows) => rows.replace(/\t/g, ' | '));
+  for (const table of document.querySelectorAll('table')) {
+    const listing = [...table.querySelectorAll('td, th')].some((cell) => cell.innerText.includes('\t'));
+    if (!listing) shown = shown.replace(table.innerText, (rows) => rows.replace(/\t/g, ' | '));
+  }
   const bodyText = shown.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
   return {
     url: location.href,

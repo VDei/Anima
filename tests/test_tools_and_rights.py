@@ -306,7 +306,12 @@ PLAN = """<table class="plan"><tr>
 
 @pytest.mark.parametrize("page, text", [
     ("<table><tr><th>Kind</th><th>Price</th></tr><tr><td>Adults</td><td>2</td><td>15.00</td></tr></table>", "Kind Price\n\nAdults 2 15.00"),
-    (PLAN, "Medicine | Morning | Noon | Evening\n\nAspirin | 1\n\nRamipril | | | 1\n\nPotassium | 1 after the meal | | 1"),
+    (PLAN, "Medicine | Morning | Noon | Evening\n\nAspirin | 1\n\nRamipril | | | 1\n\nPotassium | 1 / after the meal | | 1"),
+    ("<table><tr><td>Rent<br>Water</td><td><p>12 000</p>\n<p>&nbsp;</p><p><b>300</b></p></td><td></td><td>x</td></tr></table>", "Rent / Water | 12 000 / 300 | | x"),
+    ("<table><tr><td></td><td><pre>cd /srv\ngit pull</pre></td></tr></table>", "|\ncd /srv\ngit pull"),  # the lines of a listing stay as they are
+    ("<table><tr><th>Medicine</th><th>Strength</th><th>Morning</th><th>Noon</th></tr><tr><td rowspan='3'>Ramipril</td><td>5 mg</td><td colspan=2 rowspan=2>1</td></tr>"
+     "<tr><td>10 mg</td></tr><tr><td>20 mg</td><td></td><td>2</td></tr><tr><td>Aspirin</td><td></td><td></td><td>1</td></tr></table>",
+     "Medicine | Strength | Morning | Noon\n\nRamipril | 5 mg | 1\n\n| 10 mg\n\n| 20 mg | | 2\n\nAspirin | | | 1"),
     ("<table><tr><td>Menu</td><td></td><td><table><tr><td>a</td><td></td><td>c</td></tr></table></td></tr></table>", "Menu\n\na | | c"),  # one around another is a layout
     ("<table><tr><td colspan='3'>Total</td><td>5</td></tr><tr><td></td><td>x</td><td>y</td><td>z</td></tr></table>", "Total | | | 5\n\n| x | y | z"),
     ("<dl><dt>Monday</dt><dd>9</dd><dt>Tuesday</dt><dd>10</dd></dl>", "Monday 9 Tuesday 10"),
@@ -445,7 +450,8 @@ def looked_at():
     def look(elements, text=""):
         page = r"""
         const { elements, text } = JSON.parse(require("fs").readFileSync(0, "utf8"));
-        const made = elements.map(({ tag = "a", top = 0, label = "", href, ...attributes }) => ({ tagName: tag, innerText: label, href, attributes,
+        const made = elements.map(({ tag = "a", top = 0, label = "", href, code = [], ...attributes }) => ({ tagName: tag, innerText: label, href, attributes,
+          querySelectorAll: () => code.map((innerText) => ({ innerText })),
           getAttribute: (name) => attributes[name] ?? null, setAttribute: (name, value) => { attributes[name] = value; }, removeAttribute: (name) => { delete attributes[name]; },
           getBoundingClientRect: () => ({ width: 50, height: 10, top, bottom: top + 10 }) }));
         const window = { innerHeight: 800, getComputedStyle: () => ({ visibility: "visible", display: "block", opacity: "1" }) }, location = { href: "https://example.org/" };
@@ -466,6 +472,8 @@ def test_an_empty_cell_of_a_table_in_the_browser_keeps_its_place(looked_at):
     plan, listing = "Medicine\tMorning\tNoon\tEvening\nAspirin\t1\t\t\nRamipril\t\t\t1", "all:\n\tgcc -o x x.c"
     seen = looked_at([{"tag": "table", "label": plan}], text=f"My plan\n\n{plan}\n\n\n{listing}")
     assert seen["text"] == "My plan\n\nMedicine | Morning | Noon | Evening\nAspirin | 1 | | \nRamipril | | | 1\n\nall:\n gcc -o x x.c"
+    numbered = "1\n2\n\tbackup() {\n\trm -rf old\n}"  # the numbers of the lines and the code stand in two cells
+    assert "|" not in looked_at([{"tag": "table", "label": numbered, "code": ["1\n2", "backup() {\n\trm -rf old\n}"]}], text=numbered)["text"]
 
 
 def test_a_link_that_asks_for_a_new_window_opens_in_this_one(looked_at):
@@ -900,6 +908,9 @@ def test_a_file_in_his_own_folder_is_found_as_in_the_terminal(home, tmp_path, mo
     ("cat work.ics | grep -v Private", "|"), ("cat work.ics >> /tmp/a.ics", ">>"), ("cat work.ics && cat home.ics", "&&"), ("python3 cal.py | head", "|"),
     ("cat work.ics; cat home.ics", ";"), ("python3 cal.py 2>/dev/null", "2>"), ("find /srv/cal -name '*.ics' -exec cat {} \\;", ""),
     ("python3 cal.py --between '|' --title \"a | b\"", ""), ("curl -s https://cloud.example.org/work?export&accept=ics", ""),
+    ("cat $HOME/work.ics", "$HOME"), ("cat \"${HOME}/work.ics\"", "${HOME}"), ("cat ~/calendars/*.ics", "~/calendars/*.ics"), ("cat *.ics", "*.ics"), ("cat `ls /srv/cal`", "`ls /srv/cal`"),
+    ("cat $(pwd)/work.ics", "$(pwd)"), ("LANG=C cat work.ics", "LANG=C"), ("env LANG=C cat work.ics", ""), ("curl -s 'https://example.org/a?key=$1*'", ""),
+    ("gcalcli --calendar 'Work*' --calendar=Home* agenda", ""), ("sh -c 'cat $HOME/*.ics | grep -v Private'", ""), ("python3 cal.py --price \\$5", ""),
 ])
 def test_a_line_that_only_a_shell_understands_is_not_asked_for(home, line, sign):
     """He approved a calendar command with `| grep -v Private`, as it works in his terminal. It "ended with the exit code 1", and the one from before was gone."""
@@ -910,7 +921,8 @@ def test_a_line_that_only_a_shell_understands_is_not_asked_for(home, line, sign)
     if f" {sign} " in line:  # for a server the words are clear
         said += [use("mcp", action="propose", name="cal", command=line), use("mcp", action="propose", name="cal", command="sh", args=line.split())]
     for one in said:
-        assert (f"starts commands without a shell, and only a shell understands '{sign}'. A script can hold such a line." in one) == bool(sign)
+        what = "Begin the line with `env`." if "=" in sign else "Write the whole path, or put the line into a script." if set(sign) & set("$*`") else "A script can hold such a line."
+        assert (f"starts commands without a shell, and only a shell understands '{sign}'. {what}" in one) == bool(sign)
     assert len(home.approvals.list(status="pending")) == (0 if sign else 1)
 
 
@@ -950,6 +962,8 @@ def test_he_is_told_that_a_command_can_start_changed_files(home):
 @pytest.mark.parametrize("command, told", [
     ("npx -y server-filesystem {user}", True), ("npx -y server-filesystem ~", True), ("server --root={home}/", True), ("npx -y server-filesystem .", True),
     ("docker run -i --mount type=bind,src={user},dst=/data mcp/filesystem /data", True), ("docker run -v /:/host x", True), ("server {program}/anima", True),
+    ("zsh -lc 'npx -y server-filesystem {user}'", True), ("sh -c 'cd ~ && npx server-files .'", True), ("docker run -v{user}:/data x", True),
+    ("server '{{\"root\": \"{user}\"}}'", True), ("sh -c 'npx server-filesystem {user}/Photos'", False),
     ("npx -y server-filesystem {user}/Photos {home}/backups", False), ("uvx mcp-server-fetch --user anima", False),
 ])
 def test_he_is_told_that_a_folder_holds_the_home(home, tmp_path, monkeypatch, capsys, command, told):
@@ -1314,7 +1328,8 @@ CLAUSE = "The landlord hands over the flat with all keys and without damage, as 
 @pytest.mark.parametrize("name, content, text", [
     ("a.docx", word_row("Medicine", "Morning", "Noon", "Evening") + word_row("Aspirin", "1", "", "") + word_row("Ramipril", "", "", "1"),
      "Medicine | Morning | Noon | Evening\nAspirin | 1\nRamipril |  |  | 1"),
-    ("a.docx", word_row("Potassium", "1\nafter the meal", "", "1") + word_row("", "", "") + word_row("Total", "5", wide=3), "Potassium | 1 after the meal |  | 1\nTotal |  |  | 5"),
+    ("a.docx", word_row("Potassium", "1\nafter the meal", "", "1") + word_row("", "", "") + word_row("Total", "5", wide=3), "Potassium | 1 / after the meal |  | 1\nTotal |  |  | 5"),
+    ("a.docx", word_row("What", "UAH") + word_row("Rent</w:t><w:br/><w:br/><w:t>Heating\nWater", "12 000\n1 500\n300"), "What | UAH\nRent / Heating / Water | 12 000 / 1 500 / 300"),
     ("a.docx", word_row(f"1. {CLAUSE}\n2. {CLAUSE}", f"1. {CLAUSE}\n2. {CLAUSE}"), f"1. {CLAUSE}\n2. {CLAUSE} | 1. {CLAUSE}\n2. {CLAUSE}"),
     ("a.docx", word_row("Please note:\nWe are closed on Friday."), "Please note:\nWe are closed on Friday."),
     ("a.docx", word_row("Menu", "").replace("</w:tc></w:tr>", word_row("a", "", "c") + "</w:tc></w:tr>") + word_row("x", "", "y"), "Menu\na |  | c\nx |  | y"),
@@ -1322,7 +1337,7 @@ CLAUSE = "The landlord hands over the flat with all keys and without damage, as 
      "Ramipril |  |  | 1\nRamipril |  |  | 1"),
     ("a.odt", odt_row('<table:table-cell table:number-columns-repeated="16384"/>', "x", '<table:table-cell table:number-columns-repeated="-1"/>', "y"), " | " * 20 + "x |  | y"),
     ("a.html", "<p>My plan</p><table><tr><td>Ramipril</td>\n<td></td>\n<td></td>\n<td>1</td></tr></table>", "My plan\nRamipril | | | 1"),
-], ids=["a plan", "a wide cell", "two languages", "a frame", "a table in a cell", "ODT", "a sheet", "a page"])
+], ids=["a plan", "a wide cell", "lines in a cell", "two languages", "a frame", "a table in a cell", "ODT", "a sheet", "a page"])
 def test_an_empty_cell_of_a_table_in_a_file_keeps_its_place(tmp_path, name, content, text):
     """In his plan for medicines Ramipril has a 1 under Evening. Each cell was a line of its own and the empty ones were missing, so it read as for the morning."""
     raw = content.encode() if name == "a.html" else docx(f"<w:document><w:body>{content}</w:body></w:document>") if name == "a.docx" else document(name, content)
@@ -1520,7 +1535,7 @@ def link_to(address):
 
 @pytest.mark.parametrize("reader", ["pypdf", "fitz"])
 def test_the_addresses_behind_the_words_of_a_pdf_are_read(tmp_path, no_helpers, monkeypatch, read_by_pypdf, reader):
-    """`Pay online`, said the bill, and she could not tell him where. A menu with hundreds of long addresses must not push out the next page."""
+    """`Pay online`, said the bill, and she could not tell him where. They stand behind all pages: of a long bill she had got the addresses, and no total."""
     text, menu = "Your bill, see https://a.example/terms. Pay online", [f"https://a.example/{n}/{'x' * 300}" for n in range(700)]
     pages = [(text, ["https://pay.example/4711", "https://pay.example/4711", "https://a.example/terms", "javascript:void(0)", None]), ("Menu", menu), ("", ["mailto:office@a.example"])]
     if reader == "pypdf":
@@ -1530,10 +1545,11 @@ def test_the_addresses_behind_the_words_of_a_pdf_are_read(tmp_path, no_helpers, 
                  for said, addresses in pages]
         monkeypatch.setitem(sys.modules, "fitz", types.SimpleNamespace(open=lambda path: type("Opened", (list,), {"close": lambda self: None})(found)))
         read = read_file(tmp_path, "a.pdf", b"%PDF-1.7")
-    first, second, third = read["text"].split("\n\n")
-    assert read["extractor"] == reader and first == f"--- Page 1 ---\n{text}\n[Link on the page] https://pay.example/4711"
-    assert menu[0] in second and len(second) < 6000 and second.endswith("[This page has more links, which are not listed.]")
-    assert "may be a scan" in third and third.endswith("[Link on the page] office@a.example")
+    *said, beside = read["text"].split("\n\n")
+    assert read["extractor"] == reader and said == [f"--- Page 1 ---\n{text}", "--- Page 2 ---\nMenu", "--- Page 3 ---\n[This page has no text of its own. It may be a scan.]"]
+    lines = beside.splitlines()
+    assert lines[:2] == ["[Link on page 1] https://pay.example/4711", f"[Link on page 2] {menu[0]}"] and len(beside) < 6000
+    assert lines[-2:] == ["[Page 2 has more links, which are not listed.]", "[Link on page 3] office@a.example"]
 
 
 def test_she_hears_how_much_of_a_long_document_is_missing(home, read_by_pypdf):

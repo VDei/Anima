@@ -531,6 +531,16 @@ def test_so_is_a_port_that_no_bridge_can_have(tmp_path, capsys, command):
     assert capsys.readouterr().err == f"anima {command}: bind(): port must be 0-65535.\n"
 
 
+@pytest.mark.parametrize("command", ["computer-bridge", "browser-bridge"])
+def test_so_is_a_port_that_another_bridge_has(tmp_path, capsys, command):
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", 0))
+        other.listen(1)
+        assert cli.main(["--home", str(tmp_path), command, "--port", str(port := other.getsockname()[1]), "--token", "x"]) == 1
+    said = capsys.readouterr().err
+    assert said.startswith(f"anima {command}: 127.0.0.1, port {port} cannot be used: ") and "`--port` takes another one" in said and len(said.splitlines()) == 1
+
+
 @pytest.mark.parametrize("command", [["status"], ["run"], ["ui", "--no-browser", "--port", "0"]])
 @pytest.mark.parametrize("at, damage", [(0, "file is not a database"), (100, "database disk image is malformed")])
 def test_a_home_that_cannot_be_opened_names_the_way_back(tmp_path, monkeypatch, capsys, command, at, damage):

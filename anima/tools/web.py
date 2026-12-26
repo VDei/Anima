@@ -23,6 +23,8 @@ import zlib
 from html.parser import HTMLParser
 from typing import Any, Callable
 
+from ..core.habits import cut_short
+
 USER_AGENT = "Anima/1.0 (+autonomous-being; local-reader)"
 BROWSER_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36"
 MAX_PAGE_BYTES = 1_500_000
@@ -86,7 +88,8 @@ _TABLE_RE = re.compile(r"(</?table(?=[\s/>]))", re.IGNORECASE)
 _ROW_RE = re.compile(r"(?=<tr[\s/>])", re.IGNORECASE)
 _CELL_RE = re.compile(r"(?=<t[dh][\s/>])", re.IGNORECASE)
 _WIDE_CELL_RE = re.compile(r"<t[dh]\s(?:[^<>]*\s)?colspan\s*=\s*[\"']?([2-9])\b", re.IGNORECASE)
-_BREAK_RE = re.compile(r"</?(?:br|p|div|li|h[1-6])\b[^<>]*>|(<[^<>]*>)|(?:\s|&nbsp;)+", re.IGNORECASE)
+_TALL_CELL_RE = re.compile(r"<t[dh]\s(?:[^<>]*\s)?rowspan\s*=\s*[\"']?(\d{1,3})\b", re.IGNORECASE)
+_BREAK_RE = re.compile(r"</?(?:br|p|div|li|h[1-6])\b[^<>]*>", re.IGNORECASE)
 _SELF_DESCRIPTION_RE = re.compile(rb"<!--.*?(?:-->|\Z)|<script\b.*?(?:</script|\Z)|<(?:meta\b|\?xml\s)([^>]*)", re.IGNORECASE | re.DOTALL)
 _NAMED_CHARSET_RE = re.compile(rb"\b(?:charset|encoding)\s*=[\s\"']*([\w.:-]+)", re.IGNORECASE)
 _OTHER_META_RE = re.compile(rb"\b(?:name|property|itemprop)\s*=", re.IGNORECASE)
@@ -189,20 +192,46 @@ def _with_addresses(markup: str) -> str:
     return "".join(out)
 
 
+def _on_one_line(cell: str) -> str:
+    """The lines of a cell with a stroke between them. Otherwise 12 000 above 1 500 would be read as one number."""
+    out, before = [], False
+    for part in _BREAK_RE.split(cell):
+        words = bool(unescape(strip_tags(part)).strip())
+        out.append((" / " if words and before else " ") + " ".join(part.replace("&nbsp;", " ").split()))
+        before = before or words
+    return "".join(out)
+
+
+def _in_columns(cells: list[str], reach: dict[int, int]) -> list[str]:
+    """The cells of a row in their columns. One across three columns counts as three, of which two are empty, and one that reaches down into the
+    next rows is empty there. `reach` holds for how many rows it still does.
+    """
+    out: list[str] = []
+    above = {column: rows for column, rows in reach.items() if rows}
+    reach.clear()
+    for cell in cells:
+        while len(out) in above:
+            out.append("")
+        wide, tall = (int((pattern.match(cell) or " 1")[1]) for pattern in (_WIDE_CELL_RE, _TALL_CELL_RE))
+        reach.update({column: tall - 1 for column in range(len(out), len(out) + wide) if tall > 1 and column < 20})
+        out += [cell, *[""] * (wide - 1)]
+    reach.update({column: rows - 1 for column, rows in above.items()})
+    return out
+
+
 def with_bars(markup: str) -> str:
     """The markup with a bar between the cells of each table that has an empty one. Without it, what stands behind that one moves into its column."""
     parts = _TABLE_RE.split(markup) if len(markup) < 2_000_000 else [markup]  # a letter can be ten times as long, and nobody reads that
     for n in range(1, len(parts) - 2, 2):
         if (parts[n] + parts[n + 2]).lower() == "<table</table":  # one around another is only a layout
-            rows, gaps = [], 0
+            rows, gaps, reach = [], 0, {}
             for head, *cells in map(_CELL_RE.split, _ROW_RE.split(parts[n + 1])):
-                # One across three columns counts as three, of which two are empty.
-                cells = [part for cell in cells for part in (cell, *[""] * (int((_WIDE_CELL_RE.match(cell) or " 1")[1]) - 1))]
+                cells = _in_columns(cells, reach)
                 said = [" ".join(unescape(strip_tags(cell)).split()) for cell in cells]
                 last = max((at for at, text in enumerate(said, 1) if text), default=0)
                 gaps += last and said.count("")
                 # A row becomes one line, except for a cell that holds a whole text.
-                cells = [cell if len(text) > 200 else _BREAK_RE.sub(lambda tag: tag[1] or " ", cell) for cell, text in zip(cells, said)]
+                cells = [cell if len(text) > 200 or "<pre" in cell.lower() else _on_one_line(cell) for cell, text in zip(cells, said)]
                 rows.append(" ".join([head, " | ".join(cells[:last]), *cells[last:]]))
             if gaps:
                 parts[n + 1] = "\n".join(rows)
@@ -886,7 +915,7 @@ def _search_searxng(query: str, base_url: str, limit: int = 7) -> list[dict[str,
         except (TypeError, ValueError):
             score = 0.0
         noisy = 1 if _is_noisy_host(link, query) else 0
-        ranked.append((noisy, -score, idx, {"title": title, "url": link, "snippet": snippet[:400]}))
+        ranked.append((noisy, -score, idx, {"title": title, "url": link, "snippet": cut_short(snippet, 400)}))
     ranked.sort(key=lambda row: (row[0], row[1], row[2]))
     return [row[3] for row in ranked[:limit]]
 
@@ -969,7 +998,7 @@ def _search_duckduckgo(query: str, limit: int = 5) -> list[dict[str, str]]:
         if idx < len(snippets):
             snippet = re.sub(r"<[^>]+>", "", unescape(snippets[idx])).strip()
         if title and _is_valid_http_url(link):
-            results.append({"title": title, "url": link, "snippet": snippet[:350]})
+            results.append({"title": title, "url": link, "snippet": cut_short(snippet, 350)})
     return results
 
 
@@ -1010,7 +1039,7 @@ def _search_bing(query: str, limit: int = 5) -> list[dict[str, str]]:
         sn = re.search(r"<p[^>]*>(.*?)</p>", block, re.DOTALL)
         snippet = re.sub(r"<[^>]+>", "", unescape(sn.group(1))).strip() if sn else ""
         if title and _is_valid_http_url(link):
-            results.append({"title": title, "url": link, "snippet": snippet[:350]})
+            results.append({"title": title, "url": link, "snippet": cut_short(snippet, 350)})
         if len(results) >= limit:
             break
     return results

@@ -69,10 +69,12 @@ _BILL_KW_RE = re.compile(
     re.IGNORECASE,
 )
 # An invitation can be declined as well, and calendars write "Declined: " before its title. So one of these has to stand in the same sentence.
-_BRANDS = r"(?:visa|maestro)(?=[\s*•.x-]*\d|\s+ending)|master-?card|amex|american\s+express|paypal"  # an embassy declines a visa, and a maestro an invitation
+# An embassy declines a visa, and a maestro an invitation. And with the shares of PayPal everybody pays as before.
+_BRANDS = (r"(?<!shares of )(?<!shares in )(?<!stock of )(?:(?:visa|maestro)(?=[\s*•.x-]*\d|\s+ending)|master-?card|amex|american\s+express|paypal)"
+           r"(?!(?:['’]s)? (?:shares|stock)\b)")
 _PAYING = rf"(?:payment|card|charge|transaction|purchase|debit|transfer|auto-?pay|{_BRANDS})s?\b"
 _PAYING_UK = rf"(?:платіж|платеж|картк|оплат|транзакц|операці|переказ|списан|{_BRANDS})"
-_DECLINED = r"declined(?! (?:by )?[\d.,]+ ?%)"  # so do shares, but by 3%
+_DECLINED = r"declined(?! to\b| (?:by )?[\d.,]+ ?%)"  # so do shares, but by 3%, and a speaker declines to comment
 _WITHIN = r"(?:[^.!?\n]|\.(?=\S))"  # the same sentence: the dots of Booking.com and 12.99 do not end it
 # Nor do those of `Example Inc. was` and `no. 1234`. And a program may have wrapped it, but where a line begins with an address, a list goes on.
 _GOES_ON = r"(?:[^.!?\n]|\.(?=\S|[^\S\n]{1,2}(?-i:[a-zа-яґєії\d]))|\n(?=(?-i:[a-zа-яґєії]))(?!\S{0,64}@)){0,100}"
@@ -138,12 +140,19 @@ def _shell_words(line: str) -> list[str]:
 
 def needs_a_shell(command: str | list[str]) -> str:
     """Why a command cannot do here what it does in a terminal, or nothing. In a line, `a; b` and `2>/dev/null` count as well, but nothing in quotes
-    or behind a backslash, as in `find -exec cat {} \\;`, and no address with `&` in it.
+    or behind a backslash, as in `find -exec cat {} \\;`, and no address with `&` in it. The arguments of a server can hold a `$`: it may know what to do with it.
     """
-    if isinstance(command, str):
-        command = re.findall(r"(?<!\S)(?:\d?[<>]+|[|&]+)|;(?!\S)", re.sub(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*\"""", "x", command))
-    sign = next((word for word in command if re.fullmatch(r"\d?[<>]+|[|&]+|;", word)), "")
-    return f"The home starts commands without a shell, and only a shell understands '{sign}'. A script can hold such a line." if sign else ""
+    first, what = next(iter(command.split() if isinstance(command, str) else command), ""), "A script can hold such a line."
+    if re.match(r"\w+=", first):
+        sign, what = f"{first} ", "Begin the line with `env`."
+    elif isinstance(command, str):
+        bare = re.sub(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*\"""", "x", command)
+        sign = next(iter(re.findall(r"(?<!\S)(?:\d?[<>]+|[|&]+)|;(?!\S)", bare)), "")
+        if not sign and (path := re.search(r"`[^`]*`|\$(?:\w+|\{[^}]*\}|\([^)]*\))", re.sub(r"\\.|'[^']*'", "x", command)) or re.search(r"(?<!\S)(?=[^\s:]*\*)[^\s:]*(?:/|\.ics\b)[^\s:]*", bare)):
+            sign, what = path[0], "Write the whole path, or put the line into a script."
+    else:
+        sign = next((word for word in command if re.fullmatch(r"\d?[<>]+|[|&]+|;", word)), "") or first * first.startswith("$")
+    return f"The home starts commands without a shell, and only a shell understands '{sign.strip()}'. {what}" if sign else ""
 
 
 def command_here(config: Config, words: list[str], path: str | None = None) -> tuple[list[str], str | None]:
@@ -217,7 +226,11 @@ def holds_the_home(config: Config, cmd: list[str]) -> bool:
     def folder(path: Any) -> str:  # a relative one as seen from where a service runs
         return os.path.join(os.path.realpath(os.path.join(program.parent, path)), "").casefold()
 
-    paths = {os.path.expanduser(part) for word in cmd for part in (word, *re.split("[=,:]", word))}
+    words = list(cmd)
+    for word in words:  # it grows, as a word can be a whole line, as in `sh -c "npx server ~"`
+        if (inner := _shell_words(word)) != [word]:
+            words += inner
+    paths = {os.path.expanduser(re.sub(r"^-\w(?=[~/])", "", part)) for word in words for part in (word, *re.split(r"[][{}=,:]", word))}
     named = tuple(folder(path) for path in paths if "/" in path or path in (".", ".."))
     return any(folder(own).startswith(named) for own in (config.home, program))
 
@@ -967,16 +980,28 @@ def _expand_components(
     return events
 
 
-def _meetings(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """What takes the time of the creator: no whole days, and nothing that is free, cancelled or declined by him.
+def _busy(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What takes the time of the creator: no whole days, and nothing that is free, cancelled or declined by him."""
+    return [e for e in events if not (e.get("all_day") or e.get("transparent") or str(e.get("status") or "").upper() == "CANCELLED")]
 
-    A meeting that stands in two calendars, for example because a program copies it from one to the other, counts once. It is taken from the one
-    that says most of it, as the link to join and the guests may stand there alone.
+
+def program_hours(events: list[dict[str, Any]]) -> set[tuple[str, str]]:
+    """Where more than six entries of a calendar begin within an hour, it is a program, as of a conference."""
+    begin = Counter((e.get("_source_id") or "", e["start"][:13]) for e in _busy(events))
+    return {hour for hour, number in begin.items() if number > 6}
+
+
+def _meetings(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What takes the time of the creator, each of it once.
+
+    A meeting can stand in two calendars, for example because a program copies it from one to the other. It is taken from the one that says most of
+    it, as the link to join and the guests may stand there alone. But what he has picked from a program is his own.
     """
-    busy = [e for e in events if not (e.get("all_day") or e.get("transparent") or str(e.get("status") or "").upper() == "CANCELLED")]
-    best: dict[tuple[str, str, str], tuple[int, Any]] = {}
+    busy, program = _busy(events), program_hours(events)
+    best: dict[tuple[str, str, str], tuple[tuple[bool, int], Any]] = {}
     for e in busy:
-        key, said = (e["title"], e["start"], e["end"]), sum(len(str(e.get(field) or "")) for field in ("location", "description", "attendees"))
+        key, own = (e["title"], e["start"], e["end"]), (e.get("_source_id") or "", e["start"][:13]) not in program
+        said = own, sum(len(str(e.get(field) or "")) for field in ("location", "description", "attendees"))
         if key not in best or said > best[key][0]:
             best[key] = said, e.get("_source_id")
     return [e for e in busy if best[e["title"], e["start"], e["end"]][1] == e.get("_source_id")]

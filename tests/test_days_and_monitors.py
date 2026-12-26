@@ -313,6 +313,19 @@ def test_of_two_copies_of_a_meeting_the_one_with_the_link_is_told(home, order):
         assert link in said and "Attendees: Olena" in said
 
 
+@pytest.mark.parametrize("number", [7, 12])  # seven are a program also without the one that he has picked
+@pytest.mark.parametrize("order", [1, -1], ids=["his own first", "the program first"])
+def test_what_he_has_picked_from_a_program_is_his_own(home, order, number):
+    """The gym publishes all its classes, with a hall and a text. He had entered `Yoga` himself, and was reminded of ten others that day."""
+    soon = datetime.now(timezone.utc) + timedelta(minutes=20)
+    classes = [event(str(n), soon, SUMMARY=f"Class {n}", LOCATION="Hall 2", DESCRIPTION="Bring a towel") for n in range(number)]
+    calendars = [calendar(home, event("mine", soon, SUMMARY=f"Class {number - 1}"), name="own.ics"), calendar(home, *classes, name="gym.ics")]
+    home.config.calendar_ics_paths = list(map(str, calendars[::order]))
+    home.monitors.run_monitor(home.monitors.add_monitor(kind="calendar", name="Calendar"))
+    reminders = [json.loads(row["detail"]) for row in home.store.query("SELECT detail FROM life_signals WHERE category='meeting_prep'")]
+    assert [one["title"] for one in reminders if not one.get("program")] == [f"Class {number - 1}"] and len(reminders) == min(11, number)
+
+
 @pytest.mark.parametrize("missing, problem", [("email_maildir_path", "No mailbox is set up yet."), ("email_triage_enabled", "switched off in the settings"), ("", "")])
 def test_a_mail_monitor_that_sees_no_mail_says_so(home, missing, problem):
     folder = home.config.home / "mail"

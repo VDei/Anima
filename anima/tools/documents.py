@@ -584,15 +584,15 @@ def _extract_pdf_stdlib(raw: bytes, *, max_chars: int) -> tuple[str, int | None,
     return text, page_count, partial
 
 
-def _links(addresses: Iterable[Any], text: str) -> list[str]:
-    """The addresses behind the words of a page, each once, unless it stands there anyway. They must not push out the words of the next pages."""
+def _links(addresses: Iterable[Any], text: str, page: int) -> list[str]:
+    """The addresses behind the words of a page, each once, unless it stands there anyway. They come after all pages, or they would push out the words."""
     known = dict.fromkeys(one.removeprefix("mailto:") for one in addresses if isinstance(one, str) and _ADDRESS_RE.match(one))
-    lines = [f"[Link on the page] {one}" for one in itertools.islice(known, 500) if one not in text]
+    lines = [f"[Link on page {page}] {one}" for one in itertools.islice(known, 500) if one not in text]
     kept = [line for line, size in zip(lines, itertools.accumulate(map(len, lines))) if size <= 5000]
-    return kept + ["[This page has more links, which are not listed.]"] * (len(kept) < len(lines) or len(known) > 500)
+    return kept + [f"[Page {page} has more links, which are not listed.]"] * (len(kept) < len(lines) or len(known) > 500)
 
 
-def _written_in(page: Any, text: str) -> list[str]:
+def _written_in(page: Any) -> tuple[list[str], list[Any]]:
     """What somebody has filled into the fields of a page, typed onto it or remarked beside it, and where its links lead. pypdf keeps that apart from the text."""
     found: dict[int, tuple[Any, str]] = {}  # one field can stand on the page several times, as three boxes to choose from do
     links: list[Any] = []
@@ -614,12 +614,12 @@ def _written_in(page: Any, text: str) -> list[str]:
                 said = ", ".join(map(str, said)) if isinstance(said, list) else said
                 if isinstance(said, str) and said.strip() and said != "/Off":  # and not the certificate of a digital signature
                     found[id(note)] = note, f"[{name}] {said}"
-    return [line for _, line in found.values()] + _links(links, text)
+    return [line for _, line in found.values()], links
 
 
-def _with(written: list[str], text: str) -> str:
+def _with(written: list[str], text: str, links: list[str]) -> str:
     """The text of a page and what is written beside it, which must not pass for all of the page if that is a picture."""
-    return "\n".join((text or "[This page has no text of its own. It may be a scan.]", *written)) if written else text
+    return "\n".join((text or "[This page has no text of its own. It may be a scan.]", *written)) if written or links else text
 
 
 def _extract_pdf(path: Path, *, max_chars: int) -> dict[str, Any]:
@@ -630,17 +630,20 @@ def _extract_pdf(path: Path, *, max_chars: int) -> dict[str, Any]:
             reader = mod.PdfReader(str(path))
             pages_n = len(reader.pages)
             chunks: list[str] = []
+            beside: list[str] = []
             acc = 0
             for idx, page in enumerate(reader.pages):
                 txt = (page.extract_text() or "").strip()
-                txt = _with(_written_in(page, txt), txt)
+                written, links = _written_in(page)
+                beside += (links := _links(links, txt, idx + 1))
+                txt = _with(written, txt, links)
                 if txt:
                     part = f"--- Page {idx + 1} ---\n{txt}"
                     chunks.append(part)
                     acc += len(part)
                     if acc >= max_chars + 1000:
                         break
-            full = _normalize_whitespace("\n\n".join(chunks))
+            full = _normalize_whitespace("\n\n".join([*chunks, "\n".join(beside)]))
             if full:
                 truncated = len(full) > max_chars or idx + 1 < pages_n
                 return {
@@ -673,7 +676,7 @@ def _extract_pdf(path: Path, *, max_chars: int) -> dict[str, Any]:
         doc = fitz.open(str(path))
         try:
             pages_n = len(doc)
-            chunks = []
+            chunks, beside = [], []
             acc = 0
             for idx, page in enumerate(doc):
                 txt, remarks, links = (page.get_text("text") or "").strip(), [], []
@@ -681,14 +684,15 @@ def _extract_pdf(path: Path, *, max_chars: int) -> dict[str, Any]:
                     remarks = [note.info["content"] for note in page.annots() if note.type[1] != "FreeText"]
                 with contextlib.suppress(Exception):
                     links = [link.get("uri") for link in page.get_links()]
-                txt = _with([f"[Written on the page] {said}" for said in remarks if said.strip()] + _links(links, txt), txt)
+                beside += (links := _links(links, txt, idx + 1))
+                txt = _with([f"[Written on the page] {said}" for said in remarks if said.strip()], txt, links)
                 if txt:
                     part = f"--- Page {idx + 1} ---\n{txt}"
                     chunks.append(part)
                     acc += len(part)
                     if acc >= max_chars + 1000:
                         break
-            full = _normalize_whitespace("\n\n".join(chunks))
+            full = _normalize_whitespace("\n\n".join([*chunks, "\n".join(beside)]))
             if full:
                 truncated = len(full) > max_chars or idx + 1 < pages_n
                 return {
@@ -877,7 +881,8 @@ def _read_paragraphs(data: bytes, kind: str, targets: dict[str, str], counted: s
             if len(starts) > 1:
                 cells = ["\n".join(filter(None, lines[start:end])) for start, end in zip(starts, [*starts[1:], len(lines)])]
                 # One line, unless a cell holds a whole text, as in a contract in two languages.
-                lines[starts[0]:] = [" | ".join(cell if len(cell) > 200 else " ".join(cell.split()) for cell in cells).rstrip(" |")]
+                lines[starts[0]:] = [" | ".join(
+                    cell if len(cell) > 200 else " / ".join(filter(None, (" ".join(line.split()) for line in cell.split("\n")))) for cell in cells).rstrip(" |")]
 
     def refuse(*_: Any) -> None:
         raise ValueError("these documents define no entities")  # a short one can stand for gigabytes

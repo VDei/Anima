@@ -1952,7 +1952,10 @@ SPOILED = (Reply(stop_reason="MALFORMED_FUNCTION_CALL"), MAIN)
 
 @pytest.mark.parametrize("before", [[SPOILED], [(Reply(), MAIN)], [(Reply(stop_reason="MAX_TOKENS"), MAIN)], [(Reply(text="Time to call the bank!"), MAIN)],
                                     [tool("list_notes"), SPOILED], [tool("list_notes"), (Reply(), MAIN)], [tool("list_notes"), (Reply(text="He must call the bank."), MAIN)],
-                                    [(Reply(text="It is time to call the bank!", tool_calls=tool("sleep", summary="Reminded.")[0].tool_calls), MAIN)]])
+                                    [tool("remember", content="He goes to the bank."), (Reply(), MAIN)],
+                                    [(Reply(text="It is time to call the bank!", tool_calls=tool("sleep", summary="Reminded.")[0].tool_calls), MAIN)],
+                                    [(Reply(text="Call the bank!", tool_calls=tool("sleep", summary="Reminded.", wake_in_hours="1 day")[0].tool_calls), MAIN),
+                                     tool("sleep", summary="Reminded.", wake_in_hours=24)]])
 def test_one_spoiled_reply_does_not_cost_him_the_reminder(home, before):  # noqa: F811
     """Her alarm rang, the model returned nothing, and the waking ended as a quiet one. Her plan was gone with it."""
     goes_to_sleep(home, "Remind me in three hours to call the bank.", summary="I will.", wake_in_hours=3, intention="Remind him of the bank.")
@@ -2076,8 +2079,8 @@ def test_her_plan_waits_while_the_model_returns_nothing(home):  # noqa: F811
     assert f"Intention you left yourself: {plan}" in conversation(home)[0]["text"] and letters_to_creator(home)[-1] == "Here is my answer"
 
 
-@pytest.mark.parametrize("first", [tool("list_notes"), (Reply(text="At nine."), MAIN), (Reply(text="At nine.", tool_calls=tool("sleep", summary="I have told him.")[0].tool_calls), MAIN)],
-                         ids=["a look-up", "plain text", "text beside sleep"])
+@pytest.mark.parametrize("first", [tool("list_notes"), (Reply(text="At nine."), MAIN), (Reply(text="At nine.", tool_calls=tool("sleep", summary="I have told him.")[0].tool_calls), MAIN),
+                                   tool("message_being", to_being="Nobody", text="At nine.")], ids=["a look-up", "plain text", "text beside sleep", "a call that has failed"])
 @pytest.mark.parametrize("by", ["letter", "plan"])
 @pytest.mark.parametrize("comes_back", [True, False])
 def test_nothing_after_her_first_step_is_no_answer_either(home, by, first, comes_back):  # noqa: F811
@@ -2107,6 +2110,120 @@ def test_nothing_after_her_first_step_is_no_answer_either(home, by, first, comes
     last = home.store.query_one(episode)
     assert last["status"] == "done" and letters_to_creator(home) == ["Fine."] + ["At nine."] * comes_back
     assert last["summary"] == "Done." if comes_back else "returned nothing" in last["summary"] and home.get_being()["state"]["intention"] == plan * (by == "plan")
+
+
+@pytest.mark.parametrize("by", ["plan", "letter"])
+def test_what_she_has_done_for_her_plan_is_not_done_again(home, by):  # noqa: F811
+    """`Will you ask Nora for her recipe at three?` She did, and then the model returned nothing. Nora got the same letter every four hours, also at night."""
+    goes_to_sleep(home, "Will you ask Nora at three?", summary="I will.", intention="Ask Nora for the recipe.")
+    done = []
+
+    def model(*args, messages, **kwargs):
+        if done:
+            return Reply(), MAIN
+        if by == "letter" and "The hour of your plan has come" not in str(messages[-1]):
+            return tool("message_creator", text="Fine.") if len(messages) == 1 else (Reply(text="I rest."), MAIN)
+        done.append(1)
+        return tool("remember", content="I have asked Nora.")
+
+    rings(home, step=False)
+    home.router.complete_with_failover.side_effect = model
+    home.handle_creator_input("Good morning!", wake_async=False) if by == "letter" else home.step_once()
+    for _ in range(2 * (by == "letter")):  # he may still wait for a word
+        ten_minutes_later(home)
+    assert done == [1] and home.get_being()["state"]["intention"] == "" and home.get_being()["next_wake_at"] > in_hours(3.9)
+
+
+def test_what_she_has_done_for_his_letter_is_not_her_plan(home):  # noqa: F811
+    """She had noted the hour of his train, and then the model returned nothing. That was no reminder of the documents."""
+    _, plan = goes_to_sleep(home, "Remind me of the documents.", summary="I will.", intention="Remind him of the documents.")
+    replies = iter([(Reply(tool_calls=[call[0].tool_calls[0] for call in (tool("message_creator", text="At nine."), tool("remember", content="His train leaves at nine."))]), MAIN),
+                    (Reply(text="I rest."), MAIN)])
+    rings(home, step=False)
+    home.router.complete_with_failover.side_effect = lambda *a, **k: next(replies, (Reply(), MAIN))
+    home.handle_creator_input("When does my train leave?", wake_async=False)
+    for _ in range(2):
+        ten_minutes_later(home)
+    assert home.store.query_one("SELECT status FROM episodes ORDER BY id DESC LIMIT 1")["status"] == "done" and home.get_being()["state"]["intention"] == plan
+
+
+def test_an_answer_beside_sleep_is_not_lost_because_the_hour_of_a_plan_has_come(home):  # noqa: F811
+    """`Your train leaves at nine.` stood beside `sleep`. The home asked only about the documents, and he never got the time of his train."""
+    goes_to_sleep(home, "Remind me of the documents.", summary="I will.", intention="Remind him of the documents.")
+
+    def model(*args, messages, **kwargs):
+        last = str(messages[-1].get("text") or messages[-1].get("content"))
+        if len(messages) == 1:
+            return Reply(text="Your train leaves at nine.", tool_calls=tool("sleep", summary="I have told him.")[0].tool_calls), MAIN
+        return tool("message_creator", text="At nine.") if "is not sent" in last else tool("message_creator", text="The documents!") if "The hour of your plan" in last \
+            else tool("sleep", summary="Done.")
+
+    rings(home, step=False)
+    home.router.complete_with_failover.side_effect = model
+    home.handle_creator_input("When does my train leave?", wake_async=False)
+    assert letters_to_creator(home)[1:] == ["At nine.", "The documents!"] and home.get_being()["state"]["intention"] == ""
+
+
+@pytest.mark.parametrize("next_plan, asked", [("Ask him how the coffee was.", 1), ("Remind him of the documents.", 0)], ids=["another plan", "the same one, later"])
+def test_a_promise_is_not_lost_because_she_names_her_next_plan(home, next_plan, asked):  # noqa: F811
+    goes_to_sleep(home, "Remind me of the documents.", summary="I will.", intention="Remind him of the documents.")
+    seen = []
+
+    def model(*args, messages, **kwargs):
+        seen.append(str(messages[-1]))
+        if "The hour of your plan has come" in seen[-1]:
+            return tool("message_creator", text="The documents!")
+        return tool("message_creator", text="Good morning!") if len(messages) == 1 else tool("sleep", summary="Done.", **{"intention": next_plan} if len(messages) == 3 else {})
+
+    rings(home, step=False)
+    home.router.complete_with_failover.side_effect = model
+    home.handle_creator_input("Good morning! Coffee?", wake_async=False)
+    assert letters_to_creator(home)[1:] == ["Good morning!", *["The documents!"] * asked] and home.get_being()["state"]["intention"] == next_plan
+
+
+@pytest.mark.parametrize("what", ["his letters", "her plan"])
+def test_what_does_not_fit_into_the_backup_waits_for_the_main_model(home, what):  # noqa: F811
+    """The cloud was overloaded for half an hour. The backup on Ollama got one of his three letters and told him that she cannot read the others. And at the
+    hour of a reminder it was woken without her plan, so that he was reminded four hours later."""
+    goes_to_sleep(home, "Remind me of the bank.", summary="I will.", **{"intention": "Remind him of the bank."} if what == "her plan" else {})
+    rings(home, step=False)
+    del home.router.complete_with_failover
+    away = [True]
+
+    def complete(spec, *, messages, **kwargs):
+        said = json.dumps(messages)
+        if spec == MAIN and away[0]:
+            raise ProviderError("overloaded", status=503)
+        if spec != MAIN and (said.count("word ") > 1500 or "Remind him of the bank" in said):
+            raise ProviderError("the input length exceeds the context length", status=400)
+        return Reply(text="OK") if is_check(messages) else answer(messages=messages)[0]
+
+    home.router.complete = complete
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET fallback_model='ollama:small'")
+    if what == "his letters":
+        home.set_paused(True)
+        for _ in range(3):
+            home.handle_creator_input("word " * 700)
+        home.set_paused(False)
+    before = letters_to_creator(home)
+    ten_minutes_later(home)
+    assert letters_to_creator(home) == before
+    away[0] = False
+    home.router.clear_cooldown()
+    ten_minutes_later(home)
+    prompt = json.loads(home.store.query_one("SELECT messages FROM episodes ORDER BY id DESC LIMIT 1")["messages"])[0]["text"]
+    assert letters_to_creator(home) == [*before, "Here is my answer"] and "Not shown" not in prompt and (what == "her plan" or prompt.count("word ") >= 2090)
+
+
+def test_an_hour_without_a_plan_ends_with_the_first_empty_reply(home):  # noqa: F811
+    """She had chosen only the hour, looked at her notes, and had nothing to say. The home asked her nine times more."""
+    goes_to_sleep(home, "Good night", summary="Quiet.", wake_in_hours=3)
+    replies = iter([tool("list_notes")])
+    rings(home, step=False)
+    home.router.complete_with_failover.side_effect = lambda *a, **k: next(replies, (Reply(), MAIN))
+    home.step_once()
+    assert home.router.complete_with_failover.call_count <= 3 and home.store.query_one("SELECT summary FROM episodes ORDER BY id DESC LIMIT 1")["summary"] == "Quiet waking."
 
 
 @pytest.mark.parametrize("before", ["A hard question", "an alert"])

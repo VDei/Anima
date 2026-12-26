@@ -1633,6 +1633,12 @@ for line in sys.stdin:
 '''
 
 
+@pytest.mark.parametrize("typed, args", [("-y @acme/notes", ["-y", "@acme/notes"]), ("-y, @acme/notes, /My Notes", ["-y", "@acme/notes", "/My Notes"]), ("", [])])
+def test_arguments_can_be_typed_on_the_page_as_in_a_terminal(ask: Any, typed: str, args: list[str]) -> None:
+    """The line from the page of a server, without commas, became a single argument, and the server ended at once."""
+    assert ask("/api/mcp", {"name": "notes", "command": "npx", "args": typed, "sync": False})[1]["server"]["args"] == args
+
+
 @pytest.mark.parametrize("tool", ["search", "private", "nobody is there"])
 def test_a_key_that_the_home_does_not_have_is_named(world: World, ask: Any, tmp_path: Path, tool: str) -> None:
     """The page said "Added: notion", and each call then "API token is invalid". He looked for the mistake in his key, which the home had never sent."""

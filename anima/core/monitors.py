@@ -43,12 +43,12 @@ from ..tools.connectors import (
     STALE_REVISION,
     TEXT_ONLY_COMMAND,
     _is_public_url,
-    _meetings,
     _revision_key,
     beginning,
     calendar_address,
     detect_calendar_conflicts,
     meeting_title,
+    program_hours,
     upcoming_meeting_prep,
     wrap_untrusted_external,
 )
@@ -1840,12 +1840,6 @@ class MonitorEngine:
                 self.store.kv_set(key, changes)
         self._dismiss_pending(stale)
 
-    @staticmethod
-    def _program_hours(events: list[dict[str, Any]]) -> set[tuple[str, str]]:
-        """Where more than six entries of a calendar begin within an hour, it is a program, as of a conference."""
-        begin = Counter((ev.get("_source_id") or "", ev["start"][:13]) for ev in _meetings(events))
-        return {hour for hour, number in begin.items() if number > 6}
-
     def _next_conflicts(self, being_id: str, conflicts: list[dict[str, Any]], program: set[tuple[str, str]]) -> list[dict[str, Any]]:
         """Of very many overlaps, tell ten new ones at a time, as many as one waking shows.
 
@@ -1882,7 +1876,7 @@ class MonitorEngine:
         new += [dict(crowd[key], _crowd=len(crowd)) for key in others[:max(0, 10 - today)]]
         return [conflict for key, conflict in {**alone, **crowd}.items() if key in known] + new[:10]
 
-    def _next_meetings(self, being_id: str, upcoming: list[dict[str, Any]], program_hours: set[tuple[str, str]]) -> list[dict[str, Any]]:
+    def _next_meetings(self, being_id: str, upcoming: list[dict[str, Any]], crowded: set[tuple[str, str]]) -> list[dict[str, Any]]:
         """Ten at a time, as many as one waking shows, first those that do not begin together with many others.
 
         Ten of a program in a day are enough, and they come after the others.
@@ -1890,7 +1884,7 @@ class MonitorEngine:
         minute = Counter((*ev["_sources"], ev["start"]) for ev in upcoming)
         own, program = [], []
         for ev in sorted(upcoming, key=lambda ev: minute[(*ev["_sources"], ev["start"])]) if len(upcoming) > 10 else upcoming:
-            (program if ("".join(ev["_sources"]), ev["start"][:13]) in program_hours else own).append(ev)
+            (program if ("".join(ev["_sources"]), ev["start"][:13]) in crowded else own).append(ev)
         if not program:
             return own[:10]
         told = set()
@@ -1987,7 +1981,7 @@ class MonitorEngine:
             if not still_current():
                 return [], {}
             conflicts = detect_calendar_conflicts(events, now_utc=now_dt)
-            program = self._program_hours(events)  # the whole hour counts, and not what is left of it now
+            program = program_hours(events)  # the whole hour counts, and not what is left of it now
             next_conflicts = self._next_conflicts(being_id, conflicts, program)
             put_off = 0
             if quiet_until := self.world.habits.quiet_until(being_id, now_local=now_dt.astimezone(self.world.config.get_timezone())):
