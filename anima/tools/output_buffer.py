@@ -10,21 +10,87 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from ..memory.recall import _UNCUT, Question, cut_out, foreign_words
 from ..store import Store, utc_now
+from .connectors import wrap_untrusted_external
+from .documents import UNTRUSTED_DOC_BANNER, wrap_untrusted_document
 from .web import redact_all_secrets, wrap_untrusted_web
 
 OFFLOAD_THRESHOLD = 4000
 PREVIEW_HEAD = 1400
 PREVIEW_TAIL = 300
-OFFLOAD_TOOLS = {"read_page", "run_shell", "web_search", "feeds", "browser"}
+OFFLOAD_TOOLS = {"read_page", "run_shell", "web_search", "feeds", "browser", "mcp"}
 WEB_UNTRUSTED_TOOLS = frozenset({"read_page", "web_search", "feeds"})
+MARKED = "instr(content, '<untrusted_') > 0 AS marked"  # words of others stand in it between marks of their own, as in a letter that she has kept
+
+
+def _framed(row: dict[str, Any], label: str, text: str, secret: str, *, kind: str = "") -> str:
+    """A part of a long answer, marked as foreign if the whole answer was."""
+    tool = str(row["tool_name"])
+    if tool in WEB_UNTRUSTED_TOOLS:
+        return wrap_untrusted_web(tool + kind, text, source_url=label, secret=secret)
+    if tool in ("mcp", "browser"):
+        return wrap_untrusted_external(f"{tool}:{label}", text)
+    if tool == "room_file" and UNTRUSTED_DOC_BANNER in str(row["start"]):  # a document of somebody else, not her own notes
+        return wrap_untrusted_document(label, text)
+    if row["marked"]:
+        return wrap_untrusted_external(f"{tool}:{label}", text)
+    return text
 
 
 def _safe_fts_query(raw: str) -> str:
     tokens = re.findall(r"[\w]{2,}", raw, flags=re.UNICODE)
     if not tokens:
         return ""
-    return " OR ".join(f'"{t}"' for t in tokens[:8])
+    question = Question(raw)
+    # Also `Заставу` if she asks for `застава`. With fewer letters it would be the beginning of too many other words.
+    starts = [(not word.startswith(start), start) for word in question.words[:8] if word[0] < _UNCUT for start in question.beginnings(word) if len(start) > 3]
+    return " OR ".join([*(f'"{t}"' for t in tokens[:8]), *(f'"{start}"*' for _, start in sorted(starts)[:60])])
+
+
+_AROUND_WORDS = "\"'`*.,;:!?()[]{}<>\u00ab\u00bb\u201c\u201d\u201e\u2018\u2019\u201a\u2026"  # she writes "deposit", (deposit) or deposit?
+
+
+def _places(content: str, query: str, limit: int) -> list[tuple[str, int, int]]:
+    """The places of an answer that hold words of a query, also in another form, those with most of them first, each with its beginning and end.
+
+    One line can be the whole answer, as in minified JSON, so a long one is shown only around the match.
+    """
+    asked = query.lower().strip(_AROUND_WORDS) or query.lower()
+    bare = [word.strip(_AROUND_WORDS) or word for word in asked.split()]
+    terms = [part for word in bare for part in (word, *re.split(r"[/|+=&\u2013\u2014]", word)) if len(part) >= 2] or [" ".join(bare)]
+    # As she has written them they count, too, so that `.env` comes before `environment`.
+    terms = list(dict.fromkeys(terms + [word for word in query.lower().split() if len(word) >= 2]))[:12]
+    pattern, question = re.compile("|".join(map(re.escape, terms)), re.IGNORECASE), Question(query)
+    found, lines, starts, start = [], [], [], 0
+    for n, raw in enumerate(content.splitlines(keepends=True)):
+        line, end = raw.rstrip("\r\n"), 0
+        for first, last, *_ in sorted([match.span() for match in pattern.finditer(line)] + question.forms_in(line)):
+            if last > end:
+                at = max(0, first - 250) if len(line) > 600 else 0
+                end = at + 600
+                part = line[at:end].lower()
+                words = {word for _, _, word in question.forms_in(line[at:end])}
+                found.append((max(sum(t in part for t in terms), len(words)) + (asked in part), n, at, start + at))
+        lines.append(line)
+        starts.append(start)
+        start += len(raw)
+    places = []
+    for _, n, at, offset in sorted(found, key=lambda place: -place[0])[:limit]:
+        rows = []
+        for i in range(max(0, n - 1), min(len(lines), n + 2)):
+            line = lines[i]
+            if i != n and re.fullmatch(r"</?untrusted_[a-z_]+[^<>]*>", line):
+                continue  # what stands between such marks gets some of its own
+            if i != n:
+                rows.append(f"L{i + 1}: {line[:300]}{'…' * (len(line) > 300)}")
+            elif len(line) <= 600:
+                rows.append(f"L{i + 1}: {line}")
+            else:
+                rows.append(f"L{i + 1}, offset {offset}: {'…' * (at > 0)}{line[at:at + 600]}{'…' * (at + 600 < len(line))}")
+        last = min(len(lines), n + 2) - 1
+        places.append(("\n".join(rows), starts[max(0, n - 1)], starts[last] + len(lines[last])))
+    return places
 
 
 class OutputBuffer:
@@ -48,18 +114,28 @@ class OutputBuffer:
             return content
 
         now = utc_now()
-        clean_label = str(label or tool_name).strip()[:200]
+        # The label, often an address, stands inside the mark of the answer and must not close it.
+        clean_label = re.sub(r"<(?=[\s/]*untrusted_)", "&lt;", str(label or tool_name).strip()[:200])
+        ep_id = None if not episode_id or int(episode_id) <= 0 else int(episode_id)
         with self.store.tx() as c:
-            cur = c.execute(
+            # Her own notes and files are read again and again.
+            same = c.execute(
+                "SELECT id FROM tool_outputs WHERE being_id = ? AND tool_name = ? AND label = ? AND char_count = ? AND content = ? "
+                "ORDER BY id DESC LIMIT 1", (being_id, tool_name, clean_label, len(content), content),
+            ).fetchone() if force else None
+            if same:  # she has it in her hands again, so it stays for another two weeks
+                c.execute("UPDATE tool_outputs SET created_at = ?, episode_id = ? WHERE id = ?", (now, ep_id, same["id"]))
+            out_id = same["id"] if same else int(c.execute(
                 "INSERT INTO tool_outputs(being_id, episode_id, tool_name, label, content, char_count, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (being_id, episode_id, tool_name, clean_label, content, len(content), now),
-            )
-            out_id = int(cur.lastrowid)
+                (being_id, ep_id, tool_name, clean_label, content, len(content), now),
+            ).lastrowid)
 
         lines = content.count("\n") + 1
         head = content[:PREVIEW_HEAD].rstrip()
         tail = content[-PREVIEW_TAIL:].lstrip() if len(content) > PREVIEW_HEAD + PREVIEW_TAIL else ""
+        if force and "<untrusted_" in content:
+            head, tail = cut_out(content, 0, PREVIEW_HEAD), tail and cut_out(content, len(content) - PREVIEW_TAIL, len(content))
         parts = [
             head,
             f"\n... [{len(content):,} chars / {lines} lines offloaded to SQLite FTS5 as output #{out_id} ({clean_label})] ...",
@@ -79,48 +155,8 @@ class OutputBuffer:
             (being_id, max(1, min(30, int(limit or 10)))),
         )
 
-    def web_retention_stats(self, *, ttl_days: int = 14, now_dt: datetime | None = None) -> dict[str, Any]:
-        days = int(ttl_days)
-        now = now_dt or datetime.now(timezone.utc)
-        totals = self.store.query_one(
-            "SELECT COUNT(*) AS cnt, COALESCE(SUM(char_count), 0) AS bytes "
-            "FROM tool_outputs WHERE tool_name IN ('web_search', 'read_page')"
-        ) or {"cnt": 0, "bytes": 0}
-        if days <= 0:
-            return {
-                "ttl_days": days,
-                "total_web_rows": int(totals["cnt"]),
-                "total_web_bytes": int(totals["bytes"]),
-                "expired_eligible_rows": 0,
-                "expired_protected_rows": 0,
-                "oldest_protected_created_at": "",
-            }
-        cutoff = (now - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        elig = self.store.query_one(
-            "SELECT COUNT(*) AS cnt FROM tool_outputs o "
-            "LEFT JOIN episodes e ON e.id = o.episode_id "
-            "WHERE o.tool_name IN ('web_search', 'read_page') AND o.created_at < ? "
-            "AND (o.episode_id IS NULL OR (e.status = 'done' AND e.consolidated = 1))",
-            (cutoff,),
-        ) or {"cnt": 0}
-        prot = self.store.query_one(
-            "SELECT COUNT(*) AS cnt, MIN(o.created_at) AS oldest FROM tool_outputs o "
-            "LEFT JOIN episodes e ON e.id = o.episode_id "
-            "WHERE o.tool_name IN ('web_search', 'read_page') AND o.created_at < ? "
-            "AND o.episode_id IS NOT NULL AND (e.id IS NULL OR e.status != 'done' OR e.consolidated != 1)",
-            (cutoff,),
-        ) or {"cnt": 0, "oldest": ""}
-        return {
-            "ttl_days": days,
-            "total_web_rows": int(totals["cnt"]),
-            "total_web_bytes": int(totals["bytes"]),
-            "expired_eligible_rows": int(elig["cnt"]),
-            "expired_protected_rows": int(prot["cnt"]),
-            "oldest_protected_created_at": str(prot["oldest"] or ""),
-        }
-
     def prune_web_outputs(self, *, ttl_days: int = 14, now_dt: datetime | None = None) -> dict[str, int]:
-        """Delete aged offloaded web_search/read_page rows whose episodes are done & consolidated.
+        """Delete aged offloaded web_search/read_page/browser rows whose episodes are done & consolidated, and copies of her own notes and files.
 
         Protects running, failed, unconsolidated, and orphaned-episode outputs.
         Relies on `tool_outputs_ad` AFTER DELETE trigger to keep `tool_outputs_fts` synchronized.
@@ -142,7 +178,7 @@ class OutputBuffer:
             stats = c.execute(
                 "SELECT COUNT(*) AS cnt, COALESCE(SUM(o.char_count), 0) AS bytes "
                 "FROM tool_outputs o LEFT JOIN episodes e ON e.id = o.episode_id "
-                "WHERE o.tool_name IN ('web_search', 'read_page') AND o.created_at < ? "
+                "WHERE o.tool_name IN ('web_search', 'read_page', 'browser', 'read_note', 'list_notes', 'room_file') AND o.created_at < ? "
                 "AND (o.episode_id IS NULL OR (e.status = 'done' AND e.consolidated = 1))",
                 (cutoff,),
             ).fetchone()
@@ -152,7 +188,7 @@ class OutputBuffer:
                 c.execute(
                     "DELETE FROM tool_outputs WHERE id IN ("
                     "  SELECT o.id FROM tool_outputs o LEFT JOIN episodes e ON e.id = o.episode_id "
-                    "  WHERE o.tool_name IN ('web_search', 'read_page') AND o.created_at < ? "
+                    "  WHERE o.tool_name IN ('web_search', 'read_page', 'browser', 'read_note', 'list_notes', 'room_file') AND o.created_at < ? "
                     "  AND (o.episode_id IS NULL OR (e.status = 'done' AND e.consolidated = 1))"
                     ")",
                     (cutoff,),
@@ -170,7 +206,7 @@ class OutputBuffer:
 
     def read_slice(self, being_id: str, output_id: int, *, offset: int = 0, limit: int = 3000, secret: str = "") -> str:
         row = self.store.query_one(
-            "SELECT id, tool_name, label, content, char_count FROM tool_outputs WHERE id = ? AND being_id = ?",
+            f"SELECT id, tool_name, label, content, substr(content, 1, 1000) AS start, char_count, {MARKED} FROM tool_outputs WHERE id = ? AND being_id = ?",
             (int(output_id), being_id),
         )
         if not row:
@@ -184,9 +220,8 @@ class OutputBuffer:
         header = f"[Output #{row['id']} · {row['tool_name']} · {safe_label} · chars {start}..{end} of {row['char_count']}]\n"
         if not chunk:
             return header + "(end of output)"
-        if row["tool_name"] in WEB_UNTRUSTED_TOOLS:
-            return header + wrap_untrusted_web(str(row["tool_name"]), chunk, source_url=safe_label, secret=secret)
-        return header + chunk
+        framed = _framed(dict(row, marked=0), safe_label, chunk, secret)
+        return header + (cut_out(text, start, end) if row["marked"] and framed == chunk and foreign_words(text, start, end) else framed)
 
     def search(self, being_id: str, query: str, *, output_id: int | None = None, limit: int = 5, secret: str = "") -> str:
         q = str(query or "").strip()
@@ -195,58 +230,49 @@ class OutputBuffer:
 
         if output_id is not None:
             row = self.store.query_one(
-                "SELECT id, tool_name, label, content FROM tool_outputs WHERE id = ? AND being_id = ?",
+                f"SELECT id, tool_name, label, content, substr(content, 1, 1000) AS start, {MARKED} FROM tool_outputs WHERE id = ? AND being_id = ?",
                 (int(output_id), being_id),
             )
             if not row:
                 return f"Output #{output_id} not found."
-            content = str(row["content"])
-            terms = [t.lower() for t in re.findall(r"\S+", q) if len(t) >= 2] or [q.lower()]
-            lines = content.splitlines()
-            hits: list[str] = []
-            for idx, line in enumerate(lines):
-                low = line.lower()
-                if any(t in low for t in terms):
-                    lo = max(0, idx - 1)
-                    hi = min(len(lines), idx + 2)
-                    snippet = "\n".join(f"L{j + 1}: {lines[j]}" for j in range(lo, hi))
-                    hits.append(snippet)
-                    if len(hits) >= max(1, min(12, int(limit or 5))):
-                        break
+            text = str(row["content"])
+            hits = _places(text, q, max(1, min(12, int(limit or 5))))
             if not hits:
-                return f"No matches for '{q}' in output #{output_id}."
+                cut = " Only its beginning is kept here, so it may stand in the rest." if "...[truncated" in text[-300:] else ""
+                return f"No matches for '{q}' in output #{output_id}.{cut}"
             safe_label = redact_all_secrets(str(row["label"]), secret)
-            joined = "\n---\n".join(hits)
-            if row["tool_name"] in WEB_UNTRUSTED_TOOLS:
-                return (
-                    f"Matches in output #{output_id} ({safe_label}):\n\n"
-                    + wrap_untrusted_web(str(row["tool_name"]), joined, source_url=safe_label, secret=secret)
-                )
-            return f"Matches in output #{output_id} ({safe_label}):\n\n" + joined
+            joined = "\n---\n".join(hit for hit, _, _ in hits)
+            framed = _framed(dict(row, marked=0), safe_label, joined, secret)
+            if row["marked"] and framed == joined:  # the marks stand around what others have written, and not around her own words beside it
+                framed = "\n---\n".join(_framed(dict(row, marked=foreign_words(text, start, end)), safe_label, hit, secret) for hit, start, end in hits)
+            return f"Matches in output #{output_id} ({safe_label}):\n\n{framed}"
 
         fts_q = _safe_fts_query(q)
         if not fts_q:
             return f"No searchable terms in query '{q}'."
+        # The best are chosen first. To cut a piece out of every answer that has one of the words takes much longer than to find them.
         rows = self.store.query(
-            "SELECT o.id, o.tool_name, o.label, o.char_count, "
+            f"SELECT o.id, o.tool_name, o.label, o.char_count, substr(o.content, 1, 1000) AS start, {MARKED.replace('content', 'o.content')}, "
             "       snippet(tool_outputs_fts, 1, '>>', '<<', '...', 24) AS snip "
             "FROM tool_outputs_fts f "
             "JOIN tool_outputs o ON o.id = f.rowid "
-            "WHERE tool_outputs_fts MATCH ? AND o.being_id = ? "
-            "ORDER BY bm25(tool_outputs_fts) LIMIT ?",
-            (fts_q, being_id, max(1, min(10, int(limit or 5)))),
+            "WHERE tool_outputs_fts MATCH ? AND f.rowid IN ("
+            "    SELECT o.id FROM tool_outputs_fts f JOIN tool_outputs o ON o.id = f.rowid "
+            "    WHERE tool_outputs_fts MATCH ? AND o.being_id = ? ORDER BY bm25(tool_outputs_fts) LIMIT ?) "
+            "ORDER BY bm25(tool_outputs_fts)",
+            (fts_q, fts_q, being_id, max(1, min(10, int(limit or 5)))),
         )
         if not rows:
             return f"No offloaded tool outputs matched '{q}'."
         out_lines = [f"Matches for '{q}' across offloaded outputs:"]
         for r in rows:
             safe_label = redact_all_secrets(str(r["label"]), secret)
-            safe_snip = redact_all_secrets(str(r["snip"]), secret)
-            if r["tool_name"] in WEB_UNTRUSTED_TOOLS:
-                out_lines.append(
-                    f"- #{r['id']} [{r['tool_name']} · {safe_label} ({r['char_count']} chars)]:\n"
-                    + wrap_untrusted_web(f"{r['tool_name']}_fts", safe_snip, source_url=safe_label, secret=secret)
-                )
-            else:
-                out_lines.append(f"- #{r['id']} [{r['tool_name']} · {safe_label} ({r['char_count']} chars)]: {safe_snip}")
+            snip = str(r["snip"])
+            if len(snip) > 600:  # a single word can be very long, for example encoded data
+                at = max(0, snip.find(">>") - 250)
+                snip = snip[at:at + 600]
+            safe_snip = redact_all_secrets(snip, secret)
+            shown = _framed(r, safe_label, safe_snip, secret, kind="_fts")
+            out_lines.append(f"- #{r['id']} [{r['tool_name']} · {safe_label} ({r['char_count']} chars)]:"
+                             + (" " if shown == safe_snip else "\n") + shown)
         return "\n".join(out_lines)

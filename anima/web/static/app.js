@@ -10,26 +10,114 @@
       residents: "Residents",
       actions: "Actions",
       wake_now: "Wake Now",
-      dream_now: "Consolidate Sleep (Dream)",
+      dream_now: "Consolidate Sleep",
       export_lora: "Export LoRA Dataset",
       train_lora: "Train LoRA Adapter",
-      attach_image: "📎 Image",
+      nav_integrations_mcp: "Integrations & MCP",
+      attach_image: "+ Image",
+      image_limit: "Attach up to four images per letter.",
+      letter_first: "Send or clear your letter first.",
+      letter_below: "A new letter is below.",
+      new_letter: "New letter",
+      older_letters: "Show older letters",
+      image_size: "An image can have up to 8 MB, and all images of a letter together up to 11 MB.",
+      name_taken: "“#” exists already. Choose another name, or remove the old entry first.",
+      email_password_missing: "Password missing: set ANIMA_EMAIL_PASSWORD in .env",
+      email_problem_folder: "The mail folder cannot be opened: check its path",
+      email_problem_server: "The mail server cannot be reached: check the IMAP host and the network",
+      email_problem_login: "The mail server refuses the address or the password. Gmail needs an app password",
+      email_problem_inbox: "The mail server does not show the inbox",
+      email_problem_letters: "A letter in the mailbox cannot be read",
+      email_problem_other: "The last look into the mailbox has failed. The log of Anima says why",
+      not_added: "One entry is filled in but not added. Add it or clear its fields.",
+      slash_commands: "/ Commands",
+      chatgpt_title: "ChatGPT or Codex Subscription",
+      splash_url: "Splash Base URL",
+      splash_key: "Splash Key",
+      unsloth_url: "Unsloth Base URL",
+      unsloth_key: "Unsloth Key",
+      email_address: "Being Email Address",
+      email_senders: "Allowed Creator Senders (comma-separated)",
+      email_imap: "IMAP Host",
+      email_smtp: "SMTP Host",
+      email_maildir: "Local Maildir Path (optional offline inbox)",
+      github_token: "GitHub Personal Access Token (optional)",
+      github_hint: "For notifications GitHub wants a classic token (ghp_…) with the scope notifications.",
+      typesafe_key: "TypeSafe Jev Key (Animals API)",
+      mcp_name: "Server Name",
+      mcp_transport: "Transport",
+      mcp_stdio: "stdio (local command / npx / python3)",
+      mcp_command: "Command",
+      mcp_args: "Arguments (comma-separated)",
+      mcp_url: "Endpoint URL",
+      mcp_private: "Allow localhost / Tailscale private network URL",
+      mcp_env: "Allowed Env Var Keys (comma-separated, never leaks other secrets)",
+      fed_instance: "This Instance Name",
+      fed_shared_token: "Shared Federation Token",
+      fed_host: "Dedicated Listen Host (Tailscale IP)",
+      fed_port: "Dedicated Listen Port",
+      peers_connected: "Connected Peers",
+      peer_name: "New Peer Name",
+      peer_url: "Peer Federation URL",
+      peer_add: "Add Peer",
+      mon_add: "Add Monitor",
+      mon_name: "Monitor Name",
+      mon_kind: "Kind",
+      mon_http: "Website or address (is it up?)",
+      mon_calendar: "Calendar Conflicts & Prep",
+      mon_mail: "Email Bills & Security Triage",
+      mon_system: "Disk space (and memory on Linux)",
+      mon_url: "Address (for a website)",
+      mon_changes: "Also tell her when its text changes, for example a price",
+      mon_interval: "Interval (minutes)",
+      tag_enabled: "Enabled",
+      tag_configured: "Configured",
+      tag_token: "Token set",
+      tag_keyless: "Public keyless",
+      mcp_tools: "# tools",
+      mcp_sync: "Sync",
+      mcp_no_value: "The home has no value for #: set it in .env",
+      enable: "Enable",
+      disable: "Disable",
+      remove: "Remove",
+      removed: "Removed",
+      added: "Added",
+      peer_ping: "Ping",
+      peer_online: "online",
+      mon_every: "every # min",
+      chatgpt_open: "Open the sign-in page",
+      mcp_connectors_off: "Connectors are off, so no resident can use these servers. The switch is under Integrations.",
+      tts_missing: "Chirp 3 HD: no GOOGLE_TTS_API_KEY configured yet",
+      tts_keys: "keys",
+      tts_left: "free characters left this month",
+      tts_voice: "voice",
+      tts_speed: "speed",
+      ph_optional: "optional",
+      ph_keep: "set or keep existing",
+      ph_pairs: "auto-pairs on first message",
+      fed_open: "Active", fed_token: "Needs token", fed_off: "Off", fed_closed: "Port not open",
+      monitors_of: "Monitors of",
+      image_read_error: "Could not read the image. Remove it or try attaching it again.",
       cu_allow: "Allow 30m",
       cu_revoke: "Revoke",
       cu_deny: "Deny",
-      cu_mode_label: "Computer Use (GUI screen & input control)",
-      cu_mode_ask: "Ask permission — she requests access; you approve for N minutes",
-      cu_mode_always: "Always allowed — for a dedicated Mac mini or desktop VM",
+      cu_mode_label: "Computer Use (GUI Control)",
+      cu_mode_ask: "Ask permission — timed approval",
+      cu_mode_always: "Always allowed — dedicated Mac/VM",
       cu_mode_off: "Off — GUI control disabled",
-      embedding_model_label: "Semantic Embedding Model (optional)",
-      lora_base_label: "LoRA Base Model (optional, mlx-lm)",
-      lora_auto_label: "Auto-train personal LoRA adapter monthly",
+      embedding_model_label: "Semantic Embedding Model",
+      embedding_model_hint: "A cloud model for embeddings gets all memories, and with each waking your new letters and the alerts that wait.",
+      lora_base_label: "LoRA Base Model (mlx-lm)",
+      lora_auto_label: "Auto-train personal LoRA monthly",
+      lora_hint: "The home saves the LoRA adapter, but does not load it: serve the base model together with it, and choose that server as her model.",
       self_feeds: "Subscribed RSS Feeds",
       lora_train_started: "Training LoRA adapter…",
       lora_train_done: "LoRA adapter trained: ",
       cu_granted_toast: "Computer Use granted",
       cu_revoked_toast: "Computer Use revoked",
+      cu_denied_toast: "Computer Use denied",
       tab_letters: "Letters",
+      tab_activity: "Activity",
       tab_mind: "Mind & Self",
       tab_notes: "Notes",
       tab_positions: "Beliefs & Memory",
@@ -39,56 +127,109 @@
       role_primary: "Primary (Chat)",
       role_background: "Background & Dream",
       role_fallback: "Auto-Failover",
+      background_hint: "The background model is for her own wakings and dreams. It reads your last letters for that, and answers them if neither of the other two can.",
       clear: "Clear",
       connect: "Connect",
       disconnect: "Disconnect",
       chatgpt_connected: "✓ Connected",
+      chatgpt_needed: "connect ChatGPT above first",
       chatgpt_plan_disabled: "⚠ Signed in, but ChatGPT plan usage permission is not enabled. Reconnect to grant access.",
       chatgpt_revoke_unconfirmed: "⚠ Disconnected locally, but remote revocation was not confirmed. Check ChatGPT Settings → Usage (https://chatgpt.com/settings/usage).",
       chatgpt_waiting: "Waiting for browser verification…",
-      chatgpt_idle: "Opens a verification page in your browser — Anima connects automatically",
+      chatgpt_idle: "Opens a verification page in your browser — Anima connects automatically. If the home runs on another computer, use `anima chatgpt connect --no-browser` there",
       no_animals: "No animals in the home yet. Only a being decides whether to adopt one and which species to choose.",
-      animals_engine_jev: "Jev API connected",
+      animals_engine_jev: "Jev API (a key is set)",
       animals_engine_rule: "Local instinct rules (add TypeSafe Jev key in Settings to enable Jev API)",
       send: "Send",
-      composer_placeholder: "Write a letter… or type /model provider:model",
-      composer_hint: "Tip: /model provider:model · /status · /dream · Enter to send (Shift+Enter newline)",
+      composer_placeholder: "Write a message… or type / for commands",
+      composer_hint: "Enter to send · Shift+Enter newline · /model · /briefing",
       model_dialog_title: "Switch Language Model",
-      model_dialog_desc: "The being's personality, memory, and identity remain intact when switching models.",
-      local_models: "Local Models (Unsloth / Ollama / LM Studio / llama.cpp)",
-      cloud_presets: "Cloud Presets",
+      model_dialog_desc: "Personality, memory, and identity remain intact when switching models.",
+      local_models: "Local Models (Splash / Unsloth / Ollama / LM Studio)",
+      cloud_presets: "Cloud Providers",
       refresh: "Refresh",
-      custom_model_label: "Custom model spec (provider:model)",
+      custom_model_label: "Custom model spec (provider:model@effort)",
       apply: "Apply",
       apply_all_beings: "Apply to all beings in this home",
       settings_title: "Home Settings & Connections",
-      enable_web: "Allow web search & reading public pages",
-      enable_server_mode: "Server Mode (allow shell commands & test-gated self-code edits)",
-      tts_mode_label: "Telegram Voice Mode (Chirp 3 HD, free-tier capped)",
-      tts_mode_auto: "Auto — only when she chooses voice or replies to your voice note",
-      tts_mode_always: "Always — send voice note with every message",
-      tts_mode_off: "Off — text only in Telegram (Web UI Listen stays available)",
+      settings_subtitle: "Configure autonomy, models, integrations, MCP servers, Tailscale peers, and monitors.",
+      settings_local_note: "Saved atomically to local config.json",
+      snav_general: "General & Partner",
+      snav_models: "Models & Voice",
+      snav_integrations: "Integrations",
+      snav_mcp: "MCP Servers",
+      snav_federation: "Federation",
+      snav_monitors: "Monitors",
+      capabilities_heading: "Core Capabilities & Appearance",
+      voice_memory_heading: "Voice, Speech & Memory Growth",
+      int_calendar_title: "Calendar & External Connectors",
+      int_email_title: "Dedicated Email Channel & Triage",
+      int_github_tg_title: "GitHub, Telegram & Animals",
+      mcp_connected_title: "Connected MCP Servers",
+      mcp_hint: "Beings can also propose new MCP servers via /approve",
+      mcp_pages_hint: "Through a server that opens web pages every resident can read this page with all letters, and with a browser also decide on it. A server that can write in a folder that holds the home can change every switch.",
+      mcp_add_title: "Add MCP Server (stdio or HTTP)",
+      mcp_connect_btn: "Add & Sync Tools",
+      fed_heading: "Cross-Instance Federation (Mica ↔ Tess)",
+      theme_label: "Appearance Theme",
+      theme_auto: "Auto (System)",
+      theme_light: "Warm Alabaster (Light)",
+      theme_dark: "Deep Obsidian (Dark)",
+      user_timezone_label: "Timezone (IANA)",
+      quiet_start_label: "Quiet Hours Start (0–23)",
+      quiet_end_label: "Quiet Hours End (0–23)",
+      cal_urls_label: "Calendar ICS URLs (one per line)",
+      cal_paths_label: "Local .ics Files (one per line)",
+      cal_cli_label: "Optional Calendar CLI Command",
+      cal_cli_hint: "Reminders need a command that prints iCalendar data (.ics). Other text can only be read.",
+      email_senders_hint: "Letters from the allowed senders count as yours, unless your mail provider marks them as forged (dmarc=fail). Before anything that cannot be undone she asks once more.",
+      enable_email_channel: "Creator Email Forwarding",
+      enable_email_triage: "Bills & Security Triage",
+      enable_web: "Web Search & Public Page Reading",
+      enable_server_mode: "Server Mode (Shell & Test-Gated Self-Code)",
+      tts_mode_label: "Telegram Voice Mode (Chirp 3 HD)",
+      tts_mode_auto: "Auto — her choice or voice replies",
+      tts_mode_always: "Always — voice on every reply",
+      tts_mode_off: "Off — text only in Telegram",
       tts_rate_label: "Speaking Rate (0.25–2.0)",
       listen: "▶ Listen",
       playing: "■ Stop",
-      tavily_key: "Tavily API Key (optional; DuckDuckGo works keyless)",
-      groq_key: "Groq API Key (optional, Whisper v3 Turbo STT)",
-      api_keys_heading: "Provider API Keys (optional, stored locally)",
-      telegram_heading: "Telegram Bot (optional)",
-      tg_token: "Bot Token",
-      tg_chat: "Chat ID (auto-pairs on first message if blank)",
-      save: "Save",
+      tavily_key: "Tavily API Key",
+      groq_key: "Groq API Key (Whisper v3 Turbo STT)",
+      api_keys_heading: "Local Servers & Cloud Provider Keys",
+      telegram_heading: "Telegram Bot",
+      tg_token: "Telegram Bot Token",
+      tg_chat: "Telegram Chat ID",
+      tg_first: "Whoever writes to the bot first is taken for you and gets the letters that wait. So write to it right after the setup, or enter your chat ID.",
+      tg_refused: "⚠ Telegram hands out no messages to this bot. If it says 401 or 404, the token is wrong",
+      save: "Save Changes",
       status_sleeping: "sleeping",
       status_awake: "awake",
       status_dreaming: "dreaming",
+      state_done: "done",
+      state_running: "running",
+      state_failed: "failed",
+      state_interrupted: "interrupted",
+      state_queued: "queued",
+      state_cancelled: "cancelled",
+      state_pending: "waiting",
+      state_approved: "approved",
+      state_rejected: "rejected",
+      state_sending: "sending",
+      state_executed: "executed",
+      state_delivery_unknown: "delivery unknown",
+      state_proposed: "proposed",
+      state_accepted: "accepted",
+      state_declined: "declined",
       status_paused: "paused",
-      no_messages: "No letters yet. Say hello — or wake her to start her first waking.",
+      no_messages: "No letters yet. Start a conversation, pitch an idea to stress-test, or trigger a morning briefing.",
       no_notes: "No personal notes written yet.",
       no_positions: "No recorded beliefs yet.",
       no_memories: "No saved memories yet.",
       no_episodes: "No wake episodes yet.",
       no_room_files: "Her personal room has no files yet.",
-      no_local_models: "No running local server detected right now (start Unsloth Studio, Ollama, or LM Studio and click Refresh).",
+      older_files: "Older files that are not listed here",
+      no_local_models: "No running local server detected right now (start Splash, Unsloth Studio, Ollama, or LM Studio and click Refresh).",
       creator: "You",
       system: "Home",
       self_who: "Who I Am",
@@ -104,14 +245,122 @@
       mental_models_heading: "Living Mental Models",
       memories_heading: "Immutable Memories",
       versions: "Previous versions",
+      whole_note: "Whole note, characters",
       inner_thought: "Inner thought",
       tool_call: "Tool",
-      connected: "Home alive · listening for events",
-      waking_now: "Waking up…",
+      connected: "Home alive · listening",
+      home_paused: "Home paused: letters wait until you press Resume",
+      waking_now: "Thinking…",
       model_switched: "Model switched to ",
       saved: "Settings saved",
-      lora_done: "Exported LoRA dataset: ",
+      lora_done: "Exported LoRA dataset. Samples",
       dream_done: "Sleep consolidated: ",
+      dream_busy: "Nothing was consolidated: she is awake or dreaming at the moment.",
+      letter_known: "This letter had arrived already, so it was not sent once more.",
+      dream_unreadable: "Nothing was consolidated: the model's answer was not a readable dream.",
+      approve: "Approve",
+      approve_command: "The approval covers this command. The files that it starts can be changed later.",
+      approve_holds_home: "This folder holds the home itself. Whoever can write there can change every switch.",
+      reject: "Reject",
+      cancel: "Cancel",
+      check_now: "Check now",
+      check_ok: "Checked",
+      check_issue: "Check incomplete",
+      check_down: "Service unavailable",
+      check_web_disabled: "Web access is off",
+      check_connectors_disabled: "Connectors are off",
+      check_triage_disabled: "Email triage is off",
+      check_disabled: "Inbox is not configured",
+      check_configuration_changed: "This check was superseded",
+      triage_on: "Enable this email monitor for",
+      triage_off: "Disable this email monitor for",
+      triage_route: "Default recipient for email alerts",
+      triage_rule: "The oldest enabled monitor sets the recipient. Without one, alerts go to the primary resident.",
+      trigger_briefing: "Morning Briefing",
+      act_focus: "Active Focus Threads",
+      act_approvals: "Pending Approvals",
+      act_email_results: "Recent action results",
+      act_tasks: "Background Subagent Tasks",
+      act_monitors: "Sleep-Active Monitors",
+      act_signals: "Recent Life Signals",
+      signal_pending: "Pending", signal_delivered: "Delivered", signal_withdrawn: "Withdrawn",
+      act_skills: "Saved Playbooks (room/skills)",
+      act_peers: "Federated Peers & MCP",
+      act_episodes: "Recent Wakings",
+      act_habits: "Creator Rhythm & Habits",
+      act_none: "Nothing here yet.",
+      proactive_heading: "Sovereign Life Partner",
+      enable_life_partner: "Proactive Personal Life Partner mode",
+      enable_life_partner_desc: "Automatic briefings, check-ins and habit profile. Tools, monitors, background tasks and mail alerts do not depend on it",
+      enable_briefing: "Daily Morning Briefing",
+      briefing_time: "Briefing Time (HH:MM)",
+      enable_life_checkin: "Diary-based Life Check-ins",
+      enable_connectors: "Enable Calendar, Email, GitHub Connectors & MCP Servers",
+      enable_connectors_desc: "For mail this is only her own look into the inbox. Whether the home reads the mailbox is decided by the two switches below",
+      enable_federation: "Enable Authenticated Tailscale Peer Federation",
+      federation_hint: "The listener opens once a token is set, by default on 127.0.0.1:8427. Use the same token in both homes. For Tailscale, set the listen host to this device’s Tailscale IP. Any home with the token can write to this one. To shut a home out for good, set a new token.",
+      starter_briefing: "Run Morning Briefing",
+      starter_critique: "Stress-test my idea",
+      starter_status: "Status & active threads",
+      starter_mcp: "Connect a new resource",
+      copy: "Copy",
+      copied: "Copied",
+      no_connection: "No connection to the home",
+      rejected: "rejected",
+      cmd_briefing: "Morning briefing now",
+      cmd_model: "Switch the model, e.g. /model splash:auto",
+      cmd_status: "State of the home and its residents",
+      cmd_approve: "Requests that wait for your approval",
+      cmd_monitors: "Active monitors",
+      cmd_tasks: "Background tasks",
+      cmd_skills: "Playbooks saved in room/skills",
+      cmd_peers: "Connected homes",
+      cmd_dream: "Consolidate memories now",
+      action_failed: "Action failed",
+      briefing_queued: "Briefing queued",
+      next_wake: "next wake",
+      quiet_waking: "(quiet waking)",
+      in_progress: "(in progress)",
+      steps: "steps",
+      read: "Read",
+      habit_samples: "Samples",
+      habit_quiet: "Quiet",
+      habit_style: "Style",
+      style_concise: "concise",
+      style_balanced: "balanced",
+      style_detailed: "detailed",
+      habit_routines: "Routines",
+      habit_priorities: "Priorities",
+      habit_preferences: "Preferences",
+      habit_hypotheses: "Guesses",
+      counterargument: "Counterargument",
+      open_check: "Open check",
+      superseded: "superseded",
+      animal_mood: "Mood",
+      animal_energy: "Energy",
+      animal_hunger: "Hunger",
+      animal_by: "via",
+      animal_adopted: "adopted by",
+      animal_bonds: "bonds",
+      animal_events: "Recent activity",
+      cu_requested: "Computer Use requested",
+      cu_active: "Computer Use active until",
+      cu_everybody: "all residents",
+      minutes: "min",
+      role_same: "(same as primary)",
+      role_none: "(none)",
+      role_cleared: "(cleared)",
+      key_set: "API key set",
+      key_needed: "needs API key in Settings",
+      model_loaded: "loaded",
+      model_context: "ctx",
+      dream_episodes: "episodes",
+      dream_insights: "insights",
+      theme_switch: "Switch theme",
+      menu: "Toggle sidebar",
+      ui_language: "Interface language",
+      switch_model: "Switch model",
+      close: "Close",
     },
     uk: {
       model: "Модель",
@@ -121,26 +370,114 @@
       residents: "Мешканці",
       actions: "Дії",
       wake_now: "Розбудити зараз",
-      dream_now: "Осмислити сон (Dream)",
+      dream_now: "Осмислити сон",
       export_lora: "Експорт LoRA датасету",
       train_lora: "Навчити LoRA адаптер",
-      attach_image: "📎 Фото",
+      nav_integrations_mcp: "Інтеграції та MCP",
+      attach_image: "+ Фото",
+      image_limit: "До листа можна додати до чотирьох зображень.",
+      letter_first: "Спершу надішли або прибери свій лист.",
+      letter_below: "Унизу новий лист.",
+      new_letter: "Новий лист",
+      older_letters: "Показати давніші листи",
+      image_size: "Зображення може мати до 8 МБ, а всі зображення листа разом до 11 МБ.",
+      name_taken: "«#» уже є. Вибери іншу назву або спершу прибери старий запис.",
+      email_password_missing: "Немає пароля: задай ANIMA_EMAIL_PASSWORD у .env",
+      email_problem_folder: "Не вдається відкрити папку з поштою: перевір шлях",
+      email_problem_server: "Поштовий сервер недоступний: перевір сервер IMAP і мережу",
+      email_problem_login: "Поштовий сервер не приймає адресу або пароль. Для Gmail потрібен пароль додатка",
+      email_problem_inbox: "Поштовий сервер не показує вхідні листи",
+      email_problem_letters: "Один із листів у скриньці не вдається прочитати",
+      email_problem_other: "Остання перевірка пошти не вдалася. Причина є в журналі Anima",
+      not_added: "Один запис заповнено, але не додано. Додай його або очисти поля.",
+      slash_commands: "/ Команди",
+      chatgpt_title: "Підписка ChatGPT або Codex",
+      splash_url: "Адреса Splash",
+      splash_key: "Ключ Splash",
+      unsloth_url: "Адреса Unsloth",
+      unsloth_key: "Ключ Unsloth",
+      email_address: "Поштова адреса істоти",
+      email_senders: "Твої адреси, з яких приймати листи (через кому)",
+      email_imap: "Сервер IMAP",
+      email_smtp: "Сервер SMTP",
+      email_maildir: "Локальна папка Maildir (необов'язково)",
+      github_token: "Токен GitHub (необов'язково)",
+      github_hint: "Для сповіщень GitHub потребує класичного токена (ghp_…) з дозволом notifications.",
+      typesafe_key: "Ключ TypeSafe Jev (API тваринок)",
+      mcp_name: "Назва сервера",
+      mcp_transport: "Спосіб підключення",
+      mcp_stdio: "stdio (локальна команда / npx / python3)",
+      mcp_command: "Команда",
+      mcp_args: "Аргументи (через кому)",
+      mcp_url: "Адреса сервера (URL)",
+      mcp_private: "Дозволити localhost і приватні адреси Tailscale",
+      mcp_env: "Дозволені змінні середовища (через кому, інші секрети не передаються)",
+      fed_instance: "Назва цієї домівки",
+      fed_shared_token: "Спільний токен федерації",
+      fed_host: "Адреса, на якій слухати (Tailscale IP)",
+      fed_port: "Порт, на якому слухати",
+      peers_connected: "Підключені піри",
+      peer_name: "Назва нового піра",
+      peer_url: "Адреса піра (URL)",
+      peer_add: "Додати піра",
+      mon_add: "Додати монітор",
+      mon_name: "Назва монітора",
+      mon_kind: "Вид",
+      mon_http: "Сайт або адреса (чи працює)",
+      mon_calendar: "Накладки в календарі та підготовка до зустрічей",
+      mon_mail: "Рахунки та безпека в пошті",
+      mon_system: "Місце на диску (на Linux і пам'ять)",
+      mon_url: "Адреса (для сайту)",
+      mon_changes: "Казати їй і про зміни тексту, наприклад ціни",
+      mon_interval: "Інтервал (хвилини)",
+      tag_enabled: "Увімкнено",
+      tag_configured: "Налаштовано",
+      tag_token: "Токен задано",
+      tag_keyless: "Без токена, лише публічне",
+      mcp_tools: "інструментів: #",
+      mcp_sync: "Синхронізувати",
+      mcp_no_value: "Дім не має значення для #: задай його в .env",
+      enable: "Увімкнути",
+      disable: "Вимкнути",
+      remove: "Прибрати",
+      removed: "Прибрано",
+      added: "Додано",
+      peer_ping: "Перевірити зв'язок",
+      peer_online: "на зв'язку",
+      mon_every: "що # хв",
+      chatgpt_open: "Відкрити сторінку входу",
+      mcp_connectors_off: "Конектори вимкнено, тож жодна істота не може користуватися цими серверами. Перемикач у розділі «Інтеграції».",
+      tts_missing: "Chirp 3 HD: ключ GOOGLE_TTS_API_KEY ще не задано",
+      tts_keys: "ключів",
+      tts_left: "безкоштовних символів до кінця місяця",
+      tts_voice: "голос",
+      tts_speed: "швидкість",
+      ph_optional: "необов'язково",
+      ph_keep: "задай або лиши наявний",
+      ph_pairs: "заповниться після першого повідомлення",
+      fed_open: "Працює", fed_token: "Потрібен токен", fed_off: "Вимкнено", fed_closed: "Порт не відкрито",
+      monitors_of: "Монітори істоти",
+      image_read_error: "Не вдалося прочитати зображення. Прибери його або додай ще раз.",
       cu_allow: "Дозволити 30 хв",
       cu_revoke: "Забрати доступ",
       cu_deny: "Відхилити",
-      cu_mode_label: "Computer Use (керування екраном і GUI)",
-      cu_mode_ask: "Питати дозвіл — вона просить доступ, ти даєш на N хвилин",
-      cu_mode_always: "Завжди дозволено — для окремого Mac mini або VM",
+      cu_mode_label: "Computer Use (керування GUI)",
+      cu_mode_ask: "Питати дозвіл — тимчасовий доступ",
+      cu_mode_always: "Завжди дозволено — окремий Mac/VM",
       cu_mode_off: "Вимкнено — без доступу до GUI",
-      embedding_model_label: "Модель семантичних ембедингів (необов'язково)",
-      lora_base_label: "Базова модель для LoRA (необов'язково, mlx-lm)",
-      lora_auto_label: "Автоматично донавчати персональну LoRA раз на місяць",
+      embedding_model_label: "Модель семантичних ембедингів",
+      embedding_model_hint: "Хмарна модель ембедингів отримує всі спогади, а з кожним пробудженням ще й твої нові листи та сповіщення, що чекають.",
+      lora_base_label: "Базова модель LoRA (mlx-lm)",
+      lora_auto_label: "Автоматично донавчати LoRA щомісяця",
+      lora_hint: "Дім зберігає адаптер LoRA, але сам його не завантажує: запусти сервер із базовою моделлю та адаптером і вибери його як її модель.",
       self_feeds: "Підписки RSS",
       lora_train_started: "Навчання LoRA адаптера…",
       lora_train_done: "LoRA адаптер навчено: ",
       cu_granted_toast: "Доступ до Computer Use надано",
       cu_revoked_toast: "Доступ до Computer Use скасовано",
+      cu_denied_toast: "Запит на Computer Use відхилено",
       tab_letters: "Листи",
+      tab_activity: "Активність",
       tab_mind: "Розум і Я",
       tab_notes: "Нотатки",
       tab_positions: "Погляди і Пам'ять",
@@ -150,56 +487,109 @@
       role_primary: "Основна (Чат)",
       role_background: "Фон і Сон",
       role_fallback: "Авто-резерв",
+      background_hint: "Фонова модель працює в її власних пробудженнях і снах. Для цього вона читає твої останні листи й відповідає на них, якщо жодна з двох інших не може.",
       clear: "Прибрати",
       connect: "Підключити",
       disconnect: "Відключити",
       chatgpt_connected: "✓ Підключено",
-      chatgpt_plan_disabled: "⚠ Авторизовано, але дозвіл на використання плану ChatGPT не надано. Підключіться повторно.",
-      chatgpt_revoke_unconfirmed: "⚠ Відключено локально, але віддалене відкликання не підтверджено. Перевірте ChatGPT Settings → Usage (https://chatgpt.com/settings/usage).",
+      chatgpt_needed: "спершу підключи ChatGPT вище",
+      chatgpt_plan_disabled: "⚠ Авторизовано, але дозвіл на використання плану ChatGPT не надано. Підключись ще раз.",
+      chatgpt_revoke_unconfirmed: "⚠ Відключено локально, але віддалене відкликання не підтверджено. Перевір ChatGPT Settings → Usage (https://chatgpt.com/settings/usage).",
       chatgpt_waiting: "Очікую підтвердження у браузері…",
-      chatgpt_idle: "Відкриє сторінку підтвердження у браузері — Anima підключиться автоматично",
+      chatgpt_idle: "Відкриє сторінку підтвердження у браузері — Anima підключиться автоматично. Якщо дім працює на іншому комп'ютері, запусти там `anima chatgpt connect --no-browser`",
       no_animals: "Тваринок у домі ще немає. Лише сама істота вирішує, чи заводити тваринку і яку саме.",
-      animals_engine_jev: "Jev API підключено",
+      animals_engine_jev: "Jev API (ключ задано)",
       animals_engine_rule: "Локальні інстинкти (додай ключ TypeSafe Jev у Налаштуваннях, щоб увімкнути Jev API)",
       send: "Надіслати",
-      composer_placeholder: "Напиши лист… або команду /model provider:model",
-      composer_hint: "Підказка: /model provider:model · /status · /dream · Enter — надіслати (Shift+Enter — новий рядок)",
+      composer_placeholder: "Напиши повідомлення… або / для команд",
+      composer_hint: "Enter — надіслати · Shift+Enter — новий рядок · /model · /briefing",
       model_dialog_title: "Перемкнути мовну модель",
       model_dialog_desc: "Особистість, пам'ять і самоопис істоти лишаються незмінними при зміні моделі.",
-      local_models: "Локальні моделі (Unsloth / Ollama / LM Studio / llama.cpp)",
+      local_models: "Локальні моделі (Splash / Unsloth / Ollama / LM Studio)",
       cloud_presets: "Хмарні провайдери",
       refresh: "Оновити",
-      custom_model_label: "Власна модель (provider:model)",
+      custom_model_label: "Власна модель (provider:model@effort)",
       apply: "Застосувати",
       apply_all_beings: "Застосувати для всіх істот у домі",
-      settings_title: "Налаштування дому та підключення",
-      enable_web: "Дозволити пошук і читання публічних веб-сторінок",
-      enable_server_mode: "Режим сервера (shell-команди та безпечна самомодифікація коду з перевіркою тестами)",
-      tts_mode_label: "Режим голосу в Telegram (Chirp 3 HD, у межах безкоштовного ліміту)",
-      tts_mode_auto: "Авто — лише коли вона сама захоче надіслати голосове або у відповідь на твоє голосове",
-      tts_mode_always: "Завжди — дублювати кожне повідомлення голосом",
-      tts_mode_off: "Вимкнено — тільки текст у Telegram (у Web UI кнопка Слухати лишається)",
+      settings_title: "Налаштування та Підключення",
+      settings_subtitle: "Автономність, моделі, інтеграції, MCP-сервери, піри Tailscale та монітори.",
+      settings_local_note: "Зберігається атомарно в локальний config.json",
+      snav_general: "Загальні та Партнер",
+      snav_models: "Моделі та Голос",
+      snav_integrations: "Інтеграції",
+      snav_mcp: "MCP-сервери",
+      snav_federation: "Федерація",
+      snav_monitors: "Монітори",
+      capabilities_heading: "Базові можливості та Тема",
+      voice_memory_heading: "Голос, Розпізнавання та Пам'ять",
+      int_calendar_title: "Календар і Зовнішні Конектори",
+      int_email_title: "Власна Пошта та Тріаж",
+      int_github_tg_title: "GitHub, Telegram і Тваринки",
+      mcp_connected_title: "Підключені MCP-сервери",
+      mcp_hint: "Істота також може сама запропонувати новий MCP через /approve",
+      mcp_pages_hint: "Через сервер, який відкриває вебсторінки, кожен мешканець може прочитати цю сторінку з усіма листами, а через браузер і вирішувати на ній. Сервер, який може писати в папці, де лежить дім, може змінити будь-який перемикач.",
+      mcp_add_title: "Додати MCP-сервер (stdio або HTTP)",
+      mcp_connect_btn: "Додати і Синхронізувати",
+      fed_heading: "Федерація між інстансами (Міка ↔ Тес)",
+      theme_label: "Тема інтерфейсу",
+      theme_auto: "Авто (Система)",
+      theme_light: "Теплий алебастр (Світла)",
+      theme_dark: "Глибокий обсидіан (Темна)",
+      user_timezone_label: "Часовий пояс (IANA)",
+      quiet_start_label: "Початок тихих годин (0–23)",
+      quiet_end_label: "Кінець тихих годин (0–23)",
+      cal_urls_label: "ICS-посилання календаря (по одному на рядок)",
+      cal_paths_label: "Локальні .ics файли (по одному на рядок)",
+      cal_cli_label: "Команда CLI календаря (необов'язково)",
+      cal_cli_hint: "Для нагадувань команда має друкувати дані iCalendar (.ics). Інший текст можна лише прочитати.",
+      email_senders_hint: "Листи з дозволених адрес вважаються твоїми, якщо поштовий сервіс не позначив їх як підроблені (dmarc=fail). Перед чимось незворотним вона перепитає.",
+      enable_email_channel: "Пересилання листів творця",
+      enable_email_triage: "Тріаж рахунків і безпеки",
+      enable_web: "Веб-пошук і читання публічних сторінок",
+      enable_server_mode: "Режим сервера (shell і тест-перевірений self-code)",
+      tts_mode_label: "Режим голосу в Telegram (Chirp 3 HD)",
+      tts_mode_auto: "Авто — її вибір або відповідь на голос",
+      tts_mode_always: "Завжди — голосове до кожної відповіді",
+      tts_mode_off: "Вимкнено — тільки текст у Telegram",
       tts_rate_label: "Швидкість мовлення (0.25–2.0)",
       listen: "▶ Слухати",
       playing: "■ Стоп",
-      tavily_key: "Ключ Tavily API (необов'язково; DuckDuckGo працює без ключа)",
-      groq_key: "Ключ Groq API (необов'язково, Whisper v3 Turbo STT)",
-      api_keys_heading: "API-ключі провайдерів (необов'язково, зберігаються локально)",
-      telegram_heading: "Telegram-бот (необов'язково)",
-      tg_token: "Токен бота",
-      tg_chat: "Chat ID (прив'яжеться автоматично при першому повідомленні)",
-      save: "Зберегти",
+      tavily_key: "Ключ Tavily API",
+      groq_key: "Ключ Groq API (Whisper v3 Turbo STT)",
+      api_keys_heading: "Локальні сервери та API-ключі",
+      telegram_heading: "Telegram-бот",
+      tg_token: "Токен Telegram-бота",
+      tg_chat: "ID чату в Telegram",
+      tg_first: "Хто напише ботові першим, той вважатиметься тобою й отримає листи, що чекають. Тож напиши йому одразу після налаштування або введи ID свого чату.",
+      tg_refused: "⚠ Telegram не віддає повідомлень цьому ботові. Якщо тут 401 або 404, токен неправильний",
+      save: "Зберегти зміни",
       status_sleeping: "спить",
       status_awake: "не спить",
       status_dreaming: "снить",
+      state_done: "завершено",
+      state_running: "триває",
+      state_failed: "не вдалося",
+      state_interrupted: "перервано",
+      state_queued: "у черзі",
+      state_cancelled: "скасовано",
+      state_pending: "чекає",
+      state_approved: "схвалено",
+      state_rejected: "відхилено",
+      state_sending: "надсилається",
+      state_executed: "виконано",
+      state_delivery_unknown: "доставку не підтверджено",
+      state_proposed: "запропоновано",
+      state_accepted: "прийнято",
+      state_declined: "відмовлено",
       status_paused: "на паузі",
-      no_messages: "Листів ще немає. Напиши перше повідомлення або розбуди її.",
+      no_messages: "Листів ще немає. Напиши перше повідомлення, підкинь ідею на критичний розбір або запусти ранковий брифінг.",
       no_notes: "Особистих нотаток ще немає.",
       no_positions: "Записаних переконань ще немає.",
       no_memories: "Збережених спогадів ще немає.",
-      no_episodes: "Неспань ще не було.",
+      no_episodes: "Пробуджень ще не було.",
       no_room_files: "У її кімнаті ще немає файлів.",
-      no_local_models: "Локальний сервер моделей не знайдено (запусти Unsloth Studio, Ollama або LM Studio і натисни Оновити).",
+      older_files: "Старіших файлів, яких тут не показано",
+      no_local_models: "Локальний сервер моделей не знайдено (запусти Splash, Unsloth Studio, Ollama або LM Studio і натисни Оновити).",
       creator: "Ти",
       system: "Дім",
       self_who: "Хто я",
@@ -215,28 +605,187 @@
       mental_models_heading: "Живі ментальні моделі",
       memories_heading: "Незнищувана пам'ять",
       versions: "Попередні версії",
+      whole_note: "Уся нотатка, знаків",
       inner_thought: "Внутрішня думка",
       tool_call: "Інструмент",
       connected: "Дім працює · на зв'язку",
-      waking_now: "Прокидається…",
+      home_paused: "Дім на паузі: листи чекають, поки не натиснеш «Продовжити»",
+      waking_now: "Думає…",
       model_switched: "Модель змінено на ",
       saved: "Налаштування збережено",
-      lora_done: "Експортовано LoRA датасет: ",
+      lora_done: "Експортовано LoRA датасет. Прикладів",
       dream_done: "Сон осмислено: ",
+      dream_busy: "Нічого не осмислено: вона зараз не спить або вже бачить сон.",
+      letter_known: "Цей лист уже дійшов раніше, тож удруге його не надіслано.",
+      dream_unreadable: "Нічого не осмислено: відповідь моделі не вдалося прочитати як сон.",
+      approve: "Схвалити",
+      approve_command: "Дозвіл стосується лише цієї команди. Файли, які вона запускає, можна змінити й потім.",
+      approve_holds_home: "У цій папці лежить сам дім. Хто може в ній писати, може змінити будь-який перемикач.",
+      reject: "Відхилити",
+      cancel: "Скасувати",
+      check_now: "Перевірити",
+      check_ok: "Перевірено",
+      check_issue: "Перевірку не завершено",
+      check_down: "Сервіс недоступний",
+      check_web_disabled: "Вебдоступ вимкнено",
+      check_connectors_disabled: "Конектори вимкнено",
+      check_triage_disabled: "Аналіз пошти вимкнено",
+      check_disabled: "Поштову скриньку не налаштовано",
+      check_configuration_changed: "Результат перевірки вже застарів",
+      triage_on: "Увімкнути цей поштовий монітор для",
+      triage_off: "Вимкнути цей поштовий монітор для",
+      triage_route: "Основний одержувач поштових сповіщень",
+      triage_rule: "Одержувача визначає найстаріший увімкнений монітор. Якщо таких немає, сповіщення отримує основний мешканець.",
+      trigger_briefing: "Ранковий брифінг",
+      act_focus: "Активні нитки уваги (Focus Threads)",
+      act_approvals: "Черга підтверджень",
+      act_email_results: "Останні результати дій",
+      act_tasks: "Фонові задачі суб-агентів",
+      act_monitors: "Фонові монітори (працюють уві сні)",
+      act_signals: "Останні життєві сигнали",
+      signal_pending: "У черзі", signal_delivered: "Доставлено", signal_withdrawn: "Відкликано",
+      act_skills: "Збережені скіли (room/skills)",
+      act_peers: "Федерація та MCP",
+      act_episodes: "Останні пробудження",
+      act_habits: "Ритм і звички творця",
+      act_none: "Поки що порожньо.",
+      proactive_heading: "Суверенний особистий партнер",
+      enable_life_partner: "Режим проактивного особистого партнера",
+      enable_life_partner_desc: "Автоматичні брифінги, check-in і профіль звичок. Інструменти, монітори, фонові задачі й поштові сповіщення від нього не залежать",
+      enable_briefing: "Щоденний ранковий брифінг",
+      briefing_time: "Час брифінгу (HH:MM)",
+      enable_life_checkin: "М'які життєві check-in за щоденником",
+      enable_connectors: "Увімкнути конектори Календаря, Пошти, GitHub і MCP-сервери",
+      enable_connectors_desc: "Для пошти це лише її власний погляд у скриньку. Чи читає скриньку дім, вирішують два перемикачі нижче",
+      enable_federation: "Увімкнути захищену федерацію по Tailscale (Міка ↔ Тес)",
+      federation_hint: "Порт відкривається, щойно задано токен, типово 127.0.0.1:8427. В обох домівках потрібен однаковий токен. Для Tailscale вкажи як адресу IP цього пристрою в мережі Tailscale. Писати сюди може кожна домівка з цим токеном. Щоб закрити доступ якійсь із них назавжди, задай новий токен.",
+      starter_briefing: "Запустити ранковий брифінг",
+      starter_critique: "Розбери мою ідею критично",
+      starter_status: "Статус і активні думки",
+      starter_mcp: "Підключити новий ресурс / MCP",
+      copy: "Копіювати",
+      copied: "Скопійовано",
+      no_connection: "Немає зв'язку з домом",
+      rejected: "відхилено",
+      cmd_briefing: "Ранковий брифінг зараз",
+      cmd_model: "Змінити модель, наприклад /model splash:auto",
+      cmd_status: "Стан дому й мешканців",
+      cmd_approve: "Запити, що чекають на твій дозвіл",
+      cmd_monitors: "Увімкнені монітори",
+      cmd_tasks: "Фонові задачі",
+      cmd_skills: "Скіли, збережені в room/skills",
+      cmd_peers: "Підключені домівки",
+      cmd_dream: "Осмислити спогади зараз",
+      action_failed: "Не вдалося виконати",
+      briefing_queued: "Брифінг у черзі",
+      next_wake: "наступне пробудження",
+      quiet_waking: "(тихе пробудження)",
+      in_progress: "(ще триває)",
+      steps: "кроків",
+      read: "Прочитати",
+      habit_samples: "Спостережень",
+      habit_quiet: "Тихі години",
+      habit_style: "Стиль",
+      style_concise: "стислий",
+      style_balanced: "помірний",
+      style_detailed: "докладний",
+      habit_routines: "Розпорядок",
+      habit_priorities: "Пріоритети",
+      habit_preferences: "Уподобання",
+      habit_hypotheses: "Здогади",
+      counterargument: "Контраргумент",
+      open_check: "Ще перевірити",
+      superseded: "замінено",
+      animal_mood: "Настрій",
+      animal_energy: "Енергія",
+      animal_hunger: "Голод",
+      animal_by: "через",
+      animal_adopted: "опікується",
+      animal_bonds: "прив'язаність",
+      animal_events: "Останні події",
+      cu_requested: "Запит на Computer Use",
+      cu_active: "Computer Use активний до",
+      cu_everybody: "усі мешканці",
+      minutes: "хв",
+      role_same: "(як основна)",
+      role_none: "(немає)",
+      role_cleared: "(прибрано)",
+      key_set: "ключ API задано",
+      key_needed: "потрібен ключ API в налаштуваннях",
+      model_loaded: "завантажено",
+      model_context: "контекст",
+      dream_episodes: "епізодів",
+      dream_insights: "висновків",
+      theme_switch: "Змінити тему",
+      menu: "Бічна панель",
+      ui_language: "Мова інтерфейсу",
+      switch_model: "Змінити модель",
+      close: "Закрити",
     },
   };
 
+  const SLASH_COMMANDS = ["/briefing", "/model ", "/status", "/approve", "/monitors", "/tasks", "/skills", "/peers", "/dream"];
+
+  const MCP_PRESETS = {
+    github: { name: "github", transport: "stdio", command: "npx", args: "-y, @modelcontextprotocol/server-github", env_keys: "GITHUB_PERSONAL_ACCESS_TOKEN", url: "", allow_private: false },
+    fetch: { name: "fetch", transport: "stdio", command: "uvx", args: "mcp-server-fetch", env_keys: "", url: "", allow_private: false },
+    filesystem: { name: "workspace", transport: "stdio", command: "npx", args: "-y, @modelcontextprotocol/server-filesystem, /tmp", env_keys: "", url: "", allow_private: false },
+    http: { name: "custom-http", transport: "http", command: "", args: "", env_keys: "", url: "http://127.0.0.1:8080/mcp", allow_private: true },
+  };
+
   let lang = localStorage.getItem("anima_ui_lang") || "en";
+  let themePref = localStorage.getItem("anima_ui_theme") || "auto";
   let homeState = null;
-  let activeBeingId = "primary";
+  // Only commit the visible recipient together with the corresponding data.
+  let activeBeingId = sessionStorage.getItem("anima_shown") || "primary";  // a phone loads a page anew that was not in front, see keptDraft()
+  let requestedBeingId = activeBeingId;
+  let stateVersion = 0;  // of the newest question for the state of the home
+  let stateShown = 0;  // of the one whose answer is shown
+  let loads = 0;
+  let viewVersion = 0;
+  const drafts = new Map();
+  // Also in the browser: a phone throws away a page that is not in front, and loads it again later.
+  function keepDraft(id, text) {
+    try { sessionStorage.setItem(`anima_draft_${id}`, text); } catch (_) {}  // too long for it
+  }
+  const keptDraft = (id) => sessionStorage.getItem(`anima_draft_${id}`) || "";
+  // Or nothing if she has it already: the page was thrown away after "Send", before the home could answer.
+  function unsentDraft(id, letters) {
+    if (keptDraft(id).trim() === letters?.filter((m) => m.sender_type === "creator").at(-1)?.content) keepDraft(id, "");
+    return keptDraft(id);
+  }
+  const sending = new Set();
+  const working = new Set();  // buttons at work, each with its resident
+  const unanswered = new Map();  // the last letter to each resident, as long as the home has not answered
   let overview = null;
+  let activityData = null;
   let activeTab = "letters";
   let activeModelRole = "primary";
+  let modelTarget = null;
+  let catalogVersion = 0;
+  let activeSettingsSection = "general";
   let commandReplies = [];
   let pendingImages = [];
 
   const $ = (id) => document.getElementById(id);
   const t = (key) => (I18N[lang] && I18N[lang][key]) || I18N.en[key] || key;
+
+  // On the screen a colour shows what is chosen, and a screen reader needs to be told.
+  function choose(node, on) {
+    node.classList.toggle("active", on);
+    node.setAttribute(node.getAttribute("role") === "tab" ? "aria-selected" : "aria-pressed", String(on));
+  }
+
+  const stateWord = (state) => (I18N.en["state_" + state] ? t("state_" + state) : state);
+
+  // An emoji takes two places in a string.
+  const initialOf = (name) => ([...String(name || "").trim()][0] || "A").toUpperCase();
+
+  // On the clock of the one who reads it. The home stores UTC.
+  function localTime(stamp) {
+    const time = new Date(stamp || "");
+    return Number.isNaN(time.getTime()) ? "" : time.toLocaleString("sv").slice(0, 16);
+  }
 
   function el(tag, attrs = {}, ...children) {
     const node = document.createElement(tag);
@@ -253,23 +802,224 @@
     return node;
   }
 
+  function applyTheme(pref) {
+    themePref = ["auto", "light", "dark"].includes(pref) ? pref : "auto";
+    localStorage.setItem("anima_ui_theme", themePref);
+    if (themePref === "auto") {
+      document.documentElement.removeAttribute("data-theme");
+    } else {
+      document.documentElement.setAttribute("data-theme", themePref);
+    }
+    const btn = $("btn-theme");
+    if (btn) {
+      btn.textContent = themePref === "dark" ? "☾" : (themePref === "light" ? "☀" : "◐");
+      btn.title = `${t("theme_switch")}: ${t("theme_" + themePref)}`;
+    }
+    if ($("set-theme-select")) $("set-theme-select").value = themePref;
+  }
+
   let toastTimer = null;
   function showToast(msg) {
     const node = $("toast");
-    node.textContent = msg;
+    ([...document.querySelectorAll("dialog[open]")].pop() || document.body).append(node);  // a dialog covers everything else
+    node.textContent = String(msg || "");
     node.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { node.hidden = true; }, 3500);
+    toastTimer = setTimeout(() => { node.hidden = true; }, 3600);
   }
 
   async function api(path, opts = {}) {
     const res = await fetch(path, {
       headers: { "Content-Type": "application/json" },
       ...opts,
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    }).catch(() => { throw new Error(t("no_connection")); });
+    const data = await res.json().catch(() => { throw new Error(`${t("no_connection")} (HTTP ${res.status})`); });  // a proxy answers with a page of its own
+    // A terminal decision consumed the command. Keep its result in Letters
+    // and refresh pending approvals even when SMTP could not confirm delivery.
+    const decided = path === "/api/message" && data.command === "/approve" && data.reply
+      && ["failed", "delivery_unknown"].includes(data.status);
+    if (!res.ok && !decided) throw new Error(data.error || data.reply || `HTTP ${res.status}`);
     return data;
+  }
+
+  async function copyText(text) {
+    if (navigator.clipboard) return navigator.clipboard.writeText(text);
+    // Browsers offer it only to https and to this computer.
+    const focused = document.activeElement;
+    const box = el("textarea", { class: "copy-box", readonly: "" });
+    box.value = text;
+    document.body.append(box);
+    box.select();
+    box.setSelectionRange(0, text.length);  // for iPhones
+    const done = document.execCommand("copy");
+    box.remove();
+    focused?.focus({ preventScroll: true });
+    if (!done) throw new Error();
+  }
+
+  /* ---- Safe DOM-only Markdown renderer (pure DOM nodes) ---- */
+  function appendInlineMarkdown(parent, text) {
+    // Asterisks before a space, a slash or an ending such as .py are multiplication or file patterns, not emphasis.
+    const tokenRe = /(`[^`]+`|\*\*(?!\s)[^*]*[^*\s]\*\*|\*(?!\s|\.\w|[/\\])[^*\n]*[^*\s]\*|\[([^\]]+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)|<https?:\/\/[^\s<>]+>|https?:\/\/[^\s<>]+)/g;
+    const inWord = (ch) => /[\p{L}\p{N}]/u.test(ch || "");
+    const isSlash = (ch) => ch === "/" || ch === "\\";
+    let last = 0;
+    let m;
+    while ((m = tokenRe.exec(text)) !== null) {
+      if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+      const tok = m[0];
+      const next = text[m.index + tok.length];
+      if (tok.startsWith("`")) {
+        parent.appendChild(el("code", { class: "md-inline-code", text: tok.slice(1, -1) }));
+      } else if (tok.startsWith("*") && (inWord(text[m.index - 1])
+        || (!tok.startsWith("**") && "/\\".includes(text[m.index - 1] || " ") && text[m.index - 2] !== "*")
+        || (tok.startsWith("**") ? /[([{]\*\*$/.test(tok) || (isSlash(tok[2]) && (isSlash(tok.at(-3)) || isSlash(next))) : inWord(next)))) {
+        parent.appendChild(document.createTextNode(tok));  // 2*3*4, 10**-3, logs/*old, **/build/**
+      } else if (tok.startsWith("**")) {
+        appendInlineMarkdown(parent.appendChild(el("strong")), tok.slice(2, -2));  // it can hold a link
+      } else if (tok.startsWith("*")) {
+        appendInlineMarkdown(parent.appendChild(el("em")), tok.slice(1, -1));
+      } else if (tok.startsWith("<")) {
+        parent.appendChild(el("a", { href: tok.slice(1, -1), target: "_blank", rel: "noopener noreferrer", text: tok.slice(1, -1) }));
+      } else if (tok.startsWith("[")) {
+        const a = el("a", { href: m[3], target: "_blank", rel: "noopener noreferrer", text: m[2] });
+        parent.appendChild(a);
+      } else if (tok.startsWith("http://") || tok.startsWith("https://")) {
+        let cleanUrl = tok.replace(/[.,;:!?"»”]+$/, "");
+        while (cleanUrl.endsWith(")") && cleanUrl.split(")").length > cleanUrl.split("(").length) {
+          cleanUrl = cleanUrl.slice(0, -1).replace(/[.,;:!?"»”]+$/, "");
+        }
+        const trailing = tok.slice(cleanUrl.length);
+        parent.appendChild(el("a", { href: cleanUrl, target: "_blank", rel: "noopener noreferrer", text: cleanUrl }));
+        if (trailing) parent.appendChild(document.createTextNode(trailing));
+      }
+      last = m.index + tok.length;
+    }
+    if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+  }
+
+  function renderMarkdown(rawText) {
+    const root = el("div", { class: "md-body" });
+    const src = String(rawText || "");
+    const fenceRe = /(?:^[ \t]*```([^\n`]*)|```([\w-]*))\n([\s\S]*?)```/gm;  // a title only where the fence begins its line
+    const segments = [];
+    let pos = 0;
+    let fm;
+    while ((fm = fenceRe.exec(src)) !== null) {
+      if (fm.index > pos) segments.push({ type: "text", content: src.slice(pos, fm.index) });
+      // In a list the whole block is indented like its fence, which can stand right behind the number. That is no part of the code, as far as every line has it.
+      const code = fm[3].replace(/\n[ \t]*$/, "").split("\n");
+      let indent = src.slice(src.lastIndexOf("\n", fm.index - 1) + 1, fm.index + fm[0].indexOf("`")).replace(/\S/g, " ");
+      while (code.some((ln) => ln.trim() && !ln.startsWith(indent))) indent = indent.slice(0, -1);
+      segments.push({ type: "code", lang: (fm[1] ?? fm[2]).trim().split(/\s/)[0] || "text", content: code.map((ln) => ln.slice(indent.length)).join("\n") });
+      pos = fm.index + fm[0].length;
+    }
+    if (pos < src.length) segments.push({ type: "text", content: src.slice(pos) });
+
+    let indents = [];  // of the points above the present one, also if there is code between them
+    for (const seg of segments) {
+      if (seg.type === "code") {
+        const copyBtn = el("button", {
+          type: "button",
+          class: "btn small ghost",
+          text: t("copy"),
+          onclick: async () => {
+            try {
+              await copyText(seg.content);
+              copyBtn.textContent = t("copied");
+              setTimeout(() => { copyBtn.textContent = t("copy"); }, 1500);
+            } catch (_) {
+              showToast(t("action_failed"));
+            }
+          },
+        });
+        root.appendChild(
+          el(
+            "div",
+            { class: "md-code-wrap" },
+            el("div", { class: "md-code-head" }, el("span", { text: seg.lang }), copyBtn),
+            el("pre", { class: "md-code-pre", text: seg.content }),
+          ),
+        );
+        continue;
+      }
+
+      const lines = seg.content.split("\n");
+      let para = [];
+      let listEl = null;
+      let listTag = "";
+      let lastNumber;
+
+      const flushPara = () => {
+        if (!para.length) return;
+        const p = el("p");
+        appendInlineMarkdown(p, para.join("\n"));
+        root.appendChild(p);
+        para = [];
+      };
+      const flushList = () => {
+        if (listEl) {
+          root.appendChild(listEl);
+          listEl = null;
+          listTag = "";
+        }
+        lastNumber = undefined;
+      };
+
+      for (const ln of lines) {
+        if (/^(?![-*•]\s|\d+\.\s)\S/.test(ln)) indents = [];  // an indented text still belongs to its point
+        const trim = ln.trim();
+        if (!trim) {
+          flushPara();
+          flushList();
+          continue;
+        }
+        const hMatch = trim.match(/^(#{1,3})\s+(.+)$/);
+        if (hMatch) {
+          flushPara();
+          flushList();
+          const tag = hMatch[1].length === 1 ? "h2" : (hMatch[1].length === 2 ? "h3" : "h4");
+          const h = el(tag);
+          appendInlineMarkdown(h, hMatch[2]);
+          root.appendChild(h);
+          continue;
+        }
+        if (trim.startsWith("> ")) {
+          flushPara();
+          flushList();
+          const bq = el("blockquote");
+          appendInlineMarkdown(bq, trim.slice(2));
+          root.appendChild(bq);
+          continue;
+        }
+        const ulMatch = trim.match(/^[-*•]\s+(.+)$/);
+        const olMatch = trim.match(/^(\d+)\.\s+(.+)$/);
+        if (ulMatch || olMatch) {
+          flushPara();
+          const wanted = ulMatch ? "ul" : "ol";
+          if (!listEl || listTag !== wanted) {
+            flushList();
+            listEl = el(wanted);
+            listTag = wanted;
+          }
+          // The numbers of the author, except in a list that is written as 1. 1. 1. at one indentation
+          const number = olMatch && ln.search(/\S/) + ":" + olMatch[1];
+          const li = el("li", olMatch && number !== lastNumber ? { value: olMatch[1] } : {});
+          lastNumber = number;
+          const indent = ln.match(/^\s*/)[0].replace(/\t/g, "    ").length;
+          indents = [...indents.filter((one) => one < indent), indent];
+          if (indents.length > 1) li.style.marginLeft = `${1.5 * Math.min(indents.length - 1, 5)}em`;  // a phone has no room for more
+          appendInlineMarkdown(li, ulMatch ? ulMatch[1] : olMatch[2]);
+          listEl.appendChild(li);
+          continue;
+        }
+        flushList();
+        para.push(ln);
+      }
+      flushPara();
+      flushList();
+    }
+    return root;
   }
 
   function applyI18n() {
@@ -278,14 +1028,41 @@
       const k = node.getAttribute("data-i18n");
       if (k) node.textContent = t(k);
     });
-    $("chat-input").placeholder = t("composer_placeholder");
-    document.querySelectorAll(".lang-btn").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.lang === lang);
+    document.querySelectorAll("[data-i18n-placeholder]").forEach((node) => { node.placeholder = t(node.dataset.i18nPlaceholder); });
+    if ($("chat-input")) $("chat-input").placeholder = t("composer_placeholder");
+    document.querySelectorAll("[data-i18n-label]").forEach((node) => {
+      for (const name of ["aria-label", "title"]) if (node.hasAttribute(name)) node.setAttribute(name, t(node.dataset.i18nLabel));
     });
-    if (homeState) {
+    applyTheme(localStorage.getItem("anima_ui_theme") || "auto");  // he may have chosen another one in another tab
+    document.querySelectorAll(".lang-btn").forEach((btn) => {
+      choose(btn, btn.dataset.lang === lang);
+    });
+    if ($("live-status").textContent) showLive();
+    if (homeState && $("btn-pause")) {
       $("btn-pause").textContent = homeState.paused ? t("resume") : t("pause");
     }
     if (overview) renderAll();
+  }
+
+  function greetingForHour() {
+    const h = new Date().getHours();
+    if (lang === "uk") {
+      if (h < 6) return "Тихої ночі";
+      if (h < 12) return "Доброго ранку";
+      if (h < 18) return "Доброго дня";
+      return "Доброго вечора";
+    }
+    if (h < 6) return "Quiet night";
+    if (h < 12) return "Good morning";
+    if (h < 18) return "Good afternoon";
+    return "Good evening";
+  }
+
+  // Nothing in a closed side bar can have the focus. With the keyboard he goes on at the button that has opened it.
+  function closeSidebar() {
+    const bar = $("sidebar");
+    if (bar.classList.contains("open") && bar.contains(document.activeElement)) $("btn-toggle-sidebar").focus({ preventScroll: true });
+    bar.classList.remove("open");
   }
 
   function renderBeings() {
@@ -293,63 +1070,111 @@
     list.replaceChildren();
     for (const b of (homeState?.beings || [])) {
       const st = b.status || "sleeping";
+      const initial = initialOf(b.name);
       const item = el(
         "li",
-        {},
+        { "data-key": b.id },
         el(
           "button",
           {
             type: "button",
             class: "being-item" + (b.id === activeBeingId ? " active" : ""),
-            onclick: () => { activeBeingId = b.id; loadBeing(); },
+            ...(b.id === activeBeingId && { "aria-current": "true" }),
+            onclick: () => {
+              closeSidebar();
+              loadBeing(b.id).catch((err) => showToast(err.message));
+            },
           },
+          el("div", { class: "resident-orb " + st, text: initial }),
           el(
             "div",
-            { class: "being-item-top" },
-            el("span", { class: "being-item-name", text: b.name }),
-            el("span", { class: "status-pill " + st, text: t("status_" + st) || st }),
+            { class: "being-item-body" },
+            el(
+              "div",
+              { class: "being-item-top" },
+              el("span", { class: "being-item-name", text: b.name || b.id }),
+              el("span", { class: "status-pill " + st, text: t("status_" + st) || st }),
+            ),
+            el("span", { class: "being-item-sub" }, isUnread(b) ? el("strong", { class: "unread", text: `${t("new_letter")} · ` }) : null, b.model || ""),
           ),
-          el("span", { class: "being-item-sub", text: b.model }),
         ),
       );
       list.appendChild(item);
     }
   }
 
-  function renderComputerUseBanner() {
-    const banner = $("cu-banner");
-    const textEl = $("cu-banner-text");
-    const allowBtn = $("btn-cu-allow");
-    const revokeBtn = $("btn-cu-revoke");
-    const cu = homeState?.computer_use || overview?.computer_use;
-    if (!cu || cu.mode === "off") {
-      banner.hidden = true;
-      return;
-    }
-    if (cu.pending) {
-      const mins = cu.pending.minutes || 30;
-      banner.classList.add("pending");
-      banner.hidden = false;
-      textEl.textContent = `🖥️ Computer Use requested (${mins}m): "${cu.pending.reason}"`;
-      allowBtn.hidden = false;
-      allowBtn.dataset.minutes = String(mins);
-      allowBtn.textContent = lang === "uk" ? `Дозволити ${mins} хв` : `Allow ${mins}m`;
-      revokeBtn.textContent = t("cu_deny");
-      return;
-    }
-    if (cu.active && cu.mode === "ask") {
-      banner.classList.remove("pending");
-      banner.hidden = false;
-      const until = cu.granted_until ? cu.granted_until.slice(0, 16).replace("T", " ") + " UTC" : "";
-      textEl.textContent = lang === "uk"
-        ? `🖥️ Computer Use активний (до ${until})`
-        : `🖥️ Computer Use active (until ${until})`;
-      allowBtn.hidden = true;
-      revokeBtn.textContent = t("cu_revoke");
-      return;
-    }
-    banner.hidden = true;
+  const residentName = (id) => {
+    const beings = homeState?.beings || [];
+    const name = beings.find((one) => one.id === id)?.name || id;
+    return beings.some((one) => one.id !== id && one.name.toLowerCase() === name.toLowerCase()) ? `${name} (${id})` : name;
+  };
+
+  // The newest letter of each resident that this browser has shown. The others are marked until he opens them.
+  const seenLetters = () => JSON.parse(localStorage.getItem("anima_seen_letters") || "null");
+  const markSeen = (beings) => localStorage.setItem("anima_seen_letters",
+    JSON.stringify({ ...seenLetters(), ...Object.fromEntries(beings.map((b) => [b.id, b.newest_letter])) }));
+  const isUnread = (b) => Boolean(b.newest_letter) && b.newest_letter !== seenLetters()?.[b.id];
+
+  let accessEnds = null;
+  async function allowComputer(ev) {
+    const request = JSON.parse(ev.currentTarget.dataset.request);
+    await runButtonAction(ev, async () => {
+      try {
+        await api("/api/computer/allow", { method: "POST", body: JSON.stringify({ minutes: request.minutes, request }) });
+        showToast(`${residentName(request.being_id)}: ${t("cu_granted_toast")} (${request.minutes} ${t("minutes")})`);
+      } finally {
+        await loadState();
+      }
+    });
   }
+
+  // It denies the request beside it. The button beside the running access has none, and ends the access of everybody.
+  async function endComputer(ev) {
+    const request = JSON.parse(ev.currentTarget.dataset.request || "null");
+    await runButtonAction(ev, async () => {
+      try {
+        await api("/api/computer/revoke", { method: "POST", body: JSON.stringify(request ? { request } : {}) });
+        showToast(request ? `${residentName(request.being_id)}: ${t("cu_denied_toast")}` : t("cu_revoked_toast"));
+      } finally {
+        await loadState();
+      }
+    });
+  }
+
+  function renderComputerUseBanner() {
+    clearTimeout(accessEnds);
+    const cu = homeState?.computer_use || overview?.computer_use || {};
+    // Who has the computer stands above, so that a request which comes in does not push the button away that ends it.
+    const running = cu.mode === "ask" && cu.active;
+    $("cu-active").hidden = !running;
+    if (running) {
+      const ends = Object.entries(cu.grants).sort(([, one], [, other]) => Date.parse(one) - Date.parse(other));
+      $("cu-active-text").replaceChildren(...ends.map(([id, until], n) =>  // only once in words, or a phone has no room for two residents
+        el("div", { text: `${n ? "" : `🖥️ ${t("cu_active")} `}${localTime(until)} · ${id ? residentName(id) : t("cu_everybody")}` })));
+      const left = Date.parse(ends[0][1]) - Date.now();
+      accessEnds = setTimeout(() => loadState().catch(() => {}), Math.min(2 ** 31 - 1, Math.max(0, left) + 1500));  // nothing else tells when it is over
+    }
+    const asked = cu.mode !== "off" && cu.pending;
+    $("cu-banner").hidden = !asked;
+    if (!asked) return;
+    const mins = asked.minutes || 30;
+    $("cu-banner-text").textContent = `🖥️ ${residentName(asked.being_id)}: ${t("cu_requested")} (${mins} ${t("minutes")}): "${asked.reason}"`;
+    // As with approvals: another request must not take over a button that has the focus or is being pressed.
+    const request = JSON.stringify({ being_id: asked.being_id, reason: asked.reason, minutes: mins });
+    if ($("btn-cu-allow").dataset.request !== request) {
+      for (const [id, answer] of [["btn-cu-allow", allowComputer], ["btn-cu-deny", endComputer]]) {
+        const next = $(id).cloneNode(true);
+        next.disabled = false;
+        next.dataset.request = request;
+        next.addEventListener("click", answer);
+        $(id).replaceWith(next);
+      }
+    }
+    $("btn-cu-allow").textContent = lang === "uk" ? `Дозволити ${mins} хв` : `Allow ${mins}m`;
+  }
+
+  // A button with a cross says in words what it removes: to a screen reader, and under the mouse.
+  const removes = (name) => ({ text: "×", "aria-label": `${t("remove")}: ${name}`, title: `${t("remove")}: ${name}` });
 
   function renderAttachPreview() {
     const box = $("attach-preview");
@@ -364,13 +1189,15 @@
         el(
           "span",
           { class: "attach-chip" },
-          el("span", { text: `🖼️ ${img.name}` }),
+          el("span", { text: (img.failed ? "⚠️ " : img.data_b64 ? "🖼️ " : "… ") + img.name }),
           el("button", {
             type: "button",
-            text: "×",
+            ...removes(img.name),
             onclick: () => {
+              if (slipped || sending.has(activeBeingId)) return;
               pendingImages.splice(idx, 1);
               renderAttachPreview();
+              updateResidentControls();
             },
           }),
         ),
@@ -379,60 +1206,171 @@
   }
 
   function renderHeader() {
-    const b = overview?.being;
+    const b = overview?.being || (homeState?.beings || []).find((x) => x.id === activeBeingId);
     if (!b) return;
-    $("being-name").textContent = b.name;
-    $("active-model-label").textContent = b.model;
+    const name = b.name || activeBeingId || "Anima";
+    const kind = b.kind === "primary" ? "primary · " : "";  // of the others it is only what somebody has wished for, see Mind & Self
+    const status = b.status || "sleeping";
+    const statusLabel = t("status_" + status) || status;
+    $("being-name").textContent = name;
+    if ($("being-avatar")) $("being-avatar").textContent = initialOf(name);
+    $("active-model-label").textContent = b.model || homeState?.default_model || "—";
     const mood = b.state?.mood ? ` · ${b.state.mood}` : "";
-    const next = b.next_wake_at ? ` · next wake ${b.next_wake_at.slice(0, 16).replace("T", " ")} UTC` : "";
-    $("being-meta").textContent = `${b.kind} · ${t("status_" + b.status) || b.status}${mood}${next}`;
+    const next = homeState?.paused ? ` · ${t("status_paused")}` : b.next_wake_at ? ` · ${t("next_wake")} ${localTime(b.next_wake_at)}` : "";
+    $("being-meta").textContent = `${kind}${statusLabel}${mood}${next}`;
     $("home-pulse").classList.toggle("paused", Boolean(homeState?.paused));
     $("btn-pause").textContent = homeState?.paused ? t("resume") : t("pause");
+
+    const pendCount = activityData?.being_id === activeBeingId ? (activityData.pending_approvals || []).length : 0;
+    const badge = $("activity-badge");
+    if (badge) {
+      badge.hidden = pendCount === 0;
+      badge.textContent = String(pendCount);
+    }
     renderComputerUseBanner();
   }
 
   let activeAudio = null;
 
+  function sendQuickPrompt(text) {
+    const input = $("chat-input");
+    if (!input) return;
+    if (input.value.trim()) return showToast(t("letter_first"));
+    input.value = text;
+    autoSizeTextarea(input);
+    input.focus();
+    if (text.startsWith("/")) {
+      $("chat-form").requestSubmit();
+    }
+  }
+
+  // The newest letter stays in view until somebody scrolls up to read.
+  let followLetters = true;
+  let feedTop = 0;
+  function toNewestLetter() {
+    followLetters = true;
+    const feed = $("chat-feed");
+    if (!feed.querySelector(".chat-empty")) feed.scrollTop = feed.scrollHeight;
+    feedTop = feed.scrollTop;  // a list that was drawn anew can be shorter, and that is no scrolling up
+  }
+  const keepNewestLetter = () => { if (followLetters) toNewestLetter(); };
+  $("chat-feed").addEventListener("scroll", () => {
+    const feed = $("chat-feed");
+    if (!feed.clientHeight) return;
+    if (feed.scrollHeight - feed.scrollTop - feed.clientHeight < 40) followLetters = true;
+    else if (feed.scrollTop < feedTop) followLetters = false;  // else only the letters below have grown, by a picture
+    feedTop = feed.scrollTop;
+  });
+  $("chat-feed").addEventListener("load", (ev) => {  // a picture needs room
+    const [feed, row] = [$("chat-feed"), ev.target.closest(".msg-row")];
+    const grown = row.offsetHeight - (row.dataset.height ?? row.offsetHeight);
+    row.dataset.height = row.offsetHeight;
+    // Safari does not keep the place of a reader when something above him grows.
+    const above = ev.target.getBoundingClientRect().top < feed.getBoundingClientRect().top;
+    if (above && !followLetters && getComputedStyle(feed).overflowAnchor !== "auto") feed.scrollTop += grown;
+    keepNewestLetter();
+  }, true);
+  new ResizeObserver(keepNewestLetter).observe($("chat-feed"));  // another tab, a banner, a longer draft
+
+  // A browser opens six connections to a home at most. Over a slow line photos would take them all, and whatever he presses would wait for them.
+  const pictures = [];
+  let loaders = 0;
+  async function loadPictures() {
+    if (loaders === 2) return;
+    loaders += 1;
+    await null;  // until all letters are drawn: the newest picture comes first
+    while (pictures.length) {
+      const [img, src] = pictures.pop();
+      if (!img.isConnected) continue;  // of somebody who is no longer shown
+      await new Promise((done) => { img.onload = img.onerror = done; img.src = src; });
+    }
+    loaders -= 1;
+  }
+
   function renderLetters() {
     const feed = $("chat-feed");
-    feed.replaceChildren();
-    const msgs = [...(overview?.messages || []), ...commandReplies.filter((r) => r.being_id === activeBeingId)];
-    if (!msgs.length) {
-      feed.appendChild(el("p", { class: "muted", text: t("no_messages") }));
-      return;
+    const known = new Map([...feed.children].map((node) => [node.dataset.key, node]));
+    const rows = [];
+    const row = (key, draw) => {
+      const node = known.get(key) || draw();
+      node.dataset.key = key;
+      rows.push(node);
+    };
+    const b = overview?.being || { name: "Anima", status: "sleeping" };
+    const bName = b.name || "Anima";
+    const initial = initialOf(bName);
+    const msgs = [];
+    const replies = commandReplies.filter((r) => r.being_id === activeBeingId);
+    for (const m of overview?.messages || []) {  // a reply of the home stays between the letters where it was given
+      while (replies.length && m.id > replies[0].after) msgs.push(replies.shift());
+      msgs.push(m);
     }
+    msgs.push(...replies);
+
+    if (overview?.first_letter < overview?.messages?.[0]?.id) {
+      row(`older ${lang}`, () => el("div", { class: "msg-row system" },
+        el("button", { type: "button", class: "btn small ghost", text: t("older_letters"), onclick: (ev) => runButtonAction(ev, loadOlderLetters) })));
+    }
+    if (!msgs.length) {
+      row(`empty ${lang} ${bName} ${greetingForHour()}`, () => el(
+        "div",
+        { class: "chat-empty" },
+        el("div", { class: "empty-orb", text: initial }),
+        el("h2", { text: `${greetingForHour()} — ${bName}` }),
+        el("p", { text: t("no_messages") }),
+        el(
+          "div",
+          { class: "starter-grid" },
+          el("button", { type: "button", class: "starter-chip", text: `◈ ${t("starter_briefing")}`, onclick: () => sendQuickPrompt("/briefing") }),
+          el("button", {
+            type: "button",
+            class: "starter-chip",
+            text: `✦ ${t("starter_critique")}`,
+            onclick: () => sendQuickPrompt(lang === "uk" ? "Ось моя ідея — розбери її критично і скажи прямо, де слабкі місця: " : "Here is an idea — stress-test it honestly and tell me where it's weak: "),
+          }),
+          el("button", { type: "button", class: "starter-chip", text: `◉ ${t("starter_status")}`, onclick: () => sendQuickPrompt("/status") }),
+          el("button", { type: "button", class: "starter-chip", text: `⬡ ${t("starter_mcp")}`, onclick: () => openSettings("mcp") }),
+        ),
+      ));
+    }
+
     const ttsReady = Boolean(homeState?.tts?.configured);
-    for (const m of msgs) {
+    const drawLetter = (m) => {
       const role = m.sender_type === "creator" ? "creator" : (m.sender_type === "system" ? "system" : "being");
-      const who = role === "creator" ? t("creator") : (role === "system" ? t("system") : overview.being.name);
-      const when = m.created_at ? m.created_at.slice(0, 16).replace("T", " ") : "";
+      const who = role === "creator" ? t("creator") : (role === "system" ? t("system") : bName);
+      const when = localTime(m.created_at);
       const meta = el("div", { class: "msg-meta" }, el("strong", { text: who }), el("span", { text: when }));
+
       if (role === "being" && m.id && ttsReady) {
         const playBtn = el("button", {
           type: "button",
           class: "btn small ghost",
           text: t("listen"),
           onclick: async () => {
-            if (activeAudio) {
-              activeAudio.pause();
-              activeAudio = null;
-              playBtn.textContent = t("listen");
-              return;
+            const before = activeAudio;
+            if (before) {
+              before.stop();
+              if (before.button === playBtn) return;  // else go on with this letter
             }
             playBtn.disabled = true;
+            const audio = new Audio(`/api/tts/${m.id}`);
+            audio.button = playBtn;
+            audio.stop = () => {
+              audio.pause();
+              playBtn.textContent = t("listen");
+              if (activeAudio === audio) activeAudio = null;
+            };
+            audio.addEventListener("ended", audio.stop);
+            activeAudio = audio;
+            playBtn.textContent = t("playing");
             try {
-              const audio = new Audio(`/api/tts/${m.id}`);
-              activeAudio = audio;
-              playBtn.textContent = t("playing");
-              audio.addEventListener("ended", () => {
-                activeAudio = null;
-                playBtn.textContent = t("listen");
-              });
               await audio.play();
             } catch (err) {
-              activeAudio = null;
-              playBtn.textContent = t("listen");
-              showToast(err.message || "Audio playback failed");
+              if (activeAudio !== audio) return;  // stopped before it began
+              audio.stop();
+              // The player does not tell why the home has refused it.
+              const answer = await fetch(audio.src).then((res) => (res.ok ? {} : res.json())).catch(() => ({ error: t("no_connection") }));
+              showToast(answer.error || err.message || t("action_failed"));
             } finally {
               playBtn.disabled = false;
             }
@@ -440,23 +1378,89 @@
         });
         meta.appendChild(playBtn);
       }
-      const children = [meta, el("div", { text: m.content })];
+
+      const contentNode = role === "being" ? renderMarkdown(m.content) : el("div", { class: "md-body", text: m.content });
       const atts = Array.isArray(m.attachments) ? m.attachments : [];
-      const imgAtts = atts.filter((a) => a && a.kind === "image" && a.filename);
-      if (imgAtts.length) {
-        const imgBox = el("div", { class: "msg-images" });
-        for (const a of imgAtts) {
-          imgBox.appendChild(el("img", {
-            class: "msg-img",
-            src: `/api/media/${encodeURIComponent(a.filename)}`,
-            alt: a.filename,
-          }));
+      const imgBox = el("div", { class: "msg-images" });
+      atts.forEach((a, n) => {
+        if (!a?.filename) return;
+        const sent = `/api/messages/${m.id}/files/${n}`;
+        const refusal = async () => {  // she may have changed or removed the file since, and only the answer itself says so
+          const res = await fetch(sent);
+          if (!res.ok) return (await res.json()).error;
+          res.body?.cancel();
+          return "";
+        };
+        if (a.kind === "image" || (a.kind === "room_file" && /^image\/(png|jpeg|webp)$/.test(a.mime_type))) {
+          const img = el("img", { class: "msg-img", alt: a.filename,
+            onerror: async (ev) => {
+              const why = a.kind === "image" ? "" : await refusal().catch(() => "");
+              ev.target.replaceWith(el("span", { class: "msg-file", text: `📎 ${a.filename}${why ? ": " + why : ""}` }));
+            } });
+          imgBox.append(img);
+          pictures.push([img, a.kind === "image" ? `/api/media/${encodeURIComponent(a.filename)}` : sent]);
+          loadPictures();
+        } else if (a.kind === "room_file") {
+          imgBox.append(el("a", { class: "msg-file", href: sent, download: a.filename, text: `📎 ${a.filename}`,
+            onclick: () => refusal().then((why) => why && showToast(why)).catch(() => showToast(t("no_connection"))) }));
+        } else {
+          imgBox.append(el("span", { class: "msg-file", text: `📎 ${a.filename}` }));
         }
-        children.push(imgBox);
+      });
+
+      let bubble;
+      if (role === "being") {
+        bubble = el(
+          "div",
+          { class: "msg being" },
+          el("div", { class: "msg-avatar", text: initial }),
+          el("div", { class: "msg-content-col" }, meta, contentNode, imgBox.children.length ? imgBox : null),
+        );
+      } else {
+        bubble = el("div", { class: "msg " + role }, meta, contentNode, imgBox.children.length ? imgBox : null);
       }
-      feed.appendChild(el("div", { class: "msg " + role }, ...children));
+      return el("div", { class: "msg-row " + role }, bubble);
+    };
+    for (const m of msgs) {
+      row(JSON.stringify([m.id ?? m.created_at, lang, bName, ttsReady, m.sender_type, m.created_at, m.content, m.attachments]), () => drawLetter(m));
     }
-    feed.scrollTop = feed.scrollHeight;
+
+    if (b.status === "awake" || b.status === "dreaming") {
+      row(`awake ${lang} ${bName}`, () => el(
+        "div",
+        { class: "thinking-pill" },
+        el("div", { class: "thinking-dots" }, el("span"), el("span"), el("span")),
+        el("span", { text: `${bName}: ${t("waking_now")}` }),
+      ));
+    }
+
+    if (activeAudio && !rows.some((node) => node.contains(activeAudio.button))) activeAudio.stop();  // nothing else would stop it
+    // Rows that have not changed stay in place, with the selected text and the sound that plays in them.
+    const newest = rows.filter((node) => node.querySelector(".msg")).at(-1);
+    const newestId = String(msgs.at(-1)?.id ?? msgs.at(-1)?.created_at);
+    const arrived = newest && feed.dataset.newest !== newestId;  // not only drawn anew, in another language
+    const other = feed.dataset.being !== activeBeingId;
+    feed.dataset.being = activeBeingId;
+    feed.dataset.newest = newestId;
+    const top = feed.getBoundingClientRect().top;
+    const reading = followLetters || other ? null
+      : rows.find((node) => node.querySelector(".msg") && node.isConnected && node.getBoundingClientRect().bottom > top);
+    const stood = reading?.getBoundingClientRect().top;
+    for (const node of [...feed.children]) if (!rows.includes(node)) node.remove();
+    rows.forEach((node, at) => { if (feed.children[at] !== node) feed.insertBefore(node, feed.children[at] || null); });
+    if (reading) feed.scrollTop += reading.getBoundingClientRect().top - stood;  // Safari does not do this by itself
+    for (const node of rows) if (node.offsetHeight) node.dataset.height ??= node.offsetHeight;  // its pictures may come later
+    if (other || (arrived && !newest.classList.contains("being"))) toNewestLetter();
+    else if (followLetters) keepNewestLetter();
+    else if (arrived && activeTab === "letters") showToast(t("letter_below"));
+  }
+
+  async function loadOlderLetters() {
+    const first = overview.messages[0].id;
+    const older = await api(`/api/beings/${encodeURIComponent(activeBeingId)}/letters?before=${first}`);
+    if (overview.messages[0]?.id !== first) return;  // somebody else is shown by now
+    overview.messages.unshift(...older.messages);
+    renderLetters();
   }
 
   function renderMind() {
@@ -470,7 +1474,7 @@
     const addCard = (title, content) => {
       if (!content || (Array.isArray(content) && !content.length)) return;
       const body = Array.isArray(content) ? content.map((x) => `• ${x}`).join("\n") : String(content);
-      panel.appendChild(el("div", { class: "card" }, el("h3", { text: title }), el("p", { class: "card-text", text: body })));
+      panel.appendChild(el("div", { class: "card", "data-key": title }, el("h3", { text: title }), el("p", { class: "card-text", text: body })));
     };
 
     addCard(t("self_who"), id.narrative || "—");
@@ -484,7 +1488,7 @@
 
     if (overview.relationships?.length) {
       const lines = overview.relationships.map(
-        (r) => `${r.from_name} → ${r.to_name}: ${r.proposed_kind} (${r.status})${r.note ? " — " + r.note : ""}`,
+        (r) => `${r.from_name} → ${r.to_name}: ${r.proposed_kind} (${stateWord(r.status)})${r.note ? " — " + r.note : ""}`,
       );
       addCard(t("self_relationships"), lines);
     }
@@ -493,6 +1497,34 @@
       addCard(t("self_feeds"), flines);
     }
   }
+
+  // A long text has a scroll bar of its own. After something is drawn anew he goes on reading where he was.
+  function placesIn(box) {
+    const at = (node) => `${entryOf(node)} ${[...(node.closest("[data-key]") || box).querySelectorAll(".code-view")].indexOf(node)}`;
+    const places = new Map([...box.querySelectorAll(".code-view")].filter((node) => node.scrollTop).map((node) => [at(node), node.scrollTop]));
+    return () => { for (const node of places.size ? box.querySelectorAll(".code-view") : []) node.scrollTop = places.get(at(node)) || 0; };
+  }
+
+  // What stands in an entry is fetched when he opens it, and again after each refresh, which opens it anew.
+  function fillWhenOpen(entry, known, id, kind, views) {
+    let shown;
+    const show = () => {
+      const goOn = placesIn(entry);
+      entry.replaceChildren(entry.firstChild, ...views(shown = known.get(id)));
+      goOn();
+    };
+    if (known.has(id)) show();
+    const address = `/api/beings/${encodeURIComponent(activeBeingId)}/${kind}/${id}`;
+    entry.addEventListener("toggle", () => {
+      if (!entry.open) return;
+      api(address).then((answer) => {
+        known.set(id, answer);
+        if (JSON.stringify(answer) !== JSON.stringify(shown)) show();
+      }).catch((err) => showToast(err.message));
+    });
+  }
+
+  const wholeNotes = new Map();  // those that he has opened
 
   function renderNotes() {
     const panel = $("panel-notes");
@@ -505,18 +1537,19 @@
     for (const n of notes) {
       const card = el(
         "div",
-        { class: "card" },
+        { class: "card", "data-key": `note${n.id}` },
         el("h3", { text: n.title }),
-        el("p", { class: "muted", text: n.updated_at.slice(0, 16).replace("T", " ") }),
-        el("p", { class: "card-text", text: n.content }),
+        el("p", { class: "muted", text: localTime(n.updated_at) }),
+        renderMarkdown(n.content),
       );
-      if (n.versions?.length) {
-        const det = el("details", {}, el("summary", { text: `${t("versions")} (${n.versions.length})` }));
-        for (const v of n.versions) {
-          det.appendChild(el("pre", { class: "code-view", text: `[${v.saved_at.slice(0, 16)}]\n${v.content}` }));
-        }
+      const add = (part, summary, views) => {
+        const det = el("details", { "data-key": `note${n.id}-${part}` }, el("summary", { text: summary }));
+        fillWhenOpen(det, wholeNotes, n.id, "notes", views);
         card.appendChild(det);
-      }
+      };
+      if (n.whole) add("whole", `${t("whole_note")} (${n.whole})`, (note) => [renderMarkdown(note.content)]);
+      if (n.versions) add("versions", `${t("versions")} (${n.versions})`, (note) => note.versions.map((v) =>
+        el("pre", { class: "code-view", text: `[${localTime(v.saved_at)}]\n${v.content}` })));
       panel.appendChild(card);
     }
   }
@@ -532,14 +1565,9 @@
     } else {
       for (const p of pos) {
         const pct = Math.round((p.confidence || 0) * 100);
-        const body = `${p.stance}\n\n${p.reasoning}${p.counterargument ? `\n\nCounterargument: ${p.counterargument}` : ""}`;
+        const body = `${p.stance}\n\n${p.reasoning}${p.counterargument ? `\n\n${t("counterargument")}: ${p.counterargument}` : ""}`;
         panel.appendChild(
-          el(
-            "div",
-            { class: "card" },
-            el("h3", { text: `${p.topic} (${pct}%)` }),
-            el("p", { class: "card-text", text: body }),
-          ),
+          el("div", { class: "card", "data-key": `position${p.id}` }, el("h3", { text: `${p.topic} (${pct}%)` }), el("p", { class: "card-text", text: body })),
         );
       }
     }
@@ -552,17 +1580,18 @@
         panel.appendChild(
           el(
             "div",
-            { class: "card" },
+            { class: "card", "data-key": `model${mm.id}` },
             el(
               "div",
               {},
               el("strong", { text: mm.subject }),
+              " ",
               el("span", { class: "badge", text: `${pct}%` }),
               el("span", { class: "badge", text: `${mm.evidence_count || 1}x` }),
-              el("span", { class: "muted", text: (mm.updated_at || "").slice(0, 16).replace("T", " ") }),
+              el("span", { class: "muted", text: localTime(mm.updated_at) }),
             ),
             el("p", { class: "card-text", text: mm.summary }),
-            mm.caveat ? el("p", { class: "muted", text: `Open check: ${mm.caveat}` }) : null,
+            mm.caveat ? el("p", { class: "muted", text: `${t("open_check")}: ${mm.caveat}` }) : null,
           ),
         );
       }
@@ -577,20 +1606,28 @@
         panel.appendChild(
           el(
             "div",
-            { class: "card" },
+            { class: "card", "data-key": `memory${m.id}` },
             el(
               "div",
               {},
               el("span", { class: "badge", text: m.kind }),
               el("span", { class: "badge", text: `★ ${m.importance}` }),
-              m.superseded_by ? el("span", { class: "badge", text: `superseded → #${m.superseded_by}` }) : null,
-              el("span", { class: "muted", text: m.created_at.slice(0, 16).replace("T", " ") }),
+              m.superseded_by ? el("span", { class: "badge", text: `${t("superseded")} → #${m.superseded_by}` }) : null,
+              el("span", { class: "muted", text: localTime(m.created_at) }),
             ),
             el("p", { class: "card-text", text: m.content }),
           ),
         );
       }
     }
+  }
+
+  const wakingSteps = new Map();  // of the wakings that he has opened
+
+  function stepText(step) {
+    if (step.role === "tool") return `← ${step.tool_name || "tool"}: ${step.content}`;
+    return [step.thinking && `[thinking]\n${step.thinking}`, step.text, ...step.tool_calls.map((tc) => `→ ${tc.name}(${JSON.stringify(tc.arguments)})`)]
+      .filter(Boolean).join("\n\n");
   }
 
   function renderJournal() {
@@ -604,38 +1641,29 @@
     for (const ep of eps) {
       const card = el(
         "div",
-        { class: "card" },
+        { class: "card", "data-key": `waking${ep.id}` },
         el(
           "div",
           {},
           el("strong", { text: `#${ep.id} · ${ep.trigger}` }),
-          el("span", { class: "badge", text: ep.status }),
+          " ",
+          el("span", { class: "badge", text: stateWord(ep.status) }),
           el("span", { class: "badge", text: ep.model }),
-          el("span", { class: "muted", text: ep.started_at.slice(0, 16).replace("T", " ") }),
+          el("span", { class: "muted", text: localTime(ep.started_at) }),
         ),
-        el("p", { class: "card-text", text: ep.summary || "(in progress)" }),
+        el("p", { class: "card-text", text: ep.summary || t("in_progress") }),
       );
-      if (ep.messages?.length) {
-        const det = el("details", {}, el("summary", { text: `${t("inner_thought")} & ${t("tool_call")} (${ep.steps} steps)` }));
-        for (const msg of ep.messages) {
-          if (msg.role === "assistant") {
-            const chunks = [];
-            if (msg.thinking) chunks.push(`[thinking]\n${msg.thinking}`);
-            if (msg.text) chunks.push(msg.text);
-            for (const tc of (msg.tool_calls || [])) {
-              chunks.push(`→ ${tc.name}(${JSON.stringify(tc.arguments)})`);
-            }
-            if (chunks.length) det.appendChild(el("pre", { class: "code-view", text: chunks.join("\n\n") }));
-          } else if (msg.role === "tool") {
-            det.appendChild(el("pre", { class: "code-view", text: `← ${msg.tool_name || "tool"}: ${String(msg.content).slice(0, 500)}` }));
-          }
-        }
+      if (ep.steps) {
+        const det = el("details", {}, el("summary", { text: `${t("inner_thought")} & ${t("tool_call")} (${t("steps")}: ${ep.steps})` }));
+        fillWhenOpen(det, wakingSteps, ep.id, "wakings", (waking) => waking.steps.map(stepText).filter(Boolean)
+          .map((text) => el("pre", { class: "code-view", text })));
         card.appendChild(det);
       }
       panel.appendChild(card);
     }
   }
 
+  const openFiles = new Map();  // what somebody is reading in a room
   function renderRoom() {
     const panel = $("panel-room");
     panel.replaceChildren();
@@ -645,28 +1673,35 @@
       return;
     }
     for (const f of files) {
-      const pre = el("pre", { class: "code-view" });
-      pre.hidden = true;
+      const key = `${activeBeingId}/${f.path}`;
+      const box = el("div");
+      const show = ({ content, picture }) => {
+        const goOn = placesIn(box);
+        box.replaceChildren(picture ? el("img", { src: picture, alt: f.path }) : el("pre", { class: "code-view", text: content }));
+        goOn();
+      };
+      const read = async () => {
+        openFiles.set(key, await api(`/api/beings/${encodeURIComponent(activeBeingId)}/room?path=${encodeURIComponent(f.path)}`));
+        show(openFiles.get(key));
+      };
+      if (openFiles.has(key)) {
+        show(openFiles.get(key));
+        read().catch(() => {});  // it may have been written since
+      }
       const btn = el("button", {
         type: "button",
         class: "btn small ghost",
-        text: "Read",
-        onclick: async () => {
-          if (!pre.hidden) { pre.hidden = true; return; }
-          const res = await api(`/api/beings/${encodeURIComponent(activeBeingId)}/room?path=${encodeURIComponent(f.path)}`);
-          pre.textContent = res.content;
-          pre.hidden = false;
-        },
+        text: t("read"),
+        onclick: (ev) => runButtonAction(ev, async () => {
+          if (openFiles.delete(key)) box.replaceChildren();
+          else await read();
+        }),
       });
       panel.appendChild(
-        el(
-          "div",
-          { class: "card" },
-          el("div", { class: "section-row" }, el("strong", { text: `${f.path} (${f.size} B)` }), btn),
-          pre,
-        ),
+        el("div", { class: "card", "data-key": key }, el("div", { class: "section-row" }, el("strong", { text: `${f.path} (${f.size} B)` }), btn), box),
       );
     }
+    if (overview.older_files) panel.appendChild(el("p", { class: "muted", text: `${t("older_files")}: ${overview.older_files}` }));
   }
 
   function renderAnimals() {
@@ -686,26 +1721,26 @@
       const bonds = (a.bonds || []).map((b) => `${b.being_name || b.being_id}: ${Number(b.bond).toFixed(1)}/10`).join(" · ");
       const card = el(
         "div",
-        { class: "card" },
+        { class: "card", "data-key": `animal${a.id ?? a.name}` },
         el(
           "div",
           { class: "section-row" },
           el("h3", { text: `${a.name} (${a.species})` }),
-          el("span", { class: "badge", text: `${a.doing} · via ${a.last_by}` }),
+          el("span", { class: "badge", text: `${a.doing} · ${t("animal_by")} ${a.last_by}` }),
         ),
         el("p", {
           class: "muted",
-          text: `${temps}${a.adopted_by_name ? ` · adopted by ${a.adopted_by_name}` : ""}${bonds ? ` · bonds: ${bonds}` : ""}`,
+          text: `${temps}${a.adopted_by_name ? ` · ${t("animal_adopted")} ${a.adopted_by_name}` : ""}${bonds ? ` · ${t("animal_bonds")}: ${bonds}` : ""}`,
         }),
         el("p", {
           class: "card-text",
-          text: `Mood ${Number(a.mood).toFixed(1)}/10 · Energy ${Number(a.energy).toFixed(1)}/10 · Hunger ${Number(a.hunger).toFixed(1)}/10`,
+          text: ["mood", "energy", "hunger"].map((k) => `${t("animal_" + k)} ${Number(a[k]).toFixed(1)}/10`).join(" · "),
         }),
       );
       if (a.recent_events?.length) {
-        const det = el("details", {}, el("summary", { text: `Recent activity (${a.recent_events.length})` }));
+        const det = el("details", {}, el("summary", { text: `${t("animal_events")} (${a.recent_events.length})` }));
         for (const ev of a.recent_events) {
-          det.appendChild(el("pre", { class: "code-view", text: `[${ev.created_at.slice(0, 16)} · ${ev.by}] ${ev.summary}` }));
+          det.appendChild(el("pre", { class: "code-view", text: `[${localTime(ev.created_at)} · ${ev.by}] ${ev.summary}` }));
         }
         card.appendChild(det);
       }
@@ -713,52 +1748,593 @@
     }
   }
 
+  // A refresh comes with every event in the home. It must not close, move or take away what somebody is using.
+  const drawn = new Map();
+  const entryOf = (node) => node.closest("[data-key]")?.dataset.key;
+
+  // Finds a control again after its list was drawn anew: by its entry and its number there, as its text may have changed.
+  function refind(node) {
+    const box = [...drawn.keys()].find((part) => part.contains(node));
+    const entry = entryOf(node);
+    const controls = () => (box && entry ? [...box.querySelectorAll("button, summary")].filter((one) => entryOf(one) === entry) : []);
+    const at = controls().indexOf(node);
+    return () => (node.isConnected ? node : controls()[at]);
+  }
+
+  function redraw(box, data, draw) {
+    const now = JSON.stringify([lang, activeBeingId, data]);
+    if (drawn.get(box) === now) return;
+    drawn.set(box, now);
+    const open = new Set([...box.querySelectorAll("details[open]")].map(entryOf));
+    const focused = box.contains(document.activeElement) && refind(document.activeElement);
+    // The entry that he reads keeps its place, also if a new one comes above it.
+    const top = box.scrollTop > 0 || open.size ? box.getBoundingClientRect().top : Infinity;
+    const reading = [...box.children].find((node) => node.dataset.key && node.getBoundingClientRect().bottom > top);
+    const stood = reading?.getBoundingClientRect().top;
+    const goOn = placesIn(box);
+    draw();
+    for (const node of box.querySelectorAll("details")) node.open = open.has(entryOf(node));
+    goOn();
+    const again = reading && [...box.children].find((node) => node.dataset.key === reading.dataset.key);
+    if (again) box.scrollTop += again.getBoundingClientRect().top - stood;
+    if (focused) focused()?.focus({ preventScroll: true });
+  }
+
+  // A button that is exchanged between press and release would swallow the click. Not every release is reported.
+  let drawAt = 0;
+  let drawLater = null;
+  document.addEventListener("pointerdown", () => { drawAt = Date.now() + 2000; }, true);
+  for (const end of ["pointerup", "pointercancel"]) document.addEventListener(end, () => { drawAt = Date.now() + 50; }, true);
+
+  // The second tap of two can hit a button that has just come under his finger: that of the next request, or "Send" below the settings that he has saved.
+  // For a second it does not count there. `detail` does not tell, because with a finger some browsers call each tap the first one.
+  let tap = null;
+  let slipped = false;
+  new MutationObserver(() => { if (tap && !tap.gone && !tap.on.getClientRects().length) tap.gone = Date.now(); })
+    .observe(document.body, { subtree: true, childList: true, attributes: true });
+  document.addEventListener("click", (ev) => {
+    slipped = ev.detail > 0 && tap?.gone && !tap.on.contains(ev.target) && Date.now() - tap.gone < 1000
+      && Math.hypot(ev.clientX - tap.x, ev.clientY - tap.y) < 40;
+    const on = ev.detail && ev.target.closest("button, dialog");  // 0 with the keyboard
+    if (!slipped) tap = on && { on, x: ev.clientX, y: ev.clientY };
+  }, true);
+
   function renderAll() {
-    renderBeings();
+    clearTimeout(drawLater);
+    if (Date.now() < drawAt) {
+      drawLater = setTimeout(renderAll, 50);
+      return;
+    }
+    const act = activityData;
+    const shown = homeState?.beings?.find((b) => b.id === activeBeingId);
+    if (activeTab === "letters" && shown && isUnread(shown)) markSeen([shown]);
+    const unread = (homeState?.beings || []).filter(isUnread);
+    document.querySelector('[data-tab="letters"]').classList.toggle("unread", unread.includes(shown));
+    $("btn-toggle-sidebar").classList.toggle("unread", unread.some((b) => b !== shown));
+    redraw($("beings-list"), [homeState?.beings, unread.map((b) => b.id)], renderBeings);
     renderHeader();
     renderLetters();
-    renderMind();
-    renderNotes();
-    renderPositions();
-    renderJournal();
-    renderAnimals();
-    renderRoom();
+    redraw($("panel-mind"), [overview?.being?.identity, overview?.being?.state?.focus_threads, overview?.relationships, overview?.feeds], renderMind);
+    redraw($("panel-activity"), [act, act?.being_id === requestedBeingId], renderActivity);
+    redraw($("panel-notes"), overview?.notes, renderNotes);
+    redraw($("panel-positions"), [overview?.positions, overview?.mental_models, overview?.memories], renderPositions);
+    redraw($("panel-journal"), overview?.episodes, renderJournal);
+    redraw($("panel-animals"), [homeState?.jev_configured, overview?.animals || homeState?.animals], renderAnimals);
+    redraw($("panel-room"), [overview?.room_files, overview?.older_files], renderRoom);
+    renderApprovalBanner();
+    if ($("settings-dialog")?.open) redraw($("settings-form"), [homeState, act?.monitors, act?.email_triage], renderSettingsDynamicLists);
+  }
+
+  function formatApprovalPayload(item) {
+    const p = item?.payload;
+    if (!p || typeof p !== "object" || !Object.keys(p).length) return "";
+    if (item.action_type === "send_email") {
+      const sender = String(p.from || "(unverified)");
+      const to = String(p.to || "(missing)");
+      const subj = String(p.subject || "(no subject)");
+      const body = String(p.body || "");
+      return `From: ${sender} | To: ${to} | Subject: ${subj}\n${body}`;
+    }
+    const holds = p.holds_home ? `\n${t("approve_holds_home")}` : "";
+    if (item.action_type === "register_mcp") {
+      // Quoted, an argument with spaces or line breaks cannot pass for something else.
+      const shown = (part) => (/^[\w@%+=:,./~-]+$/.test(part) ? part : JSON.stringify(part));
+      const tgt = p.transport === "http" ? String(p.url || "") : [p.command || "", ...(p.args || [])].map((x) => shown(String(x))).join(" ");
+      const envs = (p.env_keys || []).join(", ") || "(none)";
+      const priv = (p.allow_private ? " | allow_private=true" : "") + (p.replaces ? " | replaces the existing server of this name" : "");
+      const headers = Object.entries(p.headers || {}).map(([name, key]) => `${name}<-$${key}`).join(", ");
+      return `MCP for all residents: ${p.name || "?"} (${p.transport || "stdio"}${priv})\nTarget: ${tgt}${holds}\nEnv keys: ${envs}${headers ? `\nHeaders: ${headers}` : ""}${p.transport === "http" ? "" : `\n${t("approve_command")}`}`;
+    }
+    if (item.action_type === "add_connector") {
+      const note = p.kind === "calendar_cli_cmd" ? `\n${t("approve_command")}` : "";
+      return `Connector (${p.kind || "?"}): ${p.value || ""}${holds}${p.replaces ? `\nReplaces: ${p.replaces}` : ""}${note}`;
+    }
+    try {
+      return "Payload: " + JSON.stringify(p);
+    } catch (_) {
+      return "";
+    }
+  }
+
+  async function runButtonAction(ev, fn) {
+    if (ev?.detail > 1 || slipped) return;  // the second half of a double click may hit a button that has just appeared
+    const btn = ev?.currentTarget;
+    const again = btn && btn === document.activeElement && refind(btn);
+    const work = `${btn?.id} ${activeBeingId}`;
+    working.add(work);
+    if (btn) btn.disabled = true;  // which takes the focus from it
+    try {
+      await fn();
+    } catch (err) {
+      showToast(err?.message || t("action_failed"));
+    } finally {
+      working.delete(work);
+      if (btn) btn.disabled = false;
+      updateResidentControls();
+      if (again && document.activeElement === document.body) again()?.focus({ preventScroll: true });
+    }
+  }
+
+  async function approveAction(id) {
+    try {
+      const result = await api(`/api/approvals/${id}/approve`, { method: "POST", body: "{}" });
+      showToast("#" + id + " · " + (result.result || stateWord(result.status)));
+    } finally {
+      await loadState();
+    }
+  }
+
+  async function rejectAction(id) {
+    try {
+      await api('/api/approvals/' + id + '/reject', { method: "POST", body: "{}" });
+      showToast(`#${id} · ${t("rejected")}`);
+    } finally {
+      await loadState();
+    }
+  }
+
+  function renderApprovalBanner() {
+    const banner = $("approval-banner");
+    if (!banner) return;
+    const pending = homeState?.pending_approvals || [];
+    if (!pending.length) {
+      banner.hidden = true;
+      $("approval-banner-text").textContent = "";
+      delete $("btn-app-approve").dataset.id;
+      delete $("btn-app-reject").dataset.id;
+      return;
+    }
+    // A refresh must never retarget a held pointer or focused button.
+    const current = $("btn-app-approve").dataset.id;
+    const top = pending.find(item => String(item.id) === current) || pending[0];
+    const owner = homeState.beings.find(b => b.id === top.being_id);
+    const requester = owner ? owner.name + " (" + owner.id + ")" : top.being_id;
+    const detail = formatApprovalPayload(top);
+    $("approval-banner-text").textContent = detail
+      ? `🛡️ ${requester} #${top.id} [${top.action_type}] ${top.summary} — ${detail}`
+      : `🛡️ ${requester} #${top.id} [${top.action_type}] ${top.summary}`;
+    if (current !== String(top.id)) {
+      for (const action of ["approve", "reject"]) {
+        const button = $("btn-app-" + action);
+        const next = button.cloneNode(true);
+        next.disabled = false;
+        next.dataset.id = String(top.id);
+        next.addEventListener("click", ev => runButtonAction(ev, async () => {
+          if (!next.isConnected || banner.hidden || next.dataset.id !== String(top.id)) return;
+          if (action === "approve") return approveAction(top.id);
+          await rejectAction(top.id);
+        }));
+        button.replaceWith(next);
+      }
+    }
+    banner.hidden = false;
+  }
+
+  /* Who receives the creator's mail alerts. Empty while there is neither a mailbox nor a mail monitor. */
+  function triageRoute(act) {
+    const mail = act?.email_triage;
+    if (!mail || !((mail.enabled && mail.configured) || act.monitors?.some((m) => m.kind === "email_triage"))) return "";
+    if (!mail.enabled) return t("check_triage_disabled");
+    if (!mail.configured) return t("check_disabled");
+    const owner = act.beings?.find((b) => b.id === mail.owner);
+    return `${t("triage_route")} · ${owner ? `${owner.name} (${owner.id})` : mail.owner}`;
+  }
+
+  async function requestBriefing(id) {
+    if (!id || id !== requestedBeingId || id !== activeBeingId) return;
+    const r = await api("/api/briefing", { method: "POST", body: JSON.stringify({ being_id: id, async: true }) });
+    showToast(`${t("briefing_queued")}${r.day ? ` (${r.day})` : ""}`);
+    await loadState();
+  }
+
+  async function checkMonitor(m) {
+    const result = await api(`/api/monitors/${m.id}/check`, { method: "POST", body: "{}" });
+    const state = result.state || {};
+    const skipped = state.skipped || state.last_poll?.skipped;
+    const issue = state.last_error || state.error || (state.warnings || state.last_poll?.warnings || []).join(" ");
+    const outcome = skipped ? t("check_" + skipped) : state.down ? t("check_down")
+      : issue ? t("check_issue") : t("check_ok");
+    showToast([m.name, outcome, issue].filter(Boolean).join(" · "));
+    await loadState();
+  }
+
+  // What is wrong with a monitor that is on, for its owner to see at a glance
+  function troubleOf(m) {
+    if (!m.enabled) return "";
+    return m.last_state?.down ? [t("check_down"), m.last_state.error].filter(Boolean).join(": ") : m.problem;
+  }
+
+  function renderActivity() {
+    const panel = $("panel-activity");
+    if (!panel) return;
+    panel.replaceChildren();
+    const act = activityData;
+    if (!act) {
+      panel.appendChild(el("p", { class: "muted", text: "…" }));
+      return;
+    }
+
+    const isPaused = Boolean(act.paused);
+    const status = act.being?.status || "sleeping";
+    const bar = el(
+      "div",
+      { class: "activity-header-bar card", "data-key": act.being_id },
+      el(
+        "div",
+        { class: "row" },
+        el("span", { class: "badge " + (isPaused ? "urgent" : "ok"),  // who is awake goes on to the end of her waking
+          text: [isPaused && t("status_paused"), (!isPaused || status !== "sleeping") && t("status_" + status)].filter(Boolean).join(" · ") }),
+        el("strong", { text: act.being?.name || act.being_id }),
+        el("span", { class: "muted", text: act.being?.next_wake_at && !isPaused ? `${t("next_wake")}: ${localTime(act.being.next_wake_at)}` : "" }),
+      ),
+      el(
+        "div",
+        { class: "row" },
+        el("button", {
+          type: "button",
+          class: "btn small " + (isPaused ? "primary" : "ghost"),
+          text: isPaused ? t("resume") : t("pause"),
+          onclick: (ev) => runButtonAction(ev, async () => {
+            await api("/api/pause", { method: "POST", body: JSON.stringify({ paused: !isPaused }) });
+            await loadState();
+          }),
+        }),
+        el("button", {
+          type: "button",
+          class: "btn small ghost",
+          id: "btn-briefing",
+          text: t("trigger_briefing"),
+          disabled: requestedBeingId !== act.being_id ? "" : null,
+          onclick: (ev) => runButtonAction(ev, () => requestBriefing(act.being_id)),
+        }),
+      ),
+    );
+    panel.appendChild(bar);
+
+    const grid = el("div", { class: "activity-grid" });
+
+    // 1. Focus Threads + Creator Habits
+    const focusCard = el("div", { class: "card" }, el("h3", { text: t("act_focus") }));
+    const threads = act.focus_threads || [];
+    if (!threads.length) {
+      focusCard.appendChild(el("p", { class: "muted", text: t("act_none") }));
+    } else {
+      const ul = el("ul", { class: "compact-list" });
+      for (const th of threads) ul.appendChild(el("li", { text: th }));
+      focusCard.appendChild(ul);
+    }
+    const tel = act.habits?.telemetry || {};
+    const prof = act.habits?.profile || {};
+    if (tel.sample_count || Object.keys(prof).length) {
+      focusCard.appendChild(el("h4", { class: "subhead", text: t("act_habits") }));
+      const qh = tel.quiet_hours || [23, 8];
+      focusCard.appendChild(el("p", {
+        class: "muted",
+        text: `${t("habit_samples")}: ${tel.sample_count || 0} · ${t("habit_quiet")}: ${String(qh[0]).padStart(2, "0")}:00–${String(qh[1]).padStart(2, "0")}:00 · ${t("habit_style")}: ${t(`style_${tel.style_hint || "balanced"}`)}`,
+      }));
+      if (prof.routines?.length) focusCard.appendChild(el("p", { text: `${t("habit_routines")}: ` + prof.routines.join("; ") }));
+      if (prof.life_priorities?.length) focusCard.appendChild(el("p", { text: `${t("habit_priorities")}: ` + prof.life_priorities.join("; ") }));
+      if (prof.preferences?.length) focusCard.appendChild(el("p", { text: `${t("habit_preferences")}: ` + prof.preferences.join("; ") }));
+      if (prof.open_hypotheses?.length) focusCard.appendChild(el("p", { text: `${t("habit_hypotheses")}: ` + prof.open_hypotheses.join("; ") }));
+    }
+    grid.appendChild(focusCard);
+
+    // 2. Pending Approvals & Action Results
+    const appCard = el("div", { class: "card" }, el("h3", { text: t("act_approvals") }));
+    const apps = act.pending_approvals || [];
+    if (!apps.length) {
+      appCard.appendChild(el("p", { class: "muted", text: t("act_none") }));
+    } else {
+      for (const a of apps) {
+        const payloadPreview = formatApprovalPayload(a);
+        const itemEl = el(
+          "div",
+          { class: "act-item", "data-key": `approval${a.id}` },
+          el("div", {}, el("span", { class: "badge urgent", text: `#${a.id} ${a.action_type}` }), " ", el("span", { text: a.summary })),
+        );
+        if (payloadPreview) {
+          itemEl.appendChild(el("pre", { class: "code-view", text: payloadPreview }));
+        }
+        itemEl.appendChild(
+          el(
+            "div",
+            { class: "row" },
+            el("button", {
+              type: "button",
+              class: "btn small primary",
+              text: t("approve"),
+              onclick: (ev) => runButtonAction(ev, () => approveAction(a.id)),
+            }),
+            el("button", {
+              type: "button",
+              class: "btn small ghost",
+              text: t("reject"),
+              onclick: (ev) => runButtonAction(ev, () => rejectAction(a.id)),
+            }),
+          ),
+        );
+        appCard.appendChild(itemEl);
+      }
+    }
+    // Mail has its own list, in the order in which the deliveries ended.
+    const others = (act.recent_approvals || []).filter(
+      (a) => a.action_type !== "send_email" && ["executed", "failed"].includes(a.status) && a.result,
+    );
+    const mailed = act.recent_deliveries ?? (act.recent_approvals || []).filter(
+      (a) => a.action_type === "send_email" && ["sending", "executed", "failed", "delivery_unknown"].includes(a.status),
+    );
+    const deliveries = [...mailed, ...others.slice(0, 5)];
+    if (deliveries.length) {
+      appCard.appendChild(el("h4", { class: "subhead", text: t("act_email_results") }));
+      for (const a of deliveries) {
+        appCard.appendChild(el("p", { class: "act-item muted", text: `#${a.id} [${a.action_type}] · ${stateWord(a.status)} · ${a.result}` }));
+      }
+    }
+    grid.appendChild(appCard);
+
+    // 3. Background Subagent Tasks
+    const taskCard = el("div", { class: "card" }, el("h3", { text: t("act_tasks") }));
+    const tasks = act.background_tasks || [];
+    if (!tasks.length) {
+      taskCard.appendChild(el("p", { class: "muted", text: t("act_none") }));
+    } else {
+      for (const tk of tasks.filter((job, i) => i < 8 || ["queued", "running"].includes(job.status))) {
+        const badgeCls = tk.status === "running" || tk.status === "queued" ? "running" : (tk.status === "done" ? "ok" : "urgent");
+        const rowNode = el(
+          "div",
+          { class: "act-item", "data-key": `task${tk.id}` },
+          el("div", {}, el("span", { class: "badge " + badgeCls, text: `#${tk.id} ${stateWord(tk.status)} (${tk.steps}/${tk.max_steps})` }), " ", el("span", { text: tk.goal })),
+        );
+        if (tk.result_summary) rowNode.appendChild(el("p", { class: "muted", text: tk.result_summary.slice(0, 220) }));
+        if (tk.status === "running" || tk.status === "queued") {
+          rowNode.appendChild(el("button", {
+            type: "button",
+            class: "btn small ghost",
+            text: t("cancel"),
+            onclick: (ev) => runButtonAction(ev, async () => {
+              await api(`/api/tasks/${tk.id}/cancel`, { method: "POST", body: "{}" });
+              await loadState();
+            }),
+          }));
+        }
+        taskCard.appendChild(rowNode);
+      }
+    }
+    grid.appendChild(taskCard);
+
+    // 4. Monitors & Life Signals
+    const monCard = el("div", { class: "card" }, el("h3", { text: t("act_monitors") }));
+    const mons = act.monitors || [];
+    const route = triageRoute(act);
+    if (route) {
+      monCard.appendChild(el("p", { class: "triage-route", text: route }));
+      monCard.appendChild(el("p", { class: "muted", text: t("triage_rule") }));
+    }
+    if (!mons.length) {
+      monCard.appendChild(el("p", { class: "muted", text: t("act_none") }));
+    } else {
+      for (const m of mons) {
+        monCard.appendChild(
+          el(
+            "div",
+            { class: "act-item", "data-key": `monitor${m.id}` },
+            el("div", {}, el("span", { class: "badge " + (troubleOf(m) ? "urgent" : m.enabled ? "ok" : ""), text: m.kind }), " ", el("strong", { text: m.name }),
+              el("span", { class: "muted", text: ` · ${t("mon_every").replace("#", m.interval_minutes)}${m.enabled ? "" : ` · ${t("fed_off").toLowerCase()}`}` }),
+              troubleOf(m) ? el("div", { class: "muted", text: `⚠️ ${troubleOf(m)}` }) : null),
+            m.kind === "email_triage" ? el("button", {
+              type: "button",
+              class: "btn small ghost",
+              "data-triage-id": m.id,
+              "data-enabled": !!m.enabled,
+              text: t(m.enabled ? "triage_off" : "triage_on") + " " + act.being_id,
+              onclick: (ev) => runButtonAction(ev, async () => {
+                await api(`/api/monitors/${m.id}/toggle`, { method: "POST", body: JSON.stringify({ enabled: !m.enabled }) });
+                await loadState();
+              }),
+            }) : null,
+            el("button", {
+              type: "button",
+              class: "btn small ghost",
+              "data-check-id": m.id,
+              text: t("check_now"),
+              onclick: (ev) => runButtonAction(ev, () => checkMonitor(m)),
+            }),
+          ),
+        );
+      }
+    }
+    const sigs = act.life_signals || [];
+    if (sigs.length) {
+      monCard.appendChild(el("h4", { class: "subhead", text: t("act_signals") }));
+      for (const s of sigs.slice(0, 8)) {
+        const state = !s.consumed_at ? "pending" : s.episode_id ? "delivered" : "withdrawn";
+        const urgent = state === "pending" && s.severity === "urgent";
+        monCard.appendChild(
+          el(
+            "div",
+            { class: "act-item" },
+            el("div", {}, el("span", { class: "badge " + (urgent ? "urgent" : "ok"), text: `${t("signal_" + state)} · ${s.severity}/${s.category}` }), " ", el("strong", { text: s.title })),
+            el("p", { class: "muted", text: `${localTime(s.created_at)} · ${String(s.summary || "").slice(0, 180)}` }),
+          ),
+        );
+      }
+    }
+    grid.appendChild(monCard);
+
+    // 5. Skills, MCP Servers & Federation Peers
+    const skCard = el("div", { class: "card" }, el("h3", { text: t("act_skills") }));
+    const skills = act.skills || [];
+    if (!skills.length) {
+      skCard.appendChild(el("p", { class: "muted", text: t("act_none") }));
+    } else {
+      for (const sk of skills) {
+        skCard.appendChild(el("div", { class: "act-item" }, el("strong", { text: `${sk.name} (${sk.slug})` }), el("p", { class: "muted", text: sk.summary })));
+      }
+    }
+    skCard.appendChild(el("h4", { class: "subhead", text: t("act_peers") }));
+    const peers = act.peers || [];
+    const mcps = act.mcp_servers || [];
+    if (!peers.length && !mcps.length) {
+      skCard.appendChild(el("p", { class: "muted", text: t("act_none") }));
+    } else {
+      for (const p of peers) {
+        skCard.appendChild(el("div", { class: "act-item" }, el("strong", { text: `⇄ ${p.name}` }), el("span", { class: "muted", text: p.url })));
+      }
+      for (const s of mcps) {
+        const state = [s.transport, t("mcp_tools").replace("#", (s.tools_cache || []).length), s.enabled ? "" : t("fed_off").toLowerCase(),
+          s.last_error && `⚠ ${s.last_error.slice(0, 200)}`].filter(Boolean).join(" · ");
+        skCard.appendChild(el("div", { class: "act-item" }, el("strong", { text: `⬡ MCP: ${s.name}` }), el("span", { class: "muted", text: state })));
+      }
+    }
+    grid.appendChild(skCard);
+
+    // 6. Recent Wakings Timeline
+    const epCard = el("div", { class: "card" }, el("h3", { text: t("act_episodes") }));
+    const eps = act.recent_episodes || [];
+    if (!eps.length) {
+      epCard.appendChild(el("p", { class: "muted", text: t("act_none") }));
+    } else {
+      for (const ep of eps.slice(0, 10)) {
+        epCard.appendChild(
+          el(
+            "div",
+            { class: "act-item" },
+            el("div", {}, el("span", { class: "badge", text: `#${ep.id} ${ep.trigger}` }), " ", el("span", { class: "muted", text: `${localTime(ep.started_at)} · ${t("steps")}: ${ep.steps} · ${ep.mood || "-"}` })),
+            el("p", { text: ep.summary || t(ep.status === "running" ? "in_progress" : "quiet_waking") }),
+          ),
+        );
+      }
+    }
+    grid.appendChild(epCard);
+
+    panel.appendChild(grid);
+  }
+
+  async function askState() {
+    const version = ++stateVersion;
+    const state = await api("/api/state");
+    if (version > stateShown) [stateShown, homeState] = [version, state];  // an older answer can come later
+    return homeState;
   }
 
   async function loadState() {
-    homeState = await api("/api/state");
+    const load = ++loads;
+    const state = await askState();
+    if (load !== loads) return;
+    if (!seenLetters()) markSeen(state.beings);  // the first visit
     if (!localStorage.getItem("anima_ui_lang") && homeState.ui_language) {
       lang = homeState.ui_language;
     }
-    if (!homeState.beings.find((b) => b.id === activeBeingId) && homeState.beings.length) {
-      activeBeingId = homeState.beings[0].id;
-    }
     applyI18n();
-    await loadBeing();
+    const id = state.beings.some(b => b.id === requestedBeingId) ? requestedBeingId : state.beings[0]?.id;
+    if (id) await loadBeing(id);
   }
 
-  async function loadBeing() {
-    if (!activeBeingId) return;
-    overview = await api(`/api/beings/${encodeURIComponent(activeBeingId)}`);
-    renderAll();
+  let live = ["connected", ""];
+  function showLive(key = live[0], more = live[1]) {
+    live = [key, more];
+    $("live-status").textContent = [key && t(key === "connected" && homeState?.paused ? "home_paused" : key), more].filter(Boolean).join(": ");
   }
 
+  function updateResidentControls() {
+    const blocked = !overview || activeBeingId !== requestedBeingId;
+    for (const id of ["chat-input", "btn-send", "btn-attach-image", "open-model-modal",
+      "btn-slash-trigger", "btn-wake", "btn-quick-briefing", "btn-dream", "btn-lora", "btn-train-lora",
+      "btn-briefing", "btn-add-monitor"]) {
+      const control = $(id);
+      if (control) control.disabled = blocked || working.has(`${id} ${activeBeingId}`);  // a refresh comes in the middle of it
+    }
+    const busy = blocked || sending.has(activeBeingId);
+    $("chat-input").disabled = $("btn-attach-image").disabled = busy;
+    $("btn-send").disabled = busy || pendingImages.some(img => !img.data_b64);
+    $("attach-preview").inert = busy;
+    const actions = document.querySelector("#panel-activity .activity-grid");
+    if (actions) actions.inert = blocked;
+    if (blocked && $("model-dialog").open) $("model-dialog").close();
+  }
+
+  async function loadBeing(id = requestedBeingId) {
+    const version = ++viewVersion;
+    requestedBeingId = id;
+    updateResidentControls();
+    try {
+      const key = encodeURIComponent(id);
+      const [next, activity] = await Promise.all([
+        api(`/api/beings/${key}`),
+        api(`/api/activity?being=${key}`).catch(() => null),
+      ]);
+      if (version !== viewVersion) return;
+      if (next.being?.id !== id) throw new Error("Unexpected letter recipient");
+      if (id !== activeBeingId) {
+        const input = $("chat-input");
+        drafts.set(activeBeingId, { text: input.value, images: pendingImages });
+        const draft = drafts.get(id);
+        drafts.delete(id);
+        input.value = draft?.text ?? unsentDraft(id, next.messages);
+        pendingImages = draft?.images || [];
+        renderAttachPreview();
+        autoSizeTextarea(input);
+        updateSlashMenu();
+      } else if (!overview) {
+        $("chat-input").value = unsentDraft(id, next.messages);
+        autoSizeTextarea($("chat-input"));
+      }
+      // The home sends only the newest letters. Those that are on the page already stay there.
+      const letters = id === activeBeingId ? overview?.messages || [] : [];
+      const known = letters.findIndex((m) => m.id === next.messages?.[0]?.id);
+      if (known > 0) next.messages.unshift(...letters.slice(0, known));
+      activeBeingId = id;
+      try { sessionStorage.setItem("anima_shown", id); } catch (_) {}  // a very long draft has filled it
+      overview = next;
+      activityData = activity?.being_id === id ? activity : null;
+      renderAll();
+    } catch (err) {
+      if (version !== viewVersion) return;
+      requestedBeingId = activeBeingId;
+      throw err;
+    } finally {
+      if (version === viewVersion) updateResidentControls();
+    }
+  }
+
+  /* ---- Model Switcher ---- */
   function currentRoleModel() {
     const b = overview?.being;
-    if (activeModelRole === "background") return b?.background_model || homeState?.background_model || "";
-    if (activeModelRole === "fallback") return b?.fallback_model || homeState?.fallback_model || "";
+    if (activeModelRole === "background") return b?.background_model || "";
+    if (activeModelRole === "fallback") return b?.fallback_model || "";
     return b?.model || homeState?.default_model || "";
   }
 
   function renderCircuitSummary() {
     const b = overview?.being;
     const primary = b?.model || homeState?.default_model || "—";
-    const bg = b?.background_model || "(same as primary)";
-    const fb = b?.fallback_model || "(none)";
+    const bg = b?.background_model || t("role_same");
+    const fb = b?.fallback_model || t("role_none");
     $("model-circuit-summary").textContent = `${t("role_primary")}: ${primary}\n${t("role_background")}: ${bg}\n${t("role_fallback")}: ${fb}`;
     $("btn-clear-role").hidden = activeModelRole === "primary";
+    $("background-hint").hidden = activeModelRole !== "background";
     document.querySelectorAll("#model-role-switch .role-btn").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.role === activeModelRole);
+      choose(btn, btn.dataset.role === activeModelRole);
     });
   }
 
@@ -792,7 +2368,9 @@
       btnConn.hidden = false;
       btnDisc.hidden = true;
     } else if (st.pending && st.pending.state === "waiting") {
-      textEl.textContent = t("chatgpt_waiting");
+      textEl.textContent = `${t("chatgpt_waiting")} `;
+      const url = String(st.pending.url || "");
+      if (url.startsWith("https://")) textEl.append(el("a", { href: url, target: "_blank", rel: "noopener noreferrer", text: t("chatgpt_open") }));
       btnConn.hidden = false;
       btnDisc.hidden = true;
     } else if (st.pending && st.pending.state === "error") {
@@ -807,16 +2385,19 @@
   }
 
   async function loadModelsDialog() {
+    if (!$("model-dialog").open || modelTarget !== activeBeingId) return;
+    const version = ++catalogVersion;
     renderCircuitSummary();
+    $("custom-model-input").value = currentRoleModel();
     const localBox = $("local-models-list");
     const cloudBox = $("cloud-models-list");
     localBox.replaceChildren(el("p", { class: "muted", text: "…" }));
     cloudBox.replaceChildren();
 
     const catalog = await api("/api/models");
+    if (version !== catalogVersion || !$("model-dialog").open || modelTarget !== activeBeingId) return;
     renderChatGPTBanner(catalog.chatgpt);
     const current = currentRoleModel();
-    $("custom-model-input").value = current;
 
     localBox.replaceChildren();
     for (const req of (catalog.auth_required || [])) {
@@ -826,7 +2407,7 @@
       localBox.appendChild(el("p", { class: "muted", text: t("no_local_models") }));
     } else {
       for (const m of catalog.local) {
-        const meta = [m.provider, m.loaded === true ? "loaded" : null, m.context_length ? `${m.context_length} ctx` : null]
+        const meta = [m.provider, m.loaded === true ? t("model_loaded") : null, m.context_length ? `${t("model_context")} ${m.context_length}` : null]
           .filter(Boolean).join(" · ");
         localBox.appendChild(
           el(
@@ -834,6 +2415,7 @@
             {
               type: "button",
               class: "model-card" + (m.spec === current ? " selected" : ""),
+              "data-spec": m.spec,
               onclick: () => applyModel(m.spec),
             },
             el("span", { class: "model-card-title", text: m.model }),
@@ -845,6 +2427,7 @@
 
     cloudBox.replaceChildren();
     for (const c of (catalog.cloud || [])) {
+      const [ready, missing] = c.provider === "chatgpt" ? ["chatgpt_connected", "chatgpt_needed"] : ["key_set", "key_needed"];
       for (const spec of c.examples) {
         cloudBox.appendChild(
           el(
@@ -852,10 +2435,11 @@
             {
               type: "button",
               class: "model-card" + (spec === current ? " selected" : ""),
+              "data-spec": spec,
               onclick: () => applyModel(spec),
             },
             el("span", { class: "model-card-title", text: spec }),
-            el("span", { class: "model-card-meta", text: c.configured ? "API key set" : "needs API key in Settings" }),
+            el("span", { class: "model-card-meta", text: t(c.configured ? ready : missing) }),
           ),
         );
       }
@@ -863,46 +2447,457 @@
   }
 
   async function applyModel(spec) {
+    const target = modelTarget;
+    if (!$("model-dialog").open || target !== activeBeingId || target !== requestedBeingId) return;
+    const version = catalogVersion;
     const applyAll = $("apply-all-beings").checked;
     try {
       const res = await api("/api/model", {
         method: "POST",
-        body: JSON.stringify({ model: spec, role: activeModelRole, being_id: activeBeingId, apply_all: applyAll }),
+        body: JSON.stringify({ model: spec, role: activeModelRole, being_id: target, apply_all: applyAll }),
       });
-      showToast(`${t("model_switched")}[${res.role}] ${res.model || "(cleared)"}`);
+      showToast(`${t("model_switched")}[${res.role}] ${res.model || t("role_cleared")}${res.problem ? `. ${res.problem}` : ""}`);
       await loadState();
+      if (version !== catalogVersion || !$("model-dialog").open || target !== modelTarget) return;
       renderCircuitSummary();
       $("custom-model-input").value = currentRoleModel();
+      for (const card of document.querySelectorAll(".model-card")) card.classList.toggle("selected", card.dataset.spec === currentRoleModel());
     } catch (err) {
       showToast(err.message);
     }
   }
 
+  /* ---- Split-Pane Settings & Dynamic Resource Lists ---- */
+  function setSettingsSection(sec) {
+    activeSettingsSection = sec || "general";
+    document.querySelectorAll("#settings-nav .settings-nav-btn").forEach((btn) => {
+      choose(btn, btn.dataset.section === activeSettingsSection);
+    });
+    document.querySelectorAll(".settings-pane").forEach((pane) => {
+      pane.classList.toggle("active", pane.dataset.pane === activeSettingsSection);
+    });
+  }
+
+  function setStatusTag(id, ok, okText, offText) {
+    const node = $(id);
+    if (!node) return;
+    node.textContent = ok ? okText : offText;
+    node.classList.toggle("ok", Boolean(ok));
+  }
+
+  // A server is started without what the home does not have, and may call the key wrong that it never got.
+  const noValue = (server) => (server.missing_keys?.length ? `⚠ ${t("mcp_no_value").replace("#", server.missing_keys.join(", "))}` : "");
+
+  function renderSettingsDynamicLists(hs = homeState) {
+    const mcps = hs?.mcp_servers || [];
+    const peers = hs?.peers || [];
+    const mons = activityData?.monitors || [];
+    if ($("snav-mcp-count")) $("snav-mcp-count").textContent = String(mcps.length);
+    if ($("snav-peers-count")) $("snav-peers-count").textContent = String(peers.length);
+
+    setStatusTag("badge-connectors", hs?.connectors_enabled, t("tag_enabled"), t("fed_off"));
+    const mailbox = (hs?.email_imap_host || hs?.email_address) && !hs?.email_password_configured && !hs?.email_maildir_path;
+    const { email_configured: mail, email_problem: trouble } = hs?.connectors || {};
+    setStatusTag("badge-email", mail && !trouble, t("tag_configured"),
+      mail ? `⚠ ${t(`email_problem_${trouble}`)}` : t(mailbox ? "email_password_missing" : "check_disabled"));
+    setStatusTag("badge-github", hs?.github_configured, t("tag_token"), t("tag_keyless"));
+    const listener = hs?.federation_listener || "off";
+    setStatusTag("badge-federation", listener === "open", t("fed_open"),
+      ["off", "token"].includes(listener) ? t("fed_" + listener) : `${t("fed_closed")}: ${listener}`);
+
+    // MCP list
+    $("mcp-connectors-off").hidden = Boolean(hs?.connectors_enabled ?? true);
+    const mcpBox = $("settings-mcp-list");
+    if (mcpBox) {
+      mcpBox.replaceChildren();
+      if (!mcps.length) {
+        mcpBox.appendChild(el("p", { class: "muted", text: t("act_none") }));
+      } else {
+        for (const s of mcps) {
+          const target = s.transport === "http" ? s.url : `${s.command} ${(s.args || []).join(" ")}`.trim();
+          const toolCount = (s.tools_cache || []).length;
+          mcpBox.appendChild(
+            el(
+              "div",
+              { class: "resource-row", "data-key": `mcp${s.id}` },
+              el(
+                "div",
+                { class: "resource-meta" },
+                el("strong", { text: `${s.name} (${s.transport} · ${t("mcp_tools").replace("#", toolCount)})` }),
+                el("span", { text: [target, s.last_error && `⚠ ${s.last_error}`, noValue(s)].filter(Boolean).join(" · ") }),
+              ),
+              el(
+                "div",
+                { class: "row" },
+                el("button", {
+                  type: "button",
+                  class: "btn small ghost",
+                  text: t("mcp_sync"),
+                  onclick: (ev) => runButtonAction(ev, async () => {
+                    try {
+                      const r = await api(`/api/mcp/${encodeURIComponent(s.id)}/sync`, { method: "POST", body: "{}" });
+                      showToast(`${s.name}: ${t("mcp_tools").replace("#", r.tools_count || 0)}`);
+                    } finally {
+                      await loadState();
+                    }
+                  }),
+                }),
+                el("button", {
+                  type: "button",
+                  class: "btn small ghost",
+                  text: t(s.enabled ? "disable" : "enable"),
+                  onclick: (ev) => runButtonAction(ev, async () => {
+                    await api(`/api/mcp/${encodeURIComponent(s.id)}/toggle`, { method: "POST", body: JSON.stringify({ enabled: !s.enabled }) });
+                    await loadState();
+                  }),
+                }),
+                el("button", {
+                  type: "button",
+                  class: "btn small danger",
+                  ...removes(s.name),
+                  onclick: (ev) => runButtonAction(ev, async () => {
+                    await api(`/api/mcp/${encodeURIComponent(s.id)}/delete`, { method: "POST", body: "{}" });
+                    showToast(`${t("removed")}: ${s.name}`);
+                    await loadState();
+                  }),
+                }),
+              ),
+            ),
+          );
+        }
+      }
+    }
+
+    // Peers list
+    const peersBox = $("settings-peers-list");
+    if (peersBox) {
+      peersBox.replaceChildren();
+      if (!peers.length) {
+        peersBox.appendChild(el("p", { class: "muted", text: t("act_none") }));
+      } else {
+        for (const p of peers) {
+          peersBox.appendChild(
+            el(
+              "div",
+              { class: "resource-row", "data-key": `peer${p.name}` },
+              el("div", { class: "resource-meta" }, el("strong", { text: p.name }), el("span", { text: p.url })),
+              el(
+                "div",
+                { class: "row" },
+                el("button", {
+                  type: "button",
+                  class: "btn small ghost",
+                  text: t("peer_ping"),
+                  onclick: (ev) => runButtonAction(ev, async () => {
+                    const r = await api(`/api/peers/${encodeURIComponent(p.name)}/ping`, { method: "POST", body: "{}" });
+                    showToast(`${p.name}: ${t("peer_online")} (${r.remote?.instance || "ok"})`);
+                  }),
+                }),
+                el("button", {
+                  type: "button",
+                  class: "btn small danger",
+                  ...removes(p.name),
+                  onclick: (ev) => runButtonAction(ev, async () => {
+                    await api(`/api/peers/${encodeURIComponent(p.name)}/delete`, { method: "POST", body: "{}" });
+                    showToast(`${t("removed")}: ${p.name}`);
+                    await loadState();
+                  }),
+                }),
+              ),
+            ),
+          );
+        }
+      }
+    }
+
+    // Monitors list
+    const monsBox = $("settings-monitors-list");
+    if (monsBox) {
+      $("settings-monitors-title").textContent = `${t("monitors_of")} ${overview?.being?.name || activeBeingId} (${activeBeingId})`;
+      const route = triageRoute(activityData);
+      $("settings-triage-route").textContent = route && `${route}. ${t("triage_rule")}`;
+      monsBox.replaceChildren();
+      if (!mons.length) {
+        monsBox.appendChild(el("p", { class: "muted", text: t("act_none") }));
+      } else {
+        for (const m of mons) {
+          monsBox.appendChild(
+            el(
+              "div",
+              { class: "resource-row", "data-key": `monitor${m.id}` },
+              el(
+                "div",
+                { class: "resource-meta" },
+                el("strong", { text: `${m.name} [${m.kind}]` }),
+                el("span", { text: `${t("mon_every").replace("#", m.interval_minutes)} · ${t(m.enabled ? "tag_enabled" : "fed_off").toLowerCase()}` }),
+                troubleOf(m) ? el("span", { text: `⚠️ ${troubleOf(m)}` }) : null,
+              ),
+              el(
+                "div",
+                { class: "row" },
+                el("button", {
+                  type: "button",
+                  class: "btn small ghost",
+                  text: t("check_now"),
+                  onclick: (ev) => runButtonAction(ev, () => checkMonitor(m)),
+                }),
+                el("button", {
+                  type: "button",
+                  class: "btn small ghost",
+                  text: m.kind === "email_triage" ? `${t(m.enabled ? "triage_off" : "triage_on")} ${activeBeingId}` : t(m.enabled ? "disable" : "enable"),
+                  onclick: (ev) => runButtonAction(ev, async () => {
+                    await api(`/api/monitors/${m.id}/toggle`, { method: "POST", body: JSON.stringify({ enabled: !m.enabled }) });
+                    await loadState();
+                  }),
+                }),
+                el("button", {
+                  type: "button",
+                  class: "btn small danger",
+                  ...removes(m.name),
+                  onclick: (ev) => runButtonAction(ev, async () => {
+                    await api(`/api/monitors/${m.id}/delete`, { method: "POST", body: "{}" });
+                    showToast(`${t("removed")}: ${m.name}`);
+                    await loadState();
+                  }),
+                }),
+              ),
+            ),
+          );
+        }
+      }
+    }
+  }
+
+  // The fields of an entry that is not added yet
+  const NEW_ENTRY = { mcp: ["mcp-name", "mcp-command", "mcp-args", "mcp-url", "mcp-env-keys"], federation: ["peer-name", "peer-url"],
+    monitors: ["mon-name", "mon-url"] };
+  const clearNewEntry = (section) => NEW_ENTRY[section].forEach((id) => { $(id).value = ""; });
+  const newEntry = (section) => NEW_ENTRY[section].filter((id) => !$(id).closest("[hidden]")).map((id) => $(id).value.trim()).join("\n");
+  const adding = {};
+  async function addEntry(section, path, entry) {
+    // The home would replace the old entry of this name.
+    const known = { mcp: homeState?.mcp_servers, federation: homeState?.peers, monitors: activityData?.monitors }[section] || [];
+    if (known.some((one) => one.name.toLowerCase() === entry.name.toLowerCase())) throw new Error(t("name_taken").replace("#", entry.name));
+    const sent = adding[section] = newEntry(section);
+    try {
+      const res = await api(path, { method: "POST", body: JSON.stringify(entry) });
+      if (newEntry(section) === sent) clearNewEntry(section);  // the next one may be typed in already
+      return res;
+    } finally {
+      delete adding[section];
+    }
+  }
+
+  let settingsShown = {};
+  let settingsHome = {};
+  async function openSettings(section = "general") {
+    // The CLI may have changed settings since this tab last looked.
+    const hs = (await askState().catch(() => homeState)) || {};
+    if ($("settings-dialog").open) return;  // clicked twice on a slow line
+    for (const secret of document.querySelectorAll("#settings-form input[type=password]")) secret.value = "";
+    Object.keys(NEW_ENTRY).forEach(clearNewEntry);
+    $("mcp-transport").dispatchEvent(new Event("change"));  // after "Back" the browser itself fills in the choice again, and tells nobody
+    $("set-web-enabled").checked = Boolean(hs.web_enabled ?? true);
+    $("set-server-mode").checked = Boolean(hs.server_mode ?? true);
+    $("set-cu-mode").value = hs.computer_use_mode || "ask";
+    $("set-embedding-model").value = hs.embedding_model || "";
+    $("set-lora-base").value = hs.lora_base_model || "";
+    $("set-lora-auto").checked = Boolean(hs.lora_auto_monthly);
+    $("set-tts-mode").value = hs.tts?.voice_mode || "auto";
+    if ($("set-tts-rate")) $("set-tts-rate").value = String(hs.tts?.speaking_rate ?? 1.0);
+    const tts = hs.tts;
+    $("tts-status-line").textContent = tts?.configured
+      ? ["Chirp 3 HD", `${t("tts_keys")}: ${tts.keys_count}`, `${t("tts_left")}: ${Number(tts.total_remaining_chars).toLocaleString()}`,
+        `${t("tts_voice")}: ${tts.voice_default}`, `${t("tts_speed")}: ${Number(tts.speaking_rate ?? 1.0).toFixed(2)}×`].join(" · ")
+      : t("tts_missing");
+    $("set-tg-chat").value = hs.telegram_chat_id || "";
+    $("tg-state").textContent = hs.telegram_problem ? `${t("tg_refused")}: ${hs.telegram_problem}` : hs.telegram_chat_id ? "" : t("tg_first");
+    if ($("set-life-partner")) $("set-life-partner").checked = Boolean(hs.life_partner_mode ?? true);
+    if ($("set-briefing-enabled")) $("set-briefing-enabled").checked = Boolean(hs.morning_briefing_enabled ?? true);
+    if ($("set-briefing-time")) $("set-briefing-time").value = hs.morning_briefing_time || "08:30";
+    if ($("set-life-checkin")) $("set-life-checkin").checked = Boolean(hs.life_checkin_enabled ?? true);
+    if ($("set-user-timezone")) $("set-user-timezone").value = hs.user_timezone || "";
+    if ($("set-quiet-start")) $("set-quiet-start").value = String(hs.quiet_hours_start ?? 23);
+    if ($("set-quiet-end")) $("set-quiet-end").value = String(hs.quiet_hours_end ?? 8);
+    if ($("set-connectors-enabled")) $("set-connectors-enabled").checked = Boolean(hs.connectors_enabled ?? true);
+    if ($("set-cal-urls")) $("set-cal-urls").value = (hs.calendar_ics_urls || []).join("\n");
+    if ($("set-cal-paths")) $("set-cal-paths").value = (hs.calendar_ics_paths || []).join("\n");
+    if ($("set-cal-cli")) $("set-cal-cli").value = hs.calendar_cli_cmd || "";
+    if ($("set-email-channel")) $("set-email-channel").checked = Boolean(hs.email_channel_enabled ?? true);
+    if ($("set-email-triage")) $("set-email-triage").checked = Boolean(hs.email_triage_enabled ?? true);
+    if ($("set-email-address")) $("set-email-address").value = hs.email_address || "";
+    if ($("set-email-senders")) $("set-email-senders").value = (hs.email_allowed_senders || []).join(", ");
+    if ($("set-email-imap")) $("set-email-imap").value = hs.email_imap_host || "";
+    if ($("set-email-smtp")) $("set-email-smtp").value = hs.email_smtp_host || "";
+    if ($("set-email-maildir")) $("set-email-maildir").value = hs.email_maildir_path || "";
+    if ($("set-federation-enabled")) $("set-federation-enabled").checked = Boolean(hs.federation_enabled ?? true);
+    if ($("set-fed-instance")) $("set-fed-instance").value = hs.federation_instance_name || "";
+    if ($("set-fed-host")) $("set-fed-host").value = hs.federation_listen_host || "127.0.0.1";
+    if ($("set-fed-port")) $("set-fed-port").value = String(hs.federation_listen_port ?? 8427);
+    if ($("set-splash-url")) $("set-splash-url").value = hs.provider_urls?.splash || "";
+    if ($("set-unsloth-url")) $("set-unsloth-url").value = hs.provider_urls?.unsloth || "";
+    if ($("set-theme-select")) $("set-theme-select").value = themePref;
+    settingsShown = readSettingsForm();
+    settingsHome = hs;
+    renderSettingsDynamicLists(hs);
+    drawn.set($("settings-form"), "");
+    setSettingsSection(section);
+    $("settings-dialog").showModal();
+  }
+
+  /* ---- Slash Command Autocomplete & Auto-Growing Composer ---- */
+  function autoSizeTextarea(ta) {
+    if (!ta) return;
+    ta.style.height = "auto";
+    ta.style.height = Math.min(200, Math.max(36, ta.scrollHeight)) + "px";
+  }
+
+  function updateSlashMenu() {
+    const menu = $("slash-menu");
+    const input = $("chat-input");
+    if (!menu || !input) return;
+    const val = input.value;
+    if (!val.startsWith("/") || val.includes("\n")) {
+      menu.hidden = true;
+      return;
+    }
+    const q = val.toLowerCase();
+    const matches = SLASH_COMMANDS.filter((cmd) => cmd.startsWith(q));
+    if (!matches.length) {
+      menu.hidden = true;
+      return;
+    }
+    menu.replaceChildren();
+    for (const cmd of matches) {
+      menu.appendChild(
+        el(
+          "button",
+          {
+            type: "button",
+            class: "slash-item",
+            onclick: () => {
+              input.value = cmd;
+              menu.hidden = true;
+              input.focus();
+              if (!cmd.endsWith(" ")) {
+                $("chat-form").requestSubmit();
+              }
+            },
+          },
+          el("strong", { text: cmd.trim() }),
+          el("span", { text: t("cmd_" + cmd.slice(1).trim()) }),
+        ),
+      );
+    }
+    menu.hidden = false;
+  }
+
+  /* ---- SSE Live Event Bus (Debounced) ---- */
   function connectEvents() {
-    const es = new EventSource("/api/events");
-    $("live-status").textContent = t("connected");
-    const refresh = () => { loadState().catch(() => {}); };
-    ["episode_started", "being_thought", "tool_used", "message_to_creator", "message_from_creator", "episode_done", "episode_failed", "model_changed", "model_failover", "dream_done", "being_created", "animal_updated", "home_status", "computer_use_requested", "computer_use_updated"]
-      .forEach((evt) => {
+    let es = null;
+    let refreshTimer = null;
+    let refreshInFlight = false;
+    let refreshPending = false;
+    const runRefresh = async () => {
+      if (refreshInFlight) {
+        refreshPending = true;
+        return;
+      }
+      refreshInFlight = true;
+      try {
+        await loadState();
+      } catch (_) {
+      } finally {
+        refreshInFlight = false;
+        if (refreshPending) {
+          refreshPending = false;
+          scheduleRefresh();
+        }
+      }
+    };
+    const scheduleRefresh = () => {
+      if (refreshTimer) return;
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        runRefresh();
+      }, 400);
+    };
+    const listen = () => {
+      es = new EventSource("/api/events");
+      es.addEventListener("open", () => {
+        showLive("connected", "");
+        scheduleRefresh();
+      });
+      es.addEventListener("error", () => showLive("no_connection", ""));
+      [
+        "episode_started", "being_thought", "tool_used", "message_to_creator", "message_from_creator",
+        "episode_done", "episode_failed", "model_changed", "model_failover", "dream_started", "dream_done", "being_created",
+        "animal_updated", "settings_updated", "home_status", "computer_use_requested", "computer_use_updated",
+        "life_signal", "approval_requested", "approval_sending", "approval_decided", "subagent_updated", "peer_message_received",
+      ].forEach((evt) => {
         es.addEventListener(evt, (e) => {
           try {
             const payload = JSON.parse(e.data);
-            if (evt === "episode_started") $("live-status").textContent = t("waking_now");
-            else if (evt === "tool_used") $("live-status").textContent = `${t("tool_call")}: ${payload.data.tool}`;
-            else if (evt === "episode_done") $("live-status").textContent = t("connected");
-            else if (evt === "episode_failed") $("live-status").textContent = payload.data.error || "Error";
+            if (evt === "episode_started") showLive("waking_now", "");
+            else if (evt === "tool_used") showLive("tool_call", payload.data.tool);
+            else if (evt === "episode_done" || evt === "model_changed") showLive("connected", "");
+            else if (evt === "episode_failed") showLive("", payload.data.error || t("action_failed"));
+            else if (evt === "message_to_creator") {
+              const news = `${residentName(payload.data.being_id)}: ${payload.data.content}`;
+              if (payload.data.being_id === activeBeingId && activeTab === "letters") $("news").textContent = news;
+              else if ($("toast").hidden) showToast(news.slice(0, 160));  // the mark stays, and what is shown just now may be an error
+            } else if (evt === "approval_requested") $("news").textContent = `${t("act_approvals")}: ${payload.data.summary}`;
+            else if (evt === "computer_use_requested") $("news").textContent = t("cu_requested");
           } catch (_) {}
-          refresh();
+          scheduleRefresh();
         });
       });
+    };
+    // A browser opens six connections to a home at most, so a tab that nobody sees must not keep one.
+    const follow = () => {
+      if (document.hidden) es?.close();
+      else if (!es || es.readyState === EventSource.CLOSED) listen();
+    };
+    follow();
+    document.addEventListener("visibilitychange", () => {
+      follow();
+      if (!document.hidden) scheduleRefresh();
+    });
+    // A sender may exit after claiming the letter with no further DB write.
+    setInterval(() => {
+      follow();
+      if (!document.hidden && (!homeState || es.readyState !== EventSource.OPEN ||
+          activityData?.recent_deliveries?.some((item) => item.status === "sending"))) scheduleRefresh();
+    }, 5000);
   }
 
-  // Event listeners
+  /* ---- Event Listeners ---- */
+  applyTheme(themePref);
+
+  $("btn-theme")?.addEventListener("click", () => {
+    const next = themePref === "auto" ? "dark" : (themePref === "dark" ? "light" : "auto");
+    applyTheme(next);
+  });
+  $("set-theme-select")?.addEventListener("change", (e) => applyTheme(e.target.value));
+  $("btn-toggle-sidebar")?.addEventListener("click", () => $("sidebar")?.classList.toggle("open"));
+  document.querySelector(".workspace").addEventListener("click", (e) => {
+    if (!e.target.closest("#btn-toggle-sidebar")) closeSidebar();
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeSidebar();
+    if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+      e.preventDefault();
+      openSettings("general");
+    }
+  });
+
   document.querySelectorAll(".lang-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
       lang = btn.dataset.lang;
       localStorage.setItem("anima_ui_lang", lang);
       applyI18n();
+      renderAttachPreview();
       try {
         await api("/api/settings", { method: "POST", body: JSON.stringify({ ui_language: lang }) });
       } catch (_) {}
@@ -910,47 +2905,122 @@
   });
 
   document.querySelectorAll(".tab").forEach((btn) => {
+    choose(btn, btn.dataset.tab === activeTab);
     btn.addEventListener("click", () => {
       activeTab = btn.dataset.tab;
-      document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b === btn));
+      document.querySelectorAll(".tab").forEach((b) => choose(b, b === btn));
       document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${activeTab}`));
+      if (activeTab === "letters") autoSizeTextarea($("chat-input"));
+      if (overview) renderAll();  // letters that he opens are no longer marked
     });
   });
 
   $("btn-attach-image").addEventListener("click", () => $("chat-image-input").click());
+  $("btn-slash-trigger")?.addEventListener("click", () => {
+    const input = $("chat-input");
+    if (input.value.trim() && !input.value.startsWith("/")) return showToast(t("letter_first"));
+    if (!input.value.startsWith("/")) input.value = "/";
+    input.focus();
+    updateSlashMenu();
+  });
+
   $("chat-image-input").addEventListener("change", (e) => {
+    const images = pendingImages;
     const files = Array.from(e.target.files || []);
-    for (const file of files.slice(0, 4)) {
+    e.target.value = "";
+    if (sending.has(activeBeingId) || activeBeingId !== requestedBeingId) return;
+    if (files.length + images.length > 4) return showToast(t("image_limit"));
+    // The home takes 8 MiB per image, and 15 MB per letter with the images as text, which is a third longer.
+    if (files.some((file) => file.size > 8 * 2 ** 20) || [...images, ...files].reduce((sum, file) => sum + file.size, 0) > 11e6) {
+      return showToast(t("image_size"));
+    }
+    for (const file of files) {
       const reader = new FileReader();
-      reader.onload = () => {
+      const image = { name: file.name, size: file.size, mime_type: file.type || "image/jpeg" };
+      images.push(image);
+      reader.onloadend = () => {
         const result = String(reader.result || "");
-        const b64 = result.includes(",") ? result.split(",", 2)[1] : result;
-        pendingImages.push({ name: file.name, mime_type: file.type || "image/jpeg", data_b64: b64 });
+        image.data_b64 = result.split(",", 2)[1] || "";
+        image.failed = !image.data_b64;
+        if (images !== pendingImages || !images.includes(image)) return;
+        if (image.failed) showToast(t("image_read_error"));
         renderAttachPreview();
+        updateResidentControls();
       };
       reader.readAsDataURL(file);
     }
-    e.target.value = "";
+    renderAttachPreview();
+    updateResidentControls();
+  });
+
+  $("chat-input").addEventListener("input", (e) => {
+    keepDraft(activeBeingId, e.target.value);
+    unanswered.delete(activeBeingId);  // what he types now is another letter, also if it gets the same words
+    autoSizeTextarea(e.target);
+    updateSlashMenu();
+  });
+
+  $("chat-input").addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && $("slash-menu") && !$("slash-menu").hidden) {
+      $("slash-menu").hidden = true;
+      return;
+    }
+    // An input method takes Enter for the word that it is composing. Safari tells it only by the number of the key.
+    if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+    if (matchMedia("(pointer: coarse)").matches && $("slash-menu").hidden) return;  // a phone has no Shift+Enter for a new line
+    e.preventDefault();
+    $("chat-form").requestSubmit();
   });
 
   $("chat-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (slipped && e.submitter) return;  // Enter has no submitter
+    const recipient = overview?.being?.id;
+    if (!recipient || recipient !== activeBeingId || recipient !== requestedBeingId) return;
     const input = $("chat-input");
-    const text = input.value.trim();
+    let text = input.value.trim();
     if (!text && !pendingImages.length) return;
-    input.value = "";
+    if (text === "/") return;  // no command yet, and nothing to send
+    const typed = text.toLowerCase();
+    if (!$("slash-menu").hidden && !SLASH_COMMANDS.some((cmd) => cmd.trim() === typed)) {  // take the first one of the list
+      input.value = SLASH_COMMANDS.find((cmd) => cmd.startsWith(typed)) ?? text;
+      $("slash-menu").hidden = true;
+      if (input.value.endsWith(" ")) return input.focus();  // it still needs a word
+      text = input.value;
+    }
+    if (sending.has(recipient) || pendingImages.some(img => !img.data_b64)) return;
     const imgs = pendingImages.map((im) => ({ mime_type: im.mime_type, data_b64: im.data_b64 }));
-    pendingImages = [];
-    renderAttachPreview();
+    const typing = document.activeElement === input;
+    const after = overview.messages?.at(-1)?.id || 0;  // somebody else may be shown when the answer comes
+    if ($("slash-menu")) $("slash-menu").hidden = true;
+    // The home may have the letter, and only its answer got lost. If he sends it again, it has the same number and arrives once.
+    const letter = JSON.stringify([text, imgs]);
+    const id = unanswered.get(recipient)?.letter === letter ? unanswered.get(recipient).id : `${Date.now()}-${Math.random()}`;
+    unanswered.set(recipient, { letter, id });
+    sending.add(recipient);
+    updateResidentControls();
     try {
       const res = await api("/api/message", {
         method: "POST",
-        body: JSON.stringify({ text: text || "[Image attached]", being_id: activeBeingId, async: true, images: imgs }),
+        body: JSON.stringify({ text: text || "[Image attached]", being_id: recipient, async: true, images: imgs, require_all_images: true, sent_id: id }),
       });
+      unanswered.delete(recipient);
+      keepDraft(recipient, "");
+      if (recipient === activeBeingId) {
+        input.value = "";
+        autoSizeTextarea(input);
+        pendingImages = [];
+        renderAttachPreview();
+      } else {
+        drafts.delete(recipient);
+      }
+      if (res.paused) showToast(t("home_paused"));
+      if (res.duplicate) showToast(t("letter_known"));
       if (res.reply) {
         commandReplies.push({
-          being_id: activeBeingId,
+          being_id: recipient,
           sender_type: "system",
+          after,
           content: res.reply,
           created_at: new Date().toISOString(),
         });
@@ -958,17 +3028,17 @@
       await loadState();
     } catch (err) {
       showToast(err.message);
-    }
-  });
-
-  $("chat-input").addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      $("chat-form").requestSubmit();
+    } finally {
+      sending.delete(recipient);
+      updateResidentControls();
+      if (typing && document.activeElement === document.body && !input.disabled) input.focus();
     }
   });
 
   $("open-model-modal").addEventListener("click", () => {
+    if (!overview || activeBeingId !== requestedBeingId) return;
+    modelTarget = activeBeingId;
+    $("apply-all-beings").checked = false;
     $("model-dialog").showModal();
     loadModelsDialog().catch((err) => showToast(err.message));
   });
@@ -1028,32 +3098,86 @@
     if (spec || activeModelRole !== "primary") applyModel(spec || "off");
   });
 
-  $("btn-settings").addEventListener("click", () => {
-    $("set-web-enabled").checked = Boolean(homeState?.web_enabled);
-    $("set-server-mode").checked = Boolean(homeState?.server_mode);
-    $("set-cu-mode").value = homeState?.computer_use_mode || "ask";
-    $("set-embedding-model").value = homeState?.embedding_model || "";
-    $("set-lora-base").value = homeState?.lora_base_model || "";
-    $("set-lora-auto").checked = Boolean(homeState?.lora_auto_monthly);
-    $("set-tts-mode").value = homeState?.tts?.voice_mode || "auto";
-    if ($("set-tts-rate")) $("set-tts-rate").value = String(homeState?.tts?.speaking_rate ?? 1.0);
-    const tts = homeState?.tts;
-    $("tts-status-line").textContent = tts?.configured
-      ? `Chirp 3 HD: ${tts.keys_count} key(s) · ${Number(tts.total_remaining_chars).toLocaleString()} free chars left this month (voice: ${tts.voice_default}, rate: ${Number(tts.speaking_rate ?? 1.0).toFixed(2)}x)`
-      : "Chirp 3 HD: no GOOGLE_TTS_API_KEY configured yet";
-    $("set-tg-chat").value = homeState?.telegram_chat_id || "";
-    if ($("set-splash-url")) $("set-splash-url").value = homeState?.provider_urls?.splash || "";
-    if ($("set-unsloth-url")) $("set-unsloth-url").value = homeState?.provider_urls?.unsloth || "";
-    $("settings-dialog").showModal();
+  /* ---- Settings Navigation & Resource Actions ---- */
+  $("btn-settings").addEventListener("click", () => openSettings("general"));
+  $("btn-open-integrations")?.addEventListener("click", () => {
+    closeSidebar();
+    openSettings("mcp");
   });
   $("close-settings-modal").addEventListener("click", () => $("settings-dialog").close());
-  $("settings-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
+  document.querySelectorAll("#settings-nav .settings-nav-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setSettingsSection(btn.dataset.section));
+  });
+
+  $("mcp-transport")?.addEventListener("change", (e) => {
+    const isHttp = e.target.value === "http";
+    if ($("mcp-stdio-fields")) $("mcp-stdio-fields").hidden = isHttp;
+    if ($("mcp-http-fields")) $("mcp-http-fields").hidden = !isHttp;
+  });
+
+  document.querySelectorAll("#mcp-presets [data-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const p = MCP_PRESETS[btn.dataset.preset];
+      if (!p) return;
+      $("mcp-name").value = p.name;
+      $("mcp-transport").value = p.transport;
+      $("mcp-command").value = p.command;
+      $("mcp-args").value = p.args;
+      $("mcp-url").value = p.url;
+      $("mcp-env-keys").value = p.env_keys;
+      $("mcp-allow-private").checked = Boolean(p.allow_private);
+      $("mcp-transport").dispatchEvent(new Event("change"));
+    });
+  });
+
+  $("btn-add-mcp")?.addEventListener("click", (ev) => runButtonAction(ev, async () => {
+    const transport = $("mcp-transport").value;
+    const envList = $("mcp-env-keys").value.split(",").map((x) => x.trim()).filter(Boolean);
+    const res = await addEntry("mcp", "/api/mcp", {
+      name: $("mcp-name").value.trim(),
+      transport,
+      command: $("mcp-command").value.trim(),
+      args: $("mcp-args").value.trim(),  // the home takes it apart, also a line as in a terminal
+      url: $("mcp-url").value.trim(),
+      env_keys: envList,
+      allow_private: $("mcp-allow-private").checked,
+      sync: true,
+    });
+    await loadState();
+    showToast([`${t("added")}: ${res.server.name}`, res.sync?.ok ? t("mcp_tools").replace("#", res.sync.tools_count) : `⚠ ${res.sync?.error || ""}`,
+      noValue(res.server), (homeState?.connectors_enabled ?? true) ? "" : t("mcp_connectors_off")].filter(Boolean).join(" · "));
+  }));
+
+  $("btn-add-peer")?.addEventListener("click", (ev) => runButtonAction(ev, async () => {
+    const res = await addEntry("federation", "/api/peers", { name: $("peer-name").value.trim(), url: $("peer-url").value.trim() });
+    showToast(`${t("added")}: ${res.peer.name}`);
+    await loadState();
+  }));
+
+  $("btn-add-monitor")?.addEventListener("click", (ev) => runButtonAction(ev, async () => {
+    const kind = $("mon-kind").value;
+    const cfg = kind === "http" ? { url: $("mon-url").value.trim(), ...($("mon-changes").checked && { track_change: true }) } : {};
+    const res = await addEntry("monitors", "/api/monitors", {
+      being_id: activeBeingId,
+      name: $("mon-name").value.trim(),
+      kind,
+      config: cfg,
+      interval_minutes: Number($("mon-interval").value || 15),
+    });
+    $("mon-changes").checked = false;
+    showToast(`${t("added")}: ${res.monitor.name}`);
+    await loadState();
+  }));
+
+  function readSettingsForm() {
     const apiKeys = {};
-    for (const [id, prov] of [["key-splash", "splash"], ["key-unsloth", "unsloth"], ["key-anthropic", "anthropic"], ["key-gemini", "gemini"], ["key-openrouter", "openrouter"]]) {
+    for (const [id, prov] of [["key-splash", "splash"], ["key-unsloth", "unsloth"], ["key-anthropic", "anthropic"], ["key-gemini", "gemini"],
+      ["key-openai", "openai"], ["key-openrouter", "openrouter"]]) {
       const val = $(id).value.trim();
       if (val) apiKeys[prov] = val;
     }
+    const split = (raw, at) => String(raw || "").split(at).map((s) => s.trim()).filter(Boolean);
+
     const payload = {
       web_enabled: $("set-web-enabled").checked,
       server_mode: $("set-server-mode").checked,
@@ -1062,27 +3186,94 @@
       lora_base_model: $("set-lora-base").value.trim(),
       lora_auto_monthly: $("set-lora-auto").checked,
       tts_voice_mode: $("set-tts-mode").value,
-      tts_speaking_rate: $("set-tts-rate") ? Number($("set-tts-rate").value || 1.0) : 1.0,
+      tts_speaking_rate: Number($("set-tts-rate").value),
       api_keys: apiKeys,
     };
-    const providerUrls = {};
-    const splashUrl = $("set-splash-url") ? $("set-splash-url").value.trim() : "";
-    if (splashUrl) providerUrls.splash = splashUrl;
-    const unslothUrl = $("set-unsloth-url").value.trim();
-    if (unslothUrl) providerUrls.unsloth = unslothUrl;
-    if (Object.keys(providerUrls).length) payload.provider_urls = providerUrls;
+    // Emptied, the server goes back to the usual address.
+    payload.provider_urls = { splash: $("set-splash-url").value.trim(), unsloth: $("set-unsloth-url").value.trim() };
+
     const tav = $("set-tavily").value.trim();
     if (tav) payload.tavily_api_key = tav;
     const groq = $("set-groq") ? $("set-groq").value.trim() : "";
     if (groq) payload.groq_api_key = groq;
+    const gh = $("set-github-token") ? $("set-github-token").value.trim() : "";
+    if (gh) payload.github_token = gh;
     const tsKey = $("set-typesafe").value.trim();
     if (tsKey) payload.typesafe_api_key = tsKey;
     const tgToken = $("set-tg-token").value.trim();
     if (tgToken) payload.telegram_bot_token = tgToken;
-    const tgChat = $("set-tg-chat").value.trim();
-    if (tgChat) payload.telegram_chat_id = tgChat;
+    payload.telegram_chat_id = $("set-tg-chat").value.trim();
 
+    if ($("set-life-partner")) payload.life_partner_mode = $("set-life-partner").checked;
+    if ($("set-briefing-enabled")) payload.morning_briefing_enabled = $("set-briefing-enabled").checked;
+    if ($("set-briefing-time") && $("set-briefing-time").value.trim()) payload.morning_briefing_time = $("set-briefing-time").value.trim();
+    if ($("set-life-checkin")) payload.life_checkin_enabled = $("set-life-checkin").checked;
+    if ($("set-user-timezone")) payload.user_timezone = $("set-user-timezone").value.trim();
+    payload.quiet_hours_start = Number($("set-quiet-start").value);  // required, like the other numbers
+    payload.quiet_hours_end = Number($("set-quiet-end").value);
+
+    if ($("set-connectors-enabled")) payload.connectors_enabled = $("set-connectors-enabled").checked;
+    if ($("set-cal-urls")) payload.calendar_ics_urls = split($("set-cal-urls").value, "\n");
+    if ($("set-cal-paths")) payload.calendar_ics_paths = split($("set-cal-paths").value, "\n");
+    if ($("set-cal-cli")) payload.calendar_cli_cmd = $("set-cal-cli").value.trim();
+
+    if ($("set-email-channel")) payload.email_channel_enabled = $("set-email-channel").checked;
+    if ($("set-email-triage")) payload.email_triage_enabled = $("set-email-triage").checked;
+    if ($("set-email-address")) payload.email_address = $("set-email-address").value.trim();
+    if ($("set-email-senders")) payload.email_allowed_senders = split($("set-email-senders").value, /[\n,]+/);
+    if ($("set-email-imap")) payload.email_imap_host = $("set-email-imap").value.trim();
+    if ($("set-email-smtp")) payload.email_smtp_host = $("set-email-smtp").value.trim();
+    if ($("set-email-maildir")) payload.email_maildir_path = $("set-email-maildir").value.trim();
+
+    if ($("set-federation-enabled")) payload.federation_enabled = $("set-federation-enabled").checked;
+    if ($("set-fed-instance")) payload.federation_instance_name = $("set-fed-instance").value.trim();
+    if ($("set-fed-token") && $("set-fed-token").value.trim()) payload.federation_token = $("set-fed-token").value.trim();
+    payload.federation_listen_host = $("set-fed-host").value.trim();
+    payload.federation_listen_port = Number($("set-fed-port").value);
+    return payload;
+  }
+
+  // Enter in the fields of a new entry adds it. The form around them would save the settings and close.
+  for (const [prefix, button] of [["mcp", "btn-add-mcp"], ["peer", "btn-add-peer"], ["mon", "btn-add-monitor"]]) {
+    for (const field of document.querySelectorAll(`#settings-form input[id^="${prefix}-"]`)) {
+      field.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter") return;
+        e.preventDefault();
+        $(button).click();
+      });
+    }
+  }
+
+  // The browser cannot point at a wrong value in a section that is not shown.
+  $("settings-form").addEventListener("invalid", (e) => {
+    const pane = e.target.closest(".settings-pane");
+    if (pane && !document.querySelector(".settings-pane.active :invalid")) setSettingsSection(pane.dataset.pane);
+  }, true);
+
+  $("settings-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    // Post only what was changed here: the CLI may have changed the rest while the dialog was open.
+    const payload = readSettingsForm();
+    const unfinished = Object.keys(NEW_ENTRY).find((section) => newEntry(section).trim() && newEntry(section) !== adding[section]);
+    if (unfinished) {
+      setSettingsSection(unfinished);
+      return showToast(t("not_added"));
+    }
+    for (const [name, url] of Object.entries(settingsShown.provider_urls || {})) {
+      if (payload.provider_urls?.[name] === url) delete payload.provider_urls[name];
+    }
+    if (payload.provider_urls && !Object.keys(payload.provider_urls).length) delete payload.provider_urls;
+    for (const key of Object.keys(payload)) {
+      if (JSON.stringify(payload[key]) === JSON.stringify(settingsShown[key])) delete payload[key];
+    }
     try {
+      // A list may have changed while the dialog was open, for example by an approval. Then only what he has added or removed counts.
+      const lists = Object.keys(payload).filter((key) => Array.isArray(payload[key]));
+      const now = lists.length ? await api("/api/state") : {};
+      for (const key of lists.filter((one) => JSON.stringify(now[one]) !== JSON.stringify(settingsHome[one]))) {
+        const [was, mine] = [settingsShown[key], payload[key]];
+        payload[key] = [...now[key].filter((x) => mine.includes(x) || !was.includes(x)), ...mine.filter((x) => !was.includes(x) && !now[key].includes(x))];
+      }
       await api("/api/settings", { method: "POST", body: JSON.stringify(payload) });
       $("settings-dialog").close();
       showToast(t("saved"));
@@ -1092,72 +3283,49 @@
     }
   });
 
-  $("btn-pause").addEventListener("click", async () => {
+  /* ---- Sidebar & Topbar Actions ---- */
+  $("btn-pause").addEventListener("click", (ev) => runButtonAction(ev, async () => {
     await api("/api/pause", { method: "POST", body: JSON.stringify({ paused: !homeState?.paused }) });
     await loadState();
-  });
+  }));
 
-  $("btn-wake").addEventListener("click", async () => {
+  $("btn-wake").addEventListener("click", (ev) => runButtonAction(ev, async () => {
     await api("/api/wake", { method: "POST", body: JSON.stringify({ being_id: activeBeingId }) });
     showToast(t("waking_now"));
-  });
+  }));
 
-  $("btn-dream").addEventListener("click", async () => {
-    try {
-      const res = await api("/api/dream", { method: "POST", body: JSON.stringify({ being_id: activeBeingId }) });
-      showToast(`${t("dream_done")}${res.consolidated} episodes → ${(res.insights || []).length} insights`);
-      await loadBeing();
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
+  $("btn-quick-briefing")?.addEventListener("click", (ev) => runButtonAction(ev, () => requestBriefing(activeBeingId)));
 
-  $("btn-lora").addEventListener("click", async () => {
-    try {
-      const res = await api("/api/export-lora", { method: "POST", body: JSON.stringify({ being_id: activeBeingId }) });
-      showToast(`${t("lora_done")}${res.total_samples} samples (${res.output_dir})`);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
+  $("btn-dream").addEventListener("click", (ev) => runButtonAction(ev, async () => {
+    const res = await api("/api/dream", { method: "POST", body: JSON.stringify({ being_id: activeBeingId }) });
+    showToast(res.skipped ? t(res.skipped === "busy" ? "dream_busy" : "dream_unreadable")
+      : `${t("dream_done")}${t("dream_episodes")}: ${res.consolidated} → ${t("dream_insights")}: ${(res.insights || []).length}`);
+    await loadBeing();
+  }));
 
-  $("btn-train-lora").addEventListener("click", async () => {
+  $("btn-lora").addEventListener("click", (ev) => runButtonAction(ev, async () => {
+    const res = await api("/api/export-lora", { method: "POST", body: JSON.stringify({ being_id: activeBeingId }) });
+    showToast(`${t("lora_done")}: ${res.total_samples} (${res.output_dir})`);
+  }));
+
+  $("btn-train-lora").addEventListener("click", (ev) => runButtonAction(ev, async () => {
     showToast(t("lora_train_started"));
-    try {
-      const res = await api("/api/train-lora", { method: "POST", body: JSON.stringify({ being_id: activeBeingId }) });
-      showToast(`${t("lora_train_done")}${res.adapter_path}`);
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
+    const res = await api("/api/train-lora", { method: "POST", body: JSON.stringify({ being_id: activeBeingId }) });
+    showToast(`${t("lora_train_done")}${res.adapter_path}`);
+  }));
 
-  $("btn-cu-allow").addEventListener("click", async () => {
-    const mins = Number($("btn-cu-allow").dataset.minutes || 30);
-    try {
-      await api("/api/computer/allow", { method: "POST", body: JSON.stringify({ minutes: mins }) });
-      showToast(`${t("cu_granted_toast")} (${mins}m)`);
-      await loadState();
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
+  $("btn-cu-revoke").addEventListener("click", endComputer);
 
-  $("btn-cu-revoke").addEventListener("click", async () => {
-    try {
-      await api("/api/computer/revoke", { method: "POST", body: "{}" });
-      showToast(t("cu_revoked_toast"));
-      await loadState();
-    } catch (err) {
-      showToast(err.message);
-    }
-  });
-
-  // Light-dismiss dialogs when clicking backdrop
   for (const dlg of [$("model-dialog"), $("settings-dialog")]) {
+    let pressed = null;  // text selected with the mouse may end outside of the dialog
+    dlg.addEventListener("pointerdown", (e) => { pressed = e.target; });
     dlg.addEventListener("click", (e) => {
-      if (e.target === dlg) dlg.close();
+      if (e.target === dlg && pressed === dlg) dlg.close();
     });
   }
 
-  loadState().then(connectEvents).catch((err) => showToast(err.message));
+  $("chat-input").value = keptDraft(activeBeingId);
+  if ($("chat-input").value) autoSizeTextarea($("chat-input"));
+  updateResidentControls();
+  loadState().catch((err) => showToast(err.message)).finally(connectEvents);
 })();

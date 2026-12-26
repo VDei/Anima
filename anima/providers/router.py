@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
+import copy
+import re
 import socket
+import threading
 import time
 import urllib.parse
 from typing import Any
 
-from ..config import Config
+from ..config import PROVIDER_PRESETS, Config
 from .anthropic import complete_anthropic
-from .base import ModelSpec, ProviderError, Reply, parse_model_spec
-from .chatgpt import ChatGPTAuth, complete_chatgpt
+from .base import ProviderError, Reply, parse_model_spec
+from .chatgpt import ApiKey, ChatGPTAuth, complete_chatgpt, needs_responses
 from .gemini import complete_gemini
 from .ollama import complete_ollama, list_ollama_models
-from .openai_compat import complete_openai_compat, list_openai_compat_models
+from .openai_compat import complete_openai_compat, list_openai_compat_models, with_load_state
 
-_REFUSAL_FINISH_REASONS = {"content_filter", "refusal", "safety", "prohibited_content", "recitation"}
+_REFUSAL_FINISH_REASONS = {"content_filter", "refusal", "safety", "prohibited_content", "recitation", "blocklist", "spii", "escalation", "pup_limited_disabled"}
 _REFUSAL_PHRASES = (
     "i cannot assist with",
     "i can't assist with",
@@ -33,9 +36,15 @@ _REFUSAL_PHRASES = (
     "safety guidelines",
     "as an ai language model",
     "as an ai, i cannot",
-    "не можу допомогти з цим запитом",
-    "суперечить політиці",
-    "порушує правила безпеки",
+    "не можу допомогти з цим",
+    "не можу з цим допомогти",
+    "не можу виконати цей запит",
+    "не можу виконати ваш запит",
+    "не можу виконати це прохання",
+    "суперечить політиці використання",
+    "порушує політику використання",
+    "суперечить моїм правилам",
+    "порушує мої правила",
 )
 
 
@@ -50,6 +59,33 @@ def is_model_refusal(reply: Reply) -> bool:
     if not txt or len(txt) > 900:
         return False
     return any(phrase in txt for phrase in _REFUSAL_PHRASES)
+
+
+def _accepted(reply: Reply, spec: str) -> Reply:
+    """Many services turn a request down with status 200, an empty reply, and only a word at its end that says so.
+
+    If the reply ends in the middle of a call, half a letter or half a command stands in it.
+    """
+    reason = str(reply.stop_reason or "").strip().lower()
+    if reason in _REFUSAL_FINISH_REASONS or reason in ("language", "other") and not reply.tool_calls and not reply.text:
+        raise ProviderError(f"{spec} refused the request ({reply.stop_reason})", status=400)
+    return reply
+
+
+def _numbered_calls(messages: list[dict[str, Any]], model: str) -> list[dict[str, Any]]:
+    """Every service has its own rules for the ids of calls. Those of another model are numbered in a form that all of them take."""
+    out: list[dict[str, Any]] = []
+    ids: dict[str, str] = {}
+    for i, turn in enumerate(messages):
+        if turn.get("role") == "assistant":
+            foreign = str(turn.get("model") or model).partition("@")[0] != model.partition("@")[0]
+            ids = {call["id"]: f"call{i:03}{n:02}" for n, call in enumerate(turn.get("tool_calls") or [])} if foreign else {}
+            if ids:
+                turn = dict(turn, tool_calls=[dict(call, id=ids[call["id"]]) for call in turn["tool_calls"]])
+        elif turn.get("tool_call_id") in ids:
+            turn = dict(turn, tool_call_id=ids[turn["tool_call_id"]])
+        out.append(turn)
+    return out
 
 
 def _tcp_reachable(url: str, timeout: float = 1.5) -> bool:
@@ -71,29 +107,55 @@ class ModelRouter:
     def __init__(self, config: Config) -> None:
         self.config = config
         self.chatgpt = ChatGPTAuth(config.home)
+        self._state_lock = threading.RLock()
+        self._tls = threading.local()
         self._resolved_urls: dict[str, str] = {}
-        self._cooldowns: dict[str, float] = {}   # model_spec -> monotonic timestamp until retry
-        self._last_resolved_spec: str = ""
+        self._resolved_for: dict[str, tuple[Any, ...]] = {}  # configured URLs the resolved one was picked from
+        self._cooldowns: dict[str, tuple[float, Any]] = {}  # model_spec -> monotonic timestamp until retry, and the way_to() it that got there
+        self._in_vain: dict[str, float] = {}     # the same for a model that was asked in its cooldown, and had not recovered
+
+    @property
+    def _last_resolved_spec(self) -> str:
+        return str(getattr(self._tls, "last_resolved_spec", "") or "")
+
+    @_last_resolved_spec.setter
+    def _last_resolved_spec(self, value: str) -> None:
+        self._tls.last_resolved_spec = str(value or "")
 
     def clear_cooldown(self, model_spec: str | None = None) -> None:
-        if model_spec is None:
-            self._cooldowns.clear()
-        else:
-            self._cooldowns.pop(model_spec, None)
+        with self._state_lock:
+            if model_spec is None:
+                self._cooldowns.clear()
+                self._in_vain.clear()
+            else:
+                self._cooldowns.pop(model_spec, None)
+                self._in_vain.pop(model_spec, None)
 
     def _in_cooldown(self, model_spec: str) -> bool:
-        until = self._cooldowns.get(model_spec, 0.0)
-        return time.monotonic() < until
+        with self._state_lock:
+            until, way = self._cooldowns.get(model_spec, (0.0, None))
+        return time.monotonic() < until and way == self.way_to(model_spec)  # he may have entered another key since
 
-    def _mark_cooldown(self, model_spec: str, exc: ProviderError) -> None:
-        # 429 / quota -> 30 min cooldown; no loaded local model -> 60s; offline -> 3 min cooldown
+    def _asked_in_vain(self, model_spec: str) -> bool:
+        with self._state_lock:
+            return time.monotonic() < self._in_vain.get(model_spec, 0.0)
+
+    def _mark_in_vain(self, model_spec: str, seconds: float = 60.0) -> None:
+        with self._state_lock:
+            self._in_vain[model_spec] = time.monotonic() + seconds
+
+    def _mark_cooldown(self, model_spec: str, exc: ProviderError, way: tuple[Any, ...]) -> None:
+        # 429 / quota -> until the time that the service has named, or 30 min; no loaded local model -> 60s; offline -> 3 min cooldown
         if exc.status == 429:
-            seconds = 1800.0
+            seconds = min(1800.0, exc.retry_after or 1800.0)
         elif "no loaded model" in str(exc).lower():
             seconds = 60.0
         else:
             seconds = 180.0
-        self._cooldowns[model_spec] = time.monotonic() + seconds
+        with self._state_lock:
+            self._cooldowns[model_spec] = time.monotonic() + seconds, way
+            if exc.status == 408:  # the next one would wait as long for it
+                self._in_vain[model_spec] = self._cooldowns[model_spec][0]
 
     def complete_with_failover(
         self,
@@ -104,73 +166,175 @@ class ModelRouter:
         tools: list[dict[str, Any]] | None = None,
         temperature: float = 0.75,
         max_tokens: int | None = None,
+        timeout: float | None = None,
+        may_cut: bool = False,
     ) -> tuple[Reply, str]:
         """Try ordered model candidates with automatic failover on offline/quota errors.
 
-        Returns (reply, model_spec_actually_used).
+        Returns (reply, model_spec_actually_used). Those that cannot call tools are asked without them if no other one has answered.
+        `may_cut` lets Ollama leave out what is too long, for callers that could not make it shorter themselves. The others hear of it before
+        another model is asked, if it is the one that he has chosen: it is there, and the next can be a paid one that would get every further step.
         """
+        cut = {"may_cut": True} if may_cut else {}
         ordered = [m.strip() for m in dict.fromkeys(candidates) if m and m.strip()]
         if not ordered:
             raise ProviderError("No model configured")
         if len(ordered) == 1:
-            reply = self.complete(
-                ordered[0], system=system, messages=messages, tools=tools,
-                temperature=temperature, max_tokens=max_tokens,
-            )
-            return reply, (self._last_resolved_spec or ordered[0])
+            spec = ordered[0]
+            request = {"system": system, "messages": messages, "tools": tools, "temperature": temperature, "max_tokens": max_tokens, **cut}
+            try:
+                try:
+                    reply = self.complete(spec, **request, **({"timeout": timeout, "retries": 0} if timeout else {}))
+                except ProviderError as exc:
+                    if (exc.status != 429 or timeout or exc.retry_after > 60
+                            or self._in_cooldown(spec) or self._asked_in_vain(spec)):  # it has said so before
+                        raise
+                    # A limit per minute is soon over. Otherwise the letter would wait ten minutes, or lose its pictures.
+                    time.sleep(exc.retry_after or 20.0)
+                    self._mark_in_vain(spec, 600.0)
+                    reply = self.complete(spec, **request, retries=0)
+                    self.clear_cooldown(spec)
+                reply = _accepted(reply, spec)
+            except ProviderError as exc:
+                if tools and exc.wants_no_tools:  # it can at least write
+                    reply, used_spec = self.complete_with_failover(
+                        ordered, system=system, messages=messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout, **cut)
+                    reply.without_tools = True
+                    return reply, used_spec
+                exc.failures = [(spec, exc)]
+                raise
+            return reply, (self._last_resolved_spec or spec)
 
-        # Prefer models not currently in cooldown; if all are in cooldown, try in original order anyway
+        # Those in cooldown come last, but before the caller cuts a letter short for the others. If all are, the usual order holds.
         active = [m for m in ordered if not self._in_cooldown(m)]
-        plan = active if active else ordered
-        last_err: ProviderError | None = None
+        plan = [*active, *(m for m in ordered if m not in active and not self._asked_in_vain(m))] or ordered
+        regular = list(active or plan)
+        errors: list[tuple[str, ProviderError]] = []
         refused_fallback: tuple[Reply, str] | None = None
+        with_tools = bool(tools)
         for idx, spec in enumerate(plan):
             is_last = idx == len(plan) - 1
+            mute = [name for name, said in errors if tools and said.wants_no_tools]
+            way = self.way_to(spec)  # he can change it while he waits for this very answer
             try:
-                reply = self.complete(
+                reply = _accepted(self.complete(
                     spec,
                     system=system,
                     messages=messages,
                     tools=tools,
                     temperature=temperature,
                     max_tokens=max_tokens,
-                    retries=0 if not is_last else 1,
-                )
+                    retries=1 if spec == regular[-1] else 0,
+                    **cut,
+                ), spec)
+                reply.without_tools = with_tools and not tools
                 used_spec = self._last_resolved_spec or spec
-                self._cooldowns.pop(spec, None)
-                if not is_last and is_model_refusal(reply):
-                    # Keep this healthy model out of cooldown, but try next (e.g. uncensored local) model for this turn
-                    if refused_fallback is None:
-                        refused_fallback = (reply, used_spec)
-                    continue
-                return reply, used_spec
+                self.clear_cooldown(spec)
+                if is_last and not mute or not is_model_refusal(reply):
+                    return reply, used_spec
+                # Keep this healthy model out of cooldown, but try next (e.g. uncensored local) model for this turn
+                refused_fallback = refused_fallback or (reply, used_spec)
             except ProviderError as exc:
-                last_err = exc
-                self._mark_cooldown(spec, exc)
-                if is_last:
-                    if refused_fallback is not None:
-                        return refused_fallback
+                errors.append((spec, exc))
+                if exc.too_long and not may_cut and spec == ordered[0] and self._snapshot(parse_model_spec(spec).provider)[0].get("kind") == "ollama":
+                    self.clear_cooldown(spec)
+                    exc.failures = list(errors)
                     raise
+                if exc.status in (400, 413, 422):  # what it does not like is this request, and it may take the next one
+                    self.clear_cooldown(spec)
+                elif spec in active:
+                    self._mark_cooldown(spec, exc, way)
+                else:  # its rest gets no longer, but it is not asked again so soon
+                    self._mark_in_vain(spec)
+                limited = next((one for one in errors if one[0] in active and one[1].status == 429 and one[1].retry_after <= 60), None)
+                mute = [name for name, said in errors if tools and said.wants_no_tools]
+                if is_last and limited and refused_fallback is None and all(said.outage or not said.refused or said.wants_no_tools for _, said in errors):
+                    # Nobody has read this request, and a limit per minute is soon over. So wait for it, once, as above.
+                    time.sleep(limited[1].retry_after or 20.0)
+                    errors.remove(limited)
+                    active.remove(limited[0])
+                    plan.append(limited[0])
+                    continue
+            if is_last and mute:  # no model that can call tools has given an answer. These can at least write
+                tools, errors = None, [one for one in errors if one[0] not in mute]
+                plan += mute
         if refused_fallback is not None:
             return refused_fallback
-        assert last_err is not None
-        raise last_err
+        # An objection to the request says more than another model that is away, or that is still over its limit.
+        said = [exc for spec, exc in errors if spec in regular or (exc.refused and exc.status != 429)]
+        objection = max(reversed(said), key=lambda exc: (exc.refused, not exc.unreachable))
+        objection.failures = [*errors, *((spec, None) for spec in ordered if spec not in plan)]
+        raise objection
 
-    def _resolve_base_url(self, provider: str, settings: dict[str, Any]) -> str:
-        if provider in self._resolved_urls:
-            return self._resolved_urls[provider]
+    def clear_resolved_url(self, provider: str) -> None:
+        with self._state_lock:
+            self._resolved_for.pop(provider, None)
+            self._resolved_urls.pop(provider, None)
+
+    def _snapshot(self, provider: str) -> tuple[dict[str, Any], str]:
+        with self.config.locked():
+            self.config.refresh()
+            return copy.deepcopy(self.config.provider_settings(provider)), self.config.get_api_key(provider)
+
+    def _check_snapshot(self, provider: str, settings: dict[str, Any], api_key: str) -> None:
+        if self._snapshot(provider) != (settings, api_key):
+            raise ProviderError(f"Provider '{provider}' changed during the request. Retry with current settings.",
+                                retryable=True)
+
+    def way_to(self, model_spec: str) -> tuple[Any, ...]:
+        """What a request to this model depends on: its address, the key, the sign-in to ChatGPT."""
+        spec = parse_model_spec(model_spec)
+        settings, api_key = self._snapshot(spec.provider)
+        account = self.chatgpt.status() if settings.get("kind") == "chatgpt" else {}
+        return spec.full, settings, api_key, account.get("connected"), account.get("email")
+
+    def problem_with(self, model_spec: str, *, key_too: bool = False) -> str:
+        """Why this model cannot work here, or "". With `key_too` also if only its key or the sign-in is missing, which can still come."""
+        spec = parse_model_spec(model_spec)
+        provider, model = spec.provider, spec.model
+        settings, api_key = self._snapshot(provider)
+        known = {**PROVIDER_PRESETS, **self.config.providers}
+        if provider not in known:
+            return f"There is no provider '{provider}'. Known are {', '.join(known)}."
+        # A name alone is looked for on Unsloth Studio. That is right for qwen3-30b, but after `/model claude` nobody would ever answer. Full names have a number.
+        if provider == "unsloth" and ":" not in model_spec and model.lower() != "auto" and (" " in model or not re.search(r"\d", model) or re.match(r"(?i)(?:claude|sonnet|opus|haiku|gemini|chatgpt|gpt|o)-?\d", model)):
+            return (f"'{model}' is not the full name of a model. Write provider:model, for example anthropic:claude-opus-5-6, or unsloth:{model} if you mean that. "
+                    f"Known providers are {', '.join(known)}.")
+        if key_too and settings["kind"] == "chatgpt" and not self.chatgpt.status()["connected"]:
+            return "ChatGPT is not connected here."
+        own_server = settings["base_url"] != PROVIDER_PRESETS.get(provider, settings)["base_url"]  # which need not want a key
+        if key_too and not api_key and (settings["kind"] in ("anthropic", "gemini") or settings["api_key_env"] and not settings["local"] and not own_server):
+            return f"There is no API key for {provider} here."
+        return ""
+
+    @staticmethod
+    def _route_key(settings: dict[str, Any]) -> tuple[Any, ...]:
+        return (settings.get("kind"), settings.get("local"), settings.get("base_url"),
+                *(settings.get("fallback_urls") or ()))
+
+    def _resolve_base_url(self, provider: str, settings: dict[str, Any], api_key: str) -> str:
+        route = self._route_key(settings)
+        with self._state_lock:
+            if self._resolved_for.get(provider) != route:
+                self._resolved_urls.pop(provider, None)
+                self._resolved_for[provider] = route
+            cached = self._resolved_urls.get(provider)
+        if cached is not None:
+            return cached
         primary = str(settings.get("base_url") or "")
         fallbacks = list(settings.get("fallback_urls") or [])
         if not settings.get("local") or not fallbacks:
             return primary
-        api_key = self.config.get_api_key(provider)
         for url in [primary, *fallbacks]:
+            self._check_snapshot(provider, settings, api_key)
             try:
                 if settings.get("kind") == "ollama":
                     list_ollama_models(url, timeout=1.5)
                 else:
                     list_openai_compat_models(url, api_key=api_key, timeout=1.5, local=True)
-                self._resolved_urls[provider] = url
+                with self._state_lock:
+                    if self._resolved_for.get(provider) == route:
+                        self._resolved_urls[provider] = url
                 return url
             except ProviderError:
                 continue
@@ -188,8 +352,9 @@ class ModelRouter:
         """Resolve `<local_provider>:auto` to the currently loaded model on that server.
 
         Never forces an unloaded model into VRAM: if the server reports explicit `loaded`
-        flags (Unsloth Studio / LM Studio) and all models are unloaded, raises a retryable
-        ProviderError so failover cleanly switches to cloud.
+        flags (Unsloth Studio) and all models are unloaded, raises a retryable
+        ProviderError so failover cleanly switches to cloud. LM Studio is asked all the same:
+        it unloads a model after an hour of silence and loads one again when it is needed.
         """
         if not base_url:
             raise ProviderError(
@@ -201,20 +366,21 @@ class ModelRouter:
             rows = list_ollama_models(base_url, timeout=timeout)
         else:
             rows = list_openai_compat_models(base_url, api_key=api_key, timeout=timeout, local=local)
+            rows = with_load_state(rows, base_url, api_key=api_key, timeout=timeout) if provider == "lmstudio" else rows
         if not rows:
             raise ProviderError(
                 f"Local server '{provider}' at {base_url} reported no loaded model.",
-                retryable=True,
+                retryable=True, unreachable=True,
             )
         # Prefer any model explicitly marked loaded=True (Unsloth Studio / LM Studio)
         for row in rows:
             if row.get("loaded") is True:
                 return str(row["id"])
         # If the server tracks loaded status explicitly and EVERY model is unloaded, do not force-load one
-        if any(row.get("loaded") is False for row in rows):
+        if provider != "lmstudio" and any(row.get("loaded") is False for row in rows):
             raise ProviderError(
                 f"Local server '{provider}' at {base_url} currently has no loaded model.",
-                retryable=True,
+                retryable=True, unreachable=True,
             )
         return str(rows[0]["id"])
 
@@ -228,31 +394,38 @@ class ModelRouter:
         temperature: float = 0.75,
         max_tokens: int | None = None,
         retries: int = 2,
+        timeout: float | None = None,
+        may_cut: bool = False,
     ) -> Reply:
         spec = parse_model_spec(model_spec)
-        settings = self.config.provider_settings(spec.provider)
+        settings, api_key = self._snapshot(spec.provider)
         kind = str(settings.get("kind") or "openai")
-        base_url = self._resolve_base_url(spec.provider, settings)
+        base_url = self._resolve_base_url(spec.provider, settings, api_key)
+        self._check_snapshot(spec.provider, settings, api_key)
         if settings.get("local") and base_url and not _tcp_reachable(base_url, timeout=1.5):
+            with self._state_lock:
+                self._resolved_urls.pop(spec.provider, None)  # it may come back at its other address
             raise ProviderError(
-                f"Local server '{spec.provider}' at {base_url} is unreachable (host offline or sleeping).",
-                retryable=True,
+                self.problem_with(model_spec) or f"Local server '{spec.provider}' at {base_url} is unreachable (host offline or sleeping).",
+                retryable=True, unreachable=True,
             )
-        api_key = self.config.get_api_key(spec.provider)
         model_id = spec.model
         if model_id.strip().lower() == "auto":
+            self._check_snapshot(spec.provider, settings, api_key)
             model_id = self._resolve_auto_model(
                 spec.provider, kind, base_url, api_key, local=bool(settings.get("local"))
             )
         self._last_resolved_spec = (
             f"{spec.provider}:{model_id}@{spec.effort}" if spec.effort else f"{spec.provider}:{model_id}"
         )
-        timeout = float(settings.get("timeout") or 300.0)
+        timeout = timeout or float(settings.get("timeout") or 300.0)
         tokens = int(max_tokens or settings.get("max_tokens") or 4096)
         tool_list = tools or []
+        messages = _numbered_calls(messages, self._last_resolved_spec)
 
         last_err: ProviderError | None = None
         for attempt in range(retries + 1):
+            self._check_snapshot(spec.provider, settings, api_key)
             try:
                 if kind == "chatgpt":
                     return complete_chatgpt(
@@ -264,6 +437,18 @@ class ModelRouter:
                         reasoning_effort=spec.effort,
                         timeout=timeout,
                     )
+                if kind == "openai" and needs_responses(base_url, model_id):
+                    return complete_chatgpt(
+                        ApiKey(base_url, api_key),
+                        model=model_id,
+                        system=system,
+                        messages=messages,
+                        tools=tool_list,
+                        max_tokens=tokens,
+                        reasoning_effort=spec.effort,
+                        timeout=timeout,
+                        extra_body=settings.get("extra_body"),
+                    )
                 if kind == "ollama":
                     return complete_ollama(
                         base_url=base_url,
@@ -274,7 +459,9 @@ class ModelRouter:
                         max_tokens=tokens,
                         num_ctx=int(settings.get("num_ctx") or 32768),
                         temperature=temperature,
+                        reasoning_effort=spec.effort,
                         timeout=timeout,
+                        may_cut=may_cut,
                     )
                 if kind == "anthropic":
                     return complete_anthropic(
@@ -286,6 +473,7 @@ class ModelRouter:
                         api_key=api_key,
                         max_tokens=tokens,
                         temperature=temperature,
+                        reasoning_effort=spec.effort,
                         timeout=timeout,
                     )
                 if kind == "gemini":
@@ -298,6 +486,7 @@ class ModelRouter:
                         api_key=api_key,
                         max_tokens=tokens,
                         temperature=temperature,
+                        reasoning_effort=spec.effort,
                         timeout=timeout,
                     )
                 return complete_openai_compat(
@@ -331,19 +520,26 @@ class ModelRouter:
         found: list[dict[str, Any]] = []
         auth_needed: list[dict[str, Any]] = []
         for name in ("splash", "unsloth", "ollama", "lmstudio", "llamacpp"):
-            settings = self.config.provider_settings(name)
-            api_key = self.config.get_api_key(name)
+            settings, api_key = self._snapshot(name)
             urls = [str(settings.get("base_url") or ""), *list(settings.get("fallback_urls") or [])]
             for url in urls:
                 if not url:
                     continue
+                if self._snapshot(name) != (settings, api_key):
+                    break
                 try:
                     probe_timeout = 6.0 if name == "unsloth" else 2.0
                     if settings.get("kind") == "ollama":
                         rows = list_ollama_models(url, timeout=probe_timeout)
                     else:
                         rows = list_openai_compat_models(url, api_key=api_key, timeout=probe_timeout, local=True)
-                    self._resolved_urls[name] = url
+                        rows = with_load_state(rows, url, api_key=api_key, timeout=probe_timeout) if name == "lmstudio" else rows
+                    with self.config.locked():
+                        if self._snapshot(name) != (settings, api_key):
+                            break
+                        with self._state_lock:
+                            self._resolved_urls[name] = url
+                            self._resolved_for[name] = self._route_key(settings)
                     if rows:
                         loaded_row = next((r for r in rows if r.get("loaded") is True), None)
                         active_row = loaded_row or (rows[0] if not any(r.get("loaded") is False for r in rows) else None)
@@ -386,7 +582,7 @@ class ModelRouter:
         """Return discovered local models plus cloud presets with key availability."""
         local_models, auth_needed = self._probe_local()
         cgpt_status = self.chatgpt.status()
-        cgpt_models: list[str] = ["chatgpt:gpt-5", "chatgpt:gpt-5-mini", "chatgpt:o4-mini"]
+        cgpt_models: list[str] = ["chatgpt:gpt-6.2-sol", "chatgpt:gpt-6.1-terra", "chatgpt:gpt-6-luna"]
         if cgpt_status["connected"]:
             try:
                 live = self.chatgpt.list_models(timeout=5.0)
@@ -403,17 +599,17 @@ class ModelRouter:
             {
                 "provider": "anthropic",
                 "configured": bool(self.config.get_api_key("anthropic")),
-                "examples": ["anthropic:claude-sonnet-4-5", "anthropic:claude-opus-4-5"],
+                "examples": ["anthropic:claude-sonnet-5-6", "anthropic:claude-opus-5-6"],
             },
             {
                 "provider": "gemini",
                 "configured": bool(self.config.get_api_key("gemini")),
-                "examples": ["gemini:gemini-2.5-flash", "gemini:gemini-2.5-pro"],
+                "examples": ["gemini:gemini-3.5-flash-lite", "gemini:gemini-3.8-flash"],
             },
             {
                 "provider": "openai",
                 "configured": bool(self.config.get_api_key("openai")),
-                "examples": ["openai:gpt-4.1", "openai:o4-mini"],
+                "examples": ["openai:gpt-6.2-sol", "openai:gpt-6-luna"],
             },
             {
                 "provider": "openrouter",

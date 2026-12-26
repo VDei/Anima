@@ -2,76 +2,102 @@
 
 from __future__ import annotations
 
-import html
 import re
-import ssl
 import urllib.request
 import xml.etree.ElementTree as ET
 from typing import Any
 
+from ..core.habits import cut_short
 from ..store import Store, utc_now
-from .web import USER_AGENT, _is_public_url
+from .web import USER_AGENT, PublicHops, _is_public_url, _read_bounded, ascii_url, deadline_handlers, page_text, strip_tags, unescape, unpacked
 
 MAX_FEED_BYTES = 1_000_000
 
 
 def _strip_tags(text: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html.unescape(text or ""))).strip()
+    return " ".join(strip_tags(unescape(text or "")).split())
+
+
+def _plain(node: ET.Element) -> str:
+    return _strip_tags("".join(node.itertext()))  # a title or a summary can have markup of its own
 
 
 def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1].lower() if "}" in tag else tag.lower()
 
 
-def parse_feed_xml(raw_xml: str, *, limit: int = 8) -> dict[str, Any]:
-    root = ET.fromstring(raw_xml)
+class _Builder(ET.TreeBuilder):
+    """A feed can define entities that stand for others, and a short one then unfolds to a hundred times its size."""
+
+    size = 0
+
+    def _count(self, *texts: str) -> None:
+        self.size += sum(map(len, texts))
+        if self.size > MAX_FEED_BYTES:
+            raise ValueError(f"The text of the feed has more than {MAX_FEED_BYTES:,} characters.")
+
+    def start(self, tag: str, attrs: dict[str, str]) -> ET.Element:
+        self._count("<x/>", *attrs.values())  # an entity can stand for elements too, and each takes at least so much of a feed
+        return super().start(tag, attrs)
+
+    def data(self, data: str) -> None:
+        self._count(data)
+        super().data(data)
+
+
+def parse_feed_xml(raw_xml: str | bytes, *, limit: int = 8) -> dict[str, Any]:
+    root = ET.fromstring(raw_xml, parser=ET.XMLParser(target=_Builder()))
     kind = _local(root.tag)
     title = ""
     items: list[dict[str, str]] = []
 
     if kind == "rss" or any(_local(ch.tag) == "channel" for ch in root):
         chan = next((ch for ch in root if _local(ch.tag) == "channel"), root)
-        for ch in chan:
+        for ch in (*chan, *(ch for ch in root if chan is not root and _local(ch.tag) == "item")):  # in RSS 1.0 they stand beside the channel
             tag = _local(ch.tag)
             if tag == "title" and not title:
-                title = _strip_tags(ch.text or "")
+                title = _plain(ch)
             elif tag == "item" and len(items) < limit:
                 it: dict[str, str] = {"title": "", "link": "", "published": "", "summary": ""}
                 for sub in ch:
                     st = _local(sub.tag)
                     if st == "title":
-                        it["title"] = _strip_tags(sub.text or "")
+                        it["title"] = it["title"] or _plain(sub)
                     elif st == "link":
-                        it["link"] = (sub.text or "").strip()
+                        it["link"] = it["link"] or (sub.text or "").strip()
                     elif st in ("pubdate", "date", "published"):
                         it["published"] = (sub.text or "").strip()[:32]
                     elif st in ("description", "summary", "encoded"):
                         if not it["summary"]:
-                            it["summary"] = _strip_tags(sub.text or "")[:280]
+                            it["summary"] = cut_short(_plain(sub), 280)
                 if it["title"] or it["link"]:
                     items.append(it)
+    elif kind != "feed":  # a sitemap, for example, or a page
+        raise ValueError(f"This is no RSS or Atom feed, but <{kind[:40]}>.")
     else:
         # Atom feed
         for ch in root:
             tag = _local(ch.tag)
             if tag == "title" and not title:
-                title = _strip_tags(ch.text or "")
+                title = _plain(ch)
             elif tag == "entry" and len(items) < limit:
                 it = {"title": "", "link": "", "published": "", "summary": ""}
+                links: dict[str, str] = {}  # to the page itself, to its comments, to this entry
                 for sub in ch:
                     st = _local(sub.tag)
                     if st == "title":
-                        it["title"] = _strip_tags(sub.text or "")
-                    elif st == "link" and not it["link"]:
+                        it["title"] = _plain(sub)
+                    elif st == "link":
                         href = sub.attrib.get("href") or (sub.text or "")
                         if href.strip():
-                            it["link"] = href.strip()
+                            links.setdefault(sub.attrib.get("rel", "alternate"), href.strip())
                     elif st in ("published", "updated"):
                         if not it["published"]:
                             it["published"] = (sub.text or "").strip()[:32]
                     elif st in ("summary", "content"):
                         if not it["summary"]:
-                            it["summary"] = _strip_tags(sub.text or "")[:280]
+                            it["summary"] = cut_short(_plain(sub), 280)
+                it["link"] = links.get("alternate") or next(iter(links.values()), "")
                 if it["title"] or it["link"]:
                     items.append(it)
 
@@ -83,13 +109,16 @@ def fetch_feed(url: str, *, limit: int = 8, timeout: float = 15.0) -> dict[str, 
     if not ok:
         return {"ok": False, "url": url, "error": err, "items": []}
     req = urllib.request.Request(
-        url,
+        ascii_url(url),
         headers={"User-Agent": USER_AGENT, "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ssl.create_default_context()) as resp:
-            raw = resp.read(MAX_FEED_BYTES).decode(resp.headers.get_content_charset() or "utf-8", errors="replace")
-        parsed = parse_feed_xml(raw, limit=limit)
+        with urllib.request.build_opener(PublicHops(), *deadline_handlers(2 * timeout, public_only=True)).open(req, timeout=timeout) as resp:
+            raw, charset = unpacked(_read_bounded(resp, MAX_FEED_BYTES, 2 * timeout), resp, MAX_FEED_BYTES), resp.headers.get_content_charset()
+        try:  # without a charset in the header, the one in the first line of the XML counts
+            parsed = parse_feed_xml(raw if b"\0" in raw[:4] else page_text(raw, charset).lstrip(), limit=limit)  # the parser knows UTF-16 itself
+        except ET.ParseError:  # the header may be wrong
+            parsed = parse_feed_xml(page_text(raw, None).lstrip(), limit=limit)
         return {"ok": True, "url": url, **parsed}
     except Exception as exc:
         return {"ok": False, "url": url, "error": f"Feed error: {exc}", "items": []}
@@ -129,11 +158,11 @@ class FeedManager:
     def unsubscribe(self, being_id: str, ref: str) -> str:
         cleaned = ref.strip()
         with self.store.tx() as c:
-            cur = c.execute(
-                "DELETE FROM feeds WHERE being_id = ? AND (url = ? OR lower(title) = lower(?) OR CAST(id AS TEXT) = ?)",
-                (being_id, cleaned, cleaned, cleaned),
-            )
-        return f"Unsubscribed from '{cleaned}'." if cur.rowcount else f"No subscription found matching '{cleaned}'."
+            # SQLite's built-in lower() only handles ASCII.
+            found = [row["id"] for row in c.execute("SELECT id, url, title FROM feeds WHERE being_id = ?", (being_id,)).fetchall()
+                     if cleaned in (row["url"], str(row["id"])) or cleaned and cleaned.casefold() == row["title"].casefold()]
+            c.executemany("DELETE FROM feeds WHERE id = ?", [(one,) for one in found])
+        return f"Unsubscribed from '{cleaned}'." if found else f"No subscription found matching '{cleaned}'."
 
     def read_feeds(self, being_id: str, *, url: str = "", limit_per_feed: int = 5) -> str:
         if url.strip():
@@ -157,4 +186,6 @@ class FeedManager:
                 pub = f" [{it['published']}]" if it.get("published") else ""
                 lines.append(f"- **{it['title']}**{pub}\n  {it['link']}\n  {it['summary']}")
             sections.append("\n".join(lines))
+        if len(targets) > 8:
+            sections.append("Not read this time. Read them one by one with url: " + ", ".join(f["url"] for f in targets[8:]))
         return "\n\n".join(sections)

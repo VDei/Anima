@@ -116,10 +116,10 @@ def test_crash_resume_and_plain_text_fallback(tmp_path: Path) -> None:
                 (b["id"], json.dumps(crashed_msgs)),
             )
 
-        # Simulate a small local model that ignores tools and replies directly in plain text
+        # A small local model opts in to speaking via the text command after the nudge.
         replies = [
-            Reply(text="Привіт! Я тут і все пам'ятаю."),
-            Reply(text="Привіт! Я тут і все пам'ятаю."),
+            Reply(text="A private thought before I answer."),
+            Reply(text="/message_creator Привіт! Я тут і все пам'ятаю."),
         ]
         world.router.complete = lambda *a, **kw: replies.pop(0)  # type: ignore[method-assign]
 
@@ -127,7 +127,7 @@ def test_crash_resume_and_plain_text_fallback(tmp_path: Path) -> None:
         assert res["ok"]
         assert res["messaged_creator"] is True
         conv = world.conversation(b["id"])
-        assert any("Я тут і все пам'ятаю" in m["content"] for m in conv if m["sender_type"] == "being")
+        assert [m["content"] for m in conv if m["sender_type"] == "being"] == ["Привіт! Я тут і все пам'ятаю."]
     finally:
         world.close()
 
@@ -213,7 +213,7 @@ def test_wrapup_steps_buffer_on_soft_limit(tmp_path: Path) -> None:
         res = world.wake_being(b["id"], "schedule")
         assert res["ok"] is True
         assert seen_wrapup is True
-        assert res["steps"] == 3  # 2 soft steps + 1 wrap-up step
+        assert res["steps"] == 4  # 2 soft steps, 1 wrap-up step, and 1 more, as her creator would hear nothing of her first day
         assert "Wrapped up after notice" in res["summary"]
     finally:
         world.close()

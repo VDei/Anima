@@ -3,42 +3,23 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Anima — Home for Autonomous Digital Beings</title>
+  <title>Anima — Sovereign Home for Digital Beings</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
 <body>
-  <header class="topbar">
-    <div class="topbar-left">
-      <div class="brand">
-        <span class="pulse-dot" id="home-pulse"></span>
-        <span>Anima</span>
+  <div class="app-shell">
+    <!-- Left Rail Sidebar -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand">
+          <span class="pulse-dot" id="home-pulse"></span>
+          <span class="brand-wordmark">Anima</span>
+        </div>
+        <button type="button" class="icon-pill" id="btn-theme" data-i18n-label="theme_switch" title="Switch theme" aria-label="Switch theme">◐</button>
       </div>
-      <button type="button" class="chip model-chip" id="open-model-modal" title="Switch model">
-        <span class="chip-label" data-i18n="model">Model</span>
-        <strong id="active-model-label">—</strong>
-      </button>
-    </div>
-    <div class="topbar-right">
-      <div class="lang-toggle" role="group" aria-label="Interface language">
-        <button type="button" class="lang-btn" data-lang="en">EN</button>
-        <button type="button" class="lang-btn" data-lang="uk">UK</button>
-      </div>
-      <button type="button" class="btn ghost" id="btn-settings" data-i18n="settings">Settings</button>
-      <button type="button" class="btn ghost" id="btn-pause" data-i18n="pause">Pause</button>
-    </div>
-  </header>
 
-  <div id="cu-banner" class="cu-banner" hidden>
-    <div id="cu-banner-text" class="cu-banner-text"></div>
-    <div class="row">
-      <button type="button" class="btn small primary" id="btn-cu-allow" data-i18n="cu_allow">Allow 30m</button>
-      <button type="button" class="btn small ghost" id="btn-cu-revoke" data-i18n="cu_revoke">Revoke</button>
-    </div>
-  </div>
-
-  <div class="layout">
-    <aside class="sidebar">
       <div class="sidebar-section">
         <div class="sidebar-heading" data-i18n="residents">Residents</div>
         <ul id="beings-list" class="beings-list"></ul>
@@ -46,25 +27,101 @@
 
       <div class="sidebar-section quick-actions">
         <div class="sidebar-heading" data-i18n="actions">Actions</div>
-        <button type="button" class="btn full" id="btn-wake" data-i18n="wake_now">Wake Now</button>
-        <button type="button" class="btn full ghost" id="btn-dream" data-i18n="dream_now">Consolidate Sleep (Dream)</button>
-        <button type="button" class="btn full ghost" id="btn-lora" data-i18n="export_lora">Export LoRA Dataset</button>
-        <button type="button" class="btn full ghost" id="btn-train-lora" data-i18n="train_lora">Train LoRA Adapter</button>
+        <button type="button" class="nav-action" id="btn-wake">
+          <span class="nav-ico" aria-hidden="true">☀</span>
+          <span data-i18n="wake_now">Wake Now</span>
+        </button>
+        <button type="button" class="nav-action" id="btn-quick-briefing">
+          <span class="nav-ico" aria-hidden="true">◈</span>
+          <span data-i18n="trigger_briefing">Morning Briefing</span>
+        </button>
+        <button type="button" class="nav-action" id="btn-dream">
+          <span class="nav-ico" aria-hidden="true">☾</span>
+          <span data-i18n="dream_now">Consolidate Sleep</span>
+        </button>
+        <button type="button" class="nav-action" id="btn-lora">
+          <span class="nav-ico" aria-hidden="true">↓</span>
+          <span data-i18n="export_lora">Export LoRA Dataset</span>
+        </button>
+        <button type="button" class="nav-action" id="btn-train-lora">
+          <span class="nav-ico" aria-hidden="true">✦</span>
+          <span data-i18n="train_lora">Train LoRA Adapter</span>
+        </button>
       </div>
 
       <div class="sidebar-footer">
         <div id="live-status" class="live-status"></div>
+        <div class="sidebar-footer-row">
+          <button type="button" class="nav-action compact" id="btn-open-integrations">
+            <span class="nav-ico" aria-hidden="true">⬡</span>
+            <span data-i18n="nav_integrations_mcp">Integrations & MCP</span>
+          </button>
+          <kbd class="kbd-hint">⌘,</kbd>
+        </div>
       </div>
     </aside>
 
-    <main class="main">
-      <div class="being-header">
-        <div>
-          <h1 id="being-name">—</h1>
-          <div class="being-meta" id="being-meta"></div>
+    <!-- Main Workspace Column -->
+    <div class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" class="icon-pill mobile-only" id="btn-toggle-sidebar" data-i18n-label="menu" aria-label="Toggle sidebar">☰</button>
+          <div class="being-identity">
+            <div class="being-avatar-sm" id="being-avatar" aria-hidden="true">A</div>
+            <div class="being-title-wrap">
+              <h1 id="being-name">—</h1>
+              <div class="being-meta" id="being-meta"></div>
+            </div>
+          </div>
         </div>
+
+        <div class="topbar-right">
+          <button type="button" class="chip model-chip" id="open-model-modal" data-i18n-label="switch_model" title="Switch model">
+            <span class="chip-dot" aria-hidden="true"></span>
+            <span class="chip-label" data-i18n="model">Model</span>
+            <strong id="active-model-label">—</strong>
+          </button>
+          <div class="lang-toggle" role="group" data-i18n-label="ui_language" aria-label="Interface language">
+            <button type="button" class="lang-btn" data-lang="en">EN</button>
+            <button type="button" class="lang-btn" data-lang="uk">UK</button>
+          </div>
+          <button type="button" class="btn ghost" id="btn-settings" data-i18n="settings">Settings</button>
+          <button type="button" class="btn ghost" id="btn-pause" data-i18n="pause">Pause</button>
+        </div>
+      </header>
+
+      <!-- Live Attention Banners (Computer Use & Approvals) -->
+      <div id="cu-active" class="cu-banner" hidden>
+        <div id="cu-active-text" class="cu-banner-text"></div>
+        <div class="row">
+          <button type="button" class="btn small ghost" id="btn-cu-revoke" data-i18n="cu_revoke">Revoke</button>
+        </div>
+      </div>
+
+      <div id="cu-banner" class="cu-banner pending" hidden>
+        <div id="cu-banner-text" class="cu-banner-text"></div>
+        <div class="row">
+          <button type="button" class="btn small primary" id="btn-cu-allow" data-i18n="cu_allow">Allow 30m</button>
+          <button type="button" class="btn small ghost" id="btn-cu-deny" data-i18n="cu_deny">Deny</button>
+        </div>
+      </div>
+
+      <div id="approval-banner" class="cu-banner pending" hidden>
+        <div id="approval-banner-text" class="cu-banner-text"></div>
+        <div class="row">
+          <button type="button" class="btn small primary" id="btn-app-approve" data-i18n="approve">Approve</button>
+          <button type="button" class="btn small ghost" id="btn-app-reject" data-i18n="reject">Reject</button>
+        </div>
+      </div>
+
+      <!-- Segmented Navigation Bar -->
+      <div class="nav-strip">
         <nav class="tabs" id="tabs" role="tablist">
           <button type="button" class="tab active" data-tab="letters" role="tab" data-i18n="tab_letters">Letters</button>
+          <button type="button" class="tab" data-tab="activity" role="tab">
+            <span data-i18n="tab_activity">Activity</span>
+            <span class="tab-badge" id="activity-badge" hidden>0</span>
+          </button>
           <button type="button" class="tab" data-tab="mind" role="tab" data-i18n="tab_mind">Mind & Self</button>
           <button type="button" class="tab" data-tab="notes" role="tab" data-i18n="tab_notes">Notes</button>
           <button type="button" class="tab" data-tab="positions" role="tab" data-i18n="tab_positions">Beliefs & Memory</button>
@@ -74,60 +131,74 @@
         </nav>
       </div>
 
-      <section id="panel-letters" class="panel active">
-        <div id="chat-feed" class="chat-feed"></div>
-        <form id="chat-form" class="composer">
-          <div id="attach-preview" class="attach-preview" hidden></div>
-          <textarea id="chat-input" rows="2" placeholder="Write a letter… or type /model provider:model"></textarea>
-          <div class="composer-bar">
-            <div class="row">
-              <input type="file" id="chat-image-input" accept="image/*" hidden>
-              <button type="button" class="btn small ghost" id="btn-attach-image" data-i18n="attach_image">📎 Image</button>
-              <span class="hint" data-i18n="composer_hint">Tip: /model provider:model · /status · /dream · Enter to send (Shift+Enter newline)</span>
-            </div>
-            <button type="submit" class="btn primary" id="btn-send" data-i18n="send">Send</button>
-          </div>
-        </form>
-      </section>
+      <main class="main">
+        <!-- Redesigned Editorial Chat Panel -->
+        <section id="panel-letters" class="panel panel-chat active">
+          <div id="chat-feed" class="chat-feed"></div>
 
-      <section id="panel-mind" class="panel"></section>
-      <section id="panel-notes" class="panel"></section>
-      <section id="panel-positions" class="panel"></section>
-      <section id="panel-journal" class="panel"></section>
-      <section id="panel-animals" class="panel"></section>
-      <section id="panel-room" class="panel"></section>
-    </main>
+          <div class="composer-dock">
+            <div id="slash-menu" class="slash-menu" hidden></div>
+            <form id="chat-form" class="composer">
+              <div id="attach-preview" class="attach-preview" hidden></div>
+              <textarea id="chat-input" rows="1" autocomplete="off" placeholder="Write a message… or type / for commands"></textarea>
+              <div class="composer-bar">
+                <div class="composer-tools">
+                  <input type="file" id="chat-image-input" accept="image/jpeg,image/png,image/webp" hidden>
+                  <button type="button" class="composer-pill" id="btn-attach-image" data-i18n="attach_image">+ Image</button>
+                  <button type="button" class="composer-pill" id="btn-slash-trigger" data-i18n="slash_commands">/ Commands</button>
+                  <span class="hint composer-hint" data-i18n="composer_hint">Enter to send · Shift+Enter newline · /model · /briefing</span>
+                </div>
+                <button type="submit" class="send-btn" id="btn-send" data-i18n-label="send" aria-label="Send" title="Send">
+                  <span class="send-label" data-i18n="send">Send</span>
+                  <span class="send-arrow" aria-hidden="true">↑</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </section>
+
+        <section id="panel-activity" class="panel"></section>
+        <section id="panel-mind" class="panel"></section>
+        <section id="panel-notes" class="panel"></section>
+        <section id="panel-positions" class="panel"></section>
+        <section id="panel-journal" class="panel"></section>
+        <section id="panel-animals" class="panel"></section>
+        <section id="panel-room" class="panel"></section>
+      </main>
+    </div>
   </div>
 
   <!-- Model Switcher Dialog -->
-  <dialog id="model-dialog" class="modal">
+  <dialog id="model-dialog" class="modal modal-medium" aria-labelledby="model-dialog-title">
     <div class="modal-head">
-      <h2 data-i18n="model_dialog_title">Switch Language Model</h2>
-      <button type="button" class="icon-btn" id="close-model-modal" aria-label="Close">×</button>
+      <div>
+        <h2 id="model-dialog-title" data-i18n="model_dialog_title">Switch Language Model</h2>
+        <p class="modal-sub" data-i18n="model_dialog_desc">
+          Personality, memory, and identity remain intact when switching models.
+        </p>
+      </div>
+      <button type="button" class="icon-btn" id="close-model-modal" data-i18n-label="close" aria-label="Close">×</button>
     </div>
     <div class="modal-body">
-      <p class="muted" data-i18n="model_dialog_desc">
-        The being's personality, memory, and identity remain intact when switching models.
-      </p>
-
       <div class="role-switch" id="model-role-switch" role="group">
         <button type="button" class="role-btn active" data-role="primary" data-i18n="role_primary">Primary (Chat)</button>
         <button type="button" class="role-btn" data-role="background" data-i18n="role_background">Background & Dream</button>
         <button type="button" class="role-btn" data-role="fallback" data-i18n="role_fallback">Auto-Failover</button>
       </div>
-      <div id="model-circuit-summary" class="circuit-summary muted"></div>
+      <div id="model-circuit-summary" class="circuit-summary"></div>
+      <p class="muted" id="background-hint" data-i18n="background_hint" hidden>The background model is for her own wakings and dreams. It reads your last letters for that, and answers them if neither of the other two can.</p>
 
       <div class="section-row">
-        <h3 data-i18n="local_models">Local Models (Unsloth / Ollama / LM Studio / llama.cpp)</h3>
+        <h3 data-i18n="local_models">Local Models (Splash / Unsloth / Ollama / LM Studio)</h3>
         <button type="button" class="btn small ghost" id="btn-refresh-models" data-i18n="refresh">Refresh</button>
       </div>
       <div id="local-models-list" class="model-grid"></div>
 
-      <h3 data-i18n="cloud_presets">Cloud Presets</h3>
-      <div id="chatgpt-banner" class="card">
+      <h3 data-i18n="cloud_presets">Cloud Providers</h3>
+      <div id="chatgpt-banner" class="card card-subtle">
         <div class="section-row">
           <div>
-            <strong>ChatGPT or Codex Subscription</strong>
+            <strong data-i18n="chatgpt_title">ChatGPT or Codex Subscription</strong>
             <div class="muted" id="chatgpt-status-text">Opens a verification page in your browser — Anima connects automatically</div>
           </div>
           <div class="row">
@@ -138,142 +209,518 @@
       </div>
       <div id="cloud-models-list" class="model-grid"></div>
 
-      <form id="custom-model-form" class="stack">
-        <label for="custom-model-input" data-i18n="custom_model_label">Custom model spec (provider:model)</label>
+      <form id="custom-model-form" class="stack mt-md">
+        <label class="field-label" for="custom-model-input" data-i18n="custom_model_label">Custom model spec (provider:model@effort)</label>
         <div class="row">
-          <input id="custom-model-input" type="text" placeholder="splash:auto or unsloth:auto">
+          <input id="custom-model-input" type="text" placeholder="splash:auto · unsloth:auto · chatgpt:gpt-6.2-sol@high">
           <button type="submit" class="btn primary" data-i18n="apply">Apply</button>
           <button type="button" class="btn ghost" id="btn-clear-role" data-i18n="clear" hidden>Clear</button>
         </div>
-        <label class="checkbox">
-          <input type="checkbox" id="apply-all-beings">
-          <span data-i18n="apply_all_beings">Apply to all beings in this home</span>
+        <label class="switch-row compact">
+          <input type="checkbox" class="switch-input" id="apply-all-beings">
+          <span class="switch-track" aria-hidden="true"></span>
+          <span class="switch-label" data-i18n="apply_all_beings">Apply to all beings in this home</span>
         </label>
       </form>
     </div>
   </dialog>
 
-  <!-- Settings Dialog -->
-  <dialog id="settings-dialog" class="modal">
+  <!-- Modern Split-Pane Settings Dialog (Linear / Raycast Style) -->
+  <dialog id="settings-dialog" class="modal modal-wide" aria-labelledby="settings-title">
     <div class="modal-head">
-      <h2 data-i18n="settings_title">Home Settings & Connections</h2>
-      <button type="button" class="icon-btn" id="close-settings-modal" aria-label="Close">×</button>
+      <div>
+        <h2 id="settings-title" data-i18n="settings_title">Home Settings & Connections</h2>
+        <p class="modal-sub" data-i18n="settings_subtitle">Configure autonomy, models, integrations, MCP servers, Tailscale peers, and monitors.</p>
+      </div>
+      <button type="button" class="icon-btn" id="close-settings-modal" data-i18n-label="close" aria-label="Close">×</button>
     </div>
-    <form id="settings-form" class="modal-body stack">
-      <label class="checkbox">
-        <input type="checkbox" id="set-web-enabled">
-        <span data-i18n="enable_web">Allow web search & reading public pages</span>
-      </label>
 
-      <label class="checkbox">
-        <input type="checkbox" id="set-server-mode">
-        <span data-i18n="enable_server_mode">Server Mode (allow shell commands & test-gated self-code edits)</span>
-      </label>
+    <div class="settings-shell">
+      <nav class="settings-nav" id="settings-nav" role="tablist">
+        <button type="button" class="settings-nav-btn active" role="tab" data-section="general">
+          <span class="snav-ico" aria-hidden="true">✦</span>
+          <span data-i18n="snav_general">General & Partner</span>
+        </button>
+        <button type="button" class="settings-nav-btn" role="tab" data-section="models">
+          <span class="snav-ico" aria-hidden="true">◈</span>
+          <span data-i18n="snav_models">Models & Voice</span>
+        </button>
+        <button type="button" class="settings-nav-btn" role="tab" data-section="integrations">
+          <span class="snav-ico" aria-hidden="true">⊞</span>
+          <span data-i18n="snav_integrations">Integrations</span>
+        </button>
+        <button type="button" class="settings-nav-btn" role="tab" data-section="mcp">
+          <span class="snav-ico" aria-hidden="true">⬡</span>
+          <span data-i18n="snav_mcp">MCP Servers</span>
+          <span class="snav-count" id="snav-mcp-count">0</span>
+        </button>
+        <button type="button" class="settings-nav-btn" role="tab" data-section="federation">
+          <span class="snav-ico" aria-hidden="true">⇄</span>
+          <span data-i18n="snav_federation">Federation</span>
+          <span class="snav-count" id="snav-peers-count">0</span>
+        </button>
+        <button type="button" class="settings-nav-btn" role="tab" data-section="monitors">
+          <span class="snav-ico" aria-hidden="true">◉</span>
+          <span data-i18n="snav_monitors">Monitors</span>
+        </button>
+      </nav>
 
-      <label for="set-cu-mode" data-i18n="cu_mode_label">Computer Use (GUI screen & input control)</label>
-      <select id="set-cu-mode">
-        <option value="ask" data-i18n="cu_mode_ask">Ask permission — she requests access; you approve for N minutes</option>
-        <option value="always" data-i18n="cu_mode_always">Always allowed — for a dedicated Mac mini or desktop VM</option>
-        <option value="off" data-i18n="cu_mode_off">Off — GUI control disabled</option>
-      </select>
+      <div class="settings-content">
+        <form id="settings-form" class="settings-form">
+          <!-- Section 1: General & Partner -->
+          <div class="settings-pane active" data-pane="general">
+            <div class="settings-group">
+              <div class="settings-group-title" data-i18n="proactive_heading">Sovereign Life Partner</div>
+              <label class="switch-row">
+                <input type="checkbox" class="switch-input" id="set-life-partner">
+                <span class="switch-track" aria-hidden="true"></span>
+                <div class="switch-copy">
+                  <strong data-i18n="enable_life_partner">Proactive Personal Life Partner mode</strong>
+                  <span class="muted" data-i18n="enable_life_partner_desc">Automatic briefings, check-ins and habit profile. Tools, monitors, background tasks and mail alerts do not depend on it</span>
+                </div>
+              </label>
 
-      <div class="two-col">
-        <div>
-          <label for="set-embedding-model" data-i18n="embedding_model_label">Semantic Embedding Model (optional)</label>
-          <input id="set-embedding-model" type="text" placeholder="ollama:nomic-embed-text or gemini:text-embedding-004">
-        </div>
-        <div>
-          <label for="set-lora-base" data-i18n="lora_base_label">LoRA Base Model (optional, mlx-lm)</label>
-          <input id="set-lora-base" type="text" placeholder="mlx-community/Qwen2.5-7B-Instruct-4bit">
-        </div>
+              <div class="two-col">
+                <label class="switch-row">
+                  <input type="checkbox" class="switch-input" id="set-briefing-enabled">
+                  <span class="switch-track" aria-hidden="true"></span>
+                  <div class="switch-copy">
+                    <strong data-i18n="enable_briefing">Daily Morning Briefing</strong>
+                  </div>
+                </label>
+                <div>
+                  <label class="field-label" for="set-briefing-time" data-i18n="briefing_time">Briefing Time (HH:MM)</label>
+                  <input id="set-briefing-time" type="text" placeholder="08:30"
+                         required pattern="([01]?[0-9]|2[0-3]):[0-5][0-9]">
+                </div>
+              </div>
+
+              <div class="two-col">
+                <label class="switch-row">
+                  <input type="checkbox" class="switch-input" id="set-life-checkin">
+                  <span class="switch-track" aria-hidden="true"></span>
+                  <div class="switch-copy">
+                    <strong data-i18n="enable_life_checkin">Diary-based Life Check-ins</strong>
+                  </div>
+                </label>
+                <div>
+                  <label class="field-label" for="set-user-timezone" data-i18n="user_timezone_label">Timezone (IANA)</label>
+                  <input id="set-user-timezone" type="text" placeholder="Europe/Kyiv">
+                </div>
+              </div>
+
+              <div class="two-col">
+                <div>
+                  <label class="field-label" for="set-quiet-start" data-i18n="quiet_start_label">Quiet Hours Start (0–23)</label>
+                  <input id="set-quiet-start" type="number" min="0" max="23" value="23" required>
+                </div>
+                <div>
+                  <label class="field-label" for="set-quiet-end" data-i18n="quiet_end_label">Quiet Hours End (0–23)</label>
+                  <input id="set-quiet-end" type="number" min="0" max="23" value="8" required>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-group">
+              <div class="settings-group-title" data-i18n="capabilities_heading">Core Capabilities & Appearance</div>
+              <label class="switch-row">
+                <input type="checkbox" class="switch-input" id="set-web-enabled">
+                <span class="switch-track" aria-hidden="true"></span>
+                <div class="switch-copy">
+                  <strong data-i18n="enable_web">Web Search & Public Page Reading</strong>
+                </div>
+              </label>
+
+              <label class="switch-row">
+                <input type="checkbox" class="switch-input" id="set-server-mode">
+                <span class="switch-track" aria-hidden="true"></span>
+                <div class="switch-copy">
+                  <strong data-i18n="enable_server_mode">Server Mode (Shell & Test-Gated Self-Code)</strong>
+                </div>
+              </label>
+
+              <div class="two-col">
+                <div>
+                  <label class="field-label" for="set-cu-mode" data-i18n="cu_mode_label">Computer Use (GUI Control)</label>
+                  <select id="set-cu-mode">
+                    <option value="ask" data-i18n="cu_mode_ask">Ask permission — timed approval</option>
+                    <option value="always" data-i18n="cu_mode_always">Always allowed — dedicated Mac/VM</option>
+                    <option value="off" data-i18n="cu_mode_off">Off — GUI control disabled</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-label" for="set-theme-select" data-i18n="theme_label">Appearance Theme</label>
+                  <select id="set-theme-select">
+                    <option value="auto" data-i18n="theme_auto">Auto (System)</option>
+                    <option value="light" data-i18n="theme_light">Warm Alabaster (Light)</option>
+                    <option value="dark" data-i18n="theme_dark">Deep Obsidian (Dark)</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Section 2: Models & Voice -->
+          <div class="settings-pane" data-pane="models">
+            <div class="settings-group">
+              <div class="settings-group-title" data-i18n="api_keys_heading">Local Servers & Cloud Provider Keys</div>
+              <div class="two-col">
+                <div>
+                  <label class="field-label" for="set-splash-url" data-i18n="splash_url">Splash Base URL</label>
+                  <input id="set-splash-url" type="text" placeholder="http://127.0.0.1:8000/v1">
+                </div>
+                <div>
+                  <label class="field-label" for="key-splash" data-i18n="splash_key">Splash Key</label>
+                  <input id="key-splash" type="password" autocomplete="off" placeholder="optional" data-i18n-placeholder="ph_optional">
+                </div>
+                <div>
+                  <label class="field-label" for="set-unsloth-url" data-i18n="unsloth_url">Unsloth Base URL</label>
+                  <input id="set-unsloth-url" type="text" placeholder="http://127.0.0.1:8888/v1">
+                </div>
+                <div>
+                  <label class="field-label" for="key-unsloth" data-i18n="unsloth_key">Unsloth Key</label>
+                  <input id="key-unsloth" type="password" autocomplete="off" placeholder="sk-unsloth-...">
+                </div>
+                <div>
+                  <label class="field-label" for="key-anthropic">Anthropic</label>
+                  <input id="key-anthropic" type="password" autocomplete="off" placeholder="sk-ant-...">
+                </div>
+                <div>
+                  <label class="field-label" for="key-gemini">Google Gemini</label>
+                  <input id="key-gemini" type="password" autocomplete="off" placeholder="AIza...">
+                </div>
+                <div>
+                  <label class="field-label" for="key-openai">OpenAI</label>
+                  <input id="key-openai" type="password" autocomplete="off" placeholder="sk-proj-...">
+                </div>
+                <div>
+                  <label class="field-label" for="key-openrouter">OpenRouter</label>
+                  <input id="key-openrouter" type="password" autocomplete="off" placeholder="sk-or-...">
+                </div>
+                <div>
+                  <label class="field-label" for="set-tavily" data-i18n="tavily_key">Tavily API Key</label>
+                  <input id="set-tavily" type="password" autocomplete="off" placeholder="tvly-...">
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-group">
+              <div class="settings-group-title" data-i18n="voice_memory_heading">Voice, Speech & Memory Growth</div>
+              <div class="two-col">
+                <div>
+                  <label class="field-label" for="set-tts-mode" data-i18n="tts_mode_label">Telegram Voice Mode (Chirp 3 HD)</label>
+                  <select id="set-tts-mode">
+                    <option value="auto" data-i18n="tts_mode_auto">Auto — her choice or voice replies</option>
+                    <option value="always" data-i18n="tts_mode_always">Always — voice on every reply</option>
+                    <option value="off" data-i18n="tts_mode_off">Off — text only in Telegram</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-label" for="set-tts-rate" data-i18n="tts_rate_label">Speaking Rate (0.25–2.0)</label>
+                  <input id="set-tts-rate" type="number" min="0.25" max="2.0" step="0.01" value="1.0" required>
+                </div>
+              </div>
+              <div id="tts-status-line" class="status-note"></div>
+
+              <div class="two-col">
+                <div>
+                  <label class="field-label" for="set-groq" data-i18n="groq_key">Groq API Key (Whisper v3 Turbo STT)</label>
+                  <input id="set-groq" type="password" autocomplete="off" placeholder="gsk_...">
+                </div>
+                <div>
+                  <label class="field-label" for="set-embedding-model" data-i18n="embedding_model_label">Semantic Embedding Model</label>
+                  <input id="set-embedding-model" type="text" placeholder="ollama:nomic-embed-text">
+                </div>
+                <div>
+                  <label class="field-label" for="set-lora-base" data-i18n="lora_base_label">LoRA Base Model (mlx-lm)</label>
+                  <input id="set-lora-base" type="text" placeholder="mlx-community/Qwen2.5-7B-Instruct-4bit">
+                </div>
+                <label class="switch-row">
+                  <input type="checkbox" class="switch-input" id="set-lora-auto">
+                  <span class="switch-track" aria-hidden="true"></span>
+                  <div class="switch-copy">
+                    <strong data-i18n="lora_auto_label">Auto-train LoRA monthly</strong>
+                  </div>
+                </label>
+              </div>
+              <p class="muted" data-i18n="embedding_model_hint">A cloud model for embeddings gets all memories, and with each waking your new letters and the alerts that wait.</p>
+              <p class="muted" data-i18n="lora_hint">The home saves the LoRA adapter, but does not load it: serve the base model together with it, and choose that server as her model.</p>
+            </div>
+          </div>
+
+          <!-- Section 3: Integrations (Calendar, Email, GitHub, Telegram, Jev) -->
+          <div class="settings-pane" data-pane="integrations">
+            <div class="settings-group">
+              <div class="section-row">
+                <div class="settings-group-title" data-i18n="int_calendar_title">Calendar & External Connectors</div>
+                <span class="status-tag" id="badge-connectors">—</span>
+              </div>
+              <label class="switch-row">
+                <input type="checkbox" class="switch-input" id="set-connectors-enabled">
+                <span class="switch-track" aria-hidden="true"></span>
+                <div class="switch-copy">
+                  <strong data-i18n="enable_connectors">Enable Calendar, Email, GitHub Connectors & MCP Servers</strong>
+                  <span class="muted" data-i18n="enable_connectors_desc">For mail this is only her own look into the inbox. Whether the home reads the mailbox is decided by the two switches below</span>
+                </div>
+              </label>
+              <div>
+                <label class="field-label" for="set-cal-urls" data-i18n="cal_urls_label">Calendar ICS URLs (one per line)</label>
+                <textarea id="set-cal-urls" rows="2" placeholder="https://calendar.google.com/calendar/ical/.../basic.ics"></textarea>
+              </div>
+              <div class="two-col">
+                <div>
+                  <label class="field-label" for="set-cal-paths" data-i18n="cal_paths_label">Local .ics Files (one per line)</label>
+                  <textarea id="set-cal-paths" rows="2" placeholder="/path/to/personal.ics"></textarea>
+                </div>
+                <div>
+                  <label class="field-label" for="set-cal-cli" data-i18n="cal_cli_label">Optional Calendar CLI Command</label>
+                  <input id="set-cal-cli" type="text" placeholder="/usr/local/bin/my-calendar --ics">
+                </div>
+              </div>
+              <p class="muted" data-i18n="cal_cli_hint">Reminders need a command that prints iCalendar data (.ics). Other text can only be read.</p>
+            </div>
+
+            <div class="settings-group">
+              <div class="section-row">
+                <div class="settings-group-title" data-i18n="int_email_title">Dedicated Email Channel & Triage</div>
+                <span class="status-tag" id="badge-email">—</span>
+              </div>
+              <div class="two-col">
+                <label class="switch-row">
+                  <input type="checkbox" class="switch-input" id="set-email-channel">
+                  <span class="switch-track" aria-hidden="true"></span>
+                  <div class="switch-copy"><strong data-i18n="enable_email_channel">Creator Email Forwarding</strong></div>
+                </label>
+                <label class="switch-row">
+                  <input type="checkbox" class="switch-input" id="set-email-triage">
+                  <span class="switch-track" aria-hidden="true"></span>
+                  <div class="switch-copy"><strong data-i18n="enable_email_triage">Bills & Security Triage</strong></div>
+                </label>
+              </div>
+              <div class="two-col">
+                <div>
+                  <label class="field-label" for="set-email-address" data-i18n="email_address">Being Email Address</label>
+                  <input id="set-email-address" type="text" placeholder="mica@yourdomain.com">
+                </div>
+                <div>
+                  <label class="field-label" for="set-email-senders" data-i18n="email_senders">Allowed Creator Senders (comma-separated)</label>
+                  <textarea id="set-email-senders" rows="2" placeholder="you@gmail.com"></textarea>
+                </div>
+                <div>
+                  <label class="field-label" for="set-email-imap" data-i18n="email_imap">IMAP Host</label>
+                  <input id="set-email-imap" type="text" placeholder="imap.gmail.com">
+                </div>
+                <div>
+                  <label class="field-label" for="set-email-smtp" data-i18n="email_smtp">SMTP Host</label>
+                  <input id="set-email-smtp" type="text" placeholder="smtp.gmail.com">
+                </div>
+              </div>
+              <p class="muted" data-i18n="email_senders_hint">Letters from the allowed senders count as yours, unless your mail provider marks them as forged (dmarc=fail). Before anything that cannot be undone she asks once more.</p>
+              <div>
+                <label class="field-label" for="set-email-maildir" data-i18n="email_maildir">Local Maildir Path (optional offline inbox)</label>
+                <input id="set-email-maildir" type="text" placeholder="/home/anima/maildir">
+              </div>
+            </div>
+
+            <div class="settings-group">
+              <div class="section-row">
+                <div class="settings-group-title" data-i18n="int_github_tg_title">GitHub, Telegram & Animals</div>
+                <span class="status-tag" id="badge-github">—</span>
+              </div>
+              <div class="two-col">
+                <div>
+                  <label class="field-label" for="set-github-token" data-i18n="github_token">GitHub Personal Access Token (optional)</label>
+                  <input id="set-github-token" type="password" autocomplete="off" placeholder="ghp_... or github_pat_...">
+                </div>
+                <div>
+                  <label class="field-label" for="set-typesafe" data-i18n="typesafe_key">TypeSafe Jev Key (Animals API)</label>
+                  <input id="set-typesafe" type="password" autocomplete="off" placeholder="ts_...">
+                </div>
+                <div>
+                  <label class="field-label" for="set-tg-token" data-i18n="tg_token">Telegram Bot Token</label>
+                  <input id="set-tg-token" type="password" autocomplete="off" placeholder="123456:ABC...">
+                </div>
+                <div>
+                  <label class="field-label" for="set-tg-chat" data-i18n="tg_chat">Telegram Chat ID</label>
+                  <input id="set-tg-chat" type="text" placeholder="auto-pairs on first message" data-i18n-placeholder="ph_pairs">
+                </div>
+              </div>
+              <p class="muted" data-i18n="github_hint">For notifications GitHub wants a classic token (ghp_…) with the scope notifications.</p>
+              <p class="muted" id="tg-state"></p>
+            </div>
+          </div>
+
+          <!-- Section 4: MCP Servers (Connect Any External or Self-Built Tool) -->
+          <div class="settings-pane" data-pane="mcp">
+            <div class="settings-group">
+              <div class="section-row">
+                <div class="settings-group-title" data-i18n="mcp_connected_title">Connected MCP Servers</div>
+                <span class="muted" data-i18n="mcp_hint">Beings can also propose new MCP servers via /approve</span>
+              </div>
+              <p class="muted" id="mcp-connectors-off" data-i18n="mcp_connectors_off" hidden></p>
+              <div id="settings-mcp-list" class="stack"></div>
+            </div>
+
+            <div class="settings-group">
+              <div class="settings-group-title" data-i18n="mcp_add_title">Add MCP Server (stdio or HTTP)</div>
+              <div class="preset-chips" id="mcp-presets">
+                <button type="button" class="chip small-chip" data-preset="github">+ GitHub MCP</button>
+                <button type="button" class="chip small-chip" data-preset="fetch">+ Web Fetch MCP</button>
+                <button type="button" class="chip small-chip" data-preset="filesystem">+ Filesystem MCP</button>
+                <button type="button" class="chip small-chip" data-preset="http">+ Custom HTTP MCP</button>
+              </div>
+              <p class="muted" data-i18n="mcp_pages_hint">Through a server that opens web pages every resident can read this page with all letters, and with a browser also decide on it. A server that can write in a folder that holds the home can change every switch.</p>
+              <div class="two-col">
+                <div>
+                  <label class="field-label" for="mcp-name" data-i18n="mcp_name">Server Name</label>
+                  <input id="mcp-name" type="text" placeholder="github">
+                </div>
+                <div>
+                  <label class="field-label" for="mcp-transport" data-i18n="mcp_transport">Transport</label>
+                  <select id="mcp-transport">
+                    <option value="stdio" data-i18n="mcp_stdio">stdio (local command / npx / python3)</option>
+                    <option value="http">http (Streamable HTTP JSON-RPC)</option>
+                  </select>
+                </div>
+              </div>
+              <div id="mcp-stdio-fields" class="two-col">
+                <div>
+                  <label class="field-label" for="mcp-command" data-i18n="mcp_command">Command</label>
+                  <input id="mcp-command" type="text" placeholder="npx">
+                </div>
+                <div>
+                  <label class="field-label" for="mcp-args" data-i18n="mcp_args">Arguments (comma-separated)</label>
+                  <input id="mcp-args" type="text" placeholder="-y, @modelcontextprotocol/server-github">
+                </div>
+              </div>
+              <div id="mcp-http-fields" hidden>
+                <label class="field-label" for="mcp-url" data-i18n="mcp_url">Endpoint URL</label>
+                <input id="mcp-url" type="text" placeholder="https://mcp.example.com/mcp">
+                <label class="switch-row compact mt-sm">
+                  <input type="checkbox" class="switch-input" id="mcp-allow-private">
+                  <span class="switch-track" aria-hidden="true"></span>
+                  <span class="switch-label" data-i18n="mcp_private">Allow localhost / Tailscale private network URL</span>
+                </label>
+              </div>
+              <div>
+                <label class="field-label" for="mcp-env-keys" data-i18n="mcp_env">Allowed Env Var Keys (comma-separated, never leaks other secrets)</label>
+                <input id="mcp-env-keys" type="text" placeholder="GITHUB_PERSONAL_ACCESS_TOKEN">
+              </div>
+              <div class="row">
+                <button type="button" class="btn primary small" id="btn-add-mcp" data-i18n="mcp_connect_btn">Add & Sync Tools</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Section 5: Federation (Tailscale Peers) -->
+          <div class="settings-pane" data-pane="federation">
+            <div class="settings-group">
+              <div class="section-row">
+                <div class="settings-group-title" data-i18n="fed_heading">Cross-Instance Federation (Mica ↔ Tess)</div>
+                <span class="status-tag" id="badge-federation">—</span>
+              </div>
+              <label class="switch-row">
+                <input type="checkbox" class="switch-input" id="set-federation-enabled">
+                <span class="switch-track" aria-hidden="true"></span>
+                <div class="switch-copy">
+                  <strong data-i18n="enable_federation">Enable Authenticated Tailscale Peer Federation</strong>
+                </div>
+              </label>
+              <div class="two-col">
+                <div>
+                  <label class="field-label" for="set-fed-instance" data-i18n="fed_instance">This Instance Name</label>
+                  <input id="set-fed-instance" type="text" placeholder="Contabo-Mica">
+                </div>
+                <div>
+                  <label class="field-label" for="set-fed-token" data-i18n="fed_shared_token">Shared Federation Token</label>
+                  <input id="set-fed-token" type="password" autocomplete="off" placeholder="set or keep existing" data-i18n-placeholder="ph_keep">
+                </div>
+                <div>
+                  <label class="field-label" for="set-fed-host" data-i18n="fed_host">Dedicated Listen Host (Tailscale IP)</label>
+                  <input id="set-fed-host" type="text" placeholder="127.0.0.1" required>
+                </div>
+                <div>
+                  <label class="field-label" for="set-fed-port" data-i18n="fed_port">Dedicated Listen Port</label>
+                  <input id="set-fed-port" type="number" min="1" max="65535" value="8427" required>
+                </div>
+              </div>
+              <p class="muted" data-i18n="federation_hint">The listener opens once a token is set, by default on 127.0.0.1:8427. Use the same token in both homes. For Tailscale, set the listen host to this device’s Tailscale IP. Any home with the token can write to this one. To shut a home out for good, set a new token.</p>
+            </div>
+
+            <div class="settings-group">
+              <div class="settings-group-title" data-i18n="peers_connected">Connected Peers</div>
+              <div id="settings-peers-list" class="stack"></div>
+              <div class="two-col mt-sm">
+                <div>
+                  <label class="field-label" for="peer-name" data-i18n="peer_name">New Peer Name</label>
+                  <input id="peer-name" type="text" placeholder="tess">
+                </div>
+                <div>
+                  <label class="field-label" for="peer-url" data-i18n="peer_url">Peer Federation URL</label>
+                  <input id="peer-url" type="text" placeholder="http://100.x.y.z:8427">
+                </div>
+              </div>
+              <div class="row mt-sm">
+                <button type="button" class="btn primary small" id="btn-add-peer" data-i18n="peer_add">Add Peer</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Section 6: Sleep-Active Monitors -->
+          <div class="settings-pane" data-pane="monitors">
+            <div class="settings-group">
+              <div class="settings-group-title" id="settings-monitors-title">Monitors</div>
+              <p class="muted" id="settings-triage-route"></p>
+              <div id="settings-monitors-list" class="stack"></div>
+            </div>
+            <div class="settings-group">
+              <div class="settings-group-title" data-i18n="mon_add">Add Monitor</div>
+              <div class="two-col">
+                <div>
+                  <label class="field-label" for="mon-name" data-i18n="mon_name">Monitor Name</label>
+                  <input id="mon-name" type="text" placeholder="api-health">
+                </div>
+                <div>
+                  <label class="field-label" for="mon-kind" data-i18n="mon_kind">Kind</label>
+                  <select id="mon-kind">
+                    <option value="http" data-i18n="mon_http">Website or address (is it up?)</option>
+                    <option value="calendar" data-i18n="mon_calendar">Calendar Conflicts & Prep</option>
+                    <option value="email_triage" data-i18n="mon_mail">Email Bills & Security Triage</option>
+                    <option value="system_metric" data-i18n="mon_system">Disk space (and memory on Linux)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="two-col">
+                <div>
+                  <label class="field-label" for="mon-url" data-i18n="mon_url">URL (for HTTP monitor)</label>
+                  <input id="mon-url" type="text" placeholder="https://example.com/health">
+                </div>
+                <div>
+                  <label class="field-label" for="mon-interval" data-i18n="mon_interval">Interval (minutes)</label>
+                  <input id="mon-interval" type="number" min="1" max="1440" value="15">
+                </div>
+              </div>
+              <label class="switch-row compact mt-sm">
+                <input type="checkbox" class="switch-input" id="mon-changes">
+                <span class="switch-track" aria-hidden="true"></span>
+                <span class="switch-label" data-i18n="mon_changes">Also tell her when its text changes, for example a price</span>
+              </label>
+              <div class="row mt-sm">
+                <button type="button" class="btn primary small" id="btn-add-monitor" data-i18n="mon_add">Add Monitor</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-footer">
+            <span class="muted" id="settings-save-hint" data-i18n="settings_local_note">Saved atomically to local config.json</span>
+            <button type="submit" class="btn primary" data-i18n="save">Save Changes</button>
+          </div>
+        </form>
       </div>
-
-      <label class="checkbox">
-        <input type="checkbox" id="set-lora-auto">
-        <span data-i18n="lora_auto_label">Auto-train personal LoRA adapter monthly</span>
-      </label>
-
-      <div class="two-col">
-        <div>
-          <label for="set-tts-mode" data-i18n="tts_mode_label">Telegram Voice Mode (Chirp 3 HD, free-tier capped)</label>
-          <select id="set-tts-mode">
-            <option value="auto" data-i18n="tts_mode_auto">Auto — only when she chooses voice or replies to your voice note</option>
-            <option value="always" data-i18n="tts_mode_always">Always — send voice note with every message</option>
-            <option value="off" data-i18n="tts_mode_off">Off — text only in Telegram (Web UI Listen stays available)</option>
-          </select>
-        </div>
-        <div>
-          <label for="set-tts-rate" data-i18n="tts_rate_label">Speaking Rate (0.25–2.0)</label>
-          <input id="set-tts-rate" type="number" min="0.25" max="2.0" step="0.05" value="1.0">
-        </div>
-      </div>
-      <div id="tts-status-line" class="muted"></div>
-
-      <div class="two-col">
-        <div>
-          <label for="set-tavily" data-i18n="tavily_key">Tavily API Key (optional; DuckDuckGo works keyless)</label>
-          <input id="set-tavily" type="password" autocomplete="off" placeholder="tvly-...">
-        </div>
-        <div>
-          <label for="set-groq" data-i18n="groq_key">Groq API Key (optional, Whisper v3 Turbo STT)</label>
-          <input id="set-groq" type="password" autocomplete="off" placeholder="gsk_...">
-        </div>
-      </div>
-
-      <h3 data-i18n="api_keys_heading">Provider API Keys (optional, stored locally)</h3>
-      <div class="two-col">
-        <div>
-          <label for="set-splash-url">Splash Base URL</label>
-          <input id="set-splash-url" type="text" placeholder="http://127.0.0.1:8000/v1 or http://100.x.y.z:8000/v1">
-        </div>
-        <div>
-          <label for="key-splash">Splash Key (if enabled)</label>
-          <input id="key-splash" type="password" autocomplete="off" placeholder="optional">
-        </div>
-        <div>
-          <label for="set-unsloth-url">Unsloth Base URL</label>
-          <input id="set-unsloth-url" type="text" placeholder="http://127.0.0.1:8888/v1 or http://100.x.y.z:8888/v1">
-        </div>
-        <div>
-          <label for="key-unsloth">Unsloth Key (if enabled)</label>
-          <input id="key-unsloth" type="password" autocomplete="off" placeholder="sk-unsloth-...">
-        </div>
-        <div>
-          <label for="key-anthropic">Anthropic</label>
-          <input id="key-anthropic" type="password" autocomplete="off" placeholder="sk-ant-...">
-        </div>
-        <div>
-          <label for="key-gemini">Google Gemini</label>
-          <input id="key-gemini" type="password" autocomplete="off" placeholder="AIza...">
-        </div>
-        <div>
-          <label for="key-openrouter">OpenRouter / OpenAI</label>
-          <input id="key-openrouter" type="password" autocomplete="off" placeholder="sk-or-...">
-        </div>
-        <div>
-          <label for="set-typesafe">TypeSafe Jev Key (Animals API)</label>
-          <input id="set-typesafe" type="password" autocomplete="off" placeholder="ts_...">
-        </div>
-      </div>
-
-      <h3 data-i18n="telegram_heading">Telegram Bot (optional)</h3>
-      <div class="two-col">
-        <div>
-          <label for="set-tg-token" data-i18n="tg_token">Bot Token</label>
-          <input id="set-tg-token" type="password" autocomplete="off" placeholder="123456:ABC...">
-        </div>
-        <div>
-          <label for="set-tg-chat" data-i18n="tg_chat">Chat ID (auto-pairs on first message if blank)</label>
-          <input id="set-tg-chat" type="text" placeholder="">
-        </div>
-      </div>
-
-      <div class="modal-actions">
-        <button type="submit" class="btn primary" data-i18n="save">Save</button>
-      </div>
-    </form>
+    </div>
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <div id="news" class="only-read-aloud" role="status"></div>
 </body>
 </html>

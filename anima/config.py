@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import copy
 import platform
@@ -10,8 +11,19 @@ import tempfile
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
+from zoneinfo import ZoneInfo
+
+from .timezones import find_zone
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+
+log = logging.getLogger("anima.config")
 
 
 PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
@@ -131,12 +143,51 @@ def _read_dotenv(path: Path) -> dict[str, str]:
     return out
 
 
+_ABSENT = object()  # marks a dict entry that one side of a merge does not have
+
+
+ZONES = "Names look like Europe/Kyiv. Windows and Android need `pip install tzdata` in the .venv of Anima for them, and then a restart of the home."
+
+
+def _merge(seen: Any, ours: Any, theirs: Any) -> Any:
+    """Three-way merge of one setting: our own change wins, otherwise take theirs. Dicts merge by entry."""
+    if isinstance(ours, dict) and isinstance(theirs, dict):
+        seen = seen if isinstance(seen, dict) else {}
+        merged = {
+            key: _merge(seen.get(key, _ABSENT), ours.get(key, _ABSENT), theirs.get(key, _ABSENT))
+            for key in {**theirs, **ours}
+        }
+        return {key: val for key, val in merged.items() if val is not _ABSENT}
+    return theirs if ours == seen else ours
+
+
+def _read_settings(text: str, where: Path) -> Any:
+    """Of two entries with one name the last one counts in JSON. But whoever pastes a block above the empty one that stands there already means his own."""
+    twice: set[str] = set()
+
+    def entries(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        found: dict[str, Any] = {}
+        for name, value in pairs:
+            if name in found:
+                twice.add(name)
+            if name not in found or value not in ({}, [], "", None):
+                found[name] = value
+        return found
+
+    settings = json.loads(text, object_pairs_hook=entries)
+    if twice:
+        log.warning("Two entries have the same name in %s: %s. The last one that is not empty counts, and the other one is lost with the next change.",
+                    where, ", ".join(sorted(twice)))
+    return settings
+
+
 def default_home_dir() -> Path:
     env = os.environ.get("ANIMA_HOME")
-    if env:
-        return Path(env).expanduser().resolve()
-    system = platform.system()
-    if system == "Darwin":
+    return Path(env).expanduser().resolve() if env else usual_home_dir()
+
+
+def usual_home_dir() -> Path:
+    if platform.system() == "Darwin":
         return Path.home() / "Library" / "Application Support" / "Anima" / "home"
     return Path.home() / ".local" / "share" / "anima" / "home"
 
@@ -149,6 +200,7 @@ class Config:
     fallback_model: str = ""
     ui_language: str = "en"
     ui_host: str = "127.0.0.1"
+    ui_allowed_hosts: list[str] = field(default_factory=list)  # further names of the page, e.g. behind a reverse proxy
     ui_port: int = 8420
     max_steps_per_wake: int = 50
     wrapup_steps_per_wake: int = 10
@@ -164,7 +216,7 @@ class Config:
     computer_use_remote_url: str = ""    # optional Tailscale bridge URL e.g. http://100.x.y.z:8425
     computer_use_token: str = ""         # shared bearer token for remote Computer Use bridge
     self_repo_path: str = ""
-    embedding_model: str = ""        # e.g. ollama:bge-m3 | ollama:nomic-embed-text | gemini:text-embedding-004 | openai:text-embedding-3-small
+    embedding_model: str = ""        # e.g. ollama:bge-m3 | ollama:nomic-embed-text | gemini:gemini-embedding-2 | openai:text-embedding-3-small
     lora_base_model: str = ""        # e.g. mlx-community/Qwen2.5-14B-Instruct-4bit
     lora_auto_monthly: bool = False
     search_provider: str = "auto"    # auto (tavily -> searxng -> bing -> duckduckgo) | tavily | searxng | bing | duckduckgo
@@ -181,11 +233,58 @@ class Config:
     tts_speaking_rate: float = 1.0 # 0.25 .. 2.0 (1.0 = normal speed)
     tts_monthly_char_cap_per_key: int = 900_000
     groq_api_key: str = ""
+    github_token: str = ""
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
+    telegram_voice_receipt: str = ""
+    # Proactive Life Partner, Connectors, Dedicated Email, Federation, MCP & Subagents
+    life_partner_mode: bool = True
+    user_timezone: str = ""                       # optional IANA timezone e.g. Europe/Kyiv (empty = system local)
+    morning_briefing_enabled: bool = True
+    morning_briefing_time: str = "08:30"          # HH:MM local time
+    quiet_hours_start: int = 23                   # 0..23 local hour
+    quiet_hours_end: int = 8                      # 0..23 local hour
+    life_checkin_enabled: bool = True
+    life_checkin_min_hours: float = 18.0
+    connectors_enabled: bool = True               # read-only Calendar, Email, GitHub, News, Custom connectors & MCP
+    calendar_ics_paths: list[str] = field(default_factory=list)
+    calendar_ics_urls: list[str] = field(default_factory=list)
+    calendar_cli_cmd: str = ""                    # optional whitelisted read-only CLI command
+    email_channel_enabled: bool = True
+    email_imap_host: str = ""
+    email_imap_port: int = 993
+    email_smtp_host: str = ""
+    email_smtp_port: int = 587
+    email_address: str = ""
+    email_username: str = ""
+    email_allowed_senders: list[str] = field(default_factory=list)
+    email_maildir_path: str = ""                  # optional local .eml folder (self-hosted maildir / offline tests)
+    email_triage_enabled: bool = True
+    federation_enabled: bool = True
+    federation_instance_name: str = ""
+    federation_token: str = ""
+    federation_listen_host: str = "127.0.0.1"     # dedicated auth-only federation listener (bind to Tailscale IP)
+    federation_listen_port: int = 8427
+    federation_max_per_hour: int = 60             # 0 = unlimited
+    federation_cooldown_seconds: int = 5          # 0 = no cooldown
+    subagent_max_concurrent: int = 3
+    subagent_max_steps: int = 25
+    subagent_wrapup_steps: int = 5
     providers: dict[str, dict[str, Any]] = field(default_factory=dict)
     api_keys: dict[str, str] = field(default_factory=dict)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
+    # Settings as last seen on disk: tells a change made here from one made by another process.
+    _synced: dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)
+    _raw: dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)  # parsed config.json
+    _disk_stamp: tuple[int, ...] = field(default=(), init=False, repr=False, compare=False)
+    _bad_stamp: tuple[int, ...] = field(default=(), init=False, repr=False, compare=False)
+    _odd_zone: str = field(default="", init=False, repr=False, compare=False)  # that was named in the log
+    _assigned: set[str] = field(default_factory=set, init=False, repr=False, compare=False)  # set here since the last save
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if "_assigned" in vars(self):
+            self._assigned.add(name)  # so that `anima server-mode on` is saved even where that is the default
 
     @contextmanager
     def locked(self) -> Iterator["Config"]:
@@ -267,6 +366,9 @@ class Config:
     def _lookup_env_or_dotenv(self, var: str) -> str:
         if os.environ.get(var):
             return os.environ[var].strip()
+        return self._lookup_dotenv(var)
+
+    def _lookup_dotenv(self, var: str) -> str:
         for env_file in (self.home / ".env", Path(__file__).resolve().parent.parent / ".env"):
             vals = _read_dotenv(env_file)
             if vals.get(var):
@@ -277,6 +379,10 @@ class Config:
         if self.telegram_bot_token.strip():
             return self.telegram_bot_token.strip()
         return self._lookup_env_or_dotenv("TELEGRAM_BOT_TOKEN")
+
+    def has_bot(self, *, service: bool) -> bool:
+        """The token can stand in the environment of the service alone. So a command, which may not know it, goes by the chat, which is saved in the settings."""
+        return bool(self.get_telegram_token() or not service and str(self.telegram_chat_id or "").strip())
 
     def get_google_tts_keys(self) -> list[tuple[str, str]]:
         """Return ordered (slot_label, api_key) pairs for Google Cloud TTS (multi-account rotation)."""
@@ -326,6 +432,51 @@ class Config:
             return str(self.api_keys["groq"]).strip()
         return self._lookup_env_or_dotenv("GROQ_API_KEY")
 
+    def get_github_token(self) -> str:
+        if self.github_token.strip():
+            return self.github_token.strip()
+        if self.api_keys.get("github"):
+            return str(self.api_keys["github"]).strip()
+        # Not from the environment: there it is mostly for `gh` or git, and it would open private repositories to all residents.
+        return self._lookup_dotenv("GITHUB_TOKEN") or self._lookup_dotenv("GH_TOKEN")
+
+    def get_timezone(self) -> Any:
+        # astimezone().tzinfo captures today's offset only. Calendar arithmetic
+        # needs the rules for the date of the event, including DST transitions.
+        env_zone, own_zone = os.environ.get("TZ", "").lstrip(":"), str(self.user_timezone or "").strip()
+        for name in (own_zone, env_zone):
+            if name and (zone := find_zone(name)):
+                return zone
+            if name and name == own_zone and name != self._odd_zone:
+                self._odd_zone = name
+                log.warning("The time zone '%s' of config.json is unknown here, so the clock of this computer counts. %s", name, ZONES)
+        if not env_zone or os.path.isabs(env_zone):
+            try:
+                with Path(env_zone or "/etc/localtime").open("rb") as localtime:
+                    return ZoneInfo.from_file(localtime)
+            except (OSError, ValueError):
+                pass
+        return datetime.now().astimezone().tzinfo or timezone.utc
+
+    def get_federation_token(self, env_var: str = "FEDERATION_TOKEN") -> str:
+        name = str(env_var or "").strip()
+        if name and name != "FEDERATION_TOKEN":
+            # Explicitly configured per-peer env var must NEVER silently fall back to the global token
+            return self._lookup_env_or_dotenv(name)
+        if self.federation_token.strip():
+            return self.federation_token.strip()
+        return self._lookup_env_or_dotenv("FEDERATION_TOKEN")
+
+    def inbox_configured(self) -> bool:
+        """Check required settings without contacting either mailbox provider."""
+        return bool(str(self.email_maildir_path or "").strip() or (
+            str(self.email_imap_host or "").strip() and str(self.email_username or self.email_address or "").strip()
+            and self.get_email_password()
+        ))
+
+    def get_email_password(self) -> str:
+        return self._lookup_env_or_dotenv("ANIMA_EMAIL_PASSWORD") or self._lookup_env_or_dotenv("EMAIL_PASSWORD")
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "default_model": self.default_model,
@@ -333,6 +484,7 @@ class Config:
             "fallback_model": self.fallback_model,
             "ui_language": self.ui_language,
             "ui_host": self.ui_host,
+            "ui_allowed_hosts": self.ui_allowed_hosts,
             "ui_port": self.ui_port,
             "max_steps_per_wake": self.max_steps_per_wake,
             "wrapup_steps_per_wake": self.wrapup_steps_per_wake,
@@ -365,21 +517,138 @@ class Config:
             "tts_speaking_rate": max(0.25, min(2.0, float(self.tts_speaking_rate or 1.0))),
             "tts_monthly_char_cap_per_key": self.tts_monthly_char_cap_per_key,
             "groq_api_key": self.groq_api_key,
+            "github_token": self.github_token,
             "telegram_bot_token": self.telegram_bot_token,
             "telegram_chat_id": self.telegram_chat_id,
+            "telegram_voice_receipt": self.telegram_voice_receipt,
+            "life_partner_mode": bool(self.life_partner_mode),
+            "user_timezone": str(self.user_timezone or ""),
+            "morning_briefing_enabled": bool(self.morning_briefing_enabled),
+            "morning_briefing_time": str(self.morning_briefing_time or "08:30"),
+            "quiet_hours_start": int(self.quiet_hours_start),
+            "quiet_hours_end": int(self.quiet_hours_end),
+            "life_checkin_enabled": bool(self.life_checkin_enabled),
+            "life_checkin_min_hours": float(self.life_checkin_min_hours),
+            "connectors_enabled": bool(self.connectors_enabled),
+            "calendar_ics_paths": list(self.calendar_ics_paths),
+            "calendar_ics_urls": list(self.calendar_ics_urls),
+            "calendar_cli_cmd": str(self.calendar_cli_cmd or ""),
+            "email_channel_enabled": bool(self.email_channel_enabled),
+            "email_imap_host": str(self.email_imap_host or ""),
+            "email_imap_port": int(self.email_imap_port or 993),
+            "email_smtp_host": str(self.email_smtp_host or ""),
+            "email_smtp_port": int(self.email_smtp_port or 587),
+            "email_address": str(self.email_address or ""),
+            "email_username": str(self.email_username or ""),
+            "email_allowed_senders": list(self.email_allowed_senders),
+            "email_maildir_path": str(self.email_maildir_path or ""),
+            "email_triage_enabled": bool(self.email_triage_enabled),
+            "federation_enabled": bool(self.federation_enabled),
+            "federation_instance_name": str(self.federation_instance_name or ""),
+            "federation_token": str(self.federation_token or ""),
+            "federation_listen_host": str(self.federation_listen_host or "127.0.0.1"),
+            "federation_listen_port": int(8427 if self.federation_listen_port in (None, "") else self.federation_listen_port),
+            "federation_max_per_hour": int(self.federation_max_per_hour) if self.federation_max_per_hour is not None else 60,
+            "federation_cooldown_seconds": int(self.federation_cooldown_seconds) if self.federation_cooldown_seconds is not None else 5,
+            "subagent_max_concurrent": int(self.subagent_max_concurrent or 3),
+            "subagent_max_steps": int(self.subagent_max_steps or 25),
+            "subagent_wrapup_steps": int(self.subagent_wrapup_steps) if self.subagent_wrapup_steps is not None else 5,
             "providers": self.providers,
             "api_keys": self.api_keys,
         }
 
-    def save(self) -> None:
+    def _settings(self) -> dict[str, Any]:
+        """Independent copy of every persisted setting (all public fields except `home`)."""
+        return {k: copy.deepcopy(v) for k, v in vars(self).items() if k != "home" and not k.startswith("_")}
+
+    @contextmanager
+    def _file_lock(self) -> Iterator[None]:
+        """Keep two processes (CLI vs running home) from saving over each other, where the file system can lock."""
+        # mutate() calls save() under the same thread's reentrant _lock.
+        if fcntl is None or getattr(self, "_file_locked", False):
+            yield
+            return
+        fd = os.open(self.home / ".config.lock", os.O_CREAT | os.O_RDONLY, 0o644)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError:  # e.g. some network shares
+                pass
+            self._file_locked = True
+            yield
+        finally:
+            self._file_locked = False
+            os.close(fd)  # also releases the lock
+
+    def _read_changes(self) -> tuple[dict[str, Any], dict[str, Any], set[str]]:
+        """Read config.json: its raw content, the settings another process changed there, and those it says nothing about.
+
+        Raises OSError when the file exists but cannot be read, because then nobody knows what it says.
+        """
+        try:
+            disk = Config.load(self.home)
+        except ValueError as exc:
+            raise OSError(str(exc) if str(self.config_path) in str(exc) else f"{self.config_path}: {exc}") from exc
+        changes: dict[str, Any] = {}
+        absent: set[str] = set()
+        for name, value in disk._synced.items():
+            if name not in disk._raw or disk._raw[name] != value:  # left out, or load() rejected the value
+                absent.add(name)
+            elif value != self._synced.get(name, value):
+                changes[name] = value
+        return disk._raw, changes, absent
+
+    def refresh(self) -> None:
+        """Apply settings saved by another process, e.g. `anima server-mode off`.
+
+        Cheap enough for every heartbeat and tool call: while the file is unchanged this is one stat().
+        """
+        try:
+            st = self.config_path.stat()
+        except OSError:
+            return
+        stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+        if stamp == self._disk_stamp:
+            return
         with self._lock:
-            self.home.mkdir(parents=True, exist_ok=True)
-            payload = json.dumps(self.to_dict(), indent=2, ensure_ascii=False) + "\n"
+            try:
+                _, changes, _ = self._read_changes()
+            except OSError as exc:  # try again next time, but complain once
+                if stamp != self._bad_stamp:
+                    log.warning("Settings changed on disk were not applied: %s", exc)
+                self._bad_stamp = stamp
+                return
+            for name, theirs in changes.items():
+                vars(self)[name] = _merge(self._synced[name], getattr(self, name), theirs)  # not set here, so not _assigned
+                self._synced[name] = copy.deepcopy(theirs)
+            self._disk_stamp = stamp
+
+    def save(self) -> None:
+        """Write our settings to disk without undoing what another process has changed there.
+
+        A setting that a hand edit left out stays out until somebody sets it. A CLI process knows only the default for
+        it, and a running home would take that for an order. Without a config.json a complete one is written.
+
+        Raises OSError rather than overwrite a config.json that cannot be read, e.g. after a hand edit with a typo.
+        """
+        self.home.mkdir(parents=True, exist_ok=True)
+        with self._lock, self._file_lock():
+            raw, changes, absent = self._read_changes()
+            merged = {name: _merge(self._synced[name], getattr(self, name), val) for name, val in changes.items()}
+            ours = self.to_dict()
+            if self.config_path.exists():
+                for name in absent - self._assigned:
+                    if getattr(self, name) == self._synced.get(name, _ABSENT):
+                        ours.pop(name, None)
+            payload = json.dumps({**raw, **ours, **merged}, indent=2, ensure_ascii=False) + "\n"
             fd, tmp_name = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=str(self.home))
             tmp_path = Path(tmp_name)
             try:
                 try:
                     os.chmod(tmp_path, 0o600)
+                    if os.name != "nt" and os.geteuid() == 0:  # typed as root, but the service has a user of its own
+                        owner = self.home.stat()
+                        os.chown(tmp_path, owner.st_uid, owner.st_gid)
                 except OSError:
                     pass
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -404,18 +673,32 @@ class Config:
                 except OSError:
                     pass
                 raise
+            for name, val in merged.items():
+                setattr(self, name, val)
+            self._synced = self._settings()
+            self._assigned.clear()
+
+    def mutation_snapshot(self) -> dict[str, Any]:
+        """Include explicit assignments so a failed edit cannot revive a removed key."""
+        return {**self._settings(), "_assigned": self._assigned.copy()}
 
     def mutate(self, fn: Callable[["Config"], Any]) -> dict[str, Any]:
         """Atomically apply a config mutation in RAM and on disk; roll back RAM if save fails."""
         with self._lock:
-            snapshot = copy.deepcopy(self.to_dict())
+            snapshot = None
             try:
-                fn(self)
-                self.save()
-                return {"ok": True, "committed": True}
+                self.home.mkdir(parents=True, exist_ok=True)
+                # Compare-and-set callbacks (e.g. first Telegram pairing)
+                # must see the latest persisted owner until the save commits.
+                with self._file_lock():
+                    self.refresh()
+                    snapshot = self.mutation_snapshot()
+                    fn(self)
+                    self.save()
+                    return {"ok": True, "committed": True}
             except BaseException as exc:
-                for key, val in snapshot.items():
-                    setattr(self, key, val)
+                if snapshot is not None:
+                    vars(self).update(snapshot)
                 return {"ok": False, "committed": False, "error": str(exc)}
 
     @classmethod
@@ -423,11 +706,15 @@ class Config:
         home_path = Path(home).expanduser().resolve() if home else default_home_dir()
         cfg = cls(home=home_path)
         if cfg.config_path.exists():
-            raw = json.loads(cfg.config_path.read_text(encoding="utf-8"))
+            try:
+                raw = _read_settings(cfg.config_path.read_text(encoding="utf-8"), cfg.config_path)
+            except ValueError as exc:
+                raise ValueError(f"{cfg.config_path} is not valid JSON: {exc}") from None
             if isinstance(raw, dict):
+                cfg._raw = raw
                 for key in (
                     "default_model", "background_model", "fallback_model",
-                    "ui_language", "ui_host", "ui_port",
+                    "ui_language", "ui_host", "ui_allowed_hosts", "ui_port",
                     "max_steps_per_wake", "wrapup_steps_per_wake", "default_sleep_hours", "dream_every_episodes",
                     "max_beings", "max_animals", "animal_tick_minutes",
                     "web_enabled", "server_mode", "computer_use_mode", "computer_use_backend",
@@ -435,17 +722,49 @@ class Config:
                     "embedding_model", "lora_base_model", "lora_auto_monthly", "search_provider",
                     "searxng_url", "browser_bridge_url", "browser_bridge_token", "tavily_api_key", "tool_output_ttl_days", "typesafe_api_key",
                     "google_tts_api_key", "google_tts_api_key_2", "tts_voice", "tts_voice_mode",
-                    "tts_speaking_rate", "tts_monthly_char_cap_per_key", "groq_api_key",
-                    "telegram_bot_token", "telegram_chat_id",
+                    "tts_speaking_rate", "tts_monthly_char_cap_per_key", "groq_api_key", "github_token",
+                    "telegram_bot_token", "telegram_chat_id", "telegram_voice_receipt",
+                    "life_partner_mode", "user_timezone", "morning_briefing_enabled", "morning_briefing_time",
+                    "quiet_hours_start", "quiet_hours_end", "life_checkin_enabled", "life_checkin_min_hours",
+                    "connectors_enabled", "calendar_ics_paths", "calendar_ics_urls", "calendar_cli_cmd",
+                    "email_channel_enabled", "email_imap_host", "email_imap_port",
+                    "email_smtp_host", "email_smtp_port", "email_address", "email_username",
+                    "email_allowed_senders", "email_maildir_path", "email_triage_enabled",
+                    "federation_enabled", "federation_instance_name", "federation_token",
+                    "federation_listen_host", "federation_listen_port",
+                    "federation_max_per_hour", "federation_cooldown_seconds",
+                    "subagent_max_concurrent", "subagent_max_steps", "subagent_wrapup_steps",
                 ):
-                    if key in raw and raw[key] is not None:
+                    # Existing partial configurations use a null server_mode
+                    # to leave the running home's service setting unchanged.
+                    if key == "server_mode" and raw.get(key) is None:
+                        continue
+                    usual = getattr(cfg, key)
+                    if key in raw and isinstance(usual, bool) and not isinstance(raw[key], bool):
+                        raise ValueError(f"{key} must be a JSON boolean (true or false)")
+                    if isinstance(usual, list) and raw.get(key) not in (None, "") and not isinstance(raw[key], list):
+                        raise ValueError(f'{key} must be a JSON list, for example ["..."]')
+                    if isinstance(usual, (int, float)) and raw.get(key) not in (None, ""):
+                        try:
+                            number = float(raw[key])
+                            if isinstance(raw[key], str):  # written in quotes
+                                raw[key] = int(number) if isinstance(usual, int) and number == int(number) else number
+                        except (TypeError, ValueError, OverflowError):
+                            raise ValueError(f"{key} must be a number") from None
+                    if raw.get(key) is not None and (raw[key] != "" or isinstance(usual, str)):
                         val = raw[key]
                         if key == "tool_output_ttl_days":
                             if isinstance(val, bool) or not isinstance(val, int) or val < 0:
                                 val = 14
                         setattr(cfg, key, val)
-                if isinstance(raw.get("providers"), dict):
-                    cfg.providers = raw["providers"]
+                if entries := raw.get("providers"):
+                    odd = "providers" if not isinstance(entries, dict) else next(
+                        (f"providers.{name}" for name, one in entries.items() if one and not isinstance(one, dict)), "")
+                    if odd:
+                        raise ValueError(f'{odd} must be a JSON object, as in "providers": {{"splash": {{"base_url": "http://100.64.0.7:8000/v1"}}}}')
+                    cfg.providers = entries
                 if isinstance(raw.get("api_keys"), dict):
                     cfg.api_keys = raw["api_keys"]
+        cfg._synced = cfg._settings()
+        cfg._assigned.clear()
         return cfg

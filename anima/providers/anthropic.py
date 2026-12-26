@@ -2,10 +2,23 @@
 
 from __future__ import annotations
 
+import json
+import re
 import uuid
 from typing import Any
 
 from .base import ProviderError, Reply, ToolCall, Usage, http_json
+
+
+def _model_settings(model: str, temperature: float, effort: str) -> dict[str, Any]:
+    """The temperature for models that still take one (up to Claude 4.6), and the level of `@effort` for those that have levels."""
+    match = re.search(r"claude-([a-z]+)-(\d+)(?:[-.](\d{1,2})(?!\d))?", model.lower())
+    family, version = (match[1], (int(match[2]), int(match[3] or 0))) if match else ("", (0, 0))
+    settings: dict[str, Any] = {"temperature": temperature} if version < (4, 7) else {}
+    if effort and version >= ((4, 5) if family == "opus" else (4, 6)):
+        level = {"none": "low", "minimal": "low", "xhigh": "xhigh" if version >= (4, 7) else "high"}.get(effort, effort)
+        settings["output_config"] = {"effort": level}
+    return settings
 
 
 def complete_anthropic(
@@ -18,10 +31,11 @@ def complete_anthropic(
     api_key: str,
     max_tokens: int = 4096,
     temperature: float = 0.75,
+    reasoning_effort: str = "",
     timeout: float = 180.0,
 ) -> Reply:
     if not api_key:
-        raise ProviderError("Missing ANTHROPIC_API_KEY for Anthropic provider")
+        raise ProviderError("Missing ANTHROPIC_API_KEY for Anthropic provider", unreachable=True)
 
     url = base_url.rstrip("/") + "/v1/messages"
     headers = {
@@ -81,8 +95,8 @@ def complete_anthropic(
     payload: dict[str, Any] = {
         "model": model,
         "max_tokens": max_tokens,
-        "temperature": temperature,
         "messages": conv,
+        **_model_settings(model, temperature, reasoning_effort),
     }
     if system:
         payload["system"] = system
@@ -113,6 +127,10 @@ def complete_anthropic(
                 name=str(block.get("name") or ""),
                 arguments=block.get("input") if isinstance(block.get("input"), dict) else {},
             ))
+
+    if tool_calls and data["content"][-1].get("type") == "tool_use" and data.get("stop_reason") in ("max_tokens", "model_context_window_exceeded"):
+        # The reply ends in the middle of this call: half a letter or half a command stands in it.
+        tool_calls[-1].arguments = {"_raw_invalid_json": json.dumps(tool_calls[-1].arguments, ensure_ascii=False)}
 
     u = data.get("usage") or {}
     return Reply(

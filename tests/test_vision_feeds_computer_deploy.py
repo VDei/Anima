@@ -224,6 +224,26 @@ def test_rss_and_atom_feed_parsing_and_manager(tmp_path: Path, monkeypatch):
     w.close()
 
 
+def test_feeds_of_other_forms_are_read() -> None:
+    # RSS 1.0, as Nature and Slashdot send it: the entries stand beside the channel.
+    rdf = parse_feed_xml("""<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://purl.org/rss/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+        <channel rdf:about="x"><title>Nature</title><items><rdf:Seq><rdf:li resource="a"/></rdf:Seq></items></channel>
+        <item rdf:about="a"><title>Bees</title><link>https://example.org/a</link><dc:date>2026-12-25</dc:date></item></rdf:RDF>""")
+    assert rdf == {"title": "Nature", "items": [{"title": "Bees", "link": "https://example.org/a", "published": "2026-12-25", "summary": ""}]}
+    # Blogger names the comments first, and a title can hold markup.
+    atom = parse_feed_xml("""<feed xmlns="http://www.w3.org/2005/Atom"><title type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml">My <b>blog</b></div></title>
+        <entry><title>Spring</title><link rel="replies" href="https://example.org/comments"/><link rel="edit" href="https://example.org/edit"/>
+        <link rel="alternate" href="https://example.org/spring"/><content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>Snow <i>melts</i>.</p></div></content></entry>
+        <entry><title>Winter</title><link href="https://example.org/winter"/></entry></feed>""")
+    assert atom["title"] == "My blog" and atom["items"][0]["summary"] == "Snow melts."
+    assert [item["link"] for item in atom["items"]] == ["https://example.org/spring", "https://example.org/winter"]
+    # The names of other formats must not replace those of the entry.
+    rss = parse_feed_xml("""<rss xmlns:media="http://search.yahoo.com/mrss/" xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>News</title><item><title>Storm</title>
+        <link>https://example.org/storm</link><atom:link rel="replies" href="https://example.org/comments"/><media:title>Photo 7</media:title>
+        <description>Trees <b>fell</b>.</description></item></channel></rss>""")
+    assert rss["items"] == [{"title": "Storm", "link": "https://example.org/storm", "published": "", "summary": "Trees fell."}]
+
+
 def test_computer_use_permission_lifecycle_and_api(tmp_path: Path):
     cfg = Config.load(tmp_path)
     cfg.computer_use_mode = "ask"

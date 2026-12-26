@@ -6,6 +6,7 @@ Works with Splash, Unsloth Studio, LM Studio, llama.cpp server, vLLM, OpenRouter
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from typing import Any
 
@@ -102,6 +103,9 @@ def complete_openai_compat(
         "max_tokens": max_tokens,
         "temperature": temperature,
     }
+    if not local and re.match(r"o\d|gpt-[5-9]", model.lower()):  # OpenAI's reasoning models take neither of the two
+        payload["max_completion_tokens"] = payload.pop("max_tokens")
+        del payload["temperature"]
     if reasoning_effort:
         payload["reasoning_effort"] = reasoning_effort
     if tools:
@@ -112,10 +116,15 @@ def complete_openai_compat(
 
     data = http_json(url, headers=headers, payload=payload, timeout=timeout, bypass_proxy=local)
     choices = data.get("choices") or []
+    choice = choices[0] if choices else {}
+    if error := data.get("error") or choice.get("error") or choice.get("finish_reason") == "error":  # OpenRouter says so with status 200
+        said = error if isinstance(error, dict) else {"message": error}
+        code = said["code"] if isinstance(said.get("code"), int) else None
+        raise ProviderError(f"{url} reported an error{f' {code}' if code else ''}: {str(said.get('message') or error)[:500]}",
+                            status=code, retryable=code in (None, 408, 429, 500, 502, 503, 504, 529))
     if not choices:
         raise ProviderError(f"Empty choices returned by {url}")
 
-    choice = choices[0]
     msg = choice.get("message") or {}
     raw_content = msg.get("content") or ""
     if isinstance(raw_content, list):
@@ -145,10 +154,22 @@ def complete_openai_compat(
         text=visible.strip(),
         thinking=thinking,
         tool_calls=tool_calls,
-        stop_reason=str(choice.get("finish_reason") or "stop"),
+        stop_reason="refusal" if msg.get("refusal") and not visible.strip() and not tool_calls else str(choice.get("finish_reason") or "stop"),
         usage=usage,
         raw_assistant=msg,
     )
+
+
+def with_load_state(models: list[dict[str, Any]], base_url: str, *, api_key: str = "", timeout: float = 2.5) -> list[dict[str, Any]]:
+    """The usual list of LM Studio holds all models on the disk. Only its own one says which of them is loaded, and which cannot talk."""
+    try:
+        data = http_json(base_url.rstrip("/").removesuffix("/v1") + "/api/v0/models", method="GET", timeout=timeout, bypass_proxy=True,
+                         headers={"Authorization": f"Bearer {api_key}"} if api_key else {})
+        known = {row["id"]: row for row in data["data"]}
+        return [dict(one, loaded=known[one["id"]]["state"] == "loaded") if one["id"] in known else one
+                for one in models if known.get(one["id"], {}).get("type") != "embeddings"]
+    except (ProviderError, KeyError, TypeError):  # another version
+        return models
 
 
 def list_openai_compat_models(

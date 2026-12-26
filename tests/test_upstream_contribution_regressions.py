@@ -32,6 +32,7 @@ from anima.core.world import World
 from anima.providers.base import ProviderError
 from anima.providers.chatgpt import ChatGPTAuth, _SHA256_DER_PREFIX, _redact_text, complete_chatgpt
 from anima.store import Store
+from anima.tools import web
 from anima.tools.output_buffer import OutputBuffer
 from anima.tools.registry import ToolContext, execute_tool
 from anima.tools.web import (
@@ -445,7 +446,7 @@ class TestPatch03TelegramSTTBounds(unittest.TestCase):
                 sent_texts: list[str] = []
                 fail_second = [True]
 
-                def fake_send_voice(chat_id, ogg_bytes, *, filename="voice.ogg"):
+                def fake_send_voice(chat_id, ogg_bytes, *, filename="voice.ogg", words=""):
                     if filename.endswith("_p2.ogg") and fail_second[0]:
                         fail_second[0] = False
                         raise RuntimeError("transient network drop")
@@ -566,11 +567,15 @@ class TestPatch05WebResearchSecurityAndTTL(unittest.TestCase):
             with mock.patch("anima.tools.web._http_opener", return_value=fake_opener):
                 self.assertIsNone(_extract_tavily("https://example.com/", "tvly-syn-secret-99999"))
 
-            # Verify read_webpage refuses HTTP 302 redirect
-            with mock.patch("anima.tools.web._is_public_url", return_value=(True, "")):
-                res = read_webpage(f"http://127.0.0.1:{port}/start")
+            # Verify read_webpage does not follow a redirect to an inner address. Only the address of the test counts as public.
+            start, looked_up = f"http://127.0.0.1:{port}/start", web._is_public_ip
+            with mock.patch("anima.tools.web._is_public_url", side_effect=lambda url, **more: (True, "") if url == start else _is_public_url(url, **more)), \
+                    mock.patch("anima.tools.web._is_public_ip", side_effect=lambda ip: str(ip) == "127.0.0.1" or looked_up(ip)), \
+                    mock.patch("anima.tools.web._dial", side_effect=web._dial) as dialled:
+                res = read_webpage(start)
             self.assertFalse(res["ok"])
-            self.assertIn("302", res["error"])
+            self.assertIn("169.254.169.254", res["error"])
+            self.assertEqual([call.args[0] for call in dialled.call_args_list], [("127.0.0.1", port)])
         finally:
             srv.shutdown()
             srv.server_close()

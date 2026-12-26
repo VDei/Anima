@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,7 @@ import pytest
 
 from anima.config import Config
 from anima.store import Store
-from anima.tts import TTSEngine, TTSError, detect_language_code, normalize_voice_name, strip_markdown_for_speech
+from anima.tts import TTSEngine, TTSError, detect_language_code, normalize_voice_name, split_chunks_mixed_language, strip_markdown_for_speech
 
 
 def test_language_detection_and_cleaning() -> None:
@@ -28,9 +29,47 @@ def test_language_detection_and_cleaning() -> None:
     assert detect_language_code("Hallo, danke schön!") == "de-DE"
     assert detect_language_code("Bonjour, merci beaucoup!") == "fr-FR"
     assert detect_language_code("Cześć, dziękuję bardzo!") == "pl-PL"
+    assert detect_language_code("Просто почекай до ранку.") == "uk-UA"
+    # A sentence that tells nothing is in the language of its letter.
+    for sentence, letter, code in (("Солнце светит ярко.", "ru-RU", "ru-RU"), ("Nimm Wasser mit.", "de-DE", "de-DE"), ("Good luck.", "uk-UA", "en-US"),
+                                   ("Просто почекай.", "en-US", "uk-UA"), ("Good luck.", "en-US", "en-US"), ("Hello, how are you today?", "de-DE", "en-US")):
+        assert detect_language_code(sentence, default=letter) == code
     assert normalize_voice_name("uk-UA-Chirp3-HD-Aoede") == "Aoede"
     assert normalize_voice_name("leda") == "Leda"
     assert strip_markdown_for_speech("**Hello** `world` [link](https://example.com)") == "Hello world link"
+
+
+@pytest.mark.parametrize("letter, voices", [
+    ("Good morning! François wrote back, and Thursday works for him. Your flight leaves at nine. Dinner is at eight.", "en fr en"),
+    ("Łukasz and Michał called twice. Dinner starts at eight.", "pl en"), ("Łukasz called twice. Dinner starts at eight.", "pl en"),
+    ("I added jalapeños to the list. Weather looks clear today.", "es en"),
+    ("Los Angeles or Las Vegas? Both flights cost 200 dollars. Booking closes tonight.", "es en"),
+    ("Jutro będzie deszcz. Do zobaczenia wieczorem.", "pl"), ("¡Hola! Mañana llueve mucho. Lleva un paraguas.", "es"),
+    ("Bonjour! François arrive demain matin. Le train part dans la nuit.", "fr"), ("Dein Flug geht um neun. Nimm bitte den Pass mit. Die Straße ist frei.", "de"),
+    ("Погода сегодня хорошая. Солнце светит ярко. Это очень приятно.", "ru"), ("Знайшла твою книжку. Це «Мы» Замятина. Почекай до ранку, забереш сама.", "uk ru uk"),
+])
+def test_a_name_does_not_choose_the_voice_of_the_whole_letter(letter: str, voices: str) -> None:
+    """A colleague called François made a French voice read the English day. But without any other word the letter is in the language of its only one."""
+    assert [code[:2] for _, code in split_chunks_mixed_language(letter)] == voices.split()
+
+
+@pytest.mark.parametrize("letter, spoken", [
+    ("Olena has a new address: olena_koval@example.org.", "Olena has a new address: olena_koval@example.org."),
+    ("The password is `Rose_Garden*2026`, the user anna__k.", "The password is Rose_Garden*2026, the user anna__k."),
+    ("The room is 3*4 m, the paint needs 3~5 days.", "The room is 3*4 m, the paint needs 3~5 days."), ("12 * 4 = 48", "12*4 = 48"),
+    ("That is *really* nice, **thank you**! See you at _nine_, ~~ten~~.", "That is really nice, thank you! See you at nine, ten."),
+    ("# Today\n* 5 apples\n* milk\n> **_Bread_**, __too__", "Today 5 apples milk Bread, too"), ("Наголос: зам**о**к.", "Наголос: замок."),
+    ("Settings > Privacy, at 5 *sharp*", "Settings Privacy, at 5 sharp"),
+])
+def test_a_voice_note_says_addresses_passwords_and_measures_as_they_are(letter: str, spoken: str) -> None:
+    """He wrote to olenakoval@example.org, and bought paint for a room of 34 m. What only emphasizes a word is not spoken."""
+    assert strip_markdown_for_speech(letter) == spoken
+
+
+def test_a_long_row_of_signs_does_not_hold_up_a_voice_note() -> None:
+    """A form that she has copied into her letter can hold a line of underscores."""
+    began = time.perf_counter()
+    assert strip_markdown_for_speech(f"Name{'_' * 50_000}Date") and time.perf_counter() - began < 1
 
 
 def test_dual_key_rotation_and_monthly_free_cap(tmp_path: Path) -> None:

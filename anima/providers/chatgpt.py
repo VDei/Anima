@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Iterator
 
-from .base import ProviderError, Reply, ToolCall, Usage, safe_json_loads
+from .base import ProviderError, Reply, ToolCall, Usage, safe_json_loads, time_named
 
 ISSUER = "https://auth.openai.com"
 AUTHORIZE_URL = "https://auth.openai.com/api/accounts/authorize"
@@ -295,7 +295,7 @@ def _form_post(url: str, form: dict[str, str], *, timeout: float = 20.0) -> tupl
             data = {"error": raw.decode("utf-8", errors="replace") or str(exc.reason)}
         return exc.code, data if isinstance(data, dict) else {"error": str(data)}
     except Exception as exc:
-        raise ProviderError(f"ChatGPT OAuth network error ({url}): {_redact_text(exc)}", retryable=True) from None
+        raise ProviderError(f"ChatGPT OAuth network error ({url}): {_redact_text(exc)}", retryable=True, unreachable=True) from None
 
 
 class ChatGPTAuth:
@@ -497,8 +497,7 @@ class ChatGPTAuth:
         return False, revoke_error
 
     def status(self) -> dict[str, Any]:
-        with self._state_lock():
-            rec = self._load()
+        rec = self._load()  # not under the lock, which is held while a new token is fetched. The file is always replaced as a whole
         raw_scope = str(rec.get("scope") or "").strip()
         scopes = sorted(set(raw_scope.split())) if raw_scope else []
         has_tokens = bool(rec.get("access_token") and rec.get("refresh_token"))
@@ -532,6 +531,8 @@ class ChatGPTAuth:
             disc_epoch = int(cleaned["auth_epoch"])
             self._save(cleaned)
 
+        if not (rt or at):
+            return {"ok": True, "revoked": False, "signed_out": True, "revoke_error": ""}
         token_to_revoke = rt or at
         hint = "refresh_token" if rt else "access_token"
         revoked, revoke_error = self._revoke_remote(token_to_revoke, cid, token_type_hint=hint)
@@ -568,6 +569,8 @@ class ChatGPTAuth:
         got_callback = threading.Event()
 
         class CallbackHandler(BaseHTTPRequestHandler):
+            timeout = 2.0  # browsers open connections ahead of time, and one that says nothing would keep out the answer
+
             def log_message(self, *args: Any) -> None:
                 return
 
@@ -742,7 +745,9 @@ class ChatGPTAuth:
                 return
 
             if not got_callback.is_set():
-                _set_attempt_status({"state": "error", "error": "Sign-in timed out."})
+                _set_attempt_status({"state": "error", "error": "Sign-in timed out. " + (
+                    "If the home runs on another computer than your browser, use `anima chatgpt connect --no-browser` there."
+                    if open_browser else "Type the command again and use its new link.")})
                 return
 
             cb = result_box.get("params") or {}
@@ -901,7 +906,8 @@ class ChatGPTAuth:
             client_id = str(rec.get("client_id") or "").strip()
             expires_at = float(rec.get("expires_at") or 0.0)
             if not token:
-                raise ProviderError("ChatGPT subscription is not connected. Click 'Connect ChatGPT' in Settings or run `anima chatgpt connect`.")
+                raise ProviderError("ChatGPT subscription is not connected. Connect it on the page of the home, under Model, or run `anima chatgpt connect`.",
+                                    status=401)
             now_ts = time.time()
             # Avoid duplicate refresh when another thread/process already rotated past failed_token.
             if failed_token and token != failed_token and now_ts < expires_at - 180.0:
@@ -917,6 +923,7 @@ class ChatGPTAuth:
                     )
                 return token
 
+            self._save(rec)  # the server takes a refresh token only once, so its successor must find room
             status, data = _form_post(self.token_url, {
                 "grant_type": "refresh_token",
                 "client_id": client_id,
@@ -933,17 +940,20 @@ class ChatGPTAuth:
                 raise ProviderError(
                     f"ChatGPT token refresh failed (HTTP {status}: {err_code or 'error'}). Please reconnect ChatGPT subscription.",
                     retryable=status in (429, 500, 502, 503, 504),
-                    status=status,
+                    status=status, unreachable=True,
                 )
 
-            if data.get("scope"):
-                refreshed_scopes = _extract_granted_scopes(data)
-                if PLAN_SCOPE not in refreshed_scopes:
-                    raise ProviderError(
-                        f"Refreshed ChatGPT token is missing required scope '{PLAN_SCOPE}'. Please reconnect ChatGPT subscription.",
-                        status=403,
-                    )
-                rec["scope"] = " ".join(sorted(refreshed_scopes))
+            scopes = _extract_granted_scopes(data) if data.get("scope") else None
+            if data.get("refresh_token"):
+                rec["refresh_token"] = str(data["refresh_token"])
+            if scopes is not None:
+                rec["scope"] = " ".join(sorted(scopes))
+            self._save(rec)  # before anything below can fail, or the next attempt would send the used token
+            if scopes is not None and PLAN_SCOPE not in scopes:
+                raise ProviderError(
+                    f"Refreshed ChatGPT token is missing required scope '{PLAN_SCOPE}'. Please reconnect ChatGPT subscription.",
+                    status=403,
+                )
             if data.get("id_token"):
                 claims = self._verify_id_token_with_jwks(
                     str(data["id_token"]),
@@ -956,8 +966,6 @@ class ChatGPTAuth:
                     rec["subject"] = str(claims["sub"])
 
             rec["access_token"] = str(data["access_token"])
-            if data.get("refresh_token"):
-                rec["refresh_token"] = str(data["refresh_token"])
             rec["expires_at"] = time.time() + min(float(data.get("expires_in") or 3600), 86400.0)
             self._save(rec)
             return rec["access_token"]
@@ -1041,8 +1049,24 @@ def _to_responses_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return items
 
 
+class ApiKey:
+    """In place of the sign-in, where a key of the OpenAI API pays for the request."""
+
+    def __init__(self, api_url: str, key: str) -> None:
+        self.api_url, self.key = api_url.rstrip("/"), key
+
+    def get_access_token(self, **_: Any) -> str:
+        return self.key
+
+
+def needs_responses(base_url: str, model: str) -> bool:
+    """Starting with GPT-5.4, OpenAI takes tools together with thinking at this interface only, and no longer as Chat Completions."""
+    version = re.match(r"gpt-(\d+(?:\.\d+)?)", model.lower())
+    return bool(version) and float(version[1]) >= 5.4 and (urllib.parse.urlsplit(base_url).hostname or "").endswith("api.openai.com")
+
+
 def complete_chatgpt(
-    auth: ChatGPTAuth,
+    auth: ChatGPTAuth | ApiKey,
     *,
     model: str,
     system: str,
@@ -1050,8 +1074,11 @@ def complete_chatgpt(
     tools: list[dict[str, Any]],
     reasoning_effort: str = "",
     timeout: float = 180.0,
+    max_tokens: int | None = None,
+    extra_body: dict[str, Any] | None = None,
 ) -> Reply:
-    """Call OpenAI Responses API (/v1/responses, SSE stream) using the ChatGPT subscription token."""
+    """Call OpenAI Responses API (/v1/responses, SSE stream) with the ChatGPT subscription token, which knows no `max_tokens`, or with a key."""
+    account = "OpenAI" if isinstance(auth, ApiKey) else "ChatGPT plan"
     payload: dict[str, Any] = {
         "model": model,
         "instructions": system or "You are a helpful autonomous being.",
@@ -1068,9 +1095,13 @@ def complete_chatgpt(
                 "name": t["name"],
                 "description": t.get("description", ""),
                 "parameters": t.get("parameters") or {"type": "object", "properties": {}},
+                "strict": False,  # without this word every argument would become a required one
             }
             for t in tools
         ]
+    if max_tokens:
+        payload["max_output_tokens"] = max_tokens
+    payload.update(extra_body or {})
 
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     url = f"{auth.api_url}/responses"
@@ -1103,15 +1134,21 @@ def complete_chatgpt(
             except Exception:
                 pass
             retryable = exc.code in (408, 429, 500, 502, 503, 504)
+            after = str((exc.headers or {}).get("Retry-After") or "").strip()
             raise ProviderError(
-                f"ChatGPT plan error HTTP {exc.code}: {_redact_text(err_text or exc.reason)}",
+                f"{account} error HTTP {exc.code}: {_redact_text(err_text or exc.reason)}",
                 retryable=retryable,
                 status=exc.code,
+                retry_after=float(after) if after.isdecimal() else time_named(err_text),
             ) from None
         except ProviderError:
             raise
         except Exception as exc:
-            raise ProviderError(f"ChatGPT plan request failed: {_redact_text(exc)}", retryable=True) from None
+            reason = getattr(exc, "reason", None)  # of a URLError: the request has not arrived, or not as a whole
+            hung_up = isinstance(reason, (BrokenPipeError, ConnectionResetError))
+            raise ProviderError(f"{account} request failed: {_redact_text(exc)}", retryable=True,
+                                unreachable=reason is not None and not hung_up,
+                                status=413 if hung_up else 408 if isinstance(exc, TimeoutError) else None) from None
 
     raise ProviderError("ChatGPT authentication failed after refresh.", status=401)
 
@@ -1128,14 +1165,15 @@ def _read_sse_response(resp: Any) -> Reply:
 
     def _raise_stream_error(err_obj: Any) -> None:
         code = str(err_obj.get("code") or "") if isinstance(err_obj, dict) else ""
-        msg = str(err_obj.get("message") or err_obj) if isinstance(err_obj, dict) else str(err_obj)
+        msg = str(err_obj.get("message") or err_obj or "no reason given") if isinstance(err_obj, dict) else str(err_obj)
         low = f"{code} {msg}".lower()
-        is_limit = "limit" in low or "rate" in low or "quota" in low
-        is_server = "server_error" in low or "overloaded" in low or "unavailable" in low
+        is_limit = code != "server_error" and bool(re.search(r"limit|\brate\b|quota", low))  # "failed to generate a response" is none
+        is_server = "server_error" in low or "overloaded" in low or "unavailable" in low or not err_obj  # it has failed without a word
         raise ProviderError(
             f"ChatGPT stream error ({_redact_text(code, max_len=64) or 'error'}): {_redact_text(msg)}",
             retryable=is_limit or is_server,
             status=429 if is_limit else (503 if is_server else 400),
+            retry_after=time_named(msg),
         )
 
     def _dispatch() -> bool:
@@ -1173,7 +1211,7 @@ def _read_sse_response(resp: Any) -> Reply:
         elif etype == "response.completed":
             completed = evt.get("response") if isinstance(evt.get("response"), dict) else evt
             if completed.get("status") == "failed":
-                _raise_stream_error(completed.get("error") or "response failed")
+                _raise_stream_error(completed.get("error") or {})
             return True
         elif etype == "response.incomplete":
             completed = evt.get("response") if isinstance(evt.get("response"), dict) else evt
@@ -1181,8 +1219,8 @@ def _read_sse_response(resp: Any) -> Reply:
             incomplete_reason = str(details.get("reason") or "incomplete") if isinstance(details, dict) else "incomplete"
             return True
         elif etype in ("response.failed", "error"):
-            err = evt.get("error") or (evt.get("response") or {}).get("error") or {}
-            _raise_stream_error(err)
+            # The reference shows the event `error` with its code and message at the top, and others have seen them inside.
+            _raise_stream_error(evt.get("error") or (evt.get("response") or {}).get("error") or {key: evt[key] for key in ("code", "message") if evt.get(key)})
         return False
 
     for raw_line in resp:

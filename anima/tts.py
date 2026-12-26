@@ -67,7 +67,11 @@ _UK_WORDS = frozenset({
 _RU_WORDS = frozenset({
     "что", "это", "очень", "привет", "спасибо", "сейчас", "может", "также", "если",
     "чтобы", "она", "они", "здесь", "хорошо", "когда", "почему", "нужно", "будет",
-    "его", "пожалуйста", "тоже", "просто", "можно", "дела",
+    "его", "пожалуйста", "тоже", "можно", "дела",
+})
+_EN_WORDS = frozenset({  # none of them is a word of the others
+    "the", "and", "are", "you", "your", "this", "that", "with", "for", "how", "what", "from", "they", "have",
+    "is", "it", "of", "hello", "please", "thanks", "today",
 })
 _ES_WORDS = frozenset({
     "hola", "gracias", "como", "cómo", "estás", "esta", "está", "esto", "para", "pero",
@@ -88,6 +92,9 @@ _PL_WORDS = frozenset({
     "ale", "już", "bardzo", "też", "może", "tutaj", "dobrze", "dzisiaj", "jeden", "przez",
     "przy", "oraz", "lub", "czyli", "gdzie", "kiedy", "tylko", "jeszcze", "wszystko",
 })
+_LATIN = {  # with the letters that only this one of them has
+    "en-US": (_EN_WORDS, ""), "pl-PL": (_PL_WORDS, "łąęśćżźń"), "de-DE": (_DE_WORDS, "ß"), "es-ES": (_ES_WORDS, "ñ"), "fr-FR": (_FR_WORDS, "çœ"),
+}
 _POLISH_ASCII_BIGRAMS = ("cz", "sz", "rz", "dz", "dź", "dż", "ch")
 
 
@@ -130,9 +137,17 @@ def strip_markdown_for_speech(text: str) -> str:
     s = re.sub(r"`([^`]+)`", r"\1", s)
     s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
     s = re.sub(r"https?://\S+", " ", s)
-    s = re.sub(r"[*_~#>]+", "", s)
+    # Inside a word or between numbers these signs are meant: olena_koval@example.org, 3*4 m, 3 * 4 m. A row of them is looked at once, however long.
+    s = re.sub(r"(?<=\d) ([*~>]) (?=\d)", r"\1", s)
+    s = re.sub(r"(?<!\w)[*_~#>]+|(?<![*_~#>])[*_~#>]+(?!\w)", "", s)
     s = re.sub(r"\s+", " ", s)
     return s.strip()
+
+
+def leaves_something_out(text: str) -> bool:
+    """Whether a voice note of this text would lack an address or a code, or could not spell it. He needs them in writing."""
+    # Also gov.ua/forms/12, t.me/+AbC and nas.local:5000, but not Booking.com, which he can remember. And #45*78, the code of a door.
+    return bool(re.search(r"`|~~~|https?://|\bwww\.|(?i:\w\.[a-z]{2,}(?:/\S|:\d))|\]\(|\S@\S|#\d|\d#", text))
 
 
 def detect_language_code(text: str, default: str = "uk-UA") -> str:
@@ -156,9 +171,9 @@ def detect_language_code(text: str, default: str = "uk-UA") -> str:
             return "ru-RU"
         uk_hits = len(words & _UK_WORDS)
         ru_hits = len(words & _RU_WORDS)
-        if ru_hits > uk_hits:
-            return "ru-RU"
-        return "uk-UA"
+        if ru_hits != uk_hits:
+            return "ru-RU" if ru_hits > uk_hits else "uk-UA"
+        return "ru-RU" if default == "ru-RU" else "uk-UA"  # a sentence that tells nothing is in the language of its letter
 
     if lat > 0:
         if any(ch in low for ch in "łąęśćżźń"):
@@ -174,15 +189,28 @@ def detect_language_code(text: str, default: str = "uk-UA") -> str:
             "de-DE": len(words & _DE_WORDS) + (1 if any(ch in low for ch in "äöü") and len(words & _DE_WORDS) >= 1 else 0),
             "es-ES": len(words & _ES_WORDS) + (1 if any(ch in low for ch in "áéíóú") and len(words & _ES_WORDS) >= 1 else 0),
             "fr-FR": len(words & _FR_WORDS) + (1 if any(ch in low for ch in "àâèêîôûé") and len(words & _FR_WORDS) >= 1 else 0),
+            "en-US": len(words & _EN_WORDS),
         }
         best_lang, best_score = max(scores.items(), key=lambda kv: kv[1])
         if best_score >= 2:
             return best_lang
         if scores["pl-PL"] == 1 and any(bg in low for bg in _POLISH_ASCII_BIGRAMS):
             return "pl-PL"
-        return "en-US"
+        return "en-US" if default in ("uk-UA", "ru-RU") else default
 
     return default
+
+
+def _letter_language(sentences: list[str]) -> str:
+    """The language of a letter, by its words but not by names: François, Las Vegas or «Мы» can stand in a letter of any language."""
+    found = [word for sent in sentences for n, word in enumerate(re.findall(r"\w+", sent)) if not n or word[0].islower()]
+    if (lang := detect_language_code(" ".join(found))) in ("uk-UA", "ru-RU"):
+        return lang
+    words, small = {word.lower() for word in found}, {word for word in found if word[0].islower()}
+    count = {code: len(words & listed | {word for word in small if set(word) & set(letters)}) for code, (listed, letters) in _LATIN.items()}
+    count["es-ES"] += 2 * any(mark in sent for sent in sentences for mark in "¿¡")
+    best = max(count, key=lambda code: count[code])
+    return best if count[best] > 1 or best == "pl-PL" else "en-US"  # one word can be borrowed, as jalapeños
 
 
 def split_chunks(text: str, max_bytes: int = MAX_CHUNK_BYTES) -> list[str]:
@@ -247,7 +275,7 @@ def split_chunks_mixed_language(
         lang = detect_language_code(cleaned)
         return [(c, lang) for c in split_chunks(cleaned, max_bytes=max_bytes)]
 
-    default_lang = detect_language_code(cleaned)
+    default_lang = _letter_language(sentences)
     runs: list[tuple[str, str]] = []
     for sent in sentences:
         sent_lang = detect_language_code(sent, default=default_lang)
@@ -292,6 +320,7 @@ def _concat_ogg_with_ffmpeg(parts: list[bytes]) -> bytes | None:
             proc = subprocess.run(
                 [ffmpeg_exe, "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", "list.txt", "-c", "copy", str(out_path)],
                 cwd=str(td_path),
+                stdin=subprocess.DEVNULL,  # it would take what is typed in the terminal of the home
                 capture_output=True,
                 timeout=30,
             )
@@ -464,10 +493,10 @@ class TTSEngine:
         return {str(k): int(v) for k, v in raw.items() if isinstance(v, (int, float))}
 
     def _record_usage(self, slot: str, chars: int) -> None:
-        key = self._month_key()
-        usage = self.monthly_usage()
-        usage[slot] = int(usage.get(slot, 0)) + int(chars)
-        self.store.kv_set(key, usage)
+        with self.store.tx():  # Telegram and the page can ask for a voice at the same moment
+            usage = self.monthly_usage()
+            usage[slot] = int(usage.get(slot, 0)) + int(chars)
+            self.store.kv_set(self._month_key(), usage)
 
     def status(self) -> dict[str, Any]:
         keys = self.config.get_google_tts_keys()
