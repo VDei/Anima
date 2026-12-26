@@ -31,10 +31,12 @@ from ..config import Config
 from ..store import Store
 from ..timezones import find_zone
 from .web import (
-    _NoRedirectHandler, _is_public_url as _web_is_public_url, _read_bounded, deadline_handlers, redact_all_secrets, redact_known_secrets,
+    PublicHops, SameServer, _is_public_url as _web_is_public_url, _read_bounded, deadline_handlers, redact_all_secrets, redact_known_secrets,
 )
 
 RDATE_GROUP_GAP = 12 * 3600
+MAX_CALENDAR_BYTES = 20_000_000  # the link of Google holds all the years
+TOO_LARGE = "It has more than 20 MB."
 MAX_BESIDE, MAX_OVERLAPS, MAX_COUNTED = 25, 100_000, 500_000  # whoever publishes a calendar must not be able to hold up the home with it
 STALE_REVISION = "Older calendar revisions were ignored."
 PARTIAL_CALENDAR = "Partial calendar. Some events may be missing."
@@ -177,6 +179,11 @@ def _is_public_url(url: str, *, raise_dns_error: bool = False) -> tuple[bool, st
 def calendar_address(url: Any) -> str:
     """iCloud and others hand out webcal links, for the calendar programs that open them."""
     return re.sub(r"(?i)^webcals?://", "https://", str(url).strip())
+
+
+def _joined(raw: bytes) -> str:
+    """Some programs fold a line inside a letter (RFC 5545, 3.1), so the lines have to be joined before they are decoded."""
+    return re.sub(rb"\r?\n[ \t]", b"", raw).decode("utf-8", errors="replace")
 
 
 def _unfold_ics_lines(raw: str) -> list[str]:
@@ -800,6 +807,16 @@ def _expand_components(
     return events
 
 
+def _meetings(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What takes the time of the creator: no whole days, and nothing that is free or cancelled.
+
+    A meeting that stands in two calendars, for example because a program copies it from one to the other, counts once.
+    """
+    sources: dict[tuple[str, str, str], Any] = {}
+    return [e for e in events if not (e.get("all_day") or e.get("transparent") or str(e.get("status") or "").upper() == "CANCELLED")
+            and sources.setdefault((e["title"], e["start"], e["end"]), e.get("_source_id")) == e.get("_source_id")]
+
+
 def detect_calendar_conflicts(
     events: list[dict[str, Any]], *, now_utc: datetime | None = None,
 ) -> list[dict[str, Any]]:
@@ -810,9 +827,7 @@ def detect_calendar_conflicts(
     minute = timedelta(minutes=1)
     fields = ("title", "start", "end", "uid", "recurrence_id", "range_start", "series_slot", "series_day", "extra_starts", "sequence", "revision_time")
     timed = []
-    for e in events:
-        if e.get("all_day") or e.get("transparent") or str(e.get("status") or "").upper() == "CANCELLED":
-            continue
+    for e in _meetings(events):
         start = e.get("_start_dt") or datetime.fromisoformat(e["start"])
         end = e.get("_end_dt") or datetime.fromisoformat(e["end"])
         if end - start >= minute and (now_utc is None or end > now_utc):
@@ -852,9 +867,7 @@ def upcoming_meeting_prep(
         return []
     cutoff = now + timedelta(minutes=within_minutes)
     out: list[dict[str, Any]] = []
-    for e in events:
-        if e.get("all_day") or e.get("transparent") or str(e.get("status") or "").upper() == "CANCELLED":
-            continue
+    for e in _meetings(events):
         s_dt = e.get("_start_dt") or datetime.fromisoformat(e["start"])
         if now <= s_dt <= cutoff:
             mins_left = math.ceil((s_dt - now).total_seconds() / 60)
@@ -994,7 +1007,7 @@ class ConnectorManager:
 
         def read(address: str) -> Any:
             left = max(1.0, min(15.0, deadline - time.monotonic()))
-            opener = urllib.request.build_opener(_NoRedirectHandler(), *deadline_handlers(left))
+            opener = urllib.request.build_opener(SameServer(), *deadline_handlers(left))  # a repository that was renamed
             req = urllib.request.Request(f"https://api.github.com/{address}", headers=headers)
             try:
                 with opener.open(req, timeout=left) as resp:
@@ -1009,7 +1022,8 @@ class ConnectorManager:
                         exc.close()
                     except Exception:
                         pass
-                raise RuntimeError(f"GitHub HTTP {exc.code}: {redact_all_secrets(detail or str(exc.reason), token)}") from exc
+                why = " GitHub shows notifications only to a classic token (ghp_...) with the scope `notifications`." * (act == "github_notifications" and exc.code in (403, 404))
+                raise RuntimeError(f"GitHub HTTP {exc.code}: {redact_all_secrets(detail or str(exc.reason), token)}{why}") from exc
 
         lines: list[str] = []
         more = False
@@ -1442,16 +1456,16 @@ class ConnectorManager:
         for index, raw_p in enumerate(sources[0], 1):
             try:
                 p = Path(str(raw_p)).expanduser()
-                if not p.is_file() or p.stat().st_size > 10_000_000:
-                    raise ValueError("Missing or oversized calendar")
-                add_ics(p.read_text(encoding="utf-8", errors="replace"), p.name, self._source_id("file", raw_p))
+                if not p.is_file():
+                    raise ValueError("Missing calendar")
+                if p.stat().st_size > MAX_CALENDAR_BYTES:
+                    problems.append(f"Calendar file #{index} unavailable. {TOO_LARGE}")
+                    continue
+                add_ics(_joined(p.read_bytes()), p.name, self._source_id("file", raw_p))
             except (OSError, ValueError, OverflowError, RuntimeError):
                 problems.append(f"Calendar file #{index} unavailable.")
 
-        opener = urllib.request.build_opener(
-            _NoRedirectHandler(),
-            *deadline_handlers(15.0, public_only=True),
-        )
+        opener = urllib.request.build_opener(PublicHops(), *deadline_handlers(15.0, public_only=True))
         for index, url in enumerate(sources[1], 1):
             try:
                 ok, _ = _is_public_url(calendar_address(url))
@@ -1459,10 +1473,10 @@ class ConnectorManager:
                     raise ValueError("Invalid calendar URL")
                 req = urllib.request.Request(calendar_address(url), headers={"User-Agent": "Anima/1.0 CalendarConnector"})
                 with opener.open(req, timeout=15) as resp:
-                    raw = _read_bounded(resp, 5_000_000, timeout=15.0).decode("utf-8", errors="replace")
-                add_ics(raw, "ics_url", self._source_id("url", url))
-            except Exception:
-                problems.append(f"Remote calendar #{index} unavailable.")
+                    raw = _read_bounded(resp, MAX_CALENDAR_BYTES, timeout=15.0)
+                add_ics(_joined(raw), "ics_url", self._source_id("url", url))
+            except Exception as exc:
+                problems.append(f"Remote calendar #{index} unavailable." + (f" {TOO_LARGE}" if "byte limit" in str(exc) else ""))
 
         cli_cmd = str(sources[2] or "").strip()
         if cli_cmd:
@@ -1471,18 +1485,19 @@ class ConnectorManager:
                 if argv and not self.config.server_mode and names_a_room(self.config, argv):
                     problems.append(f"Calendar command: {ROOM_NEEDS_SERVER_MODE}")
                 elif argv:
-                    res = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+                    res = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
                     if res.returncode:
                         raise ValueError("Calendar command failed")
-                    if "BEGIN:VCALENDAR" in res.stdout.upper():
-                        add_ics(res.stdout, "cli", self._source_id("cli", cli_cmd))
+                    if b"BEGIN:VCALENDAR" in res.stdout.upper():
+                        add_ics(_joined(res.stdout), "cli", self._source_id("cli", cli_cmd))
                     else:
+                        said = res.stdout.decode("utf-8", errors="replace")
                         loaded += 1
                         source_id = self._source_id("cli", cli_cmd)
                         verified_sources.add(source_id)
-                        fingerprints.append((source_id, _revision_key(res.stdout)))
-                        if res.stdout.strip():
-                            for ln in res.stdout.splitlines():
+                        fingerprints.append((source_id, _revision_key(said)))
+                        if said.strip():
+                            for ln in said.splitlines():
                                 ln = ln.strip()
                                 if ln:
                                     all_events.append({
@@ -1589,7 +1604,8 @@ class ConnectorManager:
             s_str, tz_lbl = _fmt_dt(e["start"], e.get("_start_dt"))
             e_str, end_tz = _fmt_dt(e["end"], e.get("_end_dt"))
             if e.get("all_day"):
-                time_part = f"{s_str[:10]} (all day)"
+                last, _ = _fmt_dt((datetime.fromisoformat(e["end"]) - timedelta(hours=12)).isoformat())  # it ends at the midnight after it
+                time_part = s_str[:10] + (f"..{last[:10]}" if last[:10] > s_str[:10] else "") + " (all day)"
             elif e["start"] == e["end"]:
                 time_part = f"{s_str} {tz_lbl}"
             elif tz_lbl != end_tz:

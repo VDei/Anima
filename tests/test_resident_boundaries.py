@@ -52,12 +52,21 @@ def test_peer_thought_never_becomes_a_creator_letter(home, final):
     answers = itertools.chain(["Private journal entry", ""], itertools.repeat(final))
 
     def respond(*args, messages, **kw):
+        if "Connection check" in str(messages[0]):
+            return Reply(text="OK"), "openai:mica"
         if len(messages) == 1:
             home.handle_creator_input("Are you there?", skip_wake=True)
         return Reply(text=next(answers)), "openai:mica"
 
     home.router.complete_with_failover.side_effect = respond
-    assert home.step_once()[0]["ok"]
+    result = home.step_once()[0]
+    for _ in range(0 if final else 2):  # his letter comes back before it is given up
+        assert not result["ok"]
+        with home.store.tx() as c:
+            c.execute("UPDATE beings SET next_wake_at='2001-01-01T00:00:00+00:00' WHERE id='primary'")
+        home._resting.clear()
+        result = home.step_once()[0]
+    assert result["ok"]
     assert outgoing(home) == []
     journal = home.store.query_one("SELECT messages FROM episodes WHERE trigger='peer'")
     assert "Private journal entry" in journal["messages"]

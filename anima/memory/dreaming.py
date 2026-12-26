@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ast
+import contextlib
 import json
+import logging
 import re
 from typing import Any
 
@@ -14,6 +17,8 @@ from ..providers.router import ModelRouter
 from ..store import Store, utc_now
 from .lint import format_lint_report, lint_memory_graph
 from .recall import MemoryEngine, Question
+
+log = logging.getLogger("anima.dream")
 
 
 def _waiting(store: Store, being_id: str, *, after: int = 0) -> int:
@@ -48,6 +53,15 @@ def _extract_dream(text: str) -> dict[str, Any] | None:
     return found
 
 
+def _read_dream(said: str) -> dict[str, Any] | None:
+    """Small models also write a comma too many, or a dictionary of Python with single quotes."""
+    dream = _extract_dream(said) or _extract_dream(re.sub(r",(?=\s*[]}])", "", said))
+    if not dream and (start := [m.start() for m in re.finditer(r"\{\s*'(\w+)'\s*:", said) if m[1] in _DREAM_KEYS]):
+        with contextlib.suppress(ValueError, SyntaxError, MemoryError, RecursionError):
+            dream = ast.literal_eval(said[start[-1]:said.rindex("}") + 1])
+    return dream
+
+
 def consolidate_sleep(
     store: Store,
     memory: MemoryEngine,
@@ -66,7 +80,7 @@ def consolidate_sleep(
     cfg = getattr(router, "config", None)
     zone = cfg.get_timezone() if isinstance(cfg, Config) else None
     # So many wakings can only wait if dreams have failed for long, maybe because of one of them. Take a few at a time, without
-    # anything else that the model could object to, and give up on those with which it fails again.
+    # anything else that the model could object to, and give up on those with which it fails again. Go on like this until few are left.
     failed = f"dream_failed:{being_id}"
     enough = 2 * max(max_episodes, int(cfg.dream_every_episodes) if isinstance(cfg, Config) else 0)
     stuck = bool(store.kv_get(failed)) and _waiting(store, being_id) >= enough
@@ -175,8 +189,8 @@ def consolidate_sleep(
         else ""
     )
     user_msg = (
-        f"Who I am right now: {identity.get('name', being_row['name'])} — {identity.get('narrative', '')}\n"
-        f"Previous focus threads: {json.dumps(state.get('focus_threads') or [], ensure_ascii=False)}\n"
+        f"Who I am right now: {identity.get('name', being_row['name'])} — {'' if stuck else identity.get('narrative', '')}\n"
+        f"Previous focus threads: {json.dumps([] if stuck else state.get('focus_threads') or [], ensure_ascii=False)}\n"
         f"Current mental models (refine if new episodes deepened or changed them; omit unchanged ones):\n{mm_lines}"
         f"{habit_section}"
         f"{lint_section}\n\n"
@@ -214,7 +228,7 @@ def consolidate_sleep(
         raise
 
     said = reply.text if reply.text.strip() else reply.thinking or ""
-    parsed = _extract_dream(said) or _extract_dream(re.sub(r",(?=\s*[]}])", "", said))  # many small models write a comma too many
+    parsed = _read_dream(said)
     insights: list[str] = []
     focus_threads: list[str] = list(state.get("focus_threads") or [])
     mental_models_in: list[dict[str, Any]] = []
@@ -227,7 +241,8 @@ def consolidate_sleep(
             insights = [str(x).strip() for x in raw_ins if str(x).strip()][:3]
         raw_threads = parsed.get("focus_threads")
         if isinstance(raw_threads, list):
-            focus_threads = [str(x).strip() for x in raw_threads if str(x).strip()][:5]
+            unseen = focus_threads if stuck else []  # they stay as long as there is room
+            focus_threads = [*dict.fromkeys([*(str(x).strip() for x in raw_threads if str(x).strip()), *unseen])][:5]
         raw_mm = parsed.get("mental_models")
         if isinstance(raw_mm, list):
             for item in raw_mm[:8]:
@@ -246,6 +261,8 @@ def consolidate_sleep(
         if isinstance(parsed.get("voice_anchor"), str):
             voice_anchor = cut_short(parsed["voice_anchor"], 320)
     else:  # cut off, refused, or only thoughts. A memory is for ever, so none of this may become one, and the wakings wait.
+        log.warning("The dream of %s could not be read, so her last wakings leave no memory yet: %s did not write the JSON that it was asked for. "
+                    "If this happens again, choose another background model.", being_row["name"], used_model)
         if stuck:
             give_up()
         return {"consolidated": 0, "insights": [], "focus_threads": focus_threads, "mental_models": [],
@@ -262,7 +279,7 @@ def consolidate_sleep(
 
     now = utc_now()
     with store.tx() as c:  # all or nothing: from wakings that count as consolidated she learns nothing more
-        store.kv_set(failed, 0)
+        store.kv_set(failed, int(stuck))
         ep_cur = c.execute(
             "INSERT INTO episodes(being_id, trigger, status, started_at, ended_at, model, system_prompt, messages, steps, summary, consolidated) "
             "VALUES (?, 'dream', 'done', ?, ?, ?, ?, ?, 1, ?, 1)",

@@ -585,6 +585,9 @@ async function checkLivePage(page, base) {
       return route.fulfill({ json: url.endsWith(".png") ? { picture: "data:image/png;base64," + picture.toString("base64") } : { content: "Dear tenant" } });
     }
     if (url === "/api/beings/primary/notes/2") return route.fulfill({ json: { versions: [{ content: "Before", saved_at: minute(1) }] } });
+    if (url === "/api/beings/primary/wakings/8") return route.fulfill({ json: { steps: [
+      { role: "assistant", thinking: "Hm", text: "A thought. ".repeat(90), tool_calls: [{ name: "recall", arguments: { query: "tea" } }] },
+      { role: "tool", tool_name: "recall", content: "Green tea" }] } });
     if (url === "/api/message" && state.paused) return route.fulfill({ json: { ok: true, paused: true } });
     if (url === "/api/message") {
       if (route.request().postDataJSON().text === "/dream") await new Promise((done) => { dreamt = done; });
@@ -826,17 +829,21 @@ async function checkLivePage(page, base) {
   activity.pending_approvals = [];
 
   // The journal: a new waking comes on top, and what he reads keeps its place.
-  const waking = (id) => ({ id, status: "done", trigger: "manual", model: "openai:mica", summary: "Slept well. ".repeat(30),
-    messages: [{ role: "assistant", text: "A thought. ".repeat(90) }] });
+  const waking = (id) => ({ id, status: "done", trigger: "manual", model: "openai:mica", summary: "Slept well. ".repeat(30), steps: 2 });
   life.episodes = Array.from({ length: 12 }, (_, n) => waking(12 - n));
   await tab("journal");
   await news();
   const height = () => page.$eval('[data-key="waking8"]', (card) => card.getBoundingClientRect().top);
   await page.$eval('[data-key="waking8"]', (card) => { card.querySelector("details").open = true; card.scrollIntoView(); });
+  await page.waitForSelector('[data-key="waking8"] pre').catch(() => errors.push("the steps of a waking do not come"));
+  check(await page.$$eval('[data-key="waking8"] pre', (steps) => steps.map((step) => step.textContent).join("|"))
+    === "[thinking]\nHm\n\n" + "A thought. ".repeat(90) + '\n\n→ recall({"query":"tea"})|← recall: Green tea', "the journal does not show what she has done");
+  check(asked.filter((url) => url.includes("/wakings/")).join() === "/api/beings/primary/wakings/8", "the page loads wakings that nobody has opened");
   const read = await height();
   life.episodes = [waking(13), ...life.episodes];
   await news();
-  check(Math.abs(await height() - read) < 3, "the entry that he reads in the journal moves away");
+  check(Math.abs(await height() - read) < 3 && await page.$$eval('[data-key="waking8"] pre', (steps) => steps.length) === 2,
+    "the entry that he reads in the journal moves away");
   await page.$eval("#panel-journal", (box) => { box.querySelector("details[open]").open = false; box.scrollTop = 0; });
   life.episodes = [waking(14), ...life.episodes];
   await news();
@@ -904,7 +911,8 @@ async function checkLivePage(page, base) {
   check((await allowed).postData() === JSON.stringify({ minutes: 60, request: { being_id: "primary", reason: "Read the mail", minutes: 60 } }),
     "the home does not learn which request was allowed");
   // Who has the computer stays in sight, with the button that ends it in its place, while another resident asks.
-  state.computer_use = { mode: "ask", active: true, granted_to: ["primary"], granted_until: new Date(Date.now() + 3600000).toISOString() };
+  const hour = new Date(Date.now() + 3600000).toISOString();
+  state.computer_use = { mode: "ask", active: true, grants: { primary: hour } };
   await news();
   const stop = await page.locator("#btn-cu-revoke").boundingBox();
   check(stop && (await page.textContent("#cu-active")).includes("Mica") && !await page.isVisible("#cu-banner"), "access to the computer is not shown");
@@ -925,13 +933,18 @@ async function checkLivePage(page, base) {
   check((await page.textContent("#cu-active-text")).endsWith("Mica (primary)"), "nobody can tell which of two residents has the computer");
   check((await page.textContent("#cu-banner-text")).includes("mica (nora)"), "nobody can tell which of two residents asks for the computer");
   nora.name = "Nora";
-  state.computer_use = { mode: "ask", active: true, granted_to: [], granted_until: state.computer_use.granted_until };
+  state.computer_use = { mode: "ask", active: true, grants: { "": hour } };
   await news();
   check((await page.textContent("#cu-active-text")).endsWith("all residents"), "nobody can tell that everybody has the computer");
   await page.waitForTimeout(300);  // the click has refreshed the page, too
-  state.computer_use = { mode: "ask", active: true, granted_to: ["primary"], granted_until: new Date().toISOString() };
+  state.computer_use = { mode: "ask", active: true, grants: { primary: hour, nora: new Date().toISOString() } };
   await news();
   check(!await page.isVisible("#cu-banner"), "a request that is decided is still shown");
+  const ends = await page.$$eval("#cu-active-text > *", (all) => all.map((line) => line.textContent.split(" · ")));
+  check(ends.map(([, who]) => who).join() === "Nora,Mica" && ends[0][0] !== ends[1][0], "nobody can tell whose access ends first");
+  state.computer_use = { mode: "ask", active: true, grants: { primary: new Date(Date.now() + 2000).toISOString() } };
+  await page.waitForFunction(() => document.getElementById("cu-active-text").children.length === 1, null, { timeout: 4000 })
+    .catch(() => errors.push("a resident is still shown whose time is over"));
   state.computer_use = { mode: "ask", active: false };
   await page.waitForFunction(() => document.getElementById("cu-active").hidden, null, { timeout: 4000 })
     .catch(() => errors.push("access that is over is still shown"));
@@ -1022,7 +1035,17 @@ async function checkLivePage(page, base) {
   check(await page.inputValue("#chat-input") === "A long letter to Mica" && await marked() === "Nora,btn-toggle-sidebar", "a draft or a mark is lost with the page");
   await visit("Nora");
   check(await page.inputValue("#chat-input") === "" && await marked() === "", "the draft has gone to somebody else");
+  // They have got a letter, but the page was thrown away before the home could say so.
+  noras.messages.push(letter(993, "creator", "Good night, nora"), letter(995, "being", "Good night!"));
+  life.messages.push(letter(994, "creator", "Good night, primary"));
+  await page.evaluate(() => { for (const id of ["nora", "primary"]) sessionStorage.setItem(`anima_draft_${id}`, `Good night, ${id}\n`); });
+  await page.reload();
+  await page.waitForFunction(() => !document.getElementById("chat-input").disabled);
+  const again = [await page.inputValue("#chat-input")];
+  await visit("Nora");
+  check((await page.inputValue("#chat-input")) + again === "", "a letter that has arrived can be sent a second time");
   await visit("Mica");
+  await page.fill("#chat-input", "A long letter to Mica");
   await page.click("#btn-send");
   await page.waitForFunction(() => !document.getElementById("chat-input").value && !document.getElementById("chat-input").disabled);
   await page.reload();

@@ -59,7 +59,9 @@ OPENAI_STT_URL = "https://api.openai.com/v1/audio/transcriptions"
 _MAX_PERMANENT_DELIVERY_FAILURES = 3
 _MAX_UPDATE_ATTEMPTS = 3
 _ATTACHMENTS = {"photo": "photo", "voice": "voice message", "animation": "GIF", "document": "file"}
-_UNSEEN_KINDS = {"video": "a video", "video_note": "a round video", "audio": "an audio file", "story": "a story", "poll": "a poll", "dice": "a dice"}
+_UNSEEN_KINDS = {"video": "a video", "video_note": "a round video", "audio": "an audio file", "story": "a story", "poll": "a poll", "dice": "a dice",
+                 "rich_message": "a message without words", "paid_media": "paid media", "game": "a game", "widget": "a widget", "invoice": "an invoice",
+                 "giveaway": "a giveaway", "gift": "a gift", "unique_gift": "a gift"}
 MAX_INCOMING_AUDIO_BYTES = 20 * 1024 * 1024  # Telegram Bot API getFile download limit (20 MB)
 MAX_THUMB_BYTES = 1 * 1024 * 1024
 _STATIC_IMAGE_MIMES = frozenset({"image/jpeg", "image/jpg", "image/png", "image/webp"})
@@ -102,6 +104,36 @@ def _is_permanent(exc: Exception) -> bool:
 
 class _PairingChanged(RuntimeError):
     """Stop processing a batch without acknowledging another bot's update."""
+
+
+def _rich_text(part: Any) -> str:
+    """The words of a formatted text, which Telegram sends as a tree (Bot API 10.1)."""
+    if isinstance(part, list):
+        return "".join(map(_rich_text, part))
+    if not isinstance(part, dict):
+        return part if isinstance(part, str) else ""
+    words = _rich_text(part.get("text")) or str(part.get("expression") or part.get("alternative_text") or (part.get("button") or {}).get("text") or "")
+    url = str(part.get("url") or "")
+    return f"{words} ({url})" if url and url.rstrip("/") != words.rstrip("/") else words
+
+
+def _rich_lines(blocks: Any) -> list[str]:
+    """The lines of a message with lists, headings, tables or quotes. It has no `text`."""
+    lines: list[str] = []
+    for block in blocks or ():
+        lines += [_rich_text(block.get("summary")), _rich_text(block)]
+        for item in block.get("items") or ():
+            first, *more = _rich_lines(item.get("blocks")) or [""]
+            box = f"[{'x' if item.get('is_checked') else ' '}] " if item.get("has_checkbox") else ""
+            lines += [f"{item.get('label') or '•'} {box}{first}", *(f"  {line}" for line in more)]
+        quoted = "> " if "quote" in str(block.get("type")) else ""
+        lines += [quoted + line for line in _rich_lines(block.get("blocks"))]
+        lines += [" | ".join(_rich_text(cell) for cell in row) for row in block.get("cells") or ()]
+        if block.get("type") in ("photo", "video", "animation", "audio", "document", "voice_note", "map"):
+            lines.append(f"[{block['type'].replace('_', ' ')}, not shown to you]")
+        lines += [_rich_text(block.get("caption")), _rich_text((block.get("caption") or {}).get("credit") if isinstance(block.get("caption"), dict) else ""),
+                  _rich_text(block.get("credit")), *(_rich_text(button) for button in block.get("buttons") or ())]
+    return [line for line in lines if line.strip()]
 
 
 def _message_parts(text: str) -> list[str]:
@@ -306,13 +338,10 @@ class TelegramBridge:
         if not isinstance(message_id, int) or message_id <= 0:
             return
         sender = self._sender.get()
-        entry = {"sender": sender, "text": (text[:1600] + ("…" if len(text) > 1600 else "")) if sender else ""}
-        self._unsaved_context[self._sent_key(chat_id, message_id, bot_id)] = entry
+        self._unsaved_context[self._sent_key(chat_id, message_id, bot_id)] = {"sender": sender, "text": text if sender else ""}
         news = dict(self._unsaved_context)
         try:
-            with self.world.store.tx():
-                recent = {**self.world.store.kv_get("telegram_sent_context", {}), **news}
-                self.world.store.kv_set("telegram_sent_context", dict(list(recent.items())[-256:]))
+            self.world.store.note_telegram_letters("sent", news)
             for key in news:
                 self._unsaved_context.pop(key, None)
         except sqlite3.Error as exc:  # the message has arrived all the same, and only a reply to it needs this
@@ -350,11 +379,10 @@ class TelegramBridge:
         return json.dumps(text[:1600] + ("…" if len(text) > 1600 else ""), ensure_ascii=False)
 
     def _reply_target(self, chat_id: str, message_id: int, *, include_creator: bool = False) -> tuple[str | None, str]:
-        recent = {**self.world.store.kv_get("telegram_sent_context", {}), **self._unsaved_context}
         key = self._sent_key(chat_id, message_id)
-        entry = recent.get(key)
+        entry = self._unsaved_context.get(key) or self.world.store.telegram_letter("sent", key)
         if entry is None and include_creator:
-            entry = self.world.store.kv_get("telegram_inbound_context", {}).get(key)
+            entry = self.world.store.telegram_letter("inbound", key)
         if isinstance(entry, dict):
             sender = entry.get("sender")
             if sender and self.world.store.query_one("SELECT id FROM beings WHERE id=?", (sender,)):
@@ -779,6 +807,12 @@ class TelegramBridge:
         for place, key in list(self._unsaved):
             if place == destination and not self._note(key, self._unsaved[place, key]):
                 break  # there is still no room
+        damaged = bool(self.world.store.kv_get("database_damaged"))
+        if damaged != self._noted("telegram_told_of_damage", False):
+            if damaged:  # she may be unable to say it: a single damaged letter ends each of her wakings
+                self._send_notice(chat_id, "The database of this home is damaged, and it does not get well by itself. "
+                                           "Run `anima doctor` on its computer soon: it names the newest sound copy.")
+            self._note("telegram_told_of_damage", damaged)
         rows = self.world.store.query(
             "SELECT m.id, m.sender_id, m.content, m.want_voice, m.attachments, b.name AS sender_name, b.identity AS sender_identity "
             "FROM messages m LEFT JOIN beings b ON b.id = m.sender_id "
@@ -1165,6 +1199,10 @@ class TelegramBridge:
     @staticmethod
     def _text_of(msg: dict[str, Any]) -> str:
         """The text or the caption. An address that Telegram hides behind some words is written out, as she sees only the words."""
+        if rich := msg.get("rich_message"):
+            return "\n".join(_rich_lines(rich.get("blocks"))).strip()
+        if tasks := msg.get("checklist"):
+            return "\n".join([str(tasks.get("title") or ""), *(f"[{'x' if 'completion_date' in one else ' '}] {one.get('text')}" for one in tasks.get("tasks") or ())]).strip()
         data = str(msg.get("text") or msg.get("caption") or "").encode("utf-16-le", "surrogatepass")  # so Telegram counts
         for one in reversed(msg.get("entities") or msg.get("caption_entities") or []):
             start, end = 2 * one["offset"], 2 * (one["offset"] + one["length"])
@@ -1268,9 +1306,9 @@ class TelegramBridge:
             text = "".join(text.split(None, 1)[1:]).strip()
         key = self._sent_key(chat_id, msg.get("message_id") or 0)
         paired = chat_id == str(self.world.config.telegram_chat_id or "").strip()
-        before = self.world.store.kv_get("telegram_inbound_context", {}).get(key) if paired else None  # not of a command
+        before = self.world.store.telegram_letter("inbound", key) if paired else None  # not of a command
         res: dict[str, Any] = {}
-        if before and text and text[:1600] != before.get("text"):  # it also comes if only the picture of a link has changed
+        if before and text and text != before["text"]:  # it also comes if only the picture of a link has changed
             res = self.world.handle_creator_input(
                 f"[Your creator has changed an earlier message. It says now:]\n{text}", being_id=before["sender"], channel="telegram",
                 telegram_update_id=uid, telegram_context=(key, text), delivery_current=self._delivery_current, advance_telegram_offset=uid + 1)
@@ -1318,7 +1356,7 @@ class TelegramBridge:
                 or str((doc_obj or {}).get("file_name") or "").lower().endswith(".gif")
             )
             is_static_img_doc = has_doc and (doc_mime in _STATIC_IMAGE_MIMES) and not is_gif_doc
-            described = "" if voice_obj or photos or has_doc or has_anim else self._described(msg)
+            described = "" if voice_obj or photos or has_doc or has_anim or text and msg.get("rich_message") else self._described(msg)
             if not (msg.get("chat") or {}).get("id") or not (text or voice_obj or photos or has_doc or has_anim or described):
                 self._advance_offset(uid + 1)
                 continue
@@ -1643,6 +1681,14 @@ class TelegramBridge:
                     if part.get("is_manual") and part.get("text") and not quoted.startswith("[Forwarded. "):
                         quoted = part["text"]
                     reply_context = self._quote(quoted) if replied.get("message_id") else legacy_quote
+                    if replied.get("message_id") and not quoted and (replied.get("text") or replied.get("caption")):
+                        reply_context = "(an older message, whose words are not at hand here)"
+            elif (beside := msg.get("external_reply")) and not is_creator_command(text):  # he asks her about a message of another chat
+                part, origin = msg.get("quote") or {}, beside.get("origin") or {"type": "hidden_user"}
+                words = _rich_text(part.get("rich_texts") or part.get("text")) or "(a message without words, which you cannot see)"
+                shown = words if (origin.get("sender_user") or {}).get("id") == msg["chat"]["id"] else wrap_untrusted_external(
+                    "telegram:quoted", f"Written by {self._forwarded_author({'forward_origin': origin})}\n\n{words}")
+                text = f"{text}\n\n[Creator answers this message from another chat]\n{shown}".strip()
 
             bot = self._current_token().rpartition(":")[0]
 

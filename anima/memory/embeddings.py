@@ -12,7 +12,6 @@ import json
 import logging
 import math
 import urllib.parse
-from typing import Any
 
 from ..config import Config
 from ..providers.base import http_json, parse_model_spec

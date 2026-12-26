@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import zoneinfo
 from functools import lru_cache
+from importlib import resources
 from zoneinfo import ZoneInfo
 
 _USUAL_NAMES = dict(pair.split("=") for pair in (
@@ -45,6 +48,17 @@ _USUAL_NAMES = dict(pair.split("=") for pair in (
 ).split("|"))
 
 
+@lru_cache(maxsize=1)
+def _first_words(folders: tuple[str, ...]) -> frozenset[str]:
+    """How the names begin, as `europe`. A calendar can hold 100,000 odd ones, and each would cost several looks at the disk."""
+    names = {name for folder in folders if os.path.isdir(folder) for name in os.listdir(folder)}
+    try:
+        names |= {entry.name for entry in resources.files("tzdata.zoneinfo").iterdir()}
+    except ImportError:
+        pass
+    return frozenset(name.lower() for name in names)  # on a Mac the case of a file does not matter
+
+
 @lru_cache(maxsize=512)
 def find_zone(name: str) -> ZoneInfo | None:
     """The time zone of this name, which can also be one of Windows, an old one, or stand after a path as in Thunderbird."""
@@ -52,6 +66,8 @@ def find_zone(name: str) -> ZoneInfo | None:
     after = ["/".join(parts[-n:]) for n in (3, 2, 1)] if name.startswith("/") else []
     for said in (name, *after):
         for known in filter(None, (said, _USUAL_NAMES.get(said.replace(" Standard Time", "")))):
+            if known.partition("/")[0].lower() not in _first_words(zoneinfo.TZPATH):
+                continue
             try:
                 return ZoneInfo(known)
             except (KeyError, ValueError, OSError):  # not known here, or the name of a folder

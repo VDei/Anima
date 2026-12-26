@@ -331,7 +331,8 @@ class AnimalHouse:
         """Advance physiology and run Jev (or fallback rule) for every animal whose tick is due."""
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat(timespec="seconds")
-        due = self.store.query("SELECT * FROM animals WHERE next_tick_at <= ? ORDER BY id ASC", (now,))
+        ahead = (now_dt + timedelta(minutes=2 * max(5, int(self.config.animal_tick_minutes)))).isoformat(timespec="seconds")  # the clock ran fast
+        due = self.store.query("SELECT * FROM animals WHERE next_tick_at <= ? OR next_tick_at > ? ORDER BY id ASC", (now, ahead))
         if not due:
             return []
 

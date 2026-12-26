@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import platform
+import plistlib
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -36,6 +38,25 @@ def _call(*command: str) -> None:
 def _unit_word(text: str) -> str:
     """One word of a systemd command or variable, also if it holds spaces."""
     return '"' + str(text).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+
+
+def _home_of(service: Path) -> str:
+    """The home that a service file is for, or nothing if it names none."""
+    if not service.exists():
+        return ""
+    if service.suffix != ".plist":
+        named = re.search(r'\bANIMA_HOME=((?:[^"\\\n]|\\.)*)', service.read_text(encoding="utf-8", errors="replace"))
+        return re.sub(r"\\(.)|%([%h])", lambda m: m[1] or {"%": "%", "h": str(Path.home())}[m[2]], named[1]).strip() if named else ""
+    try:
+        return str(plistlib.loads(service.read_bytes()).get("EnvironmentVariables", {}).get("ANIMA_HOME", ""))
+    except Exception:  # damaged
+        return ""
+
+
+def _keep_the_other(service: Path, home: Path) -> None:
+    """There is one service, so that of a second home would silently take the place of the first."""
+    if (other := _home_of(service)) and Path(other).expanduser().resolve() != home.resolve():
+        raise RuntimeError(f"There is a service for another home already, {other}: {service}. `anima service uninstall` removes it.")
 
 
 def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False) -> dict[str, Any]:
@@ -77,6 +98,7 @@ def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False) 
             '</dict>\n</plist>\n'
         )
         if not dry_run:
+            _keep_the_other(plist_path, config.home)
             plist_dir.mkdir(parents=True, exist_ok=True)
             plist_path.write_text(content, encoding="utf-8")
             subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True)
@@ -105,6 +127,7 @@ def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False) 
         "WantedBy=default.target\n"
     )
     if not dry_run:
+        _keep_the_other(unit_path, config.home)
         unit_dir.mkdir(parents=True, exist_ok=True)
         unit_path.write_text(content, encoding="utf-8")
         _call("systemctl", "--user", "daemon-reload")
@@ -117,13 +140,15 @@ def uninstall_service() -> dict[str, Any]:
     if platform.system() == "Darwin":
         plist_path = Path.home() / "Library" / "LaunchAgents" / f"{MAC_LABEL}.plist"
         if plist_path.exists():
-            subprocess.run(["launchctl", "unload", "-w", str(plist_path)], capture_output=True)
+            subprocess.run(["launchctl", "unload", "-w", str(plist_path)], capture_output=True)  # it exits with 0 also if it has failed
+            if subprocess.run(["launchctl", "list", MAC_LABEL], capture_output=True).returncode == 0:
+                raise RuntimeError(f"`launchctl unload -w {plist_path}` has not stopped it.")
             plist_path.unlink(missing_ok=True)
             return {"ok": True, "removed": str(plist_path)}
         return {"ok": True, "removed": None}
     unit_path = Path.home() / ".config" / "systemd" / "user" / LINUX_UNIT
     if unit_path.exists():
-        subprocess.run(["systemctl", "--user", "disable", "--now", LINUX_UNIT], capture_output=True)
+        _call("systemctl", "--user", "disable", "--now", LINUX_UNIT)
         unit_path.unlink(missing_ok=True)
         subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
         return {"ok": True, "removed": str(unit_path)}
@@ -134,7 +159,10 @@ def service_status() -> dict[str, Any]:
     if platform.system() == "Darwin":
         plist_path = Path.home() / "Library" / "LaunchAgents" / f"{MAC_LABEL}.plist"
         res = subprocess.run(["launchctl", "list", MAC_LABEL], capture_output=True, text=True)
-        return {"platform": "macOS", "installed": plist_path.exists(), "running": res.returncode == 0, "path": str(plist_path)}
+        running = '"PID" = ' in res.stdout  # it also lists one that ends again and again
+        return {"platform": "macOS", "installed": plist_path.exists(), "running": running, "path": str(plist_path), "home": _home_of(plist_path)}
     unit_path = Path.home() / ".config" / "systemd" / "user" / LINUX_UNIT
     res = subprocess.run(["systemctl", "--user", "is-active", LINUX_UNIT], capture_output=True, text=True)
-    return {"platform": "Linux", "installed": unit_path.exists(), "running": res.stdout.strip() == "active", "path": str(unit_path)}
+    if not (state := res.stdout.strip()):  # for example without a login session
+        raise RuntimeError(f"`systemctl --user is-active {LINUX_UNIT}` failed: {res.stderr.strip() or res.returncode}")
+    return {"platform": "Linux", "installed": unit_path.exists(), "running": state == "active", "path": str(unit_path), "home": _home_of(unit_path)}

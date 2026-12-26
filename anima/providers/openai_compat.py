@@ -116,10 +116,15 @@ def complete_openai_compat(
 
     data = http_json(url, headers=headers, payload=payload, timeout=timeout, bypass_proxy=local)
     choices = data.get("choices") or []
+    choice = choices[0] if choices else {}
+    if error := data.get("error") or choice.get("error") or choice.get("finish_reason") == "error":  # OpenRouter says so with status 200
+        said = error if isinstance(error, dict) else {"message": error}
+        code = said["code"] if isinstance(said.get("code"), int) else None
+        raise ProviderError(f"{url} reported an error{f' {code}' if code else ''}: {str(said.get('message') or error)[:500]}",
+                            status=code, retryable=code in (None, 408, 429, 500, 502, 503, 504, 529))
     if not choices:
         raise ProviderError(f"Empty choices returned by {url}")
 
-    choice = choices[0]
     msg = choice.get("message") or {}
     raw_content = msg.get("content") or ""
     if isinstance(raw_content, list):

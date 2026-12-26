@@ -298,12 +298,13 @@ class BeingRoom:
         if len(content.encode("utf-8")) > self.MAX_FILE_BYTES:
             raise ValueError(f"Content exceeds {self.MAX_FILE_BYTES} bytes")
         target.parent.mkdir(parents=True, exist_ok=True)
-        # Preserve previous version before modifying (honoring "do not harm yourself")
-        if target.exists() and target.is_file():
-            keep_version(self.history_dir, rel_path.replace("/", "__"), target.read_bytes())
+        before = target.read_bytes() if target.is_file() else b""
         if mode == "append" and target.exists():
             prev = target.read_text(encoding="utf-8", errors="replace")
             content = prev + ("\n" if prev and not prev.endswith("\n") else "") + content
+        # Preserve previous version before modifying (honoring "do not harm yourself"), unless all of it stays in the file
+        if not content.encode("utf-8").startswith(before):
+            keep_version(self.history_dir, rel_path.replace("/", "__"), before)
         part = target.with_name(f".{uuid.uuid4().hex}.part")  # on a full disk the file stays as it is
         try:
             part.write_text(content, encoding="utf-8")

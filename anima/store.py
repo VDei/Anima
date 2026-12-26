@@ -182,12 +182,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS notes_words USING fts5vocab(notes_fts, row);
 CREATE TRIGGER IF NOT EXISTS notes_ai AFTER INSERT ON notes BEGIN
     INSERT INTO notes_fts(rowid, title, content) VALUES (NEW.id, NEW.title, NEW.content);
 END;
-CREATE TRIGGER IF NOT EXISTS notes_au AFTER UPDATE OF content ON notes BEGIN
-    INSERT INTO note_versions(note_id, being_id, title, content, saved_at, episode_id)
-    VALUES (OLD.id, OLD.being_id, OLD.title, OLD.content, OLD.updated_at, OLD.episode_id);
-    INSERT INTO notes_fts(notes_fts, rowid, title, content) VALUES ('delete', OLD.id, OLD.title, OLD.content);
-    INSERT INTO notes_fts(rowid, title, content) VALUES (NEW.id, NEW.title, NEW.content);
-END;
 
 CREATE TABLE IF NOT EXISTS positions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -484,6 +478,15 @@ CREATE TABLE IF NOT EXISTS pending_approval_notices (
     approval_id INTEGER PRIMARY KEY REFERENCES pending_approvals(id)
 );
 
+-- Which letter a Telegram message belongs to. A reply can come after months.
+CREATE TABLE IF NOT EXISTS telegram_letters (
+    direction TEXT NOT NULL,                     -- sent | inbound
+    key TEXT NOT NULL,                           -- bot:chat:message
+    sender TEXT NOT NULL,                        -- the resident who wrote it, or to whom the creator wrote it
+    text TEXT NOT NULL,
+    PRIMARY KEY (direction, key)
+);
+
 CREATE TABLE IF NOT EXISTS background_tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     being_id TEXT NOT NULL REFERENCES beings(id),
@@ -578,6 +581,11 @@ def _remove_unfinished(backups_dir: Path) -> None:
             pass
 
 
+def age_of_copy(copy: Path) -> tuple[bool, str]:
+    """Sorts daily copies from the oldest to the newest. One from a date that is still to come was made by a clock that ran fast."""
+    return copy.name[:21] <= f"anima-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}", copy.name
+
+
 def damage_in(copy: Path) -> str:
     """What SQLite finds wrong with a copy of the database, or "" for a sound one."""
     try:
@@ -666,6 +674,18 @@ class Store:
                 "INSERT INTO mental_model_history(model_id, being_id, subject, summary, caveat, confidence, saved_at, episode_id) "
                 "VALUES (OLD.id, OLD.being_id, OLD.subject, OLD.summary, OLD.caveat, OLD.confidence, OLD.updated_at, OLD.episode_id); END"
             )
+            changed = self.conn.execute("SELECT sql FROM sqlite_master WHERE name = 'notes_au'").fetchone()
+            if not changed or "WHERE" not in changed["sql"]:
+                # That of earlier builds kept a copy of the whole diary for every line that was added to it.
+                self.conn.execute("DROP TRIGGER IF EXISTS notes_au")
+                self.conn.execute(
+                    "CREATE TRIGGER notes_au AFTER UPDATE OF content ON notes BEGIN "
+                    "INSERT INTO note_versions(note_id, being_id, title, content, saved_at, episode_id) "
+                    "SELECT OLD.id, OLD.being_id, OLD.title, OLD.content, OLD.updated_at, OLD.episode_id "
+                    "WHERE substr(NEW.content, 1, length(OLD.content)) != OLD.content; "
+                    "INSERT INTO notes_fts(notes_fts, rowid, title, content) VALUES ('delete', OLD.id, OLD.title, OLD.content); "
+                    "INSERT INTO notes_fts(rowid, title, content) VALUES (NEW.id, NEW.title, NEW.content); END"
+                )
             mem_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(memories)").fetchall()}
             if "superseded_by" not in mem_cols:
                 self.conn.execute("ALTER TABLE memories ADD COLUMN superseded_by INTEGER")
@@ -681,6 +701,24 @@ class Store:
                     "INSERT INTO messages_fts(rowid, content) VALUES (NEW.id, NEW.content); END"
                 )
                 self.kv_set("letters_to_index", self.conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0])
+
+    def note_telegram_letters(self, direction: str, news: dict[str, dict[str, Any]]) -> None:
+        """Note whose letters these Telegram messages are, and what the home itself has sent, which has no sender.
+
+        Earlier builds look for the newest 256 in the settings.
+        """
+        with self.tx() as c:
+            recent = self.kv_get(f"telegram_{direction}_context", {})
+            for how, letters in (("IGNORE", recent), ("REPLACE", news)):
+                c.executemany(f"INSERT OR {how} INTO telegram_letters(direction, key, sender, text) VALUES (?, ?, ?, ?)", [
+                    (direction, key, letter["sender"], letter["text"]) for key, letter in letters.items() if isinstance(letter, dict) and letter.get("sender")])
+            for key, letter in news.items():
+                recent[key] = dict(letter, text=letter["text"][:1600] + "…" * (direction == "sent" and len(letter["text"]) > 1600))
+            self.kv_set(f"telegram_{direction}_context", dict(list(recent.items())[-256:]))
+
+    def telegram_letter(self, direction: str, key: str) -> Any:
+        return self.query_one("SELECT sender, text FROM telegram_letters WHERE direction = ? AND key = ?", (direction, key)) or self.kv_get(
+            f"telegram_{direction}_context", {}).get(key)
 
     def close(self) -> None:
         with self._lock:
@@ -791,7 +829,7 @@ class Store:
             for path in (part, f"{part}-journal"):
                 Path(path).unlink(missing_ok=True)
             raise
-        for old in sorted(backups_dir.glob(f"anima-????????-??????{kind}.db"))[:-keep]:
+        for old in sorted(backups_dir.glob(f"anima-????????-??????{kind}.db"), key=age_of_copy)[:-keep]:
             try:
                 old.unlink()
             except OSError:

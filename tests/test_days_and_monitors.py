@@ -135,6 +135,58 @@ def test_an_overlap_that_was_solved_and_comes_back_is_told_again(home, meanwhile
     assert told == [24, 15]
 
 
+@pytest.mark.parametrize("meetings, told", [((14, 15), "Tue 08"), ((8, 9), "Mon 22"), ((-13, -12), "Tue 01")], ids=["tomorrow", "seen before", "this morning"])
+def test_an_overlap_waits_for_the_end_of_the_quiet_hours_unless_it_is_near(home, meetings, told):
+    """It comes into sight 36 hours ahead, or somebody enters it at one in the night."""
+    home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 0})
+    first, second = (NOON.replace(day=18, hour=0) + timedelta(hours=hour) for hour in meetings)
+    heard = []
+    for hours in range(20, 40):
+        now = NOON.replace(day=16, hour=0) + timedelta(hours=hours)
+        calendar(home, *([event("Dentist", first, 90), event("Call", second)] if meetings[0] > 0 or hours >= 25 else []))
+        heard += [now for look in home.monitors.tick_due(now_utc=now) for s in look["signals"] if s["created"]]
+        an_hour_later(home)
+    assert [f"{at:%a %H}" for at in heard] == [told]
+
+
+def test_an_overlap_that_repeats_every_day_wakes_her_once(home):
+    """She hears of the later ones when she wakes anyway. On the fourth day the call becomes longer, and that is news."""
+    home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 0})
+    told = []
+    for hours in range(24 * 6):
+        block = event("Focus time", NOON - timedelta(days=9), 180, RRULE="FREQ=DAILY")
+        call = event("Daily call", NOON - timedelta(days=9, hours=-1), 15 if hours < 72 else 30, RRULE="FREQ=DAILY", SEQUENCE=hours // 72)
+        calendar(home, block, call)
+        home.monitors.tick_due(now_utc=NOON + timedelta(hours=hours))
+        told += [(hours, s["severity"]) for s in signals(home, "calendar_conflict") if not s["consumed_at"]]
+        an_hour_later(home)
+    assert told == [(0, "urgent"), (0, "urgent"), (20, "normal"), (44, "normal"), (68, "normal"),  # at eight in the morning, for the day after
+                    (72, "urgent"), (72, "urgent"), (92, "normal"), (116, "normal"), (140, "normal")]
+
+
+@pytest.mark.parametrize("other", ["the same", "in another zone", "free in one of them"])
+def test_a_meeting_in_two_calendars_counts_once(home, other):
+    """A program has copied it. The copy has an ID of its own."""
+    calendar(home, event("a", NOON, SUMMARY="Standup", **({"TRANSP": "TRANSPARENT"} if "free" in other else {})))
+    copy = event("b", datetime(2026, 3, 17, 13), zone="Europe/Berlin", SUMMARY="Standup") if "zone" in other else event("b", NOON, SUMMARY="Standup")
+    second = home.config.home / "b.ics"
+    second.write_text("\n".join(["BEGIN:VCALENDAR", copy, event("c", NOON + timedelta(minutes=30), SUMMARY="Dentist"), "END:VCALENDAR"]))
+    home.config.calendar_ics_paths.append(str(second))
+    home.monitors.add_monitor(kind="calendar", name="Calendar")
+    home.monitors.tick_due(now_utc=NOON - timedelta(minutes=20))
+    assert sorted(s["title"] for s in signals(home)) == ["Calendar conflict (30m overlap)", "Meeting preparation", "Meeting preparation"]
+    calendar(home, event("a", NOON, SUMMARY="Two talks"), event("b", NOON, SUMMARY="Two talks"))  # in one calendar they are two
+    assert len(home.connectors.format_calendar_summary(now_utc=NOON - timedelta(hours=1))["conflicts"]) == 1
+
+
+def test_the_last_day_of_a_holiday_is_shown(home):
+    days = lambda uid, first, end: f"BEGIN:VEVENT\nUID:{uid}\nSUMMARY:{uid}\nDTSTART;VALUE=DATE:{first}\nDTEND;VALUE=DATE:{end}\nEND:VEVENT"  # noqa: E731
+    calendar(home, days("Holiday", "20260316", "20260321"), days("Birthday", "20260317", "20260318"))
+    home.config.user_timezone = "America/New_York"
+    shown = home.connectors.format_calendar_summary(now_utc=NOON, hours_ahead=12)["untrusted_text"]
+    assert "- 2026-03-16..2026-03-20 (all day): Holiday" in shown and "- 2026-03-17 (all day): Birthday" in shown
+
+
 @pytest.mark.parametrize("cancelled, told_at", [(range(16, 21), [24, 15]), ([23], [24])])  # after an hour she does not need it again
 def test_a_meeting_that_is_cancelled_and_takes_place_after_all_is_told_again(home, cancelled, told_at):
     home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 1440, "urgent_prep_minutes": 1440})
@@ -339,6 +391,28 @@ def test_a_monitor_that_sees_nothing_says_so_in_every_list(home, capsys):
         assert "Calendar file #1 unavailable." in said
 
 
+def test_a_site_that_is_down_is_down_in_every_list(home, capsys):
+    monitor = home.monitors.add_monitor(kind="http", name="Shop", config={"url": "http://127.0.0.1:9/", "allow_private": True})
+    with home.store.tx() as c:
+        c.execute("UPDATE monitors SET last_state=? WHERE id=?", (json.dumps({"down": True, "error": "HTTP Error 503"}), monitor["id"]))
+    from anima import cli
+    with patch.object(cli, "_world", return_value=home), patch.object(home, "close"):
+        cli.main(["monitor", "list"])
+    for said in (tools_of(home)("monitor", action="list"), home.handle_creator_input("/monitors")["reply"], capsys.readouterr().out):
+        assert "down: " in said and "HTTP Error 503" in said
+
+
+def test_after_a_clock_that_ran_fast_an_outage_is_told_and_the_cat_wakes_up(home):
+    home.animals.adopt("primary", species="cat", name="Barsik")
+    ahead = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat(timespec="seconds")
+    outage = dict(being_id="primary", category="metric_alert", severity="urgent", title="Shop down", summary="503", dedup_key="http_down:Shop:x")
+    assert home.monitors.record_signal(**outage)["created"] and not home.monitors.record_signal(**outage)["created"]
+    with home.store.tx() as c:
+        c.execute("UPDATE life_signals SET created_at=?, consumed_at=?, episode_id=1", (ahead, ahead))
+        c.execute("UPDATE animals SET last_tick_at=?, next_tick_at=?", (ahead, ahead))
+    assert home.monitors.record_signal(**outage)["created"] and home.animals.tick_due() and not home.animals.tick_due()
+
+
 @pytest.fixture
 def site():
     class Page(http.server.BaseHTTPRequestHandler):
@@ -513,6 +587,39 @@ def test_a_subscribed_calendar_tells_whether_the_home_has_a_connection(home, mon
     assert not home.monitors.connection()[1]
     home.config.calendar_ics_urls = ["webcal://calendar.example/a.ics"]
     assert home.monitors.connection()[1]
+
+
+def test_a_line_that_is_folded_inside_a_letter_is_read(home):
+    """RFC 5545 lets a program fold after 75 bytes, wherever that is."""
+    path, title = calendar(home, event("1", NOON, SUMMARY="Зустріч відділу продажів")), "Зустріч відділу продажів".encode()
+    raw = path.read_bytes().replace(b"\n", b"\r\n")
+    for at in range(1, len(title)):
+        path.write_bytes(raw.replace(title, title[:at] + b"\r\n " + title[at:]))
+        assert [e["title"] for e in home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(hours=1), hours_ahead=3)] == ["Зустріч відділу продажів"], at
+
+
+def test_a_calendar_that_is_too_large_says_so(home, monkeypatch):
+    path = calendar(home, event("Interview", NOON))
+    assert home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(hours=1), hours_ahead=3)
+    path.write_bytes(path.read_bytes().replace(b"END:VCALENDAR", b"X-FILL:" + b"x" * 11_000_000 + b"\nEND:VCALENDAR"))
+    assert home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(hours=1), hours_ahead=3)  # the link of Google holds all the years
+    monkeypatch.setattr(connectors, "MAX_CALENDAR_BYTES", 10_000)
+    warnings = []
+    home.connectors.fetch_calendar_events(now_utc=NOON, warnings=warnings)
+    assert "more than 20 MB" in " ".join(warnings)
+
+
+@pytest.mark.parametrize("fill, seen, said", [(4000, True, ""), (20_000, False, "more than 20 MB")])
+def test_so_does_a_calendar_link(home, site, network, monkeypatch, fill, seen, said):
+    monkeypatch.setattr(connectors, "MAX_CALENDAR_BYTES", 10_000)
+    title = "\N{CYRILLIC CAPITAL LETTER KA}\N{CYRILLIC SMALL LETTER A}\N{CYRILLIC SMALL LETTER VE}\N{CYRILLIC SMALL LETTER A}".encode()
+    site.body = b"\n".join([b"BEGIN:VCALENDAR", event("Coffee", NOON).encode().replace(b"SUMMARY:Coffee", b"SUMMARY:" + title[:3] + b"\r\n " + title[3:]),
+                            b"X-FILL:" + b"x" * fill, b"END:VCALENDAR"])  # a line is folded inside a letter
+    network.add("calendar.example")
+    home.config.calendar_ics_urls = [f"http://calendar.example:{site.port}/a.ics"]
+    warnings = []
+    events = home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(hours=1), hours_ahead=3, warnings=warnings)
+    assert [e["title"].encode() for e in events] == [title] * seen and said in " ".join(warnings) and bool(warnings) != seen
 
 
 def test_a_command_that_prints_text_is_no_calendar(home):

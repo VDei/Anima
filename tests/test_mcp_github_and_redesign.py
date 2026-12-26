@@ -687,6 +687,16 @@ def test_github_lists_say_when_there_is_more_and_skip_pull_requests(world: World
     assert "Issue #1:" in out and "page 2 could not be read" in out
 
 
+def test_a_token_without_notifications_is_told_which_one_has_them(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    world.config.mutate(lambda c: setattr(c, "github_token", "github_pat_mine"))
+    said = []
+    for action, code in (("github_notifications", 403), ("github_notifications", 401), ("github_prs", 403)):
+        refusal = urllib.error.HTTPError("https://api.github.com/", code, "Refused", {}, io.BytesIO(b'{"message": "Resource not accessible"}'))
+        _github(monkeypatch, {"notifications": [refusal], "repos/a/b/pulls": [refusal]})
+        said.append(execute_tool(_context(world), "connectors", {"action": action, "repo": "a/b"}))
+    assert ["classic token" in text for text in said] == [True, False, False] and "HTTP 403" in said[0]
+
+
 def test_long_github_titles_keep_the_frame_and_the_token_stays_hidden(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     world.config.mutate(lambda c: setattr(c, "github_token", "my-own-github-token"))
     assert Config.load(world.config.home).get_github_token() == "my-own-github-token"
@@ -1292,7 +1302,7 @@ def ask(world: World) -> Any:
     server.server_close()
 
 
-def test_the_page_gets_what_the_journal_shows_and_no_more(world: World) -> None:
+def test_the_page_gets_what_the_journal_shows_and_no_more(world: World, ask: Any) -> None:
     turns = [{"role": "user", "text": "A prompt"},
              {"role": "assistant", "text": "First I look", "thinking": "Hm", "model": "m",
               "tool_calls": [{"id": "1", "name": "room_file", "arguments": {"path": "a" * 900}, "signature": "SIGNATURE"}]},
@@ -1300,10 +1310,12 @@ def test_the_page_gets_what_the_journal_shows_and_no_more(world: World) -> None:
     with world.store.tx() as c:
         c.execute("INSERT INTO episodes(being_id, trigger, started_at, model, system_prompt, messages) VALUES ('primary', 'manual', ?, 'm', '', ?)",
                   (utc_now(), json.dumps(turns)))
-    assert world.being_overview("primary")["episodes"][0]["messages"] == [
+    waking = ask("/api/beings/primary")[1]["episodes"][0]
+    assert "messages" not in waking and ask(f"/api/beings/primary/wakings/{waking['id']}")[1]["steps"] == [
         {"role": "assistant", "text": "First I look", "thinking": "Hm", "tool_calls": [{"name": "room_file", "arguments": {"path": "a" * 900}}]},
         {"role": "tool", "tool_name": "room_file", "content": "ї" * 500},
     ]
+    assert ask(f"/api/beings/nora/wakings/{waking['id']}")[1]["steps"] == ask("/api/beings/primary/wakings/x")[1]["steps"] == []
     world.mcp.add_server(name="notes", command="x")
     world.mcp._run_requests = lambda *a, **k: ([{"tools": [{"name": "read", "description": "DESCRIPTION", "inputSchema": {}}]}], [])  # type: ignore[method-assign]
     world.mcp.sync_tools("notes")

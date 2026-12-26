@@ -192,10 +192,11 @@ class Question:
         self._before = {word[:40]: before for before, word in _APOSTROPHE_RE.findall(_plain(text))}
         self.words: list[str] = []
         self._word_of: dict[str, str] = {}
-        for word in sorted([w for w in words if w not in FILLERS][:40] or words[:40], key=len, reverse=True):
-            if len(self.words) < 12 and not self.word_for(word):
+        for word in sorted([w for w in words if w not in FILLERS][:100] or words[:40], key=len, reverse=True):
+            if len(self.words) < 60 and not self.word_for(word):
                 self.words.append(word)
                 self._word_of.update(dict.fromkeys(word_stems(word), word))
+        self._initials = {word[0] for word in self.words}
 
     def word_for(self, token: str) -> str | None:
         """The word of the question of which this is a form, or which it begins with."""
@@ -220,6 +221,12 @@ class Question:
         starts.update([start[:n] + "ё" + start[n + 1:] for start in starts for n, letter in enumerate(start) if letter == "е"])
         return {start for start in starts if not any(start != other and start.startswith(other) for other in starts)}
 
+    def count(self, text: str) -> None:
+        """Take note of the words of the question that a text has."""
+        text = _plain(text)
+        here = {self.word_for(_MARKS_RE.sub("", token)) for token in _TOKEN_RE.findall(text) if token[0] in self._initials}
+        self.texts.update(word for word in self.words if word in here or word[0] >= _UNCUT and word in text)
+
     def weigh(self, word: str) -> float:
         """How much a word counts. One that stands in hundreds of texts, like the name of her creator, says little about each of them."""
         return (self.texts[word] or 25) ** -0.5  # one that stands nowhere may mean the same as another that does
@@ -227,9 +234,8 @@ class Question:
     def answer(self, text: str) -> tuple[float, int]:
         """How much of the question a text covers, from 0 to 1, and the place where most of its words stand together."""
         text = _plain(text)
-        initials = {word[0] for word in self.words}
         found = [(m.start(), word, 1.0 if token == word else 0.9) for m in _TOKEN_RE.finditer(text)
-                 if m.group()[0] in initials and (word := self.word_for(token := _MARKS_RE.sub("", m.group())))]
+                 if m.group()[0] in self._initials and (word := self.word_for(token := _MARKS_RE.sub("", m.group())))]
         for word in self.words:
             if word[0] >= _UNCUT:  # anywhere, also between other letters
                 found.extend((m.start(), word, 1.0 if m[1] else 0.9) for m in re.finditer(rf"(?<![^\W_])({word})(?![^\W_])|{word}", text))
@@ -479,7 +485,8 @@ class MemoryEngine:
             uncut = [word for word in question.words if word[0] >= _UNCUT]
             if len(uncut) > 1:  # the index does not know these words, so look through the texts themselves
                 search(" AND ".join(f"instr({text}, ?)" for _ in uncut), *uncut)
-            for word in uncut:
+            for word in uncut:  # it does so in Hebrew, Arabic or Korean, where the letters of a short word also stand in many others
+                search(f"{index}_fts MATCH ?", f'"{word}"', order="rank, ")
                 question.texts[word] += search(f"instr({text}, ?)", word)
         except sqlite3.Error as exc:  # a damaged index must not end a waking
             log.warning("Could not search the index of %s: %s", index, exc)
@@ -511,6 +518,20 @@ class MemoryEngine:
         ):
             # bm25 returns negative values (more negative = better)
             fts_hits[int(row["id"])] = 1.0 / (1.0 + max(0.0, 10.0 + float(row["rank"] or 0)))
+        notes = {n["id"]: n for n in self._candidates(
+            "notes", question, "n.id, n.title, n.content, n.updated_at",
+            "FROM notes_fts CROSS JOIN notes n ON n.id = notes_fts.rowid WHERE n.being_id = ?", (being_id,),
+            text="n.title || ' ' || n.content", most=40,
+        )}
+        positions = self.store.query(
+            "SELECT id, topic, stance, reasoning, confidence, counterargument, updated_at FROM positions WHERE being_id = ?", (being_id,))
+        models = self.store.query(
+            "SELECT id, subject, summary, caveat, confidence, evidence_count, updated_at FROM mental_models WHERE being_id = ?", (being_id,))
+        for row in positions:
+            question.count(f"{row['topic']} {row['stance']} {row['reasoning']} {row['counterargument']}")
+        for row in models:
+            question.count(f"{row['subject']} {row['summary']} {row['caveat']}")
+        # Nothing can be weighed before it is known everywhere how rare each word is.
         q_vec = _tokenize_hybrid(" ".join(question.words), question.weigh)
 
         q_dense = self.embeddings.embed(q) if (self.embeddings and self.embeddings.enabled) else None
@@ -616,20 +637,15 @@ class MemoryEngine:
                 mem_result_by_id[lid] = corr_entry
 
         # Also check notes + 1-hop [[wikilink]] graph expansion
-        with_words = {n["id"]: n for n in self._candidates(
-            "notes", question, "n.id, n.title, n.content, n.updated_at",
-            "FROM notes_fts CROSS JOIN notes n ON n.id = notes_fts.rowid WHERE n.being_id = ?", (being_id,),
-            text="n.title || ' ' || n.content", most=40,
-        )}
         latest = self.store.query(
             "SELECT id, title, content, updated_at FROM notes WHERE being_id = ? ORDER BY updated_at DESC LIMIT 80",
             (being_id,),
         )
         note_result_ids: set[int] = set()
         strong_note_hits: list[tuple[dict[str, Any], float]] = []
-        for nrow in {**with_words, **{n["id"]: n for n in latest}}.values():
+        for nrow in {**notes, **{n["id"]: n for n in latest}}.values():
             sim = _cosine(q_vec, _tokenize_hybrid(f"{nrow['title']} {nrow['content'][:2000]}"))
-            by_words, at = self._by_words(question, nrow["title"], nrow["content"]) if nrow["id"] in with_words else (0.0, 0)
+            by_words, at = self._by_words(question, nrow["title"], nrow["content"]) if nrow["id"] in notes else (0.0, 0)
             nscore = max(sim * 0.85, by_words)
             if nscore > 0.07:
                 results.append({
@@ -665,10 +681,7 @@ class MemoryEngine:
                 note_result_ids.add(int(linked["id"]))
 
         # Also check positions
-        for prow in self.store.query(
-            "SELECT id, topic, stance, reasoning, confidence, counterargument, updated_at FROM positions WHERE being_id = ?",
-            (being_id,),
-        ):
+        for prow in positions:
             body = f"{prow['stance']} — {prow['reasoning']}"
             if prow["counterargument"]:
                 body += f" | Strongest counterargument: {prow['counterargument']}"
@@ -685,10 +698,7 @@ class MemoryEngine:
                 })
 
         # Also check Living Mental Models (full untruncated summary + caveat)
-        for mrow in self.store.query(
-            "SELECT id, subject, summary, caveat, confidence, evidence_count, updated_at FROM mental_models WHERE being_id = ?",
-            (being_id,),
-        ):
+        for mrow in models:
             caveat_txt = (mrow.get("caveat") or "").strip()
             sim = _cosine(q_vec, _tokenize_hybrid(f"{mrow['subject']} {mrow['summary']} {caveat_txt}"))
             mscore = max(sim * 0.92, self._by_words(question, mrow["subject"], f"{mrow['summary']} {caveat_txt}")[0])
@@ -727,7 +737,8 @@ class MemoryEngine:
     def _by_words(question: Question, title: str, text: str) -> tuple[float, int]:
         """A score for a text of any length that has the words of a question, a better one if its title has them. And where they stand."""
         whole, at = question.answer(f"{title} {text}")
-        return WORDS_WEIGHT * whole + 0.2 * question.answer(title)[0], max(0, at - len(title) - 1)
+        bonus = 0.12 * min(1.0, 1000 / max(1, len(text)))  # that of a memory of importance 3. A long diary has words for every question
+        return whole and WORDS_WEIGHT * whole + 0.2 * question.answer(title)[0] + bonus, max(0, at - len(title) - 1)
 
     def letters(self, being_id: str, query: str, *, limit: int = 3) -> list[dict[str, Any]]:
         """The letters that answer a question best, among all that she has written or read, whoever the other one is."""

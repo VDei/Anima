@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import threading
 import time
 import tracemalloc
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
@@ -176,6 +178,21 @@ def test_broken_copies_of_earlier_builds_push_out_no_good_one(home, day):
         (folder / f"anima-2099120{n}-000000.db-journal").write_bytes(b"x")
     home.store.backup(folder, keep=4)
     assert set(good) < set(copies(folder)) and list(copies(folder).values()) == [True] * 4
+
+
+def test_copies_from_a_clock_that_ran_fast_do_not_push_out_new_ones(home, day, capsys):
+    """The date was a month ahead for some days. One of the copies is the owner's own."""
+    folder = home.config.backups_dir
+    for n in range(30, 33):
+        day(n)
+        home.store.backup(folder, keep=3)
+    (folder / "anima-before-update.db").write_bytes(next(folder.iterdir()).read_bytes())
+    for n in range(2):
+        day(n)
+        new = home.store.backup(folder, keep=3)
+        assert new.exists()
+    named = [copy.name for copy in cli._copies(home.config)]
+    assert named[0] == new.name and len(named) == 3 and (folder / "anima-before-update.db").exists()
 
 
 def test_the_rest_of_a_stopped_backup_goes_but_one_in_progress_stays(home):
@@ -368,6 +385,43 @@ def test_gemini_gets_the_signature_of_each_call_back(home, service):
     assert letters(home) == ["At nine."] and seen == [[], [["thought1"]], [["thought1"], ["thought2"]]]
 
 
+def test_the_answers_to_calls_carry_the_ids_that_google_gave_them(home, service):
+    """Without them the newer models mostly answer with nothing."""
+    asked = []
+
+    def answers(path, body):
+        asked.append([(kind, part[kind]["id"]) for turn in json.loads(body)["contents"] for part in turn["parts"] for kind in part if kind.startswith("function")])
+        step = STEPS[len(asked) - 1]
+        return 200, {"candidates": [{"content": {"parts": [{"functionCall": {"id": f"fc-{len(asked)}", "name": step.name, "args": step.arguments}, "thoughtSignature": "x"}]}}]}
+
+    connect(home, service(answers), "gemini:gemini-3.8-flash")
+    home.handle_creator_input("When does the train leave?", wake_async=False)
+    assert letters(home) == ["At nine."] and asked[2] == [("functionCall", "fc-1"), ("functionResponse", "fc-1"), ("functionCall", "fc-2"), ("functionResponse", "fc-2")]
+
+
+@pytest.mark.parametrize("said, status, tries", [
+    ({"error": {"code": 502, "message": "Provider returned error: overloaded"}}, 502, 3), ({"error": "The model has crashed"}, None, 3),
+    ({"choices": [{"message": {"content": "Let me write that down and th"}, "finish_reason": "error", "error": {"code": 502, "message": "overloaded"}}]}, 502, 3),
+    ({"choices": [{"message": {"content": "Let me"}, "finish_reason": "error"}]}, None, 3), ({"error": {"code": 403, "message": "Your input was flagged"}}, 403, 1),
+])
+def test_an_error_that_comes_with_status_200_is_one(tmp_path, service, monkeypatch, said, status, tries):
+    """OpenRouter has sent its head already when the service behind it breaks down."""
+    asked = []
+    monkeypatch.setattr(router_module.time, "sleep", lambda seconds: None)
+    router = ModelRouter(Config(home=tmp_path, providers={"openrouter": {"base_url": service(lambda path, body: asked.append(path) or (200, said)), "api_key": "x"}}))
+    with pytest.raises(ProviderError) as caught:
+        router.complete("openrouter:x/y", system="", messages=[{"role": "user", "text": "Hello"}])
+    assert caught.value.status == status and len(asked) == tries and "Empty choices" not in str(caught.value)
+
+
+def test_a_model_for_the_memory_is_not_asked_to_talk(tmp_path, service):
+    """Ollama names the newest one first, and `auto` takes the first."""
+    rows = [{"name": "nomic-embed-text:latest", "details": {"family": "nomic-bert"}}, {"name": "bge-m3:latest", "details": {"family": "bert"}},
+            {"name": "embeddinggemma:300m", "details": {"family": "gemma3"}}, {"name": "gemma4:latest", "details": {"family": "gemma4"}}, {"name": "old:latest"}]
+    router = ModelRouter(Config(home=tmp_path, providers={"ollama": {"base_url": service(lambda path, body: (200, {"models": rows}))}}))
+    assert router._resolve_auto_model("ollama", kind="ollama", base_url=router.config.provider_settings("ollama")["base_url"], api_key="", local=True) == "gemma4:latest"
+
+
 def test_a_background_task_gives_the_signatures_back_too(home, service):
     seen = []
     connect(home, service(gemini(seen, [STEPS[0], None])), "gemini:gemini-3-flash-preview")
@@ -428,6 +482,7 @@ def test_the_present_models_of_openai_are_asked_where_they_take_tools(home, serv
     with patch.object(router_module, "needs_responses", lambda url, model: needs_responses("https://api.openai.com/v1", model)):
         home.handle_creator_input("When does the train leave?", wake_async=False)
     assert letters(home) == ["At nine."] and len(asked) == 3
+    assert all(tool["strict"] is False for tool in asked[0]["tools"])  # or it would have to fill in every argument
     assert asked[0]["max_output_tokens"] == 4096 and asked[0]["store"] is False and asked[0].get("reasoning") == ({"effort": effort} if effort else None)
     calls = [(item["type"], item["call_id"]) for item in asked[2]["input"] if item["type"].startswith("function_call")]
     assert calls == [("function_call", "call_1"), ("function_call_output", "call_1"), ("function_call", "call_2"), ("function_call_output", "call_2")]
@@ -624,6 +679,7 @@ def test_a_short_limit_costs_the_letter_nothing_and_a_long_one_is_not_waited_for
 
 @pytest.mark.parametrize("backup, lasts, pauses, answered", [
     ("away", 15, [20.0], True), ("away", 90, [20.0], False), ("limited", 15, [20.0], True), ("objects", 15, [], False),
+    ("gone", 15, [20.0], True), ("closed", 15, [20.0], True),
 ])
 def test_a_backup_that_is_away_does_not_make_a_short_limit_longer(tmp_path, clock, backup, lasts, pauses, answered):
     router, asked = ModelRouter(Config(home=tmp_path)), []
@@ -632,9 +688,10 @@ def test_a_backup_that_is_away_does_not_make_a_short_limit_longer(tmp_path, cloc
         asked.append(spec)
         if clock.now >= 1000 + lasts and spec == "a:main":
             return Reply(text="I see it")
-        if spec == "b:backup" and backup != "limited":
-            raise ProviderError("away", unreachable=True) if backup == "away" else NO_PICTURES
-        raise LIMIT
+        if spec == "a:main" or backup == "limited":
+            raise LIMIT
+        raise {"away": ProviderError("away", unreachable=True), "gone": ProviderError("HTTP 404: no such model", status=404),
+               "closed": ProviderError("HTTP 403: not with this key", status=403), "objects": NO_PICTURES}[backup]
 
     router.complete = complete
     failures = []
@@ -894,6 +951,11 @@ def shell(tmp_path, monkeypatch):
     ("rm -rf backups", "."), ("rm -f *", "backups"), ('rm -rf "$ANIMA_HOME"', "rooms/primary"),
     ('for f in "$ANIMA_HOME"/backups/*; do rm "$f"; done', "rooms/primary"), ('ls "$ANIMA_HOME"/backups/* | tr "\\n" "\\0" | xargs -0 rm', "rooms/primary"),
     ('find "$ANIMA_HOME/backups" -type f -delete', "rooms/primary"), ('echo >"$ANIMA_HOME/anima.db"', "rooms/primary"),
+    ("rm -rf ../../backups", "rooms/primary"), ("rm -f ../../backups/*", "rooms/primary"), ("cd ../.. && rm -rf backups", "rooms/primary"),
+    ("cd ../../backups && rm -f *.db", "rooms/primary"), ("cd ../..; cd rooms; rm -rf ../backups", "rooms/primary"), ("cd ../.. && rm -rf ./backups", "rooms/primary"),
+    ('rm -rf "$ANIMA_HOME/rooms/primary/../../backups"', "rooms/primary"), ("echo > ../../anima.db", "rooms/primary"), ("rm -rf ../..", "rooms/primary"),
+    ("(cd .. && rm -rf ../backups)", "rooms/primary"), ("rm -rf ./backups", "."), ('for d in "$ANIMA_HOME"; do rm -rf $d/backups; done', "rooms/primary"),
+    ("cd ..; cd ..; rm -rf backups", "rooms/primary"), ("echo >../../backups/anima-20261224.db", "rooms/primary"),
 ])
 def test_no_accident_costs_her_memories(shell, command, folder):
     said = shell(command, folder)
@@ -905,10 +967,23 @@ def test_no_accident_costs_her_memories(shell, command, folder):
     ('ls "$ANIMA_HOME/backups" > backups.txt', "rooms/primary"), ("ls backups > /dev/null", "."), ('cat "$ANIMA_HOME/anima.db" > copy.txt', "rooms/primary"),
     ('cp "$ANIMA_HOME/anima.db" copy; cat copy; rm copy', "rooms/primary"), ('ls "$ANIMA_HOME/backups"; touch old && rm old', "rooms/primary"),
     ("rm -rf backups", "rooms/primary"), ('rm "$ANIMA_HOME/rooms/primary/backups/mine.db"', "."), ('rm "$ANIMA_HOME"/*.log', "rooms/primary"),
+    ("rm -rf ./backups", "rooms/primary"), ("rm -rf ../primary/backups", "rooms/primary"), ("rm -rf ../../old", "rooms/primary"), ("cp ../../backups/*.db . && rm *.db", "rooms/primary"),
+    ("cd ../.. && rm rooms/primary/backups/mine.db", "rooms/primary"), ("find . -name '*.tmp' -delete", "rooms/primary"), ("du -sh ../../* > ./sizes", "rooms/primary"),
 ])
 def test_what_costs_no_memories_is_not_refused(shell, command, folder):
     said = shell(command, folder)
     assert said.ok and not said.lost
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="sh")
+def test_an_edit_that_prints_without_end_does_not_fill_the_memory(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "_TRIAL", "import sys\nfor _ in range(60): sys.stderr.write('x' * 1_000_000)\nprint('It fails here', file=sys.stderr)\nsys.exit(3)")
+    tracemalloc.start()
+    try:
+        reached, said = server._what_keeps_it_from_running(tmp_path, dict(os.environ), tmp_path / "anima.db")
+        assert reached == 3 and said.endswith("xxxIt fails here") and len(said) == 2000 and tracemalloc.get_traced_memory()[1] < 5_000_000
+    finally:
+        tracemalloc.stop()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="sh")
@@ -1135,6 +1210,34 @@ def test_an_empty_answer_now_and_then_does_not_end_a_background_task(home, empty
     assert all("user user" not in " ".join(roles) for roles in asked)  # some servers refuse that
 
 
+def test_a_report_that_was_cut_off_says_so(home):
+    home.router.complete = lambda spec, **kwargs: Reply(text="The train leaves at nine, but only on", stop_reason="length")
+    task = home.subagents.start(being_id="primary", goal="When does the train leave?", run_async=False)
+    assert task["status"] == "done" and "breaks off here" in task["result_summary"]
+
+
+# ---- the voice and the sign-in
+
+def test_the_characters_that_are_spoken_are_all_counted(home):
+    """The page and Telegram can ask at the same moment, and the count keeps the owner within what is free."""
+    threads = [threading.Thread(target=lambda: [home.tts._record_usage("KEY", 1) for _ in range(150)]) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert home.tts.monthly_usage() == {"KEY": 450}
+
+
+def test_a_connection_that_the_browser_opens_ahead_of_time_does_not_block_the_sign_in(tmp_path):
+    attempt = ChatGPTAuth(tmp_path, token_url="http://127.0.0.1:9/token").begin_oauth(open_browser=False, timeout=10.0)
+    state = urllib.parse.parse_qs(urllib.parse.urlsplit(attempt["url"]).query)["state"][0]
+    with socket.create_connection(("127.0.0.1", urllib.parse.urlsplit(attempt["redirect_uri"]).port)):  # and nothing is said over it
+        page = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f"{attempt['redirect_uri']}?state={state}&code=x", timeout=8).read()
+    assert b"You can close this tab" in page
+    attempt["thread"].join(5)
+    assert not attempt["thread"].is_alive()
+
+
 # ---- the command line
 
 def command(home, *args):
@@ -1166,13 +1269,29 @@ def test_residents_can_be_called_by_their_name(home, capsys):
     assert command(home, "model", "openai:other", "--being", "Mica") == 0 and home.get_being()["model"] == "openai:other"
 
 
+def test_the_same_note_about_an_update_is_shown_after_each_of_them(home):
+    prompts = []
+
+    def model(*args, messages, **kwargs):
+        prompts.append(messages[0]["text"])
+        return Reply(tool_calls=[ToolCall("1", "sleep", {"summary": "Read it"})]), "openai:main"
+
+    with patch.object(ModelRouter, "complete_with_failover", side_effect=model):
+        for wakings in (2, 1):
+            assert command(home, "release-note", "Anima was updated while you slept.") == 0
+            for _ in range(wakings):
+                assert command(home, "wake", "--being", "mica") == 0
+    assert ["was updated while you slept" in prompt for prompt in prompts] == [True, False, True]
+
+
 def test_the_journal_shows_as_many_wakings_as_asked_for(home, capsys):
     with home.store.tx() as c:
         c.executemany("INSERT INTO episodes(being_id, trigger, status, started_at, model, system_prompt, summary) "
                       "VALUES ('primary', 'schedule', 'done', '2026-01-01T10:00:00+00:00', 'm', '', ?)", [(f"Waking {n}",) for n in range(40)])
+    home.config.mutate(lambda c: setattr(c, "user_timezone", "Asia/Tokyo"))
     assert command(home, "journal", "--limit", "35") == 0
     said = capsys.readouterr().out
-    assert said.count("Summary: Waking") == 35 and "Waking 39" in said and "Waking 4\n" not in said
+    assert said.count("Summary: Waking") == 35 and "Waking 39" in said and "Waking 4\n" not in said and "done (2026-01-01 19:00 JST, 0 steps, m)" in said
 
 
 def test_nobody_loses_her_primary_model_by_switching_it_off(home):

@@ -455,7 +455,8 @@ def _pdf_lists(lists: list[bytes], codec: str) -> tuple[dict[int, str], set[str]
     single signs that an old encoding lacks, like the euro, get the codes from `!` on in a file from a Mac, and are shown by themselves.
     """
     signs: dict[int, str] = {}
-    strange: set[str] = set()
+    # The list of a font with nothing but the sign of the hryvnia is empty, and nobody can tell what `!` shows there.
+    strange: set[str] = {"!"} if any(b"beginbf" not in one for one in lists) else set()
     for part in b"".join(lists).translate(None, b" \t\r\n").split(b"beginbf")[1:]:
         for entry in _PDF_LISTED_RE[part.startswith(b"range")].finditer(part.partition(b"endbf")[0]):
             first, last, letter = entry.groups()

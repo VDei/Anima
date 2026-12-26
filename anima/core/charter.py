@@ -218,7 +218,7 @@ def build_system_prompt(
         lines.append(f"- Languages I use: {identity['languages']}")
     if identity.get("voice_anchors"):
         lines.append("\n## Excerpts of Your Own Past Voice")
-        for anchor in identity["voice_anchors"][-3:]:
+        for anchor in identity["voice_anchors"][-4:]:
             lines.append(f"> {anchor}")
 
     if state.get("focus_threads"):
@@ -391,6 +391,25 @@ def signal_title(signal: dict[str, Any]) -> str:
     return title.partition(":")[0] if title.startswith("Email (") else title
 
 
+def signal_entries(signals: list[dict[str, Any]], zone: tzinfo | None = None) -> list[tuple[int, str]]:
+    """As many alerts as fit into one prompt, each with its ID."""
+    entries: list[tuple[int, str]] = []
+    used = 0
+    for s in signals[:10]:
+        sev = str(s.get("severity") or "normal").upper()
+        cat = str(s.get("category") or "info")
+        per_cap = {"briefing": 1900, "subagent_done": 1900, "approval_decision": 1900, "meeting_prep": 2800}.get(cat, 600)
+        fitted = _fit_text(str(s.get("summary") or ""), per_cap, "`monitor(action='signals')` shows all of it")
+        if "<untrusted_external_content" in fitted and "</untrusted_external_content>" not in fitted:
+            fitted = fitted.rstrip() + "\n</untrusted_external_content>"
+        entry = f"- [{sev} / {cat}] **{signal_title(s)}** ({_wake_time(str(s.get('created_at') or ''), zone)}):\n  {fitted}"
+        if entries and used + len(entry) > 3800:
+            break
+        entries.append((int(s.get("id") or 0), entry))
+        used += len(entry)
+    return entries
+
+
 def build_wake_message(
     *,
     being: dict[str, Any],
@@ -513,23 +532,10 @@ def build_wake_message(
 
     if life_signals:
         parts.append("\n## Pending Life Signals & Monitors")
-        sig_budget = 3800
-        sig_used = 0
-        for s in life_signals[:10]:
-            sev = str(s.get("severity") or "normal").upper()
-            cat = str(s.get("category") or "info")
-            raw_sum = str(s.get("summary") or "")
-            per_cap = {"briefing": 1900, "subagent_done": 1900, "approval_decision": 1900, "meeting_prep": 2800}.get(cat, 600)
-            fitted = _fit_text(raw_sum, per_cap, "`monitor(action='signals')` shows all of it")
-            if "<untrusted_external_content" in fitted and "</untrusted_external_content>" not in fitted:
-                fitted = fitted.rstrip() + "\n</untrusted_external_content>"
-            entry = f"- [{sev} / {cat}] **{signal_title(s)}** ({_wake_time(str(s.get('created_at') or ''), zone)}):\n  {fitted}"
-            if sig_used > 0 and sig_used + len(entry) > sig_budget:
-                break
+        for signal_id, entry in signal_entries(life_signals, zone):
             parts.append(entry)
-            sig_used += len(entry)
             if included_signal_ids is not None:
-                included_signal_ids.append(int(s['id']))
+                included_signal_ids.append(signal_id)
 
     if relevant_skills:
         parts.append("\n## Relevant Playbooks (room/skills — call `skill(action='read', slug=...)` if needed)")

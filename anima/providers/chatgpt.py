@@ -568,6 +568,8 @@ class ChatGPTAuth:
         got_callback = threading.Event()
 
         class CallbackHandler(BaseHTTPRequestHandler):
+            timeout = 2.0  # browsers open connections ahead of time, and one that says nothing would keep out the answer
+
             def log_message(self, *args: Any) -> None:
                 return
 
@@ -1090,6 +1092,7 @@ def complete_chatgpt(
                 "name": t["name"],
                 "description": t.get("description", ""),
                 "parameters": t.get("parameters") or {"type": "object", "properties": {}},
+                "strict": False,  # without this word every argument would become a required one
             }
             for t in tools
         ]

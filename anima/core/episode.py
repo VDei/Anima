@@ -11,6 +11,7 @@ import json
 import logging
 import re
 import sqlite3
+import time
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -36,6 +37,7 @@ from .charter import (
     home_guidance,
     build_wake_message,
     delivered_creator_messages,
+    signal_entries,
 )
 
 log = logging.getLogger("anima.episode")
@@ -45,7 +47,9 @@ VISUAL_OBSERVATION = "(Visual observation attached from your tool call.)"
 
 ANSWERED_TRIGGERS = ("creator", "birth", "briefing", "urgent_signal")  # wakings in which the creator expects to hear from her
 INBOX_HEADER = "(Home) New message(s) arrived while you are awake:"
+ALERTS_HEADER = "(Home) This has come up while you are awake:"
 _CUT_OFF = frozenset({"length", "max_tokens", "max_output_tokens", "incomplete", "model_context_window_exceeded"})  # why a reply ended, in the words of the services
+LETTER_COMMAND = re.compile(r"[\s`*]*/message_creator[`*]*(?::[`*]*\s*|\s+)")  # small models set it as code, or with a colon
 LETTER_OFFER = (
     "(Home) Your previous text was recorded as private inner thought. "
     "If you want to speak to your creator, call `message_creator`. "
@@ -161,6 +165,22 @@ def _format_mid_episode_inbox(
             images = ""
         lines.append(f"- From **{sender}** ({_wake_time(str(m.get('created_at') or ''), zone)}, via {m.get('channel') or 'web'}{id_bit}):\n  {m.get('content') or ''}{images}")
     return "\n".join(lines)
+
+
+def _drain_mid_episode_alerts(store: Store, monitors: Any, being_id: str, episode_id: int, zone: Any) -> str:
+    """Urgent alerts that have come up since she woke. A meeting does not wait until a long waking is over.
+
+    Reserved like those of the first prompt. A briefing or a check-in gets a waking of its own.
+    """
+    waiting = ("being_id=? AND severity='urgent' AND consumed_at IS NULL AND episode_id IS NULL AND category NOT IN ('briefing','life_checkin')")
+    with store.tx() as c:
+        if not c.execute(f"SELECT 1 FROM life_signals WHERE {waiting} LIMIT 1", (being_id,)).fetchone():
+            return ""
+        monitors.dismiss_disabled_prompts()  # the meeting may be over, or the calendar removed
+        new = {row["id"] for row in c.execute(f"SELECT id FROM life_signals WHERE {waiting}", (being_id,))}
+        entries = signal_entries([s for s in monitors.unconsumed_signals(being_id, limit=100) if s["id"] in new], zone)
+        c.executemany("UPDATE life_signals SET episode_id=? WHERE id=?", [(episode_id, signal_id) for signal_id, _ in entries])
+    return "\n".join([ALERTS_HEADER, *(entry for _, entry in entries)]) if entries else ""
 
 
 def _legacy_letters(store: Store, episode_id: int, turns: list[dict[str, Any]]) -> list[int]:
@@ -465,14 +485,16 @@ def _in_use(store: Store, model_spec: str) -> bool:
 
 
 def _who_is_away(
-    store: Store, router: ModelRouter, candidates: list[str], system: str, tools: list[dict[str, Any]], exc: Exception,
+    store: Store, router: ModelRouter, candidates: list[str], system: str, tools: list[dict[str, Any]], exc: Exception, *, first: bool = False,
 ) -> str:
     """Whether the models that work here turn down everybody or only this conversation: "all" are away, "some", or "" none."""
     if not isinstance(exc, ProviderError):
         return ""
     failures = exc.failures or [(spec, exc) for spec in candidates[:1]]
     answers = []
-    for spec, error in [entry for entry in failures if _in_use(store, entry[0])] or failures[:1]:
+    # A backup that has objected to her first request is there, even if it was never needed before.
+    known = [(spec, error) for spec, error in failures if _in_use(store, spec) or first and error and error.status in (400, 413, 422)]
+    for spec, error in known or failures[:1]:
         if error is not None and error.unreachable:
             answers.append(False)
             continue
@@ -751,7 +773,7 @@ def run_episode(
                 zone=config.get_timezone(),
                 trigger=first_trigger,
                 unread_messages=letters,
-                pending_relationships=pending_rels,
+                pending_relationships=pending_rels if memories else [],
                 recent_memories=recent_mems if memories else [],
                 associative_memories=assoc_mems if history else [],
                 last_episode=last_ep if memories else None,
@@ -760,7 +782,7 @@ def run_episode(
                 last_creator_msg=last_creator_msg,
                 release_note=release_note,
                 recent_conversation=recent_conversation if history else [],
-                relevant_skills=relevant_skills,
+                relevant_skills=relevant_skills if memories else [],
                 life_signals=signals,
                 included_signal_ids=shown,
             )
@@ -888,44 +910,61 @@ def run_episode(
         One text that it objects to must not lock her out: a letter would come back with every waking.
         Returns the reply, the model and the conversation that it has taken, or raises the last refusal.
         """
-        refusal = exc
+        refusal, patience = exc, 600.0
 
         def attempt(turns: list[dict[str, Any]]) -> tuple[Any, str, list[dict[str, Any]]] | None:
-            nonlocal refusal
+            nonlocal refusal, patience
             log.warning("Episode #%s: %s. Asking again with less.", episode_id, refusal)
-            try:
-                return *ask(turns), turns
-            except ProviderError as again:
-                if not again.refused:
-                    raise
-                refusal = again
-                return None
+            while True:
+                try:
+                    return *ask(turns), turns
+                except ProviderError as again:
+                    if not again.refused:
+                        raise
+                    refusal = again
+                if refusal.status != 429 or exc.status == 429 or patience <= 0:
+                    return None
+                # So many requests are over the limit of a minute, and that is no objection to these letters.
+                if (wait := refusal.retry_after or 60.0) > 600:
+                    raise refusal
+                patience -= wait
+                time.sleep(wait)
+                for spec, error in refusal.failures:
+                    if error and error.status == 429:
+                        router.clear_cooldown(spec)
+
+        def waited() -> timedelta:
+            """How long the letters and reminders have been without an answer. They can have waited before, for a pause or for this waking."""
+            since = store.query_one(
+                "SELECT MIN(started_at) AS at FROM episodes WHERE being_id = ? AND id > "
+                "(SELECT COALESCE(MAX(id), 0) FROM episodes WHERE being_id = ? AND status = 'done')", (being_id, being_id),
+            )["at"] if not steps else resume.get("broke_since") if turned_down_before() else None
+            return datetime.now(timezone.utc) - datetime.fromisoformat((since or utc_now()).replace("Z", "+00:00"))
 
         if exc.status == 429 and not turned_down_before():
             raise exc  # a limit per minute is over in ten minutes, and then nothing has to be left out
         lighter = _lighter(store, config, being_id, episode_id, messages)
         if lighter is not None and (taken := attempt(lighter)):
             return taken
-        away = "all" if exc.status == 429 else _who_is_away(store, router, candidates, shown_self(system), available_tools(config), exc)
+        away = "all" if exc.status == 429 else _who_is_away(store, router, candidates, shown_self(system), available_tools(config), exc, first=not steps)
         if away == "all" and exc.status in (400, 403, 422) and not resume.get("without_self"):
-            away = _who_is_away(store, router, candidates, _without_self(system), available_tools(config), exc)
+            away = _who_is_away(store, router, candidates, _without_self(system), available_tools(config), exc, first=not steps)
+            if away == "some" and waited() < timedelta(hours=2):
+                raise refusal  # the other model may take her as she is
             if away != "all":  # it objects to a text of her own, which stands in every prompt
                 resume["without_self"] = True  # for this whole waking
                 if taken := attempt(messages):
                     return taken
         if away == "all" or not steps and compose is None:  # a prompt from before a restart is written anew after ten minutes
             raise refusal
-        if steps:
-            signals, since = [], resume.get("broke_since") if turned_down_before() else None
-            fresh = store.query(  # what has come since her last reply
+        if steps:  # what has come since her last reply
+            fresh = store.query(
                 "SELECT m.*, b.name AS sender_name FROM messages m LEFT JOIN beings b ON b.id = m.sender_id WHERE m.read_episode_id = ? ORDER BY m.id",
                 (episode_id,))
+            signals = [s for s in monitors.unconsumed_signals(being_id, limit=100) if s["episode_id"] == episode_id] if monitors is not None else []
         else:
             fresh, signals = unread, [s for s in pending_signals if s["id"] in included_signal_ids]
-            since = store.query_one(  # a letter or a reminder can have waited before, for a pause or for this waking
-                "SELECT MIN(started_at) AS at FROM episodes WHERE being_id = ? AND id > "
-                "(SELECT COALESCE(MAX(id), 0) FROM episodes WHERE being_id = ? AND status = 'done')", (being_id, being_id))["at"]
-        if away == "some" and datetime.now(timezone.utc) - datetime.fromisoformat((since or utc_now()).replace("Z", "+00:00")) < timedelta(hours=2):
+        if away == "some" and waited() < timedelta(hours=2):
             raise refusal  # the other model may take it as it is
 
         def letter(m: dict[str, Any]) -> dict[str, Any]:
@@ -948,6 +987,9 @@ def run_episode(
                         turn["content"] = "[Not shown: the model refused the conversation with this result.]"
                     elif turn["role"] == "user" and turn["text"].startswith(INBOX_HEADER):
                         turn["text"] = _format_mid_episode_inbox(letters, config.get_timezone())
+                    elif turn["role"] == "user" and turn["text"].startswith(ALERTS_HEADER):
+                        turn["text"] = "\n".join([ALERTS_HEADER, *(entry for _, entry in signal_entries(
+                            [signal(s) if ("signal", s["id"]) in hide else s for s in signals], config.get_timezone()))])
             else:
                 turns = [{"role": "user", "text": compose(
                     letters, [signal(s) if ("signal", s["id"]) in hide else s for s in signals], [], history=False, memories=memories)}]
@@ -955,27 +997,42 @@ def run_episode(
 
         everything = [*(("letter", m["id"]) for m in reversed(fresh)), *(("signal", s["id"]) for s in signals),
                       *(("result", i) for i, turn in enumerate(messages) if steps and i > last_reply and turn["role"] == "tool")]
-        if not steps and (taken := attempt(version([]))):  # often it is something in the earlier conversation
-            return taken
-        # Find the one that it objects to, and show her all the others: six groups at most, and then one by one.
-        size = max(1, -(-len(everything) // 6))
-        for group in (everything[i:i + size] for i in range(0, len(everything), size)):
-            if taken := attempt(version(group)):
-                return next(filter(None, (attempt(version([one])) for one in group)), None) or taken if size > 1 else taken
-        if len(everything) > size and (taken := attempt(version(everything))):
-            shown = [everything[i:i + size] for i in range(0, len(everything), size)]
-            for part in shown:  # it objects to several of them: show her again all that it takes
-                fewer = [other for other in everything if other not in part]
-                if better := attempt(version(fewer)):
-                    taken, everything = better, fewer
+
+        def shown_again(
+            taken: tuple[Any, str, list[dict[str, Any]]], hidden: list[tuple[str, int]], parts: list[list[tuple[str, int]]], memories: bool,
+        ) -> tuple[Any, str, list[dict[str, Any]]]:
+            """It has answered without all of these. Show her again whatever it takes, first in groups and then one by one."""
+            for part in parts:
+                fewer = [other for other in hidden if other not in part]
+                try:
+                    better = attempt(version(fewer, memories=memories)) if fewer else None
+                except ProviderError:  # it is away now, but this answer counts
+                    break
+                if better:
+                    taken, hidden = better, fewer
                 elif len(part) > 1:
-                    shown += [[one] for one in part]
+                    parts += [[one] for one in part]
+            return taken
+
+        def search(memories: bool) -> tuple[Any, str, list[dict[str, Any]]] | None:
+            """Find what it objects to: the earlier conversation, one of at most six groups, or several of them."""
+            if not steps and (taken := attempt(version([], memories=memories))):
+                return taken
+            size = max(1, -(-len(everything) // 6))
+            groups = [everything[i:i + size] for i in range(0, len(everything), size)]
+            for group in groups:
+                if taken := attempt(version(group, memories=memories)):
+                    return shown_again(taken, group, [[one] for one in group], memories)
+            if len(groups) > 1 and (taken := attempt(version(everything, memories=memories))):
+                return shown_again(taken, everything, groups, memories)
+            return None
+
+        if taken := search(True):
             return taken
         if not steps:  # or it is in what she remembers
             resume["without_habits"] = True  # for this whole waking
-            for hide in ([], everything):
-                if taken := attempt(version(hide, memories=False)):
-                    return taken
+            if taken := search(False):
+                return taken
         raise refusal
 
     def unsent_text(index: int) -> bool:
@@ -1115,13 +1172,13 @@ def run_episode(
             if not reply.tool_calls and not reply.text.strip() and (shown_now() or trigger in ANSWERED_TRIGGERS and not ctx.messaged_creator):
                 unanswered = (f"No answer: {used_model} returned nothing, also when asked again"
                               + (" (it used up its tokens with thinking)." if _was_cut(reply) else "."))
-                if not steps and shown_now():
+                if shown_now():
                     # What she was shown counts as read with this reply. So it goes back into the queue, but not for ever.
                     before = store.kv_get(silent_key, 0)
                     store.kv_set(silent_key, (before + 1) % 3)  # the next letter has its own attempts
                     if before < 2:
                         raise ProviderError(unanswered, retryable=True)
-            elif not steps and store.kv_get(silent_key, 0):
+            elif store.kv_get(silent_key, 0):
                 store.kv_set(silent_key, 0)
             if used_model != preferred and on_event:
                 on_event("model_failover", {
@@ -1166,6 +1223,12 @@ def run_episode(
             with store.tx() as c:
                 # Acknowledge only the inputs the provider has now seen.
                 c.execute("UPDATE messages SET read_episode_id=NULL WHERE read_episode_id=?", (episode_id,))
+                alerts = [row["id"] for row in c.execute("SELECT id FROM life_signals WHERE episode_id=? AND consumed_at IS NULL", (episode_id,))]
+                if alerts:
+                    c.executemany("UPDATE life_signals SET consumed_at=? WHERE id=?", [(utc_now(), signal_id) for signal_id in alerts])
+                    if monitors is not None:
+                        monitors.acknowledge_calendar(being_id, alerts)
+                    c.execute("DELETE FROM kv WHERE key=?", (f"deferred_scan:{being_id}",))
                 if steps == 1:
                     # The saved reply acknowledges the original live prompt.
                     # Only acknowledge notes actually shown, preserving concurrent edits.
@@ -1175,19 +1238,14 @@ def run_episode(
                         store.kv_set(rn_being_key, "")
                     if global_note and str(store.kv_get("release_note:all", "") or "").strip() == global_note:
                         store.kv_set(rn_seen_key, global_note)
-                    c.execute(
-                        "UPDATE life_signals SET consumed_at = ? WHERE being_id = ? AND episode_id = ? AND consumed_at IS NULL",
-                        (utc_now(), being_id, episode_id),
-                    )
-                    if monitors is not None:
-                        monitors.acknowledge_calendar(being_id, episode_id)
-                    c.execute("DELETE FROM kv WHERE key=?", (f"deferred_scan:{being_id}",))
 
                 # Save the exact opt-in before trying delivery. A failed
                 # write must not force another model call to recreate it.
                 if (not reply.tool_calls and nudge_step == steps - 1 and not ctx.messaged_creator
-                        and trigger in ANSWERED_TRIGGERS and reply.text.startswith("/message_creator ")):
-                    letter = reply.text.removeprefix("/message_creator ").strip()
+                        and trigger in ANSWERED_TRIGGERS and (command := LETTER_COMMAND.match(reply.text))):
+                    letter = reply.text[command.end():].strip()
+                    if (ticks := command[0].count("`")) % 2 and letter.endswith("`" * ticks):  # the code ends after the letter
+                        letter = letter[:-ticks].rstrip()
                     if _was_cut(reply) and resume.get("unsent", 0) < 2:  # its end is missing
                         resume["unsent"] = resume.get("unsent", 0) + 1
                         nudge_step = resume["offer_step"] = steps
@@ -1250,6 +1308,16 @@ def run_episode(
                             ctx.creator_sent_voice = ctx.creator_sent_voice or new_voice
                             resume.update(trigger=trigger, voice=ctx.creator_sent_voice, messaged=False, offer_step=None)
                             resume.pop("asleep", None)  # her plan for the night did not know of this letter
+                    news = _drain_mid_episode_alerts(store, monitors, being_id, episode_id, config.get_timezone()) if monitors is not None and reply.tool_calls else ""
+                    if news:
+                        messages.append({"role": "user", "text": news})
+                        ctx.messaged_creator = False  # as if they had woken her
+                        nudge_step = None
+                        if trigger not in ANSWERED_TRIGGERS:
+                            trigger = "urgent_signal"
+                        resume.update(trigger=trigger, messaged=False, offer_step=None)
+                        resume.pop("asleep", None)
+                    if new_rows or news:
                         c.execute(
                             "UPDATE episodes SET messages=?, resume_state=? WHERE id=?",
                             (json.dumps(messages, ensure_ascii=False), json.dumps(resume), episode_id),
@@ -1303,7 +1371,7 @@ def run_episode(
         sent_texts = delivered_creator_messages(store, being_id, episode_id)
         # Journal text stays available for DREAM and the journal view only.
         fallback_text = " / ".join(sent_texts[-2:])
-        summary = sleep_info.get("summary") or fallback_text[:280] or unanswered or "Quiet waking."
+        summary = sleep_info.get("summary") or unanswered or fallback_text[:280] or "Quiet waking."
         mood = sleep_info.get("mood") or state.get("mood") or "calm"
         intention = sleep_info.get("intention") if "intention" in sleep_info else state.get("intention", "")
         wake_hours = float(sleep_info.get("wake_in_hours") or config.default_sleep_hours)
@@ -1322,6 +1390,7 @@ def run_episode(
             # A reduced step limit can prevent processing an already reserved
             # batch. Return only that unseen batch, never acknowledged inputs.
             c.execute("UPDATE messages SET read_at=NULL, read_episode_id=NULL WHERE read_episode_id=?", (episode_id,))
+            c.execute("UPDATE life_signals SET episode_id=NULL WHERE episode_id=? AND consumed_at IS NULL", (episode_id,))
             # A request can both arrive and be withdrawn during a live
             # thought. Reconcile under the same lock as the sleep decision.
             follow_up = _follow_up_wake(c, being_id, ended)

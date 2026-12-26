@@ -13,6 +13,7 @@ Triage policy:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import itertools
 import json
@@ -656,14 +657,16 @@ class MonitorEngine:
                 return {"created": False, "deduped": False, "skipped": "disabled", "woke_being": False}
             if dedup_key:
                 cutoff = (now_dt - timedelta(minutes=max(1, int(cooldown_minutes)))).isoformat(timespec="seconds")
+                soon = (now_dt + timedelta(minutes=2)).isoformat(timespec="seconds")
                 dup = self.store.query_one(
                     # The cooldown can expire while a resident is still asleep.
                     # Keep one pending reminder for a given occurrence and priority, and one alert for a given outage.
-                    "SELECT id FROM life_signals WHERE being_id = ? AND dedup_key = ? AND (created_at >= ? OR (? AND consumed_at IS NULL) "
-                    "OR (? AND (consumed_at IS NULL OR consumed_at >= ?)) OR (? AND episode_id IS NOT NULL)) LIMIT 1",
-                    (being_id, dedup_key[:160], cutoff, dedup_key.startswith(("http_down:", "sys_metric:")),
+                    # Times that lie ahead are from a clock that ran fast and has been set right since.
+                    "SELECT id FROM life_signals WHERE being_id = ? AND dedup_key = ? AND (created_at BETWEEN ? AND ? OR (? AND consumed_at IS NULL) "
+                    "OR (? AND (consumed_at IS NULL OR consumed_at BETWEEN ? AND ?)) OR (? AND episode_id IS NOT NULL)) LIMIT 1",
+                    (being_id, dedup_key[:160], cutoff, soon, dedup_key.startswith(("http_down:", "sys_metric:")),
                      category in ("meeting_prep", "calendar_conflict", "life_checkin"),
-                     cutoff, category in ("meeting_prep", "calendar_conflict")),  # its key changes with the meeting
+                     cutoff, soon, category in ("meeting_prep", "calendar_conflict")),  # its key changes with the meeting
                 )
                 if dup:
                     return {"created": False, "deduped": True, "id": int(dup["id"]), "woke_being": False}
@@ -834,19 +837,6 @@ class MonitorEngine:
         if category == "briefing" and self._includes_calendar(signal["summary"], detail):
             return not self._calendar_revoked(detail)
         return True
-
-    def mark_consumed(self, signal_ids: list[int], episode_id: int) -> None:
-        if not signal_ids:
-            return
-        now = utc_now()
-        placeholders = ",".join("?" for _ in signal_ids)
-        with self.store.tx() as c:
-            c.execute(
-                f"UPDATE life_signals SET consumed_at = ?, episode_id = ? WHERE id IN ({placeholders}) AND consumed_at IS NULL",
-                (now, int(episode_id), *signal_ids),
-            )
-            for row in self.store.query("SELECT DISTINCT being_id FROM life_signals WHERE episode_id=?", (episode_id,)):
-                self.acknowledge_calendar(row["being_id"], episode_id)
 
     def prune_old_signals(self, *, ttl_days: int = 30) -> int:
         """Delete consumed life_signals older than `ttl_days` to keep SQLite bounded."""
@@ -1048,6 +1038,13 @@ class MonitorEngine:
                     self._calendar_settings_changed(removed["being_id"])
                 self.store.after_commit(lambda: self.world.publish("home_status", {}))
             return removed is not None
+
+    @staticmethod
+    def last_look(monitor: dict[str, Any]) -> str:
+        """What is wrong with the thing that it watches, or with its last look."""
+        if monitor["enabled"] and monitor["last_state"].get("down"):
+            return f"down: {monitor['last_state'].get('error') or 'not as expected'}"
+        return f"last look incomplete: {monitor['problem']}" if monitor["problem"] else ""
 
     @staticmethod
     def problem(monitor: dict[str, Any]) -> str:
@@ -1688,6 +1685,18 @@ class MonitorEngine:
         same = cls._same_occurrence
         return (same(a, x) and same(b, y)) or (same(a, y) and same(b, x))
 
+    @classmethod
+    def _repeats(cls, told: dict[str, Any], conflict: dict[str, Any]) -> bool:
+        """Whether she has heard of the same overlap on another day, like that of a daily call with the block of every morning."""
+        def series(conf: dict[str, Any]) -> list[str]:
+            return sorted(conf[key]["uid"] for key in ("event_a", "event_b") if conf[key].get("uid") and conf[key].get("series_slot"))
+
+        try:
+            return (len(series(conflict)) == 2 and series(told) == series(conflict) and told["overlap_minutes"] == conflict["overlap_minutes"]
+                    and not cls._same_conflict(told, conflict))
+        except (KeyError, TypeError, ValueError):  # a damaged record must not stop the calendar
+            return False
+
     def _refresh_calendar_moves(
         self, bid, now, stale, upcoming, conflicts, occurrence, pair, selected, selected_pairs,
     ) -> None:
@@ -1895,6 +1904,9 @@ class MonitorEngine:
                 return [], {}
             conflicts = detect_calendar_conflicts(events, now_utc=now_dt)
             next_conflicts = self._next_conflicts(being_id, conflicts)
+            if self.world.habits.is_quiet_hours(being_id, now_local=now_dt.astimezone(self.world.config.get_timezone())):
+                # What is not near can wait for the first look after the quiet hours.
+                next_conflicts = [conf for conf in next_conflicts if datetime.fromisoformat(conf["event_b"]["start"]) - now_dt < timedelta(hours=12)]
             upcoming = upcoming_meeting_prep(events, now_utc=now_dt, within_minutes=prep_mins)
             configured_count = len(upcoming)
             if configured_count > 10:  # not more than one waking shows, first those that do not begin together with many others
@@ -1939,16 +1951,16 @@ class MonitorEngine:
                     state["retry_incomplete"] = True
                     c.execute("UPDATE monitors SET last_state=? WHERE id=?", (json.dumps(state), row["id"]))
 
-    def acknowledge_calendar(self, being_id: str, episode_id: int) -> None:
+    def acknowledge_calendar(self, being_id: str, shown: list[int]) -> None:
         """Only delivered revisions supersede earlier cooldowns.
 
-        Run inside the first response checkpoint. An intermediate change
+        Run inside the response checkpoint, with the alerts that she has just read. An intermediate change
         withdrawn while the resident slept must not trigger another wake.
         """
+        marks = ",".join("?" for _ in shown)
         delivered = self.store.query(
-            "SELECT category, detail FROM life_signals WHERE being_id=? AND episode_id=? AND consumed_at IS NOT NULL "
-            "AND (dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%')",
-            (being_id, episode_id),
+            f"SELECT category, detail FROM life_signals WHERE id IN ({marks}) "
+            "AND (dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%')", tuple(shown),
         )
         if not delivered:
             return
@@ -1970,9 +1982,8 @@ class MonitorEngine:
             else:
                 pairs.setdefault(pair_key(data), []).append(data)
         receipts = self.store.query(
-            "SELECT id, category, detail FROM life_signals WHERE being_id=? AND consumed_at IS NOT NULL "
-            "AND episode_id != ? AND (dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%')",
-            (being_id, episode_id),
+            "SELECT id, category, detail FROM life_signals WHERE being_id=? AND consumed_at IS NOT NULL AND episode_id IS NOT NULL "
+            f"AND id NOT IN ({marks}) AND (dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%')", (being_id, *shown),
         )
         obsolete = []
         for receipt, old in _calendar_versions(receipts):
@@ -1995,6 +2006,12 @@ class MonitorEngine:
         emitted: list[dict[str, Any]] = []
         if conflicts or upcoming:
             self._upgrade_calendar_keys(being_id)
+        told = []
+        for row in self.store.query(
+            "SELECT detail FROM life_signals WHERE being_id=? AND category='calendar_conflict' AND episode_id IS NOT NULL", (being_id,),
+        ) if conflicts else ():
+            with contextlib.suppress(ValueError):
+                told.append(json.loads(row["detail"]))
         for conf in conflicts:
             a, b = conf["event_a"], conf["event_b"]
             dkey = self._conflict_key(conf)
@@ -2004,7 +2021,7 @@ class MonitorEngine:
                 still_current=still_current,
                 being_id=being_id,
                 category="calendar_conflict",
-                severity="urgent",
+                severity="normal" if any(self._repeats(one, conf) for one in told) else "urgent",  # then it waits for her next waking
                 title=f"Calendar conflict ({conf['overlap_minutes']}m overlap{others})",
                 summary=wrap_untrusted_external(
                     "calendar",

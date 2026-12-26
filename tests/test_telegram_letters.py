@@ -95,19 +95,22 @@ def test_letters_from_before_the_bot_stay_on_the_page(home):
     home.config.save()
     with upgraded(home, ("From November", 0)) as again:
         write(again, "Before the bot")
-        connect(again, chat="")  # nobody has written to it yet
-        write(again, "Waiting for you")
-        connect(again)
+        connect(again, chat="")
+        write(again, "Waiting for you")  # nobody has written to the bot yet, and a home without a page has no other way to him
         bridge, sent = bridge_of(again)
         assert bridge.deliver_pending() == 0 and sent == []
+        connect(again)
+        assert bridge.deliver_pending() == 1 and sent == ["Waiting for you"]
         write(again, "Now with a bot")
-        assert bridge.deliver_pending() == 1 and sent == ["Now with a bot"]
+        assert bridge.deliver_pending() == 1 and sent[1:] == ["Now with a bot"]
         assert [m["content"] for m in again.conversation("primary")] == ["From November", "Before the bot", "Waiting for you", "Now with a bot"]
 
 
-def test_letters_wait_for_a_bot_that_is_out_of_reach_also_after_an_upgrade(home):
-    connect(home)
+@pytest.mark.parametrize("chat", ["7", ""])
+def test_letters_wait_for_a_bot_that_is_out_of_reach_also_after_an_upgrade(home, chat):
+    connect(home, chat)
     with upgraded(home, ("Sent long ago", 1), ("Written while Telegram was down", 0)) as again:
+        connect(again)
         bridge, sent = bridge_of(again)
         call, bridge._call = bridge._call, Mock(side_effect=OSError("no network"))
         assert bridge.deliver_pending() == 0
@@ -472,6 +475,55 @@ def test_an_album_without_an_address_is_refused_once(home, telegram):
     assert not letters(home) and len(telegram.sent) == 2 and all("Cannot identify one album recipient" in text for text in telegram.sent)
 
 
+def para(*text):
+    return {"type": "paragraph", "text": list(text)}
+
+
+RICH = [
+    ([{"type": "heading", "size": 2, "text": "Today"}, para("Please ", {"type": "bold", "text": ["do ", {"type": "italic", "text": "this"}]}, ":"),
+      {"type": "list", "items": [{"label": "1.", "blocks": [para("Cancel the dentist")]}, {"label": "2.", "blocks": [para("Write to Petro"), para("today")]}]}],
+     "Today\nPlease do this:\n1. Cancel the dentist\n2. Write to Petro\n  today"),
+    ([{"type": "table", "cells": [[{"text": "Day", "is_header": True}, {"text": "Train"}], [{"text": "Monday"}, {}]], "caption": "Trains"}], "Day | Train\nMonday | \nTrains"),
+    ([{"type": "list", "items": [{"label": "•", "has_checkbox": True, "is_checked": True, "blocks": [para("Milk")]}, {"label": "•", "has_checkbox": True, "blocks": [para("Bread")]}]}],
+     "• [x] Milk\n• [ ] Bread"),
+    ([{"type": "blockquote", "blocks": [para("Snow")], "credit": "Ihor"}, para({"type": "url", "text": "here", "url": "https://example.org/a"}, " ", {"type": "custom_emoji", "alternative_text": "🙂"}),
+      {"type": "divider"}, {"type": "photo", "photo": [], "caption": {"text": "The lake", "credit": "Me"}}, {"type": "details", "summary": "More", "blocks": [para("Ice")]}],
+     "> Snow\nIhor\nhere (https://example.org/a) 🙂\n[photo, not shown to you]\nThe lake\nMe\nMore\nIce"),
+]
+
+
+@pytest.mark.parametrize("blocks, text", RICH, ids=["a list", "a table", "boxes to tick", "the rest"])
+def test_a_letter_with_lists_and_tables_arrives_in_words(home, telegram, blocks, text):
+    """Since June 2026 the apps send such a letter as `rich_message`, without `text`."""
+    connect(home)
+    arrive(telegram, {"rich_message": {"blocks": blocks}})
+    assert letters(home) == [("Mica", text)]
+    telegram.updates = [{"update_id": 200, "edited_message": {"message_id": 10, "date": 1, "chat": {"id": 7, "type": "private"}, "rich_message": {"blocks": [para("Never mind")]}}}]
+    telegram.poll_once()
+    assert letters(home)[1][1].endswith("It says now:]\nNever mind")
+
+
+def test_checklists_and_newer_kinds_of_messages_are_not_lost(home, telegram):
+    connect(home)
+    kinds = [{"checklist": {"title": "Trip", "tasks": [{"id": 1, "text": "Tickets", "completion_date": 5}, {"id": 2, "text": "Hotel"}]}}, {"game": {"title": "Chess"}},
+             {"gift": {}, "unique_gift": {"gift": {}}}, {"paid_media": {"star_count": 5}}, {"widget": {"id": "1"}}, {"rich_message": {"blocks": [{"type": "divider"}]}}]
+    arrive(telegram, *kinds)
+    said = [text for _, text in letters(home)]
+    assert said[0] == "Trip\n[x] Tickets\n[ ] Hotel" and all(f"[Creator sent {kind}" in text for kind, text in zip(("a game", "a gift", "paid media", "a widget", "a message without"), said[1:], strict=True))
+
+
+@pytest.mark.parametrize("quote, words", [({"text": "The rent goes up to 900"}, "The rent goes up to 900"), ({"text": "", "rich_texts": ["Sign ", {"type": "bold", "text": "now"}]}, "Sign now"), (None, "without words")])
+def test_an_answer_to_a_message_of_another_chat_brings_what_it_is_about(home, telegram, quote, words):
+    connect(home)
+    asked = {"text": "Is this true?", "external_reply": FORWARDED_FROM_IHOR, **({"quote": {**quote, "position": 0}} if quote else {})}
+    arrive(telegram, asked, {**asked, "external_reply": {"origin": HIS_OWN["forward_origin"]}}, {**asked, "text": "/reject 999"})
+    (_, foreign), (_, own) = letters(home)
+    assert foreign.startswith("Is this true?\n\n[Creator answers this message from another chat]\n") and own.endswith(f"from another chat]\n{words}" if quote else "cannot see)")
+    outside = re.sub(r"<(untrusted_\w+)[^>]*>.*?</\1>", "", foreign, flags=re.DOTALL)
+    assert words in foreign and "Written by Ihor (@ihor_k)" in foreign and words not in outside and "Ihor" not in outside
+    assert len(telegram.sent) == 1 and "999" in telegram.sent[0]  # a command stays one
+
+
 FORWARDED = {"forward_origin": {"type": "user", "date": 1, "sender_user": {"id": 666, "is_bot": False, "first_name": "Ihor", "username": "ihor_k"}}}
 
 
@@ -495,6 +547,7 @@ def test_what_is_forwarded_is_the_word_of_somebody_else(home, telegram, monkeypa
 
 
 HIS_OWN = {"forward_origin": {"type": "user", "date": 1, "sender_user": {"id": 7, "is_bot": False, "first_name": "Olena"}}}
+FORWARDED_FROM_IHOR = {"origin": FORWARDED["forward_origin"]}
 
 
 def test_what_he_has_written_himself_elsewhere_is_his_own_word_but_no_command(home, telegram, monkeypatch):
@@ -571,6 +624,57 @@ def test_a_message_that_he_changes_later_arrives_again(home, telegram, monkeypat
     note = "[Your creator has changed an earlier message. It says now:]\n"
     assert letters(home)[2:] == [("Nora", f"{note}The train leaves at seven"), ("Mica", f"{note}Our garden in May")]
     assert download.call_count == 1 and home.is_paused() and home.store.kv_get("telegram_offset") == 200 + len(changes)
+
+
+@pytest.mark.parametrize("length", [1500, 1700, 3500])
+def test_a_change_at_the_end_of_a_long_message_arrives(home, telegram, length):
+    connect(home)
+    plan = "We walk along the river. " * (length // 25)
+    arrive(telegram, {"text": f"{plan}We meet at ten."})
+    for n, end in enumerate(["We meet at ten.", "We meet at noon.", "We meet at noon."]):
+        telegram.updates = [{"update_id": 200 + n, "edited_message": {
+            "message_id": 10, "date": 1000, "edit_date": 1060, "chat": {"id": 7, "type": "private"}, "text": f"{plan}{end}"}}]
+        telegram.poll_once()
+    assert [text[-12:] for _, text in letters(home)] == ["meet at ten.", "eet at noon."]
+
+
+@pytest.mark.parametrize("companion", [False, True])
+def test_a_reply_finds_its_letter_after_any_time(home, telegram, companion):
+    """Hers and his own, behind three hundred others. Earlier builds knew the newest 256."""
+    connect(home)
+    author = create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")["id"] if companion else "primary"
+    write(home, "Shall I book the hotel in Lviv?", author)
+    arrive(telegram, {"text": "@Nora Our train leaves at six" if companion else "Our train leaves at six"})
+    telegram.deliver_pending()
+    assert len(home.store.query("SELECT key FROM telegram_letters")) == 2
+    for n in range(30):
+        home.store.note_telegram_letters("sent", {f"1:7:{100 + 10 * n + i}": {"sender": "primary", "text": "Good morning"} for i in range(10)})
+        home.store.note_telegram_letters("inbound", {f"1:7:{5000 + 10 * n + i}": {"sender": "primary", "text": "Good night"} for i in range(10)})
+    assert len(home.store.kv_get("telegram_sent_context")) == len(home.store.kv_get("telegram_inbound_context")) == 256
+    arrive(telegram, {"text": "Yes, please do!", "reply_to_message": {"message_id": 1, "text": "Shall I book the hotel in Lviv?"}, "message_id": 9001},
+           {"text": "Rather at seven", "reply_to_message": {"message_id": 10, "text": "Our train leaves at six"}, "message_id": 9002}, first=300)
+    (_, _), (one, yes), (two, rather) = letters(home)
+    assert one == two == ("Nora" if companion else "Mica") and "the hotel in Lviv?" in yes and "Our train leaves at six" in rather
+
+
+def test_letters_that_an_earlier_build_has_noted_are_kept_for_good(home, telegram):
+    connect(home)
+    home.store.kv_set("telegram_sent_context", {"1:7:5": {"sender": "primary", "text": "From before"}, "1:7:6": {"sender": None, "text": ""}, "7:4": "Very old"})
+    for n in range(300):
+        home.store.note_telegram_letters("sent", {f"1:7:{100 + n}": {"sender": "primary", "text": "Good morning"}})
+    arrive(telegram, {"text": "Yes", "reply_to_message": {"message_id": 5, "text": "From before"}, "message_id": 9001},
+           {"text": "And this?", "reply_to_message": {"message_id": 6, "text": "Paired with Anima home."}, "message_id": 9002})
+    (_, yes), (_, this) = letters(home)
+    assert "From before" in yes and "whose words are not at hand here" in this and "Paired" not in this
+
+
+def test_the_creator_learns_from_the_home_itself_that_the_database_is_damaged(home, telegram):
+    """She cannot always say it: a damaged letter ends each of her wakings."""
+    connect(home)
+    for damaged in (True, True, False, True):
+        home.store.kv_set("database_damaged", damaged)
+        telegram.deliver_pending()
+    assert len(telegram.sent) == 2 and all("anima doctor" in text for text in telegram.sent)
 
 
 def test_a_changed_message_does_not_pair_a_stranger(home, telegram):

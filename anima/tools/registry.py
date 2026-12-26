@@ -185,7 +185,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "update_self",
         "description": (
             "Evolve your own self-description: choose your name, narrative, voice/style, values, personal rules, languages, or add a voice_anchor "
-            "(a few words that sound like you; the four newest are kept). There is room for 12 values and 12 rules, for 64 characters in the "
+            "(a few words that sound like you; the four newest are kept, and a dream can add one, too). There is room for 12 values and 12 rules, for 64 characters in the "
             "name, 320 in a voice_anchor and 2,000 in the others."
         ),
         "parameters": _schema(
@@ -735,8 +735,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, episode_id, created_at, want_voice, attachments, delivered_telegram) "
                     "VALUES ('being', ?, 'creator', 'creator', ?, 'web', ?, ?, ?, ?, ?)",
                     (ctx.being_id, text, ctx.episode_id, now, want_voice, json.dumps(out_attachments, ensure_ascii=False),
-                     # without a chat it is read on the page, and not kept for a bot that comes later
-                     0 if ctx.config.get_telegram_token() and ctx.config.telegram_chat_id else -1),
+                     # Without a bot it is read on the page, and not kept for one that comes later. But it waits for the
+                     # first message to a bot, as a home that runs without its page has no other way to him.
+                     0 if ctx.config.get_telegram_token() else -1),
                 )
                 msg_id = int(cur.lastrowid)
             ctx.messaged_creator = True
@@ -1152,7 +1153,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 return "You can use notes or memories to talk to yourself."
             now = utc_now()
             expect_reply = _parse_bool(args.get("expect_reply"), default=True)
-            text = re.sub(r"(?m)^(?=\s*- From \*\*|## |\(Home\))", "> ", text)  # or she would take it for a letter of the creator, or for a word of the home
+            # Without a mark she would take such a line for the head of a letter from the creator, or for a word of the home.
+            text = re.sub(r"(?im)^(?=[^\w\n]*from\W+creator\b|\s*- From \*\*|\s*#+ |\s*\(home\))", "> ", "\n".join(text.splitlines()))
             stored_text = text if expect_reply else f"[FYI / closing note — no reply expected]\n{text}"
             with ctx.store.tx() as c:
                 c.execute(
@@ -1573,7 +1575,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     return "No background monitors configured."
                 return "\n".join(
                     f"- #{m['id']} [{m['kind']}] **{m['name']}** ({'on' if m['enabled'] else 'off'}, every {m['interval_minutes']}m, last: {m.get('last_checked_at') or 'never'})"
-                    + (" — last look incomplete: " + wrap_untrusted_external("monitor:list", problem) if (problem := m["problem"]) else "")
+                    + (f" — {look[0]}: " + wrap_untrusted_external("monitor:list", look[2]) if (look := ctx.monitors.last_look(m).partition(": "))[0] else "")
                     # Earlier builds have accepted any name.
                     + (f" — without effect: {', '.join(sorted(idle))}. It has: {_monitor_settings(m['kind'])}"
                        if (idle := set(m["config"] or ()) - set(MONITOR_SETTINGS.get(m["kind"], m["config"] or ())) - {"allow_private", "path"}) else "")

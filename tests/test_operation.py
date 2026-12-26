@@ -4,6 +4,7 @@ import json
 import os
 import plistlib
 import shlex
+import socket
 import stat
 import subprocess
 import sys
@@ -92,6 +93,109 @@ def test_the_service_is_reported_as_started_only_when_it_is(tmp_path, monkeypatc
     assert (code, "Installed and started" in out, said in err) == (int(bool(fails)), not fails, True)
     if system == "Linux" and not fails:
         assert calls[-1] == "systemctl --user restart anima.service"  # one that runs already gets the new file too
+
+
+@pytest.mark.parametrize("listed, running", [('{\n\t"LastExitStatus" = 0;\n\t"PID" = 812;\n};', True), ('{\n\t"LastExitStatus" = 256;\n};', False), ("", False)])
+def test_a_service_that_ends_again_and_again_is_not_said_to_run(tmp_path, monkeypatch, capsys, listed, running):
+    monkeypatch.setattr(deploy.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(deploy.subprocess, "run", lambda *args, **more: subprocess.CompletedProcess(args, 0 if listed else 113, listed, ""))
+    assert cli.main(["--home", str(tmp_path), "service", "status"]) == 0
+    assert f"Running: {running}" in capsys.readouterr().out
+
+
+@pytest.fixture
+def services(tmp_path, monkeypatch):
+    """The service manager of a system. `broken` holds the commands that fail there."""
+    def on(system, *broken):
+        def run(command, **kwargs):
+            stopped = system == "Darwin" and "list" in command and "unload" not in broken and not (tmp_path / "Library/LaunchAgents/loaded").exists()
+            fails = stopped or not {"launchctl", "systemctl"}.isdisjoint(command) and any(word in command for word in broken)
+            if system == "Darwin" and "unload" not in broken and command[1] in ("load", "unload"):
+                (tmp_path / "Library/LaunchAgents/loaded").touch() if command[1] == "load" else (tmp_path / "Library/LaunchAgents/loaded").unlink(missing_ok=True)
+            return subprocess.CompletedProcess(command, int(fails), "" if fails else "active", "Failed to connect to bus" if fails else "")
+
+        monkeypatch.setattr(deploy.subprocess, "run", run)
+        monkeypatch.setattr(deploy.platform, "system", lambda: system)
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        return tmp_path / ("Library/LaunchAgents/com.anima.home.plist" if system == "Darwin" else ".config/systemd/user/anima.service")
+
+    return on
+
+
+@pytest.mark.parametrize("system, broken", [("Linux", "disable"), ("Darwin", "unload")])
+def test_a_service_that_could_not_be_stopped_is_not_said_to_be_removed(tmp_path, services, capsys, system, broken):
+    file, uninstall = services(system), ["--home", str(tmp_path / "a"), "service", "uninstall"]
+    assert cli.main(["--home", str(tmp_path / "a"), "service", "install"]) == 0
+    services(system, broken)
+    assert cli.main(uninstall) == 1 and "may still run" in capsys.readouterr().err and file.exists()
+    services(system)
+    assert cli.main(uninstall) == 0 and "Removed" in capsys.readouterr().out and not file.exists()
+
+
+def test_a_system_that_does_not_answer_is_not_taken_for_a_stopped_service(tmp_path, services, capsys):
+    """After `sudo -iu anima` nobody reaches the services of this user."""
+    services("Linux", "is-active")
+    assert cli.main(["service", "status"]) == 1
+    out, err = capsys.readouterr()
+    assert "Failed to connect to bus" in err and "Running" not in out
+
+
+@pytest.mark.parametrize("system", ["Darwin", "Linux"])
+@pytest.mark.parametrize("name", ["first home", 'Mica "Me" 100%h $HOME'])
+def test_a_second_home_does_not_take_the_service_of_the_first(tmp_path, services, capsys, system, name):
+    file = services(system)
+    first, second = (["--home", str(tmp_path / one), "service"] for one in (name, "second"))
+    assert cli.main([*first, "install"]) == 0 and cli.main([*first, "install", "--mode", "run"]) == 0  # the same home can change it
+    before = file.read_text()
+    assert cli.main([*second, "install"]) == 1
+    assert str(tmp_path / name) in capsys.readouterr().err and file.read_text() == before
+    assert cli.main([*second, "status"]) == 0 and f"Home: {tmp_path / name}" in capsys.readouterr().out
+    file.write_text("written by hand")
+    assert cli.main([*second, "install"]) == 0
+
+
+def test_a_service_written_by_hand_names_its_home_too(tmp_path, services):
+    file = services("Linux")
+    file.parent.mkdir(parents=True)
+    file.write_text("[Service]\nEnvironment=ANIMA_HOME=%h/anima-home\nExecStart=/x/anima run\n")
+    assert deploy._home_of(file) == str(tmp_path / "anima-home")
+
+
+def test_waiting_for_a_home_that_does_not_exist_does_not_create_it(tmp_path, capsys):
+    """An update over SSH, in a shell without ANIMA_HOME."""
+    assert cli.main(["--home", str(tmp_path / "wrong"), "wait-sleep", "--timeout", "0"]) == 1
+    assert "There is no home in" in capsys.readouterr().err and not (tmp_path / "wrong" / "anima.db").exists()
+
+
+def test_the_log_of_a_service_has_each_line_at_once(tmp_path):
+    """Python holds the lines back if nobody looks on, and they were lost with the stop."""
+    script = ("import os, signal, sys\nfrom anima import cli\nfrom anima.core.world import World\n"
+              "World.pulse = lambda self, **more: os.kill(os.getpid(), signal.SIGKILL)\ncli.main(sys.argv[1:])")
+    said = subprocess.run([sys.executable, "-c", script, "--home", str(tmp_path), "run"], capture_output=True, text=True, timeout=60).stdout
+    assert "Anima home running headless" in said
+
+
+@pytest.mark.parametrize("command", [["run"], ["ui", "--no-browser", "--port", "0"]])
+def test_a_home_that_runs_already_is_named_in_one_line(tmp_path, capsys, command):
+    with closing(World(Config(home=tmp_path, **SILENT))) as running:
+        running.config.save()
+        running.start_daemon()
+        try:
+            code = cli.main(["--home", str(tmp_path), *command])
+        except SystemExit as exc:
+            code = exc.code
+    said = capsys.readouterr().err if command == ["run"] else code
+    assert "already owns this home" in said and code and (command == ["run"] or "`anima ui --no-browser` in its place" in said)
+
+
+def test_a_port_that_is_taken_is_named_before_anybody_wakes(tmp_path, monkeypatch):
+    monkeypatch.setattr(World, "start_background", Mock(side_effect=AssertionError))
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", 0))
+        other.listen(1)
+        port = other.getsockname()[1]
+        with pytest.raises(SystemExit, match=f"port {port}: .*in use"):
+            cli.main(["--home", str(tmp_path), "ui", "--no-browser", "--port", str(port)])
 
 
 @pytest.mark.parametrize("system", ["Darwin", "Linux"])

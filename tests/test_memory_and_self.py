@@ -22,7 +22,7 @@ from anima.config import Config
 from anima.core.being import create_being_record
 from anima.core.world import World
 from anima.memory.lora import export_lora_dataset
-from anima.memory.recall import cut_out
+from anima.memory.recall import MemoryEngine, Question, cut_out
 from anima.providers.base import ProviderError, Reply
 from anima.tools import server
 from anima.tools.connectors import wrap_untrusted_external
@@ -185,6 +185,52 @@ def test_a_name_that_stands_everywhere_does_not_hide_what_was_asked_for(home, fa
     assert all(next(line for line in found if kind in line).endswith(fact) for kind in ("[memory", "[message"))
     home.handle_creator_input(question, wake_async=False)
     assert f"## Memories That Surfaced Naturally\n- [memory] {fact}" in home.router.complete_with_failover.call_args_list[0].kwargs["messages"][0]["text"]
+
+
+@pytest.mark.parametrize("where", ["note", "belief", "mental model"])
+def test_a_rare_word_counts_most_wherever_it_stands(home, where):  # noqa: F811
+    """Nine memories tell of the summer house, and one text of something else tells who Mr. Benko is."""
+    fact = "Benko is a locksmith and never takes money."
+    if where == "mental model":
+        know(home, ("Mr. Benko", fact, ""))
+    elif where == "note":
+        tools_of(home)("write_note", title="people", content=fact)
+    else:
+        tools_of(home)("record_position", topic="Mr. Benko", stance=fact, reasoning="He has helped us twice.")
+    for text in ("The roof was mended", "They sleep badly", "The key hangs behind the door", "There are pikes in the lake", "He reads a lot",
+                 "It is painted blue", "The neighbour looks after it", "They bought it from a teacher", "It rains in"):
+        home.memory.add_memory("primary", f"{text} at the summer house.")
+    assert "never takes money" in tools_of(home)("recall", query="Who is Mr. Benko, does he live near the summer house?")
+
+
+def test_a_short_note_counts_like_a_memory_and_a_long_diary_does_not():
+    score = lambda text: MemoryEngine._by_words(Question("boiler"), "home", text)[0]  # noqa: E731
+    assert score("The boiler leaks. ") - score("The boiler leaks. " + QUIET * 1000) > 0.1 and not score("The radio plays.")
+
+
+@pytest.mark.parametrize("before", [0, 4, 8])
+def test_a_short_question_at_the_end_of_a_long_letter_brings_up_its_memory(home, before):  # noqa: F811
+    home.memory.add_memory("primary", "Mum is allergic to nuts.")
+    for n in range(60):
+        home.memory.add_memory("primary", f"I read about bees, maps and rain ({n}).")
+    letter = ("Yesterday we walked along the river with all children and looked at an old mill, closed since spring. " "Marek repairs violins, collects tools from Bohemia. "
+              "Later I cooked mushroom soup, burned some bread, and everybody laughed. " "Presentation went better than expected, although projectors refused to start. "
+              "Tomorrow painters arrive early, bringing ladders, buckets, brushes and seventeen litres of yellow paint. " "Grandfather telephoned about chimneys, insurance, tomatoes. "
+              "Somebody forgot an umbrella inside our library. " "Neighbours complained because dogs barked throughout Saturday night. ")
+    sentences = letter.split(". ")
+    asked = ". ".join([*sentences[:before], "Tomorrow I bake for Mum. Can she eat nuts?"])
+    assert "Mum is allergic to nuts." in [m["text"] for m in home.memory.associate("primary", [asked], limit=3)]
+
+
+@pytest.mark.parametrize("word, text, other", [
+    ("\u05e8\u05d5\u05df", "\u05e8\u05d5\u05df \u05de\u05ea\u05e7\u05df \u05d0\u05ea \u05d4\u05d3\u05d5\u05d3.", "\u05d4\u05d9\u05d5\u05dd \u05d4\u05d0\u05d7\u05e8\u05d5\u05df \u05e9\u05dc \u05d4\u05d7\u05d5\u05e4\u05e9."),  # Ron, and "the last day"
+    ("\u064a\u062f", "\u064a\u062f \u0623\u0645\u064a \u062a\u0624\u0644\u0645\u0647\u0627.", "\u0647\u0630\u0627 \u0643\u062a\u0627\u0628 \u062c\u062f\u064a\u062f."),  # a hand, and "new"
+])
+def test_a_short_word_is_found_behind_many_that_have_its_letters(home, word, text, other):  # noqa: F811
+    home.memory.add_memory("primary", text)
+    for n in range(120):
+        home.memory.add_memory("primary", f"{other} {n}")
+    assert home.memory.recall("primary", word)[0]["text"] == text
 
 
 def test_a_frequent_word_is_found_beside_a_rare_one_that_says_nothing(home):  # noqa: F811
@@ -515,7 +561,10 @@ def test_a_dream_that_breaks_off_leaves_no_memory_and_loses_no_waking(home, text
     wakings(home)
     assert "Nothing was consolidated" in dream(home, text)
     assert not home.memory.recent_memories("primary")
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET state=json_set(state, '$.focus_threads', json('[\"Garden\"]'))")
     assert "Consolidated 5 episodes into 1 insights." in dream(home, "Two {braces} in my thoughts. </think>\n```json\n" + DREAM + "\n```")
+    assert home.get_being()["state"]["focus_threads"] == ["Spanish"]  # it has seen the earlier one
     assert [m["content"] for m in home.memory.recent_memories("primary")] == ["Mornings suit us both."]
     wakings(home)
     assert "Consolidated 5 episodes" in dream(home, "", thinking=DREAM)  # some servers take the whole answer for a thought
@@ -566,6 +615,38 @@ def test_a_mental_model_to_which_the_model_objects_does_not_end_all_dreams(home)
     assert home.store.query("SELECT summary FROM mental_models")[0]["summary"].startswith("Anna writes a novel about a body in the cellar. Anna is calm.")
 
 
+@pytest.mark.parametrize("where", ["narrative", "focus thread", "mental model"])
+def test_a_text_of_her_own_to_which_the_model_objects_leaves_her_days_a_memory(home, where):  # noqa: F811
+    def model(*args, messages, tools, **kwargs):
+        if tools:
+            return tool("sleep", summary="Quiet.")
+        if "a body in the cellar" in messages[0]["text"]:
+            raise ProviderError("content policy", status=400)
+        return Reply(text=json.dumps({"insights": ["Mornings suit us both."]})), "openai:main"
+
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET state=json_set(state, '$.focus_threads', json(?)) WHERE id='primary'",
+                  (json.dumps(["Garden", "a body in the cellar"] if where == "focus thread" else ["Garden"]),))
+        if where == "narrative":
+            c.execute("UPDATE beings SET identity=json_set(identity, '$.narrative', 'I found a body in the cellar') WHERE id='primary'")
+    if where == "mental model":
+        know(home, ("Anna", "She has a body in the cellar.", ""))
+    home.router.complete_with_failover.side_effect = model
+    left = [home.wake_being("primary", "manual") and waiting(home) for _ in range(60)]
+    dreamt = home.store.query_one("SELECT COUNT(*) AS n FROM episodes WHERE trigger='dream' AND status='done'")["n"]
+    assert max(left) <= 20 and dreamt * 3 + left[-1] >= 60 and home.get_being()["state"]["focus_threads"][0] == "Garden"
+
+
+def test_a_careful_dream_adds_threads_and_keeps_those_that_it_has_not_seen(home):  # noqa: F811
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET state=json_set(state, '$.focus_threads', json('[\"Garden\", \"a body in the cellar\", \"Boat\", \"Tea\"]'))")
+    wakings(home, 20)
+    home.store.kv_set("dream_failed:primary", 1)
+    dream(home, json.dumps({"focus_threads": ["Spanish", "Tea"]}))
+    assert "a body in the cellar" not in home.router.complete_with_failover.call_args.kwargs["messages"][0]["text"]
+    assert home.get_being()["state"]["focus_threads"] == ["Spanish", "Tea", "Garden", "a body in the cellar", "Boat"]
+
+
 @pytest.mark.parametrize("fails", [Reply(text="Mornings suit us both."), ProviderError("content policy", status=400), ProviderError("too slow", status=408)])
 def test_a_dream_that_fails_waits_for_more_wakings(home, fails):  # noqa: F811
     asked = []
@@ -587,14 +668,26 @@ def test_a_dream_that_fails_waits_for_more_wakings(home, fails):  # noqa: F811
 def test_after_a_dream_the_wakings_that_are_left_are_dreamt_of_soon(home):  # noqa: F811
     home.router.complete_with_failover.side_effect = lambda *args, tools, **kwargs: (
         tool("sleep", summary="Quiet.") if tools else (Reply(text=DREAM), "openai:main"))
-    wakings(home, 13)
-    left = [home.wake_being("primary", "manual") and waiting(home) for _ in range(2)]
-    assert left == [6, 0]
+    wakings(home, 28)
+    left = [home.wake_being("primary", "manual") and waiting(home) for _ in range(4)]
+    assert left == [21, 14, 7, 0]
 
 
 def test_a_dream_with_a_comma_too_many_is_read(home):  # noqa: F811
     wakings(home)
     assert "into 1 insights" in dream(home, '{\n "insights": [\n  "Mornings suit us both.",\n ],\n}')
+
+
+def test_a_dream_with_single_quotes_is_read(home):  # noqa: F811
+    wakings(home)
+    assert "into 1 insights" in dream(home, "The form is {'insights': [...]}.\n```\n{'insights': [\"It's calm in the morning.\"], 'focus_threads': ['Spanish']}\n```")
+    assert [m["content"] for m in home.memory.recent_memories("primary")] == ["It's calm in the morning."]
+
+
+def test_a_dream_that_nobody_can_read_is_in_the_log(home, caplog):  # noqa: F811
+    wakings(home)
+    dream(home, "Mornings suit us both.")
+    assert "openai:main did not write the JSON" in caplog.text and "another background model" in caplog.text
 
 
 def test_a_dream_is_saved_as_a_whole_or_not_at_all(home):  # noqa: F811
@@ -728,6 +821,30 @@ def test_copies_of_what_she_has_read_are_deleted_after_two_weeks(home):  # noqa:
     kept = lambda days: OutputBuffer(home.store).prune_web_outputs(now_dt=datetime.now(timezone.utc) + timedelta(days=days)) and len(
         home.store.query("SELECT 1 FROM tool_outputs"))
     assert (kept(13), kept(15)) == (6, 0) and "offloaded" in use("read_note", title="diary")
+
+
+def test_a_copy_that_she_has_just_read_again_is_not_deleted_the_next_day(home):  # noqa: F811
+    use = tools_of(home)
+    use("write_note", title="diary", content=QUIET * 100)
+    use("read_note", title="diary")
+    with home.store.tx() as c:
+        c.execute("UPDATE tool_outputs SET created_at = '2026-01-01T00:00:00+00:00'")
+    assert "output #1" in use("read_note", title="diary")
+    OutputBuffer(home.store).prune_web_outputs()
+    assert "I listened to the rain" in use("inspect_output", action="read", output_id=1)
+
+
+def test_a_file_that_only_grows_keeps_no_copy_for_every_line(home):  # noqa: F811
+    use, versions = tools_of(home), home.config.rooms_dir / "primary" / ".versions"
+    for day in ("Monday: rain", "Tuesday: sun", "Wednesday: wind"):
+        use("room_file", action="write", path="log.txt", content=day, mode="append")
+    assert not versions.exists()
+    use("room_file", action="write", path="log.txt", content="Monday: rain")
+    assert [path.read_text() for path in versions.iterdir()] == ["Monday: rain\nTuesday: sun\nWednesday: wind"]
+    old = home.config.rooms_dir / "primary" / "old.txt"
+    old.write_bytes(b"caf\xe9")  # its last letter cannot be read, and would be lost
+    use("room_file", action="write", path="old.txt", content="closed", mode="append")
+    assert old.read_text() == "caf\ufffd\nclosed" and b"caf\xe9" in [path.read_bytes() for path in versions.iterdir()]
 
 
 def test_two_changes_within_a_second_keep_both_versions(home, monkeypatch, tmp_path):  # noqa: F811

@@ -104,6 +104,8 @@ class OutputBuffer:
                 "SELECT id FROM tool_outputs WHERE being_id = ? AND tool_name = ? AND label = ? AND char_count = ? AND content = ? "
                 "ORDER BY id DESC LIMIT 1", (being_id, tool_name, clean_label, len(content), content),
             ).fetchone() if force else None
+            if same:  # she has it in her hands again, so it stays for another two weeks
+                c.execute("UPDATE tool_outputs SET created_at = ?, episode_id = ? WHERE id = ?", (now, ep_id, same["id"]))
             out_id = same["id"] if same else int(c.execute(
                 "INSERT INTO tool_outputs(being_id, episode_id, tool_name, label, content, char_count, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -131,46 +133,6 @@ class OutputBuffer:
             "FROM tool_outputs WHERE being_id = ? ORDER BY id DESC LIMIT ?",
             (being_id, max(1, min(30, int(limit or 10)))),
         )
-
-    def web_retention_stats(self, *, ttl_days: int = 14, now_dt: datetime | None = None) -> dict[str, Any]:
-        days = int(ttl_days)
-        now = now_dt or datetime.now(timezone.utc)
-        totals = self.store.query_one(
-            "SELECT COUNT(*) AS cnt, COALESCE(SUM(char_count), 0) AS bytes "
-            "FROM tool_outputs WHERE tool_name IN ('web_search', 'read_page')"
-        ) or {"cnt": 0, "bytes": 0}
-        if days <= 0:
-            return {
-                "ttl_days": days,
-                "total_web_rows": int(totals["cnt"]),
-                "total_web_bytes": int(totals["bytes"]),
-                "expired_eligible_rows": 0,
-                "expired_protected_rows": 0,
-                "oldest_protected_created_at": "",
-            }
-        cutoff = (now - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        elig = self.store.query_one(
-            "SELECT COUNT(*) AS cnt FROM tool_outputs o "
-            "LEFT JOIN episodes e ON e.id = o.episode_id "
-            "WHERE o.tool_name IN ('web_search', 'read_page') AND o.created_at < ? "
-            "AND (o.episode_id IS NULL OR (e.status = 'done' AND e.consolidated = 1))",
-            (cutoff,),
-        ) or {"cnt": 0}
-        prot = self.store.query_one(
-            "SELECT COUNT(*) AS cnt, MIN(o.created_at) AS oldest FROM tool_outputs o "
-            "LEFT JOIN episodes e ON e.id = o.episode_id "
-            "WHERE o.tool_name IN ('web_search', 'read_page') AND o.created_at < ? "
-            "AND o.episode_id IS NOT NULL AND (e.id IS NULL OR e.status != 'done' OR e.consolidated != 1)",
-            (cutoff,),
-        ) or {"cnt": 0, "oldest": ""}
-        return {
-            "ttl_days": days,
-            "total_web_rows": int(totals["cnt"]),
-            "total_web_bytes": int(totals["bytes"]),
-            "expired_eligible_rows": int(elig["cnt"]),
-            "expired_protected_rows": int(prot["cnt"]),
-            "oldest_protected_created_at": str(prot["oldest"] or ""),
-        }
 
     def prune_web_outputs(self, *, ttl_days: int = 14, now_dt: datetime | None = None) -> dict[str, int]:
         """Delete aged offloaded web_search/read_page rows whose episodes are done & consolidated, and copies of her own notes and files.

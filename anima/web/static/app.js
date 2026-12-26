@@ -42,6 +42,7 @@
       email_smtp: "SMTP Host",
       email_maildir: "Local Maildir Path (optional offline inbox)",
       github_token: "GitHub Personal Access Token (optional)",
+      github_hint: "For notifications GitHub wants a classic token (ghp_…) with the scope notifications.",
       typesafe_key: "TypeSafe Jev Key (Animals API)",
       mcp_name: "Server Name",
       mcp_transport: "Transport",
@@ -382,6 +383,7 @@
       email_smtp: "Сервер SMTP",
       email_maildir: "Локальна папка Maildir (необов'язково)",
       github_token: "Токен GitHub (необов'язково)",
+      github_hint: "Для сповіщень GitHub потребує класичного токена (ghp_…) з дозволом notifications.",
       typesafe_key: "Ключ TypeSafe Jev (API тваринок)",
       mcp_name: "Назва сервера",
       mcp_transport: "Спосіб підключення",
@@ -465,8 +467,8 @@
       connect: "Підключити",
       disconnect: "Відключити",
       chatgpt_connected: "✓ Підключено",
-      chatgpt_plan_disabled: "⚠ Авторизовано, але дозвіл на використання плану ChatGPT не надано. Підключіться повторно.",
-      chatgpt_revoke_unconfirmed: "⚠ Відключено локально, але віддалене відкликання не підтверджено. Перевірте ChatGPT Settings → Usage (https://chatgpt.com/settings/usage).",
+      chatgpt_plan_disabled: "⚠ Авторизовано, але дозвіл на використання плану ChatGPT не надано. Підключись ще раз.",
+      chatgpt_revoke_unconfirmed: "⚠ Відключено локально, але віддалене відкликання не підтверджено. Перевір ChatGPT Settings → Usage (https://chatgpt.com/settings/usage).",
       chatgpt_waiting: "Очікую підтвердження у браузері…",
       chatgpt_idle: "Відкриє сторінку підтвердження у браузері — Anima підключиться автоматично",
       no_animals: "Тваринок у домі ще немає. Лише сама істота вирішує, чи заводити тваринку і яку саме.",
@@ -555,7 +557,7 @@
       no_notes: "Особистих нотаток ще немає.",
       no_positions: "Записаних переконань ще немає.",
       no_memories: "Збережених спогадів ще немає.",
-      no_episodes: "Неспань ще не було.",
+      no_episodes: "Пробуджень ще не було.",
       no_room_files: "У її кімнаті ще немає файлів.",
       no_local_models: "Локальний сервер моделей не знайдено (запусти Splash, Unsloth Studio, Ollama або LM Studio і натисни Оновити).",
       creator: "Ти",
@@ -709,6 +711,11 @@
     try { sessionStorage.setItem(`anima_draft_${id}`, text); } catch (_) {}  // too long for it
   }
   const keptDraft = (id) => sessionStorage.getItem(`anima_draft_${id}`) || "";
+  // Or nothing if she has it already: the page was thrown away after "Send", before the home could answer.
+  function unsentDraft(id, letters) {
+    if (keptDraft(id).trim() === letters?.filter((m) => m.sender_type === "creator").at(-1)?.content) keepDraft(id, "");
+    return keptDraft(id);
+  }
   const sending = new Set();
   let overview = null;
   let activityData = null;
@@ -1075,9 +1082,10 @@
     const running = cu.mode === "ask" && cu.active;
     $("cu-active").hidden = !running;
     if (running) {
-      const who = (cu.granted_to || []).map(residentName).join(", ") || t("cu_everybody");
-      $("cu-active-text").textContent = `🖥️ ${t("cu_active")} ${localTime(cu.granted_until)} · ${who}`;
-      const left = Date.parse(cu.granted_until) - Date.now();
+      const ends = Object.entries(cu.grants).sort(([, one], [, other]) => Date.parse(one) - Date.parse(other));
+      $("cu-active-text").replaceChildren(...ends.map(([id, until]) =>
+        el("div", { text: `🖥️ ${t("cu_active")} ${localTime(until)} · ${id ? residentName(id) : t("cu_everybody")}` })));
+      const left = Date.parse(ends[0][1]) - Date.now();
       accessEnds = setTimeout(() => loadState().catch(() => {}), Math.min(2 ** 31 - 1, Math.max(0, left) + 1500));  // nothing else tells when it is over
     }
     const asked = cu.mode !== "off" && cu.pending;
@@ -1402,6 +1410,21 @@
     }
   }
 
+  // What stands in an entry is fetched when he opens it, and again after each refresh, which opens it anew.
+  function fillWhenOpen(entry, known, id, kind, views) {
+    const show = () => entry.replaceChildren(entry.firstChild, ...views(known.get(id)));
+    if (known.has(id)) show();
+    const address = `/api/beings/${encodeURIComponent(activeBeingId)}/${kind}/${id}`;
+    entry.addEventListener("toggle", () => {
+      if (!entry.open) return;
+      api(address).then((answer) => {
+        const news = JSON.stringify(answer) !== JSON.stringify(known.get(id));
+        known.set(id, answer);
+        if (news) show();
+      }).catch((err) => showToast(err.message));
+    });
+  }
+
   const noteVersions = new Map();  // of the notes that he has opened
 
   function renderNotes() {
@@ -1422,13 +1445,8 @@
       );
       if (n.versions) {
         const det = el("details", {}, el("summary", { text: `${t("versions")} (${n.versions})` }));
-        const show = () => det.replaceChildren(det.firstChild, ...(noteVersions.get(n.id) || []).map((v) => el("pre", { class: "code-view", text: `[${localTime(v.saved_at)}]\n${v.content}` })));
-        show();
-        const owner = encodeURIComponent(activeBeingId);
-        det.addEventListener("toggle", () => {
-          if (!det.open) return;
-          api(`/api/beings/${owner}/notes/${n.id}`).then((note) => { noteVersions.set(n.id, note.versions); show(); }).catch((err) => showToast(err.message));
-        });
+        fillWhenOpen(det, noteVersions, n.id, "notes", (note) => note.versions.map((v) =>
+          el("pre", { class: "code-view", text: `[${localTime(v.saved_at)}]\n${v.content}` })));
         card.appendChild(det);
       }
       panel.appendChild(card);
@@ -1503,6 +1521,14 @@
     }
   }
 
+  const wakingSteps = new Map();  // of the wakings that he has opened
+
+  function stepText(step) {
+    if (step.role === "tool") return `← ${step.tool_name || "tool"}: ${step.content}`;
+    return [step.thinking && `[thinking]\n${step.thinking}`, step.text, ...step.tool_calls.map((tc) => `→ ${tc.name}(${JSON.stringify(tc.arguments)})`)]
+      .filter(Boolean).join("\n\n");
+  }
+
   function renderJournal() {
     const panel = $("panel-journal");
     panel.replaceChildren();
@@ -1526,21 +1552,10 @@
         ),
         el("p", { class: "card-text", text: ep.summary || t("in_progress") }),
       );
-      if (ep.messages?.length) {
+      if (ep.steps) {
         const det = el("details", {}, el("summary", { text: `${t("inner_thought")} & ${t("tool_call")} (${t("steps")}: ${ep.steps})` }));
-        for (const msg of ep.messages) {
-          if (msg.role === "assistant") {
-            const chunks = [];
-            if (msg.thinking) chunks.push(`[thinking]\n${msg.thinking}`);
-            if (msg.text) chunks.push(msg.text);
-            for (const tc of (msg.tool_calls || [])) {
-              chunks.push(`→ ${tc.name}(${JSON.stringify(tc.arguments)})`);
-            }
-            if (chunks.length) det.appendChild(el("pre", { class: "code-view", text: chunks.join("\n\n") }));
-          } else if (msg.role === "tool") {
-            det.appendChild(el("pre", { class: "code-view", text: `← ${msg.tool_name || "tool"}: ${String(msg.content).slice(0, 500)}` }));
-          }
-        }
+        fillWhenOpen(det, wakingSteps, ep.id, "wakings", (waking) => waking.steps.map(stepText).filter(Boolean)
+          .map((text) => el("pre", { class: "code-view", text })));
         card.appendChild(det);
       }
       panel.appendChild(card);
@@ -2147,11 +2162,14 @@
         drafts.set(activeBeingId, { text: input.value, images: pendingImages });
         const draft = drafts.get(id);
         drafts.delete(id);
-        input.value = draft?.text ?? keptDraft(id);
+        input.value = draft?.text ?? unsentDraft(id, next.messages);
         pendingImages = draft?.images || [];
         renderAttachPreview();
         autoSizeTextarea(input);
         updateSlashMenu();
+      } else if (!overview) {
+        $("chat-input").value = unsentDraft(id, next.messages);
+        autoSizeTextarea($("chat-input"));
       }
       // The home sends only the newest letters. Those that are on the page already stay there.
       const letters = id === activeBeingId ? overview?.messages || [] : [];

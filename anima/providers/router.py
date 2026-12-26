@@ -11,7 +11,7 @@ from typing import Any
 
 from ..config import Config
 from .anthropic import complete_anthropic
-from .base import ModelSpec, ProviderError, Reply, parse_model_spec
+from .base import ProviderError, Reply, parse_model_spec
 from .chatgpt import ApiKey, ChatGPTAuth, complete_chatgpt, needs_responses
 from .gemini import complete_gemini
 from .ollama import complete_ollama, list_ollama_models
@@ -224,7 +224,7 @@ class ModelRouter:
                 else:  # its rest gets no longer, but it is not asked again so soon
                     self._mark_in_vain(spec)
                 limited = next((one for one in errors if one[0] in active and one[1].status == 429 and one[1].retry_after <= 60), None)
-                if is_last and limited and refused_fallback is None and all(said.status == 429 or not said.refused for _, said in errors):
+                if is_last and limited and refused_fallback is None and all(said.outage or not said.refused for _, said in errors):
                     # Nobody has read this request, and a limit per minute is soon over. So wait for it, once, as above.
                     time.sleep(limited[1].retry_after or 20.0)
                     errors.remove(limited)

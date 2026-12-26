@@ -81,7 +81,7 @@ def complete_gemini(
             calls = msg.get("tool_calls") or []
             for i, tc in enumerate(calls):
                 id_to_name[tc["id"]] = tc["name"]
-                parts.append({"functionCall": {"name": tc["name"], "args": tc.get("arguments") or {}}})
+                parts.append({"functionCall": {"id": tc["id"], "name": tc["name"], "args": tc.get("arguments") or {}}})
                 if tc.get("signature"):
                     parts[-1]["thoughtSignature"] = tc["signature"]
                 elif signed and i == 0 and not any(other.get("signature") for other in calls):
@@ -94,6 +94,7 @@ def complete_gemini(
             fn_name = msg.get("tool_name") or id_to_name.get(tc_id) or "tool"
             part = {
                 "functionResponse": {
+                    "id": tc_id,  # the newer models often answer with nothing if it is missing
                     "name": fn_name,
                     "response": {"result": str(msg.get("content", ""))},
                 }
@@ -157,7 +158,7 @@ def complete_gemini(
         elif "functionCall" in part:
             fc = part["functionCall"]
             tool_calls.append(ToolCall(
-                id=f"gem_{uuid.uuid4().hex[:10]}",
+                id=str(fc.get("id") or f"gem_{uuid.uuid4().hex[:10]}"),
                 name=str(fc.get("name") or ""),
                 arguments=fc.get("args") if isinstance(fc.get("args"), dict) else {},
                 signature=str(part.get("thoughtSignature") or ""),

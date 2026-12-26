@@ -13,15 +13,16 @@ from typing import Sequence
 
 from .channels.telegram import TelegramBridge
 from .config import Config
-from .core.world import World
+from .core.charter import _wake_time
+from .core.world import HomeInUse, World
 from .providers.base import ProviderError
-from .store import damage_in
+from .store import age_of_copy, damage_in
 from .web.server import run_ui
 
 
 def _copies(cfg: Config) -> list[Path]:
     """The daily copies of the database, the newest first. Earlier builds have left empty ones."""
-    return sorted((copy for copy in cfg.backups_dir.glob("anima-*.db") if copy.stat().st_size), reverse=True)
+    return sorted((copy for copy in cfg.backups_dir.glob("anima-????????-??????*.db") if copy.stat().st_size), key=age_of_copy, reverse=True)
 
 
 def _is_lost(cfg: Config) -> bool:
@@ -90,6 +91,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             tg.start()  # no-op while it runs; without a token it waits for `anima telegram --token`
             w.pulse(wait=False)
             time.sleep(3.0)
+    except HomeInUse as exc:
+        print(exc, file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         print("\nStopping Anima safely...")
     finally:
@@ -257,7 +261,7 @@ def cmd_journal(args: argparse.Namespace) -> int:
             (_resident_id(w, args.being), args.limit),
         )
         for ep in episodes:
-            print(f"#{ep['id']} [{ep['trigger']}] {ep['status']} ({ep['started_at'][:16]}, {ep['steps']} steps, {ep['model']})")
+            print(f"#{ep['id']} [{ep['trigger']}] {ep['status']} ({_wake_time(ep['started_at'], w.config.get_timezone())}, {ep['steps']} steps, {ep['model']})")
             if ep.get("summary"):
                 print(f"  Summary: {ep['summary']}")
             if ep.get("mood"):
@@ -310,11 +314,19 @@ def cmd_service(args: argparse.Namespace) -> int:
             print("Installed and started 24/7 background service.")
         return 0
     if args.action == "uninstall":
-        res = uninstall_service()
+        try:
+            res = uninstall_service()
+        except (OSError, RuntimeError) as exc:
+            print(f"The service was not removed, and may still run. {exc}", file=sys.stderr)
+            return 1
         print(f"Removed: {res['removed']}" if res.get("removed") else "Service was not installed.")
         return 0
-    st = service_status()
-    print(f"[{st['platform']}] Installed: {st['installed']} | Running: {st['running']} | Path: {st['path']}")
+    try:
+        st = service_status()
+    except (OSError, RuntimeError) as exc:
+        print(f"The system does not say whether the service runs. {exc}", file=sys.stderr)
+        return 1
+    print(f"[{st['platform']}] Installed: {st['installed']} | Running: {st['running']} | Path: {st['path']}" + (f" | Home: {st['home']}" if st["home"] else ""))
     return 0
 
 
@@ -566,6 +578,10 @@ def cmd_pause(args: argparse.Namespace, paused: bool) -> int:
 
 def cmd_wait_sleep(args: argparse.Namespace) -> int:
     """Wait for sleeping residents and for active jobs and deliveries to finish."""
+    cfg = Config.load(args.home)
+    if not cfg.db_path.exists() and not _is_lost(cfg):  # over SSH the usual variables are not always set
+        print(f"There is no home in {cfg.home}. Name the right one with --home or ANIMA_HOME.", file=sys.stderr)
+        return 1
     w = _world(args)
     try:
         deadline = time.monotonic() + float(args.timeout)
@@ -589,7 +605,10 @@ def cmd_release_note(args: argparse.Namespace) -> int:
         w.ensure_initialized()
         text = " ".join(args.message).strip()
         key = "release_note:" + ("all" if args.being == "all" else _resident_id(w, args.being))
-        w.store.kv_set(key, text)
+        with w.store.tx() as c:
+            w.store.kv_set(key, text)
+            if args.being == "all":  # an update script can leave the same words each time
+                c.execute("DELETE FROM kv WHERE key LIKE 'release_note_seen:%'")
         if text:
             print(f"Queued release note for `{args.being}` (will appear on next natural wake).")
         else:
@@ -730,8 +749,8 @@ def cmd_monitor(args: argparse.Namespace) -> int:
                 print("No monitors configured.")
                 return 0
             for m in mons:
-                print(f"- #{m['id']} [{m['kind']}] {m['name']} ({'on' if m['enabled'] else 'off'}, every {m['interval_minutes']}m, last: {m.get('last_checked_at') or 'never'})"
-                      + (f" - last look incomplete: {m['problem']}" if m["problem"] else ""))
+                print(" - ".join(filter(None, (f"- #{m['id']} [{m['kind']}] {m['name']} ({'on' if m['enabled'] else 'off'}, every {m['interval_minutes']}m, "
+                                               f"last: {m.get('last_checked_at') or 'never'})", world.monitors.last_look(m)))))
             return 0
         if args.action == "signals":
             sigs = world.monitors.recent_signals(bid, limit=20)
@@ -975,6 +994,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)  # so that the log of a service shows each line at once, and has it after a stop
     try:
         return int(args.func(args))
     except ValueError as exc:

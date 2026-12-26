@@ -27,7 +27,6 @@ import time
 import urllib.error
 import urllib.request
 from collections import deque
-from pathlib import Path
 from typing import Any, Callable
 
 from ..config import Config
@@ -93,6 +92,13 @@ def _unsure(method: str) -> str:
     return " The call may have been carried out." if method == "tools/call" else ""
 
 
+def _holds(text: str, data: Any) -> bool:
+    try:
+        return json.loads(text) == data
+    except ValueError:
+        return False
+
+
 def _format_mcp_result(result: dict[str, Any]) -> str:
     """Flatten MCP `tools/call` result blocks into concise readable text."""
     if not isinstance(result, dict):
@@ -100,8 +106,8 @@ def _format_mcp_result(result: dict[str, Any]) -> str:
     is_err = bool(result.get("isError"))
     blocks = result.get("content")
     parts: list[str] = []
-    if isinstance(blocks, list) and (blocks or result.get("structuredContent") is None):
-        for item in blocks:
+    if isinstance(blocks, list) or result.get("structuredContent") is not None:
+        for item in blocks if isinstance(blocks, list) else ():
             if not isinstance(item, dict):
                 parts.append(str(item))
                 continue
@@ -117,8 +123,9 @@ def _format_mcp_result(result: dict[str, Any]) -> str:
                 parts.append(f"[Image block: {item.get('mimeType') or 'image'}]")
             else:
                 parts.append(json.dumps(item, ensure_ascii=False))
-    elif result.get("structuredContent") is not None:
-        parts.append(json.dumps(result["structuredContent"], ensure_ascii=False, indent=2))
+        data = result.get("structuredContent")
+        if data is not None and not any(_holds(part, data) for part in parts):  # a server should repeat it as text, but need not
+            parts.append(json.dumps(data, ensure_ascii=False, indent=2))
     else:
         parts.append(json.dumps(result, ensure_ascii=False, indent=2))
     text = "\n\n".join(p for p in parts if p).strip() or "(empty response)"

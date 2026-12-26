@@ -41,13 +41,26 @@ def _repo_root(config: Any) -> Path:
     return Path(__file__).resolve().parent.parent.parent
 
 
+def _spelled_out(command: str) -> str:
+    """A command with whole paths in place of those like `../../backups`, which mean another folder after each `cd`."""
+    here, steps = "/", re.split(r"([;&|()\n]+)", command)
+    for n, step in enumerate(steps):
+        words = [os.path.normpath(os.path.join(here, word)) if re.match(r"\.\.?$|[\w./][^/]*/|/", word) else word  # `$f/x` may be anywhere
+                 for word in re.split(r"([\s=<>]+)", step)]
+        steps[n] = "".join(words)
+        if went := re.match(r"\s*cd\s+([^\s-]\S*)", steps[n]):
+            here = os.path.join(here, went[1])
+    return "".join(steps)
+
+
 def _looks_destructive_to_self(command: str, home: Path, work_dir: Path) -> str | None:
     """Keep her from deleting the home database or its backups by accident. It is no lock: a shell can reach everything."""
     user = os.path.realpath(os.path.expanduser("~")).lower()
     text = re.sub(r"['\"\\]", "", f"cd {work_dir};{command}".replace("\\\n", " ")).lower()
-    for name, path in (("${home}", user), ("$home", user), ("~/", f"{user}/"), (str(home.resolve()).lower(), "@home"),
-                       ("${anima_home}", "@home"), ("$anima_home", "@home")):
+    for name, path in (("${home}", user), ("$home", user), ("~/", f"{user}/"), (str(home.resolve()).lower(), "/@home"),
+                       ("${anima_home}", "/@home"), ("$anima_home", "/@home")):
         text = text.replace(name, path)
+    text = _spelled_out(text).replace("/@home", "@home")
     text = re.sub(r"@home/+rooms/+\w[^\s;&|()]*", "room", text)  # a room holds neither of them
     removes = r"(?<![\w.-])(?:rm|rmdir|unlink|shred|truncate|-delete)(?!\S)"
     # The steps that remove something, and those that may say where. All others can read whatever they like.
@@ -111,6 +124,14 @@ def _read_beginning(pipe: Any, kept: bytearray, over: threading.Event) -> None:
     with pipe:
         while (part := pipe.read(65_536)) and not over.is_set():
             kept += part[:max(0, 4 * (MAX_OUTPUT_CHARS + 1) - len(kept))]  # a character has up to four bytes
+
+
+def _read_end(pipe: Any, kept: bytearray) -> None:
+    """The same for what counts at the end. An edit with an endless loop can print without end, too."""
+    with pipe:
+        while part := pipe.read(65_536):
+            kept += part
+            del kept[:-8000]
 
 
 def run_shell_command(
@@ -306,14 +327,22 @@ def _what_keeps_it_from_running(tree: Path, env: dict[str, str], db: Path) -> tu
     """Run the home of a source tree for a moment on a folder of its own. Returns how far it has come, and what it says about a failure."""
     with tempfile.TemporaryDirectory(prefix="anima-trial-") as home:
         _copy_tables(db, Path(home) / "anima.db")
+        said = bytearray()
+        trial = subprocess.Popen([sys.executable, "-c", _TRIAL, home], cwd=tree, env={**env, "HOME": home, "ANIMA_HOME": home},
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0)
+        reader = threading.Thread(target=_read_end, args=(trial.stderr, said), daemon=True)
+        reader.start()
         try:
-            res = subprocess.run([sys.executable, "-c", _TRIAL, home], cwd=tree, env={**env, "HOME": home, "ANIMA_HOME": home},
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace", timeout=120)
+            trial.wait(120)
         except subprocess.TimeoutExpired:
             return 0, "It did not stop again within two minutes."
-    if res.returncode == 0:
+        finally:
+            trial.kill()
+            trial.wait()
+            reader.join(5.0)
+    if trial.returncode == 0:
         return 99, ""  # further than any that fails
-    return max(0, res.returncode), res.stderr.strip()[-2000:] or f"It ended with exit code {res.returncode}."
+    return max(0, trial.returncode), said.decode("utf-8", errors="replace").strip()[-2000:] or f"It ended with exit code {trial.returncode}."
 
 
 def _run_self_checks(tree: Path, rel: Path, original: bytes | None, db: Path) -> tuple[bool, str]:

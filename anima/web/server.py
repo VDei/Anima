@@ -21,7 +21,7 @@ from typing import Any
 
 from ..channels.telegram import TelegramBridge
 from ..core.being import BeingRoom
-from ..core.world import World, is_creator_command
+from ..core.world import HomeInUse, World, is_creator_command
 from ..store import parse_row_id
 from ..timezones import find_zone
 from ..tools.documents import MAX_STATIC_IMAGE_BYTES, resolve_safe_room_attachment, validate_static_image_bytes
@@ -174,7 +174,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
             try:
                 val = json.loads(raw.decode("utf-8", errors="replace"))
                 return (val if isinstance(val, dict) else {}), 200, ""
-            except json.JSONDecodeError:
+            except ValueError:  # also a number of thousands of digits
                 return None, 400, "Invalid JSON body."
 
         def _serve_static(self, rel: str) -> None:
@@ -334,14 +334,14 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 return
 
             if path.startswith("/api/tts/"):
-                mid_str = path[len("/api/tts/"):].strip("/")
-                if not mid_str.isdigit():
+                mid = parse_row_id(path[len("/api/tts/"):].strip("/"))
+                if mid is None:
                     self._send_json({"error": "Invalid message ID"}, 400)
                     return
                 row = world.store.query_one(
                     "SELECT m.id, m.content, b.identity AS sender_identity "
                     "FROM messages m LEFT JOIN beings b ON b.id = m.sender_id WHERE m.id = ?",
-                    (int(mid_str),),
+                    (mid,),
                 )
                 if not row:
                     self._send_json({"error": "Message not found"}, 404)
@@ -376,6 +376,9 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     return
                 if len(parts) == 5 and parts[3] == "notes":
                     self._send_json({"versions": world.note_versions(urllib.parse.unquote(parts[2]), parse_row_id(parts[4]) or 0)})
+                    return
+                if len(parts) == 5 and parts[3] == "wakings":
+                    self._send_json({"steps": world.waking_steps(urllib.parse.unquote(parts[2]), parse_row_id(parts[4]) or 0)})
                     return
                 if len(parts) == 4 and parts[3] == "letters":
                     before = parse_row_id((qs.get("before") or [""])[0]) or 0
@@ -1035,10 +1038,19 @@ def create_server(world: World, *, host: str | None = None, port: int | None = N
 
 def run_ui(world: World, *, host: str | None = None, port: int | None = None, open_browser: bool = True) -> None:
     world.ensure_initialized()
-    world.start_background()
     tg = TelegramBridge(world)
+    try:
+        server = create_server(world, host=host, port=port, telegram=tg)
+    except OSError as exc:
+        raise SystemExit(f"The page cannot use port {world.config.ui_port if port is None else port}: {exc.strerror or exc}. "
+                         "Maybe the home is open there already. `--port` takes another one.") from None
+    try:
+        world.start_background()
+    except HomeInUse as exc:
+        server.server_close()
+        raise SystemExit(f"{exc} Maybe it runs as a service with `anima run`, which has no page. Then stop the service, and "
+                         "start `anima ui --no-browser` in its place: it does the same, and has one.") from None
     tg.start()
-    server = create_server(world, host=host, port=port, telegram=tg)
     addr, actual_port = server.server_address
     url = f"http://{addr}:{actual_port}"
     print(f"Anima home is alive at {url}")

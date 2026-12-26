@@ -465,10 +465,10 @@ class TTSEngine:
         return {str(k): int(v) for k, v in raw.items() if isinstance(v, (int, float))}
 
     def _record_usage(self, slot: str, chars: int) -> None:
-        key = self._month_key()
-        usage = self.monthly_usage()
-        usage[slot] = int(usage.get(slot, 0)) + int(chars)
-        self.store.kv_set(key, usage)
+        with self.store.tx():  # Telegram and the page can ask for a voice at the same moment
+            usage = self.monthly_usage()
+            usage[slot] = int(usage.get(slot, 0)) + int(chars)
+            self.store.kv_set(self._month_key(), usage)
 
     def status(self) -> dict[str, Any]:
         keys = self.config.get_google_tts_keys()

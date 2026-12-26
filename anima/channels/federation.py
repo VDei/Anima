@@ -28,7 +28,6 @@ import urllib.parse
 import urllib.request
 import uuid
 from contextlib import suppress
-from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
 
@@ -281,6 +280,13 @@ class FederationHub:
         self._http_server: ThreadingHTTPServer | None = None
         self._http_thread: threading.Thread | None = None
         self.listen_error = ""
+        if not self.store.kv_get("upgrade:federation_guests"):
+            with self.store.tx():
+                for row in self.store.query("SELECT key FROM kv WHERE key GLOB 'fed_reply:*' OR key GLOB 'fed_dialog:*'"):
+                    owner = json.loads(row["key"].split(":", 1)[1])[0]
+                    if owner[:1] == "\x1f":  # they wait for an entry, and earlier builds have not noted with which token they came
+                        self.store.kv_set(f"fed_guest:{owner}", True)
+                self.store.kv_set("upgrade:federation_guests", True)
 
     def listener_state(self) -> str:
         """'open', 'off', 'token' (there is none yet) or why the port could not be opened."""
@@ -530,7 +536,7 @@ class FederationHub:
             if self._is_another_home(peer, home):  # it only names the same ID. Nobody gets the answers to the letters that wait under it
                 lost = "\x00" + uuid.uuid4().hex
                 self._adopt_threads(home, lost)
-                self.store.kv_set(f"fed_guest:{lost}", True)
+                self.store.kv_set(f"fed_guest:{lost}", home)
             c.execute("DELETE FROM kv WHERE key = ?", (f"fed_guest:{home}",))
         place, last = [peer["url"], peer["token_env"]], self._binding(peer)
         self.store.kv_set(f"fed_instance:{peer['id']}", [*place, home, last[3] if last[2] == home else time.time(), name])
@@ -559,11 +565,14 @@ class FederationHub:
         return owner[:1] == "\x1f" or not (owner[:1] == "\x00" or self.get_peer(owner) or self.store.kv_get(f"fed_route:{owner}")
                                           or self.store.kv_get(f"fed_retired:{owner}"))
 
-    def _is_taken(self, tid: str, owners: set[str], name: str) -> bool:
-        """Whether a thread of this name is with another home. Several homes can call one "daily", and then an answer could go to the wrong one."""
+    def _is_taken(self, tid: str, owners: set[str], name: str, home: str) -> bool:
+        """Whether a thread of this name is with another home. Several homes can call one "daily", and then an answer could go to the wrong one.
+
+        Only this home itself may go on with the names of those that it began as a guest, before it got a token of its own.
+        """
         entries = {self._route(peer): peer["name"].lower() for peer in self.list_peers()}
         holders = {owner for owner in owners if owner in entries or owner[:1] == "\x1f"
-                   or owner[:1] == "\x00" and self.store.kv_get(f"fed_guest:{owner}")}
+                   or owner[:1] == "\x00" and self.store.kv_get(f"fed_guest:{owner}") not in (None, home)}
         # Who knows a made-up name is the same home with a new ID, or a copy of it. But if an entry has its name, an answer would go there.
         return bool(holders) and (not _MADE_UP_THREAD_RE.search(tid) or name in {entries.get(owner) for owner in holders})
 
@@ -673,8 +682,10 @@ class FederationHub:
             ping = self.ping_peer(peer["name"], tid=tid)
             if not ping.get("ok"):
                 return "", f"Peer unreachable: {_said(ping['error'])}"
-        route = kept()
-        return route, "" if route else "The selected peer does not match this thread."
+        if route := kept():
+            return route, ""
+        return "", "The selected peer does not match this thread." + (
+            " It began before the peer had a token of its own. Write to the peer without a thread_id." * any(self.store.kv_get(f"fed_guest:{o}") for o in owners))
 
     def _reply_target(self, peer: str, local: str, tid: str, requested: str) -> str:
         addresses = self.store.kv_get(self._reply_key(peer, local, tid), {}) if tid else {}
@@ -1170,7 +1181,8 @@ class FederationHub:
                 forged = listed and not peer
                 if not peer and (former or not found and self._refused_by_name(from_inst.lower())):
                     return {"ok": False, "status_code": 409, "error": "Peer is no longer registered."}
-                if not owners & {peer_key, *self._routes_of(peer_key), *map(self._route, found)} and self._is_taken(req_tid, owners, from_inst.lower()):
+                if not owners & {peer_key, *self._routes_of(peer_key), *map(self._route, found)} and self._is_taken(
+                        req_tid, owners, from_inst.lower(), peer_key):
                     return unclear
                 # Until an entry is known to lead to this home, its letters wait under its ID, and no answer can go to another one. But not
                 # among those of a home outside the list that has named the same ID.

@@ -114,12 +114,12 @@ class ComputerController:
         mode = str(self.config.computer_use_mode or "ask").lower()
         return mode == "always" or mode == "ask" and not {"", being_id}.isdisjoint(self._grants())
 
-    def _requests(self) -> list[dict[str, Any]]:
+    def _requests(self, *, hours: int = 12) -> list[dict[str, Any]]:
         """What the creator has not decided yet, oldest first and one for each resident. After half a day she can ask again."""
         first = self.store.kv_get(KV_PENDING)
         if not isinstance(first, dict) or not first.get("reason"):
             return []
-        since = (datetime.now(timezone.utc) - timedelta(hours=12)).isoformat()
+        since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
         return [r for r in ({key: value for key, value in first.items() if key != "next"}, *first.get("next", []))
                 if str(r.get("requested_at") or "") > since]
 
@@ -147,6 +147,7 @@ class ComputerController:
             "active": mode == "always" or bool(grants),
             "granted_until": max(grants.values(), default=""),
             "granted_to": [] if "" in grants else sorted(grants),
+            "grants": grants,  # each of them has an end of its own
             "pending": requests[0] if requests else None,  # the others are shown after it
             "waiting": len(requests),
             "platform": platform.system(),
@@ -180,16 +181,17 @@ class ComputerController:
         mins = min(480, int(raw))
         until = (datetime.now(timezone.utc) + timedelta(minutes=mins)).isoformat(timespec="seconds")
         with self.store.tx() as c:
+            earlier = self._requests(hours=48)
             asked = self._take_request(shown)
             who = str(asked["being_id"]) if asked else ""  # nobody has asked: it is for all of them
             grant = {"until": until, "minutes": mins, "granted_by": granted_by, "granted_at": utc_now(), "granted_to": who,
                      "beings": {**self._grants(), who: until}}
             self.store.kv_set(KV_GRANT, grant)
-            if asked:  # she may have gone to sleep since, and the time is running
-                self.tell(being_id=who, category="approval_decision", severity="urgent", title=f"Creator granted Computer Use for {mins} minutes",
-                          summary=f"You may use the computer until {until[:16]} UTC.\nYour request: {asked['reason']}",
-                          dedup_key=f"computer_use:{asked['requested_at']}")
-            else:
+            for one in [asked] if asked else earlier:  # she may have gone to sleep since, and the time is running. Or he answers only the next day
+                self.tell(being_id=one["being_id"], category="approval_decision", severity="urgent", title=f"Creator granted Computer Use for {mins} minutes",
+                          summary=f"You may use the computer until {until[:16]} UTC.\nYour request: {one['reason']}",
+                          dedup_key=f"computer_use:{one['requested_at']}")
+            if not asked:
                 c.execute("DELETE FROM kv WHERE key LIKE ?", (KV_REFUSED + "%",))
         self.store.log_event("computer_use_granted", grant)
         return grant
@@ -205,7 +207,8 @@ class ComputerController:
 
     def revoke_access(self, *, keep_requests: bool = False) -> list[str]:
         """The stop for everybody, also for those who still wait, unless he has their requests in sight. Returns who had access."""
-        with self.store.tx():
+        with self.store.tx() as c:
+            c.execute("DELETE FROM life_signals WHERE dedup_key LIKE 'computer_use:%' AND consumed_at IS NULL AND episode_id IS NULL")  # nobody has told her yet
             had = sorted(self._grants())
             ended = [row["id"] for row in self.store.query("SELECT id FROM beings")] if "" in had else had
             self.store.kv_set(KV_GRANT, {})

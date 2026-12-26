@@ -397,6 +397,27 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
 
 
+class PublicHops(urllib.request.HTTPRedirectHandler):
+    """Pages, feeds and calendars move, so redirects are followed, but not inside. A proxy connects by itself, so the address counts, not only the connection."""
+
+    http_error_308 = urllib.request.HTTPRedirectHandler.http_error_302  # Python 3.10 does not know it
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        ok, err = _is_public_url(newurl.partition("?")[0])
+        if not ok:
+            raise ValueError(err)
+        return super().redirect_request(req, fp, 307 if code == 308 else code, msg, headers, newurl)
+
+
+class SameServer(_NoRedirectHandler):
+    """For a request with a key: only to another address of the same server."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        if urllib.parse.urlsplit(newurl)[:2] == urllib.parse.urlsplit(req.full_url)[:2]:
+            return urllib.request.HTTPRedirectHandler.redirect_request(self, req, fp, code, msg, headers, newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _http_opener(url: str, *, block_redirects: bool = False) -> urllib.request.OpenerDirector:
     # The search services are on the internet, whatever the local DNS says. Only SearXNG can be a local one.
     handlers: list[Any] = [_NoRedirectHandler()] if block_redirects else proxy_handlers(url)
@@ -648,8 +669,7 @@ def read_webpage(
     text = ""
     final_url = safe_in_url
     try:
-        # Block HTTP redirects so a public URL cannot 302-bounce into localhost or link-local metadata IPs.
-        opener = urllib.request.build_opener(_NoRedirectHandler(), *deadline_handlers(2 * timeout, public_only=True))
+        opener = urllib.request.build_opener(PublicHops(), *deadline_handlers(2 * timeout, public_only=True))
         with opener.open(req, timeout=timeout) as resp:
             ctype = (resp.headers.get("Content-Type") or "").lower()
             raw = _read_bounded(resp, MAX_PAGE_BYTES, timeout)
@@ -664,10 +684,7 @@ def read_webpage(
         else:
             text = decoded.strip()
     except urllib.error.HTTPError as exc:
-        if exc.code in (301, 302, 303, 307, 308):
-            fetch_err = f"Refused HTTP {exc.code} redirect (security policy)."
-        else:
-            fetch_err = f"Failed to fetch page: HTTP {exc.code}"
+        fetch_err = f"Failed to fetch page: HTTP {exc.code}"
     except Exception as exc:
         fetch_err = f"Failed to fetch page: {redact_all_secrets(str(exc), tavily_api_key)[:MAX_ERROR_CHARS]}"
 

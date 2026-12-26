@@ -359,6 +359,9 @@ class LocalPlaywrightController:
                 sid, action, args, reply_q = item
                 act = str(action or "").strip().lower()
                 try:
+                    if browser is not None and not browser.is_connected():  # killed, for example for want of memory
+                        _teardown_all()
+
                     if act == "close":
                         _teardown_session(sid)
                         if not sessions:
@@ -448,6 +451,8 @@ class LocalPlaywrightController:
                             "error": f"Unknown browser action '{act}'. Valid: open, snapshot, screenshot, click, type, press, scroll, back, close.",
                         })
                 except Exception as exc:
+                    if "crashed" in str(exc):  # nothing works on this page any more
+                        _teardown_session(sid)
                     reply_q.put({"ok": False, "error": f"Browser action '{act}' failed: {exc}"})
         finally:
             _teardown_all()

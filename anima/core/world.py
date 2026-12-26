@@ -93,6 +93,10 @@ class _HomeLock:
         self._local.release()
 
 
+class HomeInUse(RuntimeError):
+    """Another process runs this home already."""
+
+
 class World:
     """The living home shared by all beings and their creator."""
 
@@ -209,7 +213,7 @@ class World:
         if self.store.kv_get("upgrade:telegram_letters"):
             return
         with self.store.tx() as c:
-            if not (self.config.get_telegram_token() and self.config.telegram_chat_id):
+            if not self.config.get_telegram_token():
                 c.execute("UPDATE messages SET delivered_telegram = -1 "
                           "WHERE sender_type = 'being' AND recipient_type = 'creator' AND delivered_telegram = 0")
             self.store.kv_set("upgrade:telegram_letters", True)
@@ -570,7 +574,8 @@ class World:
                         return {"ok": False, "command": cmd, "reply": str(exc)}
                 state = self.computer.status()
                 if cmd == "/deny_computer" and state["active"] and state["mode"] == "ask":
-                    reply += f" {self.names_of(state['granted_to'] or [''])} may go on until {state['granted_until'][:16]} UTC, /revoke_computer ends it."
+                    going_on = [f"{self.names_of([who])} may go on until {until[:16]} UTC" for who, until in sorted(state["grants"].items())]
+                    reply += f" {', '.join(going_on)}, /revoke_computer ends it."
                 self.publish("computer_use_updated", state)
                 return {"ok": True, "command": cmd, "reply": reply}
 
@@ -620,9 +625,8 @@ class World:
                 mons = self.monitors.list_monitors(bid)
                 if not mons:
                     return {"ok": True, "command": "/monitors", "reply": "No background monitors configured."}
-                lines = [f"- #{m['id']} [{m['kind']}] {m['name']} ({'on' if m['enabled'] else 'off'}, every {m['interval_minutes']}m)"
-                         + (f" - down: {m['last_state'].get('error') or 'not as expected'}" if m["enabled"] and m["last_state"].get("down")
-                            else f" - last look incomplete: {m['problem']}" if m["problem"] else "") for m in mons]
+                lines = [" - ".join(filter(None, (f"- #{m['id']} [{m['kind']}] {m['name']} ({'on' if m['enabled'] else 'off'}, every {m['interval_minutes']}m)",
+                                                  self.monitors.last_look(m)))) for m in mons]
                 return {"ok": True, "command": "/monitors", "reply": "Monitors:\n" + "\n".join(lines)}
 
             if cmd == "/tasks":
@@ -705,9 +709,7 @@ class World:
                 # Bind replies to the actual recipient in the letter transaction.
                 # Commands never reach this point.
                 key, quote = telegram_context
-                recent = self.store.kv_get("telegram_inbound_context", {})
-                recent[key] = {"sender": bid, "text": quote[:1600]}
-                self.store.kv_set("telegram_inbound_context", dict(list(recent.items())[-256:]))
+                self.store.note_telegram_letters("inbound", {key: {"sender": bid, "text": quote}})
             if advance_telegram_offset is not None and int(advance_telegram_offset) > 0:
                 next_off = int(advance_telegram_offset)
                 off_row = c.execute("SELECT value FROM kv WHERE key = 'telegram_offset'").fetchone()
@@ -1073,6 +1075,19 @@ class World:
         return self.store.query("SELECT content, saved_at FROM note_versions WHERE being_id = ? AND note_id = ? ORDER BY id DESC LIMIT 10",
                                 (being_id, note_id))
 
+    def waking_steps(self, being_id: str, episode_id: int) -> list[dict[str, Any]]:
+        """What the journal shows of a waking when somebody opens it."""
+        row = self.store.query_one("SELECT messages FROM episodes WHERE being_id = ? AND id = ?", (being_id, episode_id)) or {}
+        try:
+            return [
+                {"role": "tool", "tool_name": turn.get("tool_name"), "content": str(turn.get("content"))[:500]} if turn.get("role") == "tool"
+                else {"role": "assistant", "thinking": turn.get("thinking"), "text": turn.get("text"),
+                      "tool_calls": [{"name": call.get("name"), "arguments": call.get("arguments")} for call in turn.get("tool_calls") or []]}
+                for turn in json.loads(row.get("messages") or "[]") if turn.get("role") in ("assistant", "tool")
+            ]
+        except Exception:  # damaged
+            return []
+
     def being_overview(self, being_id: str) -> dict[str, Any]:
         being = self.get_being(being_id)
         if not being:
@@ -1092,22 +1107,11 @@ class World:
             (bid,),
         )
         memories = self.memory.recent_memories(bid, limit=40, include_superseded=True)
-        episodes = self.store.query(
-            "SELECT id, trigger, status, started_at, ended_at, model, steps, summary, mood, intention, consolidated, messages "
+        episodes = self.store.query(  # their steps would be megabytes at every refresh of the page, see waking_steps()
+            "SELECT id, trigger, status, started_at, ended_at, model, steps, summary, mood, intention, consolidated "
             "FROM episodes WHERE being_id = ? ORDER BY id DESC LIMIT 20",
             (bid,),
         )
-        for ep in episodes:
-            try:
-                # Only what the journal shows. The rest would be megabytes at every refresh of the page.
-                ep["messages"] = [
-                    {"role": "tool", "tool_name": turn.get("tool_name"), "content": str(turn.get("content"))[:500]} if turn.get("role") == "tool"
-                    else {"role": "assistant", "thinking": turn.get("thinking"), "text": turn.get("text"),
-                          "tool_calls": [{"name": call.get("name"), "arguments": call.get("arguments")} for call in turn.get("tool_calls") or []]}
-                    for turn in json.loads(ep["messages"] or "[]") if turn.get("role") in ("assistant", "tool")
-                ]
-            except Exception:
-                ep["messages"] = []
         room = BeingRoom(self.config.rooms_dir, bid)
         rels = self.store.query(
             "SELECT r.*, bf.name AS from_name, bt.name AS to_name FROM relationships r "
@@ -1368,7 +1372,7 @@ class World:
         if self._daemon_started:
             return
         if not self._daemon_lock.acquire():
-            raise RuntimeError("Another Anima daemon already owns this home.")
+            raise HomeInUse("Another Anima daemon already owns this home.")
         if time.monotonic() < 120:  # the computer itself has just started
             self._network_from = time.monotonic() + 20
         try:

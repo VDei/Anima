@@ -109,5 +109,7 @@ def list_ollama_models(base_url: str, *, timeout: float = 2.0) -> list[dict[str,
     models: list[dict[str, Any]] = []
     for row in data.get("models") or []:
         if isinstance(row, dict) and row.get("name"):
-            models.append({"id": str(row["name"]), "loaded": None, "context_length": None})
+            kind = f"{row['name']} {(row.get('details') or {}).get('family')}".lower()
+            if "embed" not in kind and "bert" not in kind:  # those for the memory cannot talk, and the newest one stands first
+                models.append({"id": str(row["name"]), "loaded": None, "context_length": None})
     return models

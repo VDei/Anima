@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 from typing import Any
 
 from ..store import Store, utc_now
-from .web import USER_AGENT, _is_public_url, _read_bounded, deadline_handlers, page_text, strip_tags, unescape
+from .web import USER_AGENT, PublicHops, _is_public_url, _read_bounded, deadline_handlers, page_text, strip_tags, unescape
 
 MAX_FEED_BYTES = 1_000_000
 
@@ -82,16 +82,6 @@ def parse_feed_xml(raw_xml: str | bytes, *, limit: int = 8) -> dict[str, Any]:
     return {"title": title or "Untitled Feed", "items": items}
 
 
-class _PublicHops(urllib.request.HTTPRedirectHandler):
-    """Feeds often move, so redirects are followed, but not inside. A proxy connects by itself, so the address counts, not only the connection."""
-
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
-        ok, err = _is_public_url(newurl.partition("?")[0])
-        if not ok:
-            raise ValueError(err)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
 def fetch_feed(url: str, *, limit: int = 8, timeout: float = 15.0) -> dict[str, Any]:
     ok, err = _is_public_url(url)
     if not ok:
@@ -101,7 +91,7 @@ def fetch_feed(url: str, *, limit: int = 8, timeout: float = 15.0) -> dict[str, 
         headers={"User-Agent": USER_AGENT, "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml"},
     )
     try:
-        with urllib.request.build_opener(_PublicHops(), *deadline_handlers(2 * timeout, public_only=True)).open(req, timeout=timeout) as resp:
+        with urllib.request.build_opener(PublicHops(), *deadline_handlers(2 * timeout, public_only=True)).open(req, timeout=timeout) as resp:
             raw, charset = _read_bounded(resp, MAX_FEED_BYTES, 2 * timeout), resp.headers.get_content_charset()
         try:  # without a charset in the header, the one in the first line of the XML counts
             parsed = parse_feed_xml(raw if b"\0" in raw[:4] else page_text(raw, charset), limit=limit)  # the parser knows UTF-16 itself

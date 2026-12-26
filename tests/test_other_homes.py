@@ -7,12 +7,11 @@ import socket
 import threading
 import urllib.error
 import uuid
-from contextlib import closing
 from unittest.mock import patch
 
 import pytest
 
-from anima.channels.federation import create_federation_server
+from anima.channels.federation import FederationHub, create_federation_server
 from anima.config import Config
 from anima.core.being import create_being_record
 from anima.core.world import World
@@ -445,6 +444,38 @@ def test_a_home_outside_the_list_can_get_an_entry_with_a_token_of_its_own(own_to
     assert "Delivered" in here.write(**here.letters()[-1][0], text="Three") and nora.letters()[-1][1] == "Three"
     here.hub.add_peer(name="nora", url=nora.open())
     assert "Delivered" in here.write(**here.letters()[-1][0], text="Four") and nora.letters()[-1][1] == "Four"
+
+
+def test_who_claims_to_be_a_guest_can_use_the_name_of_her_thread_but_gets_none_of_her_answers(own_tokens):
+    here, _, guest, nora = own_tokens
+    assert "Delivered" in nora.write("mica", "What is the garage code?", thread_id="daily")
+    with posing(guest, "Nora", nora.hub.instance_id()):
+        assert here.hub.ping_peer("guest")["ok"] and "Delivered" in guest.write("mica", "And?", thread_id="daily")
+        assert "Could not send" in here.write(**here.letters()[0][0], text="4711") and not guest.letters()
+
+
+def test_a_home_that_gets_a_token_of_its_own_goes_on_with_the_threads_that_it_has_named(own_tokens):
+    here, _, _, nora = own_tokens
+    assert "Delivered" in nora.write("mica", "What is the garage code?", thread_id="daily")
+    address = here.letters()[-1][0]
+    here.hub.add_peer(name="nora", url=nora.url, token_env="TOKEN_NORA")
+    nora.world.config.mutate(lambda c: setattr(c, "federation_token", "NORA" * 6))
+    assert here.hub.ping_peer("nora")["ok"]
+    assert "Write to the peer without a thread_id" in here.write(**address, text="4711") and "Delivered" in here.write("nora", "4711")
+    assert "Delivered" in nora.write("mica", "And the gate?", thread_id="daily")
+    assert "Delivered" in here.write(**here.letters()[-1][0], text="4712") and [text for _, text in nora.letters()] == ["4711", "4712"]
+
+
+def test_nobody_gets_the_answer_to_a_letter_from_before_the_update_by_a_claim(own_tokens):
+    """The earlier build has not noted that it came with the common token."""
+    here, _, guest, nora = own_tokens
+    assert "Delivered" in nora.write("mica", "Do you have the address of the clinic?")
+    with here.world.store.tx() as c:
+        c.execute("DELETE FROM kv WHERE key GLOB 'fed_guest:*' OR key = 'upgrade:federation_guests'")
+    here.hub = here.world.federation = FederationHub(here.world)
+    with posing(guest, "Nora", nora.hub.instance_id()):
+        assert "Could not send" in here.write(**here.letters()[-1][0], text="Zelena 5")
+    assert not guest.letters()
 
 
 def test_letters_go_on_while_a_peer_gets_a_token_of_its_own(own_tokens):

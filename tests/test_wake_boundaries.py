@@ -2648,7 +2648,7 @@ def test_removed_calendar_source_cannot_publish_in_flight(home, change):
     cfg.save()
     other = Config.load(cfg.home)
     mon = home.monitors.add_monitor(kind="calendar", name="Day")
-    read = Path.read_text
+    read = Path.read_bytes
 
     def change_source(path, *args, **kwargs):
         result = read(path, *args, **kwargs)
@@ -2659,7 +2659,7 @@ def test_removed_calendar_source_cannot_publish_in_flight(home, change):
             other.save()
         return result
 
-    with patch.object(Path, "read_text", change_source), patch("anima.tools.connectors._is_public_url",
+    with patch.object(Path, "read_bytes", change_source), patch("anima.tools.connectors._is_public_url",
             return_value=(False, "")), patch("anima.tools.connectors.subprocess.run", side_effect=OSError):
         result = home.monitors.run_monitor(mon)
     assert result["state"].get("skipped") and not result["signals"]
@@ -3320,7 +3320,7 @@ def test_distinct_calendar_monitors_cannot_erase_newer_scan(home, when):
     old = home.monitors.add_monitor(kind="calendar", name="Slow")
     new = home.monitors.add_monitor(kind="calendar", name="New")
     started, release = Event(), Event()
-    read, fetch = Path.read_text, home.connectors.fetch_calendar_events
+    read, fetch = Path.read_bytes, home.connectors.fetch_calendar_events
 
     def hold():
         started.set()
@@ -3339,7 +3339,7 @@ def test_distinct_calendar_monitors_cannot_erase_newer_scan(home, when):
         return events
 
     with closing(World(Config.load(home.config.home))) as second, ThreadPoolExecutor(1) as pool, patch.object(
-            Path, "read_text", slow), patch.object(home.connectors, "fetch_calendar_events", side_effect=delayed):
+            Path, "read_bytes", slow), patch.object(home.connectors, "fetch_calendar_events", side_effect=delayed):
         future = pool.submit(home.monitors.run_monitor, old, now_utc=now)
         try:
             assert started.wait(5)
@@ -3368,6 +3368,29 @@ def test_less_sensitive_monitor_updates_details_without_downgrading_pending_meet
     pending = home.monitors.unconsumed_signals("primary")
     assert len(pending) == 1 and pending[0]["severity"] == "urgent"
     assert "New room" in pending[0]["summary"] and home.get_being()["wake_requested_at"]
+
+
+def test_a_meeting_that_moves_and_comes_back_while_she_is_awake_is_told_each_time(home):
+    from pathlib import Path
+    add_calendar(home, ("a", "Dentist", 20, 50))
+    file = Path(home.config.calendar_ics_paths[0])
+    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    early, late = (f"{now + timedelta(minutes=minutes):%Y%m%dT%H%M%SZ}" for minutes in (20, 25))
+    moves = iter([(early, late), (late, early), ("", "")])  # and the next heartbeat looks again
+
+    def model(*args, messages, **kwargs):
+        move = next(moves, None)
+        if not move:
+            return sleep()
+        file.write_text(file.read_text().replace(*move))
+        home.monitors.run_monitor(home.monitors.list_monitors()[0])
+        return Reply(tool_calls=[ToolCall(id="n", name="list_notes", arguments={})]), "openai:main"
+
+    home.router.complete_with_failover.side_effect = model
+    home.wake_being("primary", "urgent_signal")
+    told = [turn["text"] for turn in home.router.complete_with_failover.call_args.kwargs["messages"] if turn["role"] == "user"]
+    starts = [f"{now + timedelta(minutes=minutes):%H:%M}" for minutes in (20, 25, 20)]
+    assert len(told) == 3 and all("Dentist" in text and start in text for text, start in zip(told, starts))
 
 
 @pytest.mark.parametrize("edited", [True, False])
@@ -3608,7 +3631,7 @@ def test_slow_briefing_read_cannot_reset_calendar_revision_cache(home):
     main.write_text(event)
     copy.write_text(event)
     started, release = Event(), Event()
-    read = Path.read_text
+    read = Path.read_bytes
     def delayed(path, *args, **kwargs):
         data = read(path, *args, **kwargs)
         if path == main and not started.is_set():
@@ -3616,7 +3639,7 @@ def test_slow_briefing_read_cannot_reset_calendar_revision_cache(home):
             assert release.wait(5)
         return data
     with closing(World(Config.load(cfg.home))) as other, ThreadPoolExecutor(1) as pool, patch.object(
-            Path, "read_text", delayed):
+            Path, "read_bytes", delayed):
         task = pool.submit(other.connectors.fetch_calendar_events, now_utc=now)
         try:
             assert started.wait(5)
@@ -6647,7 +6670,7 @@ def test_external_calendar_reuses_only_immediate_unpaused_read(home, pause):
     cfg.connectors_enabled = True
     cfg.calendar_cli_cmd = "fake-calendar"
     home.set_paused(pause)
-    results = [subprocess.CompletedProcess([], 0, stdout=result) for result in ("Lunch", "Dinner")]
+    results = [subprocess.CompletedProcess([], 0, stdout=result) for result in (b"Lunch", b"Dinner")]
     with patch("anima.tools.connectors.subprocess.run", side_effect=results) as read:
         assert home.proactive.trigger_briefing(manual=True)["calendar_events"] == 1
         if pause:
@@ -6847,7 +6870,7 @@ def test_external_calendar_reuse_is_bound_to_committed_delivery(home, stage):
     cfg.connectors_enabled = True
     cfg.calendar_cli_cmd = "fake-calendar"
     cfg.save()
-    results = [subprocess.CompletedProcess([], 0, stdout=result) for result in ("Lunch", "Dinner", "Dinner")]
+    results = [subprocess.CompletedProcess([], 0, stdout=result) for result in (b"Lunch", b"Dinner", b"Dinner")]
     with patch("anima.tools.connectors.subprocess.run", side_effect=results):
         home.set_paused(stage == "overlap")
         home.proactive.trigger_briefing(manual=True)

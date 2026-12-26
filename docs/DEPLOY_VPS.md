@@ -23,6 +23,22 @@ sudo apt update && sudo apt install -y python3 python3-venv python3-pip git ffmp
 
 ## 2. Clone & Install
 
+**On a server**, give Anima a user of its own first, so that Server Mode stays apart from root:
+
+```bash
+sudo useradd -m -s /bin/bash anima
+```
+
+Everything that follows is done as this user (`sudo -iu anima`, or over SSH with a key as in section 7), except the lines with `sudo`, which are for your own account.
+
+**Where the home lives:** its database, rooms and settings are kept in `~/.local/share/anima/home`, on a Mac in `~/Library/Application Support/Anima/home`. This guide uses `~/anima-home` on a server. Choose it before the first `anima` command: put this line at the very beginning of `~/.bashrc`, where commands over SSH find it, too, and log in again. In `.env` it has no effect.
+
+```bash
+export ANIMA_HOME="$HOME/anima-home"
+```
+
+Then install:
+
 ```bash
 git clone https://github.com/VDei/Anima.git
 cd Anima
@@ -93,6 +109,8 @@ anima service uninstall             # Clean removal
 ```
 *(Use `--dry-run` to preview the generated file first.)*
 
+The service is for the home of the shell that installs it, see `ANIMA_HOME` in section 2. Each user can have one such service. If it runs another home already, the command says so and changes nothing.
+
 On Linux this is a service of your own user, so `systemctl --user` needs a login session. Log in over SSH as that user. After `su - anima` or `sudo -iu anima` the command reports "Failed to connect to bus". So that the service starts with the server and stays when you log out, run once:
 
 ```bash
@@ -145,9 +163,6 @@ BROWSER_BRIDGE_TOKEN=your-random-hex-token
 # --- Optional: Remote Mac Computer Use Bridge Token ---
 # Shared Bearer token between `anima computer-bridge` (Mac) and VPS/Android Anima
 COMPUTER_USE_TOKEN=your-random-hex-token
-
-# --- Optional: Custom Home Data Directory ---
-# ANIMA_HOME=/var/lib/anima
 ```
 
 **Behind a proxy:** set `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` in the environment of the process (in the service unit, see section 6). In `.env` they have no effect. Local, LAN and Tailscale addresses are always reached directly. If only the proxy can look up outside names, add `ANIMA_PROXY_DNS=1` next to them.
@@ -162,14 +177,14 @@ Two easy ways — **no SSH tunnel needed** with the direct-paste flow:
 1. On the VPS:
    ```bash
    cd ~/Anima && source .venv/bin/activate
-   anima --home ~/anima-home chatgpt connect --no-browser
+   anima chatgpt connect --no-browser
    ```
 2. Open the printed `https://auth.openai.com/...` URL in your laptop browser and sign in.
 3. Your browser will redirect to `http://127.0.0.1:.../auth/callback?code=...` (the page will say "can't connect" — that's expected).
 4. Copy the **full URL from your browser's address bar**, paste it straight into the VPS terminal, and press **Enter** — Anima exchanges the code and saves `chatgpt_auth.json` (`0600`) with automatic token refresh!
 5. Check the exact live models unlocked on your subscription:
    ```bash
-   anima --home ~/anima-home chatgpt models
+   anima chatgpt models
    ```
 
 ### Option B: Automatic Callback via SSH Tunnel
@@ -177,7 +192,7 @@ Two easy ways — **no SSH tunnel needed** with the direct-paste flow:
    ```bash
    ssh -L 1455:127.0.0.1:1455 anima_vps
    ```
-2. Run `anima --home ~/anima-home chatgpt connect --no-browser` and sign in via your laptop browser — the callback completes automatically.
+2. Run `anima chatgpt connect --no-browser` and sign in via your laptop browser — the callback completes automatically.
 
 ---
 
@@ -200,7 +215,7 @@ Run Anima 24/7 on a cloud VPS while automatically using your Mac's local uncenso
    sudo tailscale up --hostname=anima-vps
    ```
    Open the printed Tailscale login link in your browser to authorize the VPS.
-3. **Point Anima's `splash` and/or `unsloth` providers to your Mac's Tailscale IP** in `~/anima-home/config.json` (or via Web UI **Settings → Splash Base URL / Unsloth Base URL**):
+3. **Point Anima's `splash` and/or `unsloth` providers to your Mac's Tailscale IP** in the `config.json` of the home (or via Web UI **Settings → Splash Base URL / Unsloth Base URL**):
    ```json
    "providers": {
      "splash": {
@@ -268,7 +283,7 @@ Let a 24/7 VPS or Android Anima politely request temporary GUI access to your Ma
 ## 6. Running 24/7 as a System Service
 
 ### Linux (`systemd`)
-Create a dedicated non-root user (`sudo useradd -m -s /bin/bash anima`) so `server_mode` stays cleanly isolated from root, then create `/etc/systemd/system/anima.service`:
+Create `/etc/systemd/system/anima.service` for the user of section 2. Use this or the service of section 6a, but not both:
 
 ```ini
 [Unit]
@@ -299,7 +314,7 @@ sudo systemctl enable --now anima
 sudo journalctl -u anima -f
 ```
 
-> To open the Web UI safely from your laptop without exposing port `8420` to the public internet, use SSH forwarding (`ssh -L 8420:127.0.0.1:8420 anima@vps`) and run `anima ui --no-browser` instead of `anima run` in `ExecStart`, or reach `127.0.0.1:8420` through Tailscale.
+> To open the Web UI safely from your laptop without exposing port `8420` to the public internet, use SSH forwarding (`ssh -L 8420:127.0.0.1:8420 anima@vps`) and run `anima ui --no-browser` instead of `anima run` in `ExecStart`, or reach `127.0.0.1:8420` through Tailscale. `anima ui` does everything that `anima run` does. The two cannot run beside each other in one home.
 
 ### macOS (`LaunchAgent` for Mac mini)
 Save `~/Library/LaunchAgents/com.anima.home.plist`:
@@ -323,6 +338,8 @@ Save `~/Library/LaunchAgents/com.anima.home.plist`:
     <!-- where MCP servers (npx, uvx), ffmpeg and pdftotext are found: the output of `echo $PATH` in the terminal -->
     <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
+  <key>StandardOutPath</key><string>/Users/YOUR_USER/Library/Logs/anima.log</string>
+  <key>StandardErrorPath</key><string>/Users/YOUR_USER/Library/Logs/anima.log</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
 </dict>
@@ -371,9 +388,8 @@ launchctl load -w ~/Library/LaunchAgents/com.anima.home.plist
       ServerAliveCountMax 3
   ```
   Add `alias anima_vps='ssh anima_vps'` and `alias anima_ui='ssh -L 8420:127.0.0.1:8420 anima_vps'` to `~/.zshrc` for one-word SSH access and secure Web UI tunneling (`http://127.0.0.1:8420`).
-- **Convenient VPS shell `PATH` (`/home/anima/.bashrc`):**
+- **Convenient VPS shell `PATH` (at the very beginning of `/home/anima/.bashrc`, beside the `ANIMA_HOME` of section 2):**
   ```bash
-  export ANIMA_HOME=/home/anima/anima-home
   export PATH="/home/anima/Anima/.venv/bin:$PATH"
   ```
 - **Server Mode:**
@@ -402,20 +418,25 @@ Then send `"Hello!"` (and a voice note) to your bot in Telegram — first messag
 When shipping new features or code updates to a live Anima server, never interrupt a being mid-waking. Follow this sleep-safe release sequence:
 
 ```bash
-cd ~/Anima
-git pull --ff-only
-.venv/bin/pytest -q
+# Each step only if the one before it has succeeded
+cd ~/Anima && git pull --ff-only && .venv/bin/pytest -q
 
 # Wait cleanly until all beings have status='sleeping'
 anima wait-sleep --timeout 300
 
 # Optional: leave a factual one-shot note delivered on their next natural waking
 anima release-note "Added <new ability or improvement> while you slept."
-
-# Restart while everyone is asleep (scheduled next_wake_at stays completely intact)
-sudo systemctl restart anima.service
-anima status
 ```
+
+If git says `Not possible to fast-forward`, a resident has changed her own code with `self_code`, which commits each edit. `git pull --rebase` puts her changes on top of the new version.
+
+Then restart while everyone is asleep (scheduled next_wake_at stays completely intact), with the command for your kind of service, and look with `anima status`:
+
+| Service | Restart | Stop | Start |
+|---|---|---|---|
+| Section 6a on Linux (`systemctl --user status anima` knows it) | `systemctl --user restart anima` | `systemctl --user stop anima` | `systemctl --user start anima` |
+| The unit of section 6 (`/etc/systemd/system/anima.service`) | `sudo systemctl restart anima` | `sudo systemctl stop anima` | `sudo systemctl start anima` |
+| On a Mac, both kinds | stop and start | `launchctl unload ~/Library/LaunchAgents/com.anima.home.plist` | `launchctl load ~/Library/LaunchAgents/com.anima.home.plist` |
 
 When each being wakes up naturally at her own scheduled time, she wakes up with the new code/capabilities active, receives her natural elapsed `Time sense` (sleep duration + time since last creator exchange), and sees the `Updated While You Slept` note once.
 
@@ -425,16 +446,17 @@ Each waking defaults to **`max_steps_per_wake = 50`** plus **`wrapup_steps_per_w
 
 ## 9a. Going Back to a Daily Copy
 
-Once a day the home copies its database to `backups/` and looks whether the copy is sound. If the database is damaged, the name of the copy ends in `-damaged.db`, the log says so, and the primary resident gets an urgent alert. `anima doctor` then names the newest sound copy. If the database is gone altogether, the home does not start, because a new life would push out the old copies one day after the other. Go back to a copy as the user that runs Anima:
+Once a day the home copies its database to `backups/` and looks whether the copy is sound. If the database is damaged, the name of the copy ends in `-damaged.db`, the log says so, the primary resident gets an urgent alert, and the bot tells you in Telegram. `anima doctor` then names the newest sound copy. If the database is gone altogether, the home does not start, because a new life would push out the old copies one day after the other. Go back to a copy as the user that runs Anima:
 
-```bash
-sudo systemctl stop anima.service              # on a Mac: launchctl unload ~/Library/LaunchAgents/com.anima.home.plist
-cd ~/anima-home
-mkdir damaged && mv anima.db* damaged/         # also anima.db-wal and anima.db-shm: left here, they would damage the copy, too
-cp backups/anima-20261225-000012.db anima.db   # the file that `anima doctor` has named
-anima doctor                                   # should say [OK]
-sudo systemctl start anima.service             # on a Mac: launchctl load ~/Library/LaunchAgents/com.anima.home.plist
-```
+1. Run `anima doctor`. It names the home and the copy.
+2. Stop the service with the command from the table in section 9. `anima service status` or `sudo systemctl status anima` must say that it does not run any more: a home that still runs goes on writing into the old database, and these letters are lost.
+3. In the folder of the home, put the damaged database aside and the copy in its place. The files `anima.db-wal` and `anima.db-shm` have to go with it, or they would damage the copy, too:
+
+   ```bash
+   cd ~/anima-home   # the folder that `anima doctor` has named
+   aside="damaged-$(date +%Y%m%d-%H%M%S)" && mkdir "$aside" && { mv anima.db* "$aside"/; cp backups/anima-20261225-000012.db anima.db; }
+   ```
+4. Run `anima doctor` again. It should say `[OK] Home database`. Then start the service.
 
 Letters and memories that are newer than the copy are lost. The rooms and the settings stay as they are.
 

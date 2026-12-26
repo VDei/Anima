@@ -103,7 +103,8 @@ def test_a_name_that_nobody_can_look_up_is_refused(monkeypatch):
 def test_a_feed_that_moves_is_followed_but_not_inside(private, monkeypatch):
     port = private.server_address[1]
     private.moved = f"http://127.0.0.1:{port}/moved"
-    monkeypatch.setattr(feeds, "_is_public_url", lambda url: (True, ""))
+    for module in (feeds, web):
+        monkeypatch.setattr(module, "_is_public_url", lambda url, **more: (True, ""))
     checked = []
 
     def public(ip):

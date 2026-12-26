@@ -1108,7 +1108,7 @@ def test_web_home_starts_the_bot_loop_without_a_token(home: World, monkeypatch) 
     home.config.mutate(lambda c: setattr(c, "telegram_bot_token", ""))
     monkeypatch.setattr(TelegramBridge, "start", start)
     with pytest.raises(Started):
-        run_ui(home, open_browser=False)
+        run_ui(home, port=0, open_browser=False)
 
 
 # ---- 3. An error in the middle of a waking must not leave a being awake ----

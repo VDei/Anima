@@ -4,13 +4,12 @@ Allows a being to delegate bounded background research or verification checks wi
 blocking her main conversation, while staying safe for phone/VPS hosting:
 - Strict read-only tool allowlist (zero shell, self_code, computer_use, messaging, or recursive spawning)
 - Uses `background_model` first (free local model when available)
-- Hard cap on concurrent tasks (`subagent_max_concurrent`, default 2) and steps (`subagent_max_steps`, default 10)
+- Hard cap on concurrent tasks (`subagent_max_concurrent`) and steps (`subagent_max_steps`)
 - Cooperative cancellation & live SSE status updates for Web UI Activity View
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import threading
 import uuid
@@ -19,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 from ..store import Store, utc_now
 from ..tools.output_buffer import OutputBuffer
 from ..tools.registry import ToolContext, available_tools, execute_tool
+from .episode import _was_cut
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -460,6 +460,8 @@ class SubagentRunner:
                     continue
                 if not final_text:
                     raise ValueError("No final report received from the model.")
+                if _was_cut(reply):
+                    final_text += "\n\n(Home) The report breaks off here: the answer of the model had reached its greatest length."
                 break
         except Exception as exc:
             status = "failed"
