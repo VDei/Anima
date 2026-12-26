@@ -115,13 +115,14 @@ def export_lora_dataset(store: Store, being_id: str, exports_dir: Path) -> dict[
     for path, part in ((train_path, train_samples), (valid_path, valid_samples)):
         write_private_bytes(path, "".join(json.dumps(s, ensure_ascii=False) + "\n" for s in part).encode("utf-8"))
 
+    batch = max(1, min(4, len(train_samples), len(valid_samples)))  # mlx-lm takes 4 and refuses a set that is smaller
     readme = (
         f"# Personal LoRA Dataset for {name} ({being_id})\n\n"
         f"Exported: {stamp} UTC\n"
         f"Total samples: {len(samples)} (train: {len(train_samples)}, valid: {len(valid_samples)})\n\n"
         "## Fine-tuning on Apple Silicon (mlx-lm)\n"
         "```bash\n"
-        f"mlx_lm.lora --model <your-mlx-base-model> --train --data {shlex.quote(str(out_dir))} --iters 200 "
+        f"mlx_lm.lora --model <your-mlx-base-model> --train --data {shlex.quote(str(out_dir))} --iters 200 --batch-size {batch} "
         f"--adapter-path {shlex.quote(str(out_dir / 'adapters'))}\n"
         "```\n\n"
         "## Fine-tuning with Unsloth\n"
@@ -138,6 +139,7 @@ def export_lora_dataset(store: Store, being_id: str, exports_dir: Path) -> dict[
         "total_samples": len(samples),
         "train_samples": len(train_samples),
         "valid_samples": len(valid_samples),
+        "batch_size": batch,
     }
 
 
@@ -177,6 +179,7 @@ def run_lora_training(
         "--train",
         "--data", exported["output_dir"],
         "--iters", str(max(10, int(iters))),
+        "--batch-size", str(exported["batch_size"]),
         "--adapter-path", str(adapter_out),
     ]
     try:

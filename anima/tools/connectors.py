@@ -38,6 +38,8 @@ RDATE_GROUP_GAP = 12 * 3600
 MAX_CALENDAR_BYTES = 20_000_000  # the link of Google holds all the years
 TOO_LARGE = "It has more than 20 MB."
 MAX_BESIDE, MAX_OVERLAPS, MAX_COUNTED = 25, 100_000, 500_000  # whoever publishes a calendar must not be able to hold up the home with it
+MAX_FOUND, MAX_DATES = 100_000, 50_000  # repetitions in the requested time, and single dates, in one calendar
+MAX_RULE, MAX_NAME = 300, 1000  # characters of a repeat rule, and of a title or an ID
 STALE_REVISION = "Older calendar revisions were ignored."
 PARTIAL_CALENDAR = "Partial calendar. Some events may be missing."
 NO_CALENDAR = "No calendar is connected yet."
@@ -77,7 +79,8 @@ _ACCOUNT_URGENT_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-_AMOUNT_RE = re.compile(r"(?:[$€£₴]\s*\d[\d\s,.]*|\d[\d\s,.]*\s*(?:UAH|USD|EUR|GBP|грн))", re.IGNORECASE)
+# A run of digits and blanks is tried only once, from its beginning. Tried from each digit on, a short letter full of them froze the home.
+_AMOUNT_RE = re.compile(r"[$€£₴]\s*\d[\d\s,.]*|(?<![\d\s,.])[\s,.]*(\d[\d\s,.]*(?:UAH|USD|EUR|GBP|грн))", re.IGNORECASE)
 
 
 _UNTRUSTED_EXT_TAG_RE = re.compile(r"<([\s/]*)untrusted_external_content\b(?:[^<>]{0,300}>)?", re.IGNORECASE)
@@ -200,6 +203,11 @@ def _unescape_ics(val: str) -> str:
     ).strip()
 
 
+def _name(text: str) -> str:
+    """A title or an ID. Every alert is saved with it, so a very long one is cut. The end tells it apart from others that begin like it."""
+    return text if len(text) <= MAX_NAME else f"{text[:MAX_NAME - 100]} … {_revision_key(text)[:16]}"
+
+
 def _content_line(line: str) -> tuple[str, str, str]:
     """Split property, parameters and value only at unquoted delimiters."""
     quoted = False
@@ -304,7 +312,8 @@ def _recurring_starts(
     start: datetime, tz: Any, rule: str, earliest: datetime, latest: datetime, all_day: bool = False,
     counted: list[int] | None = None,
 ) -> list[datetime]:
-    """Expand a recurrence in wall time. COUNT precedes EXDATE filtering. `counted` sums up its steps for a calendar."""
+    """Expand a recurrence in wall time. COUNT precedes EXDATE filtering. `counted` sums up its steps, and what it finds, for a calendar."""
+    counted = [0, 0] if counted is None else counted
     parts = dict(pair.split("=", 1) for pair in rule.split(";") if "=" in pair)
     freq = parts.get("FREQ")
     by_month = freq in ("MONTHLY", "YEARLY")
@@ -327,12 +336,12 @@ def _recurring_starts(
     if by_month:
         begin, last = max(first, earliest.astimezone(tz).date()), latest.astimezone(tz).date()
         if count is not None:  # it counts from the first one on
-            begin, counted = first, [0] if counted is None else counted
+            begin = first
             counted[0] += (last.year - first.year + 1) * 12
             if counted[0] > MAX_COUNTED:
                 raise ValueError("Too many repetitions to count")
         dates = _monthly_dates(parts, interval, first, begin, last)
-        return _wall_times(local_start, tz, ((day - first).days for day in dates), earliest, latest, all_day, count)
+        return _wall_times(local_start, tz, ((day - first).days for day in dates), earliest, latest, all_day, count, counted)
     days = {_WEEKDAYS.index(d) for d in parts["BYDAY"].split(",")} if "BYDAY" in parts else set()
     # Represent a repeating block by its valid day offsets. For filtered DAILY
     # rules the weekday pattern repeats every seven intervals.
@@ -354,17 +363,16 @@ def _recurring_starts(
     # Only revisit earlier blocks when a timezone gap can affect the count.
     if (count is not None and not isinstance(tz, timezone)
             and count <= (last_day // period + 1) * len(offsets)):
-        counted = [0] if counted is None else counted
         if counted[0] + count > MAX_COUNTED:
             raise ValueError("Too many repetitions to count")
         counted[0] += count
         first_block = 0
     every = (block * period + delta for block in range(first_block, last_day // period + 1) for delta in offsets)
-    return _wall_times(local_start, tz, every, earliest, latest, all_day, None if count is None else count - first_block * len(offsets))
+    return _wall_times(local_start, tz, every, earliest, latest, all_day, None if count is None else count - first_block * len(offsets), counted)
 
 
 def _wall_times(
-    local_start: datetime, tz: Any, days: Iterable[int], earliest: datetime, latest: datetime, all_day: bool, count: int | None,
+    local_start: datetime, tz: Any, days: Iterable[int], earliest: datetime, latest: datetime, all_day: bool, count: int | None, counted: list[int],
 ) -> list[datetime]:
     """The first `count` repetitions, so many days after the start each, as far as they lie in the window."""
     result: list[datetime] = []
@@ -380,7 +388,8 @@ def _wall_times(
         if count is not None:
             count -= 1
         if earliest <= occurrence:
-            if len(result) >= 5000:
+            counted[1] += 1  # a daily entry that lasts for years is there thousands of times at once
+            if len(result) >= 5000 or counted[1] > MAX_FOUND:
                 raise ValueError("Too many occurrences in the requested calendar window")
             result.append(occurrence)
     return result
@@ -407,7 +416,7 @@ def _read_components(
     """`skipped` receives the UID of an entry left out only for its time zone, and "" for a damaged one."""
     components = []
     cur: dict[str, Any] | None = None
-    in_valarm = 0
+    in_valarm = dates = 0
     for line in _unfold_ics_lines(ics_text):
         u = line.strip().upper()
         if u == "BEGIN:VEVENT":
@@ -445,6 +454,13 @@ def _read_components(
         if cur is None or in_valarm > 0 or ":" not in line:
             continue
         prop, params, val = _content_line(line)
+        if prop in ("EXDATE", "RDATE"):
+            dates += (val.count(",") + 1) * (1 + len(params) // 100)  # the parameters are read again for each of them
+            if dates > MAX_DATES:
+                cur["invalid_time"] = True
+                if warnings is not None:
+                    warnings.append("Too many single dates in the calendar. Entry skipped.")
+                continue
         if prop in ("DTSTART", "DTEND", "RECURRENCE-ID", "EXDATE", "RDATE"):
             # Never guess local time for an unsupported explicit timezone.
             values = val.split(",") if prop in ("EXDATE", "RDATE") else [val]
@@ -456,7 +472,7 @@ def _read_components(
                     warnings.append("Unknown calendar timezone or invalid local time. Entry skipped.")
                 continue
         if prop == "UID":
-            cur["uid"] = val.strip()
+            cur["uid"] = _name(val.strip())
         elif prop == "SEQUENCE":
             if re.fullmatch(r"[0-9]{1,10}", val.strip()):
                 cur["sequence"] = int(val)
@@ -465,7 +481,7 @@ def _read_components(
             if stamp and not all_day:
                 cur[prop] = stamp.astimezone(timezone.utc).isoformat(timespec="seconds")
         elif prop == "SUMMARY":
-            cur["summary"] = _unescape_ics(val)
+            cur["summary"] = _name(_unescape_ics(val))
         elif prop == "DESCRIPTION":
             cur["description"] = _unescape_ics(val)
         elif prop == "LOCATION":
@@ -487,7 +503,7 @@ def _read_components(
         elif prop in ("EXDATE", "RDATE"):
             cur.setdefault(prop.lower() + "s", []).extend((v.strip(), params) for v in val.split(","))
         elif prop == "RRULE":
-            cur["rrule"] = val.strip()
+            cur["rrule"] = val.strip() if len(val) <= MAX_RULE else "TOO LONG"
         elif prop == "ATTENDEE":
             addr = re.sub(r"^mailto:", "", val.strip(), flags=re.IGNORECASE)
             label = _parameter(params, "CN") or addr
@@ -630,7 +646,7 @@ def _range_instances(
                     right = window_end - delta + margin
                     slots.update(_recurring_starts(master["start_dt"], tz, master["rrule"].upper(),
                                                    left, min(right, until) if until else right, bool(master.get("all_day")),
-                                                   counted.setdefault(master.get("_source_id"), [0])))
+                                                   counted.setdefault(master.get("_source_id"), [0, 0])))
                 for slot in slots:
                     if (slot <= anchor or (until and slot >= until) or (uid, slot) in detached
                             or _revision_key(slot) in excluded):
@@ -718,7 +734,7 @@ def _expand_components(
                     try:
                         lookback = nominal + elapsed + (timedelta(days=1) if nominal else timedelta())
                         starts = _recurring_starts(start_dt, ev_tz, rrule, window_start - lookback, window_end, base_ev["all_day"],
-                                                   counted.setdefault(cur.get("_source_id"), [0]))
+                                                   counted.setdefault(cur.get("_source_id"), [0, 0]))
                     except (ValueError, OverflowError):
                         valid_series = False
                         if warnings is not None:
@@ -895,7 +911,7 @@ def upcoming_meeting_prep(
 def classify_email_triage(subject: str, sender: str, body: str) -> dict[str, Any]:
     """Deterministic zero-LLM email triage for bills/invoices, account/security alerts, and normal mail."""
     blob = f"{subject}\n{sender}\n{body[:2500]}"
-    amounts = [m.group(0).strip() for m in _AMOUNT_RE.finditer(blob)][:3]
+    amounts = [(m[1] or m[0]).strip() for m in _AMOUNT_RE.finditer(blob)][:3]
     if _ACCOUNT_URGENT_RE.search(blob):
         return {
             "category": "account_update",
@@ -1320,6 +1336,7 @@ class ConnectorManager:
                                 exclusions.setdefault(uid, {})[slot] = _exclusion_rank(value)
                                 exclusion_origins.setdefault(uid, {}).setdefault(slot, set()).update(owners_left)
                 retained = []
+                without: dict[str, set[str]] = {}  # one for all copies of an entry, as there can be thousands of both
                 for item in components:
                     if not item.get("uid"):
                         retained.append(item)
@@ -1337,7 +1354,9 @@ class ConnectorManager:
                     else:
                         item["_verified_series"] = uid in verified_series
                         item["_cached_exdates"] = excluded
-                        item["_excluded_slots"] = excluded.keys() | set(absent)
+                        if uid not in without:
+                            without[uid] = excluded.keys() | set(absent)
+                        item["_excluded_slots"] = without[uid]
                     retained.append(item)
                 components = retained
             for uid, boundaries in ranges.items():
@@ -1347,10 +1366,10 @@ class ConnectorManager:
                         continue
                     changes.append({"range_uid": uid, "boundary": boundary, "rank": ranks[uid][slot]})
             if ranges:
+                anchors = {uid: [datetime.fromisoformat(t) for t in boundaries.values()] for uid, boundaries in ranges.items()}
                 for item in components:
                     if item.get("uid") and not item.get("recurrence_id"):
-                        boundaries = ranges.get(digest(item["uid"]), {})
-                        item["_range_boundaries"] = [datetime.fromisoformat(t) for t in boundaries.values()]
+                        item["_range_boundaries"] = anchors.get(digest(item["uid"]), [])
             # Expansion and queue reconciliation occur after this transaction.
             # Replay confirmed removals through a crash or a superseding scan
             # until delivered, withdrawn, or replaced by an actual occurrence.
@@ -1465,13 +1484,13 @@ class ConnectorManager:
             except (OSError, ValueError, OverflowError, RuntimeError):
                 problems.append(f"Calendar file #{index} unavailable.")
 
-        opener = urllib.request.build_opener(PublicHops(), *deadline_handlers(15.0, public_only=True))
         for index, url in enumerate(sources[1], 1):
             try:
                 ok, _ = _is_public_url(calendar_address(url))
                 if not ok:
                     raise ValueError("Invalid calendar URL")
                 req = urllib.request.Request(calendar_address(url), headers={"User-Agent": "Anima/1.0 CalendarConnector"})
+                opener = urllib.request.build_opener(PublicHops(), *deadline_handlers(15.0, public_only=True))  # each has its own 15 seconds
                 with opener.open(req, timeout=15) as resp:
                     raw = _read_bounded(resp, MAX_CALENDAR_BYTES, timeout=15.0)
                 add_ics(_joined(raw), "ics_url", self._source_id("url", url))

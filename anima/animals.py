@@ -217,8 +217,8 @@ class AnimalHouse:
         count = self.store.query_one("SELECT COUNT(*) AS n FROM animals")
         if count and int(count["n"]) >= int(self.config.max_animals):
             raise ValueError(f"Home animal limit reached ({self.config.max_animals}).")
-        sp = str(species or "").strip().lower()[:40]
-        nm = str(name or "").strip()[:48]
+        sp = " ".join(str(species or "").split()).lower()[:40]  # with a line break it could look like the head of a letter
+        nm = " ".join(str(name or "").split())[:48]
         if not sp:
             raise ValueError("Please choose what kind of animal to adopt (e.g. cat, dog, fox, parrot, hedgehog).")
         if not nm:
@@ -263,7 +263,7 @@ class AnimalHouse:
         now = utc_now()
 
         if action == "rename":
-            cleaned = new_name.strip()[:48]
+            cleaned = " ".join(new_name.split())[:48]
             if not cleaned:
                 return "Please provide a new name."
             with self.store.tx() as c:

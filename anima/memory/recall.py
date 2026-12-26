@@ -337,6 +337,12 @@ class MemoryEngine:
                 ).fetchone()
                 if old_row is None:
                     sup_target = None
+                elif newer := c.execute(
+                    "SELECT id FROM memories WHERE being_id = ? AND content = ? AND id > ? AND superseded_by IS NULL AND archived = 0 ORDER BY id DESC",
+                    (being_id, text, sup_target),
+                ).fetchone():  # she has saved these words since then, and a copy would be the next duplicate
+                    c.execute("UPDATE memories SET superseded_by = ? WHERE id = ?", (newer["id"], sup_target))
+                    return int(newer["id"])
             cur = c.execute(
                 "INSERT INTO memories(being_id, kind, content, importance, tags, episode_id, created_at, last_accessed) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",

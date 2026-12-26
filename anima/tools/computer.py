@@ -5,7 +5,7 @@ Modes (`config.computer_use_mode`):
   (`request_access`), which notifies the creator in Web UI & Telegram; once approved
   for N minutes, she can see the screen (`screenshot`), open apps, click, scroll,
   type Unicode text, and press hotkeys until the timer ends or the creator revokes.
-- "always": always granted (ideal for a dedicated Mac mini or desktop VM).
+- "always": always granted (ideal for a dedicated Mac mini or desktop VM), until the creator revokes: then it is "ask".
 - "off": completely disabled.
 
 Implemented in pure Python stdlib on macOS (screencapture, sips, CoreGraphics via
@@ -18,6 +18,7 @@ import base64
 import ctypes
 import logging
 import platform
+import re
 import shutil
 import struct
 import subprocess
@@ -59,7 +60,7 @@ def _mac_quartz():
     cg.CGEventSetIntegerValueField.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int64]
     cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
     cg.CFRelease.argtypes = [ctypes.c_void_p]
-    cg.CGEventCreateScrollWheelEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32]
+    cg.CGEventCreateScrollWheelEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32]  # what follows is variadic
     cg.CGEventCreateScrollWheelEvent.restype = ctypes.c_void_p
     cg.CGMainDisplayID.restype = ctypes.c_uint32
     for measure in (cg.CGDisplayPixelsWide, cg.CGDisplayPixelsHigh):  # in points, like the mouse
@@ -177,6 +178,11 @@ class ComputerController:
 
     def grant_access(self, minutes: int | str = 30, *, granted_by: str = "creator", shown: dict[str, Any] | None = None) -> dict[str, Any]:
         """Let the resident who asked use the computer. `shown` is the request that the creator has read, otherwise it is the oldest."""
+        mode = str(self.config.computer_use_mode).lower()
+        if mode in ("off", "always"):  # "granted for 30 minutes" would be true in neither
+            raise ValueError(("Computer Use is switched off, so nobody has got access." if mode == "off" else
+                              "Computer Use is always allowed here, also after these minutes.")
+                             + " To allow it for a time, first switch it to `ask`, in Settings or with `anima computer mode ask`.")
         # Only an omitted duration gets the default. Never extend a typo to 30 minutes.
         raw = str(minutes).strip()
         if len(raw) > 19 or not raw.isascii() or not raw.isdecimal() or not int(raw):
@@ -209,10 +215,20 @@ class ComputerController:
         return asked
 
     def revoke_access(self, *, keep_requests: bool = False) -> list[str]:
-        """The stop for everybody, also for those who still wait, unless he has their requests in sight. Returns who had access."""
+        """The stop for everybody, also for those who still wait, unless he has their requests in sight.
+
+        Returns who had access. Raises ValueError if they still have it.
+        """
+        self.config.refresh()
+        always = str(self.config.computer_use_mode).lower() == "always"
+        if always:  # nobody needs a permission there, so ending those that he has given would stop nobody
+            saved = self.config.mutate(lambda cfg: setattr(cfg, "computer_use_mode", "ask"))
+            if not saved["ok"]:
+                raise ValueError("The stop has failed. Computer Use is always allowed here and goes on, because the change to `ask` could not be "
+                                 f"saved: {saved['error']}. If it has to end now, stop the home.")
         with self.store.tx() as c:
             c.execute("DELETE FROM life_signals WHERE dedup_key LIKE 'computer_use:%' AND consumed_at IS NULL AND episode_id IS NULL")  # nobody has told her yet
-            had = sorted(self._grants())
+            had = [""] if always else sorted(self._grants())
             ended = [row["id"] for row in self.store.query("SELECT id FROM beings")] if "" in had else had
             self.store.kv_set(KV_GRANT, {})
             if not keep_requests:
@@ -420,7 +436,7 @@ class ComputerController:
     def _scroll(self, sys_name: str, dx: int, dy: int) -> dict[str, Any]:
         if sys_name == "Darwin":
             cg = _mac_quartz()
-            ev = cg.CGEventCreateScrollWheelEvent(None, _kCGScrollEventUnitLine, 2, int(dy), int(dx))
+            ev = cg.CGEventCreateScrollWheelEvent(None, _kCGScrollEventUnitLine, 2, int(dy), ctypes.c_int32(int(dx)))
             cg.CGEventPost(_kCGHIDEventTap, ev)
             cg.CFRelease(ev)
             return {"ok": True, "message": f"Scrolled (dx={dx}, dy={dy})."}
@@ -450,14 +466,20 @@ class ComputerController:
             mod_map = {"cmd": "command down", "command": "command down", "ctrl": "control down", "control": "control down",
                        "alt": "option down", "option": "option down", "shift": "shift down"}
             code_map = {"return": 36, "enter": 36, "tab": 48, "space": 49, "escape": 53, "esc": 53, "backspace": 51,
-                        "delete": 51, "up": 126, "down": 125, "left": 123, "right": 124}
-            mods = [mod_map[k.lower()] for k in keys[:-1] if k.lower() in mod_map]
-            main_key = keys[-1].lower()
+                        "delete": 51, "up": 126, "down": 125, "left": 123, "right": 124, "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
+                        "forwarddelete": 117, "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100, "f9": 101,
+                        "f10": 109, "f11": 103, "f12": 111}
+            *held, main_key = [k.lower() if len(k) == 1 else re.sub(r"[\s_-]", "", k.lower()) for k in keys]
+            if unknown := [k for k in held if k not in mod_map]:
+                return {"ok": False, "error": f"Nothing was pressed: '{unknown[0]}' cannot be held. Known are {', '.join(mod_map)}."}
+            if len(main_key) != 1 and main_key not in code_map:  # `keystroke` would write the name into the document
+                return {"ok": False, "error": f"Nothing was pressed: there is no key '{main_key}'. Known are single characters and {', '.join(code_map)}."}
+            mods = [mod_map[k] for k in held]
             using = f" using {{{', '.join(mods)}}}" if mods else ""
             if main_key in code_map:
                 script = f'tell application "System Events" to key code {code_map[main_key]}{using}'
             else:
-                safe = main_key.replace('"', '\\"')
+                safe = main_key.replace("\\", "\\\\").replace('"', '\\"')
                 script = f'tell application "System Events" to keystroke "{safe}"{using}'
             ok, out = _osascript(script)
             return {"ok": ok, "message": f"Pressed {'+'.join(keys)}." if ok else out}

@@ -241,8 +241,8 @@ def consolidate_sleep(
             insights = [str(x).strip() for x in raw_ins if str(x).strip()][:3]
         raw_threads = parsed.get("focus_threads")
         if isinstance(raw_threads, list):
-            unseen = focus_threads if stuck else []  # they stay, and new ones get the room that is left
-            focus_threads = [*dict.fromkeys([*unseen, *(str(x).strip() for x in raw_threads if str(x).strip())])][:5]
+            unseen = focus_threads if stuck else []  # three of them stay. If only such dreams work, there must be room for something new
+            focus_threads = [*dict.fromkeys([*unseen[:3], *(str(x).strip() for x in raw_threads if str(x).strip()), *unseen[3:]])][:5]
         raw_mm = parsed.get("mental_models")
         if isinstance(raw_mm, list):
             for item in raw_mm[:8]:

@@ -342,7 +342,7 @@ def format_lint_report(report: dict[str, Any], *, compact: bool = False) -> str:
             ]
             lines.append("- Near-duplicate active memories (consider consolidating via `supersedes_id`): " + "; ".join(items))
         else:
-            lines.append("- Near-duplicate active memories (can consolidate with `remember(..., supersedes_id=<older_id>)`):")
+            lines.append("- Near-duplicate active memories (to keep only the newer one, `remember` it word for word as in `recall`, with supersedes_id=<older_id>):")
             for d in dups[:cap]:
                 lines.append(
                     f"  - #{d['older_id']} ~ #{d['newer_id']} ({int(d['similarity'] * 100)}%): "

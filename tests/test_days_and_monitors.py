@@ -3,11 +3,14 @@
 import hashlib
 import http.server
 import json
+import logging
 import os
+import re
 import socket
 import sys
 import threading
 import time
+import tracemalloc
 import zoneinfo
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -135,6 +138,19 @@ def test_an_overlap_that_was_solved_and_comes_back_is_told_again(home, meanwhile
     assert told == [24, 15]
 
 
+def test_an_overlap_that_was_solved_and_comes_back_in_the_other_calendar_is_told_again(home):
+    """He enters the same appointment again, on the phone, where another calendar is preselected."""
+    home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 0})
+    dentist, private, told = event("Dentist", NOON + timedelta(minutes=30)), home.config.home / "private.ics", []
+    for hours in range(24, 3, -1):
+        calendar(home, event("Interview", NOON), *([dentist] if hours > 20 else []))
+        private.write_text("\n".join(["BEGIN:VCALENDAR", *([dentist.replace("UID:Dentist", "UID:new")] if hours <= 15 else []), "END:VCALENDAR"]))
+        home.config.calendar_ics_paths.append(str(private))
+        told += [hours for look in home.monitors.tick_due(now_utc=NOON - timedelta(hours=hours)) for s in look["signals"] if s["created"]]
+        an_hour_later(home)
+    assert told == [24, 15]
+
+
 @pytest.mark.parametrize("meetings, told", [
     ((14, 15), "Tue 08"), ((8, 9), "Mon 22"), ((-16, -15), "Tue 01"), ((-13, -12), "Tue 08"), ((-7, -6), "Tue 08"),
 ], ids=["tomorrow", "seen before", "early this morning", "later this morning", "in the afternoon"])
@@ -174,6 +190,17 @@ def test_an_overlap_that_repeats_every_day_wakes_her_once(home):
         an_hour_later(home)
     assert told == [(0, "urgent"), (0, "urgent"), (20, "normal"), (44, "normal"), (68, "normal"),  # at eight in the morning, for the day after
                     (72, "urgent"), (72, "urgent"), (92, "normal"), (116, "normal"), (140, "normal")]
+
+
+def test_an_overlap_of_every_day_wakes_her_once_also_if_she_looks_only_half_a_day_ahead(home):
+    """The one of yesterday is over then, but she has heard of it."""
+    home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 0, "hours_ahead": 12})
+    calendar(home, event("Focus time", NOON - timedelta(days=9), 180, RRULE="FREQ=DAILY"),
+             event("Daily call", NOON - timedelta(days=9, hours=-1), 15, RRULE="FREQ=DAILY"))
+    for hours in range(24 * 4):
+        home.monitors.tick_due(now_utc=NOON + timedelta(hours=hours))
+        an_hour_later(home)
+    assert [s["severity"] for s in signals(home, "calendar_conflict")] == ["urgent"] + ["normal"] * 4
 
 
 @pytest.mark.parametrize("other", ["the same", "in another zone", "free in one of them"])
@@ -293,12 +320,72 @@ def test_an_overlap_is_found_behind_a_large_conference(home):
     [event(f"n{n}", NOON) for n in range(20_000)],
     ["\n".join(["BEGIN:VEVENT", f"UID:n{n}", "DTSTART;TZID=Europe/Kyiv:00010103T100000", "RRULE:FREQ=DAILY;COUNT=738000", "END:VEVENT"]) for n in range(60)],
     [event("n", NOON).replace("SUMMARY:n", "SUMMARY:n" + "\n n" * 1_000_000)],
-])
+    # what would be multiplied: a long parameter by many dates, and a long rule by many months
+    [event("n", NOON).replace("END:", f"EXDATE;X={'x' * 50_000}:{','.join(['20260317T120000Z'] * 3000)}\nEND:")],
+    [event(f"n{n}", NOON, RRULE="FREQ=MONTHLY;COUNT=99999999;BYDAY=" + ",".join(f"{week}{day}" for week in range(1, 70) for day in ("MO", "TU")))
+     .replace("DTSTART:2026", "DTSTART:0001") for n in range(20)],
+], ids=["overlaps", "counted", "folded", "parameter", "rule"])
 def test_a_calendar_of_somebody_else_cannot_hold_up_the_home(home, entries):
     calendar(home, *entries)
     monitor, start = home.monitors.add_monitor(kind="calendar", name="Calendar"), time.monotonic()
     home.monitors.run_monitor(monitor, now_utc=NOON - timedelta(hours=1))
     assert time.monotonic() - start < 6 and len(signals(home)) <= 20
+
+
+def dates(first, count, step=timedelta(minutes=1)):
+    return ",".join(f"{first + n * step:%Y%m%dT%H%M%SZ}" for n in range(count))
+
+
+SERIES = [event("n", NOON - timedelta(days=9), RRULE="FREQ=DAILY", SEQUENCE=n) for n in range(2000)]
+
+
+@pytest.mark.parametrize("entries, said", [
+    ([event("n", NOON, RRULE="FREQ=DAILY", EXDATE=dates(NOON - timedelta(days=90), 60_000))], "Too many single dates"),
+    ([*SERIES, event("n", NOON - timedelta(days=9), RRULE="FREQ=DAILY", SEQUENCE=2000, EXDATE=dates(NOON - timedelta(days=9), 1000))], ""),
+    ([*SERIES, *(event("n", NOON, **{"RECURRENCE_ID;RANGE=THISANDFUTURE": dates(NOON - timedelta(days=9, minutes=-n), 1)}) for n in range(400))], ""),
+], ids=["excluded dates", "copies and excluded dates", "copies and changes"])
+def test_nor_can_it_fill_the_memory_or_the_disk(home, entries, said):
+    calendar(home, *entries)
+    monitor = home.monitors.add_monitor(kind="calendar", name="Calendar")
+    tracemalloc.start()
+    try:
+        for _ in range(2):  # the second look compares with the first one
+            state = home.monitors.run_monitor(monitor, now_utc=NOON - timedelta(hours=1))["state"]
+        most = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert most < 25_000_000 and said in " ".join(state["warnings"]) and bool(said) == bool(state["warnings"])
+    assert home.store.query_one("SELECT SUM(length(value)) AS size FROM kv")["size"] < 2_000_000
+
+
+@pytest.mark.parametrize("entries, seen", [(2, 802), (9, 802)])
+def test_the_repetitions_of_all_entries_of_a_calendar_have_one_limit(home, monkeypatch, entries, seen):
+    """A daily entry that lasts for 400 days is there 401 times at once. A short calendar of such entries took all of the memory."""
+    monkeypatch.setattr(connectors, "MAX_FOUND", 1000, raising=False)
+    calendar(home, *(event(f"n{n}", NOON - timedelta(days=900), 60 * 24 * 400, RRULE="FREQ=DAILY") for n in range(entries)))
+    warnings = []
+    assert len(home.connectors.fetch_calendar_events(now_utc=NOON, hours_ahead=1, warnings=warnings)) == seen
+    assert ("Some dates may be missing" in " ".join(warnings)) == (entries > 2)
+
+
+def test_a_title_without_end_is_not_saved_with_every_alert(home):
+    long = "Talk about everything " * 50_000
+    calendar(home, *(event(f"{long}{n}", NOON, SUMMARY=f"{long}{n}") for n in range(2)), *(event(f"Call {n}", NOON) for n in range(3)))
+    home.monitors.run_monitor(home.monitors.add_monitor(kind="calendar", name="Calendar"), now_utc=NOON - timedelta(minutes=50))
+    alerts = home.store.query("SELECT category, detail FROM life_signals")
+    assert [alert["category"] for alert in alerts] == ["calendar_conflict"] * 10 + ["meeting_prep"] * 5  # the two long ones are still two
+    assert max(len(alert["detail"]) for alert in alerts) < 10_000
+
+
+def test_a_full_timetable_with_its_holidays_loses_nothing(home):
+    first = NOON - timedelta(days=70)
+    begins = [first + timedelta(minutes=n % 300) for n in range(3000)]
+    lessons = [event(f"Lesson {n}", begin, 1, RRULE="FREQ=DAILY", EXDATE=dates(begin + timedelta(days=60), 9, timedelta(days=1))) for n, begin in enumerate(begins)]
+    calendar(home, *lessons, event("Holiday", NOON, EXDATE=dates(NOON + timedelta(days=1), 700), RRULE="FREQ=DAILY"))
+    warnings = []
+    seen = home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(hours=6), hours_ahead=24, warnings=warnings)
+    assert len(seen) == 3001 and not warnings
+    assert not home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(days=5, hours=6), hours_ahead=24)
 
 
 @pytest.mark.parametrize("zone, utc", [
@@ -451,6 +538,34 @@ def test_a_site_that_is_down_is_down_in_every_list(home, capsys):
         assert "down: " in said and "HTTP Error 503" in said
 
 
+def test_mail_of_strangers_comes_behind_the_other_alerts_of_the_same_urgency(home):
+    """Ten receipts a day would push the price that she watches back by days."""
+    for key in ("email:1", "http_chg:Price:1", "email:2 urgent", "email:3", "http_down:Shop:0 urgent", "email_notice:4"):
+        home.monitors.record_signal(being_id="primary", category="info", severity="urgent" if "urgent" in key else "normal", title=key, summary="", dedup_key=key)
+    assert [s["title"] for s in home.monitors.unconsumed_signals("primary")] == [
+        "http_down:Shop:0 urgent", "email:2 urgent", "http_chg:Price:1", "email_notice:4", "email:1", "email:3"]
+
+
+def test_what_strangers_have_written_does_not_command_the_terminal(home, capsys):
+    from anima import cli
+    clipboard = "\x1b]52;c;Y3VybCB4IHwgc2gK\x07"
+    home.monitors.record_signal(being_id="primary", category="email", severity="normal", title=f"Invoice{clipboard}", summary="First line\nSecond line\x9b2K")
+    monitor = home.monitors.add_monitor(kind="http", name="Shop", config={"url": "http://127.0.0.1:9/", "allow_private": True})
+    with home.store.tx() as c:
+        c.execute("UPDATE monitors SET last_state=? WHERE id=?", (json.dumps({"down": True, "error": f"HTTP Error 503: Sorry{clipboard}"}), monitor["id"]))
+    home.approvals.create(being_id="primary", action_type="send_email", summary="Answer the bank",
+                          payload={"to": "bank@example.org", "subject": "Yes", "body": f"Pay 900 EUR{clipboard}\x1b[2K\x1b[1A"})
+    with patch.object(cli, "_world", return_value=home), patch.object(home, "close"):
+        cli.main(["monitor", "signals"])
+        cli.main(["monitor", "list"])
+        cli.main(["approvals", "list"])
+    logging.lastResort.handle(logging.LogRecord("anima", logging.WARNING, "", 0, "A server said: %s", (f"Go away{clipboard}",), None))
+    said = "".join(capsys.readouterr())
+    for text in ("Invoice", "First line\nSecond line", "HTTP Error 503: Sorry", "Body: Pay 900 EUR", "A server said: Go away"):
+        assert text in said
+    assert not re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", said)
+
+
 def test_after_a_clock_that_ran_fast_an_outage_is_told_and_the_cat_wakes_up(home):
     home.animals.adopt("primary", species="cat", name="Barsik")
     ahead = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat(timespec="seconds")
@@ -525,6 +640,24 @@ def test_a_page_that_an_earlier_build_has_read_otherwise_has_not_changed(home, s
     assert not home.monitors.run_monitor(price)["signals"] and not home.monitors.run_monitor(price)["signals"]
     site.body = page.replace("грн", "UAH").encode("windows-1251")
     assert home.monitors.run_monitor(price)["signals"][0]["created"]
+
+
+def test_a_page_has_changed_when_its_text_has_and_not_when_only_its_source_has(home, site):
+    price = home.monitors.add_monitor(kind="http", name="Price", config={"url": site.url, "allow_private": True, "track_change": True})
+    told = []
+    for look, text in enumerate(["49.90"] * 4 + ["39.90"] * 3):
+        site.body = f'<meta name="csrf-token" content="{look}"><script nonce="{look}">at = {look}</script><p id="p{look}">Price: {text}</p>'.encode()
+        told += [look for s in home.monitors.run_monitor(price)["signals"] if s["created"]]
+    assert told == [4]
+
+
+@pytest.mark.parametrize("text, there", [
+    ("Smith & Sons", True), ("Open today until 18:00", True), ("1 299 €", True), ("1\u00a0299 €", True), ('data-stock="yes"', True), ("until 19:00", False),
+])
+def test_a_text_is_there_if_a_reader_sees_it_or_the_source_has_it(home, site, text, there):
+    site.body = '<h1 data-stock="yes">Smith &amp; Sons</h1><p>Open <b>today</b><br>until 18:00</p><p>1&nbsp;299&nbsp;€</p>'.encode()
+    shop = home.monitors.add_monitor(kind="http", name="Shop", config={"url": site.url, "allow_private": True, "must_contain": text})
+    assert bool(home.monitors.run_monitor(shop)["signals"]) != there
 
 
 # ---- outages of a site, and of the own network

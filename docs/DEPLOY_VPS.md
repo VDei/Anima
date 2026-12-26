@@ -276,7 +276,7 @@ Let a 24/7 VPS or Android Anima politely request temporary GUI access to your Ma
    anima computer mode ask
    anima computer status
    ```
-   Whenever the being wants to look at your screen or help in an app, she calls `computer_use(action="request_access", reason=...)`. You approve for N minutes via `/allow_computer 30` in Telegram (or the Web UI banner) and can revoke with `/revoke_computer` or by physically moving your mouse (DeskDive auto-pause). The bot carries out one message after the other. **Revoke** on the page and `anima computer revoke` act at once. When your Mac is asleep, Anima detects the unreachable port in `1.5s` and reports cleanly that your Mac bridge is offline.
+   Whenever the being wants to look at your screen or help in an app, she calls `computer_use(action="request_access", reason=...)`. You approve for N minutes via `/allow_computer 30` in Telegram (or the Web UI banner) and can revoke with `/revoke_computer` or by physically moving your mouse (DeskDive auto-pause). The bot carries out one message after the other. **Revoke** on the page and `anima computer revoke` act at once. Give this command to the home that controls the Mac. On the Mac itself it concerns only a home that lives there. To stop the bridge, end `anima computer-bridge` with Ctrl+C. When your Mac is asleep, Anima detects the unreachable port in `1.5s` and reports cleanly that your Mac bridge is offline.
 
 ---
 
@@ -314,7 +314,7 @@ sudo systemctl enable --now anima
 sudo journalctl -u anima -f
 ```
 
-> To open the Web UI safely from your laptop without exposing port `8420` to the public internet, use SSH forwarding (`ssh -L 8420:127.0.0.1:8420 anima@vps`) and run `anima ui --no-browser` instead of `anima run` in `ExecStart`, or reach `127.0.0.1:8420` through Tailscale. `anima ui` does everything that `anima run` does. The two cannot run beside each other in one home.
+> To open the Web UI safely from your laptop without exposing port `8420` to the public internet, use SSH forwarding (`ssh -L 8420:127.0.0.1:8420 anima@vps`) and run `anima ui --no-browser` instead of `anima run` in `ExecStart`, or reach `127.0.0.1:8420` through Tailscale. `anima ui` does everything that `anima run` does. The two cannot run beside each other in one home. The page has no password, so every program and every user of this server can open it on `127.0.0.1:8420`. Keep `anima run` if others work on the server too.
 
 ### macOS (`LaunchAgent` for Mac mini)
 Save `~/Library/LaunchAgents/com.anima.home.plist`:

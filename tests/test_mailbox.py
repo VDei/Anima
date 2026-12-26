@@ -722,6 +722,62 @@ def test_text_that_is_made_to_be_slow_is_read_quickly(piece, tmp_path):
     assert time.monotonic() - before < 4  # it took hours
 
 
+def test_a_short_letter_of_digits_and_blanks_does_not_freeze_the_home(home, folder):
+    (folder / "1.eml").write_bytes(letter("x@evil.example", body="\r\n".join(["1" * 70] * 12) + "\r\n" * 830 + "."))
+    before = time.monotonic()
+    poll(home)
+    assert time.monotonic() - before < 3  # it took longer with the cube of the length
+
+
+@pytest.mark.parametrize("text, amounts", [
+    ("In total 1 234,50 UAH.", ["1 234,50 UAH"]), ("$ 9.99, then 5 usd", ["$ 9.99,", "5 usd"]), ("3 x 450грн = 1350 грн", ["450грн", "1350 грн"]),
+    (", 12 EUR", ["12 EUR"]), ("Order 4711 of 12.05.2026 in 3 parts", []), ("€5 £6 ₴7 8 USD", ["€5", "£6", "₴7 8"]),
+])
+def test_the_amounts_of_a_letter_are_found(text, amounts):
+    assert connectors.classify_email_triage("", "", text)["amounts"] == amounts
+
+
+# ---- the files of a letter
+
+def with_files(pictures, files, **more):
+    """Pictures inside the text, as logos and icons are, and files behind it."""
+    parts = ["--b", "Content-Type: text/html", "", "<p>The ticket is attached.</p>"]
+    for n in range(pictures):
+        parts += ["--b", f'Content-Type: image/png; name="icon{n}.png"', "Content-Disposition: inline", f"Content-ID: <i{n}>",
+                  "Content-Transfer-Encoding: base64", "", base64.b64encode(b"\x89PNG\r\n\x1a\n" + bytes([n]) * 40).decode()]
+    for n in range(files):
+        parts += ["--b", "Content-Type: text/plain", f'Content-Disposition: attachment; filename="Ticket{n}.txt"', "", f"Seat {n}"]
+    return letter(body="\r\n".join([*parts, "--b--"]), Content_Type='multipart/mixed; boundary="b"', **more)
+
+
+@pytest.mark.parametrize("pictures, files, missing", [
+    (0, 8, ""), (8, 1, ""), (8, 8, ""), (10, 1, "2 attachment(s) exceeded the eight-attachment limit: icon8.png, icon9.png."),
+    (1, 9, "1 attachment(s) exceeded the eight-attachment limit: Ticket8.txt."), (60, 1, "icon15.png and others."),
+])
+def test_pictures_inside_the_text_do_not_push_out_the_files(home, folder, pictures, files, missing):
+    (folder / "1.eml").write_bytes(with_files(pictures, files))
+    poll(home)
+    said, = received(home)
+    assert sum(f"Seat {n}" in said for n in range(files)) == min(files, 8) and missing in said and ("Incomplete email" in said) == bool(missing)
+    assert home.email_channel.read_recent_summaries()[0]["attachment_names"][-1].startswith("Ticket")
+
+
+def test_a_letter_with_many_pictures_that_an_earlier_build_has_delivered_does_not_come_again(home, folder):
+    """It took the first eight files of any kind, and has noted them so."""
+    raw = with_files(9, 1)
+    parsed = mail._parse_mime_bytes(raw)
+    files = [(f"icon{n}.png", "image/png", hashlib.sha256(b"\x89PNG\r\n\x1a\n" + bytes([n]) * 40).hexdigest()) for n in range(8)]
+    receipt = (parsed["message_id"], CREATOR, CREATOR, True, "mica@example.org", parsed["date_raw"], "Hello", "The ticket is attached.",
+               ["2 attachment(s) exceeded the eight-attachment limit."], files)
+    home.store.kv_set(home.email_channel._seen_key(repr(receipt)), True)
+    (folder / "1.eml").write_bytes(raw)
+    poll(home)
+    assert not received(home)
+    (folder / "2.eml").write_bytes(with_files(9, 1, Subject="Another one"))
+    poll(home)
+    assert len(received(home)) == 1
+
+
 # ---- approved letters
 
 def approve(home, **payload):
@@ -793,6 +849,17 @@ def test_only_a_letter_that_really_came_back_is_reported(home, folder, smtp, not
     (folder / "1.eml").write_bytes(notice)
     poll(home)
     assert [a["title"] for a in alerts(home)[before:]] == ["The approved letter #1 to ann@firm.example came back"] * back
+
+
+def test_a_notice_without_end_is_read_only_at_its_beginning(home, folder, smtp):
+    """Anybody can call himself Mailer-Daemon. The home looks for each of the last hundred recipients, and nothing else happens meanwhile."""
+    for n in range(100):
+        approve(home, to=f"ann{n}@firm.example")
+    before = len(alerts(home))
+    (folder / "1.eml").write_bytes(letter(DAEMON, "failure notice", "<ann7@firm.example>: no such user.\r\n" + "Sorry about that. \r\n" * 400_000))
+    start = time.monotonic()
+    poll(home)
+    assert time.monotonic() - start < 4 and [a["title"] for a in alerts(home)[before:]] == ["The approved letter #8 to ann7@firm.example came back"]
 
 
 def test_a_notice_that_has_failed_the_sender_check_is_told_as_a_doubtful_one(home, folder, smtp):

@@ -273,6 +273,13 @@ class World:
 
         return ", ".join(called(one) if one else "all residents" for one in being_ids)
 
+    def revoke_computer(self) -> str:
+        """End the access of everybody to the computer. Returns what the creator has to know about it."""
+        always = self.computer.status()["mode"] == "always"
+        had = self.computer.revoke_access()
+        said = "Computer Use access revoked." if had in ([], [""]) else f"Computer Use access revoked: {self.names_of(had)}."
+        return f"{said} It was always allowed. The mode is `ask` now, so nobody may act before you allow it again." if always else said
+
     def is_paused(self) -> bool:
         return bool(self.store.kv_get("paused", False))
 
@@ -307,6 +314,8 @@ class World:
             prov, mname = "", ""
         else:
             spec = parse_model_spec(cleaned)
+            if problem := self.router.problem_with(cleaned):
+                raise ValueError(problem)
             full, prov, mname = spec.full, spec.provider, spec.model
             self.router.clear_cooldown(full)
 
@@ -554,13 +563,14 @@ class World:
                 allow = cmd in ("/allow_computer", "/approve_computer")
                 with self.store.tx():
                     check_command()
-                    asked = self.computer.status()["pending"]
+                    state = self.computer.status()
+                    asked = state["pending"]
                     if claim_telegram_command and cmd != "/revoke_computer":
                         # There he answers the request that was announced last. It may have been decided on the page since.
                         announced = str(self.store.kv_get("telegram_last_cu_req") or "").partition("|")[0]
                         if asked and not announced.endswith(asked["requested_at"]):
                             return {"ok": False, "command": cmd, "reply": "This request is no longer waiting. Look at what is asked now."}
-                        if allow and announced and not asked:
+                        if allow and announced and not asked and state["mode"] == "ask":
                             self.store.kv_set("telegram_last_cu_req", "")
                             return {"ok": False, "command": cmd, "asks_again": True,
                                     "reply": "Nobody is waiting for Computer Use any more. Send the command again to give it to all residents."}
@@ -573,8 +583,7 @@ class World:
                             denied = self.computer.deny_access(shown=asked)
                             reply = (f"Computer Use denied to {self.names_of([denied['being_id']])}." if denied else "Nobody is asking for Computer Use.")
                         else:
-                            had = self.computer.revoke_access()
-                            reply = "Computer Use access revoked." if had in ([], [""]) else f"Computer Use access revoked: {self.names_of(had)}."
+                            reply = self.revoke_computer()
                     except ValueError as exc:
                         return {"ok": False, "command": cmd, "reply": str(exc)}
                 state = self.computer.status()
@@ -945,6 +954,7 @@ class World:
                 federation=self.federation,
                 habits=self.habits,
                 on_event=self.publish,
+                more_letters_expected=lambda: time.monotonic() < self._more_letters_until,
             )
             # Trigger automatic dreaming if enough unconsolidated episodes accumulated
             if res.get("ok") and not res.get("skipped") and should_dream(self.store, being_id, threshold=self.config.dream_every_episodes):
@@ -1346,7 +1356,8 @@ class World:
 
             def train() -> None:
                 try:
-                    self.train_lora("primary")
+                    if not (res := self.train_lora("primary"))["ok"]:
+                        log.warning("Monthly LoRA training failed: %s", res["error"])
                 except Exception as exc:
                     log.warning("Monthly auto LoRA training skipped: %s", exc)
             if wake:

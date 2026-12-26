@@ -333,15 +333,16 @@ def _dial(address: tuple[str, int], until: float, public_only: bool) -> socket.s
 
 
 def deadline_handlers(seconds: float, *, public_only: bool = False) -> list[urllib.request.BaseHandler]:
-    """HTTP and HTTPS handlers that hang up after `seconds`, for calls on the heartbeat thread.
+    """HTTP and HTTPS handlers that hang up `seconds` after this call, for calls on the heartbeat thread. All steps of a redirect share the time.
 
     A socket timeout starts over with every byte, so a server that trickles its headers could hold the home for hours.
     With `public_only` they connect to public addresses alone, also after a redirect. A proxy makes its own connections.
     """
+    until = time.monotonic() + seconds
+
     def opened(base: Any, proxied: bool) -> Any:
         class Connection(base):
             def connect(self) -> None:
-                self.until = until = time.monotonic() + seconds
                 self.release = lambda: None
 
                 def dial(address: tuple[str, int], *_: Any) -> socket.socket:
@@ -367,8 +368,8 @@ def deadline_handlers(seconds: float, *, public_only: bool = False) -> list[urll
 
             def getresponse(self) -> Any:
                 response = self._or_release(super().getresponse)
-                response.hangs_up_at = self.until
-                weakref.finalize(response, self.release)
+                response.hangs_up_at = until
+                response.release = weakref.finalize(response, self.release)
                 return response
 
         return Connection
@@ -398,14 +399,25 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 class PublicHops(urllib.request.HTTPRedirectHandler):
-    """Pages, feeds and calendars move, so redirects are followed, but not inside. A proxy connects by itself, so the address counts, not only the connection."""
+    """Pages, feeds and calendars move, so redirects are followed, but not inside. A proxy connects by itself, so the address counts, not only the connection.
+
+    A server in the own network that the creator has allowed (`own_server`) may also lead on to its own name, for example from http to https.
+    """
 
     http_error_308 = urllib.request.HTTPRedirectHandler.http_error_302  # Python 3.10 does not know it
 
+    def __init__(self, *, own_server: bool = False) -> None:
+        self.own_server = own_server
+
     def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
-        ok, err = _is_public_url(newurl.partition("?")[0])
-        if not ok:
-            raise ValueError(err)
+        there = urllib.parse.urlsplit(newurl)
+        if not (self.own_server and there.scheme in ("http", "https") and there.hostname == urllib.parse.urlsplit(req.full_url).hostname):
+            ok, err = _is_public_url(newurl.partition("?")[0], raise_dns_error=True)
+            if not ok:
+                raise NotPublicError(err)
+        fp.close()  # what comes with a redirect would be read to its end, and it need not have one
+        if hasattr(fp, "release"):  # the second handle on the connection, for which a simple server would wait
+            fp.release()
         return super().redirect_request(req, fp, 307 if code == 308 else code, msg, headers, newurl)
 
 
@@ -555,6 +567,7 @@ def plain_http_refusal(url: str, what: str) -> str:
 class _HTMLTextExtractor(HTMLParser):
     _SKIP_TAGS = {"script", "style", "noscript", "svg", "iframe", "template"}
     _BLOCK_TAGS = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "article", "section", "blockquote", "pre"}
+    _CELL_TAGS = {"td", "th", "dt", "dd", "option"}  # without a blank between them, 2 and 15.00 are read as 215.00
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -571,6 +584,8 @@ class _HTMLTextExtractor(HTMLParser):
             self._in_title = True
         elif t in self._BLOCK_TAGS and self._skip_depth == 0:
             self._chunks.append("\n")
+        elif t in self._CELL_TAGS and self._skip_depth == 0:
+            self._chunks.append(" ")
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
@@ -580,6 +595,8 @@ class _HTMLTextExtractor(HTMLParser):
             self._in_title = False
         elif t in self._BLOCK_TAGS and self._skip_depth == 0:
             self._chunks.append("\n")
+        elif t in self._CELL_TAGS and self._skip_depth == 0:
+            self._chunks.append(" ")
 
     def handle_data(self, data: str) -> None:
         if self._skip_depth > 0:
@@ -678,7 +695,7 @@ def read_webpage(
         decoded = page_text(raw, charset)
         if "html" in ctype or "<html" in decoded[:500].lower():
             parser = _HTMLTextExtractor()
-            parser.feed(_ENDLESS_NUMBER_RE.sub("\ufffd", decoded))
+            parser.feed(_ENDLESS_NUMBER_RE.sub("\ufffd", decoded) + "\n")  # after an & it would wait for more, and keep the last text to itself
             text = parser.get_text()
             title = re.sub(r"\s+", " ", parser.title).strip()
         else:

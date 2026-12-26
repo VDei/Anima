@@ -75,6 +75,7 @@ class Reply:
     stop_reason: str = "stop"
     usage: Usage = field(default_factory=Usage)
     raw_assistant: dict[str, Any] | None = None
+    without_tools: bool = False  # the model cannot call any, so it was asked without them
 
     def __post_init__(self) -> None:
         self.text, self.thinking, self.raw_assistant = _storable(self.text), _storable(self.thinking), _storable(self.raw_assistant)

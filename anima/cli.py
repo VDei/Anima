@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import builtins
 import http.client
 import json
+import logging
+import re
 import sqlite3
 import sys
 import time
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from .channels.telegram import TelegramBridge
 from .config import Config
@@ -18,6 +21,20 @@ from .core.world import HomeInUse, World
 from .providers.base import ProviderError
 from .store import age_of_copy, damage_in
 from .web.server import run_ui
+
+
+def _harmless(text: str) -> str:
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", " ", text)
+
+
+def print(*words: Any, **options: Any) -> None:
+    """Strangers have written some of what the commands show. A control character in it can command the terminal, for example hide what stands beside it."""
+    builtins.print(*(_harmless(str(word)) for word in words), **options)
+
+
+class _HarmlessLog(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        return _harmless(super().format(record))
 
 
 def _copies(cfg: Config) -> list[Path]:
@@ -48,6 +65,8 @@ def _resident_id(w: World, ref: str) -> str:
 def cmd_init(args: argparse.Namespace) -> int:
     w = _world(args)
     try:
+        if args.model and (problem := w.router.problem_with(args.model)):
+            raise ValueError(problem)
         made = bool(w.store.query_one("SELECT 1 FROM beings LIMIT 1"))
         being = w.ensure_initialized(primary_name=args.name or "Anima", model=args.model)
         print(f"Anima home ready at: {w.config.home}")
@@ -355,8 +374,7 @@ def cmd_computer(args: argparse.Namespace) -> int:
             print(f"Computer Use denied to {w.names_of([denied['being_id']])}." if denied else "Nobody is asking for Computer Use.")
             return 0
         if args.action == "revoke":
-            had = w.computer.revoke_access()
-            print("Computer Use access revoked." if had in ([], [""]) else f"Computer Use access revoked: {w.names_of(had)}.")
+            print(w.revoke_computer())
             return 0
         if args.action == "mode":
             if args.value not in ("ask", "always", "off"):
@@ -1000,6 +1018,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)  # so that the log of a service shows each line at once, and has it after a stop
+    logging.lastResort.setFormatter(_HarmlessLog())  # it writes the warnings to stderr, as nothing here sets up another handler
     try:
         return int(args.func(args))
     except ValueError as exc:

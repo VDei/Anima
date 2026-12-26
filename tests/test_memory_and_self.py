@@ -7,6 +7,7 @@ import shlex
 import shutil
 import sqlite3
 import stat
+import subprocess
 import threading
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -286,6 +287,66 @@ def test_of_many_corrections_the_last_one_comes_first(home):  # noqa: F811
         use("remember", content=f"Entry {n} of the log.")
     found = use("recall", query="Where does my creator live with Ruta?").split("\n- ")
     assert "Mill Lane 14." in found[0] and "[OUTDATED — superseded by #15] My creator lives with Ruta" in found[1]
+
+
+def test_only_what_is_asked_for_by_its_number_shows_one(home):  # noqa: F811
+    use = tools_of(home)
+    know(home, ("Oksana", "She lives in Lviv.", ""))
+    use("record_position", topic="Oksana", stance="She should rest.", reasoning="She works too much.")
+    use("write_note", title="Oksana", content="Her birthday is in May.")
+    use("remember", content="Oksana is a doctor.")
+    letter(home, "How is Oksana?")
+    found = re.findall(r"^- (\[.*?\])", use("recall", query="Oksana"), re.M)
+    assert sorted(found) == ["[memory #1]", "[mental_model]", "[message #1]", "[note]", "[position]"]
+
+
+@pytest.mark.parametrize("number", [1, 1.0, "#1", "[memory #1]"])
+def test_a_correction_quotes_what_it_replaces(home, number):  # noqa: F811
+    use = tools_of(home)
+    use("remember", content="The code of the front door is 4471.")
+    said = use("remember", content="Oksana has moved to Kyiv.", supersedes_id=number)
+    assert 'supersedes #1, which counts as outdated from now on: "The code of the front door is 4471."' in said
+
+
+@pytest.mark.parametrize("number", [99, "#2", "[mental_model #1]", "the old one", -1])
+def test_a_correction_of_no_memory_of_hers_is_not_saved(home, number):  # noqa: F811
+    use, nora = tools_of(home), create_being_record(home.store, name="Nora", kind="companion", model="openai:main")["id"]
+    use("remember", content="Oksana lives in Lviv.")
+    tools_of(home, nora)("remember", content="The boiler was repaired.")
+    assert "nothing was saved" in use("remember", content="Oksana lives in Kyiv.", supersedes_id=number)
+    assert [memory["content"] for memory in home.memory.recent_memories("primary")] == ["Oksana lives in Lviv."]
+
+
+@pytest.mark.parametrize("nothing", [None, "", 0, "0", "none"])
+def test_a_memory_that_corrects_nothing_is_saved(home, nothing):  # noqa: F811
+    assert tools_of(home)("remember", content="Oksana lives in Lviv.", supersedes_id=nothing) == "Saved memory #1."
+
+
+def test_a_second_correction_of_a_memory_names_the_first_one(home):  # noqa: F811
+    use = tools_of(home)
+    use("remember", content="Oksana lives in Lviv.")
+    use("remember", content="Oksana lives in Kyiv.", supersedes_id=1)
+    assert '#2 is still current: "Oksana lives in Kyiv."' in use("remember", content="Oksana lives in Odesa.", supersedes_id=1)
+
+
+def test_the_advice_about_two_similar_memories_leaves_the_newer_one(home):  # noqa: F811
+    use = tools_of(home)
+    texts = [f"His sister Oksana lives in Lviv{link} works as a doctor at the children's hospital." for link in (" and", ", she")]
+    for text in texts:
+        use("remember", content=text, importance=5, tags=["family"])
+    audit = use("list_notes", audit=True)
+    assert "#1 ~ #2" in audit and "word for word" in audit
+    for _ in range(2):  # a model may repeat its call
+        use("remember", content=texts[1], supersedes_id=1)
+        assert "clean" in use("list_notes", audit=True)
+        assert [(memory["id"], memory["importance"], memory["tags"]) for memory in home.memory.recent_memories("primary")] == [(2, 5, ["family"])]
+
+
+def test_what_is_true_once_more_is_saved_with_its_new_date(home):  # noqa: F811
+    use = tools_of(home)
+    for text in ("The creator is ill today.", "The creator is well again."):
+        use("remember", content=text)
+    assert "Saved memory #3" in use("remember", content="The creator is ill today.", supersedes_id=2)
 
 
 def test_a_damaged_index_does_not_end_a_waking(home):  # noqa: F811
@@ -644,10 +705,10 @@ def test_a_careful_dream_adds_threads_and_keeps_those_that_it_has_not_seen(home)
     home.store.kv_set("dream_failed:primary", 1)
     dream(home, json.dumps({"focus_threads": ["Spanish", "Tea"]}))
     assert "a body in the cellar" not in home.router.complete_with_failover.call_args.kwargs["messages"][0]["text"]
-    assert home.get_being()["state"]["focus_threads"] == ["Garden", "a body in the cellar", "Boat", "Tea", "Spanish"]
+    assert home.get_being()["state"]["focus_threads"] == ["Garden", "a body in the cellar", "Boat", "Spanish", "Tea"]
     wakings(home, 5)
-    dream(home, json.dumps({"focus_threads": ["What he said weeks ago", "And the day after"]}))  # the next one is as careful
-    assert home.get_being()["state"]["focus_threads"] == ["Garden", "a body in the cellar", "Boat", "Tea", "Spanish"]
+    dream(home, json.dumps({"focus_threads": ["What he said weeks ago", "And the day after"]}))  # the next one is as careful, and has room for something new
+    assert home.get_being()["state"]["focus_threads"] == ["Garden", "a body in the cellar", "Boat", "What he said weeks ago", "And the day after"]
 
 
 @pytest.mark.parametrize("fails", [Reply(text="Mornings suit us both."), ProviderError("content policy", status=400), ProviderError("too slow", status=408)])
@@ -815,6 +876,18 @@ def test_a_note_is_read_by_the_title_that_she_gave(home):  # noqa: F811
         assert "She kept the letter." in use("read_note", title=title[:120].strip())  # as the list of her notes shows it
 
 
+@pytest.mark.parametrize("given, says, kept", [
+    ({"text": "Tuesday: sun"}, "'content' is missing", "Monday: rain"), ({"content": "Tuesday: sun", "mode": "add"}, "no mode 'add'", "Monday: rain"),
+    ({"content": "Tuesday: sun", "mode": "Append"}, "log", "Monday: rain\nTuesday: sun"),
+])
+def test_a_slip_in_a_call_does_not_empty_what_she_has_written(home, given, says, kept):  # noqa: F811
+    use = tools_of(home)
+    for name, where in (("write_note", {"title": "log"}), ("room_file", {"action": "write", "path": "log"})):
+        use(name, **where, content="Monday: rain")
+        assert says in use(name, **where, **given)
+    assert home.store.query_one("SELECT content FROM notes")["content"] == kept == use("room_file", action="read", path="log")
+
+
 def test_copies_of_what_she_has_read_are_deleted_after_two_weeks(home):  # noqa: F811
     use = tools_of(home)
     for n in range(3):
@@ -848,6 +921,13 @@ def test_a_file_that_only_grows_keeps_no_copy_for_every_line(home):  # noqa: F81
     old.write_bytes(b"caf\xe9")  # its last letter cannot be read, and would be lost
     use("room_file", action="write", path="old.txt", content="closed", mode="append")
     assert old.read_text() == "caf\ufffd\nclosed" and b"caf\xe9" in [path.read_bytes() for path in versions.iterdir()]
+
+
+def test_a_file_does_not_outgrow_what_she_can_read_at_once(home):  # noqa: F811
+    use, pages = tools_of(home), "x" * 300_000
+    use("room_file", action="write", path="diary.md", content=pages)
+    said = use("room_file", action="write", path="diary.md", content=pages, mode="append")
+    assert "nothing was written" in said and "new file" in said and (home.config.rooms_dir / "primary" / "diary.md").read_text() == pages
 
 
 def test_two_changes_within_a_second_keep_both_versions(home, monkeypatch, tmp_path):  # noqa: F811
@@ -900,6 +980,23 @@ def test_a_playbook_is_not_saved_with_half_a_summary(home):  # noqa: F811
     assert "269 characters" in said and "room for 240" in said and "No saved playbooks" in use("skill", action="list")
     use("skill", action="save", slug="renew", summary="x" * 240, content="1. …")
     assert "x" * 240 in use("skill", action="list")
+
+
+def test_new_steps_leave_a_playbook_its_name_and_its_triggers(home):  # noqa: F811
+    use, find = tools_of(home), SkillManager(home.config.rooms_dir, "primary").find_relevant
+    use("skill", action="save", slug="bills", name="Monthly bills", summary="How to sum them up", triggers=["рахунок"], tags=["money"], content="1. Rent.")
+    use("skill", action="save", slug="bills", content="1. Rent.\n2. Water.")
+    found, = find("Прийшов новий рахунок")
+    assert (found["name"], found["summary"], found["tags"]) == ("Monthly bills", "How to sum them up", ["money"])
+    use("skill", action="save", slug="bills", triggers=[], content="1. Rent.")
+    assert not find("Прийшов новий рахунок")
+
+
+def test_a_summary_that_is_the_first_step_changes_with_it(home):  # noqa: F811
+    use = tools_of(home)
+    for step in ("Open the page of the bank.", "Open the app of the bank."):
+        use("skill", action="save", slug="bank", content=f"1. {step}\n2. Pay.")
+        assert f"**Bank**: 1. {step} (" in use("skill", action="list")
 
 
 def playbooks(home, language, text, trigger="creator"):  # noqa: F811
@@ -1071,6 +1168,26 @@ def test_the_shell_understands_the_command_for_the_training(home, tmp_path):  # 
     command = next(line for line in (folder / "README_TRAIN.md").read_text().splitlines() if line.startswith("mlx_lm.lora"))
     words = shlex.split(command.replace("<your-mlx-base-model>", "model"))
     assert words[words.index("--data") + 1] == str(folder) and words[-2:] == ["--adapter-path", str(folder / "adapters")]
+
+
+@pytest.mark.parametrize("samples", [8, 30, 100])
+def test_a_young_home_can_train_too(home, monkeypatch, samples):  # noqa: F811
+    """mlx-lm refuses a set with fewer samples than a batch, and only a tenth of them is for the check."""
+    with home.store.tx() as c:
+        c.executemany("INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, created_at) "
+                      "VALUES ('being', 'primary', 'creator', 'creator', ?, '')", [(f"Letter {n}",) for n in range(samples)])
+    ran = []
+    monkeypatch.setattr(subprocess, "run", lambda command, **kwargs: ran.append(command) or subprocess.CompletedProcess(command, 0, "", ""))
+    assert home.train_lora(base_model="some/model")["ok"]
+    folder = Path(ran[0][ran[0].index("--data") + 1])
+    for words in (ran[0], (folder / "README_TRAIN.md").read_text().split()):
+        assert words[words.index("--batch-size") + 1] == str(min(4, *(len((folder / f"{part}.jsonl").read_text().splitlines()) for part in ("train", "valid"))))
+
+
+def test_a_monthly_training_that_fails_stands_in_the_log(home, caplog):  # noqa: F811
+    home.config.lora_auto_monthly, home.config.lora_base_model = True, "some/model"
+    home.step_once()
+    assert "Monthly LoRA training failed: Not enough lived samples" in caplog.text
 
 
 def test_exports_are_closed_to_other_users(home):  # noqa: F811

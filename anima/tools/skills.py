@@ -197,6 +197,14 @@ class SkillManager:
 
         target = self._safe_skill_path(clean)
 
+        def opening(text: str) -> str:
+            return cut_short(next((ln.strip().lstrip("#-* ") for ln in text.splitlines() if ln.strip()), ""), 180)
+
+        # What an update does not name stays as it was, except for a summary that was only the first of the old steps.
+        old, steps = _parse_frontmatter(target.read_text(encoding="utf-8", errors="replace")) if target.exists() else ({}, "")
+        if old.get("summary") == opening(steps):
+            del old["summary"]
+
         def _norm_list(val: list[str] | str | None) -> list[str]:
             if val is None:
                 return []
@@ -204,13 +212,10 @@ class SkillManager:
                 return [x.strip() for x in re.split(r"[,;]", val) if x.strip()][:16]
             return [str(x).strip() for x in val if str(x).strip()][:16]
 
-        trig_list = _norm_list(triggers)
-        tag_list = _norm_list(tags)
-        title = str(name or "").strip() or clean.replace("-", " ").replace("_", " ").title()
-        summ = str(summary or "").strip()
-        if not summ:
-            first_line = next((ln.strip().lstrip("#-* ") for ln in body.splitlines() if ln.strip()), "")
-            summ = cut_short(first_line, 180)
+        trig_list = _norm_list(old.get("triggers") if triggers in (None, "") else triggers)
+        tag_list = _norm_list(old.get("tags") if tags in (None, "") else tags)
+        title = str(name or old.get("name") or "").strip() or clean.replace("-", " ").replace("_", " ").title()
+        summ = str(summary or old.get("summary") or "").strip() or opening(body)
         for what, text, room in (("name", title, 100), ("summary", summ, 240)):
             if len(text) > room:
                 raise ValueError(f"The {what} has {len(text)} characters, and there is room for {room}. Nothing was saved.")

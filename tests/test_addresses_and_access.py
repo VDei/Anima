@@ -201,6 +201,64 @@ def test_a_silent_address_leaves_time_for_the_next_one(home, private, monkeypatc
     assert private.seen == ["/"]
 
 
+@pytest.mark.parametrize("reader", ["monitor", "calendar", "page", "feed"])
+def test_a_server_that_leads_on_and_on_has_one_time_limit_for_all_steps(home, monkeypatch, reader):
+    """Each of ten steps could take the whole time, and the heartbeat waits for it."""
+    asked = []
+
+    class Slow(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            asked.append(self.path)
+            good = self.path == "/good.ics"
+            time.sleep(0 if good else 0.4)
+            self.send_response(200 if good else 302)
+            self.send_header("Location", f"/{len(asked)}")
+            self.send_header("Content-Length", str(len(CALENDAR) * good))
+            self.end_headers()
+            self.wfile.write(CALENDAR.encode() * good)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, port, *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))])
+    monkeypatch.setattr(web, "_is_public_ip", lambda ip: True)
+    limits, base = web.deadline_handlers, f"http://site.example:{server.server_address[1]}"
+    for module in (web, feeds, monitors, connectors):
+        monkeypatch.setattr(module, "deadline_handlers", lambda seconds, public_only=False: limits(1.0, public_only=public_only))
+    before = time.monotonic()
+    try:
+        if reader == "monitor":
+            assert home.monitors.run_monitor(home.monitors.add_monitor(kind="http", name="Site", config={"url": base}))["state"]["error"]
+        elif reader == "calendar":
+            home.config.connectors_enabled, home.config.calendar_ics_urls = True, [f"{base}/a.ics", f"{base}/good.ics"]
+            warnings = []
+            home.connectors.fetch_calendar_events(hours_ahead=24, warnings=warnings)
+            assert "Remote calendar #1 unavailable." in warnings and "Remote calendar #2 unavailable." not in warnings  # it has a time of its own
+        else:
+            assert not (web.read_webpage(base) if reader == "page" else feeds.fetch_feed(base))["ok"]
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert time.monotonic() - before < 2.5
+
+
+@pytest.mark.parametrize("leads_to, followed", [
+    ("/moved", True), ("http://site.example:{port}/moved", True), ("http://localhost:{port}/moved", False), ("http://nas.local:{port}/moved", False),
+    ("ftp://127.0.0.1:{port}/moved", False),
+])
+def test_a_watched_server_of_the_own_network_leads_to_itself_or_outside_but_to_nothing_else_there(home, private, monkeypatch, leads_to, followed):
+    port, look_up = private.server_address[1], socket.getaddrinfo
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, *args, **kwargs: look_up("127.0.0.1", *args, **kwargs))
+    monkeypatch.setattr(web, "_is_public_ip", lambda ip: True)  # what is refused is refused by its name
+    private.moved = leads_to.format(port=port)
+    monitor = home.monitors.add_monitor(kind="http", name="NAS", config={"url": f"http://127.0.0.1:{port}/", "allow_private": True})
+    result = home.monitors.run_monitor(monitor)
+    assert not result["state"].get("down") and not result["signals"] and private.seen == ["/", "/moved"][:1 + followed]
+    assert bool(result["state"]["error"]) != followed
+
+
 @pytest.fixture
 def everything_is_public(monkeypatch):
     monkeypatch.setattr(web, "_is_public_ip", lambda ip: True)
@@ -225,6 +283,31 @@ def test_a_page_cut_off_by_the_time_limit_is_not_complete(everything_is_public, 
         threading.Thread(target=serve, args=(server,), daemon=True).start()
         result = reader(f"http://127.0.0.1:{server.getsockname()[1]}/", timeout=0.2)
     assert not result["ok"] and "timeout" in result["error"]
+
+
+def test_what_comes_with_a_redirect_is_not_read(everything_is_public):
+    """It can be endless, and would be kept in the memory."""
+    taken = []
+
+    def serve(server):
+        connection = server.accept()[0]
+        connection.recv(4096)
+        connection.sendall(b"HTTP/1.1 302 Found\r\nLocation: /next\r\n\r\n")
+        try:
+            while len(taken) < 500:
+                connection.sendall(b"x" * 100_000)
+                taken.append(1)
+        except OSError:
+            pass
+        connection.close()
+        connection = server.accept()[0]
+        connection.recv(4096)
+        connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\narrived")
+
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        threading.Thread(target=serve, args=(server,), daemon=True).start()
+        assert web.read_webpage(f"http://127.0.0.1:{server.getsockname()[1]}/")["text"] == "arrived"
+    assert len(taken) < 100
 
 
 def test_a_finished_request_keeps_nothing_open(everything_is_public):

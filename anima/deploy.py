@@ -45,11 +45,18 @@ def _home_of(service: Path) -> str:
     if not service.exists():
         return ""
     if service.suffix != ".plist":
-        named = re.search(r'\bANIMA_HOME=((?:[^"\\\n]|\\.)*)', service.read_text(encoding="utf-8", errors="replace"))
-        said = re.sub(r"\\(.)|%([%h])", lambda m: m[1] or {"%": "%", "h": str(Path.home())}[m[2]], named[1]).strip() if named else ""
+        unit = service.read_text(encoding="utf-8", errors="replace")
+        named = re.search(r'\bANIMA_HOME=((?:[^"\\\n]|\\.)*)', unit)
+        if not named:  # only then, as earlier builds have written the option without quotes
+            unit = os.path.expandvars(unit.replace("\\\n", " "))
+            named = re.search(r"""^ExecStart=.*\s--home[\s=]\s*(?:"([^"\n]*)|'([^'\n]*)|([^\s"']+))""", unit, re.M)
+        said = re.sub(r"\\(.)|%([%h])", lambda m: m[1] or {"%": "%", "h": str(Path.home())}[m[2]], named[named.lastindex]).strip() if named else ""
         return said or str(usual_home_dir())
     try:
-        return str(plistlib.loads(service.read_bytes()).get("EnvironmentVariables", {}).get("ANIMA_HOME") or usual_home_dir())
+        job = plistlib.loads(service.read_bytes())
+        words = job.get("ProgramArguments") or []
+        option = next((word[7:] or after for word, after in zip(words, [*words[1:], ""]) if word.partition("=")[0] == "--home"), "")
+        return str(option or job.get("EnvironmentVariables", {}).get("ANIMA_HOME") or usual_home_dir())
     except Exception:  # damaged
         return ""
 

@@ -284,6 +284,7 @@ class LocalPlaywrightController:
                     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
                 ),
                 ignore_https_errors=False,
+                accept_downloads=False,  # she cannot open them, and one that never ends would fill the disk
             )
 
             def _route_guard(route: Any) -> None:

@@ -422,8 +422,8 @@ def test_a_new_companion_gets_the_models_of_the_one_who_invites_her(home):
     execute_tool(context(home), "create_being", {"proposed_name": "Nora", "wish": "Welcome"})
     nora = home.get_being("Nora")
     assert (nora["model"], nora["background_model"], nora["fallback_model"]) == ("openai:chosen", "", "unsloth:backup")
-    execute_tool(context(home), "create_being", {"proposed_name": "Tess", "wish": "Hi", "model": "openai:other"})
-    assert home.get_being("Tess")["model"] == "openai:other"
+    execute_tool(context(home), "create_being", {"proposed_name": "Tess", "wish": "Hi", "model": "splash:other"})
+    assert home.get_being("Tess")["model"] == "splash:other"
 
 
 def test_a_role_that_the_inviting_one_has_switched_off_stays_off(home):

@@ -527,7 +527,6 @@
                 <div>
                   <label class="field-label" for="set-github-token" data-i18n="github_token">GitHub Personal Access Token (optional)</label>
                   <input id="set-github-token" type="password" autocomplete="off" placeholder="ghp_... or github_pat_...">
-                  <p class="muted" data-i18n="github_hint">For notifications GitHub wants a classic token (ghp_…) with the scope notifications.</p>
                 </div>
                 <div>
                   <label class="field-label" for="set-typesafe" data-i18n="typesafe_key">TypeSafe Jev Key (Animals API)</label>
@@ -542,6 +541,7 @@
                   <input id="set-tg-chat" type="text" placeholder="auto-pairs on first message" data-i18n-placeholder="ph_pairs">
                 </div>
               </div>
+              <p class="muted" data-i18n="github_hint">For notifications GitHub wants a classic token (ghp_…) with the scope notifications.</p>
               <p class="muted" id="tg-state"></p>
             </div>
           </div>
@@ -689,17 +689,17 @@
                 <div>
                   <label class="field-label" for="mon-url" data-i18n="mon_url">URL (for HTTP monitor)</label>
                   <input id="mon-url" type="text" placeholder="https://example.com/health">
-                  <label class="switch-row compact mt-sm">
-                    <input type="checkbox" class="switch-input" id="mon-changes">
-                    <span class="switch-track" aria-hidden="true"></span>
-                    <span class="switch-label" data-i18n="mon_changes">Also tell her when its text changes, for example a price</span>
-                  </label>
                 </div>
                 <div>
                   <label class="field-label" for="mon-interval" data-i18n="mon_interval">Interval (minutes)</label>
                   <input id="mon-interval" type="number" min="1" max="1440" value="15">
                 </div>
               </div>
+              <label class="switch-row compact mt-sm">
+                <input type="checkbox" class="switch-input" id="mon-changes">
+                <span class="switch-track" aria-hidden="true"></span>
+                <span class="switch-label" data-i18n="mon_changes">Also tell her when its text changes, for example a price</span>
+              </label>
               <div class="row mt-sm">
                 <button type="button" class="btn primary small" id="btn-add-monitor" data-i18n="mon_add">Add Monitor</button>
               </div>

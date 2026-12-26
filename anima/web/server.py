@@ -746,14 +746,14 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 return
 
             if path == "/api/computer/revoke":
-                if isinstance(data.get("request"), dict):  # the button "Deny" under this request
-                    try:
+                try:
+                    if isinstance(data.get("request"), dict):  # the button "Deny" under this request
                         world.computer.deny_access(shown=data["request"])
-                    except ValueError as exc:
-                        self._send_json({"ok": False, "error": str(exc)}, 400)
-                        return
-                else:
-                    world.computer.revoke_access(keep_requests=True)  # they stand below, each with a button of its own
+                    else:
+                        world.computer.revoke_access(keep_requests=True)  # they stand below, each with a button of its own
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, 400)
+                    return
                 st = world.computer.status()
                 world.publish("computer_use_updated", st)
                 self._send_json({"ok": True, "computer_use": st})

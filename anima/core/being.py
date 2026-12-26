@@ -261,31 +261,31 @@ class BeingRoom:
                 header = f"[Extracted {res['kind'].upper()} text from '{rel_path}'{meta} via {res['extractor']}]"
                 return f"{header}\n\n{wrap_untrusted_document(target.name, res['text'] + trunc)}"
             return f"Could not extract text from '{rel_path}': {res.get('note') or 'no readable text found.'}"
+        from ..tools.documents import MAX_DOC_BYTES, wrap_untrusted_document
+        from ..tools.web import guess_charset, page_text
+
         inbox = target.relative_to(self.root).parts[0] == "inbox"
-        if inbox:
-            from ..tools.documents import MAX_DOC_BYTES, wrap_untrusted_document
-            from ..tools.web import guess_charset, page_text
         size = target.stat().st_size
         if size > self.MAX_FILE_BYTES:
-            if not inbox or size > MAX_DOC_BYTES:
-                raise ValueError(f"File '{rel_path}' exceeds {self.MAX_FILE_BYTES} bytes")
+            if size > MAX_DOC_BYTES:
+                raise ValueError(f"File '{rel_path}' exceeds {MAX_DOC_BYTES} bytes")
             if type(offset) is not int or not 0 <= offset < size:
-                raise ValueError("Invalid byte offset for this attachment.")
+                raise ValueError("Invalid byte offset for this file.")
             # Keep each text page bounded without splitting a character.
             with target.open("rb") as stream:
                 beginning = stream.read(65_536)
                 charset = guess_charset(beginning)
                 if b"\x00" in beginning[:4096] and not charset.startswith("utf-16"):
-                    raise ValueError("This attachment is not a text file.")
+                    raise ValueError("This is not a text file.")
                 stream.seek(offset)
                 data = stream.read(6000)
             decoder = codecs.getincrementaldecoder(charset)(errors="replace")
             chunk = decoder.decode(data, final=offset + len(data) >= size)
             end = offset + len(data) - len(decoder.getstate()[0])
             more = f" Continue with room_file read offset={end}." if end < size else ""
-            return f"[Attachment bytes {offset}..{end} of {size}.{more}]\n" + wrap_untrusted_document(target.name, chunk)
+            return f"[Bytes {offset}..{end} of {size}.{more}]\n" + (wrap_untrusted_document(target.name, chunk) if inbox else chunk)
         if offset:
-            raise ValueError("Offset is only available for large inbox text files.")
+            raise ValueError("Offset is only available for large text files.")
         if inbox:
             data = target.read_bytes()
             if b"\x00" in data[:4096] and not guess_charset(data).startswith("utf-16"):
@@ -295,13 +295,13 @@ class BeingRoom:
 
     def write_file(self, rel_path: str, content: str, *, mode: str = "replace") -> str:
         target = self._safe_path(rel_path)
-        if len(content.encode("utf-8")) > self.MAX_FILE_BYTES:
-            raise ValueError(f"Content exceeds {self.MAX_FILE_BYTES} bytes")
-        target.parent.mkdir(parents=True, exist_ok=True)
         before = target.read_bytes() if target.is_file() else b""
         if mode == "append" and target.exists():
             prev = target.read_text(encoding="utf-8", errors="replace")
             content = prev + ("\n" if prev and not prev.endswith("\n") else "") + content
+        if len(content.encode("utf-8")) > self.MAX_FILE_BYTES:  # a larger one is read only in parts
+            raise ValueError(f"'{rel_path}' would have more than {self.MAX_FILE_BYTES:,} bytes, so nothing was written. Go on in a new file.")
+        target.parent.mkdir(parents=True, exist_ok=True)
         # Preserve previous version before modifying (honoring "do not harm yourself"), unless all of it stays in the file
         if not content.encode("utf-8").startswith(before):
             keep_version(self.history_dir, rel_path.replace("/", "__"), before)

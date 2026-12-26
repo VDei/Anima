@@ -1366,7 +1366,7 @@ input:focus, select:focus, .settings-group textarea:focus {
 }
 
 .section-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.section-row > .btn { flex: none; }
+.section-row > .btn, .section-row > .row { flex: none; }
 .stack { display: flex; flex-direction: column; gap: 10px; }
 .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: end; }

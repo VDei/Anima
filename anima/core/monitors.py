@@ -49,7 +49,9 @@ from ..tools.connectors import (
     upcoming_meeting_prep,
     wrap_untrusted_external,
 )
-from ..tools.web import NotPublicError, _NoRedirectHandler, _read_bounded, deadline_handlers, decode_text, page_charset, page_text, proxy_handlers
+from ..tools.web import (
+    NotPublicError, PublicHops, _NoRedirectHandler, _read_bounded, deadline_handlers, decode_text, page_charset, page_text, proxy_handlers, visible_text,
+)
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -763,7 +765,7 @@ class MonitorEngine:
         rows = self.store.query(
             "SELECT * FROM life_signals WHERE being_id = ? AND consumed_at IS NULL "
             "ORDER BY CASE WHEN id=? THEN -1 WHEN severity='urgent' THEN 0 WHEN severity='normal' THEN 1 ELSE 2 END, "
-            "id ASC LIMIT ?",
+            "dedup_key LIKE 'email:%', id ASC LIMIT ?",  # a waking shows a few, and receipts and newsletters can come faster than that
             (being_id, priority_id, limit),
         )
         for r in rows:
@@ -1283,14 +1285,16 @@ class MonitorEngine:
             return [], {}
         if not err_msg:
             try:
+                private = bool(cfg.get("allow_private"))
+                # A URL without allow_private has just passed the address check.
+                proxy = proxy_handlers(url) if private else ()
+                asked = time.monotonic()
                 opener = urllib.request.build_opener(
-                    # A URL without allow_private has just passed the address check.
-                    *(proxy_handlers(url) if cfg.get("allow_private") else ()),
-                    _NoRedirectHandler(),
-                    *deadline_handlers(PAGE_SECONDS, public_only=not cfg.get("allow_private")),
+                    # Many addresses lead on, like example.com to www.example.com. Who expects such an answer wants to see it.
+                    *proxy, _NoRedirectHandler() if 300 <= expected < 400 else PublicHops(own_server=private),
+                    *deadline_handlers(PAGE_SECONDS, public_only=not private),
                 )
                 req = urllib.request.Request(url, headers={"User-Agent": "Anima/1.0 Monitor"})
-                asked = time.monotonic()
                 with opener.open(req, timeout=PAGE_SECONDS) as resp:
                     status = int(resp.status)
                     body_text = inspect_body(resp)
@@ -1306,8 +1310,9 @@ class MonitorEngine:
                 if status != expected:
                     err_msg = str(exc)
             except Exception as exc:
-                if isinstance(getattr(exc, "reason", None), NotPublicError):  # a blocked address, not an outage
-                    return [], {"error": str(exc.reason), "content_hash": prev_state.get("content_hash", "")}
+                blocked = exc if isinstance(exc, NotPublicError) else getattr(exc, "reason", None)
+                if isinstance(blocked, NotPublicError):  # not an outage, also if the site leads to such an address
+                    return [], {"error": str(blocked), "content_hash": prev_state.get("content_hash", "")}
                 err_msg, unknown_name = str(exc), isinstance(getattr(exc, "reason", None), socket.gaierror)
                 if time.monotonic() - asked >= PAGE_SECONDS:
                     err_msg = f"No complete answer within {PAGE_SECONDS:.0f} seconds"
@@ -1319,7 +1324,9 @@ class MonitorEngine:
         if inspection_error:
             return [], {"status": status, "latency_ms": ms, "down": False, "error": inspection_error[:200],
                         "content_hash": prev_state.get("content_hash", "")}
-        is_down = bool((status != expected) or err_msg or (must_contain and must_contain not in body_text))
+        shown = visible_text(body_text)  # the source has form tokens and the like, which are new at every look
+        missing = must_contain and must_contain not in body_text and " ".join(must_contain.split()) not in shown.replace("\n", " ")
+        is_down = bool((status != expected) or err_msg or missing)
         here = cfg.get("allow_private") and urllib.parse.urlsplit(url).hostname in ("localhost", "127.0.0.1", "::1")
         if is_down and not status and not told and not here:
             # The home has no connection if it finds no other name, or if none of several servers answers. A single one may be down, too.
@@ -1332,7 +1339,7 @@ class MonitorEngine:
         # baseline for change detection after the site recovers.
         content_hash = prev_state.get("content_hash", "")
         if not is_down and track_change:
-            content_hash = _text_hash(body_text)
+            content_hash = _text_hash(shown)
         new_state = {
             "status": status,
             "latency_ms": ms,
@@ -1359,9 +1366,9 @@ class MonitorEngine:
             )
             emitted.append(sig)
         elif (track_change and prev_state.get("content_hash") and content_hash and prev_state["content_hash"] != content_hash
-                # Earlier builds have read every page as UTF-8, only its beginning, as the header alone says, or with fewer characters.
-                and prev_state["content_hash"] not in [_text_hash(decode_text(*read)) for read in (
-                    (body, None), (body[:250_000], None), (body, charset), (body, page_charset(body, charset)))]):
+                # Earlier builds have compared the source, and read it as UTF-8, only its beginning, as the header alone says, or with fewer characters.
+                and prev_state["content_hash"] not in [_text_hash(body_text), *(_text_hash(decode_text(*read)) for read in (
+                    (body, None), (body[:250_000], None), (body, charset), (body, page_charset(body, charset))))]):
             sig = self.record_signal(
                 still_current=still_current,
                 being_id=being_id,
@@ -1603,7 +1610,7 @@ class MonitorEngine:
                 except (KeyError, TypeError, ValueError):  # a damaged record must not stop the calendar
                     continue
                 if off:
-                    c.execute("UPDATE life_signals SET dedup_key='cal_history:' || id WHERE id=?", (row["id"],))
+                    c.execute("UPDATE life_signals SET dedup_key='cal_over:' || id WHERE id=?", (row["id"],))
         return stale
 
     def reconcile_calendar_read(
@@ -2023,12 +2030,13 @@ class MonitorEngine:
             self._upgrade_calendar_keys(being_id)
         told, known = [], []
         for row in self.store.query(
-            "SELECT category, severity, detail, episode_id FROM life_signals WHERE being_id=? "
+            "SELECT category, severity, detail, episode_id, dedup_key FROM life_signals WHERE being_id=? "
             "AND category IN ('calendar_conflict','meeting_prep') AND (episode_id IS NOT NULL OR consumed_at IS NULL)", (being_id,),
         ) if conflicts or upcoming else ():
             with contextlib.suppress(KeyError, TypeError, ValueError):  # a damaged record must not stop the calendar
                 detail = json.loads(row["detail"])
-                known.append((_meetings_in(detail), row["severity"], set(detail.get("calendar_sources") or ())))
+                if row["category"] == "meeting_prep" or not row["dedup_key"].startswith("cal_over:"):  # an overlap that he has solved is news again
+                    known.append((_meetings_in(detail), row["severity"], set(detail.get("calendar_sources") or ())))
                 told += [detail] * (row["category"] == "calendar_conflict" and row["episode_id"] is not None)
 
         def is_copy(entry: dict[str, Any], severity: str) -> bool:

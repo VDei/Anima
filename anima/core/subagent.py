@@ -94,10 +94,10 @@ class SubagentRunner:
     def _interrupt(c, task_id: int, reason: str) -> bool:
         row = c.execute(
             "UPDATE background_tasks SET status='interrupted', ended_at=?, error=? "
-            "WHERE id=? AND status IN ('queued','running') RETURNING notify_when_done",
+            "WHERE id=? AND status IN ('queued','running') RETURNING id",
             (utc_now(), reason, task_id),
         ).fetchone()
-        if row and row["notify_when_done"]:
+        if row:
             c.execute("INSERT INTO pending_task_notices(task_id, report_path) VALUES (?, '')", (task_id,))
             return True
         return False
@@ -215,7 +215,7 @@ class SubagentRunner:
             try:
                 return self._run_task(
                     task_id, being_id, clean_goal, clean_mode, step_limit,
-                    cancel_ev, parent_episode_id, notify_failure=run_async and notify_when_done,
+                    cancel_ev, parent_episode_id, notify_failure=run_async,
                 )
             except BaseException:
                 # A CLI interrupt must not leave a phantom running task in

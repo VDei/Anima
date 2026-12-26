@@ -1011,6 +1011,9 @@ async function checkLivePage(page, base) {
   await news();
   await tab("room");
   check(await page.$$eval("#panel-room .section-row .btn", (all) => all.length && all.every((btn) => btn.offsetHeight < 40)), "the word on a button is broken");
+  await page.click("#open-model-modal");
+  check(await page.$eval("#btn-chatgpt-connect", (btn) => btn.offsetHeight > 0 && btn.offsetHeight < 40), "the word on the button for ChatGPT is broken");
+  await page.click("#close-model-modal");
   for (const button of await page.$$("#panel-room .btn")) await button.click();
   await page.waitForFunction(() => document.querySelector("#panel-room pre")?.textContent === "Dear tenant" && document.querySelector("#panel-room img")?.naturalWidth)
     .catch(() => errors.push("a picture in a room is not shown"));

@@ -425,13 +425,14 @@ def test_the_page_does_not_wait_while_a_chatgpt_token_is_renewed(tmp_path):
         assert said and said[0]["email"] == "me@example.org"
 
 
+@pytest.mark.parametrize("backup", ["", "splash:off"])
 @pytest.mark.parametrize("spec, status, refusal", [
     ("ollama:gemma3", 400, {"error": "registry.ollama.ai/library/gemma3:12b does not support tools"}),
     ("openrouter:x/y", 404, {"error": {"message": "No endpoints found that support tool use. To learn more about provider routing, visit: ...", "code": 404}}),
     ("openai:gemma", 400, {"object": "error", "message": '"auto" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set', "code": 400}),
 ])
-def test_a_model_without_tools_can_still_write_to_him(home, service, spec, status, refusal):
-    """She is told how, once she has answered in plain text."""
+def test_a_model_without_tools_can_still_write_to_him(home, service, spec, status, refusal, backup):
+    """She is told how, once she has answered in plain text. A backup that is off does not keep her from it."""
     asked = []
 
     def serve(path, body):
@@ -444,15 +445,72 @@ def test_a_model_without_tools_can_still_write_to_him(home, service, spec, statu
         return 200, {"message": said} if spec.startswith("ollama") else {"choices": [{"message": said, "finish_reason": "stop"}]}
 
     connect(home, service(serve), spec)
+    home.config.mutate(lambda c: c.providers.update(splash={"base_url": "http://127.0.0.1:1/v1"}))
+    home.set_model(backup, being_id="primary", role="fallback")
     home.handle_creator_input("When does the train leave?", wake_async=False)
     assert letters(home) == ["At nine"] and asked == [False, False]
+
+
+def test_a_planned_waking_goes_to_a_model_that_can_call_tools(home, service):
+    """The one in the background took it without any. Nobody tells it there how to write, so a reminder that she had promised never came."""
+    def serve(path, body):
+        body = json.loads(body)
+        if body["model"] == "gemma3":
+            return (400, {"error": "gemma3 does not support tools"}) if body.get("tools") else (200, {"message": {"content": "It is nine."}})
+        step = STEPS[sum(turn["role"] == "tool" for turn in body["messages"])]
+        return 200, {"choices": [{"message": {"tool_calls": [{"id": step.id, "function": {"name": step.name, "arguments": json.dumps(step.arguments)}}]}}]}
+
+    connect(home, service(serve), "openai:big")
+    home.set_model("ollama:gemma3", being_id="primary", role="background")
+    assert home.wake_being("primary", "schedule")["ok"] and letters(home) == ["At nine."]
+
+
+@pytest.mark.parametrize("backup", ["", "splash:off"])
+def test_a_model_without_tools_can_remind_him_too(home, service, backup):
+    """Nobody waits for a word in a waking that she has planned, so she was not told how to write. With tools she knows it."""
+    asked = []
+
+    def serve(path, body):
+        body = json.loads(body or "{}")
+        if body.get("tools") and body["model"] == "gemma3" or not body:
+            return 400, {"error": "gemma3 does not support tools"}
+        asked.append(body["messages"][-1]["content"])
+        return 200, {"message": {"content": "/message_creator The dentist is at nine" if "/message_creator" in asked[-1] else "He has the dentist at nine."}}
+
+    connect(home, service(serve), "ollama:gemma3")
+    home.config.mutate(lambda c: c.providers.update(splash={"base_url": "http://127.0.0.1:1/v1"}))
+    home.set_model(backup, being_id="primary", role="fallback")
+    assert home.wake_being("primary", "schedule")["ok"] and letters(home) == ["The dentist is at nine"] and len(asked) == 2
+    home.set_model("ollama:big", being_id="primary")
+    assert home.wake_being("primary", "schedule")["ok"] and len(asked) == 3 and len(letters(home)) == 1
+
+
+@pytest.mark.parametrize("model, why", [
+    ("claude-opus-5-6", "There is no API key for anthropic here"), ("chatgpt:gpt-6.2-sol", "ChatGPT is not connected here"),
+    ("claude:opus", "There is no provider 'claude'"), ("openai:", "model"), ("openrouter:x/y", ""), ("ollama:gemma4", ""), ("", ""),
+])
+def test_nobody_is_created_with_a_model_that_cannot_work_here(home, model, why):
+    """She fills in the name of a model that she knows. The newcomer failed every ten minutes and could not be removed."""
+    home.config.mutate(lambda c: c.providers.update(openrouter={"api_key": "x"}))
+    said = tools_of(home)("create_being", proposed_name="Bo", model=model)
+    assert why in said and len(home.list_beings()) == (1 if why else 2)
+    assert said.startswith("Tool 'create_being' error:") if why else "Created new being 'Bo'" in said
 
 
 def test_she_is_told_that_a_monitor_stays_switched_off(home):
     use = tools_of(home)
     assert "switched" not in use("monitor", action="add", name="Disk", kind="system_metric")
     home.monitors.toggle_monitor(1, False)
-    assert "stays switched off" in use("monitor", action="add", name="Disk", kind="system_metric")
+    said = use("monitor", action="add", name="Disk", kind="system_metric")
+    assert "stays switched off" in said and "Settings → Monitors" in said  # Activity has this button for mail alone
+
+
+def test_she_is_told_which_monitor_a_new_one_of_the_same_name_replaces(home):
+    use = tools_of(home)
+    first = {"action": "add", "name": "Server", "kind": "system_metric", "config": {"disk_pct_warn": 80}}
+    assert not any("takes the place" in use("monitor", **first, interval_minutes=minutes) for minutes in (15, 30))
+    said = use("monitor", action="add", name=" Server", kind="calendar")
+    assert 'takes the place of your monitor of this name (system_metric, {"disk_pct_warn": 80})' in said
 
 
 def test_a_model_for_the_memory_is_not_asked_to_talk(tmp_path, service):
@@ -461,6 +519,27 @@ def test_a_model_for_the_memory_is_not_asked_to_talk(tmp_path, service):
             {"name": "embeddinggemma:300m", "details": {"family": "gemma3"}}, {"name": "gemma4:latest", "details": {"family": "gemma4"}}, {"name": "old:latest"}]
     router = ModelRouter(Config(home=tmp_path, providers={"ollama": {"base_url": service(lambda path, body: (200, {"models": rows}))}}))
     assert router._resolve_auto_model("ollama", kind="ollama", base_url=router.config.provider_settings("ollama")["base_url"], api_key="", local=True) == "gemma4:latest"
+
+
+def test_a_server_is_found_again_at_its_other_address(tmp_path, monkeypatch):
+    """The one at which it had been found was asked until the home was started anew."""
+    first, second = "http://127.0.0.1:1/v1", "http://127.0.0.1:2/v1"
+    up = [second]
+
+    def models(url, **kwargs):
+        if url not in up:
+            raise ProviderError("away", unreachable=True)
+        return [{"id": "m"}]
+
+    monkeypatch.setattr(router_module, "_tcp_reachable", lambda url, timeout: url in up)
+    monkeypatch.setattr(router_module, "list_openai_compat_models", models)
+    monkeypatch.setattr(router_module, "complete_openai_compat", lambda *, base_url, **kwargs: Reply(text=base_url))
+    router = ModelRouter(Config(home=tmp_path, providers={"llamacpp": {"base_url": first, "fallback_urls": [second]}}))
+    assert router.complete("llamacpp:m", system="", messages=[]).text == second
+    up[:] = [first]
+    with pytest.raises(ProviderError, match="is unreachable"):
+        router.complete("llamacpp:m", system="", messages=[])
+    assert router.complete("llamacpp:m", system="", messages=[]).text == first
 
 
 def test_a_background_task_gives_the_signatures_back_too(home, service):
@@ -720,7 +799,7 @@ def test_a_short_limit_costs_the_letter_nothing_and_a_long_one_is_not_waited_for
 
 @pytest.mark.parametrize("backup, lasts, pauses, answered", [
     ("away", 15, [20.0], True), ("away", 90, [20.0], False), ("limited", 15, [20.0], True), ("objects", 15, [], False),
-    ("gone", 15, [20.0], True), ("closed", 15, [20.0], True),
+    ("gone", 15, [20.0], True), ("closed", 15, [20.0], True), ("without tools", 15, [20.0], True),
 ])
 def test_a_backup_that_is_away_does_not_make_a_short_limit_longer(tmp_path, clock, backup, lasts, pauses, answered):
     router, asked = ModelRouter(Config(home=tmp_path)), []
@@ -732,7 +811,8 @@ def test_a_backup_that_is_away_does_not_make_a_short_limit_longer(tmp_path, cloc
         if spec == "a:main" or backup == "limited":
             raise LIMIT
         raise {"away": ProviderError("away", unreachable=True), "gone": ProviderError("HTTP 404: no such model", status=404),
-               "closed": ProviderError("HTTP 403: not with this key", status=403), "objects": NO_PICTURES}[backup]
+               "closed": ProviderError("HTTP 403: not with this key", status=403), "objects": NO_PICTURES,
+               "without tools": ProviderError("HTTP 400: gemma3 does not support tools", status=400)}[backup]
 
     router.complete = complete
     failures = []
@@ -1349,6 +1429,34 @@ def test_nobody_loses_her_primary_model_by_switching_it_off(home):
     said = home.handle_creator_input("/model off", wake_async=False)
     assert not said["ok"] and "Model not changed" in said["reply"] and home.get_being()["model"] == "openai:main"
     assert home.handle_creator_input("/model fallback off", wake_async=False)["ok"]
+
+
+@pytest.mark.parametrize("wrong", ["claude:claude-opus-5-6", "fallback antropic:claude-opus-5-6", "qwen3:32b"])
+def test_a_provider_that_does_not_exist_is_refused(home, wrong):
+    """It was taken for a local server that is off, and she answered no letter any more."""
+    before = home.get_being()
+    said = home.handle_creator_input(f"/model {wrong}", wake_async=False)
+    assert not said["ok"] and "There is no provider" in said["reply"] and "anthropic, gemini" in said["reply"] and home.get_being() == before
+    name = wrong.split()[-1].partition(":")[0]
+    home.config.mutate(lambda c: c.providers.update({name: {"base_url": "http://127.0.0.1:1/v1"}}))  # one of his own
+    assert home.handle_creator_input(f"/model {wrong}", wake_async=False)["ok"]
+
+
+def test_a_wrong_provider_from_an_earlier_build_is_named_in_the_journal(home, monkeypatch):
+    monkeypatch.setattr(router_module, "_tcp_reachable", lambda url, timeout: False)
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET model='claude:claude-opus-5-6'")
+    assert "There is no provider 'claude'" in home.wake_being("primary", "manual")["error"]
+
+
+@pytest.mark.parametrize("spec, missing", [
+    ("anthropic:claude-opus-5-6", True), ("openrouter:x/y", True), ("chatgpt:gpt-6-luna", True), ("gemini:gemini-3.8-flash", False),
+    ("ollama:gemma4", False), ("unsloth:auto", False), ("mine:any", False),
+])
+def test_a_missing_key_counts_only_if_asked_for(tmp_path, spec, missing):
+    """He may set it after he has chosen the model."""
+    router = ModelRouter(Config(home=tmp_path, api_keys={"gemini": "x"}, providers={"mine": {"base_url": "https://example.org/v1", "local": False}}))
+    assert not router.problem_with(spec) and bool(router.problem_with(spec, key_too=True)) == missing
 
 
 def test_a_finished_training_names_its_steps(home, capsys):

@@ -17,6 +17,7 @@ from ..core.charter import _wake_time, signal_title
 from ..core.habits import cut_short
 from ..memory.lint import format_lint_report, format_lint_summary_line, lint_memory_graph
 from ..memory.recall import MemoryEngine, Question, cut_out
+from ..providers.router import ModelRouter
 from ..store import Store, utc_now
 from .browser import BrowserManager, playwright_available
 from .computer import ComputerController
@@ -108,6 +109,16 @@ def _marked(text: str) -> str:
     return re.sub(rf"(?im)^(?={heads})", "> ", "\n".join(text.splitlines()))
 
 
+def _what_to_write(args: dict[str, Any]) -> tuple[str, str]:
+    """The text for a note or a file, and the mode. Without this check a text under a wrong name would empty what is there."""
+    mode = str(args.get("mode") or "replace").strip().lower()
+    if args.get("content") is None:
+        raise ValueError("'content' is missing, so nothing was written.")
+    if mode not in ("replace", "append"):
+        raise ValueError(f"There is no mode '{mode}', only 'replace' and 'append'. Nothing was written.")
+    return str(args["content"]), mode
+
+
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "message_creator",
@@ -135,7 +146,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "kind": {"type": "string", "enum": ["insight", "experience", "knowledge", "note"], "description": "Category of memory."},
                 "importance": {"type": "integer", "description": "Importance from 1 (small) to 5 (core)."},
                 "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional short tags."},
-                "supersedes_id": {"type": "integer", "description": "Optional ID of an older memory this entry corrects or updates (old memory is preserved as outdated, never deleted)."},
+                "supersedes_id": {"type": "integer", "description": "Optional number of an older memory, [memory #...] in `recall`, that this one corrects or updates (it is kept as outdated, never deleted)."},
             },
             required=["content"],
         ),
@@ -307,7 +318,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "dx": {"type": "integer", "description": "Horizontal scroll delta."},
                 "dy": {"type": "integer", "description": "Vertical scroll delta (negative = scroll down)."},
                 "text": {"type": "string", "description": "For type_text: text to type (supports Unicode/Ukrainian)."},
-                "keys": {"type": "array", "items": {"type": "string"}, "description": "For hotkey: e.g. ['command', 'c'] or ['return']."},
+                "keys": {"type": "array", "items": {"type": "string"}, "description": "For hotkey: the keys to hold, then one key, e.g. ['command', 'c'], ['return'] or ['pagedown']."},
             },
             required=["action"],
         ),
@@ -339,7 +350,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             {
                 "action": {"type": "string", "enum": ["list", "read", "write", "view_page"], "description": "Action to perform."},
                 "path": {"type": "string", "description": "Relative file path inside your room (for read/write/view_page)."},
-                "offset": {"type": "integer", "description": "Byte offset returned by the previous large inbox text read."},
+                "offset": {"type": "integer", "description": "Byte offset returned by the previous read of a large text."},
                 "content": {"type": "string", "description": "File content (for write)."},
                 "mode": {"type": "string", "enum": ["replace", "append"], "description": "Write mode (default replace)."},
                 "page": {"type": "integer", "description": "1-based PDF page number to view visually (for view_page, default 1)."},
@@ -634,9 +645,10 @@ def available_tools(config: Any) -> list[dict[str, Any]]:
 
 def sleep_decision(args: dict[str, Any], default_hours: float) -> dict[str, Any]:
     """Normalize sleep arguments identically for live and recovered decisions."""
+    said = str(args.get("wake_in_hours", default_hours)).strip().lower().replace(",", ".")
     try:
-        hours = float(args.get("wake_in_hours", default_hours))
-    except (TypeError, ValueError):
+        hours = float(re.sub(r"(?<=\d)\s*h(ours?|rs?)?\.?$", "", said))  # "10 hours"
+    except ValueError:
         hours = float(default_hours)
     return {
         "summary": cut_short(str(args.get("summary") or "Finished waking."), 1000),
@@ -644,6 +656,17 @@ def sleep_decision(args: dict[str, Any], default_hours: float) -> dict[str, Any]
         "intention": cut_short(str(args.get("intention") or ""), 400),
         "wake_in_hours": max(0.25, min(72.0, hours)),
     }
+
+
+_NOT_DONE_RE = re.compile(
+    r"Error\b|Tool '|Could not |Home limit |Not added|Subscribe failed|Shell refused|exit=(?!0\b)|Browser error|Unknown |MCP server |\{\"ok\": false|\(Interrupted by restart"
+    r"|No (?:unique being|animal|relationship proposal|subscription) |\w[\w #']{1,40} (?:not found|must be )"
+    r"|\w[\w ]{2,40} (?:is|are) (?:currently |not )?(?:disabled|available|initialized|active)\b")
+
+
+def not_done(result: str) -> bool:
+    """Whether a tool says that it has not done what was asked, or may not have."""
+    return bool(_NOT_DONE_RE.match(result))
 
 
 def execute_tool(ctx: ToolContext, name: str, args: dict[str, Any]) -> str:
@@ -754,7 +777,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 event = {"id": msg_id, "being_id": ctx.being_id, "content": text, "want_voice": bool(want_voice),
                          "attachments": out_attachments, "created_at": now}
                 ctx.store.after_commit(lambda: publish("message_to_creator", event))
-            kind_note = " as a voice note" if want_voice else ""
+            speaks = (ctx.config.get_telegram_token() and ctx.config.get_google_tts_keys()  # as the bridge decides it
+                      and str(ctx.config.tts_voice_mode or "auto").lower() in ("auto", "always"))
+            kind_note = "" if not want_voice else " as a voice note" if speaks else " as text (voice notes are switched off or not set up)"
             file_note = f" with file '{out_attachments[0]['filename']}'" if out_attachments else ""
             return f"Delivered to your creator{kind_note}{file_note} (message #{msg_id})."
 
@@ -765,8 +790,12 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 kind = "note"
             importance = int(args.get("importance") or 3)
             tags = args.get("tags") if isinstance(args.get("tags"), list) else []
-            raw_sup = args.get("supersedes_id")
-            sup_id = int(raw_sup) if raw_sup is not None and str(raw_sup).strip().isdigit() else None
+            given = str(args.get("supersedes_id") or "").strip()
+            number = re.fullmatch(r"\[?(?:memory)?\s*#?(\d{1,18})(?:\.0)?\]?", given, re.IGNORECASE)
+            latest = ctx.memory._resolve_latest_memory(ctx.being_id, int(number[1])) if number else None
+            if not latest and given.lower() not in ("", "0", "none", "null"):
+                raise ValueError(f"There is no memory '{given}' of yours, so nothing was saved. `recall` shows its number as [memory #...].")
+            sup_id = int(number[1]) if latest else None
             mid = ctx.memory.add_memory(
                 ctx.being_id,
                 content,
@@ -776,11 +805,11 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 episode_id=ctx.episode_id,
                 supersedes_id=sup_id,
             )
-            if sup_id:
-                chk = ctx.store.query_one("SELECT superseded_by FROM memories WHERE id = ? AND being_id = ?", (sup_id, ctx.being_id))
-                if chk and int(chk.get("superseded_by") or 0) == mid:
-                    return f"Saved memory #{mid} (supersedes #{sup_id}; #{sup_id} preserved in history as outdated)."
-            return f"Saved memory #{mid}."
+            if not latest:
+                return f"Saved memory #{mid}."
+            what = ("which counts as outdated from now on" if latest["id"] == sup_id
+                    else f"which was outdated already, while #{latest['id']} is still current")
+            return f"Saved memory #{mid} (supersedes #{sup_id}, {what}: \"{cut_out(latest['content'], 0, 160)}\")."
 
         if name == "recall":
             query = str(args.get("query") or "")
@@ -801,12 +830,15 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 many = len(Question(query).words) > 3
                 return ("No matching memories, notes, positions, or letters found."
                         + " A letter needs about a third of the words that you ask for, so ask again with one or two." * many)
-            return "\n".join(f"- [{h['source']} #{h['id']}] ({_wake_time(h['created_at'], zone)[:10]}) {h['text']}" for h in hits)
+            lines = []
+            for h in hits:  # no tool takes the number of a note or a belief, and she could take it for that of a memory
+                number = f" #{h['id']}" if h["source"] in ("memory", "message") else ""
+                lines.append(f"- [{h['source']}{number}] ({_wake_time(h['created_at'], zone)[:10]}) {h['text']}")
+            return "\n".join(lines)
 
         if name == "write_note":
             title = str(args.get("title") or "").strip()[:120]
-            content = str(args.get("content") or "")
-            mode = str(args.get("mode") or "replace")
+            content, mode = _what_to_write(args)
             if not title:
                 return "Error: title cannot be empty."
             now = utc_now()
@@ -1100,11 +1132,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 path = str(args.get("path") or "")
                 key = os.path.normpath(path.strip().lstrip("/"))
                 ctx.unconfirmed_writes.add(key)
-                saved = room.write_file(
-                    path,
-                    str(args.get("content") or ""),
-                    mode=str(args.get("mode") or "replace"),
-                )
+                content, mode = _what_to_write(args)
+                saved = room.write_file(path, content, mode=mode)
                 ctx.unconfirmed_writes = {p for p in ctx.unconfirmed_writes if not _same_room_file(room, p, key)}
                 return f"Saved '{saved}' in your workspace room."
             if action == "view_page":
@@ -1175,6 +1204,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             return f"Sent message to {target['name']} (`{target['id']}`){closing_note}."
 
         if name == "create_being":
+            wanted = str(args.get("model") or "").strip()
+            if wanted and (problem := ModelRouter(ctx.config).problem_with(wanted, key_too=True)):  # with it a newcomer would never wake
+                raise ValueError(f"{problem} So nobody was created. Leave `model` out, and the newcomer gets the same one as you.")
             with ctx.store.tx() as c:
                 recover_model_default(ctx.store, ctx.config)
                 ctx.config.refresh()
@@ -1188,7 +1220,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 wish = _marked(str(args.get("wish") or "").strip()[:1000])
                 # The home default does not follow a model chosen for one resident, so take what works for her.
                 own = ctx.store.query_one("SELECT model, background_model, fallback_model FROM beings WHERE id=?", (ctx.being_id,)) or {}
-                model = str(args.get("model") or "").strip() or own.get("model") or ctx.config.default_model
+                model = wanted or own.get("model") or ctx.config.default_model
                 new_b = create_being_record(
                     ctx.store,
                     name=proposed_name,
@@ -1239,7 +1271,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if decision not in ("accepted", "declined"):
                 return "Error: decision must be 'accepted' or 'declined'."
             row = ctx.store.query_one(
-                "SELECT id FROM relationships WHERE from_being_id = ? AND to_being_id = ?",
+                "SELECT id, proposed_kind FROM relationships WHERE from_being_id = ? AND to_being_id = ?",
                 (from_id, ctx.being_id),
             )
             if not row:
@@ -1250,7 +1282,13 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     "UPDATE relationships SET status = ?, note = CASE WHEN ? != '' THEN ? ELSE note END, updated_at = ? WHERE id = ?",
                     (decision, note, note, now, row["id"]),
                 )
-            return f"Relationship with '{from_id}' marked as {decision}."
+                c.execute(  # both find it with `recall`
+                    "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, episode_id, created_at, requests_wake) "
+                    "VALUES ('being', ?, 'being', ?, ?, 'internal', ?, ?, 0)",
+                    (ctx.being_id, from_id, f"[My answer to your proposed relationship '{row['proposed_kind']}': {decision}]\n{_marked(note)}".strip(),
+                     ctx.episode_id, now),
+                )
+            return f"Relationship with '{from_id}' marked as {decision}. They read your answer in their next waking."
 
         if name == "run_shell":
             if not getattr(ctx.config, "server_mode", False):
@@ -1599,6 +1637,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 raw_cfg.pop("allow_private", None)
                 if unknown := sorted(set(raw_cfg) - set(MONITOR_SETTINGS.get(kind, raw_cfg))):
                     return f"Not added: {', '.join(unknown)} cannot be set. {kind} has: {_monitor_settings(kind)}."
+                before = next((one for one in ctx.monitors.list_monitors(ctx.being_id) if one["name"] == str(args.get("name") or "").strip()), None)
                 m = ctx.monitors.add_monitor(
                     being_id=ctx.being_id,
                     name=str(args.get("name") or ""),
@@ -1607,8 +1646,12 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     interval_minutes=int(args.get("interval_minutes") or 15),
                     cooldown_minutes=int(args.get("cooldown_minutes") or 60),
                 )
-                off = "" if m["enabled"] else " It stays switched off, because your creator has switched it off. They can switch it on again in Activity."
-                return f"Added monitor #{m['id']} '{m['name']}' ({m['kind']}, every {m['interval_minutes']}m).{off}"
+                said = f"Added monitor #{m['id']} '{m['name']}' ({m['kind']}, every {m['interval_minutes']}m)."
+                if before and (before["kind"], before["config"]) != (m["kind"], m["config"]):
+                    said += f" It takes the place of your monitor of this name ({before['kind']}, {json.dumps(before['config'], ensure_ascii=False)})."
+                if not m["enabled"]:
+                    said += " It stays switched off, because your creator has switched it off. They can switch it on again in Settings → Monitors."
+                return said
             if act == "remove":
                 ok = ctx.monitors.remove_monitor(int(args.get("monitor_id") or 0), being_id=ctx.being_id)
                 return "Monitor removed." if ok else "Monitor not found."

@@ -263,12 +263,12 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
     readings = [(*sender, to) for to in (to_raw, folded) for sender in senders]
 
     raw_attachments: list[dict[str, Any]] = []
-    oversized = excess = 0
+    oversized: list[str] = []  # the files that are left out. The first eight are named
+    excess: list[str] = []
 
     # MIME walks descend into attached letters. Keep each forwarded message
     # intact, without treating its text or files as part of the cover letter.
     def read_part(part) -> tuple[str, bool, str, str]:
-        nonlocal oversized, excess
         disp = str(part.get_content_disposition() or "").lower()
         ctype = str(part.get_content_type() or "application/octet-stream").lower()
         fname = part.get_filename()
@@ -320,10 +320,12 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
             if payload is None:
                 return "", False, "", ""
         if attached:
-            if len(payload) > MAX_DOC_BYTES:
-                oversized += 1
-            elif len(raw_attachments) >= 8:
-                excess += 1
+            # Logos and icons inside the text must not take the place of the files, so eight of each arrive.
+            inside = ctype.startswith("image/") and disp != "attachment" and any(key.lower() == "content-id" for key, _ in part.raw_items())
+            left_out = (oversized if len(payload) > MAX_DOC_BYTES else
+                        excess if sum(file["inside"] == inside for file in raw_attachments) >= 8 else None)
+            if left_out is not None:
+                left_out.append(sanitize_filename(_decode_header_str(fname) or "attachment") if len(left_out) < 8 else "")
             else:
                 known_as = sanitize_filename(_decode_header_str(fname) or "attachment")
                 named = [getattr(_in_old_letters(part, head), "params", {}).get(field)
@@ -332,6 +334,7 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
                     "filename": next((sanitize_filename(str(name)) for name in named if name), known_as),
                     "receipt_name": known_as,
                     "mime_type": ctype,
+                    "inside": inside,
                     "bytes": payload,
                     "transport_text": (ctype.startswith("text/") and
                                        str(part.get("Content-Transfer-Encoding") or "7bit").strip().lower()
@@ -353,11 +356,11 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
 
     body, _, smtp_body, shown = read_part(msg)
 
-    omissions = []
-    if oversized:
-        omissions.append(f"{oversized} attachment(s) exceeded the file size limit.")
-    if excess:
-        omissions.append(f"{excess} attachment(s) exceeded the eight-attachment limit.")
+    omissions = [f"{len(names)} attachment(s) exceeded the {limit} limit: {', '.join(names[:8])}{' and others' * (len(names) > 8)}."
+                 for limit, names in (("file size", oversized), ("eight-attachment", excess)) if names]
+    # Receipts say what earlier builds have left out. They took the first eight files of any kind, which are the first eight here as well.
+    counted = [f"{number} attachment(s) exceeded the {limit} limit."
+               for limit, number in (("file size", len(oversized)), ("eight-attachment", len(raw_attachments) + len(excess) - 8)) if number > 0]
     written = {}
     for name, was in (("Subject", subject), ("From", from_raw)):
         now = _in_old_letters(msg, name)
@@ -369,6 +372,7 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
         "subject": cut(written["Subject"]),
         "from_raw": written["From"][:200],
         "receipt_heads": (from_raw[:200], cut(subject)),  # as earlier builds have read them
+        "receipt_omissions": counted,
         "sender_addr": readings[0][0],
         "single_sender": readings[0][1],
         "readings": list(dict.fromkeys(readings)),  # sender, whether that is clear, recipients
@@ -497,7 +501,7 @@ class EmailChannel:
             said += [parsed["report"], *(file["bytes"][:20_000].decode("utf-8", "replace") for file in parsed["attachments"])]
         elif not _POSTMASTER_RE.search(parsed["from_raw"]) or _ON_ITS_WAY_RE.search(parsed["subject"]):
             return None
-        text = "\n".join(said).lower()
+        text = "\n".join(part[:50_000] for part in said).lower()  # a notice names the address near its beginning
         for row in self.world.store.query(
             "SELECT id, being_id, payload FROM pending_approvals WHERE action_type = 'send_email' "
             "AND status IN ('executed', 'delivery_unknown') ORDER BY id DESC LIMIT 100"
@@ -1051,7 +1055,7 @@ class EmailChannel:
             # base64 payloads byte for byte.
             parts, originals, smtp_parts = [], [], []
             alternatives, reencoded = [], []
-            for index, attachment in enumerate(parsed["attachments"]):
+            for index, attachment in enumerate(parsed["attachments"][:8]):
                 data = attachment["bytes"]
                 lf_data = smtp_data = data
                 if attachment.get("transport_text"):
@@ -1080,7 +1084,7 @@ class EmailChannel:
             def identity(mid: str, text: str, *box: str, reading: tuple = readings[0]) -> tuple:
                 sender, single, to = reading
                 from_line, subject = parsed["receipt_heads"]
-                return (*box, mid, from_line, sender, single, to, parsed["date_raw"], subject, text, parsed["omissions"])
+                return (*box, mid, from_line, sender, single, to, parsed["date_raw"], subject, text, parsed["receipt_omissions"])
 
             def receipt(mid: str, text: str, files: list, *box: str, reading: tuple = readings[0]) -> str:
                 return self._seen_key(repr((*identity(mid, text, *box, reading=reading), files)))

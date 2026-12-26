@@ -175,17 +175,32 @@ def test_init_says_that_a_home_was_there_already(tmp_path, capsys, words, code):
     assert "Mica (primary) on model `splash:auto`" in out and ("changed nothing" in err) == bool(code)
 
 
+def test_init_refuses_a_provider_that_does_not_exist(tmp_path, capsys):
+    assert cli.main(["--home", str(tmp_path), "init", "--model", "claude:claude-opus-5-6"]) == 2
+    assert "There is no provider 'claude'" in capsys.readouterr().err
+    assert cli.main(["--home", str(tmp_path), "init", "--model", "anthropic:claude-opus-5-6"]) == 0
+
+
 def test_what_the_residents_write_is_closed_to_other_users(tmp_path):
     (tmp_path / "rooms").mkdir(mode=0o755)  # an earlier build has made it
     with closing(World(Config(home=tmp_path, **SILENT))):
         assert (tmp_path / "rooms").stat().st_mode & 0o777 == 0o700
 
 
-def test_a_service_written_by_hand_names_its_home_too(tmp_path, services):
-    file = services("Linux")
+@pytest.mark.parametrize("system, written", [
+    ("Linux", "Environment=ANIMA_HOME=%h/my home\nExecStart=/x/anima run"), ("Linux", 'ExecStart=/x/anima --home "%h/my home" run'),
+    ("Linux", "ExecStart=/x/anima \\\n  --home='$HOME/my home' run"),
+    ("Darwin", ["/x/anima", "--home", "{home}", "ui"]), ("Darwin", ["/x/anima", "--home={home}", "ui"]),
+])
+def test_a_service_written_by_hand_names_its_home_too(tmp_path, services, capsys, monkeypatch, system, written):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    file, home = services(system), str(tmp_path / "my home")
     file.parent.mkdir(parents=True)
-    file.write_text("[Service]\nEnvironment=ANIMA_HOME=%h/anima-home\nExecStart=/x/anima run\n")
-    assert deploy._home_of(file) == str(tmp_path / "anima-home")
+    file.write_bytes(f"[Service]\n{written}\n".encode() if system == "Linux"
+                     else plistlib.dumps({"ProgramArguments": [word.format(home=home) for word in written]}))
+    assert cli.main(["service", "status"]) == 0 and capsys.readouterr().out.endswith(f"Home: {home}\n")
+    assert cli.main(["--home", str(tmp_path / "second"), "service", "install"]) == 1 and home in capsys.readouterr().err
+    assert cli.main(["--home", home, "service", "install"]) == 0
 
 
 def test_waiting_for_a_home_that_does_not_exist_does_not_create_it(tmp_path, capsys):

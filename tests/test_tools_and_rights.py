@@ -1,6 +1,7 @@
 """What the tools show and allow: addresses inside, keys, foreign text and files, and the desktop."""
 
 import base64
+import ctypes
 import hashlib
 import io
 import itertools
@@ -189,6 +190,7 @@ def test_chromium_opens_what_is_public_and_nothing_inside(home, chromium, monkey
     tools_of(home)("browser", action="open", url="https://example.org/")
     arguments = chromium.launched.call_args.kwargs["args"]
     assert "--block-new-web-contents" in arguments  # a window of its own would follow a redirect to anywhere
+    assert chromium.launched.return_value.new_context.call_args.kwargs["accept_downloads"] is False  # one without end would fill the disk
     for address in ("https://example.org/", "http://example.org:8080/", "https://a.b.example.org/", "http://xn--e1aybc.example/", "https://some.land/",
                     "https://0.gravatar.com/", "https://10.example.org:8443/", "https://100.example.org/", "https://fd.example.org/", "https://lan.example.org/",
                     "http://93.184.216.34/", "http://100.128.0.1/", "http://172.32.0.1/", "http://[2606:2800:220:1::1]/",
@@ -231,7 +233,8 @@ def test_the_old_names_of_encodings_are_read_as_browsers_do(name, written, text)
     assert web.page_text(page.encode(written), None) == page  # said by the page itself
 
 
-def test_a_watched_page_is_read_as_browsers_do_and_has_not_changed_by_that(home, loopback):
+@pytest.mark.parametrize("earlier", ["iso-8859-1", "cp1252"])  # the build before has read the source as we do, and compared it
+def test_a_watched_page_is_read_as_browsers_do_and_has_not_changed_by_that(home, loopback, earlier):
     page = '<meta charset="iso-8859-1"><p>Now € 199</p>'.encode("cp1252")
 
     class Shop(BaseHTTPRequestHandler):
@@ -246,7 +249,7 @@ def test_a_watched_page_is_read_as_browsers_do_and_has_not_changed_by_that(home,
 
     config = {"url": loopback(Shop), "allow_private": True, "track_change": True, "must_contain": "€ 199"}
     watch = home.monitors.add_monitor(kind="http", name="Shop", config=config)
-    before = hashlib.sha256(page.decode("iso-8859-1").encode()).hexdigest()[:16]  # as the build before has read it
+    before = hashlib.sha256(page.decode(earlier).encode()).hexdigest()[:16]
     with home.store.tx() as c:
         c.execute("UPDATE monitors SET last_state=?", (json.dumps({"status": 200, "content_hash": before, "validated_baseline": True}),))
     assert home.monitors.run_monitor(watch)["signals"] == []
@@ -270,6 +273,29 @@ def test_a_page_in_an_encoding_that_does_not_exist_is_read(monkeypatch, loopback
     monkeypatch.setattr(web, "_is_public_url", lambda *args, **kw: (True, ""))
     monkeypatch.setattr(web, "deadline_handlers", lambda *args, **kw: [])
     assert "Привіт" in web.read_webpage(loopback(Page))["text"]
+
+
+@pytest.mark.parametrize("page, text", [
+    ("<table><tr><th>Kind</th><th>Price</th></tr><tr><td>Adults</td><td>2</td><td>15.00</td></tr></table>", "Kind Price\n\nAdults 2 15.00"),
+    ("<dl><dt>Monday</dt><dd>9</dd><dt>Tuesday</dt><dd>10</dd></dl>", "Monday 9 Tuesday 10"),
+    ("<select><option>1</option><option>2</option></select>5 left", "1 2 5 left"),
+    ("<p>First.</p><p>Machines for R&D", "First.\n\nMachines for R&D"),  # the parser waits for the rest of such a word
+    ("Next bus: 14:05\nMore: https://example.org/t?stop=5&line=7", "Next bus: 14:05\nMore: https://example.org/t?stop=5&line=7"),
+])
+def test_the_cells_of_a_page_are_read_apart_and_its_last_words_are_not_lost(monkeypatch, loopback, page, text):
+    class Page(BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page.encode())
+
+    monkeypatch.setattr(web, "_is_public_ip", lambda ip: True)
+    monkeypatch.setattr(web, "_is_public_url", lambda *args, **kw: (True, ""))
+    assert web.read_webpage(loopback(Page))["text"] == text
 
 
 @pytest.mark.parametrize("what", ["browser", "page"])
@@ -496,6 +522,26 @@ def test_a_page_and_a_calendar_that_have_moved_are_read_but_not_inside(home, loo
     home.config.calendar_ics_urls, home.config.connectors_enabled, warnings = [f"{base}/old/{code}/a.ics"], True, []
     assert home.connectors.fetch_calendar_events(hours_ahead=24, warnings=warnings) == [] and not warnings
     assert Moved.seen == [f"/old/{code}/page", "/new/page", f"/old/{code}/inside", f"/old/{code}/a.ics", "/new/a.ics"]
+
+
+@pytest.mark.parametrize("code", [301, 302, 307, 308])
+def test_a_watched_site_that_has_moved_is_up(home, loopback, monkeypatch, code):
+    """Most sites lead on, for example to www. If one leads inside, that is no outage either."""
+    base, Moved.seen = loopback(Moved), []
+    monkeypatch.setattr(web, "_is_public_ip", lambda ip: str(ip) != "10.0.0.1")
+    for name in ("anima.tools.web._is_public_url", "anima.tools.connectors._web_is_public_url"):
+        monkeypatch.setattr(name, lambda url, **more: (not url.startswith("http://10."), "This address is inside."))
+
+    def look(path, **more):
+        monitor = home.monitors.add_monitor(kind="http", name="Site", config={"url": f"{base}/old/{code}/{path}", **more})
+        return home.monitors.run_monitor(monitor)
+
+    assert look("page", must_contain="is here now")["state"]["down"] is False and Moved.seen[-1] == "/new/page"
+    for _ in range(5):  # what gives no answer is reported after some looks
+        inside = look("inside")
+        assert "inside" in inside["state"]["error"] and not inside["state"].get("down") and not inside["signals"]
+    assert look("page", expected_status=code)["state"]["down"] is False and Moved.seen[-1] == f"/old/{code}/page"  # he wants to see this very answer
+    assert look("page", expected_status=404)["signals"]
 
 
 def test_a_repository_that_was_renamed_is_found_and_the_token_goes_nowhere_else(home, loopback, monkeypatch):
@@ -926,6 +972,13 @@ def test_a_large_table_can_be_read_to_its_end(home, codec):
     assert text.removeprefix("\ufeff").split("\n") == rows
 
 
+def test_a_large_file_of_her_own_is_read_in_parts(home):
+    room = BeingRoom(home.config.rooms_dir, "primary")
+    (room.root / "log.txt").write_bytes(b"Monday: rain\n" * 45_000 + b"Sunday: sun")  # an earlier build has let it grow
+    assert re.fullmatch(r"\[Bytes 0\.\.6000 of 585011\. Continue with room_file read offset=6000\.]\n(Monday: rain\n)+Monday:.*", room.read_file("log.txt"))
+    assert room.read_file("log.txt", offset=585_000) == "[Bytes 585000..585011 of 585011.]\nSunday: sun"
+
+
 def test_a_file_that_is_no_text_is_not_shown_as_one(home):
     inbox = home.config.rooms_dir / "primary/inbox"
     inbox.mkdir(parents=True, exist_ok=True)
@@ -1073,6 +1126,44 @@ def test_a_click_lands_where_she_has_seen_it(home, monkeypatch, points, pixels, 
     assert max(width, height) == (max(pixels) if sips == "broken" else min(1440, max(pixels)))
     assert home.computer.execute_local_action("click", {"x": width / 2, "y": height / 4})["ok"]
     assert all(abs(x - points[0] / 2) < 2 and abs(y - points[1] / 4) < 2 for x, y in clicked)
+
+
+@pytest.fixture
+def mac(monkeypatch):
+    """The native way of a Mac. Nothing is sent to the screen: the scripts that it would run stand in the list."""
+    ran = []
+    monkeypatch.setattr(computer.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(computer, "find_deskdive_binary", lambda: None)
+    monkeypatch.setattr(computer, "_osascript", lambda script: ran.append(script.removeprefix('tell application "System Events" to ')) or (True, ""))
+    return ran
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="CoreGraphics is a part of macOS")
+def test_she_scrolls_as_far_as_she_has_asked_for(home, mac, monkeypatch):
+    """The event is read in place of being sent. The part to the side was a random number, or left out."""
+    real, asked, events = computer._mac_quartz(), [(0, -3), (-7, 0), (2, 5)], []
+    real.CGEventGetIntegerValueField.argtypes, real.CGEventGetIntegerValueField.restype = [ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int64
+    monkeypatch.setattr(computer, "_mac_quartz", lambda: types.SimpleNamespace(
+        CGEventCreateScrollWheelEvent=real.CGEventCreateScrollWheelEvent, CFRelease=real.CFRelease,
+        CGEventPost=lambda tap, event: events.append(tuple(real.CGEventGetIntegerValueField(event, axis) for axis in (12, 11)))))
+    assert all(home.computer.execute_local_action("scroll", {"dx": dx, "dy": dy})["ok"] for dx, dy in asked) and events == asked
+
+
+@pytest.mark.parametrize("keys, pressed", [
+    (["pagedown"], "key code 121"), (["Page_Up"], "key code 116"), ("command+end", "key code 119 using {command down}"),
+    (["ctrl", "F5"], "key code 96 using {control down}"), (["cmd", "Shift", "T"], 'keystroke "t" using {command down, shift down}'),
+    (["command", "-"], 'keystroke "-" using {command down}'), (["\\"], 'keystroke "\\\\"'),
+])
+def test_a_key_is_pressed_and_not_its_name_typed(home, mac, keys, pressed):
+    assert home.computer.execute_local_action("hotkey", {"keys": keys})["ok"] and mac == [pressed]
+
+
+@pytest.mark.parametrize("keys, known", [
+    (["pgdn"], "pagedown"), (["command+c"], "pagedown"), (["command"], "pagedown"), ("cmd++", "pagedown"), (["super", "c"], "command"), (["k", "c"], "command"),
+])
+def test_a_key_that_the_home_does_not_know_types_nothing(home, mac, keys, known):
+    said = home.computer.execute_local_action("hotkey", {"keys": keys})
+    assert not said["ok"] and "Nothing was pressed" in said["error"] and known in said["error"].partition("Known are")[2] and not mac
 
 
 def test_deskdive_scrolls_in_the_direction_she_has_chosen():
@@ -1277,6 +1368,10 @@ def test_he_allows_the_request_that_he_has_read(home):
         assert home.computer.status()["pending"]["reason"] == "Read the news"  # it stands beside the button, with one of its own
         home.computer.revoke_access()  # in Telegram
         assert not home.computer.status()["pending"]
+        home.config.mutate(lambda c: setattr(c, "computer_use_mode", "always"))
+        with patch.object(Config, "save", side_effect=OSError("No space left on device")):
+            assert "The stop has failed" in allow("revoke")[1]
+        assert allow("revoke") == 200 and home.computer.status()["mode"] == "ask"
     finally:
         server.shutdown()
         server.server_close()
@@ -1485,6 +1580,48 @@ def test_she_learns_that_he_has_ended_it(home):
     home.computer.revoke_access()
     assert "has stopped" in mica("computer_use", action="screenshot") and "has stopped" in nora("computer_use", action="screenshot")
     assert not home.computer.status()["pending"]
+
+
+@pytest.mark.parametrize("way", ["telegram", "terminal", "page"])
+def test_the_stop_also_holds_where_the_computer_is_always_allowed(home, telegram, capsys, way):
+    """It ended permissions, and nobody needs one there. So she went on clicking."""
+    home.config.mutate(lambda c: setattr(c, "computer_use_mode", "always"))
+    mica, nora, news = tools_of(home), tools_of(home, nora_of(home)), home.subscribe()
+    with patch.object(home.computer, "execute_local_action", return_value={"ok": True, "did": "it"}) as act:
+        assert '"did"' in mica("computer_use", action="click", x=1, y=1)
+        act.reset_mock()
+        if way == "telegram":
+            said = telegram("/revoke_computer")
+            assert [one["data"]["mode"] for one in news.queue if one["type"] == "computer_use_updated"] == ["ask"]  # so the page shows it
+        elif way == "terminal":
+            assert cli.main(["--home", str(home.config.home), "computer", "revoke"]) == 0
+            said = capsys.readouterr().out
+        else:
+            home.computer.revoke_access(keep_requests=True)
+        assert all("has stopped Computer Use for everybody" in one("computer_use", action="click", x=1, y=1) for one in (mica, nora)) and not act.called
+    assert way == "page" or "revoked" in said and "The mode is `ask` now" in said
+    assert Config.load(home.config.home).computer_use_mode == home.computer.status()["mode"] == "ask" and not home.computer.status()["pending"]
+    home.computer.grant_access(5)
+    assert home.computer._may_act("primary")
+
+
+def test_a_stop_that_cannot_be_saved_is_not_confirmed(home, capsys):
+    home.config.mutate(lambda c: setattr(c, "computer_use_mode", "always"))
+    with patch.object(Config, "save", side_effect=OSError("No space left on device")):
+        told = home.handle_creator_input("/revoke_computer")
+        assert cli.main(["--home", str(home.config.home), "computer", "revoke"]) != 0
+    assert not told["ok"] and home.computer._may_act("primary")
+    for said in (told["reply"], capsys.readouterr().err):
+        assert "The stop has failed" in said and "No space left" in said and "revoked" not in said
+
+
+@pytest.mark.parametrize("mode, why", [("off", "is switched off, so nobody has got access"), ("always", "is always allowed here, also after these minutes")])
+def test_nobody_reads_that_access_was_given_for_some_minutes_if_that_is_not_so(home, telegram, capsys, mode, why):
+    home.store.kv_set("telegram_last_cu_req", "1:7:earlier")  # he has been asked before
+    home.config.mutate(lambda c: setattr(c, "computer_use_mode", mode))
+    assert why in (said := telegram("/allow_computer 30")) and "granted" not in said
+    assert cli.main(["--home", str(home.config.home), "computer", "allow", "15"]) != 0 and why in capsys.readouterr().err
+    assert not home.computer._grants()
 
 
 def test_two_residents_of_one_name_are_told_apart(home, telegram):

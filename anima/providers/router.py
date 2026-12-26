@@ -9,7 +9,7 @@ import time
 import urllib.parse
 from typing import Any
 
-from ..config import Config
+from ..config import PROVIDER_PRESETS, Config
 from .anthropic import complete_anthropic
 from .base import ProviderError, Reply, parse_model_spec
 from .chatgpt import ApiKey, ChatGPTAuth, complete_chatgpt, needs_responses
@@ -163,7 +163,7 @@ class ModelRouter:
     ) -> tuple[Reply, str]:
         """Try ordered model candidates with automatic failover on offline/quota errors.
 
-        Returns (reply, model_spec_actually_used).
+        Returns (reply, model_spec_actually_used). Those that cannot call tools are asked without them if no other one has answered.
         """
         ordered = [m.strip() for m in dict.fromkeys(candidates) if m and m.strip()]
         if not ordered:
@@ -185,6 +185,11 @@ class ModelRouter:
                     self.clear_cooldown(spec)
                 reply = _accepted(reply, spec)
             except ProviderError as exc:
+                if tools and exc.wants_no_tools:  # it can at least write
+                    reply, used_spec = self.complete_with_failover(
+                        ordered, system=system, messages=messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout)
+                    reply.without_tools = True
+                    return reply, used_spec
                 exc.failures = [(spec, exc)]
                 raise
             return reply, (self._last_resolved_spec or spec)
@@ -195,6 +200,7 @@ class ModelRouter:
         regular = list(active or plan)
         errors: list[tuple[str, ProviderError]] = []
         refused_fallback: tuple[Reply, str] | None = None
+        with_tools = bool(tools)
         for idx, spec in enumerate(plan):
             is_last = idx == len(plan) - 1
             try:
@@ -207,6 +213,7 @@ class ModelRouter:
                     max_tokens=max_tokens,
                     retries=1 if spec == regular[-1] else 0,
                 ), spec)
+                reply.without_tools = with_tools and not tools
                 used_spec = self._last_resolved_spec or spec
                 self.clear_cooldown(spec)
                 if not is_last and is_model_refusal(reply):
@@ -224,12 +231,17 @@ class ModelRouter:
                 else:  # its rest gets no longer, but it is not asked again so soon
                     self._mark_in_vain(spec)
                 limited = next((one for one in errors if one[0] in active and one[1].status == 429 and one[1].retry_after <= 60), None)
-                if is_last and limited and refused_fallback is None and all(said.outage or not said.refused for _, said in errors):
+                mute = [name for name, said in errors if said.wants_no_tools]
+                if is_last and limited and refused_fallback is None and all(said.outage or not said.refused or name in mute for name, said in errors):
                     # Nobody has read this request, and a limit per minute is soon over. So wait for it, once, as above.
                     time.sleep(limited[1].retry_after or 20.0)
                     errors.remove(limited)
                     active.remove(limited[0])
                     plan.append(limited[0])
+                elif is_last and tools and mute and refused_fallback is None:
+                    # No model that can call tools has answered. These can at least write.
+                    tools, errors = None, [one for one in errors if one[0] not in mute]
+                    plan += mute
         if refused_fallback is not None:
             return refused_fallback
         # An objection to the request says more than another model that is away, or that is still over its limit.
@@ -252,6 +264,19 @@ class ModelRouter:
         if self._snapshot(provider) != (settings, api_key):
             raise ProviderError(f"Provider '{provider}' changed during the request. Retry with current settings.",
                                 retryable=True)
+
+    def problem_with(self, model_spec: str, *, key_too: bool = False) -> str:
+        """Why this model cannot work here, or "". With `key_too` also if only its key or the sign-in is missing, which can still come."""
+        provider = parse_model_spec(model_spec).provider
+        settings, api_key = self._snapshot(provider)
+        known = {**PROVIDER_PRESETS, **self.config.providers}
+        if provider not in known:
+            return f"There is no provider '{provider}'. Known are {', '.join(known)}."
+        if key_too and settings["kind"] == "chatgpt" and not self.chatgpt.status()["connected"]:
+            return "ChatGPT is not connected here."
+        if key_too and not api_key and (settings["kind"] in ("anthropic", "gemini") or settings["api_key_env"] and not settings["local"]):
+            return f"There is no API key for {provider} here."
+        return ""
 
     @staticmethod
     def _route_key(settings: dict[str, Any]) -> tuple[Any, ...]:
@@ -346,8 +371,10 @@ class ModelRouter:
         base_url = self._resolve_base_url(spec.provider, settings, api_key)
         self._check_snapshot(spec.provider, settings, api_key)
         if settings.get("local") and base_url and not _tcp_reachable(base_url, timeout=1.5):
+            with self._state_lock:
+                self._resolved_urls.pop(spec.provider, None)  # it may come back at its other address
             raise ProviderError(
-                f"Local server '{spec.provider}' at {base_url} is unreachable (host offline or sleeping).",
+                self.problem_with(model_spec) or f"Local server '{spec.provider}' at {base_url} is unreachable (host offline or sleeping).",
                 retryable=True, unreachable=True,
             )
         model_id = spec.model

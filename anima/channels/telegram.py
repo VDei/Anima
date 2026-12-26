@@ -180,7 +180,7 @@ class TelegramBridge:
         self._thread: threading.Thread | None = None
         self._last_stt_reason = "not_configured"
         self._refusal = ""
-        self.problem = ""  # why Telegram hands out no messages
+        self._last_poll = "", ""  # with which token, and why Telegram has handed out no messages
         self._told_problems: set[str] = set()
         self._refused_album = ""
         self._unsaved: dict[tuple[str | None, str], Any] = {}  # what Telegram has taken, as long as the database cannot save that
@@ -189,6 +189,12 @@ class TelegramBridge:
     @property
     def enabled(self) -> bool:
         return bool(self.world.config.get_telegram_token())
+
+    @property
+    def problem(self) -> str:
+        """Why Telegram hands out no messages. What it has said about a token that was corrected since does not count."""
+        token, problem = self._last_poll
+        return problem if token == self.world.config.get_telegram_token() else ""
 
     def _current_token(self) -> str:
         # Recheck the pairing per request, including multipart uploads and
@@ -1554,7 +1560,9 @@ class TelegramBridge:
                         text = f"{text}\n\n{note}".strip() if text else note
             elif has_doc and isinstance(doc_obj, dict):
                 fid = str(doc_obj.get("file_id") or "")
-                mime = str(doc_obj.get("mime_type") or "application/octet-stream")
+                mime = str(doc_obj.get("mime_type") or "").partition(";")[0].strip()
+                if not re.fullmatch(r"[A-Za-z-]{1,20}/[\w.+-]{1,80}", mime, re.ASCII):
+                    mime = "application/octet-stream"  # what else a stranger has written there would stand among the creator's own words
                 low_mime = mime.lower()
                 default_ext = (
                     ".pdf" if "pdf" in low_mime
@@ -1762,17 +1770,20 @@ class TelegramBridge:
                 pause = 4.0  # after an error, or without a token: one may still be set later
                 try:
                     self.world.config.refresh()  # the heartbeat may be busy with a waking for minutes
+                    token = self.world.config.get_telegram_token()
                     self.deliver_pending()
                     more = self.poll_once()
-                    self.problem = ""
+                    self._last_poll = token, ""
+                    self._told_problems.clear()  # if one of them comes back, that is news
                     if self.enabled:
                         pause = 0.0 if more else 1.0
                 except urllib.error.HTTPError as exc:
                     if 400 <= exc.code < 500 and exc.code != 429:
-                        self.problem = self._error_text(exc)
-                        if self.problem not in self._told_problems:  # it is asked again all the time
-                            self._told_problems.add(self.problem)
-                            log.warning("Telegram hands out no messages: %s. 401 and 404 mean that it does not know the token of the bot.", self.problem)
+                        problem = self._error_text(exc)
+                        self._last_poll = token, problem
+                        if problem not in self._told_problems:  # it is asked again all the time
+                            self._told_problems.add(problem)
+                            log.warning("Telegram hands out no messages: %s. 401 and 404 mean that it does not know the token of the bot.", problem)
                 except Exception as exc:
                     log.debug("Telegram poll error: %s", exc)
                 self._stop.wait(pause)

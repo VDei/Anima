@@ -2703,13 +2703,13 @@ def test_monitor_check_distinguishes_empty_from_unavailable(home, kind):
     assert bool(state.get("warnings")) == (kind == "missing")
 
 
-@pytest.mark.parametrize("stage", ["before_write", "write_failed", "after_write", "ordinary"])
+@pytest.mark.parametrize("stage", ["before_write", "write_failed", "text_misnamed", "after_write", "ordinary"])
 def test_file_letter_cannot_send_unconfirmed_draft_and_sleep(home, stage):
     file = home.config.rooms_dir / "primary" / "report.txt"
     file.parent.mkdir(exist_ok=True, parents=True)
     file.write_text("Old draft")
     batch = Reply(text="Prepare report", tool_calls=[
-        ToolCall(id="w", name="room_file", arguments=dict(action="write", path=file.name, content="Final")),
+        ToolCall(id="w", name="room_file", arguments={"action": "write", "path": file.name, "text" if stage == "text_misnamed" else "content": "Final"}),
         ToolCall(id="m", name="message_creator", arguments=dict(text="Report", file_path="./report.txt")),
         sleep()[0].tool_calls[0],
     ])
@@ -2723,7 +2723,7 @@ def test_file_letter_cannot_send_unconfirmed_draft_and_sleep(home, stage):
     if stage == "write_failed":
         with patch("anima.core.being.BeingRoom.write_file", side_effect=OSError("disk")):
             home.wake_being("primary")
-    elif stage == "ordinary":
+    elif stage in ("ordinary", "text_misnamed"):
         home.wake_being("primary")
     else:
         with patch.object(home, "publish", side_effect=interrupt), pytest.raises(KeyboardInterrupt):
@@ -4499,7 +4499,7 @@ def test_inline_photo_without_filename_follows_normal_image_rules(home, kind):
 
 @pytest.mark.parametrize("outcome", ["failed", "cancelled", "lost", "interrupted", "deferred"])
 @pytest.mark.parametrize("notify", [True, False])
-def test_requested_background_failure_notice_is_durable_and_scoped(home, notify, outcome):
+def test_background_failure_notice_is_durable_and_scoped(home, notify, outcome):
     nora = companion(home)
     if outcome == "lost":
         with home.store.tx() as c:
@@ -4531,7 +4531,7 @@ def test_requested_background_failure_notice_is_durable_and_scoped(home, notify,
                 go.set()
             thread.join(5)
             assert not thread.is_alive()
-        if notify and outcome == "deferred":
+        if outcome == "deferred":
             assert home.store.query("SELECT * FROM pending_task_notices")
     with closing(World(Config.load(home.config.home))) as again:
         again.start_daemon()
@@ -4539,11 +4539,11 @@ def test_requested_background_failure_notice_is_durable_and_scoped(home, notify,
         assert not home.store.query("SELECT * FROM pending_task_notices")
     assert not home.monitors.unconsumed_signals("primary")
     queue = home.monitors.unconsumed_signals(nora)
-    if notify and outcome != "cancelled":
+    if outcome != "cancelled":
         signal, = queue
         category = "subagent_interrupted" if outcome in ("lost", "interrupted") else "subagent_failed"
-        assert signal["category"] == category and signal["severity"] == "urgent"
-        assert home.get_being(nora)["wake_requested_at"] and "without a report" in signal["summary"]
+        assert signal["category"] == category and signal["severity"] == ("urgent" if notify else "normal")
+        assert bool(home.get_being(nora)["wake_requested_at"]) is notify and "without a report" in signal["summary"]
     else:
         assert not queue
 
@@ -4715,11 +4715,10 @@ def test_restart_tells_owner_only_about_unexpected_worker_interruption(home, req
     home.subagents.deliver_pending_notices()
     assert home.subagents.get_task(task["id"])["status"] == ("interrupted" if stop == "close" else "cancelled")
     assert not home.monitors.unconsumed_signals("primary")
-    expected = requested and stop == "close"
     assert [a["category"] for a in home.monitors.unconsumed_signals(nora)] == (
-        ["subagent_interrupted"] if expected else []
+        ["subagent_interrupted"] if stop == "close" else []
     )
-    assert bool(home.get_being(nora)["wake_requested_at"]) is expected
+    assert bool(home.get_being(nora)["wake_requested_at"]) is (requested and stop == "close")
     assert not home.store.query("SELECT * FROM pending_task_notices")
 
 
