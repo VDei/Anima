@@ -114,7 +114,13 @@ def complete_openai_compat(
     if extra_body:
         payload.update(extra_body)
 
-    data = http_json(url, headers=headers, payload=payload, timeout=timeout, bypass_proxy=local)
+    try:
+        data = http_json(url, headers=headers, payload=payload, timeout=timeout, bypass_proxy=local)
+    except ProviderError as exc:
+        if not exc.wants_no_tools or not payload.pop("tools", None):
+            raise
+        del payload["tool_choice"]
+        data = http_json(url, headers=headers, payload=payload, timeout=timeout, bypass_proxy=local)
     choices = data.get("choices") or []
     choice = choices[0] if choices else {}
     if error := data.get("error") or choice.get("error") or choice.get("finish_reason") == "error":  # OpenRouter says so with status 200

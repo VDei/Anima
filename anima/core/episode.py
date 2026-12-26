@@ -170,7 +170,7 @@ def _format_mid_episode_inbox(
 def _drain_mid_episode_alerts(store: Store, monitors: Any, being_id: str, episode_id: int, zone: Any) -> str:
     """Urgent alerts that have come up since she woke. A meeting does not wait until a long waking is over.
 
-    Reserved like those of the first prompt. A briefing or a check-in gets a waking of its own.
+    Reserved for the time of one request. A briefing or a check-in gets a waking of its own.
     """
     waiting = ("being_id=? AND severity='urgent' AND consumed_at IS NULL AND episode_id IS NULL AND category NOT IN ('briefing','life_checkin')")
     with store.tx() as c:
@@ -479,9 +479,9 @@ def _in_use(store: Store, model_spec: str) -> bool:
     """This model has worked here lately. A backup can be entered and yet always be off."""
     provider, _, name = model_spec.partition("@")[0].partition(":")
     key = f"{provider}:" if name == "auto" else f"{provider}:{name}@"  # `auto` is saved as the model that it stood for
-    since = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat(timespec="seconds")
-    return bool(store.query_one("SELECT 1 FROM episodes WHERE steps > 0 AND substr(model || '@', 1, ?) = ? AND started_at >= ? LIMIT 1",
-                                (len(key), key, since)))
+    # Counted from the last waking, as nobody may have been awake since the weekend.
+    return bool(store.query_one("SELECT 1 FROM episodes WHERE steps > 0 AND substr(model || '@', 1, ?) = ? AND julianday(started_at) >= "
+                                "(SELECT julianday(MAX(started_at)) - 2 FROM episodes WHERE steps > 0) LIMIT 1", (len(key), key)))
 
 
 def _who_is_away(
@@ -492,9 +492,10 @@ def _who_is_away(
         return ""
     failures = exc.failures or [(spec, exc) for spec in candidates[:1]]
     answers = []
-    # A backup that has objected to her first request is there, even if it was never needed before.
-    known = [(spec, error) for spec, error in failures if _in_use(store, spec) or first and error and error.status in (400, 413, 422)]
-    for spec, error in known or failures[:1]:
+    used = [failure for failure in failures if _in_use(store, failure[0])]
+    # A backup that was never needed before has objected to her first request. So it is there, if it does not turn down everybody.
+    untried = [failure for failure in failures if first and failure not in used and failure[1] and failure[1].status in (400, 413, 422)]
+    for spec, error in used + untried or failures[:1]:
         if error is not None and error.unreachable:
             answers.append(False)
             continue
@@ -506,8 +507,9 @@ def _who_is_away(
                 tools=[] if slow else tools, max_tokens=256, **({"timeout": 60.0} if slow else {}))
             answers.append(True)
         except Exception:
-            answers.append(False)
-    return "" if all(answers) else "some" if any(answers) else "all"
+            if (spec, error) not in untried:
+                answers.append(False)
+    return "all" if not any(answers) else "" if all(answers) else "some"
 
 
 def _without_self(system: str) -> str:
@@ -1004,11 +1006,7 @@ def run_episode(
             """It has answered without all of these. Show her again whatever it takes, first in groups and then one by one."""
             for part in parts:
                 fewer = [other for other in hidden if other not in part]
-                try:
-                    better = attempt(version(fewer, memories=memories)) if fewer else None
-                except ProviderError:  # it is away now, but this answer counts
-                    break
-                if better:
+                if better := attempt(version(fewer, memories=memories)) if fewer else None:
                     taken, hidden = better, fewer
                 elif len(part) > 1:
                     parts += [[one] for one in part]
@@ -1036,11 +1034,13 @@ def run_episode(
         raise refusal
 
     def unsent_text(index: int) -> bool:
-        """She has written something in answer to a letter, and is about to go to sleep without having sent anything."""
+        """She has written something in answer to a letter or an alert, and is about to go to sleep without having sent it."""
         calls = next((turn.get("tool_calls") or [] for turn in reversed(messages) if turn["role"] == "assistant"), [])
+        since = max((i for i, turn in enumerate(messages) if turn["role"] == "user" and turn["text"].startswith((INBOX_HEADER, ALERTS_HEADER))
+                     or turn["role"] == "tool" and str(turn["content"]).startswith("Delivered to your creator")), default=0)
         return (trigger in ANSWERED_TRIGGERS and not ctx.messaged_creator and nudge_step is None and steps < max_steps
                 and not any(call["name"] == "message_creator" for call in calls[index + 1:])
-                and any(turn["role"] == "assistant" and str(turn.get("text") or "").strip() for turn in messages))
+                and any(turn["role"] == "assistant" and str(turn.get("text") or "").strip() for turn in messages[since:]))
 
     def checkpoint_tool(
         index: int, call_id: str, name: str, arguments: dict[str, Any], *, recovering: bool = False,
@@ -1059,7 +1059,7 @@ def run_episode(
             elif name == "sleep" and not recovering and unsent_text(index):
                 nudge_step = resume["offer_step"] = steps  # once: she may stay silent, but should do so on purpose
                 resume["asleep"] = sleep_decision(arguments, config.default_sleep_hours)
-                result = ("Sleep deferred. What you have written in this waking is private, and your creator has got nothing from you. "
+                result = ("Sleep deferred. What you have just written is private, and your creator has not got it. "
                           "Call `message_creator` if it was meant for them. Then call `sleep` again.")
             else:
                 result = execute_tool(ctx, name, arguments)
@@ -1068,6 +1068,8 @@ def run_episode(
                 ctx.sleep_requested = None
                 resume.update(sleep=None, attachment_pending=True, unsent=resume.get("unsent", 0) + 1)
                 resume.pop("wake_at", None)
+            if name == "message_creator" and ctx.messaged_creator and resume.pop("two_due", False):
+                ctx.messaged_creator, nudge_step, resume["offer_step"] = False, None, None  # one is still open
             resume["messaged"] = ctx.messaged_creator
             if name == "sleep" and ctx.sleep_requested is not None:
                 resume["sleep"] = ctx.sleep_requested
@@ -1113,6 +1115,16 @@ def run_episode(
                 messages.append({"role": "user", "text": (
                     f"(Home) You were interrupted here for {_format_elapsed(resume['at'])}. "
                     f"It is {_wake_time(utc_now(), config.get_timezone())} now. Go on where you stopped.")})
+            news = _drain_mid_episode_alerts(
+                store, monitors, being_id, episode_id, config.get_timezone()) if steps and nudge_step != steps and monitors is not None else ""
+            if news:  # Saved with the reply, too: until then an alert can still be withdrawn, and she must not go on with an old one.
+                messages.append({"role": "user", "text": news})
+                resume["two_due"] = trigger in ANSWERED_TRIGGERS and not ctx.messaged_creator  # a letter about this is no answer to his own
+                ctx.messaged_creator, nudge_step = False, None  # as if they had woken her
+                if trigger not in ANSWERED_TRIGGERS:
+                    trigger = "urgent_signal"
+                resume.update(trigger=trigger, messaged=False, offer_step=None)
+                resume.pop("asleep", None)
             # Refresh current models in case user switched them live
             cur_being = store.query_one("SELECT model, background_model, fallback_model FROM beings WHERE id = ?", (being_id,))
             candidates = _model_candidates(cur_being or being, config, trigger)
@@ -1308,16 +1320,6 @@ def run_episode(
                             ctx.creator_sent_voice = ctx.creator_sent_voice or new_voice
                             resume.update(trigger=trigger, voice=ctx.creator_sent_voice, messaged=False, offer_step=None)
                             resume.pop("asleep", None)  # her plan for the night did not know of this letter
-                    news = _drain_mid_episode_alerts(store, monitors, being_id, episode_id, config.get_timezone()) if monitors is not None and reply.tool_calls else ""
-                    if news:
-                        messages.append({"role": "user", "text": news})
-                        ctx.messaged_creator = False  # as if they had woken her
-                        nudge_step = None
-                        if trigger not in ANSWERED_TRIGGERS:
-                            trigger = "urgent_signal"
-                        resume.update(trigger=trigger, messaged=False, offer_step=None)
-                        resume.pop("asleep", None)
-                    if new_rows or news:
                         c.execute(
                             "UPDATE episodes SET messages=?, resume_state=? WHERE id=?",
                             (json.dumps(messages, ensure_ascii=False), json.dumps(resume), episode_id),
@@ -1429,6 +1431,10 @@ def run_episode(
                     "UPDATE beings SET status = 'sleeping', next_wake_at = ?, wake_requested_at = ? WHERE id = ?",
                     (retry_at, _follow_up_wake(c, being_id, ended, backoff_after=inbox_at_start), being_id),
                 )
+                # An alert that she has not read yet waits outside, where it can be withdrawn or completed. It wakes her in ten minutes at the earliest.
+                c.execute("UPDATE life_signals SET episode_id = NULL WHERE episode_id = ? AND consumed_at IS NULL", (episode_id,))
+                if monitors is not None:
+                    monitors.apply_deferred_scans(being_id)
             store.log_event("episode_interrupted", {"episode_id": episode_id, "error": error}, being_id=being_id)
             if on_event:
                 on_event("episode_failed", {"being_id": being_id, "episode_id": episode_id, "error": error})

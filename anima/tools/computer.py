@@ -133,7 +133,9 @@ class ComputerController:
         asked = next((r for r in requests if shown is None or all(r.get(key) == shown.get(key) for key in ("being_id", "reason"))), None)
         if shown is not None and asked is None:
             raise ValueError("This request is no longer waiting. Look at what is asked now.")
-        self._save_requests([r for r in requests if r is not asked])
+        # Those that he has not answered in time are kept for a late yes, see grant_access().
+        late = [r for r in self._requests(hours=48) if r not in requests] if asked else []
+        self._save_requests([*(r for r in requests if r is not asked), *late])
         return asked
 
     def status(self) -> dict[str, Any]:
@@ -166,8 +168,9 @@ class ComputerController:
         }
         with self.store.tx():
             requests = self._requests()
+            late = [r for r in self._requests(hours=48) if r not in requests and r["being_id"] != being_id]
             place = next((n for n, r in enumerate(requests) if r["being_id"] == being_id), len(requests))
-            self._save_requests([*requests[:place], req, *requests[place + 1:]])
+            self._save_requests([*requests[:place], req, *requests[place + 1:], *late])
             self.store.kv_set(KV_REFUSED + being_id, "")
         self.store.log_event("computer_use_requested", req, being_id=being_id)
         return req

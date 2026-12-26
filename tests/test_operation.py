@@ -3,6 +3,7 @@
 import json
 import os
 import plistlib
+import re
 import shlex
 import socket
 import stat
@@ -150,8 +151,34 @@ def test_a_second_home_does_not_take_the_service_of_the_first(tmp_path, services
     assert cli.main([*second, "install"]) == 1
     assert str(tmp_path / name) in capsys.readouterr().err and file.read_text() == before
     assert cli.main([*second, "status"]) == 0 and f"Home: {tmp_path / name}" in capsys.readouterr().out
-    file.write_text("written by hand")
-    assert cli.main([*second, "install"]) == 0
+
+
+@pytest.mark.parametrize("system", ["Darwin", "Linux"])
+def test_nor_that_of_a_service_that_names_no_home(tmp_path, services, capsys, system):
+    """The guide shows one for a Mac. It is for the usual folder."""
+    file = services(system)
+    file.parent.mkdir(parents=True)
+    guide = (Path(deploy.__file__).parent.parent / "docs/DEPLOY_VPS.md").read_text(encoding="utf-8")
+    file.write_text(re.search(r"```xml\n(.*?)```", guide, re.S)[1] if system == "Darwin" else "[Service]\nExecStart=/x/anima run\n")
+    before, usual = file.read_text(), tmp_path / ("Library/Application Support/Anima/home" if system == "Darwin" else ".local/share/anima/home")
+    assert cli.main(["--home", str(tmp_path / "second"), "service", "install"]) == 1
+    assert str(usual) in capsys.readouterr().err and file.read_text() == before
+    assert cli.main(["--home", str(usual), "service", "install"]) == 0 and file.read_text() != before
+
+
+@pytest.mark.parametrize("words, code", [([], 0), (["--name", "Mica", "--model", "splash:auto"], 0), (["--model", "openai:other"], 1), (["--name", "Nora"], 1)])
+def test_init_says_that_a_home_was_there_already(tmp_path, capsys, words, code):
+    assert cli.main(["--home", str(tmp_path), "init", "--name", "Mica", "--model", "splash:auto"]) == 0
+    assert "changed nothing" not in capsys.readouterr().err
+    assert cli.main(["--home", str(tmp_path), "init", *words]) == code
+    out, err = capsys.readouterr()
+    assert "Mica (primary) on model `splash:auto`" in out and ("changed nothing" in err) == bool(code)
+
+
+def test_what_the_residents_write_is_closed_to_other_users(tmp_path):
+    (tmp_path / "rooms").mkdir(mode=0o755)  # an earlier build has made it
+    with closing(World(Config(home=tmp_path, **SILENT))):
+        assert (tmp_path / "rooms").stat().st_mode & 0o777 == 0o700
 
 
 def test_a_service_written_by_hand_names_its_home_too(tmp_path, services):

@@ -63,11 +63,12 @@
       mon_add: "Add Monitor",
       mon_name: "Monitor Name",
       mon_kind: "Kind",
-      mon_http: "HTTP Endpoint / Price Watch",
+      mon_http: "Website or address (is it up?)",
       mon_calendar: "Calendar Conflicts & Prep",
       mon_mail: "Email Bills & Security Triage",
-      mon_system: "System Disk / RAM / Load",
-      mon_url: "URL (for HTTP monitor)",
+      mon_system: "Disk space (and memory on Linux)",
+      mon_url: "Address (for a website)",
+      mon_changes: "Also tell her when its text changes, for example a price",
       mon_interval: "Interval (minutes)",
       tag_enabled: "Enabled",
       tag_configured: "Configured",
@@ -192,6 +193,8 @@
       telegram_heading: "Telegram Bot",
       tg_token: "Telegram Bot Token",
       tg_chat: "Telegram Chat ID",
+      tg_first: "Whoever writes to the bot first is taken for you and gets the letters that wait. So write to it right after the setup, or enter your chat ID.",
+      tg_refused: "⚠ Telegram hands out no messages to this bot. If it says 401 or 404, the token is wrong",
       save: "Save Changes",
       status_sleeping: "sleeping",
       status_awake: "awake",
@@ -404,11 +407,12 @@
       mon_add: "Додати монітор",
       mon_name: "Назва монітора",
       mon_kind: "Вид",
-      mon_http: "HTTP-адреса або ціна",
+      mon_http: "Сайт або адреса (чи працює)",
       mon_calendar: "Накладки в календарі та підготовка до зустрічей",
       mon_mail: "Рахунки та безпека в пошті",
-      mon_system: "Диск, пам'ять і навантаження",
-      mon_url: "URL (для монітора HTTP)",
+      mon_system: "Місце на диску (на Linux і пам'ять)",
+      mon_url: "Адреса (для сайту)",
+      mon_changes: "Казати їй і про зміни тексту, наприклад ціни",
       mon_interval: "Інтервал (хвилини)",
       tag_enabled: "Увімкнено",
       tag_configured: "Налаштовано",
@@ -533,6 +537,8 @@
       telegram_heading: "Telegram-бот",
       tg_token: "Токен Telegram-бота",
       tg_chat: "ID чату в Telegram",
+      tg_first: "Хто напише ботові першим, той вважатиметься тобою й отримає листи, що чекають. Тож напиши йому одразу після налаштування або введи ID свого чату.",
+      tg_refused: "⚠ Telegram не віддає повідомлень цьому ботові. Якщо тут 401 або 404, токен неправильний",
       save: "Зберегти зміни",
       status_sleeping: "спить",
       status_awake: "не спить",
@@ -1083,8 +1089,8 @@
     $("cu-active").hidden = !running;
     if (running) {
       const ends = Object.entries(cu.grants).sort(([, one], [, other]) => Date.parse(one) - Date.parse(other));
-      $("cu-active-text").replaceChildren(...ends.map(([id, until]) =>
-        el("div", { text: `🖥️ ${t("cu_active")} ${localTime(until)} · ${id ? residentName(id) : t("cu_everybody")}` })));
+      $("cu-active-text").replaceChildren(...ends.map(([id, until], n) =>  // only once in words, or a phone has no room for two residents
+        el("div", { text: `${n ? "" : `🖥️ ${t("cu_active")} `}${localTime(until)} · ${id ? residentName(id) : t("cu_everybody")}` })));
       const left = Date.parse(ends[0][1]) - Date.now();
       accessEnds = setTimeout(() => loadState().catch(() => {}), Math.min(2 ** 31 - 1, Math.max(0, left) + 1500));  // nothing else tells when it is over
     }
@@ -1418,7 +1424,7 @@
     entry.addEventListener("toggle", () => {
       if (!entry.open) return;
       api(address).then((answer) => {
-        const news = JSON.stringify(answer) !== JSON.stringify(known.get(id));
+        const news = entry.children.length < 2 || JSON.stringify(answer) !== JSON.stringify(known.get(id));  // it can have come for the entry before
         known.set(id, answer);
         if (news) show();
       }).catch((err) => showToast(err.message));
@@ -2577,6 +2583,7 @@
         `${t("tts_voice")}: ${tts.voice_default}`, `${t("tts_speed")}: ${Number(tts.speaking_rate ?? 1.0).toFixed(2)}×`].join(" · ")
       : t("tts_missing");
     $("set-tg-chat").value = hs.telegram_chat_id || "";
+    $("tg-state").textContent = hs.telegram_problem ? `${t("tg_refused")}: ${hs.telegram_problem}` : hs.telegram_chat_id ? "" : t("tg_first");
     if ($("set-life-partner")) $("set-life-partner").checked = Boolean(hs.life_partner_mode ?? true);
     if ($("set-briefing-enabled")) $("set-briefing-enabled").checked = Boolean(hs.morning_briefing_enabled ?? true);
     if ($("set-briefing-time")) $("set-briefing-time").value = hs.morning_briefing_time || "08:30";
@@ -3006,7 +3013,7 @@
 
   $("btn-add-monitor")?.addEventListener("click", (ev) => runButtonAction(ev, async () => {
     const kind = $("mon-kind").value;
-    const cfg = kind === "http" ? { url: $("mon-url").value.trim() } : {};
+    const cfg = kind === "http" ? { url: $("mon-url").value.trim(), ...($("mon-changes").checked && { track_change: true }) } : {};
     const res = await addEntry("monitors", "/api/monitors", {
       being_id: activeBeingId,
       name: $("mon-name").value.trim(),
@@ -3014,6 +3021,7 @@
       config: cfg,
       interval_minutes: Number($("mon-interval").value || 15),
     });
+    $("mon-changes").checked = false;
     showToast(`${t("added")}: ${res.monitor.name}`);
     await loadState();
   }));

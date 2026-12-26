@@ -93,13 +93,19 @@ MONITOR_SETTINGS = {
     "http": {"url": "required", "expected_status": "200", "must_contain": "a text on the page", "track_change": "false",
              "urgent_on_down": "true", "urgent_on_change": "false"},
     "calendar": {"hours_ahead": "36", "meeting_prep_minutes": "60", "urgent_prep_minutes": "25"},
-    "system_metric": {"disk_pct_warn": "90", "mem_pct_warn": "90", "load_warn": "off"},
+    "system_metric": {"disk_pct_warn": "90", "mem_pct_warn": "90, on Linux only", "load_warn": "off"},
     "email_triage": {},
 }
 
 
 def _monitor_settings(kind: str) -> str:
     return ", ".join(f"{key} ({usual})" for key, usual in MONITOR_SETTINGS[kind].items()) or "no settings"
+
+
+def _marked(text: str) -> str:
+    """What one resident writes to another. A line like the head of a letter from the creator, or like a word of the home, gets a mark."""
+    heads = r"[^\w\n]*from\W+creator\b|\s*- From \*\*|\s*##+ |\s*# (?:who you are|your self)\b|\s*\(home\)"
+    return re.sub(rf"(?im)^(?={heads})", "> ", "\n".join(text.splitlines()))
 
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -1153,8 +1159,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 return "You can use notes or memories to talk to yourself."
             now = utc_now()
             expect_reply = _parse_bool(args.get("expect_reply"), default=True)
-            # Without a mark she would take such a line for the head of a letter from the creator, or for a word of the home.
-            text = re.sub(r"(?im)^(?=[^\w\n]*from\W+creator\b|\s*- From \*\*|\s*#+ |\s*\(home\))", "> ", "\n".join(text.splitlines()))
+            text = _marked(text)
             stored_text = text if expect_reply else f"[FYI / closing note — no reply expected]\n{text}"
             with ctx.store.tx() as c:
                 c.execute(
@@ -1180,7 +1185,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 kind = str(args.get("kind") or "companion")
                 if kind not in ("companion", "partner", "tutor", "pet", "other"):
                     kind = "companion"
-                wish = str(args.get("wish") or "").strip()[:1000]
+                wish = _marked(str(args.get("wish") or "").strip()[:1000])
                 # The home default does not follow a model chosen for one resident, so take what works for her.
                 own = ctx.store.query_one("SELECT model, background_model, fallback_model FROM beings WHERE id=?", (ctx.being_id,)) or {}
                 model = str(args.get("model") or "").strip() or own.get("model") or ctx.config.default_model
@@ -1602,7 +1607,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     interval_minutes=int(args.get("interval_minutes") or 15),
                     cooldown_minutes=int(args.get("cooldown_minutes") or 60),
                 )
-                return f"Added monitor #{m['id']} '{m['name']}' ({m['kind']}, every {m['interval_minutes']}m)."
+                off = "" if m["enabled"] else " It stays switched off, because your creator has switched it off. They can switch it on again in Activity."
+                return f"Added monitor #{m['id']} '{m['name']}' ({m['kind']}, every {m['interval_minutes']}m).{off}"
             if act == "remove":
                 ok = ctx.monitors.remove_monitor(int(args.get("monitor_id") or 0), being_id=ctx.being_id)
                 return "Monitor removed." if ok else "Monitor not found."

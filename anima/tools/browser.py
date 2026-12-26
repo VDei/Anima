@@ -13,6 +13,7 @@ Core Anima stays zero-dependency: `playwright` is strictly optional.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hmac
 import importlib.util
 import ipaddress
@@ -21,11 +22,13 @@ import logging
 import queue
 import socket
 import ssl
+import subprocess
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -175,10 +178,14 @@ def _format_snapshot(snap: dict[str, Any]) -> str:
 class LocalPlaywrightController:
     """Dedicated-thread Playwright Chromium controller with isolated per-session contexts and idle auto-close."""
 
+    patience, limit = 70.0, 45.0  # seconds: how long a resident waits, and how long an action can take unless it hangs
+
     def __init__(self, *, idle_timeout: float = 300.0, viewport_w: int = 1280, viewport_h: int = 800) -> None:
         self.idle_timeout = float(idle_timeout)
         self.viewport = {"width": int(viewport_w), "height": int(viewport_h)}
-        self._q: queue.Queue[tuple[str, str, dict[str, Any], queue.Queue[dict[str, Any]]] | None] = queue.Queue()
+        self._q: queue.Queue[tuple[str, str, dict[str, Any], queue.Queue[dict[str, Any]], threading.Event] | None] = queue.Queue()
+        self._tag = f"--anima-browser={uuid.uuid4().hex}"  # Chromium does not know it, but its process can be found by it
+        self._busy_since = 0.0
         self._thread: threading.Thread | None = None
         self._start_lock = threading.Lock()
         self._closed = False
@@ -200,11 +207,17 @@ class LocalPlaywrightController:
             }
         self._ensure_worker()
         reply_q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
-        self._q.put((session_id or "default", action, dict(args or {}), reply_q))
+        gave_up = threading.Event()
+        self._q.put((session_id or "default", action, dict(args or {}), reply_q, gave_up))
         try:
-            return reply_q.get(timeout=70.0)
+            return reply_q.get(timeout=self.patience)
         except queue.Empty:
-            return {"ok": False, "error": "Browser action timed out after 70s."}
+            gave_up.set()  # if it has not begun yet, it must not be carried out behind her back
+            if self._busy_since and time.monotonic() - self._busy_since > self.limit:
+                # Playwright waits without a limit for a page with an endless loop, and all residents with it. The next action starts a new browser.
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    subprocess.run(["pkill", "-KILL", "-f", "--", self._tag], capture_output=True, timeout=5)
+            return {"ok": False, "error": "Browser action timed out after 70s. Look at the page with action='snapshot' before you repeat it."}
 
     def close(self) -> None:
         self._closed = True
@@ -257,7 +270,7 @@ class LocalPlaywrightController:
                 pw = pw_cm.__enter__()
                 browser = pw.chromium.launch(
                     headless=True,
-                    args=["--disable-dev-shm-usage", "--no-sandbox", "--block-new-web-contents",  # nobody would see a second window
+                    args=[self._tag, "--disable-dev-shm-usage", "--no-sandbox", "--block-new-web-contents",  # nobody would see a second window
                           f"--host-resolver-rules={_resolver_rules()}"],
                 )
             if sid in sessions:
@@ -356,8 +369,11 @@ class LocalPlaywrightController:
 
                 if item is None:
                     break
-                sid, action, args, reply_q = item
+                sid, action, args, reply_q, gave_up = item
+                if gave_up.is_set():
+                    continue
                 act = str(action or "").strip().lower()
+                self._busy_since = time.monotonic()
                 try:
                     if browser is not None and not browser.is_connected():  # killed, for example for want of memory
                         _teardown_all()
@@ -451,9 +467,11 @@ class LocalPlaywrightController:
                             "error": f"Unknown browser action '{act}'. Valid: open, snapshot, screenshot, click, type, press, scroll, back, close.",
                         })
                 except Exception as exc:
-                    if "crashed" in str(exc):  # nothing works on this page any more
+                    if any(said in str(exc) for said in ("Target crashed", "Page crashed", "page crashed")):  # nothing works on this page any more
                         _teardown_session(sid)
                     reply_q.put({"ok": False, "error": f"Browser action '{act}' failed: {exc}"})
+                finally:
+                    self._busy_since = 0.0
         finally:
             _teardown_all()
 

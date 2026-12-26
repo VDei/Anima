@@ -436,6 +436,14 @@ async function checkUI(page, base) {
     await page.fill(field, "");
   }
   settings.mcp_servers = settings.peers = [];
+  await page.click('[data-section="monitors"]');
+  await page.fill("#mon-name", "Shop");
+  await page.fill("#mon-url", "https://shop.example.org/bike");
+  await page.click(".switch-row:has(#mon-changes)");
+  const watched = page.waitForRequest((request) => request.url().endsWith("/api/monitors"));
+  await page.press("#mon-url", "Enter");
+  check(JSON.stringify((await watched).postDataJSON().config) === '{"url":"https://shop.example.org/bike","track_change":true}', "nobody can have a price watched on the page");
+  await page.waitForFunction(() => document.getElementById("mon-url").value === "" && !document.getElementById("mon-changes").checked);
   check(await page.evaluate(() => {
     const toast = document.getElementById("toast"), box = toast.getBoundingClientRect();
     toast.style.pointerEvents = "auto";  // clicks go through it, and so would this question
@@ -565,6 +573,7 @@ async function checkLivePage(page, base) {
   let dreamt;
   const dreams = [{ skipped: "busy" }, { skipped: "empty_reply" }, { consolidated: 3, insights: ["Trains"] }];
   const asked = [];
+  const slowSteps = [];
   const picture = await page.screenshot();  // as wide as a screen
   const silence = Buffer.concat([Buffer.from("RIFF"), Buffer.from(Uint32Array.of(80036).buffer), Buffer.from("WAVEfmt "),
     Buffer.from(Uint32Array.of(16).buffer), Buffer.from(Uint16Array.of(1, 1).buffer), Buffer.from(Uint32Array.of(8000, 8000).buffer),
@@ -585,6 +594,10 @@ async function checkLivePage(page, base) {
       return route.fulfill({ json: url.endsWith(".png") ? { picture: "data:image/png;base64," + picture.toString("base64") } : { content: "Dear tenant" } });
     }
     if (url === "/api/beings/primary/notes/2") return route.fulfill({ json: { versions: [{ content: "Before", saved_at: minute(1) }] } });
+    if (url === "/api/beings/primary/wakings/7") {
+      await new Promise((resolve) => { slowSteps.push(resolve); });
+      return route.fulfill({ json: { steps: [{ role: "assistant", text: "Hello", tool_calls: [] }] } });
+    }
     if (url === "/api/beings/primary/wakings/8") return route.fulfill({ json: { steps: [
       { role: "assistant", thinking: "Hm", text: "A thought. ".repeat(90), tool_calls: [{ name: "recall", arguments: { query: "tea" } }] },
       { role: "tool", tool_name: "recall", content: "Green tea" }] } });
@@ -844,6 +857,15 @@ async function checkLivePage(page, base) {
   await news();
   check(Math.abs(await height() - read) < 3 && await page.$$eval('[data-key="waking8"] pre', (steps) => steps.length) === 2,
     "the entry that he reads in the journal moves away");
+  await page.$eval("#panel-journal", (box) => { box.querySelector("details[open]").open = false; });
+  // He opens one while she goes on, so the entry is made anew before its steps have come. On a phone that takes a while.
+  await page.$eval('[data-key="waking7"] details', (entry) => { entry.open = true; });
+  while (slowSteps.length < 1) await page.waitForTimeout(20);
+  life.episodes = [{ ...waking(13), steps: 3 }, ...life.episodes.slice(1)];
+  await news();
+  while (slowSteps.length < 2) await page.waitForTimeout(20);
+  for (const send of slowSteps) { send(); await page.waitForTimeout(100); }
+  check(await page.$$eval('[data-key="waking7"] pre', (steps) => steps.map((step) => step.textContent).join()) === "Hello", "a waking stays empty that he has opened during a refresh");
   await page.$eval("#panel-journal", (box) => { box.querySelector("details[open]").open = false; box.scrollTop = 0; });
   life.episodes = [waking(14), ...life.episodes];
   await news();
@@ -1023,6 +1045,14 @@ async function checkLivePage(page, base) {
   await page.press("#mon-name", "Enter");
   await says("“calendar” exists already", "a second monitor replaces the one of the same name");
   check(!asked.includes("/api/monitors"), "a monitor was replaced");
+  await page.click('[data-section="integrations"]');
+  check((await page.textContent("#tg-state")).includes("Whoever writes to the bot first"), "nobody says who can take the bot");
+  await page.click("#close-settings-modal");
+  state.telegram_problem = "HTTP 401: Unauthorized";
+  await news();
+  await page.click("#btn-settings");
+  await page.click('[data-section="integrations"]');
+  check((await page.textContent("#tg-state")).includes("the token is wrong: HTTP 401: Unauthorized"), "the page hides that Telegram does not know the token");
   await page.click("#close-settings-modal");
 
   // A phone loads the page again when he comes back to it. Each resident keeps her draft and her mark until then.

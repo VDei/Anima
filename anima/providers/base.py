@@ -35,6 +35,11 @@ class ProviderError(RuntimeError):
         """The provider seems to be away, or to turn down everybody: another request would fare no better."""
         return self.unreachable or self.status in (401, 402, 403, 404, 429) or (self.status or 0) >= 502
 
+    @property
+    def wants_no_tools(self) -> bool:
+        """The model cannot call any. So says Ollama, OpenRouter, or vLLM without its option for them. She can still write, see LETTER_OFFER in episode.py."""
+        return self.status in (400, 404) and any(said in str(self) for said in ("does not support tools", "support tool use", "--enable-auto-tool-choice"))
+
 
 def _storable(value: Any) -> Any:
     """Half an emoji, which a model can write as \\ud83d, can be neither saved nor sent."""

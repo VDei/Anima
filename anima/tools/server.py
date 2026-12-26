@@ -55,20 +55,22 @@ def _spelled_out(command: str) -> str:
 
 def _looks_destructive_to_self(command: str, home: Path, work_dir: Path) -> str | None:
     """Keep her from deleting the home database or its backups by accident. It is no lock: a shell can reach everything."""
-    user = os.path.realpath(os.path.expanduser("~")).lower()
+    user, place = os.path.realpath(os.path.expanduser("~")).lower(), str(home.resolve()).lower()
     text = re.sub(r"['\"\\]", "", f"cd {work_dir};{command}".replace("\\\n", " ")).lower()
-    for name, path in (("${home}", user), ("$home", user), ("~/", f"{user}/"), (str(home.resolve()).lower(), "/@home"),
-                       ("${anima_home}", "/@home"), ("$anima_home", "/@home")):
+    for name, path in (("${home}", user), ("$home", user), ("~/", f"{user}/"), (place, "/@home"), ("${anima_home}", "/@home"), ("$anima_home", "/@home")):
         text = text.replace(name, path)
-    text = _spelled_out(text).replace("/@home", "@home")
-    text = re.sub(r"@home/+rooms/+\w[^\s;&|()]*", "room", text)  # a room holds neither of them
+    text = re.sub(r"\bcd(?:[ \t]+~)?[ \t]*(?=[;&|)\n]|$)", f"cd {user}", text)
     removes = r"(?<![\w.-])(?:rm|rmdir|unlink|shred|truncate|-delete)(?!\S)"
-    # The steps that remove something, and those that may say where. All others can read whatever they like.
-    steps = ";".join(step for step in re.split(r"[;&\n]", text) if re.search(rf"\b(?:cd|for|while|done)\b|=|{removes}", step))
     whole_home = r"\brm(?: -\S+)* (?:@home/*(?:\*|rooms/*)?|\*)(?:[ ;)]|$)"
-    removed = re.search(removes, steps) and ("anima.db" in steps or "@home" in steps and re.search(rf"backup|\*\.db|{whole_home}", steps))
-    if removed or re.search(r">\s*(?:[^\s>]*anima\.db|@home/+backup)", text):
-        return "Refused: cannot delete or overwrite Anima's memory database or backups ('do not harm yourself')."
+    # Also as it stands, because there are more ways to change a folder than can be followed here. And once with the real path, for one that
+    # leads out of the home and in again. A blank in it would divide it, so otherwise it has a short name.
+    for words in (text, _spelled_out(text), _spelled_out(text.replace("/@home", place))):
+        words = re.sub(r"@home/+rooms/+\w[^\s;&|()]*", "room", words.replace(place, "@home").replace("/@home", "@home"))  # a room holds neither of them
+        # The steps that remove something, and those that may say where. All others can read whatever they like.
+        steps = ";".join(step for step in re.split(r"[;&\n]", words) if re.search(rf"\b(?:cd|for|while|done)\b|=|{removes}", step))
+        removed = re.search(removes, steps) and ("anima.db" in steps or "@home" in steps and re.search(rf"backup|\*\.db|{whole_home}", steps))
+        if removed or re.search(r">\s*(?:[^\s>]*anima\.db|@home/+backup)", words):
+            return "Refused: cannot delete or overwrite Anima's memory database or backups ('do not harm yourself')."
     return None
 
 

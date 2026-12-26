@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -103,6 +104,9 @@ class World:
     def __init__(self, config: Config) -> None:
         self.config = config
         self.config.home.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):  # what the residents write is closed to the other users of the computer
+            self.config.rooms_dir.mkdir(exist_ok=True)
+            self.config.rooms_dir.chmod(0o700)
         self.store = Store(config.db_path)
         recover_model_default(self.store, config)
         recover_downloads(self.store, config.home)
@@ -137,6 +141,7 @@ class World:
         self._subscribers: list[queue.Queue[dict[str, Any]]] = []
         self._sub_lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._more_letters_until = 0.0
         self._clock = time.time(), time.monotonic()  # at the end of the last heartbeat
         self._opened = self._clock[1]
         self._network_from = 0.0  # monotonic time from which the network is probably there, see _look_at_the_clock()
@@ -866,6 +871,10 @@ class World:
             # A recovered episode will restore its own trigger.
             return "schedule"
 
+    def expect_letters(self, seconds: float) -> None:
+        """More letters of the creator may be on their way, like the other photos of an album. She wakes when they have come."""
+        self._more_letters_until = time.monotonic() + seconds
+
     def wake_being_async(self, being_id: str, trigger: str = "schedule", *, signal_id: int | None = None) -> None:
         threading.Thread(target=self.wake_being, args=(being_id, trigger),
                          kwargs={"signal_id": signal_id}, daemon=True).start()
@@ -880,8 +889,15 @@ class World:
         self._unsettled.pop(being_id, None)
         self._resting.pop(being_id, None)
         try:
+            with self.store.tx() as c:  # an alert that came up in a waking which was cut off before her reply: she has not read it
+                c.execute("UPDATE life_signals SET episode_id=NULL WHERE consumed_at IS NULL AND episode_id IN "
+                          "(SELECT id FROM episodes WHERE being_id=? AND status='running' AND steps > 0)", (being_id,))
             queued = trigger == "pending"
             if queued:
+                latest = time.monotonic() + 30
+                while time.monotonic() < min(latest, self._more_letters_until):
+                    if self._stop_event.wait(0.1):
+                        return {"ok": True, "skipped": "stopping", "being_id": being_id}
                 self._recover_abandoned_wake(being_id)
             refresh_calendar = not queued or not self.is_paused()
             self.monitors.dismiss_disabled_prompts(locked_being=being_id, before_calendar_refresh=refresh_calendar)

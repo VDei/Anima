@@ -644,7 +644,10 @@ def test_a_careful_dream_adds_threads_and_keeps_those_that_it_has_not_seen(home)
     home.store.kv_set("dream_failed:primary", 1)
     dream(home, json.dumps({"focus_threads": ["Spanish", "Tea"]}))
     assert "a body in the cellar" not in home.router.complete_with_failover.call_args.kwargs["messages"][0]["text"]
-    assert home.get_being()["state"]["focus_threads"] == ["Spanish", "Tea", "Garden", "a body in the cellar", "Boat"]
+    assert home.get_being()["state"]["focus_threads"] == ["Garden", "a body in the cellar", "Boat", "Tea", "Spanish"]
+    wakings(home, 5)
+    dream(home, json.dumps({"focus_threads": ["What he said weeks ago", "And the day after"]}))  # the next one is as careful
+    assert home.get_being()["state"]["focus_threads"] == ["Garden", "a body in the cellar", "Boat", "Tea", "Spanish"]
 
 
 @pytest.mark.parametrize("fails", [Reply(text="Mornings suit us both."), ProviderError("content policy", status=400), ProviderError("too slow", status=408)])

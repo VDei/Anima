@@ -160,10 +160,11 @@ def _merge(seen: Any, ours: Any, theirs: Any) -> Any:
 
 def default_home_dir() -> Path:
     env = os.environ.get("ANIMA_HOME")
-    if env:
-        return Path(env).expanduser().resolve()
-    system = platform.system()
-    if system == "Darwin":
+    return Path(env).expanduser().resolve() if env else usual_home_dir()
+
+
+def usual_home_dir() -> Path:
+    if platform.system() == "Darwin":
         return Path.home() / "Library" / "Application Support" / "Anima" / "home"
     return Path.home() / ".local" / "share" / "anima" / "home"
 
@@ -341,6 +342,9 @@ class Config:
     def _lookup_env_or_dotenv(self, var: str) -> str:
         if os.environ.get(var):
             return os.environ[var].strip()
+        return self._lookup_dotenv(var)
+
+    def _lookup_dotenv(self, var: str) -> str:
         for env_file in (self.home / ".env", Path(__file__).resolve().parent.parent / ".env"):
             vals = _read_dotenv(env_file)
             if vals.get(var):
@@ -405,7 +409,8 @@ class Config:
             return self.github_token.strip()
         if self.api_keys.get("github"):
             return str(self.api_keys["github"]).strip()
-        return self._lookup_env_or_dotenv("GITHUB_TOKEN") or self._lookup_env_or_dotenv("GH_TOKEN")
+        # Not from the environment: there it is mostly for `gh` or git, and it would open private repositories to all residents.
+        return self._lookup_dotenv("GITHUB_TOKEN") or self._lookup_dotenv("GH_TOKEN")
 
     def get_timezone(self) -> Any:
         # astimezone().tzinfo captures today's offset only. Calendar arithmetic

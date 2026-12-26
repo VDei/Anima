@@ -135,7 +135,9 @@ def test_an_overlap_that_was_solved_and_comes_back_is_told_again(home, meanwhile
     assert told == [24, 15]
 
 
-@pytest.mark.parametrize("meetings, told", [((14, 15), "Tue 08"), ((8, 9), "Mon 22"), ((-13, -12), "Tue 01")], ids=["tomorrow", "seen before", "this morning"])
+@pytest.mark.parametrize("meetings, told", [
+    ((14, 15), "Tue 08"), ((8, 9), "Mon 22"), ((-16, -15), "Tue 01"), ((-13, -12), "Tue 08"), ((-7, -6), "Tue 08"),
+], ids=["tomorrow", "seen before", "early this morning", "later this morning", "in the afternoon"])
 def test_an_overlap_waits_for_the_end_of_the_quiet_hours_unless_it_is_near(home, meetings, told):
     """It comes into sight 36 hours ahead, or somebody enters it at one in the night."""
     home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 0})
@@ -147,6 +149,16 @@ def test_an_overlap_waits_for_the_end_of_the_quiet_hours_unless_it_is_near(home,
         heard += [now for look in home.monitors.tick_due(now_utc=now) for s in look["signals"] if s["created"]]
         an_hour_later(home)
     assert [f"{at:%a %H}" for at in heard] == [told]
+
+
+def test_a_look_once_a_day_in_the_night_tells_of_overlaps_when_the_quiet_hours_are_over(home):
+    home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 0}, interval_minutes=1440)
+    calendar(home, *(event(f"{name}{day}", NOON + timedelta(days=day, hours=hours), 90) for day in range(4) for name, hours in (("Dentist", 5), ("Call", 6))))
+    looks = []
+    for minutes in range(0, 24 * 60 * 3, 30):
+        now = NOON.replace(day=16, hour=23, minute=30) + timedelta(minutes=minutes)
+        looks += [(f"{now:%d %H:%M}", sum(s["created"] for s in look["signals"])) for look in home.monitors.tick_due(now_utc=now)]
+    assert looks == [("16 23:30", 0), ("17 08:00", 2), ("18 08:00", 1), ("19 08:00", 1)]  # each sees 36 hours
 
 
 def test_an_overlap_that_repeats_every_day_wakes_her_once(home):
@@ -177,6 +189,43 @@ def test_a_meeting_in_two_calendars_counts_once(home, other):
     assert sorted(s["title"] for s in signals(home)) == ["Calendar conflict (30m overlap)", "Meeting preparation", "Meeting preparation"]
     calendar(home, event("a", NOON, SUMMARY="Two talks"), event("b", NOON, SUMMARY="Two talks"))  # in one calendar they are two
     assert len(home.connectors.format_calendar_summary(now_utc=NOON - timedelta(hours=1))["conflicts"]) == 1
+
+
+@pytest.mark.parametrize("broken", [(10, 6, 3), (16, 15, 6)], ids=["later", "from the beginning"])
+def test_a_meeting_in_two_calendars_is_told_once_although_one_of_them_fails_now_and_then(home, broken):
+    office = calendar(home, event("a", NOON, SUMMARY="Planning"))
+    private = home.config.home / "b.ics"
+    private.write_text("\n".join(["BEGIN:VCALENDAR", event("b", NOON, SUMMARY="Planning"), event("c", NOON + timedelta(minutes=30), SUMMARY="Dentist"), "END:VCALENDAR"]))
+    home.config.calendar_ics_paths.append(str(private))
+    home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 180, "urgent_prep_minutes": 60})
+    for quarters in range(16, 0, -1):
+        hidden = office.rename(office.with_suffix(".away")) if quarters in broken else None
+        home.monitors.tick_due(now_utc=NOON - timedelta(minutes=15 * quarters))
+        if hidden:
+            hidden.rename(office)
+        with home.store.tx() as c:  # she reads all of it, and time goes by
+            c.execute("INSERT OR IGNORE INTO episodes(id, being_id, trigger, status, started_at, model, system_prompt, messages) "
+                      "VALUES (1, 'primary', 'schedule', 'done', '2026-01-01', '', '', '[]')")
+            c.execute("UPDATE life_signals SET episode_id=1, consumed_at=COALESCE(consumed_at, created_at)")
+            c.execute("UPDATE life_signals SET created_at=strftime('%Y-%m-%dT%H:%M:%S+00:00', created_at, '-15 minutes'), "
+                      "consumed_at=strftime('%Y-%m-%dT%H:%M:%S+00:00', consumed_at, '-15 minutes')")
+            c.execute("UPDATE monitors SET last_checked_at=NULL")
+    told = sorted((s["category"], s["severity"], json.loads(s["detail"]).get("title", "")) for s in home.store.query("SELECT * FROM life_signals"))
+    assert told == [("calendar_conflict", "urgent", ""), ("meeting_prep", "normal", "Dentist"), ("meeting_prep", "normal", "Planning"),
+                    ("meeting_prep", "urgent", "Dentist"), ("meeting_prep", "urgent", "Planning")]
+
+
+@pytest.mark.parametrize("missing, problem", [("email_maildir_path", "No mailbox is set up yet."), ("email_triage_enabled", "switched off in the settings"), ("", "")])
+def test_a_mail_monitor_that_sees_no_mail_says_so(home, missing, problem):
+    folder = home.config.home / "mail"
+    for part in ("cur", "new", "tmp"):
+        (folder / part).mkdir(parents=True)
+    for name, value in (("email_maildir_path", str(folder)), ("email_triage_enabled", True), *([(missing, "")] if missing else [])):
+        home.config.mutate(lambda c: setattr(c, name, value or type(getattr(c, name))()))
+    home.monitors.add_monitor(kind="email_triage", name="Bills")
+    home.monitors.tick_due()
+    said = home.monitors.list_monitors()[0]["problem"]
+    assert problem in said if problem else not said
 
 
 def test_the_last_day_of_a_holiday_is_shown(home):
@@ -218,9 +267,9 @@ def test_a_pile_of_alerts_from_an_earlier_build_is_reduced(home):
     calendar(home, *(event(f"Track {n}", NOON) for n in range(25)))
     home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 0})
     with patch.object(home.monitors, "_next_conflicts", side_effect=lambda being_id, conflicts: conflicts):
-        home.monitors.tick_due(now_utc=NOON - timedelta(hours=5))  # it made one for each pair
+        home.monitors.tick_due(now_utc=NOON - timedelta(hours=4))  # it made one for each pair
     assert len(signals(home)) == 300
-    for hours in (4, 3):
+    for hours in (3, 2):
         home.monitors.tick_due(now_utc=NOON - timedelta(hours=hours))
         assert len([s for s in signals(home) if not s["consumed_at"]]) == 10
 

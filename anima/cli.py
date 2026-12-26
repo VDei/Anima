@@ -48,9 +48,13 @@ def _resident_id(w: World, ref: str) -> str:
 def cmd_init(args: argparse.Namespace) -> int:
     w = _world(args)
     try:
-        being = w.ensure_initialized(primary_name=args.name, model=args.model)
+        made = bool(w.store.query_one("SELECT 1 FROM beings LIMIT 1"))
+        being = w.ensure_initialized(primary_name=args.name or "Anima", model=args.model)
         print(f"Anima home ready at: {w.config.home}")
         print(f"Primary being: {being['name']} ({being['id']}) on model `{being['model']}`")
+        if made and (args.name and args.name != being["name"] or args.model and args.model != being["model"]):
+            print("This home was there already, so --name and --model have changed nothing. `anima model SPEC` chooses another model.", file=sys.stderr)
+            return 1
         if args.wake:
             print("Running first waking...")
             res = w.wake_being(being["id"], "birth")
@@ -843,7 +847,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s_init = sub.add_parser("init", help="Initialize a new Anima home and primary being")
-    s_init.add_argument("--name", default="Anima", help="Initial name (she can change it herself)")
+    s_init.add_argument("--name", help="Initial name (default Anima; she can change it herself)")
     s_init.add_argument("--model", help="Initial model spec (e.g. unsloth:dspark-Inkling-2-Mini-Q8_0.gguf)")
     s_init.add_argument("--wake", action="store_true", help="Run her first waking immediately")
     s_init.set_defaults(func=cmd_init)

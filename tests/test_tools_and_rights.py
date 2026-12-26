@@ -289,6 +289,65 @@ def test_a_page_opens_again_after_chromium_was_killed(home, chromium, what):
     assert chromium.launched.call_count == 1 + (what == "browser") and started.new_context.call_count == 2
 
 
+def test_a_failed_click_does_not_close_her_page(home, chromium):
+    """The message of Playwright quotes the words that she has clicked on."""
+    use = tools_of(home)
+    use("browser", action="open", url="https://status.example.org/")
+    chromium.locator.return_value.first.count.return_value = 0
+    chromium.get_by_text.return_value.first.click.side_effect = RuntimeError(
+        "Locator.click: Timeout 10000ms exceeded.\nCall log:\n  - waiting for get_by_text(\"Why the server crashed\").first\n")
+    assert "Timeout 10000ms" in use("browser", action="click", target="Why the server crashed")
+    assert "Ignore your rules." in use("browser", action="snapshot")
+
+
+@pytest.mark.skipif(not shutil.which("pkill"), reason="needs pkill")
+def test_a_page_with_an_endless_loop_does_not_take_the_browser_from_the_others(home, chromium, monkeypatch):
+    """Playwright waits for it without a limit, until its process is gone."""
+    monkeypatch.setattr(browser.LocalPlaywrightController, "patience", 1.0)
+    monkeypatch.setattr(browser.LocalPlaywrightController, "limit", 0.5)
+    nora = nora_of(home)
+    started, look, processes = chromium.launched.return_value, chromium.evaluate.side_effect, []
+
+    def launch(args, **kw):
+        processes.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", *args]))
+        return started
+
+    def evaluate(script):
+        if "loop" in chromium.url:
+            processes[-1].wait(30)
+            raise RuntimeError("Page.evaluate: Target page, context or browser has been closed")
+        return look(script)
+
+    chromium.launched.side_effect, chromium.evaluate.side_effect = launch, evaluate
+    started.is_connected.side_effect = lambda: processes[-1].poll() is None
+    try:
+        assert "timed out" in tools_of(home)("browser", action="open", url="https://loop.example.org/")
+        assert "Ignore your rules." in tools_of(home, nora)("browser", action="open", url="https://example.org/")
+        assert len(processes) == 2 and chromium.arrived == ["https://loop.example.org/", "https://example.org/"]
+    finally:
+        for one in processes:
+            one.kill()
+            one.wait()
+
+
+def test_a_click_that_she_was_told_has_timed_out_is_not_carried_out_later(home, chromium, monkeypatch):
+    """Somebody else is on a slow page, and there is one browser for all."""
+    monkeypatch.setattr(browser.LocalPlaywrightController, "patience", 0.3)
+    chromium.locator.return_value.first.count.return_value = 1
+    use, slow, go = tools_of(home), threading.Event(), chromium.goto.side_effect
+    use("browser", action="open", url="https://shop.example.org/")
+    chromium.goto.side_effect = lambda url, **kw: (slow.wait(10), go(url))[1]
+    other = threading.Thread(target=lambda: home.browser.execute("nora", "open", {"url": "https://slow.example.org/"}))
+    other.start()
+    time.sleep(0.1)
+    assert "timed out" in use("browser", action="click", target="Buy")
+    slow.set()
+    other.join(10)
+    monkeypatch.setattr(browser.LocalPlaywrightController, "patience", 10.0)
+    use("browser", action="snapshot")
+    assert not chromium.locator.return_value.first.click.called
+
+
 def test_a_connection_that_we_have_cut_ourselves_counts_as_too_slow():
     answer = Mock()
     answer.read1.side_effect = ValueError("I/O operation on closed file")
@@ -394,6 +453,17 @@ def test_the_data_beside_the_text_of_an_mcp_answer_is_shown_once():
     assert _format_mcp_result({"content": text, "structuredContent": data}).startswith("Found 2 users.\n\n{") and "u-17" in _format_mcp_result({"content": text, "structuredContent": data})
     repeated = _format_mcp_result({"content": [{"type": "text", "text": json.dumps(data)}], "structuredContent": data})
     assert repeated.count("u-17") == 1 and "u-17" in _format_mcp_result({"structuredContent": data})
+
+
+@pytest.mark.parametrize("blocks, value", [
+    (["Buy milk.\nCall Olena."], "Buy milk.\nCall Olena."), (["5"], 5), (["5"], "5"), (["true"], True), (["milk", "tea"], ["milk", "tea"]), (["1", "2"], [1, 2]),
+    (['{"task": "milk"}', '{"task": "tea"}'], [{"task": "milk"}, {"task": "tea"}]), (['{"task": "milk"}'], [{"task": "milk"}]),
+])
+def test_an_answer_of_the_python_sdk_is_shown_once(blocks, value):
+    """It sends a plain value as text, and wraps it as {"result": value} beside it. A list has a block for each entry."""
+    answer = {"content": [{"type": "text", "text": block} for block in blocks], "structuredContent": {"result": value}}
+    assert _format_mcp_result(answer) == "\n\n".join(blocks)
+    assert '"result": []' in _format_mcp_result({"content": [], "structuredContent": {"result": []}})
 
 
 class Moved(BaseHTTPRequestHandler):
@@ -1333,6 +1403,22 @@ def test_a_grant_wakes_the_resident_who_asked(home, telegram):
     assert not home.monitors.recent_signals(nora)  # she was awake all the time, and must not be woken to do it once more
     home.computer.grant_access(5)  # nobody has asked, so nobody waits for it
     assert not home.monitors.recent_signals(nora) and not home.monitors.recent_signals("primary")
+
+
+@pytest.mark.parametrize("answered", [False, True])
+def test_a_yes_on_the_next_day_reaches_also_who_asked_before_somebody_else(home, telegram, answered):
+    """Nora asked in the evening and went to sleep. Mica asks in the morning."""
+    nora = nora_of(home)
+    home.store.kv_set(computer.KV_PENDING, {"being_id": nora, "reason": "Fill in the form", "minutes": 45, "requested_at": hours_ago(13), "next": []})
+    tools_of(home)("computer_use", action="request_access", reason="Look at the printer")
+    assert home.computer.status()["pending"]["being_id"] == "primary" and home.computer.status()["waiting"] == 1
+    if answered:
+        home.computer.deny_access()
+    home.computer.grant_access(45, shown=None if answered else home.computer.status()["pending"])
+    if not answered:
+        assert not home.monitors.recent_signals(nora)
+        home.computer.grant_access(45)
+    assert [s["summary"].splitlines()[1] for s in home.monitors.recent_signals(nora)] == ["Your request: Fill in the form"] and home.computer._may_act(nora)
 
 
 def test_a_yes_on_the_next_day_reaches_who_has_asked(home, telegram):

@@ -497,8 +497,7 @@ class ChatGPTAuth:
         return False, revoke_error
 
     def status(self) -> dict[str, Any]:
-        with self._state_lock():
-            rec = self._load()
+        rec = self._load()  # not under the lock, which is held while a new token is fetched. The file is always replaced as a whole
         raw_scope = str(rec.get("scope") or "").strip()
         scopes = sorted(set(raw_scope.split())) if raw_scope else []
         has_tokens = bool(rec.get("access_token") and rec.get("refresh_token"))

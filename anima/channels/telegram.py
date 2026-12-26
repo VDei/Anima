@@ -58,6 +58,7 @@ GEMINI_STT_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini
 OPENAI_STT_URL = "https://api.openai.com/v1/audio/transcriptions"
 _MAX_PERMANENT_DELIVERY_FAILURES = 3
 _MAX_UPDATE_ATTEMPTS = 3
+REST_WITHIN = 1.5  # seconds. The app sends an album, a long text, or a comment and what is forwarded with it as several messages right behind each other
 _ATTACHMENTS = {"photo": "photo", "voice": "voice message", "animation": "GIF", "document": "file"}
 _UNSEEN_KINDS = {"video": "a video", "video_note": "a round video", "audio": "an audio file", "story": "a story", "poll": "a poll", "dice": "a dice",
                  "rich_message": "a message without words", "paid_media": "paid media", "game": "a game", "widget": "a widget", "invoice": "an invoice",
@@ -179,6 +180,8 @@ class TelegramBridge:
         self._thread: threading.Thread | None = None
         self._last_stt_reason = "not_configured"
         self._refusal = ""
+        self.problem = ""  # why Telegram hands out no messages
+        self._told_problems: set[str] = set()
         self._refused_album = ""
         self._unsaved: dict[tuple[str | None, str], Any] = {}  # what Telegram has taken, as long as the database cannot save that
         self._unsaved_context: dict[str, Any] = {}
@@ -1032,9 +1035,12 @@ class TelegramBridge:
                 })
                 c.execute("DELETE FROM kv WHERE key=?", (legacy_key,))
             self.world.store.kv_set(batch_key, fingerprints)
+        own = any(f"{bot}:{((upd.get('message') or {}).get('chat') or {}).get('id')}" == destination for upd in updates)
         for upd in updates:
             uid = int(upd.get("update_id") or 0)
             scope = self._destination.set(destination)
+            if own:
+                self.world.expect_letters(30.0)  # it can take its time to fetch a photo or to write down a voice message
             try:
                 self.world.config.refresh()  # e.g. `anima telegram --chat-id` while this poll was waiting
                 if self.world.config.get_telegram_token().rpartition(":")[0] != bot:
@@ -1060,6 +1066,8 @@ class TelegramBridge:
                     break
             finally:
                 self._destination.reset(scope)
+                if own:
+                    self.world.expect_letters(REST_WITHIN)
         return handled
 
     def _update_offset(self, bot: str | None = None) -> tuple[int, int]:
@@ -1755,9 +1763,16 @@ class TelegramBridge:
                 try:
                     self.world.config.refresh()  # the heartbeat may be busy with a waking for minutes
                     self.deliver_pending()
-                    self.poll_once()
+                    more = self.poll_once()
+                    self.problem = ""
                     if self.enabled:
-                        pause = 1.0
+                        pause = 0.0 if more else 1.0
+                except urllib.error.HTTPError as exc:
+                    if 400 <= exc.code < 500 and exc.code != 429:
+                        self.problem = self._error_text(exc)
+                        if self.problem not in self._told_problems:  # it is asked again all the time
+                            self._told_problems.add(self.problem)
+                            log.warning("Telegram hands out no messages: %s. 401 and 404 mean that it does not know the token of the bot.", self.problem)
                 except Exception as exc:
                     log.debug("Telegram poll error: %s", exc)
                 self._stop.wait(pause)

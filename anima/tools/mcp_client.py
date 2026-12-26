@@ -92,11 +92,17 @@ def _unsure(method: str) -> str:
     return " The call may have been carried out." if method == "tools/call" else ""
 
 
-def _holds(text: str, data: Any) -> bool:
-    try:
-        return json.loads(text) == data
-    except ValueError:
-        return False
+def _says(parts: list[str], data: Any) -> bool:
+    """Whether the text blocks hold these data. The Python SDK sends a plain value also as {"result": value}, and a list with a block for each entry."""
+    def read(text: str) -> Any:
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    said = [read(part) for part in parts]
+    bare = data["result"] if isinstance(data, dict) and list(data) == ["result"] else data
+    return data in said or bare in said or bare in parts or bool(parts) and bare in (said, parts)
 
 
 def _format_mcp_result(result: dict[str, Any]) -> str:
@@ -124,7 +130,7 @@ def _format_mcp_result(result: dict[str, Any]) -> str:
             else:
                 parts.append(json.dumps(item, ensure_ascii=False))
         data = result.get("structuredContent")
-        if data is not None and not any(_holds(part, data) for part in parts):  # a server should repeat it as text, but need not
+        if data is not None and not _says(parts, data):  # a server should repeat it as text, but need not
             parts.append(json.dumps(data, ensure_ascii=False, indent=2))
     else:
         parts.append(json.dumps(result, ensure_ascii=False, indent=2))

@@ -116,6 +116,11 @@ def _calendar_versions(rows: list[dict]) -> list[tuple[dict, dict]]:
     return versions
 
 
+def _meetings_in(entry: dict[str, Any]) -> list[tuple[str, str, str]]:
+    """Titles and times of a meeting, or of the two that overlap. A copy in another calendar has the same, but an ID of its own."""
+    return sorted((ev["title"], ev["start"], ev["end"]) for ev in ((entry["event_a"], entry["event_b"]) if "event_a" in entry else (entry,)))
+
+
 def _same_explicit_date(before: dict, after: dict) -> bool:
     """Match edited RDATEs once each, preserving unchanged instants first.
 
@@ -1050,7 +1055,12 @@ class MonitorEngine:
     def problem(monitor: dict[str, Any]) -> str:
         """Why its last look has told it nothing, or not all."""
         state = monitor["last_state"]
-        warnings = state.get("warnings") or (state.get("last_poll") or {}).get("warnings") or []
+        poll = state.get("last_poll") or {}
+        warnings = state.get("warnings") or poll.get("warnings") or []
+        if state.get("skipped") == "triage_disabled":
+            warnings = ["Alerts about mail are switched off in the settings."]
+        elif poll.get("skipped") == "disabled":
+            warnings = ["No mailbox is set up yet."]
         return "" if state.get("down") else str(state.get("last_error") or state.get("error") or "; ".join(warnings))[:200]
 
     def watch_first_calendar(self, *, first: bool = True) -> str:
@@ -1199,6 +1209,9 @@ class MonitorEngine:
             if mon["kind"] == "calendar" and self.world.config.connectors_enabled:
                 if mon["last_state"].get("calendar_sources") != self.world.connectors.calendar_source_ids():
                     last_dt = None
+                elif mon["last_state"].get("put_off") and not self.world.habits.is_quiet_hours(
+                        mon["being_id"], now_local=now_dt.astimezone(self.world.config.get_timezone())):
+                    last_dt = None  # an overlap has waited for the end of the quiet hours, and the next regular look may be too late
             if last_dt is not None and timedelta(0) <= now_dt - last_dt < interval:  # a clock that ran ahead may have been set right
                 continue
             results.append(self.run_monitor(mon, now_utc=now_dt))
@@ -1586,7 +1599,7 @@ class MonitorEngine:
                         off = (row["consumed_at"] < cooldown and not_expected(told)
                                and not any(self._same_occurrence(told, ev) for ev in upcoming))
                     else:
-                        off = gone(told) and not any(self._same_conflict(told, conf) for conf in conflicts)
+                        off = gone(told) and not any(self._same_conflict(told, conf) or _meetings_in(told) == _meetings_in(conf) for conf in conflicts)
                 except (KeyError, TypeError, ValueError):  # a damaged record must not stop the calendar
                     continue
                 if off:
@@ -1904,9 +1917,11 @@ class MonitorEngine:
                 return [], {}
             conflicts = detect_calendar_conflicts(events, now_utc=now_dt)
             next_conflicts = self._next_conflicts(being_id, conflicts)
-            if self.world.habits.is_quiet_hours(being_id, now_local=now_dt.astimezone(self.world.config.get_timezone())):
-                # What is not near can wait for the first look after the quiet hours.
-                next_conflicts = [conf for conf in next_conflicts if datetime.fromisoformat(conf["event_b"]["start"]) - now_dt < timedelta(hours=12)]
+            put_off = 0
+            if quiet_until := self.world.habits.quiet_until(being_id, now_local=now_dt.astimezone(self.world.config.get_timezone())):
+                # What begins two hours later than they end, or still later, can wait for the end of the quiet hours. See tick_due().
+                near = [conf for conf in next_conflicts if datetime.fromisoformat(conf["event_b"]["start"]) < quiet_until + timedelta(hours=2)]
+                next_conflicts, put_off = near, len(next_conflicts) - len(near)
             upcoming = upcoming_meeting_prep(events, now_utc=now_dt, within_minutes=prep_mins)
             configured_count = len(upcoming)
             if configured_count > 10:  # not more than one waking shows, first those that do not begin together with many others
@@ -1930,7 +1945,7 @@ class MonitorEngine:
             return emitted, {
                 "events_seen": len(events), "conflicts": len(conflicts), "upcoming": configured_count,
                 "calendar_sources": self.world.connectors.calendar_source_ids(),
-                "warnings": list(dict.fromkeys(warnings)),
+                "warnings": list(dict.fromkeys(warnings)), "put_off": put_off,
             }
         return [], {"warnings": ["Calendar changed during both scans. Check again."]}
 
@@ -2006,13 +2021,24 @@ class MonitorEngine:
         emitted: list[dict[str, Any]] = []
         if conflicts or upcoming:
             self._upgrade_calendar_keys(being_id)
-        told = []
+        told, known = [], []
         for row in self.store.query(
-            "SELECT detail FROM life_signals WHERE being_id=? AND category='calendar_conflict' AND episode_id IS NOT NULL", (being_id,),
-        ) if conflicts else ():
-            with contextlib.suppress(ValueError):
-                told.append(json.loads(row["detail"]))
+            "SELECT category, severity, detail, episode_id FROM life_signals WHERE being_id=? "
+            "AND category IN ('calendar_conflict','meeting_prep') AND (episode_id IS NOT NULL OR consumed_at IS NULL)", (being_id,),
+        ) if conflicts or upcoming else ():
+            with contextlib.suppress(KeyError, TypeError, ValueError):  # a damaged record must not stop the calendar
+                detail = json.loads(row["detail"])
+                known.append((_meetings_in(detail), row["severity"], set(detail.get("calendar_sources") or ())))
+                told += [detail] * (row["category"] == "calendar_conflict" and row["episode_id"] is not None)
+
+        def is_copy(entry: dict[str, Any], severity: str) -> bool:
+            """She knows of it from another calendar, which cannot be read now. Or this one could not be read before."""
+            meetings, own = _meetings_in(entry), set(entry.get("_sources") or ())
+            return any(one == meetings and sources and sources != own and (how == "urgent" or severity == "normal") for one, how, sources in known)
+
         for conf in conflicts:
+            if is_copy(conf, "normal"):
+                continue
             a, b = conf["event_a"], conf["event_b"]
             dkey = self._conflict_key(conf)
             conf["calendar_sources"] = conf.pop("_sources", [])
@@ -2038,6 +2064,8 @@ class MonitorEngine:
         for ev in upcoming:
             urgent = ev.pop("_retain_urgent", False) or int(ev["minutes_until"]) <= urgent_prep_mins
             sev = "urgent" if urgent else "normal"
+            if is_copy(ev, sev):
+                continue
             dkey = self._prep_key(ev, sev)
             if sev == "normal" and self.store.query_one(
                 "SELECT 1 FROM life_signals WHERE being_id=? AND dedup_key=? LIMIT 1",

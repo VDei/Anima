@@ -697,6 +697,17 @@ def test_a_token_without_notifications_is_told_which_one_has_them(world: World, 
     assert ["classic token" in text for text in said] == [True, False, False] and "HTTP 403" in said[0]
 
 
+def test_a_token_of_the_shell_does_not_open_his_private_repositories(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """It is there for `gh`. The residents get one that he gives to the home, or that a server may have which he has approved."""
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_of_the_shell")
+    monkeypatch.setenv("GH_TOKEN", "ghp_of_the_shell")
+    assert world.config.get_github_token() == ""
+    assert "required" in execute_tool(_context(world), "connectors", {"action": "github_notifications"})
+    assert world.mcp._build_scoped_env(["GITHUB_TOKEN"])[0]["GITHUB_TOKEN"] == "ghp_of_the_shell"
+    (world.config.home / ".env").write_text("GITHUB_TOKEN=ghp_of_the_home\n")
+    assert world.config.get_github_token() == "ghp_of_the_home"
+
+
 def test_long_github_titles_keep_the_frame_and_the_token_stays_hidden(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     world.config.mutate(lambda c: setattr(c, "github_token", "my-own-github-token"))
     assert Config.load(world.config.home).get_github_token() == "my-own-github-token"

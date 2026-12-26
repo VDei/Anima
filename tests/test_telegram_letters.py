@@ -6,17 +6,19 @@ import re
 import sqlite3
 import sys
 import threading
+import time
 import urllib.error
 from contextlib import closing
 from unittest.mock import Mock
 
 import pytest
 
+from anima.channels import telegram as telegram_module
 from anima.channels.telegram import TelegramBridge
 from anima.config import Config
 from anima.core.being import create_being_record
 from anima.core.world import World
-from anima.providers.base import Reply
+from anima.providers.base import Reply, ToolCall
 from anima.tools.registry import ToolContext, execute_tool
 
 from homes import SILENT
@@ -72,6 +74,90 @@ def telegram(home):
 
     bridge._call, bridge._send_multipart_media = call, upload
     return bridge
+
+
+# ---- messages that belong together
+
+def message(uid, text="", **more):
+    return {"update_id": uid, "message": {"message_id": uid, "date": 1_800_000_000, "chat": {"id": 7, "type": "private"}, "from": {"id": 7}, "text": text, **more}}
+
+
+def until(condition):
+    deadline = time.monotonic() + 10
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert condition()
+
+
+@pytest.fixture
+def awake(home):
+    """She may wake now. Returns the first text of each of her wakings."""
+    seen = []
+
+    def model(*args, messages, **kwargs):
+        seen.append(messages[0]["text"].partition("## Unread Messages")[2])
+        return Reply(tool_calls=[ToolCall(id="s", name="sleep", arguments={"summary": "Read"})]), "openai:main"
+
+    home.router.complete_with_failover = model
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET state=json_set(state, '$.birth_done', json('true')), next_wake_at='2099-12-31T23:59:00+00:00'")
+    home.set_paused(False)
+    connect(home)
+    return seen
+
+
+FORWARDED = {"forward_origin": {"type": "user", "sender_user": {"id": 9, "first_name": "Olha"}}}
+
+
+@pytest.mark.parametrize("second, how", [
+    (message(2, "The rent goes up.", **FORWARDED), "in one answer"), (message(2, "The rent goes up.", **FORWARDED), "in two answers"),
+    (message(2, voice={"file_id": "v", "file_size": 9}), "a voice message that takes its time"),
+], ids=lambda case: case if isinstance(case, str) else "")
+def test_she_reads_together_what_he_has_sent_together(home, telegram, awake, monkeypatch, second, how):
+    """The app sends a comment, and right behind it what is forwarded with it. Telegram hands out the first one as soon as it has it."""
+    monkeypatch.setattr(telegram_module, "REST_WITHIN", 0.4)
+    telegram._paired_download = lambda file_id: b"sound"
+    telegram._transcribe_voice = lambda audio: (time.sleep(0.8), "The rent goes up.")[1]
+    first = message(1, "What do you think of this?")
+    batches = [[first, second]] if how == "in one answer" else [[first], [second]]
+    for telegram.updates in batches:
+        telegram.poll_once()
+        time.sleep(0.1)
+    until(lambda: awake and home.get_being()["status"] == "sleeping")
+    assert len(awake) == 1 and "What do you think of this?" in awake[0] and "The rent goes up." in awake[0]
+
+
+def test_the_next_message_is_fetched_at_once(home, telegram, awake, monkeypatch):
+    monkeypatch.setattr(telegram_module, "REST_WITHIN", 0.5)
+    batches, call = [[message(1, "Which one shall I print?")], [message(2, "Or this one?")]], telegram._call
+    telegram._call = lambda method, payload=None, timeout=0: (
+        {"result": batches.pop(0) if batches else (time.sleep(0.05), [])[1]} if method == "getUpdates" else call(method, payload, timeout))
+    telegram.start()
+    until(lambda: awake and home.get_being()["status"] == "sleeping")
+    telegram.stop()
+    assert len(awake) == 1 and "Or this one?" in awake[0]
+
+
+def test_a_home_that_stops_does_not_wait_for_more_messages(home):
+    home.set_paused(False)
+    home.expect_letters(30.0)
+    home._stop_event.set()
+    started = time.monotonic()
+    assert home.wake_being("primary", "pending")["skipped"] == "stopping" and time.monotonic() - started < 5
+
+
+def test_the_log_and_the_page_tell_of_a_wrong_token(home, telegram, caplog):
+    connect(home, chat="")
+    telegram.answers["getUpdates"] = lambda: refusal(401, "Unauthorized")
+    for _ in range(2):
+        telegram.start()
+        until(lambda: telegram.problem == "HTTP 401: Unauthorized")
+        telegram.stop()
+    assert len([r for r in caplog.records if "Telegram hands out no messages: HTTP 401: Unauthorized" in r.getMessage()]) == 1
+    telegram.answers.clear()
+    telegram.start()
+    until(lambda: not telegram.problem)
+    telegram.stop()
 
 
 # ---- a bot that is connected later

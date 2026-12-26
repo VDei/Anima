@@ -10,7 +10,7 @@ Combines two zero-dependency layers:
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from textwrap import shorten
 from typing import Any
 
@@ -262,6 +262,13 @@ class HabitTracker:
         if _hour_in_range(now.hour, int(self.config.quiet_hours_start), int(self.config.quiet_hours_end)):
             return True
         return False
+
+    def quiet_until(self, being_id: str, *, now_local: datetime) -> datetime | None:
+        """When the quiet hours end that have begun already, or None outside of them."""
+        if not self.is_quiet_hours(being_id, now_local=now_local):
+            return None
+        end = now_local.replace(hour=self._quiet_hours()[1], minute=0, second=0, microsecond=0)
+        return end if end > now_local else end + timedelta(days=1)
 
     def format_wake_hint(self, being_id: str) -> str:
         snap = self.get_snapshot(being_id)

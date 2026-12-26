@@ -542,6 +542,7 @@
                   <input id="set-tg-chat" type="text" placeholder="auto-pairs on first message" data-i18n-placeholder="ph_pairs">
                 </div>
               </div>
+              <p class="muted" id="tg-state"></p>
             </div>
           </div>
 
@@ -677,10 +678,10 @@
                 <div>
                   <label class="field-label" for="mon-kind" data-i18n="mon_kind">Kind</label>
                   <select id="mon-kind">
-                    <option value="http" data-i18n="mon_http">HTTP Endpoint / Price Watch</option>
+                    <option value="http" data-i18n="mon_http">Website or address (is it up?)</option>
                     <option value="calendar" data-i18n="mon_calendar">Calendar Conflicts & Prep</option>
                     <option value="email_triage" data-i18n="mon_mail">Email Bills & Security Triage</option>
-                    <option value="system_metric" data-i18n="mon_system">System Disk / RAM / Load</option>
+                    <option value="system_metric" data-i18n="mon_system">Disk space (and memory on Linux)</option>
                   </select>
                 </div>
               </div>
@@ -688,6 +689,11 @@
                 <div>
                   <label class="field-label" for="mon-url" data-i18n="mon_url">URL (for HTTP monitor)</label>
                   <input id="mon-url" type="text" placeholder="https://example.com/health">
+                  <label class="switch-row compact mt-sm">
+                    <input type="checkbox" class="switch-input" id="mon-changes">
+                    <span class="switch-track" aria-hidden="true"></span>
+                    <span class="switch-label" data-i18n="mon_changes">Also tell her when its text changes, for example a price</span>
+                  </label>
                 </div>
                 <div>
                   <label class="field-label" for="mon-interval" data-i18n="mon_interval">Interval (minutes)</label>

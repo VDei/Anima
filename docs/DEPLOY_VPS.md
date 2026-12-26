@@ -276,7 +276,7 @@ Let a 24/7 VPS or Android Anima politely request temporary GUI access to your Ma
    anima computer mode ask
    anima computer status
    ```
-   Whenever the being wants to look at your screen or help in an app, she calls `computer_use(action="request_access", reason=...)`. You approve for N minutes via `/allow_computer 30` in Telegram (or the Web UI banner) and can revoke immediately with `/revoke_computer` or by physically moving your mouse (DeskDive auto-pause). When your Mac is asleep, Anima detects the unreachable port in `1.5s` and reports cleanly that your Mac bridge is offline.
+   Whenever the being wants to look at your screen or help in an app, she calls `computer_use(action="request_access", reason=...)`. You approve for N minutes via `/allow_computer 30` in Telegram (or the Web UI banner) and can revoke with `/revoke_computer` or by physically moving your mouse (DeskDive auto-pause). The bot carries out one message after the other. **Revoke** on the page and `anima computer revoke` act at once. When your Mac is asleep, Anima detects the unreachable port in `1.5s` and reports cleanly that your Mac bridge is offline.
 
 ---
 
@@ -409,7 +409,7 @@ anima models                      # Confirm local/cloud/ChatGPT providers visibl
 anima doctor --live               # Live ping to configured model
 anima telegram                    # Confirm @bot username verified
 ```
-Then send `"Hello!"` (and a voice note) to your bot in Telegram — first message auto-pairs your `chat_id`.
+Then send `"Hello!"` (and a voice note) to your bot in Telegram. The first message pairs the bot with your chat, whoever writes it, so do not wait with it.
 
 ---
 

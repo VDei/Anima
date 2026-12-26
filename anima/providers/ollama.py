@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from .base import Reply, ToolCall, Usage, http_json, safe_json_loads, split_think_tags
+from .base import ProviderError, Reply, ToolCall, Usage, http_json, safe_json_loads, split_think_tags
 
 
 def complete_ollama(
@@ -72,7 +72,12 @@ def complete_ollama(
             for t in tools
         ]
 
-    data = http_json(url, payload=payload, timeout=timeout, bypass_proxy=True)
+    try:
+        data = http_json(url, payload=payload, timeout=timeout, bypass_proxy=True)
+    except ProviderError as exc:
+        if not exc.wants_no_tools or not payload.pop("tools", None):
+            raise
+        data = http_json(url, payload=payload, timeout=timeout, bypass_proxy=True)
     msg = data.get("message") or {}
     visible, tag_thinking = split_think_tags(str(msg.get("content") or ""))
     api_thinking = str(msg.get("thinking") or "").strip()

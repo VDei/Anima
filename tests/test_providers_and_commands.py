@@ -414,6 +414,47 @@ def test_an_error_that_comes_with_status_200_is_one(tmp_path, service, monkeypat
     assert caught.value.status == status and len(asked) == tries and "Empty choices" not in str(caught.value)
 
 
+def test_the_page_does_not_wait_while_a_chatgpt_token_is_renewed(tmp_path):
+    """The lock is held until the sign-in server has answered, which can take twenty seconds."""
+    auth, said = ChatGPTAuth(tmp_path), []
+    auth._save({"access_token": "a", "refresh_token": "b", "email": "me@example.org"})
+    with auth._state_lock():
+        look = threading.Thread(target=lambda: said.append(auth.status()), daemon=True)
+        look.start()
+        look.join(5)
+        assert said and said[0]["email"] == "me@example.org"
+
+
+@pytest.mark.parametrize("spec, status, refusal", [
+    ("ollama:gemma3", 400, {"error": "registry.ollama.ai/library/gemma3:12b does not support tools"}),
+    ("openrouter:x/y", 404, {"error": {"message": "No endpoints found that support tool use. To learn more about provider routing, visit: ...", "code": 404}}),
+    ("openai:gemma", 400, {"object": "error", "message": '"auto" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set', "code": 400}),
+])
+def test_a_model_without_tools_can_still_write_to_him(home, service, spec, status, refusal):
+    """She is told how, once she has answered in plain text."""
+    asked = []
+
+    def serve(path, body):
+        body = json.loads(body or "{}")
+        if body.get("tools") or not body:
+            return status, refusal
+        asked.append("tool_choice" in body)
+        last = body["messages"][-1]["content"]
+        said = {"role": "assistant", "content": "/message_creator At nine" if "/message_creator" in last else "At nine"}
+        return 200, {"message": said} if spec.startswith("ollama") else {"choices": [{"message": said, "finish_reason": "stop"}]}
+
+    connect(home, service(serve), spec)
+    home.handle_creator_input("When does the train leave?", wake_async=False)
+    assert letters(home) == ["At nine"] and asked == [False, False]
+
+
+def test_she_is_told_that_a_monitor_stays_switched_off(home):
+    use = tools_of(home)
+    assert "switched" not in use("monitor", action="add", name="Disk", kind="system_metric")
+    home.monitors.toggle_monitor(1, False)
+    assert "stays switched off" in use("monitor", action="add", name="Disk", kind="system_metric")
+
+
 def test_a_model_for_the_memory_is_not_asked_to_talk(tmp_path, service):
     """Ollama names the newest one first, and `auto` takes the first."""
     rows = [{"name": "nomic-embed-text:latest", "details": {"family": "nomic-bert"}}, {"name": "bge-m3:latest", "details": {"family": "bert"}},
@@ -956,10 +997,20 @@ def shell(tmp_path, monkeypatch):
     ('rm -rf "$ANIMA_HOME/rooms/primary/../../backups"', "rooms/primary"), ("echo > ../../anima.db", "rooms/primary"), ("rm -rf ../..", "rooms/primary"),
     ("(cd .. && rm -rf ../backups)", "rooms/primary"), ("rm -rf ./backups", "."), ('for d in "$ANIMA_HOME"; do rm -rf $d/backups; done', "rooms/primary"),
     ("cd ..; cd ..; rm -rf backups", "rooms/primary"), ("echo >../../backups/anima-20261224.db", "rooms/primary"),
+    ("cd ~ && rm -f home/anima.db", "rooms/primary"), ("pushd ../.. && rm -f ./anima.db", "rooms/primary"),
+    ("bash -c 'cd ../.. && rm -f ./anima.db'", "rooms/primary"), ("cd - ; cd ../../ && rm -f ./anima.db", "rooms/primary"),
 ])
 def test_no_accident_costs_her_memories(shell, command, folder):
     said = shell(command, folder)
     assert "do not harm yourself" in getattr(said, "error", "") and not said.lost
+
+
+@pytest.mark.parametrize("command", ["cd; rm -rf anima/backups", "cd ~ && rm -rf anima/backups", "cd ../../..; rm -rf anima/backups", "cd $HOME; rm -rf ./anima",
+                                     "pushd ../.. && rm -f ./anima.db", "bash -c 'cd ../.. && rm -f ./anima.db'"])
+def test_nor_does_one_that_goes_another_way(tmp_path, monkeypatch, command):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (room := tmp_path / "anima/rooms/primary").mkdir(parents=True)
+    assert "do not harm yourself" in server._looks_destructive_to_self(command, tmp_path / "anima", room)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="sh")

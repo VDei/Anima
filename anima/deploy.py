@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape
 
-from .config import Config
+from .config import Config, usual_home_dir
 
 MAC_LABEL = "com.anima.home"
 LINUX_UNIT = "anima.service"
@@ -41,14 +41,15 @@ def _unit_word(text: str) -> str:
 
 
 def _home_of(service: Path) -> str:
-    """The home that a service file is for, or nothing if it names none."""
+    """The home that a service file is for. If it names none, like the one that the guide shows, it is the usual one."""
     if not service.exists():
         return ""
     if service.suffix != ".plist":
         named = re.search(r'\bANIMA_HOME=((?:[^"\\\n]|\\.)*)', service.read_text(encoding="utf-8", errors="replace"))
-        return re.sub(r"\\(.)|%([%h])", lambda m: m[1] or {"%": "%", "h": str(Path.home())}[m[2]], named[1]).strip() if named else ""
+        said = re.sub(r"\\(.)|%([%h])", lambda m: m[1] or {"%": "%", "h": str(Path.home())}[m[2]], named[1]).strip() if named else ""
+        return said or str(usual_home_dir())
     try:
-        return str(plistlib.loads(service.read_bytes()).get("EnvironmentVariables", {}).get("ANIMA_HOME", ""))
+        return str(plistlib.loads(service.read_bytes()).get("EnvironmentVariables", {}).get("ANIMA_HOME") or usual_home_dir())
     except Exception:  # damaged
         return ""
 
