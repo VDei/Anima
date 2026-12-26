@@ -99,7 +99,7 @@ Install the one matching your host:
     ```bash
     anima computer mode off
     ```
-- **Semantic Vector Embeddings (optional):** set `embedding_model` in Settings or `config.json` to `ollama:nomic-embed-text` (local, free) or `gemini:gemini-embedding-2` (cloud) to blend dense semantic recall with FTS5 + trigram matching. Memories from before follow in the background, some at each heartbeat. A cloud model receives all of them.
+- **Semantic Vector Embeddings (optional):** set `embedding_model` in Settings or `config.json` to `ollama:nomic-embed-text` (local, free) or `gemini:gemini-embedding-2` (cloud) to blend dense semantic recall with FTS5 + trigram matching. Memories from before follow in the background, some at each heartbeat. A cloud model receives all of them, and with each waking also your new letters and the alerts that wait, to look for memories about them.
 
 ---
 
@@ -206,7 +206,7 @@ Two easy ways — **no SSH tunnel needed** with the direct-paste flow:
 
 ## 5. Hybrid Dual-Circuit Setup (24/7 VPS + Local Mac over Tailscale)
 
-Run Anima 24/7 on a cloud VPS while automatically using your Mac's local uncensored models whenever your Mac is awake (for everyday background/dream turns and automatic recovery if a cloud model refuses due to policy censorship):
+Run Anima 24/7 on a cloud VPS while automatically using your Mac's local uncensored models whenever your Mac is awake (for everyday background/dream turns and automatic recovery if a cloud model refuses in plain text due to policy censorship):
 
 1. **On your Mac:**
    - Enable **Tailscale** (with *Allow incoming connections* and *Launch at login* checked).
@@ -284,7 +284,7 @@ Let a 24/7 VPS or Android Anima politely request temporary GUI access to your Ma
    anima computer mode ask
    anima computer status
    ```
-   Whenever the being wants to look at your screen or help in an app, she calls `computer_use(action="request_access", reason=...)`. You approve for N minutes via `/allow_computer 30` in Telegram (or the Web UI banner) and can revoke with `/revoke_computer` or by physically moving your mouse (DeskDive auto-pause). The bot carries out one message after the other. **Revoke** on the page and `anima computer revoke` act at once. Give this command to the home that controls the Mac. On the Mac itself it concerns only a home that lives there. To stop the bridge, end `anima computer-bridge` with Ctrl+C. When your Mac is asleep, Anima detects the unreachable port in `1.5s` and reports cleanly that your Mac bridge is offline.
+   Whenever the being wants to look at your screen or help in an app, she calls `computer_use(action="request_access", reason=...)`. You approve for N minutes via `/allow_computer 30` in Telegram (or the Web UI banner) and can revoke with `/revoke_computer`. Moving your mouse only makes DeskDive pause: the permission holds, and she can go on with `session_resume`, although she is told to ask you before. The bot carries out one message after the other. **Revoke** on the page and `anima computer revoke` act at once. Give this command to the home that controls the Mac. On the Mac itself it concerns only a home that lives there. To stop the bridge, end `anima computer-bridge` with Ctrl+C. When your Mac is asleep, Anima detects the unreachable port in `1.5s` and reports cleanly that your Mac bridge is offline.
 
 ---
 

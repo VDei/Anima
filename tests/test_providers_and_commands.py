@@ -33,7 +33,7 @@ from anima.core.being import BeingRoom
 from anima.core.world import World
 from anima.providers import router as router_module
 from anima.providers.base import ProviderError, Reply, ToolCall, http_json
-from anima.providers.chatgpt import PLAN_SCOPE, ApiKey, ChatGPTAuth, complete_chatgpt, needs_responses
+from anima.providers.chatgpt import PLAN_SCOPE, ApiKey, ChatGPTAuth, _read_sse_response, complete_chatgpt, needs_responses
 from anima.providers.router import ModelRouter
 from anima.store import Store, damage_in
 from anima.tools import registry, server
@@ -404,6 +404,14 @@ def test_no_token_is_used_up_if_its_successor_cannot_be_saved(tmp_path, service)
     with patch.object(auth, "_save", side_effect=OSError("No space left on device")), pytest.raises(OSError):
         auth.get_access_token()
     assert not asked
+
+
+def test_the_page_says_how_to_sign_in_from_another_computer(tmp_path, monkeypatch):
+    """Through a tunnel his browser is led to his own computer, where nobody listens, and all that he read was "timed out"."""
+    monkeypatch.setattr("anima.providers.chatgpt.CALLBACK_PORT", 0)
+    auth = ChatGPTAuth(tmp_path)
+    auth.begin_oauth(open_browser=False, timeout=0.0)["thread"].join(10)
+    assert "`anima chatgpt connect --no-browser`" in auth.status()["pending"]["error"]
 
 
 def test_a_token_without_the_plan_is_not_used_and_the_page_shows_why(tmp_path, service):
@@ -790,8 +798,141 @@ def test_a_model_gets_no_parameter_that_it_refuses(tmp_path, service, model, exp
 def test_the_effort_reaches_each_service_in_its_own_words(tmp_path, service, model, expected):
     got = sent(tmp_path, service, model)
     got |= got.pop("generationConfig", {})
-    usual = {"max_tokens", "max_completion_tokens", "temperature", "options"} | ({"maxOutputTokens"} - set(expected))
+    usual = {"max_tokens", "max_completion_tokens", "temperature", "options", "truncate"} | ({"maxOutputTokens"} - set(expected))
     assert {key: value for key, value in got.items() if key not in usual} == expected
+
+
+# ---- a conversation that is too long
+
+def ollama(window, steps, asked):
+    """It leaves out the oldest messages of a conversation that is too long, and says so only to those who have asked for it.
+    `asked` gets whether his letter was still there, `window` can be another one for each reply."""
+    def serve(path, body):
+        if not body:
+            return 200, {"models": []}
+        said = json.loads(body)
+        turns, room = said["messages"][1:], window(len(asked)) if callable(window) else window
+        read = sum(turn["role"] == "tool" for turn in turns)
+        if len(json.dumps(turns)) > room and said.get("truncate") is False:
+            return 400, {"error": "the input length exceeds the context length"}
+        while len(json.dumps(turns)) > room and len(turns) > 1:
+            turns.pop(0)
+        if "Connection check" not in turns[-1]["content"]:
+            asked.append(any("Where does Olena meet the ferryman?" in turn["content"] for turn in turns))
+        return 200, {"message": {"tool_calls": [{"function": {"name": steps[read].name, "arguments": steps[read].arguments}}]}}
+    return serve
+
+
+def in_ten_minutes(home):
+    home._resting.clear()
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET next_wake_at='2001-01-01T00:00:00+00:00' WHERE status='sleeping'")
+    home.step_once()
+
+
+def test_a_long_waking_on_ollama_does_not_lose_his_letter(home, service):
+    """After some chapters it was no longer in the prompt, and the waking ended without an answer."""
+    for n in range(10):
+        execute_tool(ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config), "write_note", {"title": f"Chapter {n}", "content": "word " * 1400})
+    asked, reading = [], [ToolCall("1", "read_note", {"title": f"Chapter {n}"}) for n in range(10)]
+    connect(home, service(ollama(40_000, [*reading, *STEPS[1:]], asked)), "ollama:qwen3")
+    home.handle_creator_input("Where does Olena meet the ferryman?", wake_async=False)
+    assert letters(home) == ["At nine."] and asked == [True] * 12
+
+
+def test_a_model_on_ollama_whose_window_is_too_small_still_answers(home, service):
+    """Nothing can be made shorter there, so the server may leave out what it likes, as it always did."""
+    asked = []
+    connect(home, service(ollama(100, STEPS, asked)), "ollama:tiny")
+    home.handle_creator_input("Where does Olena meet the ferryman?", wake_async=False)
+    assert letters(home) == ["At nine."] and asked == [True, False, False]
+
+
+def test_a_waking_on_ollama_that_cannot_be_made_shorter_breaks_off(home, service):
+    """What she writes is not cut short. As with every other service the next waking is told of it, and does not go on without his letter."""
+    asked, writing = [], [ToolCall(str(n), "write_note", {"title": f"Chapter {n}", "content": "word " * 1000}) for n in range(12)]
+    connect(home, service(ollama(40_000, [*writing, *STEPS[1:]], asked)), "ollama:qwen3")
+    home.handle_creator_input("Where does Olena meet the ferryman?", wake_async=False)
+    for _ in range(3):
+        in_ten_minutes(home)
+    first = home.store.query_one("SELECT status, steps FROM episodes ORDER BY id")
+    assert first["status"] == "failed" and asked[:first["steps"]] == [True] * first["steps"] and first["steps"] > 5
+    assert f"it broke off after step {first['steps']}" in home.store.query_one("SELECT messages FROM episodes ORDER BY id LIMIT 1 OFFSET 1")["messages"]
+
+
+def test_a_window_that_has_become_too_small_does_not_hold_her_for_ever(home, service):
+    """He gave the server less room while she was awake. The check whether the model is there was refused, too, as if it were away."""
+    asked = []
+    connect(home, service(ollama(lambda n: 10 if n else 10 ** 9, STEPS, asked)), "ollama:qwen3")
+    home.handle_creator_input("Where does Olena meet the ferryman?", wake_async=False)
+    for _ in range(4):
+        in_ten_minutes(home)
+    home.handle_creator_input("Are you there?", wake_async=False)
+    assert letters(home) and not home.store.query("SELECT 1 FROM episodes WHERE status = 'running'")
+
+
+def test_a_background_task_goes_on_when_it_has_become_too_long(home):
+    """All that it had found was lost with the first refusal."""
+    asked = []
+
+    def model(candidates, *, messages, **kwargs):
+        if sum(len(str(turn.get("content") or turn.get("text"))) for turn in messages) > 20_000:
+            raise ProviderError("HTTP 400: prompt is too long", status=400)
+        asked.append(messages)
+        read = sum(turn["role"] == "tool" for turn in messages)
+        return (Reply(tool_calls=[ToolCall(str(read), "read_note", {"title": "Chapter"})]) if read < 6 else Reply(text="The ferryman waits in chapter two.")), "a:main"
+
+    execute_tool(ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config), "write_note", {"title": "Chapter", "content": "word " * 1200})
+    home.router.complete_with_failover = model
+    done = home.subagents.start(being_id="primary", goal="Find the ferryman", run_async=False)
+    assert done["status"] == "done" and "chapter two" in done["result_summary"] and "Find the ferryman" in asked[-1][0]["text"]
+    assert {turn["model"] for turn in asked[-1] if turn["role"] == "assistant"} == {"a:main"}  # so that another one can number its calls anew
+
+
+# ---- what a service says when it cannot answer
+
+@pytest.mark.parametrize("event, status", [
+    ({"type": "response.failed", "response": {"error": {"code": "server_error", "message": "The model failed to generate a response."}}}, 503),
+    ({"type": "response.failed", "response": {"error": {"code": "rate_limit_exceeded", "message": "Rate limit reached"}}}, 429),
+    ({"type": "error", "code": "server_is_overloaded", "message": "Please try again", "param": None, "sequence_number": 3}, 503),
+    ({"type": "error", "code": "invalid_prompt", "message": "Invalid prompt", "param": None, "sequence_number": 3}, 400),
+    ({"type": "error", "error": {"code": "invalid_prompt", "message": "Invalid prompt"}}, 400), ({"type": "response.failed", "response": {"status": "failed", "error": None}}, 503),
+    ({"type": "response.completed", "response": {"status": "failed", "error": None}}, 503),
+])
+def test_a_failure_in_the_middle_of_a_stream_is_told_from_an_objection(event, status):
+    """`generate` holds the word `rate`, so the model rested for half an hour. And an overloaded service cost the letter its photo."""
+    with pytest.raises(ProviderError) as caught:
+        _read_sse_response([f"data: {json.dumps(event)}\n".encode(), b"\n"])
+    assert caught.value.status == status
+
+
+def test_a_refusal_in_a_field_of_its_own_goes_to_the_next_model(home, service):
+    def serve(path, body):
+        said = {"content": None, "refusal": "I'm sorry, I can't assist with that."} if json.loads(body)["model"] == "cloud" else {"content": "Here is the scene."}
+        return 200, {"choices": [{"message": said, "finish_reason": "stop"}]}
+
+    connect(home, service(serve), "openai:cloud")
+    reply, used = home.router.complete_with_failover(["openai:cloud", "openrouter:local"], system="", messages=[{"role": "user", "text": "Write the scene"}])
+    assert (reply.text, used) == ("Here is the scene.", "openrouter:local")
+
+
+@pytest.mark.parametrize("loaded, answers", [("qwen", "qwen"), ("", "gemma")])
+def test_lmstudio_auto_takes_the_model_that_is_loaded(tmp_path, service, loaded, answers):
+    """The usual list holds all models on the disk, and one that makes vectors stood first. If none is loaded, LM Studio loads the one that is asked."""
+    names = {"nomic": "embeddings", "gemma": "llm", "qwen": "vlm"}
+
+    def serve(path, body):
+        if path == "/v1/models":
+            return 200, {"data": [{"id": name} for name in names]}
+        if path == "/api/v0/models":
+            return 200, {"data": [{"id": name, "type": kind, "state": "loaded" if name == loaded else "not-loaded"} for name, kind in names.items()]}
+        return 200, {"choices": [{"message": {"content": json.loads(body)["model"]}, "finish_reason": "stop"}]}
+
+    nobody = {"base_url": "http://127.0.0.1:1", "fallback_urls": []}
+    router = ModelRouter(Config(home=tmp_path, providers={**{name: nobody for name in ("splash", "unsloth", "ollama", "llamacpp")}, "lmstudio": {"base_url": service(serve) + "/v1"}}))
+    assert router.complete("lmstudio:auto", system="", messages=[{"role": "user", "text": "Who are you?"}]).text == answers
+    assert {row["model"]: row["loaded"] for row in router.discover_local_models()} == (
+        {"auto (qwen)": True, "gemma": False, "qwen": True} if loaded else {"auto (active loaded)": None, "gemma": False, "qwen": False})
 
 
 # ---- models that rest
@@ -841,6 +982,15 @@ def test_a_model_that_rests_is_asked_before_a_letter_loses_its_picture(tmp_path,
     clock.now += 60
     assert ask([{"role": "user", "text": "Hello"}]) == "b:backup" and asked.count("a:main") == 1  # as long as nothing is lost by it
     assert ask(PICTURE) == "a:main"
+
+
+def test_a_model_rests_only_as_long_as_its_service_has_asked_for(tmp_path, clock, monkeypatch):
+    """`retry-after: 20`, and the backup answered every letter for half an hour."""
+    monkeypatch.setattr(LIMIT, "retry_after", 20.0)
+    asked, ask = two_models(tmp_path, lambda: clock.now < 1020)
+    assert ask([{"role": "user", "text": "Hello"}]) == "b:backup"
+    clock.now += 21
+    assert ask([{"role": "user", "text": "Hello"}]) == "a:main"
 
 
 def test_a_model_that_is_really_over_its_limit_is_asked_once_a_minute_at_most(tmp_path, clock):

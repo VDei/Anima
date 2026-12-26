@@ -154,10 +154,22 @@ def complete_openai_compat(
         text=visible.strip(),
         thinking=thinking,
         tool_calls=tool_calls,
-        stop_reason=str(choice.get("finish_reason") or "stop"),
+        stop_reason="refusal" if msg.get("refusal") and not visible.strip() and not tool_calls else str(choice.get("finish_reason") or "stop"),
         usage=usage,
         raw_assistant=msg,
     )
+
+
+def with_load_state(models: list[dict[str, Any]], base_url: str, *, api_key: str = "", timeout: float = 2.5) -> list[dict[str, Any]]:
+    """The usual list of LM Studio holds all models on the disk. Only its own one says which of them is loaded, and which cannot talk."""
+    try:
+        data = http_json(base_url.rstrip("/").removesuffix("/v1") + "/api/v0/models", method="GET", timeout=timeout, bypass_proxy=True,
+                         headers={"Authorization": f"Bearer {api_key}"} if api_key else {})
+        known = {row["id"]: row for row in data["data"]}
+        return [dict(one, loaded=known[one["id"]]["state"] == "loaded") if one["id"] in known else one
+                for one in models if known.get(one["id"], {}).get("type") != "embeddings"]
+    except (ProviderError, KeyError, TypeError):  # another version
+        return models
 
 
 def list_openai_compat_models(

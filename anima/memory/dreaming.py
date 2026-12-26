@@ -221,6 +221,7 @@ def consolidate_sleep(
             messages=[{"role": "user", "text": user_msg}],
             tools=[],
             temperature=0.5,
+            may_cut=True,
         )
     except ProviderError as exc:
         # One of the models objects to these wakings, and no other takes them. While they are only away, the wakings wait.

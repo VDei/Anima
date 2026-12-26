@@ -24,8 +24,9 @@ _NOTHING = {"", "-", "none", "null", "n/a", "nothing", "nothing new", "unchanged
 def texts_in(value: Any) -> list[str]:
     """A list of texts. Small models also write one text without a list, an object around each of them, or a word for nothing."""
     items = value if isinstance(value, list) else [value] if isinstance(value, (str, dict)) else []
-    plain = [max((v for v in item.values() if isinstance(v, str)), key=len, default="") if isinstance(item, dict) else str(item or "") for item in items]
-    return [text.strip() for text in plain if text.strip(" .\n").casefold() not in _NOTHING]
+    parts = [[v for v in item.values() if isinstance(v, str)] if isinstance(item, dict) else [str(item or "")] for item in items]
+    said = [" - ".join(dict.fromkeys(text.strip() for text in texts if text.strip(" .\n").casefold() not in _NOTHING)) for texts in parts]
+    return [text for text in said if text]
 
 
 def confidence_in(value: Any, usual: float) -> float:
@@ -290,14 +291,14 @@ class HabitTracker:
         return end if end > now_local else end + timedelta(days=1)
 
     def format_wake_hint(self, being_id: str) -> str:
-        snap = self.get_snapshot(being_id)
-        tel = snap.get("telemetry") or {}
-        prof = snap.get("profile") or {}
-        if not self.config.life_partner_mode:
-            return ""
         start, end = self._quiet_hours()
         quiet = f"{start:02d}:00–{end:02d}:00" if start != end else "off"
         lines = [f"- Configured quiet hours: {quiet}."]
+        if not self.config.life_partner_mode:  # he has entered these himself, everything else is what the home has observed
+            return lines[0]
+        snap = self.get_snapshot(being_id)
+        tel = snap.get("telemetry") or {}
+        prof = snap.get("profile") or {}
         if int(tel.get("sample_count") or 0) >= 3:
             bits = [
                 f"preferred channel: {tel.get('preferred_channel', 'telegram')}",

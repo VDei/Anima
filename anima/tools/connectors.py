@@ -79,7 +79,10 @@ _ACCOUNT_KW_RE = re.compile(
 )
 _ACCOUNT_URGENT_RE = re.compile(
     r"\b("
-    r"security\s+alert|unauthorized|compromised|suspended|locked|new\s+sign-?in|unusual\s+login|password\s+changed|"
+    r"security\s+alert|unauthorized|compromised|suspended|locked|(?:new|unusual|suspicious)\s+(?:sign|log)-?in|password\s+changed|"
+    r"(?:signed\s+in|logged\s+in|sign-?in|log-?in)\b[^.!?\n]{0,40}\b(?:from|on|via|with)\s+(?:an?\s+)?(?:new|unknown|unrecogni[sz]ed|unfamiliar)\s+"
+    r"(?:device|location|browser|computer|ip)|was\s+used\s+to\s+(?:sign|log)\s+in|"
+    r"new\s+(?:device|browser)\s+(?:has\s+|just\s+|was\s+)?(?:signed|logged|sign-?in|log-?in)|"
     r"підозріл\w+\s+(?:вхід|активн)|сповіщення\s+(?:системи\s+)?безпеки|новий\s+вхід|вхід\s+з\s+нового|неавторизован|заблоковано|"
     r"змінено\s+пароль|пароль\b[^.!?\n]{0,60}\bзмінено|злам"
     r")",

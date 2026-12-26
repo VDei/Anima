@@ -4472,7 +4472,7 @@ def test_attachment_omissions_are_visible_before_acting(home):
     assert len(result["warnings"]) == 2
     assert home.wake_being("primary", "pending")["ok"]
     assert "Incomplete email" in prompt(home)
-    assert all(w in prompt(home) for w in result["warnings"])
+    assert all(f"{w.removesuffix('.')}: " in prompt(home) for w in result["warnings"])  # there with the names of the files
     assert len(json.loads(home.store.query_one("SELECT attachments FROM messages WHERE channel='email'")["attachments"])) == 8
 
 

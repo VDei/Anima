@@ -16,9 +16,9 @@ from .base import ProviderError, Reply, parse_model_spec
 from .chatgpt import ApiKey, ChatGPTAuth, complete_chatgpt, needs_responses
 from .gemini import complete_gemini
 from .ollama import complete_ollama, list_ollama_models
-from .openai_compat import complete_openai_compat, list_openai_compat_models
+from .openai_compat import complete_openai_compat, list_openai_compat_models, with_load_state
 
-_REFUSAL_FINISH_REASONS = {"content_filter", "refusal", "safety", "prohibited_content", "recitation", "blocklist", "spii"}
+_REFUSAL_FINISH_REASONS = {"content_filter", "refusal", "safety", "prohibited_content", "recitation", "blocklist", "spii", "escalation", "pup_limited_disabled"}
 _REFUSAL_PHRASES = (
     "i cannot assist with",
     "i can't assist with",
@@ -145,9 +145,9 @@ class ModelRouter:
             self._in_vain[model_spec] = time.monotonic() + seconds
 
     def _mark_cooldown(self, model_spec: str, exc: ProviderError) -> None:
-        # 429 / quota -> 30 min cooldown; no loaded local model -> 60s; offline -> 3 min cooldown
+        # 429 / quota -> until the time that the service has named, or 30 min; no loaded local model -> 60s; offline -> 3 min cooldown
         if exc.status == 429:
-            seconds = 1800.0
+            seconds = min(1800.0, exc.retry_after or 1800.0)
         elif "no loaded model" in str(exc).lower():
             seconds = 60.0
         else:
@@ -167,17 +167,20 @@ class ModelRouter:
         temperature: float = 0.75,
         max_tokens: int | None = None,
         timeout: float | None = None,
+        may_cut: bool = False,
     ) -> tuple[Reply, str]:
         """Try ordered model candidates with automatic failover on offline/quota errors.
 
         Returns (reply, model_spec_actually_used). Those that cannot call tools are asked without them if no other one has answered.
+        `may_cut` lets Ollama leave out what is too long, for callers that could not make it shorter themselves.
         """
+        cut = {"may_cut": True} if may_cut else {}
         ordered = [m.strip() for m in dict.fromkeys(candidates) if m and m.strip()]
         if not ordered:
             raise ProviderError("No model configured")
         if len(ordered) == 1:
             spec = ordered[0]
-            request = {"system": system, "messages": messages, "tools": tools, "temperature": temperature, "max_tokens": max_tokens}
+            request = {"system": system, "messages": messages, "tools": tools, "temperature": temperature, "max_tokens": max_tokens, **cut}
             try:
                 try:
                     reply = self.complete(spec, **request, **({"timeout": timeout, "retries": 0} if timeout else {}))
@@ -194,7 +197,7 @@ class ModelRouter:
             except ProviderError as exc:
                 if tools and exc.wants_no_tools:  # it can at least write
                     reply, used_spec = self.complete_with_failover(
-                        ordered, system=system, messages=messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout)
+                        ordered, system=system, messages=messages, temperature=temperature, max_tokens=max_tokens, timeout=timeout, **cut)
                     reply.without_tools = True
                     return reply, used_spec
                 exc.failures = [(spec, exc)]
@@ -220,6 +223,7 @@ class ModelRouter:
                     temperature=temperature,
                     max_tokens=max_tokens,
                     retries=1 if spec == regular[-1] else 0,
+                    **cut,
                 ), spec)
                 reply.without_tools = with_tools and not tools
                 used_spec = self._last_resolved_spec or spec
@@ -341,8 +345,9 @@ class ModelRouter:
         """Resolve `<local_provider>:auto` to the currently loaded model on that server.
 
         Never forces an unloaded model into VRAM: if the server reports explicit `loaded`
-        flags (Unsloth Studio / LM Studio) and all models are unloaded, raises a retryable
-        ProviderError so failover cleanly switches to cloud.
+        flags (Unsloth Studio) and all models are unloaded, raises a retryable
+        ProviderError so failover cleanly switches to cloud. LM Studio is asked all the same:
+        it unloads a model after an hour of silence and loads one again when it is needed.
         """
         if not base_url:
             raise ProviderError(
@@ -354,6 +359,7 @@ class ModelRouter:
             rows = list_ollama_models(base_url, timeout=timeout)
         else:
             rows = list_openai_compat_models(base_url, api_key=api_key, timeout=timeout, local=local)
+            rows = with_load_state(rows, base_url, api_key=api_key, timeout=timeout) if provider == "lmstudio" else rows
         if not rows:
             raise ProviderError(
                 f"Local server '{provider}' at {base_url} reported no loaded model.",
@@ -364,7 +370,7 @@ class ModelRouter:
             if row.get("loaded") is True:
                 return str(row["id"])
         # If the server tracks loaded status explicitly and EVERY model is unloaded, do not force-load one
-        if any(row.get("loaded") is False for row in rows):
+        if provider != "lmstudio" and any(row.get("loaded") is False for row in rows):
             raise ProviderError(
                 f"Local server '{provider}' at {base_url} currently has no loaded model.",
                 retryable=True, unreachable=True,
@@ -382,6 +388,7 @@ class ModelRouter:
         max_tokens: int | None = None,
         retries: int = 2,
         timeout: float | None = None,
+        may_cut: bool = False,
     ) -> Reply:
         spec = parse_model_spec(model_spec)
         settings, api_key = self._snapshot(spec.provider)
@@ -447,6 +454,7 @@ class ModelRouter:
                         temperature=temperature,
                         reasoning_effort=spec.effort,
                         timeout=timeout,
+                        may_cut=may_cut,
                     )
                 if kind == "anthropic":
                     return complete_anthropic(
@@ -518,6 +526,7 @@ class ModelRouter:
                         rows = list_ollama_models(url, timeout=probe_timeout)
                     else:
                         rows = list_openai_compat_models(url, api_key=api_key, timeout=probe_timeout, local=True)
+                        rows = with_load_state(rows, url, api_key=api_key, timeout=probe_timeout) if name == "lmstudio" else rows
                     with self.config.locked():
                         if self._snapshot(name) != (settings, api_key):
                             break

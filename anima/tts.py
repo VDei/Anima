@@ -142,6 +142,11 @@ def strip_markdown_for_speech(text: str) -> str:
     return s.strip()
 
 
+def leaves_something_out(text: str) -> bool:
+    """Whether a voice note of this text would lack an address or a piece of code, which nobody wants to hear, but everybody needs."""
+    return "```" in text or bool(re.search(r"https?://", text))
+
+
 def detect_language_code(text: str, default: str = "uk-UA") -> str:
     """Detect Google Chirp 3 HD language code accurately from script, diacritics, and stopwords."""
     if not text:

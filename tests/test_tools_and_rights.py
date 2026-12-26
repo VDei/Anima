@@ -1128,7 +1128,7 @@ def size_of(picture):
 @pytest.mark.parametrize("points, pixels", [((2560, 1440), (2560, 1440)), ((6144, 2560), (6144, 2560)), ((1512, 982), (3024, 1964)),
                                             ((1280, 800), (1280, 800)), ((1024, 768), (1024, 768)), ((800, 1280), (800, 1280))])
 def test_a_click_lands_where_she_has_seen_it(home, monkeypatch, points, pixels, sips):
-    """She sees a picture of at most 1440 pixels. The mouse counts in points of the screen."""
+    """She sees a small picture. The mouse counts in points of the screen."""
     if sips == "real" and not shutil.which("sips"):
         pytest.skip("sips is a part of macOS")
     clicked, really_run = [], subprocess.run
@@ -1151,9 +1151,35 @@ def test_a_click_lands_where_she_has_seen_it(home, monkeypatch, points, pixels, 
     monkeypatch.setattr(computer.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(computer, "find_deskdive_binary", lambda: None)
     width, height = size_of(base64.b64decode(home.computer.execute_local_action("screenshot", {})["image"]["data_b64"]))
-    assert max(width, height) == (max(pixels) if sips == "broken" else min(1440, max(pixels)))
+    if sips != "broken":  # Claude up to 4.6 makes a larger one smaller, and then counts in its own pixels
+        assert -(-width // 28) * -(-height // 28) <= 1568 and min(1280, max(pixels)) <= max(width, height) <= min(1568, max(pixels))
     assert home.computer.execute_local_action("click", {"x": width / 2, "y": height / 4})["ok"]
     assert all(abs(x - points[0] / 2) < 2 and abs(y - points[1] / 4) < 2 for x, y in clicked)
+
+
+@pytest.mark.parametrize("pixels, small", [((1920, 1080), True), ((3840, 2160), True), ((1280, 720), True), ((1920, 1080), False)])
+def test_a_click_on_linux_lands_where_she_has_seen_it(home, monkeypatch, pixels, small):
+    """Claude got the whole screen, looked at a smaller picture of it, and the click went a quarter of the way beside the target."""
+    moved = []
+
+    def run(command, **kwargs):
+        if command[0].endswith("scrot"):
+            path = Path(command[-1])
+            path.write_bytes(png(*pixels))
+            if "-t" in command and small:
+                path.with_name(f"{path.stem}-thumb.png").write_bytes(png(*(side * int(command[command.index("-t") + 1]) // 100 for side in pixels)))
+        elif command[1] == "mousemove":
+            moved.append([int(at) for at in command[2:]])
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(computer.subprocess, "run", run)
+    monkeypatch.setattr(computer.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(computer.shutil, "which", lambda name: f"/usr/bin/{name}" if name in ("scrot", "xdotool") else None)
+    monkeypatch.setattr(computer, "find_deskdive_binary", lambda: None)
+    width, height = size_of(base64.b64decode(home.computer.execute_local_action("screenshot", {})["image"]["data_b64"]))
+    assert not small or -(-width // 28) * -(-height // 28) <= 1568
+    assert home.computer.execute_local_action("click", {"x": width * 0.9, "y": height * 0.9})["ok"]
+    assert all(abs(at - side * 0.9) < 4 for at, side in zip(moved[0], pixels))
 
 
 @pytest.fixture
@@ -1419,10 +1445,10 @@ def telegram(home):
         said.append(payload["text"])
         return {"ok": True, "result": {"message_id": next(numbers)}}
 
-    def tell(command="", number=None):
+    def tell(command="", number=None, **more):
         del said[:]
         if command:
-            message = {"message_id": number or next(numbers), "chat": {"id": 7, "type": "private"}, "text": command}
+            message = {"message_id": number or next(numbers), "chat": {"id": 7, "type": "private"}, "text": command, **more}
             updates.append({"update_id": len(updates) + 1, "message": message})
             bridge.poll_once()
         else:
@@ -1673,6 +1699,37 @@ def hours_ago(hours):
 
 def nora_of(home, name="Nora"):
     return create_being_record(home.store, name=name, kind="companion", parent_id="primary", model="openai:nora")["id"]
+
+
+@pytest.mark.parametrize("asking", [(), ("Mica",), ("Mica", "Nora")])
+@pytest.mark.parametrize("way", ["name", "reply"])
+def test_a_command_for_the_computer_that_names_a_resident_concerns_her_alone(home, telegram, asking, way):
+    """`@Nora /allow_computer 30` gave the computer to Mica, who had asked in the morning, or to all of them."""
+    nora, ada = nora_of(home), nora_of(home, "Ada")
+    tools_of(home, nora)("message_creator", text="May I use your computer to print the ticket?")
+    telegram()
+    her_letter = telegram.sent_now() - 1
+    for name in asking:
+        tools_of(home, home.get_being(name)["id"])("computer_use", action="request_access", reason=f"{name} wants to look")
+        telegram()
+    to_nora = (lambda command: telegram(f"@Nora {command}")) if way == "name" else (
+        lambda command: telegram(command, reply_to_message={"message_id": her_letter, "text": "May I use your computer to print the ticket?"}))
+    assert "Computer Use granted for 30 minutes to Nora" in to_nora("/allow_computer 30")
+    assert home.computer.status()["granted_to"] == [nora] and not home.computer._may_act(ada)
+    assert home.computer.asks("primary") == ("Mica" in asking) and not home.computer.asks(nora)
+    assert to_nora("/deny_computer").startswith("Nora is not asking for Computer Use.") and home.computer.asks("primary") == ("Mica" in asking)
+
+
+def test_a_command_for_the_computer_on_the_page_means_the_resident_whose_letters_he_reads(home):
+    nora = nora_of(home)
+    say = lambda command: home.handle_creator_input(command, being_id=nora)["reply"]  # noqa: E731
+    for being in ("primary", nora):
+        tools_of(home, being)("computer_use", action="request_access", reason="To look at the ticket")
+    assert "denied to Nora" in say("/deny_computer") and "granted for 30 minutes to Mica" in say("/allow_computer")  # who is the only one left
+    for being in (nora, "primary"):  # and in the letters of the first resident he means the request that the page shows, which is the oldest
+        tools_of(home, being)("computer_use", action="request_access", reason="To look at the bill")
+    home.computer.revoke_access(keep_requests=True)
+    assert "granted for 5 minutes to Nora" in home.handle_creator_input("/allow_computer 5", being_id="primary")["reply"]
 
 
 @pytest.mark.parametrize("command", ["/allow_computer 30", "/deny_computer"])

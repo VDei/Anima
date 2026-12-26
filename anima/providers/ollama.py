@@ -20,6 +20,7 @@ def complete_ollama(
     temperature: float = 0.75,
     reasoning_effort: str = "",
     timeout: float = 600.0,
+    may_cut: bool = False,
 ) -> Reply:
     url = base_url.rstrip("/") + "/api/chat"
     conv: list[dict[str, Any]] = []
@@ -55,6 +56,8 @@ def complete_ollama(
             "temperature": temperature,
         },
     }
+    if not may_cut:  # a conversation that is too long loses its oldest messages without a word, first of all the letter. Refused, it is cut short at home
+        payload["truncate"] = False
     if reasoning_effort and "gpt-oss" in model.lower():  # the only one with levels, and it always thinks
         payload["think"] = {"none": "low", "minimal": "low", "xhigh": "high"}.get(reasoning_effort, reasoning_effort)
     elif reasoning_effort == "none":

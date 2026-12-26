@@ -61,6 +61,7 @@ def _would_do_nothing(data: dict[str, Any], config: Config) -> str:
 def _make_handler(world: World, telegram: TelegramBridge | None):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 60  # a phone that has gone out of reach never closes its connections, and each of them takes one of the files that the home may open
 
         def log_message(self, format: str, *args: Any) -> None:
             return
@@ -1091,6 +1092,8 @@ def run_ui(world: World, *, host: str | None = None, port: int | None = None, op
     addr, actual_port = server.server_address
     url = f"http://{addr}:{actual_port}"
     print(f"Anima home is alive at {url}")
+    if not ipaddress.ip_address(addr).is_loopback:
+        print("Everybody who reaches this address can read and decide everything: the page has no password.")
     print(f"Home directory: {world.config.home}")
     print("Press Ctrl+C to put everyone safely to sleep and stop.")
     if open_browser:

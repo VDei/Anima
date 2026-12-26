@@ -394,6 +394,7 @@ class World:
         delivery_current: Callable[[], bool] | None = None,
         pending_downloads: dict[Path, bytes] | None = None,
         reply_later: Callable[[str], None] | None = None,
+        addressed: bool = False,
     ) -> dict[str, Any]:
         # Eligibility belongs to the time of receipt, before a queued or
         # paused letter can reach the next heartbeat.
@@ -596,7 +597,9 @@ class World:
                     check_command()
                     state = self.computer.status()
                     asked = state["pending"]
-                    if claim_telegram_command and cmd != "/revoke_computer":
+                    # He has named her, or writes this in the letters of a companion who is asking. So he does not mean the one who has asked first.
+                    named = bid if addressed or bid != "primary" and not claim_telegram_command and self.computer.asks(bid) else ""
+                    if claim_telegram_command and cmd != "/revoke_computer" and not named:
                         # There he answers the request that was announced last. It may have been decided on the page since.
                         announced = str(self.store.kv_get("telegram_last_cu_req") or "").partition("|")[0]
                         if asked and not announced.endswith(asked["requested_at"]):
@@ -607,12 +610,13 @@ class World:
                                     "reply": "Nobody is waiting for Computer Use any more. Send the command again to give it to all residents."}
                     try:
                         if allow:
-                            grant = self.computer.grant_access(arg or 30, granted_by=channel, shown=asked)
+                            grant = self.computer.grant_access(arg or 30, granted_by=channel, shown=asked, to=named)
                             reply = (f"Computer Use granted for {grant['minutes']} minutes to {self.names_of([grant['granted_to']])} "
                                      f"(until {grant['until'][:16]} UTC).")
                         elif cmd == "/deny_computer":
-                            denied = self.computer.deny_access(shown=asked)
-                            reply = (f"Computer Use denied to {self.names_of([denied['being_id']])}." if denied else "Nobody is asking for Computer Use.")
+                            denied = self.computer.deny_access(shown=asked, to=named)
+                            reply = (f"Computer Use denied to {self.names_of([denied['being_id']])}." if denied else
+                                     f"{self.names_of([named])} is not asking for Computer Use." if named else "Nobody is asking for Computer Use.")
                         else:
                             reply = self.revoke_computer()
                     except ValueError as exc:
@@ -665,7 +669,8 @@ class World:
                 res = self.proactive.trigger_briefing(bid, wake_now=True, manual=True, check_command=check_command)
                 if wake_async and not self.is_paused():
                     self.wake_being_async(bid, "pending", signal_id=res["signal"]["id"])
-                return {"ok": True, "command": "/briefing", "reply": f"Morning briefing triggered for {being['name']} ({res['day']})."}
+                return {"ok": True, "command": "/briefing", "reply": f"Morning briefing triggered for {being['name']} ({res['day']})."
+                        + " The home is paused, so it comes after /resume." * self.is_paused()}
 
             if cmd == "/monitors":
                 mons = self.monitors.list_monitors(bid)
@@ -1587,6 +1592,7 @@ class World:
 
         Without `wait`, wakings run in a thread of their own, those by the timer one after the other. A resident can work
         for half an hour, and the calendars, the mail and the reminders of everybody else must not stand still meanwhile.
+        Whoever has chosen her hour herself is woken beside the others: she may have promised something for it.
         """
         try:
             self.config.refresh()
@@ -1599,7 +1605,8 @@ class World:
                     # A letter or an urgent reminder must not wait until somebody else has finished her waking. But the daily
                     # briefing comes to all at the same minute, and a local model answers them one after the other anyway.
                     for being_id in due:
-                        if self.store.query_one(
+                        her = self.store.query_one("SELECT state FROM beings WHERE id = ? AND status = 'sleeping'", (being_id,))
+                        if her and "" < json.loads(her["state"]).get("alarm", "") <= utc_now() or self.store.query_one(
                             "SELECT 1 FROM beings WHERE id = ? AND status = 'sleeping' AND wake_requested_at IS NOT NULL", (being_id,),
                         ) and (self._pending_trigger(being_id) not in ("briefing", "life_checkin") or self.store.query_one(
                             "SELECT 1 FROM life_signals WHERE being_id = ? AND severity = 'urgent' AND consumed_at IS NULL "

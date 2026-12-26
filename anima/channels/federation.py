@@ -239,14 +239,14 @@ def create_federation_server(
                 return
             if not self._let_in(b""):
                 return
-            thread = urllib.parse.parse_qs(self.path.partition("?")[2]).get("thread", [""])[0]
+            thread, asker = (urllib.parse.parse_qs(self.path.partition("?")[2]).get(key, [""])[0] for key in ("thread", "home"))
             self._send_json({
                 "ok": True,
                 "instance": world.federation.instance_name(),
                 "instance_id": world.federation.instance_id(),
                 "beings": [b["name"] for b in world.list_beings()],
                 "paused": world.is_paused(),
-                **({"knows_thread": bool(world.federation._addresses(thread))} if thread else {}),
+                **({"knows_thread": world.federation._shares(thread, asker)} if thread else {}),
             })
 
         def do_POST(self) -> None:
@@ -608,6 +608,12 @@ class FederationHub:
         end = "," + json.dumps(tid) + "]"
         return self.store.query("SELECT key, value FROM kv WHERE key GLOB 'fed_reply:*' AND substr(key, -length(?))=?", (end, end))
 
+    def _shares(self, tid: str, home: str) -> bool:
+        """Whether we keep this thread with the home of this ID. A copy of its folder has the same letters, but they came from somebody else."""
+        ids = {self._route(peer): self._binding(peer)[2] for peer in self.list_peers()}
+        owners = [json.loads(row["key"].split(":", 1)[1])[0] for row in self._addresses(tid)]
+        return any(not home or one[:1] != "\x1f" or one == _home_key("", home) for one in (ids.get(owner) or owner for owner in owners))
+
     def _share_thread(self, tid: str, peer: dict[str, Any]) -> None:
         """Let a home go on with a thread that it knows. It has begun it with an earlier build, for example, which sent a name instead of an ID."""
         for row in self._addresses(tid):
@@ -884,7 +890,7 @@ class FederationHub:
         if not tok:
             return {"ok": False, "error": "Federation token is not configured."}
         route = self._route(peer)
-        question = "?" + urllib.parse.urlencode({"thread": tid}) if _MADE_UP_THREAD_RE.search(tid) else ""
+        question = "?" + urllib.parse.urlencode({"thread": tid, "home": self.instance_id()}) if _MADE_UP_THREAD_RE.search(tid) else ""
         try:
             data = self._signed_request(f"{peer['url']}/api/federation/ping{question}", tok, payload=None, method="GET", timeout=timeout)
             if (not isinstance(data, dict) or data.get("ok") is not True

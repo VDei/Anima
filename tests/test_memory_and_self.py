@@ -858,15 +858,20 @@ def test_only_a_dream_that_speaks_of_it_settles_an_open_question(home, caveat, l
         ("Vlad", "He likes to write at night.", left, 0.8)]
 
 
-@pytest.mark.parametrize("said", ["I like to answer slowly.", ["I like to answer slowly.", "", None], [{"kind": "habit", "insight": "I like to answer slowly.", "importance": 4}, {"importance": 4}]])
-def test_a_dream_is_read_however_it_writes_its_lists(home, said):  # noqa: F811
+@pytest.mark.parametrize("said, remembered", [
+    ("I like to answer slowly.", "I like to answer slowly."), (["I like to answer slowly.", "", None], "I like to answer slowly."),
+    ([{"kind": "habit", "insight": "I like to answer slowly.", "importance": 4}, {"importance": 4}], "habit - I like to answer slowly."),
+    ([{"insight": "I like to answer slowly.", "evidence": "On Monday my two words came before I had thought, and he was sad.", "caveat": "none"}],
+     "I like to answer slowly. - On Monday my two words came before I had thought, and he was sad."),
+])
+def test_a_dream_is_read_however_it_writes_its_lists(home, said, remembered):  # noqa: F811
     """`{'insight': '...'}` became a memory for ever, and one text without a list left none, while its wakings counted as dreamt."""
     home.config.life_partner_mode = True
     home.config.save()
     wakings(home)
     dream(home, json.dumps({"insights": said, "focus_threads": said, "creator_profile": {"routines": said}}))
-    assert [m["content"] for m in home.memory.recent_memories("primary")] == ["I like to answer slowly."]
-    assert home.get_being()["state"]["focus_threads"] == home.habits.get_snapshot("primary")["profile"]["routines"] == ["I like to answer slowly."]
+    assert [m["content"] for m in home.memory.recent_memories("primary")] == [remembered]
+    assert home.get_being()["state"]["focus_threads"] == home.habits.get_snapshot("primary")["profile"]["routines"] == [remembered]
 
 
 def test_one_text_in_place_of_a_list_replaces_nothing(home):  # noqa: F811
@@ -1006,8 +1011,17 @@ def test_a_note_and_its_links_are_found_however_the_title_is_written(home):  # n
     assert "Перший день." in use("read_note", title="ЩОДЕННИК") and "Linked notes: [[Здоров'я Влада]]" in use("read_note", title="щоденник")
     assert "Referenced by (backlinks): [[Щоденник]]" in use("read_note", title="Здоров\u02bcя Влада")
     assert "Broken" not in use("list_notes", audit=True) and "Orphan" not in use("list_notes", audit=True)
-    use("write_note", title="щоденник ", content="x")
-    assert len(home.store.query("SELECT 1 FROM notes")) == 2
+    assert "Use exactly this title to replace it" in use("write_note", title="щоденник ", content="x")
+    assert len(home.store.query("SELECT 1 FROM notes")) == 2 and "Перший день." in use("read_note", title="Щоденник")
+
+
+def test_a_note_about_a_man_is_not_replaced_by_one_about_a_novel(home):  # noqa: F811
+    """Роман is his friend, роман is her novel. The friend was gone, with his birthday and what he must not eat."""
+    use = tools_of(home)
+    use("write_note", title="Роман", content="Друг. Не їсть горіхів.")
+    assert "Nothing was written." in use("write_note", title="роман", content="Розділ другий.")
+    assert "горіхів" in use("read_note", title="Роман") and "Updated note" in use("write_note", title="Роман", content="Друг. Їсть усе.")
+    assert "Created note" in use("write_note", title="Мій роман", content="Розділ другий.")
 
 
 def test_what_happens_again_is_remembered_again(home):  # noqa: F811
@@ -1016,6 +1030,15 @@ def test_what_happens_again_is_remembered_again(home):  # noqa: F811
         home.router.complete_with_failover.side_effect = [tool("remember", content="Mum has watered the lemon tree.")] * 2 + [tool("sleep", summary="Quiet.")]
         home.wake_being("primary", "manual")
     assert len(home.memory.recent_memories("primary")) == 3
+
+
+def test_what_he_corrects_back_is_saved_again(home):  # noqa: F811
+    """`At nine.` `No, at ten.` `Sorry, nine was right.` She was told that it was saved, but the saved one counted as outdated."""
+    home.router.complete_with_failover.side_effect = [
+        tool("remember", content="The train leaves at nine."), tool("remember", content="The train leaves at ten.", supersedes_id=1),
+        tool("remember", content="The train leaves at nine."), tool("sleep", summary="Quiet.")]
+    home.wake_being("primary", "manual")
+    assert "The train leaves at nine." in [m["content"] for m in home.memory.recent_memories("primary")]
 
 
 @pytest.mark.parametrize("said, saved", [(80, 0.8), (0.8, 0.8), ("90", 0.9), (1, 1.0), ("sure", 0.65), (None, 0.65), (-1, 0.0)])

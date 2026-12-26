@@ -1167,7 +1167,7 @@ class EmailChannel:
                     earlier = written_earlier((written if written.tzinfo else written.replace(tzinfo=timezone.utc)).timestamp(), cfg.get_timezone())
                     header_line += f"\n{earlier}" if earlier else ""
                 if parsed["omissions"]:
-                    warnings.extend(parsed["omissions"])
+                    warnings.extend(parsed["receipt_omissions"])  # without the names of his files: a companion can read this at her monitor
                     header_line += "\n[Incomplete email. " + " ".join(parsed["omissions"]) + "]"
                 body_wrapped = wrap_untrusted_external(f"email:{sender_addr}", body)
                 full_text = header_line + "\n" + body_wrapped

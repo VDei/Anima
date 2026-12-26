@@ -255,7 +255,8 @@ def test_briefing_cli_rechecks_queue_and_reports_outcomes(home, capsys, outcome)
         home.proactive, "trigger_briefing", side_effect=enqueue
     ):
         result = cli.cmd_briefing(argparse.Namespace(being="primary", wake=True))
-    output = capsys.readouterr().out
+    output, told = capsys.readouterr()
+    assert ("comes after `anima resume`" in told) == (outcome == "paused")
     assert home.router.complete_with_failover.call_count == (0 if outcome == "paused" else 1)
     assert (result == 0) == (outcome in ("daemon", "success"))
     assert ("episode done" in output) == (outcome == "success")

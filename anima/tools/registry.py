@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from ..core.being import BeingRoom, create_being_record, one_key, recover_model_default, resolve_being, update_being_identity
-from ..core.charter import _wake_time, signal_title
+from ..core.charter import _wake_time, alarm_ahead, signal_title
 from ..core.habits import confidence_in, cut_short
 from ..memory.lint import format_lint_report, format_lint_summary_line, lint_memory_graph
 from ..memory.recall import MemoryEngine, Question, cut_out
@@ -55,6 +55,7 @@ class ToolContext:
     pending_images: list[dict[str, str]] | None = None
     unconfirmed_writes: set[str] = field(default_factory=set)
     attachment_pending: bool = False
+    told_peers: set[tuple[str, ...]] = field(default_factory=set)  # home, resident, thread and words of each letter to another home
 
 
 def _same_room_file(room: BeingRoom, first: str, second: str) -> bool:
@@ -132,7 +133,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "parameters": _schema(
             {
                 "text": {"type": "string", "description": "Your message to your creator."},
-                "voice": {"type": "boolean", "description": "Optional: true to send as a spoken voice note in Telegram (default false)."},
+                "voice": {"type": "boolean", "description": "Optional: true to send as a spoken voice note in Telegram, false as text. Without it the answer to a voice message is spoken, and everything else is text."},
                 "file_path": {"type": "string", "description": "Optional: relative path to a file in your personal room to attach and send via Telegram."},
             },
             required=["text"],
@@ -825,7 +826,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 raise ValueError(f"There is no memory '{given}' of yours, so nothing was saved. `recall` shows its number as [memory #...].")
             sup_id = int(number[1]) if latest else None
             if not latest and (same := ctx.store.query_one(  # small models repeat themselves. On another day the same can happen again
-                    "SELECT id FROM memories WHERE being_id = ? AND content = ? AND episode_id = ? LIMIT 1", (ctx.being_id, content, ctx.episode_id))):
+                    "SELECT id FROM memories WHERE being_id = ? AND content = ? AND episode_id = ? AND superseded_by IS NULL LIMIT 1", (ctx.being_id, content, ctx.episode_id))):
                 return f"You have saved exactly this in this waking, as memory #{same['id']}. It was not saved once more."
             mid = ctx.memory.add_memory(
                 ctx.being_id,
@@ -868,10 +869,13 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             return "\n".join(lines)
 
         if name == "write_note":
-            title = _title_of_hers(ctx, str(args.get("title") or "").strip()[:120])
+            named = str(args.get("title") or "").strip()[:120]
+            title = _title_of_hers(ctx, named)
             content, mode = _what_to_write(args)
             if not title:
                 return "Error: title cannot be empty."
+            if mode == "replace" and title != named:  # another word in Ukrainian: Роман is a man, and роман a novel
+                raise ValueError(f"You have a note '{title}'. Use exactly this title to replace it, or quite another one for a new note. Nothing was written.")
             now = utc_now()
             existing = ctx.store.query_one(
                 "SELECT id, content FROM notes WHERE being_id = ? AND title = ?",
@@ -1454,7 +1458,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if ctx.federation is None:
                 return "Federation hub is not available."
             peer, words = str(args.get("peer") or "").strip(), str(args.get("text") or "").strip()
-            if words and _has_got_it(ctx, "peer", lambda one: one_key(one["recipient_id"]) == one_key(peer) and one["content"].endswith(f"] {words}")):
+            letter = (one_key(peer), *(str(args.get(key) or "").strip() for key in ("to_being", "thread_id")), words)
+            if letter in ctx.told_peers and _has_got_it(ctx, "peer", lambda one: one["content"].endswith(f"] {words}")):
                 return f"'{peer}' has got this very letter from you in this waking, so it was not sent once more."
             res = ctx.federation.send_to_peer(
                 from_being_id=ctx.being_id,
@@ -1467,6 +1472,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             )
             if not res.get("ok"):
                 return f"Could not send peer message: {res.get('error')}"
+            ctx.told_peers.add(letter)
             tag = " (closing/FYI)" if not res.get("expect_reply", True) else ""
             return f"Delivered peer message to '{res['peer']}'{tag} (thread={res.get('thread_id')}, exchange #{res.get('turn')})."
 
@@ -1812,8 +1818,10 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
 
         if name == "sleep":
             ctx.sleep_requested = sleep_decision(args, ctx.config.default_sleep_hours)
-            hours = ctx.sleep_requested["wake_in_hours"]
-            return f"Going to sleep now. Next scheduled waking in {hours:.2g} hours."
+            her = ctx.store.query_one("SELECT state, (SELECT started_at FROM episodes WHERE id = ?) AS since FROM beings WHERE id = ?", (ctx.episode_id, ctx.being_id))
+            if not ctx.sleep_requested.get("chosen") and (alarm := alarm_ahead(json.loads(her["state"]), since=her["since"] or "")):
+                return f"Going to sleep now. The hour that you have chosen before still holds: {_wake_time(alarm, ctx.config.get_timezone())}."
+            return f"Going to sleep now. Next scheduled waking in {ctx.sleep_requested['wake_in_hours']:.2g} hours."
 
         return f"Unknown tool '{name}'."
     except Exception as exc:

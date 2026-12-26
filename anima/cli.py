@@ -870,6 +870,8 @@ def cmd_briefing(args: argparse.Namespace) -> int:
         bid = b["id"]
         res = world.proactive.trigger_briefing(bid, wake_now=True, manual=True)
         print(json.dumps(res, ensure_ascii=False, indent=2))
+        if world.is_paused():
+            print("The home is paused, so the briefing comes after `anima resume`.", file=sys.stderr)
         if args.wake:
             signal = res["signal"]
             if not signal.get("created"):
@@ -903,7 +905,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_init.set_defaults(func=cmd_init)
 
     s_ui = sub.add_parser("ui", help="Start the live Web UI and background home pulse")
-    s_ui.add_argument("--host", help="Bind host (default 127.0.0.1)")
+    s_ui.add_argument("--host", help="Bind host (default 127.0.0.1). The page has no password: everybody who reaches another address can read and decide everything")
     s_ui.add_argument("--port", type=int, help="Bind port (default 8420)")
     s_ui.add_argument("--no-browser", action="store_true", help="Do not auto-open browser")
     s_ui.set_defaults(func=cmd_ui)

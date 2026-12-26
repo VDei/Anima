@@ -225,9 +225,9 @@ def _publish_download(path: Path, data: bytes, *, stage: Path | None = None) -> 
             _record_download(stage, path, os.stat(tmp), data)
         try:
             os.link(tmp, path)
-        except OSError as exc:
-            if exc.errno not in (errno.ENOTSUP, errno.EPERM, errno.ENOSYS, errno.EXDEV):
-                raise
+        except FileExistsError:
+            raise
+        except (OSError, AttributeError):  # not every disk has hard links. Android forbids them, and its Python does not even know them
             with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
                 info = os.fstat(stream.fileno())
                 try:

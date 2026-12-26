@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import logging
+import math
 import platform
 import re
 import shutil
@@ -131,14 +132,20 @@ class ComputerController:
         # Earlier builds knew a single request, and find the one that is shown where they look for it.
         self.store.kv_set(KV_PENDING, {**requests[0], "next": requests[1:]} if requests else {})
 
-    def _take_request(self, shown: dict[str, Any] | None) -> dict[str, Any] | None:
-        """End the oldest request, or the very one that the creator has read. None if nobody has asked."""
+    def asks(self, being_id: str) -> bool:
+        return any(r["being_id"] == being_id for r in self._requests())
+
+    def _take_request(self, shown: dict[str, Any] | None, to: str = "") -> dict[str, Any] | None:
+        """End the oldest request, the very one that the creator has read, or that of the resident whom he has named. None if nobody has asked."""
         requests = self._requests()
-        asked = next((r for r in requests if shown is None or all(r.get(key) == shown.get(key) for key in ("being_id", "reason"))), None)
-        if shown is not None and asked is None:
-            raise ValueError("This request is no longer waiting. Look at what is asked now.")
+        if to:
+            asked = next((r for r in requests if r["being_id"] == to), None)
+        else:
+            asked = next((r for r in requests if shown is None or all(r.get(key) == shown.get(key) for key in ("being_id", "reason"))), None)
+            if shown is not None and asked is None:
+                raise ValueError("This request is no longer waiting. Look at what is asked now.")
         # Those that he has not answered in time are kept for a late yes, see grant_access().
-        late = [r for r in self._requests(hours=48) if r not in requests] if asked else []
+        late = [r for r in self._requests(hours=48) if r not in requests] if asked or to else []
         self._save_requests([*(r for r in requests if r is not asked), *late])
         return asked
 
@@ -184,8 +191,11 @@ class ComputerController:
         self.store.log_event("computer_use_requested", req, being_id=being_id)
         return req
 
-    def grant_access(self, minutes: int | str = 30, *, granted_by: str = "creator", shown: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Let the resident who asked use the computer. `shown` is the request that the creator has read, otherwise it is the oldest."""
+    def grant_access(
+        self, minutes: int | str = 30, *, granted_by: str = "creator", shown: dict[str, Any] | None = None, to: str = "",
+    ) -> dict[str, Any]:
+        """Let the resident who asked use the computer. `shown` is the request that the creator has read, otherwise it is the oldest.
+        With `to` he has named the resident himself, and nobody else gets it."""
         mode = str(self.config.computer_use_mode).lower()
         if mode in ("off", "always"):  # "granted for 30 minutes" would be true in neither
             raise ValueError(("Computer Use is switched off, so nobody has got access." if mode == "off" else
@@ -199,24 +209,24 @@ class ComputerController:
         until = (datetime.now(timezone.utc) + timedelta(minutes=mins)).isoformat(timespec="seconds")
         with self.store.tx() as c:
             earlier = self._requests(hours=48)
-            asked = self._take_request(shown)
-            who = str(asked["being_id"]) if asked else ""  # nobody has asked: it is for all of them
+            asked = self._take_request(shown, to)
+            who = str(asked["being_id"]) if asked else to  # nobody has asked, and he has named nobody: it is for all of them
             grant = {"until": until, "minutes": mins, "granted_by": granted_by, "granted_at": utc_now(), "granted_to": who,
                      "beings": {**self._grants(), who: until}}
             self.store.kv_set(KV_GRANT, grant)
-            for one in [asked] if asked else earlier:  # she may have gone to sleep since, and the time is running. Or he answers only the next day
+            for one in [asked] if asked else [r for r in earlier if not to or r["being_id"] == to]:  # she may have gone to sleep since, and the time is running. Or he answers only the next day
                 self.tell(being_id=one["being_id"], category="approval_decision", severity="urgent", title=f"Creator granted Computer Use for {mins} minutes",
                           summary=f"You may use the computer until {until[:16]} UTC.\nYour request: {one['reason']}",
                           dedup_key=f"computer_use:{one['requested_at']}")
             if not asked:
-                c.execute("DELETE FROM kv WHERE key LIKE ?", (KV_REFUSED + "%",))
+                c.execute("DELETE FROM kv WHERE key = ? OR ? = '' AND key LIKE ?", (KV_REFUSED + to, to, KV_REFUSED + "%"))
         self.store.log_event("computer_use_granted", grant)
         return grant
 
-    def deny_access(self, *, shown: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    def deny_access(self, *, shown: dict[str, Any] | None = None, to: str = "") -> dict[str, Any] | None:
         """Turn down one request, as `grant_access` would grant it. Access that somebody has already goes on."""
         with self.store.tx():
-            asked = self._take_request(shown)
+            asked = self._take_request(shown, to)
             if asked:
                 self.store.kv_set(KV_REFUSED + asked["being_id"], f"has turned down your request (reason: '{asked['reason']}')")
                 self.store.log_event("computer_use_denied", asked)
@@ -353,6 +363,16 @@ class ComputerController:
         except Exception as exc:
             return {"ok": False, "error": f"Computer Use error ({act}): {exc}"}
 
+    @staticmethod
+    def _longest_side(width: int, height: int) -> int:
+        """Of a picture that no model makes smaller before it looks at it, or its clicks would land beside the target. Claude up to 4.6 takes
+        1568 pixels on a side, and 1568 squares of 28 pixels in all."""
+        longest = max(width, height)
+        side = min(1568, longest)
+        while math.ceil(math.ceil(width * side / longest) / 28) * math.ceil(math.ceil(height * side / longest) / 28) > 1568:
+            side -= 1
+        return side
+
     def _screenshot(self, sys_name: str) -> dict[str, Any]:
         with tempfile.TemporaryDirectory() as td:
             raw_path = Path(td) / "screen.png"
@@ -366,9 +386,8 @@ class ComputerController:
                     }
                 cg = _mac_quartz()
                 screen = cg.CGMainDisplayID()
-                longest = max(struct.unpack(">II", raw_path.read_bytes()[16:24]))  # width and height in the head of a PNG
-                # Resize nicely to max 1440px JPEG so vision models read it fast and accurately
-                shown = min(1440, longest)  # sips would also enlarge
+                size = struct.unpack(">II", raw_path.read_bytes()[16:24])  # width and height in the head of a PNG
+                longest, shown = max(size), self._longest_side(*size)
                 subprocess.run(["sips", "-Z", str(shown), "-s", "format", "jpeg", "-s", "formatOptions", "75", str(raw_path), "--out", str(out_path)], capture_output=True, timeout=15)
                 img_path = out_path if out_path.exists() else raw_path
                 mime = "image/jpeg" if img_path == out_path else "image/png"
@@ -383,6 +402,13 @@ class ComputerController:
                     return {"ok": False, "error": f"Screenshot failed: {res.stderr.strip()}"}
                 img_path = raw_path
                 mime = "image/png"
+                size = struct.unpack(">II", raw_path.read_bytes()[16:24])
+                percent = self._longest_side(*size) * 100 // max(size)
+                if percent < 100 and "scrot" in tool:  # it can also write a smaller one, beside another whole one
+                    subprocess.run([tool, "-t", str(percent), str(Path(td) / "again.png")], capture_output=True, timeout=15)
+                    if (small := Path(td) / "again-thumb.png").exists():
+                        img_path = small
+                self._points_per_pixel = size[0] / struct.unpack(">I", img_path.read_bytes()[16:20])[0]
             b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
             return {
                 "ok": True,
@@ -439,7 +465,7 @@ class ComputerController:
                 cg.CFRelease(e_up)
             return {"ok": True, "message": f"Performed {act} at ({x:.0f}, {y:.0f})."}
         if shutil.which("xdotool"):
-            subprocess.run(["xdotool", "mousemove", str(int(x)), str(int(y))], timeout=5)
+            subprocess.run(["xdotool", "mousemove", *(str(int(at * self._points_per_pixel)) for at in (x, y))], timeout=5)
             if act == "click":
                 subprocess.run(["xdotool", "click", "1"], timeout=5)
             elif act == "double_click":

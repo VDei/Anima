@@ -241,6 +241,42 @@ def test_a_copied_home_becomes_a_home_of_its_own(homes):
     assert [(address["peer"], text) for address, text in third.letters()] == [("one", "One"), ("two", "Two")]
 
 
+@pytest.mark.parametrize("listed", [False, True])
+def test_a_copy_of_our_folder_does_not_get_the_answer_to_a_friend(homes, listed):
+    """It has the letter of the friend as well, so it knew the thread, and a private answer went there."""
+    here, copy, friend = homes("Mica", "Mica", "Anima")
+    friend.hub.add_peer(name="olena", url=here.url)
+    if listed:
+        here.hub.add_peer(name="friend", url=friend.url)
+        assert here.hub.ping_peer("friend")["ok"]
+    assert "Delivered" in friend.write("olena", "My operation is on Monday. Can you come?")
+    with copy.world.store.tx() as c:
+        for row in here.world.store.query("SELECT name, url, token_env, enabled, created_at, id FROM federation_peers"):
+            c.execute("INSERT INTO federation_peers(name, url, token_env, enabled, created_at, id) VALUES (?, ?, ?, ?, ?, ?)", tuple(row.values()))
+        for row in here.world.store.query("SELECT key, value FROM kv WHERE key LIKE 'fed\\_%' ESCAPE '\\' AND key != 'fed_id'"):
+            copy.world.store.kv_set(row["key"], json.loads(row["value"]))
+    if listed:
+        here.hub.remove_peer("friend")
+    address = here.letters()[0][0]
+    here.hub.add_peer(name=address["peer"], url=copy.url)
+    assert "does not match this thread" in here.write(**address, text="Yes, I come to the hospital") and not copy.letters()
+
+
+def test_the_same_words_reach_everybody_they_are_meant_for(homes):
+    """She wished both residents of the other home a happy New Year. Only the first one got it, and she was told that it had arrived."""
+    here, there = homes("Mica", "Tess")
+    create_being_record(there.world.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")
+    here.hub.add_peer(name="tess", url=there.url)
+    context = ToolContext(here.world.store, here.world.memory, "primary", None, here.world.config.rooms_dir, here.world.config, federation=here.hub)
+    with here.world.store.tx() as c:
+        context.episode_id = c.execute("INSERT INTO episodes(being_id, trigger, started_at, model, system_prompt, status) "
+                                       "VALUES ('primary', 'manual', '2026-01-01T00:00:00+00:00', '', '', 'running')").lastrowid
+    write = lambda **more: execute_tool(context, "message_peer", {"peer": "tess", "text": "Happy New Year!", **more})  # noqa: E731
+    for more in ({"to_being": "primary"}, {"to_being": "Nora"}, {"to_being": "Nora", "thread_id": "another"}):
+        assert "Delivered" in write(**more) and "was not sent once more" in write(**more)
+    assert len(there.letters()) == 3
+
+
 @pytest.mark.parametrize("pinged", [False, True])
 def test_a_home_with_two_entries_is_heard_and_answered(homes, pinged):
     here, there = homes("Tess", "Mica")

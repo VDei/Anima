@@ -446,7 +446,7 @@ class TestPatch03TelegramSTTBounds(unittest.TestCase):
                 sent_texts: list[str] = []
                 fail_second = [True]
 
-                def fake_send_voice(chat_id, ogg_bytes, *, filename="voice.ogg"):
+                def fake_send_voice(chat_id, ogg_bytes, *, filename="voice.ogg", words=""):
                     if filename.endswith("_p2.ogg") and fail_second[0]:
                         fail_second[0] = False
                         raise RuntimeError("transient network drop")

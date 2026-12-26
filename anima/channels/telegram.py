@@ -53,6 +53,7 @@ from ..tools.documents import (
     inspect_download,
 )
 from ..tools.web import redact_all_secrets
+from ..tts import leaves_something_out
 
 log = logging.getLogger("anima.telegram")
 
@@ -309,8 +310,8 @@ class TelegramBridge:
             "sendPhoto", "photo", chat_id, img_bytes, filename=filename, mime_type=mime_type, caption=caption
         )
 
-    def send_voice(self, chat_id: str, ogg_bytes: bytes, *, filename: str = "voice.ogg", caption: str = "") -> dict[str, Any]:
-        """Upload an OGG_OPUS voice note via Telegram `sendVoice` (pure stdlib multipart/form-data)."""
+    def send_voice(self, chat_id: str, ogg_bytes: bytes, *, filename: str = "voice.ogg", caption: str = "", words: str = "") -> dict[str, Any]:
+        """Upload an OGG_OPUS voice note via Telegram `sendVoice` (pure stdlib multipart/form-data). `words` are what she reads if he replies to it."""
         token = self._current_token()
         if not token:
             raise RuntimeError("Telegram bot token is not configured")
@@ -335,7 +336,7 @@ class TelegramBridge:
         )
         with _secure_opener(url).open(req, timeout=30.0) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        self._remember_sent(chat_id, data, "(voice message)", token.rpartition(":")[0])
+        self._remember_sent(chat_id, data, f"(voice message) {words[:1600]}".strip(), token.rpartition(":")[0])
         return data
 
     def verify_bot(self) -> dict[str, Any]:
@@ -602,6 +603,12 @@ class TelegramBridge:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         return str(data.get("text") or "").strip()
 
+    @staticmethod
+    def _why_unheard(exc: Exception) -> str:
+        if isinstance(exc, urllib.error.HTTPError):
+            return "redirect_blocked" if exc.code in (301, 302, 303, 307, 308) else "rate_limited" if exc.code == 429 else "http_error"
+        return "network_error" if isinstance(exc, OSError) else "bad_response"
+
     def _transcribe_voice(self, ogg_bytes: bytes) -> str:
         """Transcribe incoming Telegram OGG voice: mlx_whisper -> Groq Whisper v3 Turbo -> faster-whisper -> CLI -> Gemini -> OpenAI."""
         # 1. In-process mlx_whisper (fast native Apple Silicon GPU, free & private)
@@ -648,20 +655,9 @@ class TelegramBridge:
                     self._last_stt_reason = "ok"
                     return heard
                 self._last_stt_reason = "empty_transcript"
-            except urllib.error.HTTPError as exc:
-                if exc.code in (301, 302, 303, 307, 308):
-                    self._last_stt_reason = "redirect_blocked"
-                elif exc.code == 429:
-                    self._last_stt_reason = "rate_limited"
-                else:
-                    self._last_stt_reason = "http_error"
-                log.warning("Groq Whisper HTTP %s (%s)", exc.code, self._last_stt_reason)
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                self._last_stt_reason = "network_error"
-                log.warning("Groq Whisper network error (%s)", type(exc).__name__)
-            except (json.JSONDecodeError, ValueError, TypeError) as exc:
-                self._last_stt_reason = "bad_response"
-                log.warning("Groq Whisper response parse error (%s)", type(exc).__name__)
+            except Exception as exc:
+                self._last_stt_reason = self._why_unheard(exc)
+                log.warning("Groq Whisper has failed: %s (%s)", self._last_stt_reason, type(exc).__name__)
 
         # 3. In-process faster-whisper (fast local CPU STT for Linux VPS, free & private)
         try:
@@ -724,7 +720,9 @@ class TelegramBridge:
                 heard = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
                 if heard:
                     return heard
+                self._last_stt_reason = "empty_transcript"
             except Exception as exc:
+                self._last_stt_reason = self._why_unheard(exc)
                 log.debug("Gemini audio transcription failed: %s", exc)
 
         # 6. OpenAI (if OPENAI_API_KEY configured). Whisper goes away in February 2027.
@@ -734,7 +732,9 @@ class TelegramBridge:
                 heard = self._transcribe_multipart_whisper(self.openai_stt_url, okey, model, ogg_bytes)
                 if heard:
                     return heard
+                self._last_stt_reason = "empty_transcript"
             except Exception as exc:
+                self._last_stt_reason = self._why_unheard(exc)
                 log.debug("OpenAI transcription with %s failed: %s", model, exc)
 
         return ""
@@ -747,14 +747,14 @@ class TelegramBridge:
             self.send_text(chat_id, parts[number])
             self._note(key, number + 1)
 
-    def _send_voice_parts(self, chat_id: str, synthesized: dict[str, Any], msg_id: int, sender: str = "") -> int:
+    def _send_voice_parts(self, chat_id: str, synthesized: dict[str, Any], msg_id: int, words: str, sender: str = "") -> int:
         """Send OGG_OPUS parts sequentially, resuming after any previously confirmed parts."""
         parts = synthesized.get("audio_parts") or [synthesized["audio"]]
         part_key = f"tg_voice_parts_sent:{msg_id}"
         already = int(self._noted(part_key, 0) or 0)
         for idx in range(already, len(parts)):
             suffix = f"_p{idx + 1}" if len(parts) > 1 else ""
-            self.send_voice(chat_id, parts[idx], filename=f"anima_{msg_id}{suffix}.ogg", **({"caption": sender} if sender and not idx else {}))
+            self.send_voice(chat_id, parts[idx], filename=f"anima_{msg_id}{suffix}.ogg", words=words, **({"caption": sender} if sender and not idx else {}))
             self._note(part_key, idx + 1)
         return len(parts)
 
@@ -873,6 +873,8 @@ class TelegramBridge:
                         c.execute("DELETE FROM kv WHERE key IN (?, ?, ?, ?, ?)", (part_key, text_key, att_key, fail_key, files_key))
                     self.world.store.kv_set(pair_key, destination)
                 if mode == "auto" and want_voice and has_tts:
+                    if leaves_something_out(row["content"]):
+                        self._send_text_once(chat_id, prefix + row["content"], text_key)
                     # Resume partial multi-part voice delivery without sending duplicate text after part 1 succeeded.
                     try:
                         synthesized = self.world.tts.synthesize(
@@ -881,7 +883,7 @@ class TelegramBridge:
                             audio_encoding="OGG_OPUS",
                             cache_id=f"msg_{mid}",
                         )
-                        self._send_voice_parts(chat_id, synthesized, mid, prefix.strip())
+                        self._send_voice_parts(chat_id, synthesized, mid, row["content"], prefix.strip())
                     except Exception as vexc:
                         if int(self._noted(part_key, 0) or 0) > 0:
                             log.warning("Partial voice delivery interrupted for #%s; will resume remaining parts: %s", mid, vexc)
@@ -897,7 +899,7 @@ class TelegramBridge:
                             audio_encoding="OGG_OPUS",
                             cache_id=f"msg_{mid}",
                         )
-                        self._send_voice_parts(chat_id, synthesized, mid)
+                        self._send_voice_parts(chat_id, synthesized, mid, row["content"])
                     except Exception as vexc:
                         log.warning("Telegram voice attachment skipped for #%s: %s", mid, vexc)
                 else:
@@ -1793,6 +1795,7 @@ class TelegramBridge:
                     delivery_current=self._delivery_current,
                     advance_telegram_offset=uid + 1,
                     reply_later=partial(copy_context().run, self._send_notice, chat_id),
+                    addressed=bool(address or reply_target),
                 )
             except _CommandReplay as replay:
                 self._advance_offset(uid + 1)

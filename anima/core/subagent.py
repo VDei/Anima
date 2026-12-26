@@ -16,10 +16,11 @@ import threading
 import uuid
 from typing import TYPE_CHECKING, Any
 
+from ..providers.base import ProviderError
 from ..store import Store, utc_now
 from ..tools.output_buffer import OutputBuffer
 from ..tools.registry import ToolContext, available_tools, execute_tool, not_done
-from .episode import _was_cut
+from .episode import _shorten, _was_cut
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -404,14 +405,18 @@ class SubagentRunner:
                         "role": "user",
                         "text": "(Subagent) Final step: tools are now closed. Write your complete, clear final report summarizing everything found so far.",
                     })
-                reply, used_model = self.world.router.complete_with_failover(
-                    candidates,
-                    system=system,
-                    messages=messages,
-                    tools=step_tools,
-                    temperature=0.4,
-                    max_tokens=8192,
-                )
+                request = {"system": system, "tools": step_tools, "temperature": 0.4, "max_tokens": 8192}
+                try:
+                    reply, used_model = self.world.router.complete_with_failover(candidates, messages=messages, **request)
+                except ProviderError as exc:
+                    # After many steps this can be too long for the model. All that was found stands in here, so cut short the results that it has read.
+                    last = max((i for i, turn in enumerate(messages) if turn["role"] == "assistant"), default=0)
+                    shorter = [dict(turn, content=_shorten(turn["content"], 600, "cut short: the conversation was too long for the model"))
+                               if i < last and turn["role"] == "tool" and len(turn["content"]) > 800 else turn for i, turn in enumerate(messages)]
+                    if not exc.refused or shorter == messages:
+                        raise
+                    messages = shorter
+                    reply, used_model = self.world.router.complete_with_failover(candidates, messages=messages, **request)
                 if cancelled():
                     status = "cancelled"
                     break
@@ -424,6 +429,7 @@ class SubagentRunner:
                     messages.append({
                         "role": "assistant",
                         "text": reply.text,
+                        "model": used_model,  # another one may go on, and numbers its calls in its own way
                         "tool_calls": [{"id": tc.id, "name": tc.name, "arguments": tc.arguments, "signature": tc.signature} for tc in reply.tool_calls],
                     })
                     for tc in reply.tool_calls:

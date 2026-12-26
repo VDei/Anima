@@ -19,6 +19,7 @@ from anima.core.world import World
 from anima.core import monitors
 from anima.tools import connectors, feeds, web
 from anima.tools.registry import available_tools
+from anima.web import server as page
 from anima.web.server import create_server
 
 CALENDAR = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:1\nSUMMARY:Private\nDTSTART:20991231T100000Z\nEND:VEVENT\nEND:VCALENDAR\n"
@@ -387,6 +388,39 @@ def test_the_page_opens_only_under_names_that_belong_to_the_home(home, host, kno
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_the_page_hangs_up_on_a_phone_that_is_gone(home, monkeypatch):
+    """Out of the Wi-Fi it closes nothing. After some months of visits the home could open no file any more, and answered nobody."""
+    server = create_server(home, host="127.0.0.1", port=0)
+    assert 0 < server.RequestHandlerClass.timeout <= 120
+    monkeypatch.setattr(server.RequestHandlerClass, "timeout", 0.3)
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    try:
+        with socket.create_connection(server.server_address, timeout=10) as phone, socket.create_connection(server.server_address, timeout=10) as news:
+            phone.sendall(b"GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            news.sendall(b"GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            while phone.recv(65536):  # until the home has hung up
+                pass
+            home.publish("home_status", {"marker": "still there"})  # and an open page hears of all that is new
+            heard = b""
+            while b"still there" not in heard:
+                heard += news.recv(65536)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("address, told", [("0.0.0.0", True), ("100.64.0.2", True), ("127.0.0.1", False)])
+def test_who_opens_the_page_to_others_is_told_what_they_can_do(home, monkeypatch, capsys, address, told):
+    monkeypatch.setattr(page, "create_server", lambda *args, **more: Mock(server_address=(address, 8420), serve_forever=Mock(side_effect=KeyboardInterrupt)))
+    monkeypatch.setattr(page, "TelegramBridge", Mock())
+    monkeypatch.setattr(home, "start_background", Mock())
+    monkeypatch.setattr(home, "close", Mock())
+    page.run_ui(home, open_browser=False)
+    said = capsys.readouterr().out
+    assert f"http://{address}:8420" in said and ("the page has no password" in said) == told
+    monkeypatch.undo()
 
 
 @pytest.mark.parametrize("origin, says, own, allowed", [

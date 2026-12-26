@@ -165,6 +165,12 @@ def home_guidance(
     )
     if life_partner_mode:
         lines.append(life_partner_guidance(web_enabled=web_enabled, connectors_enabled=connectors_enabled))
+    else:  # it is only about briefings, check-ins and habits, and not about her caution
+        lines.append(
+            "\n## Before You Act\n"
+            "- Always use `request_approval` before any sensitive external action (e.g. sending an email or irreversible changes).\n"
+            "- Respect your creator's attention and quiet hours."
+        )
     if federation_peers or has_housemates:
         peer_lines = [
             "\n## Peer & Multi-Being Dialogue Norm",

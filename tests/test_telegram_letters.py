@@ -450,6 +450,48 @@ def test_she_is_told_whether_he_hears_her(home, telegram, monkeypatch, keys, mod
     assert (" as a voice note" in said) == telegram.send_voice.called and (" as text (" in said) != telegram.send_voice.called
 
 
+@pytest.mark.parametrize("text, written", [("Here is the form: https://city.example.org/permit. Send it before Friday.", True),
+                                           ("Type this:\n```\nssh me@example.org\n```", True), ("Good night, see you at 9", False)])
+def test_what_a_voice_note_cannot_say_comes_as_text_too(home, telegram, monkeypatch, text, written):
+    """He asked for the link in a voice message, and all that he got was "Here is the form:"."""
+    connect(home)
+    monkeypatch.setattr(Config, "get_google_tts_keys", lambda self: ["key"])
+    monkeypatch.setattr(home.tts, "synthesize", lambda *a, **k: {"audio_parts": [b"1"]})
+    telegram.send_voice = Mock()
+    write(home, text, voice=True)
+    assert telegram.deliver_pending() == 1 and telegram.send_voice.call_count == 1 and telegram.sent == [text] * written
+
+
+def test_a_reply_to_a_voice_note_shows_her_what_she_had_said(home, telegram, monkeypatch):
+    """There were two questions of hers. She read `Yes, please. "(voice message)"`."""
+    connect(home)
+    numbers = iter([5, 6])
+    monkeypatch.setattr(telegram_module, "_secure_opener", lambda url: Mock(open=lambda request, timeout: closing(
+        io.BytesIO(json.dumps({"ok": True, "result": {"message_id": next(numbers)}}).encode()))))
+    monkeypatch.setattr(Config, "get_google_tts_keys", lambda self: ["key"])
+    monkeypatch.setattr(home.tts, "synthesize", lambda *a, **k: {"audio_parts": [b"1"]})
+    for text in ("Shall I cancel the dentist on Tuesday?", "Shall I order the book for Olena?"):
+        write(home, text, voice=True)
+    assert telegram.deliver_pending() == 2
+    arrive(telegram, {"text": "Yes, please.", "reply_to_message": {"message_id": 5, "voice": {"file_id": "v"}}})
+    assert '"(voice message) Shall I cancel the dentist on Tuesday?"' in letters(home)[0][1]
+
+
+@pytest.mark.parametrize("service", ["gemini", "openai"])
+@pytest.mark.parametrize("answer, reason", [(refusal(429, "Too many"), "unavailable (rate_limited)"), (refusal(503, "Overloaded"), "unavailable (http_error)"),
+                                            (urllib.error.URLError("no route"), "unavailable (network_error)"), (b"{}", "could not be transcribed (empty_transcript)")])
+def test_a_speech_service_that_fails_is_not_called_missing(home, telegram, monkeypatch, service, answer, reason):
+    """She asked him to set up what he had set up already, and not to say it once more."""
+    connect(home)
+    home.config.mutate(lambda c: setattr(c, "api_keys", {service: "x"}))
+    open_ = Mock(side_effect=[answer, answer] if isinstance(answer, Exception) else lambda request, timeout: closing(io.BytesIO(answer)))
+    monkeypatch.setattr(telegram_module, "_secure_opener", lambda url: Mock(open=open_))
+    monkeypatch.setattr(telegram_module.shutil, "which", lambda name: None)
+    monkeypatch.setattr(telegram, "_paired_download", lambda *a, **k: b"OggS")
+    arrive(telegram, {"voice": {"file_id": "v"}})
+    assert reason in letters(home)[0][1] and open_.called
+
+
 def test_an_empty_letter_does_not_stand_in_the_way(home, telegram):
     connect(home)
     for text in ("", "Your train leaves at nine"):
@@ -548,7 +590,7 @@ def test_the_part_that_has_arrived_does_not_go_out_again_while_the_database_is_l
     monkeypatch.setattr(home.store, "kv_set", kv_set)
     monkeypatch.setattr(telegram, "_call", once(telegram._call, 1 if kind == "text" else 9))
     monkeypatch.setattr(telegram, "_send_multipart_media", once(telegram._send_multipart_media, 2))
-    monkeypatch.setattr(telegram, "send_voice", once(lambda chat_id, raw, *, filename: telegram.sent.append(f"({filename})"), 1))
+    monkeypatch.setattr(telegram, "send_voice", once(lambda chat_id, raw, *, filename, words: telegram.sent.append(f"({filename})"), 1))
     for _ in range(2):
         telegram.deliver_pending()
     first = {"text": ["a" * 4000], "voice": ["(anima_1_p1.ogg)"], "files": ["Hello", "(map.txt)"]}[kind]
@@ -1040,6 +1082,19 @@ def test_what_she_cannot_see_is_told_to_her(home, telegram, message, expected):
     arrive(telegram, message)
     (_, text), = letters(home)
     assert text.startswith(expected)
+
+
+@pytest.mark.parametrize("kind", ["missing", "EACCES"])
+def test_a_file_arrives_on_a_phone_that_knows_no_hard_links(home, telegram, monkeypatch, kind):
+    """The Python of Termux has no `os.link`. No photo could be received there, and one mail with a file stopped all mail."""
+    connect(home)
+    if kind == "missing":
+        monkeypatch.delattr("os.link")
+    else:
+        monkeypatch.setattr("os.link", Mock(side_effect=PermissionError(13, "Permission denied")))
+    monkeypatch.setattr(telegram, "_paired_download", lambda *a, **k: b"Seat 4")
+    arrive(telegram, {"document": {"file_id": "d", "file_name": "ticket.txt", "mime_type": "text/plain", "file_size": 6}})
+    assert "Seat 4" in letters(home)[0][1] and "could not be received" not in letters(home)[0][1]
 
 
 def test_a_service_message_and_a_command_with_a_video_stay_what_they_are(home, telegram):

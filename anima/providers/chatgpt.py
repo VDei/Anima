@@ -745,7 +745,8 @@ class ChatGPTAuth:
                 return
 
             if not got_callback.is_set():
-                _set_attempt_status({"state": "error", "error": "Sign-in timed out."})
+                _set_attempt_status({"state": "error", "error": "Sign-in timed out. If the home runs on another computer than your browser, "
+                                                                "use `anima chatgpt connect --no-browser` there."})
                 return
 
             cb = result_box.get("params") or {}
@@ -1163,10 +1164,10 @@ def _read_sse_response(resp: Any) -> Reply:
 
     def _raise_stream_error(err_obj: Any) -> None:
         code = str(err_obj.get("code") or "") if isinstance(err_obj, dict) else ""
-        msg = str(err_obj.get("message") or err_obj) if isinstance(err_obj, dict) else str(err_obj)
+        msg = str(err_obj.get("message") or err_obj or "no reason given") if isinstance(err_obj, dict) else str(err_obj)
         low = f"{code} {msg}".lower()
-        is_limit = "limit" in low or "rate" in low or "quota" in low
-        is_server = "server_error" in low or "overloaded" in low or "unavailable" in low
+        is_limit = code != "server_error" and bool(re.search(r"limit|\brate\b|quota", low))  # "failed to generate a response" is none
+        is_server = "server_error" in low or "overloaded" in low or "unavailable" in low or not err_obj  # it has failed without a word
         raise ProviderError(
             f"ChatGPT stream error ({_redact_text(code, max_len=64) or 'error'}): {_redact_text(msg)}",
             retryable=is_limit or is_server,
@@ -1208,7 +1209,7 @@ def _read_sse_response(resp: Any) -> Reply:
         elif etype == "response.completed":
             completed = evt.get("response") if isinstance(evt.get("response"), dict) else evt
             if completed.get("status") == "failed":
-                _raise_stream_error(completed.get("error") or "response failed")
+                _raise_stream_error(completed.get("error") or {})
             return True
         elif etype == "response.incomplete":
             completed = evt.get("response") if isinstance(evt.get("response"), dict) else evt
@@ -1216,8 +1217,8 @@ def _read_sse_response(resp: Any) -> Reply:
             incomplete_reason = str(details.get("reason") or "incomplete") if isinstance(details, dict) else "incomplete"
             return True
         elif etype in ("response.failed", "error"):
-            err = evt.get("error") or (evt.get("response") or {}).get("error") or {}
-            _raise_stream_error(err)
+            # The reference shows the event `error` with its code and message at the top, and others have seen them inside.
+            _raise_stream_error(evt.get("error") or (evt.get("response") or {}).get("error") or {key: evt[key] for key in ("code", "message") if evt.get(key)})
         return False
 
     for raw_line in resp:
