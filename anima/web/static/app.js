@@ -1145,6 +1145,12 @@
     });
   }
 
+  // A new request stands below those that he sees, or its button would come under the mouse that is on another one.
+  function showBanner(banner) {
+    if (banner.hidden) document.querySelector(".nav-strip").before(banner);
+    banner.hidden = false;
+  }
+
   function renderComputerUseBanner() {
     clearTimeout(accessEnds);
     const cu = homeState?.computer_use || overview?.computer_use || {};
@@ -1159,8 +1165,7 @@
       accessEnds = setTimeout(() => loadState().catch(() => {}), Math.min(2 ** 31 - 1, Math.max(0, left) + 1500));  // nothing else tells when it is over
     }
     const asked = cu.mode !== "off" && cu.pending;
-    $("cu-banner").hidden = !asked;
-    if (!asked) return;
+    if (!asked) return void ($("cu-banner").hidden = true);
     const mins = asked.minutes || 30;
     $("cu-banner-text").textContent = `🖥️ ${residentName(asked.being_id)}: ${t("cu_requested")} (${mins} ${t("minutes")}): "${asked.reason}"`;
     // As with approvals: another request must not take over a button that has the focus or is being pressed.
@@ -1175,6 +1180,7 @@
       }
     }
     $("btn-cu-allow").textContent = lang === "uk" ? `Дозволити ${mins} хв` : `Allow ${mins}m`;
+    showBanner($("cu-banner"));
   }
 
   // A button with a cross says in words what it removes: to a screen reader, and under the mouse.
@@ -1765,22 +1771,54 @@
     return () => (node.isConnected ? node : controls()[at]);
   }
 
+  // What he has marked to copy stays marked, as long as its entry says the same.
+  function markIn(box) {
+    const marked = getSelection();
+    const end = (node, at) => {
+      const entry = box.contains(node) && (node.closest ? node : node.parentElement)?.closest("[data-key]");
+      if (!entry) return null;
+      const way = [];
+      for (let one = node; one !== entry; one = one.parentNode) way.unshift([...one.parentNode.childNodes].indexOf(one));
+      return { key: entry.dataset.key, text: entry.textContent, way, at };
+    };
+    const ends = marked.isCollapsed ? [] : [end(marked.anchorNode, marked.anchorOffset), end(marked.focusNode, marked.focusOffset)];
+    if (!ends[0] || !ends[1]) return () => {};
+    return () => {
+      const again = ends.map(({ key, text, way }) => {
+        const entry = [...box.querySelectorAll("[data-key]")].find((node) => node.dataset.key === key);
+        return entry?.textContent === text ? way.reduce((node, n) => node?.childNodes[n], entry) : null;
+      });
+      if (again[0] && again[1]) getSelection().setBaseAndExtent(again[0], ends[0].at, again[1], ends[1].at);
+    };
+  }
+
+  // The entry whose button was under his mouse, if a list could not keep it there.
+  let jumped = null;
+
   function redraw(box, data, draw) {
     const now = JSON.stringify([lang, activeBeingId, data]);
     if (drawn.get(box) === now) return;
     drawn.set(box, now);
     const open = new Set([...box.querySelectorAll("details[open]")].map(entryOf));
     const focused = box.contains(document.activeElement) && refind(document.activeElement);
-    // The entry that he reads keeps its place, also if a new one comes above it.
-    const top = box.scrollTop > 0 || open.size ? box.getBoundingClientRect().top : Infinity;
-    const reading = [...box.children].find((node) => node.dataset.key && node.getBoundingClientRect().bottom > top);
-    const stood = reading?.getBoundingClientRect().top;
+    // The entry whose button is under his mouse keeps its place, or else the first one that he sees, also if one comes or goes above it.
+    const scroller = box.querySelector(".settings-pane.active") || box;
+    const top = scroller.scrollTop > 0 || open.size ? scroller.getBoundingClientRect().top : Infinity;
+    const aimed = box.querySelector("button:hover, summary:hover, select:hover, input:hover");
+    const aim = aimed ? entryOf(aimed) : undefined;
+    const spot = aimed?.getBoundingClientRect();
+    const entries = () => [...box.querySelectorAll("[data-key]")].map((node) => [node.dataset.key, node.getBoundingClientRect()]);
+    const stood = entries().filter(([key, at]) => key === aim || at.bottom > top).sort(([one], [other]) => (other === aim) - (one === aim));
     const goOn = placesIn(box);
+    const mark = markIn(box);
     draw();
     for (const node of box.querySelectorAll("details")) node.open = open.has(entryOf(node));
     goOn();
-    const again = reading && [...box.children].find((node) => node.dataset.key === reading.dataset.key);
-    if (again) box.scrollTop += again.getBoundingClientRect().top - stood;
+    mark();
+    const placed = new Map(entries());
+    const still = stood.find(([key]) => placed.has(key));
+    if (still) scroller.scrollTop += placed.get(still[0]).top - still[1].top;
+    if (aim && Math.abs((new Map(entries()).get(aim)?.top ?? Infinity) - stood[0][1].top) > 4) jumped = { aim, spot, at: Date.now() };
     if (focused) focused()?.focus({ preventScroll: true });
   }
 
@@ -1797,8 +1835,10 @@
   new MutationObserver(() => { if (tap && !tap.gone && !tap.on.getClientRects().length) tap.gone = Date.now(); })
     .observe(document.body, { subtree: true, childList: true, attributes: true });
   document.addEventListener("click", (ev) => {
-    slipped = ev.detail > 0 && tap?.gone && !tap.on.contains(ev.target) && Date.now() - tap.gone < 1000
-      && Math.hypot(ev.clientX - tap.x, ev.clientY - tap.y) < 40;
+    slipped = ev.detail > 0 && (tap?.gone && !tap.on.contains(ev.target) && Date.now() - tap.gone < 1000
+      && Math.hypot(ev.clientX - tap.x, ev.clientY - tap.y) < 40
+      || jumped && Date.now() - jumped.at < 1000 && entryOf(ev.target) !== jumped.aim
+      && ev.clientX >= jumped.spot.left && ev.clientX <= jumped.spot.right && ev.clientY >= jumped.spot.top && ev.clientY <= jumped.spot.bottom);
     const on = ev.detail && ev.target.closest("button, dialog");  // 0 with the keyboard
     if (!slipped) tap = on && { on, x: ev.clientX, y: ev.clientY };
   }, true);
@@ -1936,7 +1976,7 @@
         button.replaceWith(next);
       }
     }
-    banner.hidden = false;
+    showBanner(banner);
   }
 
   /* Who receives the creator's mail alerts. Empty while there is neither a mailbox nor a mail monitor. */
@@ -1972,6 +2012,9 @@
     if (!m.enabled) return "";
     return m.last_state?.down ? [t("check_down"), m.last_state.error].filter(Boolean).join(": ") : m.problem;
   }
+
+  // The lines around a text from outside are for the resident.
+  const plainAlert = (text) => String(text || "").replace(/<\/?untrusted_[a-z_]+[^<>]*>/g, "").trim();
 
   function renderActivity() {
     const panel = $("panel-activity");
@@ -2114,7 +2157,7 @@
           { class: "act-item", "data-key": `task${tk.id}` },
           el("div", {}, el("span", { class: "badge " + badgeCls, text: `#${tk.id} ${stateWord(tk.status)} (${tk.steps}/${tk.max_steps})` }), " ", el("span", { text: tk.goal })),
         );
-        if (tk.result_summary) rowNode.appendChild(el("p", { class: "muted", text: tk.result_summary.slice(0, 220) }));
+        if (tk.result_summary) rowNode.appendChild(el("p", { class: "muted", text: tk.result_summary }));
         if (tk.status === "running" || tk.status === "queued") {
           rowNode.appendChild(el("button", {
             type: "button",
@@ -2183,7 +2226,7 @@
             "div",
             { class: "act-item" },
             el("div", {}, el("span", { class: "badge " + (urgent ? "urgent" : "ok"), text: `${t("signal_" + state)} · ${s.severity}/${s.category}` }), " ", el("strong", { text: s.title })),
-            el("p", { class: "muted", text: `${localTime(s.created_at)} · ${String(s.summary || "").slice(0, 180)}` }),
+            el("p", { class: "muted", text: `${localTime(s.created_at)} · ${plainAlert(s.summary)}` }),
           ),
         );
       }

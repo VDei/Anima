@@ -570,7 +570,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "config": {"type": "object", "description": "Settings of this kind (what holds without them). "
                            + " ".join(f"{kind}: {_monitor_settings(kind)}." for kind in MONITOR_SETTINGS)},
                 "interval_minutes": {"type": "integer", "description": "Check interval in minutes (default 15)."},
-                "cooldown_minutes": {"type": "integer", "description": "Alert dedup cooldown in minutes (default 60)."},
+                "cooldown_minutes": {"type": "integer", "description": "Alert dedup cooldown in minutes (default 60). A full disk is told once a day at most, or when it has got worse."},
                 "monitor_id": {"type": "integer", "description": "Monitor ID (for remove/check_now)."},
                 "offset": {"type": "integer", "description": "Continue signals at the returned result offset."},
             },
@@ -871,6 +871,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
     try:
         if name == "message_creator":
             text = str(args.get("text") or "").strip()
+            spoken = bool(text)  # what the home writes about a file alone is nothing for a voice note
             file_rel = str(args.get("file_path") or "").strip()
             out_attachments: list[dict[str, Any]] = []
             if file_rel:
@@ -894,11 +895,10 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     "size_bytes": resolved_f.stat().st_size,
                     "content_sha256": hashlib.sha256(resolved_f.read_bytes()).hexdigest(),
                 })
-                if not text:
-                    text = f"[Sent file: {safe_fname}]"
+                text = text or f"[Sent file: {safe_fname}]"
             if not text:
                 return "Error: message text cannot be empty."
-            want_voice = int(_parse_bool(args.get("voice"), default=ctx.creator_sent_voice))
+            want_voice = int(spoken and _parse_bool(args.get("voice"), default=ctx.creator_sent_voice))
             attached = json.dumps(out_attachments, ensure_ascii=False)
             if out_attachments and _has_got_it(ctx, "creator", lambda one: (one["content"], one["want_voice"], one["attachments"]) == (text, want_voice, attached)):
                 ctx.attachment_pending = False
@@ -1891,6 +1891,10 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     # Short-lived CLI commands close their World after the wake.
                     run_async=ctx.subagents.world.daemon_running,
                 )
+                if res.get("result_summary"):  # she has the report here, so it is no news in her next waking
+                    with ctx.store.tx() as c:
+                        c.execute("UPDATE life_signals SET consumed_at = ?, episode_id = ? WHERE being_id = ? AND dedup_key = ? AND consumed_at IS NULL",
+                                  (utc_now(), ctx.episode_id, ctx.being_id, f"subagent_done:{res['id']}"))
                 return json.dumps(res, ensure_ascii=False)
             if act == "list":
                 tasks = ctx.subagents.list_tasks(ctx.being_id, limit=10)

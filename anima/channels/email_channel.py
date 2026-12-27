@@ -25,6 +25,7 @@ import os
 import quopri
 import re
 import smtplib
+import sqlite3
 import ssl
 import stat
 import time
@@ -179,6 +180,9 @@ def _header(msg: Any, name: str) -> str:
     return _one_line(_decode_header_str(_first(msg, name)))
 
 
+_ANSWERS_RE = re.compile(r"(?:^|\W)(?:re|aw|fwd?|wg|sv|vs|vb|antw|odp|rv|res|enc|tr|rif|ref|отв|відп|ha|пер)\.?(?:\[\d+\])?:$")  # in lower case and without blanks
+
+
 def _in_old_letters(msg: Any, name: str) -> Any:
     """The header, if it holds the raw bytes of an old Windows program: then it can be read after all. Otherwise None."""
     raw = next((str(value)[:MAX_HEADER] for key, value in msg.raw_items() if key.lower() == name.lower()), "").encode("utf-8", "surrogateescape")
@@ -269,9 +273,17 @@ def _delivery_report(msg: Any) -> str | None:
     return None
 
 
+def _arrival(msg: Any, date: str) -> str:
+    """When the mail server of the owner has got the letter. The clock of a sender can be wrong. A program that has fetched it from there over POP or
+    IMAP writes a line of its own above that of the server, with the time of the download, and so may do the one that puts it into the folder."""
+    lines = [" ".join(str(value)[:MAX_HEADER].split()) for key, value in msg.raw_items() if key.lower() == "received"]
+    fetched = max((n for n, line in enumerate(lines, 1) if re.search(r"\bwith (?:POP|IMAP)", line)), default=0)
+    return next((said for line in lines[fetched:fetched + 1] if email.utils.parsedate(said := line.rpartition(";")[2].strip())), date)
+
+
 def _people(msg: Any, header: str) -> list[tuple[str, str]]:
     """The names and addresses in a line of recipients."""
-    lines = [_one_line(_decode_header_str(str(value)[:MAX_HEADER])) for key, value in msg.raw_items() if key.lower() == header.lower()]
+    lines = [_one_line(_readable(_decode_header_str(str(value)[:MAX_HEADER]))) for key, value in msg.raw_items() if key.lower() == header.lower()]
     try:
         return [(name, address) for name, address in email.utils.getaddresses(lines) if "@" in address][:50]
     except RecursionError:  # hundreds of colons
@@ -428,8 +440,7 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
         "copies": _people(msg, "Cc"),
         "delivered_to": _people(msg, "Delivered-To") + _people(msg, "X-Original-To"),
         "date_raw": date_raw[:100],
-        # The mail server of the owner has written the first line of `Received`. The clock of a sender can be wrong.
-        "arrived": next((date for line in str(_first(msg, "Received")).split(";")[1:][-1:] if email.utils.parsedate(date := " ".join(line.split()))), date_raw)[:100],
+        "arrived": _arrival(msg, date_raw)[:100],
         "body": body.strip(),
         "shown": shown.strip(),
         "read": read.strip(),  # for her eyes. The triage would take what stands in two cells for one sentence
@@ -474,6 +485,7 @@ class EmailChannel:
         self._last_poll_mono: float = 0.0
         self._more_waiting = False
         self._last_look: tuple[tuple, str] = ((), "")  # which mailbox, and what was wrong
+        self._at = ""  # the letter that is being taken in
 
     def _mailbox(self) -> tuple:
         cfg = self.world.config
@@ -566,8 +578,9 @@ class EmailChannel:
             sent = json.loads(row["payload"])
             letter = [str(sent.get(field) or "") for field in ("to", "subject", "body")]
             to, subject = email.utils.parseaddr(letter[0])[1].lower(), " ".join(letter[1].lower().split())
-            if back and not any("".join(subject.split()) in one for one in back) and _letter_id(*letter) not in text:
-                continue  # he has written that one himself. A firm can have put `[EXTERNAL]` before the subject
+            own = "".join(subject.split())  # a firm can have put `[EXTERNAL]` before it. Behind `Re:` it is an answer of his
+            if back and not any(one.endswith(own) and not _ANSWERS_RE.search(one[:len(one) - len(own)]) for one in back) and _letter_id(*letter) not in text:
+                continue  # he has written that one himself
             if to and re.search(rf"(?<![\w.+-])(?:{re.escape(to)}|{re.escape(_on_the_wire(to))})(?![\w-]|\.\w)", text):
                 named = subject and re.search(rf"(?<!\w){re.escape(subject)}(?!\w)", text)
                 found.append((0 if _letter_id(*letter) in text else 1 if named else 2, len(found), {**row, "to": to}))
@@ -1052,14 +1065,14 @@ class EmailChannel:
 
         own = {bare(_only_address(str(address or ""))) for address in (cfg.email_address, cfg.email_username, *(one for _, one in letter["delivered_to"]))} - {""}
 
-        def others(people: list[tuple[str, str]]) -> str:
-            return cut_short(", ".join(" ".join(f"{name} <{address}>".split()) for name, address in people if not self.is_creator_address(address) and bare(address) not in own), 300)
+        def others(people: list[tuple[str, str]]) -> dict[str, str]:
+            return {bare(address): " ".join(f"{name} <{address}>".split()) for name, address in people if not self.is_creator_address(address) and bare(address) not in own}
 
-        to, copies = others(letter["to"]), others(letter["copies"])
+        everybody = others(letter["to"] + letter["copies"])
+        to, copies = (cut_short(", ".join(others(people).values()), 300) for people in (letter["to"], letter["copies"]))
         hers, in_copy = (any(bare(address) in own for _, address in people) for people in (letter["to"], letter["copies"]))
         if not own:  # whoever stands there alone is probably the home itself
-            names = ", ".join(filter(None, (to, copies)))
-            return f"\n[It went to {names}. What it asks for can be meant for one of them.]" if names.count("@") > 1 else ""
+            return f"\n[It went to {cut_short(', '.join(everybody.values()), 300)}. What it asks for can be meant for one of them.]" if len(everybody) > 1 else ""
         if not to:
             return f"\n[A copy went to {copies}.]" if copies else ""
         if hers:
@@ -1138,11 +1151,17 @@ class EmailChannel:
     def poll_once(self, *, being_id: str = "primary", wake_async: bool = True, defer_wake: bool = False) -> dict[str, Any]:
         """Poll inbox once: deliver creator-allowlisted forwards as messages, triage others into life_signals."""
         self.world.config.refresh()
-        mailbox, warnings, problem = self._mailbox(), [], "other"
+        mailbox, warnings, problem, self._at = self._mailbox(), [], "other", ""
         try:
             result = self._poll(warnings, wake_async=wake_async, defer_wake=defer_wake)
             problem = ""
             return result
+        except (sqlite3.Error, OSError):  # a full disk, or a database that is locked
+            raise
+        except Exception:
+            if self._at:  # this letter would stop the mailbox at each look
+                self.world.store.kv_set(self._at, int(self.world.store.kv_get(self._at, 0)) + 1)
+            raise
         finally:
             look = mailbox, next((name for warning, name in _PROBLEMS.items() if warning in warnings), problem)
             if look != self._last_look:
@@ -1176,9 +1195,11 @@ class EmailChannel:
             if not still_current():
                 route_changed = True
                 break
-            parsed = _parse_entry(raw)
+            self._at = "email_stuck:" + hashlib.sha256(raw).hexdigest()[:24]
+            stuck = int(self.world.store.kv_get(self._at, 0)) >= ATTEMPTS
+            parsed = None if stuck else _parse_entry(raw)
             if parsed is None:
-                self._report_unread("A letter", "has a broken form")
+                self._report_unread("A letter", f"could not be taken in {ATTEMPTS} times" if stuck else "has a broken form")
                 if fkey:
                     self.world.store.kv_set(fkey, True)
                 continue
@@ -1384,6 +1405,11 @@ class EmailChannel:
                 for key in keys:
                     self.world.store.kv_set(key, known or True)
 
+        self._at = ""
+        cfg.refresh()
+        if (now := sorted(map(str, cfg.email_allowed_senders or []))) != listed:  # changed during this look. Only what stood in both lists has counted for all letters
+            both = {one.lower() for one in addresses_in(" ".join(now))}
+            self.world.store.kv_set("email_listed", sorted(one for one in addresses_in(" ".join(listed)) if one.lower() in both))
         if cursor_update and not route_changed and still_current():
             with self.world.store.tx():
                 previous = self.world.store.kv_get(cursor_update.get("key", ""), {})

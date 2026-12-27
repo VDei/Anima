@@ -140,11 +140,13 @@ def _stop(proc: subprocess.Popen[bytes]) -> bool:
     return not family
 
 
-def _read_beginning(pipe: Any, kept: bytearray, over: threading.Event) -> None:
+def _read_beginning(pipe: Any, kept: bytearray, last: bytearray, over: threading.Event) -> None:
     """Read an output for as long as the command runs, so that it never has to wait, but keep only what she can get of it."""
     with pipe:
         while (part := pipe.read(65_536)) and not over.is_set():
             kept += part[:max(0, 4 * (MAX_OUTPUT_CHARS + 1) - len(kept))]  # a character has up to four bytes
+            last += part
+            del last[:-12_000]
 
 
 def _read_end(pipe: Any, kept: bytearray) -> None:
@@ -190,8 +192,8 @@ def run_shell_command(
             env={**os.environ, "ANIMA_HOME": str(home)},
         )
         until = time.monotonic() + bound
-        outputs = bytearray(), bytearray()
-        readers = [threading.Thread(target=_read_beginning, args=(*pair, over), daemon=True) for pair in zip((proc.stdout, proc.stderr), outputs)]
+        outputs, ends = (bytearray(), bytearray()), (bytearray(), bytearray())
+        readers = [threading.Thread(target=_read_beginning, args=(*pair, over), daemon=True) for pair in zip((proc.stdout, proc.stderr), outputs, ends)]
         try:
             for reader in readers:
                 reader.start()
@@ -206,16 +208,18 @@ def run_shell_command(
         timed_out = proc.poll() is None
         stopped = timed_out and _stop(proc)
         # Odd bytes come from an old file or page: the command has been carried out all the same.
-        stdout, stderr = (bytes(kept).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n") for kept in outputs)
+        stdout, stderr, *last = (bytes(kept).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n") for kept in (*outputs, *ends))
         if timed_out:
+            stdout, stderr = (text if len(text) <= 4000 else f"{text[:1000]}\n[... a part is left out here ...]\n{end[-3000:]}"  # where it hangs stands at the end
+                              for text, end in zip((stdout, stderr), last))
             return {
                 "ok": False,
                 "error": f"Command timed out after {bound:.0f}s "
                          + ("and was stopped, with all that it was running. " if stopped else
                             "and could not be stopped: something of it still runs, maybe because of `sudo`. ")
                          + "Give longer work a larger timeout, or start it with `nohup ... > log.txt 2>&1 &`.",
-                "stdout": stdout[:4000],
-                "stderr": stderr[:4000],
+                "stdout": stdout,
+                "stderr": stderr,
             }
         if any(reader.is_alive() for reader in readers):
             note = ("The command is done. A program that it has left in the background goes on, but may fail when it writes "

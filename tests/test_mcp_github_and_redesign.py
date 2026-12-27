@@ -1615,7 +1615,7 @@ def test_a_pause_and_a_dream_say_what_is_true(world: World) -> None:
     assert say("/resume") == "Home resumed." and "paused" not in say("/status")
     with world.store.tx() as c:
         c.execute("UPDATE beings SET status='awake'")
-    assert say("/pause") == "Home paused. Anima will finish this waking first."
+    assert say("/pause") == "Home paused. This will be finished first: Anima (awake)."
     lock = world._lock_for("primary")
     assert lock.acquire()
     try:

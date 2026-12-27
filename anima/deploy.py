@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from xml.sax.saxutils import escape
 
 from .config import Config, usual_home_dir
@@ -95,7 +95,8 @@ def _keep_the_other(service: Path, home: Path) -> None:
         raise RuntimeError(f"There is a service for another home already, {other}: {service}. `anima service uninstall` removes it.")
 
 
-def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False) -> dict[str, Any]:
+def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False, begin: Callable[[], Any] = lambda: None) -> dict[str, Any]:
+    """Writes the file and starts the service. `begin` makes the home, if it is to be this one."""
     sys_name = platform.system()
     exe = _anima_executable()
     repo = _repo_dir()
@@ -137,6 +138,7 @@ def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False) 
         )
         if not dry_run:
             _keep_the_other(plist_path, config.home)
+            begin()
             plist_dir.mkdir(parents=True, exist_ok=True)
             plist_path.write_text(content, encoding="utf-8")
             subprocess.run(["launchctl", "unload", str(plist_path)], capture_output=True)
@@ -168,6 +170,7 @@ def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False) 
     )
     if not dry_run:
         _keep_the_other(unit_path, config.home)
+        begin()
         unit_dir.mkdir(parents=True, exist_ok=True)
         unit_path.write_text(content, encoding="utf-8")
         _call("systemctl", "--user", "daemon-reload")

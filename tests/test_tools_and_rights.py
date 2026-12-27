@@ -33,6 +33,7 @@ import pytest
 from anima import cli
 from anima.channels.telegram import TelegramBridge
 from anima.config import Config
+from anima.core import charter, episode
 from anima.core.being import BeingRoom, create_being_record
 from anima.core.world import World
 from anima.tools import browser, computer, deskdive, documents, feeds, registry, web
@@ -40,6 +41,7 @@ from anima.tools.connectors import command_here, names_a_room
 from anima.tools.mcp_client import _format_mcp_result
 from anima.tools.output_buffer import OutputBuffer
 from anima.tools.registry import ToolContext, execute_tool, not_done
+from anima.tools.server import run_shell_command
 from anima.tools.web import contains_likely_secret, decode_text, redact_all_secrets, redact_known_secrets
 from anima.web.server import create_server
 
@@ -2939,7 +2941,7 @@ def test_an_empty_list_names_whose_it_is(home, telegram):
 def test_a_bridge_hangs_up_on_whoever_says_nothing(make, monkeypatch):
     """Three hundred silent connections, and Computer Use and the browser were gone until the bridge was started anew."""
     server = make(None, host="127.0.0.1", port=0, token="t" * 20)
-    assert 5 <= server.RequestHandlerClass.timeout <= 60
+    assert server.RequestHandlerClass.timeout == 60  # it holds for a whole answer: 5 MB at 2 Mbit/s take 20 seconds
     monkeypatch.setattr(server.RequestHandlerClass, "timeout", 0.3)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -2948,6 +2950,27 @@ def test_a_bridge_hangs_up_on_whoever_says_nothing(make, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("name, mime", [("IMG_1.HEIC", "image/heic"), ("scan.tif", "image/tiff"), ("logo.svg", "image/svg+xml")])
+def test_a_file_that_only_calls_itself_a_picture_does_not_go_to_the_model(home, name, mime):
+    """With it most models refuse the whole request, and the good photo beside it was not seen either."""
+    inbox = home.config.rooms_dir / "primary" / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    files = []
+    for file, kind, form in ((name, "document", mime), ("door.png", "image", "image/png")):
+        (inbox / file).write_bytes(b"pixels")
+        files.append({"kind": kind, "mime_type": form, "filename": file, "path": str(inbox / file)})
+    row = {"attachments": json.dumps(files)}
+    assert [one["mime_type"] for one in episode._load_message_images([row], home=home.config.home)] == ["image/png"]
+    assert len(charter._image_attachment_hints(row["attachments"], 1)) == 1
+
+
+def test_of_a_command_that_hangs_she_sees_the_end(home, tmp_path):
+    """She read the first 4,000 characters `so far`, and took step 124 of 600 for the place where it hung."""
+    (tmp_path / "steps.py").write_text("import sys, time\nfor n in range(600): print(f'[{n}/600] built module number {n}')\nprint('Waiting for the lock', flush=True)\ntime.sleep(30)")
+    said = run_shell_command(f"{sys.executable} steps.py", home=home.config.home, default_cwd=tmp_path, timeout=3)
+    assert not said["ok"] and said["stdout"].startswith("[0/600]") and said["stdout"].rstrip().endswith("Waiting for the lock") and "a part is left out here" in said["stdout"] and len(said["stdout"]) < 4100
 
 
 def test_two_homes_at_one_bridge_have_a_browser_window_each(home, tmp_path):

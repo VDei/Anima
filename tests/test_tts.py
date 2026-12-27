@@ -14,7 +14,7 @@ import pytest
 
 from anima.config import Config
 from anima.store import Store
-from anima.tts import TTSEngine, TTSError, detect_language_code, normalize_voice_name, split_chunks_mixed_language, strip_markdown_for_speech
+from anima.tts import TTSEngine, TTSError, detect_language_code, leaves_something_out, normalize_voice_name, split_chunks_mixed_language, strip_markdown_for_speech
 
 
 def test_language_detection_and_cleaning() -> None:
@@ -60,10 +60,38 @@ def test_a_name_does_not_choose_the_voice_of_the_whole_letter(letter: str, voice
     ("That is *really* nice, **thank you**! See you at _nine_, ~~ten~~.", "That is really nice, thank you! See you at nine, ten."),
     ("# Today\n* 5 apples\n* milk\n> **_Bread_**, __too__", "Today 5 apples milk Bread, too"), ("Наголос: зам**о**к.", "Наголос: замок."),
     ("Settings > Privacy, at 5 *sharp*", "Settings Privacy, at 5 sharp"),
+    ("Only if the fever is > 38.5, and >= 18.", "Only if the fever is > 38.5, and >= 18."), ("> 5 apples\n>> 3 pears\n-> 7", "5 apples 3 pears -> 7"),
 ])
 def test_a_voice_note_says_addresses_passwords_and_measures_as_they_are(letter: str, spoken: str) -> None:
     """He wrote to olenakoval@example.org, and bought paint for a room of 34 m. What only emphasizes a word is not spoken."""
     assert strip_markdown_for_speech(letter) == spoken
+
+
+@pytest.mark.parametrize("letter, needed", [("Call the doctor at >140.", True), ("About ~5 km, < 10 minutes.", True), ("a -> b", False), ("From 3 to 5, and 2 < 3 is true.", True), ("I love it <3", True), ("See you at nine.", False)])
+def test_a_limit_is_also_sent_in_writing(letter: str, needed: bool) -> None:
+    """He heard `only if the fever is 38.5`, and had nothing to look it up in."""
+    assert leaves_something_out(letter) is needed
+
+
+def test_what_google_has_spoken_counts_also_if_the_rest_fails(tmp_path: Path, monkeypatch) -> None:
+    """The first part was bought again with each attempt, and the monthly limit knew nothing of it."""
+    engine = TTSEngine(Store(tmp_path / "anima.db"), Config(home=tmp_path, tts_monthly_char_cap_per_key=20_000))
+    monkeypatch.setattr(Config, "get_google_tts_keys", lambda self: [("key_1", "k1")])
+    spoken = []
+
+    def speak(key, *, text, **more):
+        if len(spoken) % 2:
+            spoken.append(0)
+            raise TTSError("This request contains sentences that are too long.")
+        spoken.append(len(text))
+        return b"x"
+
+    monkeypatch.setattr(engine, "_synthesize_chunk", speak)
+    letter = "This is a sentence of some length. " * 200
+    for _ in range(6):
+        with pytest.raises(TTSError):
+            engine.synthesize(letter, cache_id="msg_1")
+    assert 0 < sum(spoken) == engine.monthly_usage()["key_1"] <= 20_000
 
 
 def test_a_long_row_of_signs_does_not_hold_up_a_voice_note() -> None:

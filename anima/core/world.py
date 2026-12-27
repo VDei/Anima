@@ -480,8 +480,8 @@ class World:
                 with self.store.tx():
                     check_command()
                     self.set_paused(cmd == "/pause")
-                awake = ", ".join(b["name"] for b in self.list_beings() if b["status"] != "sleeping")
-                reply = ("Home resumed." if cmd == "/resume" else f"Home paused. {awake} will finish this waking first." if awake
+                busy = ", ".join(self.work_in_progress()) if cmd == "/pause" else ""
+                reply = ("Home resumed." if cmd == "/resume" else f"Home paused. This will be finished first: {busy}." if busy
                          else "Home paused. Everyone sleeps safely.")
                 return {"ok": True, "command": cmd, "reply": reply}
 

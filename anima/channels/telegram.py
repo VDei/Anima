@@ -55,7 +55,7 @@ from ..tools.documents import (
     inspect_download,
 )
 from ..tools.web import redact_all_secrets
-from ..tts import leaves_something_out
+from ..tts import TTSError, leaves_something_out
 
 log = logging.getLogger("anima.telegram")
 
@@ -908,11 +908,13 @@ class TelegramBridge:
                 pair_key = f"tg_delivery_pair:{mid}"
                 fail_key = f"tg_deliver_fail:{mid}"
                 files_key = f"tg_att_fail:{mid}"
+                mute_key = f"tg_voice_failed:{mid}"
                 with self.world.store.tx() as c:
                     if self.world.store.kv_get(pair_key, destination) != destination:
                         c.execute("DELETE FROM kv WHERE key IN (?, ?, ?, ?, ?)", (part_key, text_key, att_key, fail_key, files_key))
                     self.world.store.kv_set(pair_key, destination)
-                if mode == "auto" and want_voice and has_tts:
+                has_tts = has_tts and not re.fullmatch(r"\[Sent file: [^\n]*\]", row["content"])  # nothing to be spoken
+                if mode == "auto" and want_voice and has_tts and not self._noted(mute_key):
                     if leaves_something_out(row["content"]):
                         self._send_text_once(chat_id, prefix + row["content"], text_key)
                     # Resume partial multi-part voice delivery without sending duplicate text after part 1 succeeded.
@@ -929,6 +931,8 @@ class TelegramBridge:
                             log.warning("Partial voice delivery interrupted for #%s; will resume remaining parts: %s", mid, vexc)
                             raise
                         log.warning("Voice delivery failed for #%s (falling back to text): %s", mid, vexc)
+                        if isinstance(vexc, TTSError):  # while Telegram takes no letters, each round would buy the first parts of it again
+                            self._note(mute_key, True)
                         self._send_text_once(chat_id, prefix + row["content"], text_key)
                 elif mode == "always" and has_tts:
                     self._send_text_once(chat_id, prefix + row["content"], text_key)
@@ -949,8 +953,8 @@ class TelegramBridge:
 
                 with self.world.store.tx() as c:
                     c.execute("UPDATE messages SET delivered_telegram = 1 WHERE id = ?", (mid,))
-                    c.execute("DELETE FROM kv WHERE key IN (?, ?, ?, ?, ?, ?)", (part_key, text_key, att_key, pair_key, fail_key, files_key))
-                for key in (part_key, text_key, att_key):
+                    c.execute("DELETE FROM kv WHERE key IN (?, ?, ?, ?, ?, ?, ?)", (part_key, text_key, att_key, pair_key, fail_key, files_key, mute_key))
+                for key in (part_key, text_key, att_key, mute_key):
                     self._unsaved.pop((destination, key), None)
                 # Best-effort cache cleanup strictly AFTER DB commit so unlink errors never re-send.
                 try:

@@ -223,6 +223,7 @@ def update_being_identity(
 def keep_version(folder: Path, name: str, data: bytes) -> None:
     """Keep what a file holds before it changes. A second change within the same second gets a number."""
     folder.mkdir(parents=True, exist_ok=True)
+    name = name.encode()[-200:].decode(errors="ignore")  # no usual disk takes a name of more than 255 bytes
     stamp = utc_now().replace(":", "").replace("-", "")
     for n in itertools.count():
         try:

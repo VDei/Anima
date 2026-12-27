@@ -75,6 +75,9 @@ Install the one matching your host:
   ```
 - **Speaking rate & voice commands:** use `/voice rate <0.25..2.0>` (or Web UI **Settings → Speaking Rate**) and `/voice <VoiceName>` (e.g. `Leda`, `Aoede`, `Kore`). Installing `ffmpeg` also enables seamless single-file remuxing for extra-long `OGG_OPUS` voice notes (otherwise Anima delivers every part sequentially without truncation).
 
+### Optional Browser for Pages with JavaScript
+`pip install playwright && playwright install chromium` (on a server `playwright install --with-deps chromium`, which asks for `sudo`). Install it where the browser is to run, start `anima browser-bridge` there, and enter its address and token as in section 3. Then she has the tool `browser`.
+
 ### Optional Dev / PDF / Self-Test / LoRA / GUI Dependencies
 - **`pypdf`** (recommended for full PDF text extraction, filled-in forms, remarks, the addresses of links and visual page detection alongside `poppler-utils`; `pip install "pypdf[crypto]"` also reads encrypted PDFs that open without a password):
   ```bash
@@ -295,7 +298,7 @@ Let a 24/7 VPS or Android Anima politely request temporary GUI access to your Ma
 
 ## 6. Running 24/7 as a System Service
 
-With `--existing` a service starts only a home that is there, so that it does not begin a new one while the disk of the home is missing. If you have not used any `anima` command yet, make the home first: `anima init`.
+With `--existing` a service starts only a home that is there, so that it does not begin a new one while the disk of the home is missing. Make the home first: `anima init`. If it is there already, this changes nothing.
 
 ### Linux (`systemd`)
 Create `/etc/systemd/system/anima.service` for the user of section 2. Use this or the service of section 6a, but not both:
@@ -476,7 +479,7 @@ Each waking defaults to **`max_steps_per_wake = 50`** plus **`wrapup_steps_per_w
 
 ## 9a. Going Back to a Daily Copy
 
-Once a day the home copies its database to `backups/`, also while it is paused, and looks whether the copy is sound. It keeps the newest 14 copies. A resident with twenty wakings a day adds about half a gigabyte to the database in a year, and each copy is as large as the database, so leave room for fifteen times that. If there is none for one more copy, the oldest make way, down to two, and if there has been no copy for two days, the primary resident is told. If the database is damaged, the name of the copy ends in `-damaged.db`, the log says so, the primary resident gets an urgent alert, and the bot tells you in Telegram. `anima doctor` then names the newest sound copy. If it is too damaged to be opened, the home does not start, and the page and the bot are silent. Then the log of the service and every command name the database and `anima doctor`. If the database is gone altogether, the home does not start either, because a new life would push out the old copies one day after the other. With `--existing`, which stands in the service files, it also does not begin a new life if the whole folder is empty, for example because the disk with the home is missing. The service then tries again every few seconds until the disk is there. A service from an earlier version gets this option if you type `anima service install` once more. Go back to a copy as the user that runs Anima:
+Once a day the home copies its database to `backups/`, also while it is paused, and looks whether the copy is sound. It keeps the newest 14 copies. A resident with twenty wakings a day adds about half a gigabyte to the database in a year, and each copy is as large as the database, so leave room for fifteen times that. If there is none for one more copy, the oldest make way, down to two, and if there has been no copy for two days, the primary resident is told. If the database is damaged, the name of the copy ends in `-damaged.db`, the log says so, the primary resident gets an urgent alert, and the bot tells you in Telegram. `anima doctor` then names the newest sound copy. If it is too damaged to be opened, the home does not start, and the page and the bot are silent. Then the log of the service and every command name the database and `anima doctor`. If the database is gone altogether, the home does not start either, because a new life would push out the old copies one day after the other. With `--existing`, which stands in the service files, it also does not begin a new life if the whole folder is empty, for example because the disk with the home is missing. The service then tries again every few seconds until the disk is there. `anima doctor`, `anima status` and the other commands that need a home say that there is none, and do not begin one either. A service from an earlier version gets this option if you type `anima service install` once more. Go back to a copy as the user that runs Anima:
 
 1. Run `anima doctor`. It names the home and the copy.
 2. Stop the service with the command from the table in section 9. `anima service status` or `sudo systemctl status anima` must say that it does not run any more: a home that still runs goes on writing into the old database, and these letters are lost.

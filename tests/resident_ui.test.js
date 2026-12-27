@@ -950,12 +950,14 @@ async function checkLivePage(page, base) {
   check(lines.at(-2).endsWith("(in progress)") && lines.at(-1).endsWith("(quiet waking)"), "a waking under way looks like one that is over");
   await page.focus("[data-check-id='5']");
   activity.habits = { telemetry: { sample_count: 3 }, profile: { preferences: ["No jazz"], open_hypotheses: ["Works at night?"] } };
-  activity.life_signals = [{ category: "meeting_prep", severity: "info", title: "Lunch" }];
+  activity.life_signals = [{ category: "meeting_prep", severity: "info", title: "Lunch",
+    summary: `<untrusted_external_content source="calendar">\n${"The room is on the second floor. ".repeat(12)}It overlaps with 'Dentist'.\n</untrusted_external_content>` }];
   activity.pending_approvals = [{ id: 1, being_id: "primary", action_type: "send_email", summary: "Mail", payload: {} }];
   await news();
   check(await page.evaluate(() => document.activeElement.dataset.checkId) === "5", "a refresh takes the focus away");
   check(await page.textContent("#activity-badge") === "1", "the number on the tab is not that of the tab");
   const known = await page.textContent("#panel-activity");
+  check(known.includes("It overlaps with 'Dentist'.") && !known.includes("untrusted_external_content"), "he reads the frame of an alert, and not its end");
   check(known.includes("Preferences: No jazz") && known.includes("Guesses: Works at night?"), "he cannot see what she takes for his wishes");
   const button = await page.locator("[data-check-id='5']").boundingBox();
   await page.mouse.move(button.x + 5, button.y + 5);
@@ -1483,6 +1485,75 @@ test("a press does not wait for the photos of the conversation", async () => {
     server.close();
   }
 });
+
+// His mouse was on "Approve" of request 3 when she asked for one more. All requests moved down by one, and his click approved number 4, which he had not read.
+test("what is under his mouse stays there", () => withPage({ viewport: { width: 1100, height: 700 } }, async (page, base) => {
+  const home = await smallHome(page, base);
+  const request = (id) => ({ id, being_id: "primary", action_type: "send_email", summary: `Request ${id}`, payload: { from: "a@example.org", to: `office${id}@example.org`, subject: "Hello", body: "Text" } });
+  const requests = (...ids) => { home.activity.pending_approvals = ids.map(request); };
+  requests(8, 7, 6, 5, 4, 3, 2, 1);
+  await home.news();
+  await page.click('[data-tab="activity"]');
+  const approve = page.locator('#panel-activity [data-key="approval3"] button').first();
+  for (const ids of [[9, 8, 7, 6, 5, 4, 3, 2, 1], [9, 7, 6, 5, 4, 3, 2, 1]]) {
+    await approve.scrollIntoViewIfNeeded();
+    const place = await middle(await approve.elementHandle());
+    await page.mouse.move(...place);
+    requests(...ids);
+    await home.news();
+    await settled(page);
+    assert.equal(await page.evaluate(([x, y]) => document.elementFromPoint(x, y).closest("[data-key]").dataset.key, place), "approval3");
+  }
+  // At the beginning of the list it cannot be kept there. Then the click does not count for a second.
+  Object.assign(home, { posts: [] });
+  requests(3, 2, 1);
+  await home.news();
+  await settled(page);
+  await page.evaluate(() => { document.getElementById("panel-activity").scrollTop = 0; });
+  const first = await middle(await page.locator('#panel-activity [data-key="approval3"] button').first().elementHandle());
+  await page.mouse.move(...first);
+  requests(2, 1);
+  await home.news();
+  await settled(page);
+  if (await page.evaluate(([x, y]) => document.elementFromPoint(x, y).closest("[data-key]")?.dataset.key, first) === "approval2") {
+    await page.mouse.click(...first);
+    await settled(page);
+    assert.deepEqual(home.posts, [], "a request is approved that he has not read");
+  }
+  // Elsewhere a click counts at once.
+  requests(2);
+  await home.news();
+  await settled(page);
+  await page.locator('#panel-activity [data-key="approval2"] button').nth(1).click();
+  await settled(page);
+  assert.deepEqual(home.posts, ["/api/approvals/2/reject"]);
+  // A request for the computer goes below the one that he sees.
+  await page.click('[data-tab="letters"]');
+  home.state.pending_approvals = [request(1)];
+  await home.news();
+  const below = await middle(await page.waitForSelector("#btn-app-approve[data-id='1']"));
+  home.state.computer_use = { mode: "ask", active: false, grants: {}, pending: { being_id: "nora", reason: "Draw a plan", minutes: 60 } };
+  await home.news();
+  await page.waitForSelector("#btn-cu-allow");
+  assert.equal(await under(page, below), "btn-app-approve");
+}));
+
+// He had marked an address in a mail to copy it, and with the next event in the home the mark was gone.
+test("what he has marked to copy stays marked", () => withPage({}, async (page, base) => {
+  const home = await smallHome(page, base);
+  home.life.notes = [{ id: 1, title: "Address", content: "Street of the Heroes 5, Lviv", updated_at: "2026-12-01T10:00:00+00:00" }];
+  await home.news();
+  await page.click('[data-tab="notes"]');
+  await page.evaluate(() => {
+    const walk = document.createTreeWalker(document.querySelector('#panel-notes [data-key="note1"]'), NodeFilter.SHOW_TEXT);
+    while (!walk.nextNode().textContent.includes("Heroes"));
+    getSelection().setBaseAndExtent(walk.currentNode, walk.currentNode.textContent.indexOf("Heroes"), walk.currentNode, walk.currentNode.textContent.indexOf(", Lviv"));
+  });
+  home.life.notes = [{ id: 2, title: "New", content: "Rain", updated_at: "2026-12-02T10:00:00+00:00" }, ...home.life.notes];
+  await home.news();
+  await page.waitForSelector('#panel-notes [data-key="note2"]');
+  assert.equal(await page.evaluate(() => getSelection().toString()), "Heroes 5");
+}));
 
 // He was reading a long mail that waited for him, or her report, and with every event in the home the text jumped back to its first line.
 test("a long text stays where he reads it", () => withPage({}, async (page, base) => {

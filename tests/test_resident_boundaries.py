@@ -436,9 +436,42 @@ def test_worker_observes_cancellation_from_another_home_process(home, cancel_at)
         assert len(calls) == int(cancel_at == "tool")
         home.router.complete_with_failover.assert_called_once()
         assert not list(home.config.rooms_dir.rglob("task_*.md"))
-        assert not home.monitors.unconsumed_signals("primary")
+        assert ["Your creator has stopped it, so there is no report." in one["summary"] for one in home.monitors.unconsumed_signals("primary")] == [True]
     finally:
         other.close()
+
+
+def test_a_task_knows_the_day_and_runs_only_once_at_a_time(home):
+    """`Which trains go to Lviv tomorrow?` The task was never told which day it is. And a small model starts it four times."""
+    begun, go = threading.Event(), threading.Event()
+
+    def answer(*args, messages, **kwargs):
+        begun.set()
+        assert go.wait(5)
+        return Reply(text="Two trains. " * 60), "openai:mica"
+
+    home.router.complete_with_failover.side_effect = answer
+    first = home.subagents.start(being_id="primary", goal="Trains to Lviv tomorrow", run_async=True)
+    try:
+        assert begun.wait(5)
+        again = [home.subagents.start(being_id="primary", goal="Trains to Lviv tomorrow", run_async=True) for _ in range(3)]
+        assert {one["id"] for one in again} == {first["id"]} and "not started once more" in again[0]["note"]
+        assert home.subagents.cancel(first["id"], being_id="primary")["ok"]
+    finally:
+        go.set()
+    if worker := home.subagents._threads.get(first["id"]):
+        worker.join(5)
+    home.subagents.deliver_pending_notices()
+    asked = home.router.complete_with_failover.call_args.kwargs["messages"][0]["text"]
+    assert asked.startswith(f"It is {datetime.now(home.config.get_timezone()):%Y-%m-%d} ") and not home.monitors.unconsumed_signals("primary")  # she has stopped it herself
+
+
+def test_a_report_that_she_has_read_as_an_answer_is_no_news(home):
+    """In a waking from the command line the task runs within her call. Its report stood among the news of her next waking as well."""
+    home.router.complete_with_failover.side_effect = lambda *a, **k: (Reply(text="It is open on Sundays. " * 30), "openai:mica")
+    ctx = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config, subagents=home.subagents)
+    assert "open on Sundays" in execute_tool(ctx, "background_task", {"action": "start", "goal": "Is the museum open?"})
+    assert home.store.query_one("SELECT COUNT(*) AS n FROM life_signals")["n"] == 1 and not home.monitors.unconsumed_signals("primary")
 
 
 def test_exact_id_wins_over_names_and_ambiguous_names_are_rejected(home):

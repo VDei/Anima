@@ -1469,7 +1469,8 @@ KNOWN = ["runs on Tuesdays and Fridays", "calls his mother on Sundays", "works l
     (["runs on Mondays and Fridays", "calls his mother every day"], ["runs on Mondays and Fridays", "calls his mother every day"]),  # most of it, so this is the new list
     (["calls his mother on Sundays"], ["calls his mother on Sundays"]),  # nothing new in it, so the others are over
     (["reads on Sundays"], ["reads on Sundays", *KNOWN]),
-    (["No new routines observed."], KNOWN), (["Nothing new this time."], KNOWN), (["No significant changes."], KNOWN), (["Same as before."], KNOWN), (["Not enough data."], KNOWN), ([], KNOWN), ("reads in bed", ["reads in bed", *KNOWN]),
+    (["No new routines observed."], KNOWN), (["Nothing new this time."], KNOWN), (["No significant changes."], KNOWN), (["Same as before."], KNOWN), (["Not enough data."], KNOWN), (["No new routines observed in this period."], KNOWN), (["No changes since last night."], KNOWN), (["Unchanged."], KNOWN), ([], KNOWN),
+    *([[wish], [wish, *KNOWN]] for wish in ("No updates on weekends", "No changes without asking him first", "No information about politics", "Nothing new in the evening, please", "None of his friends may know", "No calls before noon")), ("reads in bed", ["reads in bed", *KNOWN]),
     (["the dog and his cat"], ["the dog and his cat", *KNOWN]),
 ])
 def test_a_night_that_names_only_what_is_new_takes_nothing_away(home, said, after):  # noqa: F811
@@ -1484,6 +1485,22 @@ def test_what_is_over_goes_from_the_profile(home):  # noqa: F811
     home.habits.update_dialectical_profile("primary", {"routines": ["works for a bank", "walks his dog Rex at seven"], "preferences": ["No new meetings on Fridays"], "open_hypotheses": ["Rex is old"]})
     home.habits.update_dialectical_profile("primary", {"routines": ["retired since May"], "no_longer": ["Works for a bank.", "Walks his dog Rex at seven"], "open_hypotheses": []})
     assert home.habits.get_snapshot("primary")["profile"] == {"routines": ["retired since May"], "preferences": ["No new meetings on Fridays"], "open_hypotheses": []}
+
+
+@pytest.mark.parametrize("knew, night, after", [
+    ({"routines": ["runs on Tuesdays at seven", "calls his mother on Sundays"]}, {"routines": ["runs on Thursdays at seven", "calls his mother on Sundays"], "no_longer": ["runs on Tuesdays at seven"]},
+     {"routines": ["runs on Thursdays at seven", "calls his mother on Sundays"]}),
+    ({"routines": ["runs on Tuesdays at seven", "runs on Fridays at seven"]}, {"no_longer": ["Runs on Tuesdays at seven."]}, {"routines": ["runs on Fridays at seven"]}),
+    ({"life_priorities": ["works for a bank in Kyiv"]}, {"life_priorities": ["works for a bank in Lviv"], "no_longer": ["He works for a bank in Kyiv"]}, {"life_priorities": ["works for a bank in Lviv"]}),
+    ({"open_hypotheses": ["He prefers mornings for calls"]}, {"preferences": ["He prefers mornings for calls"], "open_hypotheses": [], "no_longer": ["He prefers mornings for calls"]},
+     {"preferences": ["He prefers mornings for calls"], "open_hypotheses": []}),
+    ({"routines": ["walks his dog"]}, {"routines": ["walks his dog"], "no_longer": ["walks his dog"]}, {"routines": []}),
+])
+def test_what_takes_the_place_of_an_entry_stays(home, knew, night, after):  # noqa: F811
+    """`Runs on Thursdays` went out together with `runs on Tuesdays`, because it says it in much the same words."""
+    home.habits.update_dialectical_profile("primary", knew)
+    home.habits.update_dialectical_profile("primary", night)
+    assert home.habits.get_snapshot("primary")["profile"] == after
 
 
 def test_the_time_of_an_output_is_that_of_his_clock(home):  # noqa: F811
@@ -1508,6 +1525,9 @@ def test_a_night_can_answer_in_several_objects(home):  # noqa: F811
     wakings(home)
     dream(home, 'The form is {"insights": ["one to three"], "focus_threads": ["up to four"], "voice_anchor": "optional quote"}. Mine is {"insights": ["He sleeps better."]}')
     assert "optional quote" not in json.dumps(home.get_being()) and home.get_being()["state"]["focus_threads"] == ["his father"]
+    wakings(home)
+    dream(home, "\n".join(json.dumps(part) for part in ({"insights": ["He likes order."], "focus_threads": ["Lviv trip"]}, *({"mental_models": [{"subject": name, "summary": f"{name} is well."}]} for name in ("Olena", "Garden")))))
+    assert home.get_being()["state"]["focus_threads"] == ["Lviv trip"] and {row["subject"] for row in home.store.query("SELECT subject FROM mental_models")} == {"Olena", "Garden"}
 
 
 def test_a_night_does_not_take_a_novel_for_a_friend(home):  # noqa: F811
@@ -1663,6 +1683,24 @@ def test_the_training_gets_what_she_says_now_and_in_her_own_words(home, tmp_path
     folder = Path(export_lora_dataset(home.store, "primary", tmp_path)["output_dir"])
     said = {json.loads(line)["messages"][-1]["content"] for part in ("train", "valid") for line in (folder / f"{part}.jsonl").read_text().splitlines()}
     assert said == {"His daughter is called Alina, not Olena.", "Thank you, sleep well."}
+
+
+def test_the_training_does_not_teach_her_to_write_the_label_of_a_file(home, tmp_path):  # noqa: F811
+    """`Send me the plan as a file.` Her answer in the export was `[Sent file: plan.md]`, so after the training she would have written that and sent nothing."""
+    use = tools_of(home)
+    use("room_file", action="write", path="plan.md", content="Paint the door.")
+    letter(home, "Send me the plan as a file, please.")
+    assert "Delivered" in use("message_creator", file_path="plan.md")
+    folder = Path(export_lora_dataset(home.store, "primary", tmp_path)["output_dir"])
+    assert "Sent file" not in "".join((folder / f"{part}.jsonl").read_text() for part in ("train", "valid"))
+
+
+def test_a_file_with_a_long_path_can_be_replaced(home):  # noqa: F811
+    """The earlier version gets the whole path as its name, and no usual disk takes more than 255 bytes."""
+    use, path = tools_of(home), "/".join(["\u041f\u043e\u0434\u043e\u0440\u043e\u0436\u0456 \u0437 \u0434\u0456\u0442\u044c\u043c\u0438 \u0432\u043b\u0456\u0442\u043a\u0443"] * 11 + ["day.md"])
+    assert "Saved" in use("room_file", action="write", path=path, content="first") and "Saved" in use("room_file", action="write", path=path, content="second")
+    kept, = (one for one in (home.config.rooms_dir / "primary" / ".versions").iterdir() if one.is_file())
+    assert kept.read_text() == "first" and kept.name.endswith("day.md") and use("room_file", action="read", path=path).strip().endswith("second")
 
 
 def test_the_training_does_not_teach_her_the_words_of_others(home, tmp_path):  # noqa: F811

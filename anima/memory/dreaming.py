@@ -41,7 +41,7 @@ _DREAM_KEYS = {"insights", "focus_threads", "mental_models", "creator_profile", 
 
 def _extract_dream(text: str) -> dict[str, Any] | None:
     """The last JSON object with a dream in a reply. Thoughts and drafts can stand before it. None if it was cut off."""
-    found, at = None, 0
+    found, last, at = None, set(), 0
     while (at := text.find("{", at)) >= 0:
         try:
             value, end = json.JSONDecoder(strict=False).raw_decode(text, at)
@@ -50,8 +50,11 @@ def _extract_dream(text: str) -> dict[str, Any] | None:
                 found = None
             at += 1
             continue
-        if parts := value.keys() & _DREAM_KEYS:  # some write an object for each part. One that begins anew was a draft, or the form
-            found, at = value if parts & (found or value).keys() else {**found, **value}, end
+        if parts := value.keys() & _DREAM_KEYS:  # some write an object for each part, or for each mental model. What was there before one that begins anew was a draft, or the form
+            goes_on = found and (not parts & found.keys() or len(parts) == 1 and parts == last)
+            if goes_on and parts == last == {"mental_models"}:
+                value = {**value, "mental_models": [one for each in (found, value) for one in _models_in(each["mental_models"])]}
+            found, last, at = {**found, **value} if goes_on else value, parts, end
         else:
             at += 1
     return found

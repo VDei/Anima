@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import time
 from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
@@ -360,7 +361,7 @@ def _image_attachment_hints(raw_attachments: Any, message_id: Any, *, sender_typ
                 rpath = rpath[:77].rstrip() + "…"
             hints.append(f"[sent room image: {rpath} — use `room_file` with `action='view_page'` to inspect again]")
             continue
-        if kind != "image" and not mime.startswith("image/"):
+        if kind != "image" and (kind == "document" or not mime.startswith("image/")):
             continue
         label = str(att.get("filename") or "image").strip() or "image"
         if len(label) > 80:
@@ -441,13 +442,29 @@ def alarm_ahead(state: dict[str, Any], since: str = "") -> str:
     return alarm if _lies_ahead(alarm, since) else ""
 
 
+_HOUR_OF_A_PART = r"\(20\d\d-\d\d-\d\d \d\d:\d\d[^()]*\)"  # as the home writes it, see keep_both() in episode.py
+_PARTS_RE = re.compile(rf"\S.*?(?:[.!?;](?=\s|\Z)(?:\s*{_HOUR_OF_A_PART})?|\n|\Z)", re.DOTALL)
+
+
+def left_out(plan: str, said: str) -> str:
+    """The parts of a plan that another text does not hold. Many models write their plan anew each time, all of it in the order of the hours."""
+    flat = lambda text: " ".join(re.sub(_HOUR_OF_A_PART, "", text).casefold().split()).strip(" .!?;")  # noqa: E731
+    there = flat(said)
+    return " ".join(part.strip() for part in _PARTS_RE.findall(plan) if flat(part) not in there)
+
+
+def with_hour(part: str, hour: str) -> str:
+    """A part of a plan with its hour behind it, if the home has not written one there already."""
+    return part if re.search(rf"{_HOUR_OF_A_PART}\s*\Z", part) else f"{part} ({hour})"
+
+
 def alarm_holds(state: dict[str, Any], decision: dict[str, Any], hour: str, since: str = "") -> str:
     """The hour that she has chosen before, if it counts beside the `hour` that she has named now. A nap before it takes back nothing that she has
     promised for it, nor does a longer sleep if it has come during this waking. Many models say their plan again each time. Only with a time on the
     clock they mean it for that time."""
     alarm = "" if decision.get("done") else alarm_ahead(state, since)
-    plan, said = (str(one.get("intention") or "").strip(" .") for one in (state, decision))
-    keeps_plan = bool(plan) and (not said or said == plan and not decision.get("wake_at")) and (
+    plan, said = (str(one.get("intention") or "") for one in (state, decision))
+    keeps_plan = bool(plan) and (not said or not decision.get("wake_at") and not left_out(plan, said) and not left_out(said, plan)) and (
         hour[:16] <= alarm[:16] or alarm <= datetime.now(timezone.utc).isoformat(timespec="seconds"))
     return alarm if not decision.get("chosen") or keeps_plan else ""
 

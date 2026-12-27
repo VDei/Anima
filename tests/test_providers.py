@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
@@ -535,6 +536,12 @@ def test_chatgpt_siwc_security_refresh_and_sse_edge_cases(tmp_path: Path) -> Non
         assert saved.get("client_id") != FIRST_CLIENT
 
         # Missing required scope chatgpt.tokens.use.direct rejected
+        for query, shown in (("error=access_denied", "Not connected"), ("code=c1", "Almost done")):  # it said `Connected to Anima` before anybody knew
+            pressed = auth.begin_oauth(open_browser=False, timeout=5.0)
+            state = urllib.parse.parse_qs(urllib.parse.urlparse(pressed["url"]).query)["state"][0]
+            with urllib.request.urlopen(f"{pressed['redirect_uri']}?{query}&state={state}", timeout=5) as tab:
+                assert shown in tab.read().decode()
+            pressed["thread"].join(timeout=5.0)
         started2 = auth.begin_oauth(open_browser=False, timeout=5.0)
         qs2 = urllib.parse.parse_qs(urllib.parse.urlparse(started2["url"]).query)
         captured_nonce["value"] = qs2["nonce"][0]

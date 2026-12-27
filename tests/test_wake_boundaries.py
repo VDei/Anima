@@ -4545,8 +4545,9 @@ def test_background_failure_notice_is_durable_and_scoped(home, notify, outcome):
         category = "subagent_interrupted" if outcome in ("lost", "interrupted") else "subagent_failed"
         assert signal["category"] == category and signal["severity"] == ("urgent" if notify else "normal")
         assert bool(home.get_being(nora)["wake_requested_at"]) is notify and "without a report" in signal["summary"]
-    else:
-        assert not queue
+    else:  # he has stopped it on the page. She does not wake up for that, but no longer waits for a report
+        signal, = queue
+        assert signal["severity"] == "normal" and "Your creator has stopped it" in signal["summary"] and not home.get_being(nora)["wake_requested_at"]
 
 
 @pytest.mark.parametrize("alternate", [True, False])
@@ -4717,7 +4718,7 @@ def test_restart_tells_owner_only_about_unexpected_worker_interruption(home, req
     assert home.subagents.get_task(task["id"])["status"] == ("interrupted" if stop == "close" else "cancelled")
     assert not home.monitors.unconsumed_signals("primary")
     assert [a["category"] for a in home.monitors.unconsumed_signals(nora)] == (
-        ["subagent_interrupted"] if stop == "close" else []
+        ["subagent_interrupted"] if stop == "close" else ["subagent_cancelled"] if stop == "cancel" else []  # he has stopped it: she does not wait for a report
     )
     assert bool(home.get_being(nora)["wake_requested_at"]) is (requested and stop == "close")
     assert not home.store.query("SELECT * FROM pending_task_notices")

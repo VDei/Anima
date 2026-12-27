@@ -590,8 +590,8 @@ class ChatGPTAuth:
                 got_callback.set()
                 html = (
                     "<!doctype html><html><body style='font-family:system-ui;padding:40px;text-align:center'>"
-                    "<h2>Connected to Anima</h2>"
-                    "<p>You can close this tab and return to Anima.</p>"
+                    + ("<h2>Almost done</h2><p>Return to Anima. It shows whether the sign-in has worked. You can close this tab.</p>" if qs.get("code") and not qs.get("error")
+                       else "<h2>Not connected</h2><p>Return to Anima to see why. You can close this tab.</p>") +
                     "</body></html>"
                 ).encode("utf-8")
                 self.send_response(200)

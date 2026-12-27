@@ -139,15 +139,17 @@ def strip_markdown_for_speech(text: str) -> str:
     s = re.sub(r"https?://\S+", " ", s)
     # Inside a word or between numbers these signs are meant: olena_koval@example.org, 3*4 m, 3 * 4 m. A row of them is looked at once, however long.
     s = re.sub(r"(?<=\d) ([*~>]) (?=\d)", r"\1", s)
-    s = re.sub(r"(?<!\w)[*_~#>]+|(?<![*_~#>])[*_~#>]+(?!\w)", "", s)
+    s = re.sub(r"(?m)^[ \t]*>[> \t]*", "", s)  # the marks of a quotation
+    s = re.sub(r">(?=\s?=?\s?\d)", "\x01", s)  # a limit: `> 38.5 °C`
+    s = re.sub(r"(?<!\w)[*_~#>]+|(?<![*_~#>])[*_~#>]+(?!\w)", "", s).replace("\x01", ">")
     s = re.sub(r"\s+", " ", s)
     return s.strip()
 
 
 def leaves_something_out(text: str) -> bool:
-    """Whether a voice note of this text would lack an address or a code, or could not spell it. He needs them in writing."""
+    """Whether a voice note of this text would lack an address, a code or the sign of a limit, or could not spell it. He needs them in writing."""
     # Also gov.ua/forms/12, t.me/+AbC and nas.local:5000, but not Booking.com, which he can remember. And #45*78, the code of a door.
-    return bool(re.search(r"`|~~~|https?://|\bwww\.|(?i:\w\.[a-z]{2,}(?:/\S|:\d))|\]\(|\S@\S|#\d|\d#", text))
+    return bool(re.search(r"`|~~~|https?://|\bwww\.|(?i:\w\.[a-z]{2,}(?:/\S|:\d))|\]\(|\S@\S|#\d|\d#|(?<!\w)[~<>≤≥]=?\s?\d", text))
 
 
 def detect_language_code(text: str, default: str = "uk-UA") -> str:
@@ -689,6 +691,7 @@ class TTSEngine:
                             audio_encoding=audio_encoding,
                             speaking_rate=rate,
                         ))
+                        self._record_usage(slot, len(chunk))  # Google counts it, whatever becomes of the next one
 
                     audio_parts: list[bytes]
                     if audio_encoding == "OGG_OPUS" and len(parts) > 1:
@@ -703,7 +706,6 @@ class TTSEngine:
                         audio = b"".join(parts)
                         audio_parts = [audio]
 
-                    self._record_usage(slot, total_chars)
                     saved_path = ""
                     if persist_cache:
                         with self._cache_lock:

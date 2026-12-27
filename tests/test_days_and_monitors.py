@@ -1080,6 +1080,13 @@ def test_a_text_that_she_has_read_on_the_page_is_found_there(home, site, markup,
     assert home.monitors.run_monitor(shop)["state"]["down"] != there
 
 
+def test_a_number_in_brackets_that_has_grown_is_not_the_old_one(home, site):
+    site.status, site.body = 200, "<p>Free places <b>(12)</b>. Now 9,99<sup>1</sup> \u20ac</p>".encode()
+    for text, there in (("Free places (1)", False), ("Free places (12)", True), ("9,99^(1) \u20ac", True)):
+        monitor = home.monitors.add_monitor(kind="http", name=text[:12] + str(there), config={"url": site.url, "allow_private": True, "must_contain": text})
+        assert home.monitors.run_monitor(monitor)["state"]["down"] != there
+
+
 def test_a_disk_that_stays_full_is_told_once_a_day_and_when_it_gets_worse(home, monkeypatch):
     """She was woken twenty times a day with the same sentence, also at night."""
     full, minutes = [92.0], [0]

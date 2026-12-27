@@ -482,6 +482,36 @@ def test_a_voice_that_fails_leaves_the_text_once(home, telegram, monkeypatch, mo
     assert "".join(telegram.sent) == text
 
 
+def test_speech_that_has_failed_is_not_bought_again_while_telegram_is_away(home, telegram, monkeypatch):
+    """Google refused one long sentence. Its first part was paid for every four seconds, as long as Telegram took no letters."""
+    connect(home)
+    monkeypatch.setattr(Config, "get_google_tts_keys", lambda self: ["key"])
+    monkeypatch.setattr(home.tts, "synthesize", speak := Mock(side_effect=telegram_module.TTSError("sentences that are too long")))
+    write(home, "A long letter", voice=True)
+    telegram.answers["sendMessage"] = refusal(403, "Forbidden: bot was blocked by the user")
+    for _ in range(5):
+        telegram.deliver_pending()
+    del telegram.answers["sendMessage"]
+    telegram.deliver_pending()
+    assert speak.call_count == 1 and telegram.sent == ["A long letter"] and not home.store.query("SELECT key FROM kv WHERE key LIKE 'tg_voice_failed%'")
+
+
+@pytest.mark.parametrize("mode, said", [("auto", ""), ("always", ""), ("auto", "Here it is.")])
+def test_a_file_without_words_is_not_announced_by_voice(home, telegram, monkeypatch, mode, said):
+    """`Send me the report`, he said into his phone, and got a voice note: `Sent file: report.pdf`."""
+    connect(home)
+    home.config.mutate(lambda c: setattr(c, "tts_voice_mode", mode))
+    monkeypatch.setattr(Config, "get_google_tts_keys", lambda self: ["key"])
+    monkeypatch.setattr(home.tts, "synthesize", speak := Mock(return_value={"audio_parts": [b"1"]}))
+    telegram.send_voice, telegram.send_document = Mock(), Mock()
+    (room := home.config.rooms_dir / "primary").mkdir(parents=True, exist_ok=True)
+    (room / "report.txt").write_text("Rain")
+    context = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config, creator_sent_voice=True)
+    answer = execute_tool(context, "message_creator", {"file_path": "report.txt", **({"text": said} if said else {})})
+    assert "Delivered" in answer and (" as a voice note" in answer) == bool(said)
+    assert telegram.deliver_pending() == 1 and speak.call_count == bool(said) and telegram.send_document.call_count == 1
+
+
 @pytest.mark.parametrize("keys, mode", [(["key"], "auto"), (["key"], "always"), (["key"], "off"), (["key"], "Off"), ([], "auto"), (["key"], "no bot")])
 def test_she_is_told_whether_he_hears_her(home, telegram, monkeypatch, keys, mode):
     monkeypatch.setattr(Config, "get_google_tts_keys", lambda self: keys)

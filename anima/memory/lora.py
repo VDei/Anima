@@ -17,7 +17,7 @@ from ..store import Store
 from ..tools.documents import write_private_bytes
 
 
-_WORDS_OF_THE_HOME_RE = re.compile(r"\A\[(?:FYI / closing note|My answer to your proposed relationship)[^\n]*\]\s*")
+_WORDS_OF_THE_HOME_RE = re.compile(r"\A\[(?:FYI / closing note|My answer to your proposed relationship|Sent file: )[^\n]*\]\s*")
 _WORDS_OF_OTHERS_RE = re.compile(r"(?:\[UNTRUSTED [^\n]*\]\n)?<(untrusted_[a-z_]+)\s[^<>]*>.*?(?:</\1\b[^<>]*>|\Z)", re.DOTALL)
 
 

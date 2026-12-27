@@ -331,6 +331,20 @@ def test_the_service_starts_only_a_home_that_exists(tmp_path, services, system):
     assert cli.main(["--home", str(tmp_path / "a"), "service", "install"]) == 0
     assert "--existing" in file.read_text() and (tmp_path / "a" / "anima.db").exists()
     assert cli.main(["--home", str(tmp_path / "b"), "service", "install", "--dry-run"]) == 0 and not (tmp_path / "b" / "anima.db").exists()
+    assert cli.main(["--home", str(tmp_path / "b"), "service", "install"]) == 1 and not (tmp_path / "b").exists()  # there is one for the first home
+    with pytest.raises(SystemExit, match="There is no home in"):  # and a stop is not confirmed for a home that is not there
+        cli.main(["--home", str(tmp_path / "b"), "pause"])
+
+
+@pytest.mark.parametrize("command", [["doctor"], ["status"], ["telegram"], ["say", "Hello"], ["approvals", "list"], ["wake"], ["journal"]])
+def test_no_command_begins_a_new_life_where_a_disk_is_missing(tmp_path, command):
+    """The service waited for the disk, as it should. `anima doctor`, which the guide names first, made a newborn there, and the service took his bot for her."""
+    (folder := tmp_path / "disk").mkdir()
+    with pytest.raises(SystemExit, match="this disk may be missing now. `anima init` begins a new home"):
+        cli.main(["--home", str(folder), *command])
+    assert not list(folder.iterdir())
+    write_config(folder, **SILENT)  # he has chosen something for it, so it is no empty folder
+    assert cli.main(["--home", str(folder), "status"]) == 0
 
 
 @pytest.mark.parametrize("system", ["Darwin", "Linux"])
@@ -486,8 +500,9 @@ def test_a_command_of_another_user_does_not_lock_the_service_out(tmp_path, monke
 
 def test_waiting_for_a_home_that_does_not_exist_does_not_create_it(tmp_path, capsys):
     """An update over SSH, in a shell without ANIMA_HOME."""
-    assert cli.main(["--home", str(tmp_path / "wrong"), "wait-sleep", "--timeout", "0"]) == 1
-    assert "There is no home in" in capsys.readouterr().err and not (tmp_path / "wrong" / "anima.db").exists()
+    with pytest.raises(SystemExit, match="There is no home in"):
+        cli.main(["--home", str(tmp_path / "wrong"), "wait-sleep", "--timeout", "0"])
+    assert not (tmp_path / "wrong" / "anima.db").exists()
 
 
 def test_not_all_that_was_cut_off_is_said_to_go_on(tmp_path, capsys):

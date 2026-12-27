@@ -51,10 +51,17 @@ def _is_lost(cfg: Config) -> bool:
     return bool(_copies(cfg)) and not (cfg.db_path.exists() and cfg.db_path.stat().st_size)
 
 
-def _world(args: argparse.Namespace, *, existing: bool = False) -> World:
+def _need_home(cfg: Config, existing: bool | None = None) -> None:
+    """With `existing` it must be there: what stops her must not be confirmed for another one. Otherwise its settings are enough. An empty folder can be
+    the place of a disk that is missing: a service waits for it, and would go on with a home that any command had begun there."""
+    if (existing or existing is None and not cfg.config_path.exists()) and not cfg.db_path.exists() and not _is_lost(cfg):
+        raise SystemExit(f"There is no home in {cfg.home}. Name the right one with --home or ANIMA_HOME. If it lies on a disk of its own, this disk may be "
+                         "missing now. `anima init` begins a new home.")
+
+
+def _world(args: argparse.Namespace, *, existing: bool | None = None) -> World:
     cfg = Config.load(args.home)
-    if existing and not cfg.db_path.exists() and not _is_lost(cfg):  # what stops her must not be confirmed for a home that is not there
-        raise SystemExit(f"There is no home in {cfg.home}. Name the right one with --home or ANIMA_HOME. If it lies on a disk of its own, this disk may be missing now.")
+    _need_home(cfg, existing)
     if _is_lost(cfg):
         raise SystemExit(f"The database {cfg.db_path} is missing or empty, but there are daily copies of it. `anima doctor` says how to go "
                          f"back to one. To begin a new life in this home, move the folder {cfg.backups_dir} away first.")
@@ -69,7 +76,7 @@ def _resident_id(w: World, ref: str) -> str:
 
 
 def cmd_init(args: argparse.Namespace) -> int:
-    w = _world(args)
+    w = _world(args, existing=False)
     try:
         if args.model and (problem := w.router.problem_with(args.model)):
             raise ValueError(problem)
@@ -176,7 +183,7 @@ def cmd_say(args: argparse.Namespace) -> int:
 
 
 def cmd_model(args: argparse.Namespace) -> int:
-    w = _world(args)
+    w = _world(args, existing=False)
     try:
         w.ensure_initialized()
         if not args.spec:
@@ -335,10 +342,8 @@ def cmd_service(args: argparse.Namespace) -> int:
 
     cfg = Config.load(args.home)
     if args.action == "install":
-        if not args.dry_run and not cfg.db_path.exists():  # the service starts only a home that exists
-            _world(args).close()
-        try:
-            res = install_service(cfg, mode=args.mode, dry_run=args.dry_run)
+        try:  # the service starts only a home that exists
+            res = install_service(cfg, mode=args.mode, dry_run=args.dry_run, begin=lambda: cfg.db_path.exists() or _world(args, existing=False).close())
         except (OSError, RuntimeError) as exc:
             print(f"The service was not started. {exc}", file=sys.stderr)
             return 1
@@ -425,12 +430,12 @@ def cmd_computer(args: argparse.Namespace) -> int:
         w.close()
 
 
-def cmd_computer_bridge(args: argparse.Namespace) -> int:
+def cmd_computer_bridge(args: argparse.Namespace) -> int:  # it can also run on a computer without a home
     """Run an authenticated local Computer Use bridge (DeskDive or native OS) for a remote VPS/Android Anima."""
     import secrets
     from .tools.deskdive import create_bridge_server, find_deskdive_binary
 
-    w = _world(args)
+    w = _world(args, existing=False)
     try:
         if not args.token:
             _which_token_counts(w.config, w.config.computer_use_token, "COMPUTER_USE_TOKEN", '"computer_use_token"')
@@ -644,9 +649,7 @@ def cmd_pause(args: argparse.Namespace, paused: bool) -> int:
 def cmd_wait_sleep(args: argparse.Namespace) -> int:
     """Wait for sleeping residents and for active jobs and deliveries to finish."""
     cfg = Config.load(args.home)
-    if not cfg.db_path.exists() and not _is_lost(cfg):  # over SSH the usual variables are not always set
-        print(f"There is no home in {cfg.home}. Name the right one with --home or ANIMA_HOME.", file=sys.stderr)
-        return 1
+    _need_home(cfg, True)  # over SSH the usual variables are not always set
     w = _world(args)
     try:
         deadline, told = time.monotonic() + float(args.timeout), False
@@ -690,6 +693,7 @@ def cmd_release_note(args: argparse.Namespace) -> int:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     cfg, w = Config.load(args.home), None
+    _need_home(cfg)
     try:
         try:
             if _is_lost(cfg):

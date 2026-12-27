@@ -19,10 +19,11 @@ from ..config import Config
 from ..store import Store, utc_now
 
 
-_NOTHING_NEW_RE = re.compile(  # `No new meetings on Fridays` is his wish
-    r"(?:(?:nothing|none)\s+(?:\w+\s+)?(?:new|changed|observed|noted|yet)|no\s+(?:(?:new|other|significant|major|notable)\s+)?(?:routines?|preferences?|habits?|priorit\w+|hypothes\w+|observations?|insights?|"
-    r"information|patterns?|entries|changes?|updates?)|no\s+(?:\w+\s+){1,2}(?:observed|noted|detected))(?:\s+\w+){0,4}\W*", re.IGNORECASE)
-_NOTHING = {"", "-", "none", "null", "n/a", "nothing", "nothing new", "unchanged", "no change", "no changes", "same as before", "not enough data"}
+_NOTHING_NEW_RE = re.compile(  # `No new meetings on Fridays` and `No updates on weekends` are his wishes, so only words of the form may follow
+    r"(?:no|none|nothing)\s+(?:\w+\s+){0,3}?(?:(?:were|was|have\s+been|has\s+been)\s+)?(?:observed|noted|detected|identified|found|learned)\b.*"
+    r"|(?:no|none|nothing|not|same|unchanged)(?:\s+(?:new|other|significant|major|notable|further|routines?|preferences?|habits?|priorit\w+|hypothes\w+|observations?|insights?|information|data|"
+    r"patterns?|entries|changes?|changed|updates?|enough|yet|so\s+far|this\s+(?:time|week|night)|as\s+before|at\s+all|to\s+(?:report|add|note)))*(?:\s+since\b.*)?\W*", re.IGNORECASE | re.DOTALL)
+_NOTHING = {"", "-", "none", "null", "n/a", "nothing", "nothing new", "unchanged", "no change", "no changes"}
 
 
 def texts_in(value: Any) -> list[str]:
@@ -33,10 +34,14 @@ def texts_in(value: Any) -> list[str]:
     return [text for text in said if text]
 
 
+def _same(one: str, other: str) -> bool:
+    return " ".join(one.casefold().split()).strip(" .") == " ".join(other.casefold().split()).strip(" .")
+
+
 def _alike(one: str, other: str) -> bool:
     """Whether two entries of the profile are about the same. `Runs in the morning` and `drinks coffee in the morning` are not."""
     a, b = (set(re.findall(r"\w{4,}", text.casefold())) for text in (one, other))
-    return 2 * len(a & b) > max(len(a), len(b)) or " ".join(one.casefold().split()).strip(" .") == " ".join(other.casefold().split()).strip(" .")
+    return 2 * len(a & b) > max(len(a), len(b)) or _same(one, other)
 
 
 def confidence_in(value: Any, usual: float) -> float:
@@ -265,7 +270,7 @@ class HabitTracker:
         if not self.config.life_partner_mode:
             return {}
         prof: dict[str, Any] = {}
-        over = texts_in(updates.get("no_longer"))
+        over: dict[str, list[str]] = {}
 
         def _merge_list(key: str, cap: int = 8, *, allow_clear: bool = False) -> None:
             if key not in updates:
@@ -273,24 +278,27 @@ class HabitTracker:
             raw = updates.get(key)
             if raw is None:
                 return
-            cleaned, old = [cut_short(text, 200) for text in texts_in(raw) if not _NOTHING_NEW_RE.fullmatch(text)], prof.get(key, [])
+            cleaned, old = [cut_short(text, 200) for text in texts_in(raw) if not _NOTHING_NEW_RE.fullmatch(text) and text not in over.get(key, ())], prof.get(key, [])
             # Many models name only what is new. A list takes the place of the old one if it repeats most of it, or if there is nothing new in it.
             missing = [text for text in old if not any(_alike(text, new) for new in cleaned)]
             if cleaned and (not isinstance(raw, list) or 2 * len(missing) >= len(old) and not set(cleaned) <= set(old)):
-                cleaned += [text for text in missing if not any(_alike(text, ended) for ended in over)]
+                cleaned += missing
             if cleaned or allow_clear and raw == []:
                 prof[key] = list(dict.fromkeys(cleaned))[:cap]
 
         # Read and write under one lock, or the slower of two writers undoes the other.
         with self.store.tx():
             prof.update(self.get_snapshot(being_id).get("profile") or {})
+            known = {key: entries for key, entries in prof.items() if isinstance(entries, list)}
+            for ended in texts_in(updates.get("no_longer")):  # only of what the home knew before: what has taken its place is said in much the same words
+                same = any(_same(text, ended) for entries in known.values() for text in entries)
+                for key, entries in known.items():
+                    over.setdefault(key, []).extend(text for text in entries if (_same if same else _alike)(text, ended))
+            prof.update({key: [text for text in entries if text not in over.get(key, ())] for key, entries in known.items()})
             _merge_list("routines", 6)
             _merge_list("preferences", 6)
             _merge_list("life_priorities", 6)
             _merge_list("open_hypotheses", 4, allow_clear=True)
-            for key in prof:
-                if isinstance(prof[key], list):
-                    prof[key] = [text for text in prof[key] if not any(_alike(text, ended) for ended in over)]
             self._save_part(being_id, profile=prof)
         return prof
 

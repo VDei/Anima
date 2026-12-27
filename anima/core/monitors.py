@@ -266,7 +266,7 @@ def _seen_text(markup: str) -> str:
 
 def _squeezed(text: str) -> str:
     """Without the blanks, for a price or word in which a tag stands: `€<b>199</b>`. And without the marks that `with_bars` puts around a raised number."""
-    return re.sub(r"[\s^()]+", "", text)
+    return re.sub(r"\s+", "", re.sub(r"\^\(([^()]*)\)", r"\1", text))
 
 
 def _text_hash(text: str) -> str:

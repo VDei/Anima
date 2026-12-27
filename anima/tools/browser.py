@@ -593,7 +593,7 @@ def create_browser_bridge_server(
 
     class BridgeHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
-        timeout = 15  # whoever connects and says nothing must not use up all connections
+        timeout = 60  # whoever connects and says nothing must not use up all connections. A picture of a long page needs its time on a slow line
 
         def log_message(self, format: str, *args: Any) -> None:
             return

@@ -325,6 +325,74 @@ def test_an_approved_letter_arrives_word_for_word(home, smtp, subject):
     assert str(got["To"]) == "info@xn--mller-heizung-wob.de"
 
 
+@pytest.mark.parametrize("name", ["M\u00fcller".encode(), "M\u00fcller".encode("cp1252"), "\u041e\u043b\u0435\u043d\u0430".encode("cp1251")])
+@pytest.mark.parametrize("field", ["To", "Cc"])
+def test_a_raw_name_among_the_recipients_does_not_stop_the_mailbox(home, folder, name, field):
+    """An old program had not coded the name of his colleague. His letter never came, and no later one, and no alarm."""
+    raw = letter(subject="The offer", To="mica@example.org", Cc="NAME <anna@firm.example>") if field == "Cc" else letter(subject="The offer", To="NAME <anna@firm.example>, mica@example.org")
+    (folder / "1.eml").write_bytes(raw.replace(b"NAME", name))
+    (folder / "2.eml").write_bytes(letter("bank@example.net", "Payment failed"))
+    poll(home)
+    text, = received(home)
+    assert "anna@firm.example" in text and [one["title"].partition(": ")[2] for one in alerts(home)] == ["Payment failed"]
+
+
+@pytest.mark.parametrize("to, copy, said", [
+    ('"mica@example.org" <mica@example.org>', "", False), ("mica@example.org", "Mica <Mica@example.org>", False), ("mica@example.org", "Anna <anna@firm.example>", True),
+])
+def test_a_letter_to_her_alone_is_for_her_also_if_the_home_does_not_know_its_address(home, folder, to, copy, said):
+    """Outlook writes the address once more as the name, and she read that the letter had gone to several."""
+    (folder / "1.eml").write_bytes(letter(To=to, **({"Cc": copy} if copy else {})))
+    poll(home)
+    assert ("can be meant for one of them" in received(home)[0]) == said
+
+
+def test_one_letter_that_the_home_cannot_handle_does_not_keep_back_the_others(home, folder, monkeypatch):
+    """Whatever is wrong in it: at each look the same letter failed, and all behind it waited for ever."""
+    whole = home.email_channel._who_else_has_it
+    monkeypatch.setattr(home.email_channel, "_who_else_has_it", lambda parsed: 1 // 0 if parsed["subject"] == "Odd" else whole(parsed))
+    for n, subject in enumerate(("Odd", "Fine", "Fine too")):
+        (folder / f"{n}.eml").write_bytes(letter(subject=subject))
+    for _ in range(mail.ATTEMPTS):
+        with pytest.raises(ZeroDivisionError):
+            poll(home)
+    poll(home, 2)
+    assert [re.search(r"Subject: (.*)", text)[1] for text in received(home)] == ["Fine", "Fine too"] and [one["title"] for one in alerts(home)] == ["A letter in the mailbox could not be read"]
+
+
+@pytest.mark.parametrize("fetched", [
+    [], ["from imap.example.net by mac with IMAP4-SSL getmail6 msgid:1 for <mica@example.org>; {now}"],
+    ["by mac.local (Postfix, from userid 501) id 4; {now}", "from imap.example.net [192.0.2.1] by mac with IMAP (fetchmail-6.4.39) for <mica@localhost> (single-drop); {now}"],
+])
+def test_an_old_letter_that_a_program_has_only_now_fetched_is_old(home, folder, fetched):
+    """The first run of getmail brought the whole mailbox. Each bill since 2019 was an alarm of today, and six of them woke her."""
+    then = datetime(2019, 5, 1, tzinfo=timezone.utc)
+    lines = "".join(f"Received: {line.format(now=format_datetime(datetime.now(timezone.utc)))}\r\n" for line in fetched).encode()
+    lines += f"Received: from shop.example.net by mx.example.net with ESMTPS; {format_datetime(then)}\r\n".encode()
+    (folder / "1.eml").write_bytes(lines + letter("shop@example.net", "Payment failed", date=then))
+    (folder / "2.eml").write_bytes(lines.replace(b"2019", str(datetime.now().year).encode()).replace(b"01 May", datetime.now(timezone.utc).strftime("%d %b").encode())
+                                   + letter("shop@example.net", "Security alert on DiskStation", date=datetime(1970, 1, 2, tzinfo=timezone.utc)))  # its sender has a wrong clock
+    poll(home)
+    assert [one["title"].partition(": ")[2] for one in alerts(home)] == ["Security alert on DiskStation"]
+
+
+def test_his_address_that_he_takes_out_and_enters_again_during_a_look_loses_no_letter(home, folder, monkeypatch):
+    take_apart = mail._parse_entry
+
+    def meanwhile(raw):
+        home.config.mutate(lambda c: setattr(c, "email_allowed_senders", ["boss@exmaple.com"]))  # a slip
+        return take_apart(raw)
+
+    poll(home)
+    (folder / "1.eml").write_bytes(letter(subject="The doctor on Thursday"))
+    monkeypatch.setattr(mail, "_parse_entry", meanwhile)
+    poll(home)
+    monkeypatch.setattr(mail, "_parse_entry", take_apart)
+    home.config.mutate(lambda c: setattr(c, "email_allowed_senders", [CREATOR]))
+    poll(home, 2)
+    assert len(received(home)) == 1
+
+
 def test_an_address_that_looks_like_another_one_is_told_when_he_decides(home):
     """`support@\u0430\u0440\u0440\u04cf\u0435.com` was all that he saw, and the letter went to `xn--80ak6aa92e.com`."""
     for to, told in (("support@\u0430\u0440\u0440\u04cf\u0435.com", "xn--80ak6aa92e.com"), ("Olena <olena@example.org>", ""), ("\u041e\u043b\u0435\u043d\u0430 <olena@example.org>", "")):
@@ -343,10 +411,11 @@ def test_a_letter_of_his_own_that_comes_back_is_not_taken_for_hers(home, folder,
     (folder / "2.eml").write_bytes(report("failed", "Not found", to="ann@xn--mller-kva.example"))
     poll(home)
     assert sum("came back" in one["title"] for one in alerts(home)) == 1
-    marked = report("failed", "Not found", to="ann@firm.example").replace(b"Subject: Offer\r\n\r\nHi", b"Subject: [EXTERNAL] Rent  contract\r\n\r\nHi")
-    (folder / "3.eml").write_bytes(marked)
-    poll(home)
-    assert sum("came back" in one["title"] for one in alerts(home)) == 2
+    for n, (subject, told) in enumerate([("Re: Rent contract", 1), ("[EXTERNAL] AW: Rent contract", 1), ("Re[2]: Rent contract", 1), ("Rent contract 4711, second reminder", 1), ("[EXTERNAL] Rent  contract", 2)]):
+        marked = report("failed", "Not found", to="ann@firm.example").replace(b"Subject: Offer\r\n\r\nHi", f"Subject: {subject}\r\n\r\nHi {n}".encode())
+        (folder / f"{n + 3}.eml").write_bytes(marked.replace(b"Message-ID: <", f"Message-ID: <{n}".encode()))
+        poll(home)
+        assert sum("came back" in one["title"] for one in alerts(home)) == told, subject
 
 
 @pytest.mark.parametrize("sender", [
