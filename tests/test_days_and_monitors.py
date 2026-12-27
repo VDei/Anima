@@ -388,6 +388,35 @@ def test_three_mirrors_keep_the_newest_busy_details(home, position):
     assert "Second" in tools_of(home)("connectors", action="meeting_prep")
 
 
+@pytest.mark.parametrize("edit", ["LOCATION", "DESCRIPTION", "ATTENDEE"])
+@pytest.mark.parametrize("switch", [True, False])
+def test_a_revision_of_a_meeting_corrects_details_after_two_calendars_supplied_them(home, edit, switch):
+    def revision(sequence, changed):
+        fields = {f"ATTENDEE;CN={changed}": "mailto:staff@example.com"} if edit == "ATTENDEE" else {edit: changed}
+        return event("Talk", NOON, SEQUENCE=sequence, **fields)
+
+    other = "DESCRIPTION" if edit == "LOCATION" else "LOCATION"
+    extras = {} if switch else {other: "Bring a notebook"}
+    a = calendar(home, revision(1, "Room A"), name="one.ics")
+    b = calendar(home, event("Talk", NOON, SEQUENCE=1, **extras), name="two.ics")
+    home.config.calendar_ics_paths = [str(a), str(b)]
+    monitor = home.monitors.add_monitor(kind="calendar", name="Talks")
+    now = NOON - timedelta(minutes=13)
+    home.monitors.run_monitor(monitor, now_utc=now)
+    first, = home.monitors.unconsumed_signals("primary")
+    assert "Room A" in first["summary"] and ("Bring a notebook" in first["summary"]) == (not switch)
+    with home.store.tx() as c:
+        c.execute("INSERT INTO episodes(id, being_id, trigger, status, started_at, model, system_prompt, messages) "
+                  "VALUES (1, 'primary', 'schedule', 'done', '2026-03-17', '', '', '[]')")
+        c.execute("UPDATE life_signals SET episode_id=1, consumed_at=created_at")
+    calendar(home, revision(2, "Room B"), name=b.name if switch else a.name)
+    home.config.calendar_ics_paths = [str(a), str(b)]
+    for minute in (1, 2):
+        home.monitors.run_monitor(monitor, now_utc=now + timedelta(minutes=minute))
+    correction, = home.monitors.unconsumed_signals("primary")
+    assert "Room B" in correction["summary"] and "Room A" not in correction["summary"]
+
+
 @pytest.mark.parametrize("order", [1, -1])
 @pytest.mark.parametrize("other_uid", ["a", "b"])
 def test_equal_meeting_copies_can_supply_complementary_details(home, order, other_uid):
@@ -864,6 +893,172 @@ def test_a_rolled_back_source_does_not_rewrite_attendance(home, first):
     check()
     a.unlink()
     check()
+
+
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize("kind", ["exclusion", "detached"])
+def test_a_date_only_exception_uses_the_current_series_time(home, order, kind):
+    old = event("Talk", NOON + timedelta(hours=1), SEQUENCE=1, RRULE="FREQ=DAILY;COUNT=3")
+    current = event("Talk", NOON, SEQUENCE=2, RRULE="FREQ=DAILY;COUNT=3",
+                    **({"EXDATE": "20260318"} if kind == "exclusion" else {}))
+    extra = [event("Talk", NOON + timedelta(days=1, hours=3), SEQUENCE=3,
+                   RECURRENCE_ID="20260318")] if kind == "detached" else []
+    calendar(home, *[old, current][::order], *extra)
+    meetings = home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(hours=1), hours_ahead=72)
+    assert [m["start"][8:13] for m in meetings] == ["17T12"] + ["18T15"] * (kind == "detached") + ["19T12"]
+
+
+@pytest.mark.parametrize("answer", ["ACCEPTED", "DECLINED"])
+@pytest.mark.parametrize("newer", ["same", "other", "offline"])
+def test_a_mirror_that_lists_other_guests_has_no_vote(home, answer, newer):
+    home.config.email_allowed_senders = ["ben@example.com"]
+    a = calendar(home, event("Talk", NOON, SEQUENCE=1, **{f"ATTENDEE;PARTSTAT={answer}": "mailto:ben@example.com"}), name="own.ics")
+    b = calendar(home, event("Talk", NOON, SEQUENCE=1 if newer == "same" else 2,
+                             **{"ATTENDEE;PARTSTAT=ACCEPTED": "mailto:ann@example.com"}), name="copy.ics")
+    home.config.calendar_ics_paths = [str(a), str(b)]
+    if newer == "offline":
+        home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(minutes=10))
+        a.unlink()
+    meeting, = home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(minutes=10))
+    assert meeting["declined"] == meeting["transparent"] == (answer == "DECLINED")
+
+
+@pytest.mark.parametrize("old_busy", [False, True])
+def test_an_old_free_calendar_entry_cannot_decline_a_meeting_for_its_owner(home, old_busy):
+    home.config.email_allowed_senders = ["ben@example.com"]
+    a = calendar(home, event("Talk", NOON, SEQUENCE=1, TRANSP="OPAQUE" if old_busy else "TRANSPARENT"), name="own.ics")
+    guest = "ben" if old_busy else "ann"
+    b = calendar(home, event("Talk", NOON, SEQUENCE=2, **{"ATTENDEE;PARTSTAT=DECLINED": f"mailto:{guest}@example.com"}), name="copy.ics")
+    home.config.calendar_ics_paths = [str(a), str(b)]
+    now = NOON - timedelta(minutes=10)
+    home.connectors.fetch_calendar_events(now_utc=now)
+    old = home.store.kv_get("calendar_revisions")
+    old.pop("attendance_version", None)
+    for votes in old["attendance"].values():
+        for vote in votes.values():
+            vote[-1] = bool(vote[-1])  # the old cache knew only busy/free
+    home.store.kv_set("calendar_revisions", old)
+    a.unlink()
+    for _ in range(2):
+        meeting, = home.connectors.fetch_calendar_events(now_utc=now)
+        assert not meeting["transparent"] and not meeting["declined"]
+
+
+def test_calendar_monitor_rechecks_before_the_meeting_when_the_owner_changes(home):
+    home.config.email_allowed_senders = ["ann@example.com"]
+    calendar(home, event("Talk", NOON, **{"ATTENDEE;PARTSTAT=ACCEPTED": "mailto:ben@example.com",
+                                          "ATTENDEE;PARTSTAT=DECLINED": "mailto:ann@example.com"}))
+    home.monitors.add_monitor(kind="calendar", name="Talks")
+    assert home.monitors.tick_due(now_utc=NOON - timedelta(minutes=10))
+    assert not home.monitors.unconsumed_signals("primary")
+    home.config.email_allowed_senders = ["ben@example.com"]
+    assert home.monitors.tick_due(now_utc=NOON - timedelta(minutes=9))
+    meeting, = home.monitors.unconsumed_signals("primary")
+    assert meeting["category"] == "meeting_prep" and meeting["severity"] == "urgent"
+    home.config.email_allowed_senders = ["BEN@example.com"]
+    assert not home.monitors.tick_due(now_utc=NOON - timedelta(minutes=8))
+
+
+@pytest.mark.parametrize("change", ["different owner", "same owners", "during scan", "upgrade"])
+def test_a_calendar_answer_survives_an_outage_only_for_the_same_owners(home, change, monkeypatch):
+    from anima.tools import connectors
+
+    home.config.email_allowed_senders = ["ben@example.com", "ann@example.com"]
+    a = calendar(home, event("Talk", NOON, SEQUENCE=1, **{"ATTENDEE;PARTSTAT=ACCEPTED": "mailto:ben@example.com"}), name="one.ics")
+    b = calendar(home, event("Talk", NOON, SEQUENCE=2, **{"ATTENDEE;PARTSTAT=DECLINED": "mailto:ann@example.com"}), name="two.ics")
+    home.config.calendar_ics_paths = [str(a), str(b)]
+
+    def read():
+        return home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(hours=1))
+
+    assert not read()[0]["transparent"]
+    a.unlink()
+    if change == "upgrade":
+        old = home.store.kv_get("calendar_revisions")
+        old.pop("attendance_for", None)
+        home.store.kv_set("calendar_revisions", old)
+    if change == "during scan":
+        parse = connectors._read_components
+
+        def update(*args, **kwargs):
+            home.config.email_allowed_senders = ["ann@example.com"]
+            return parse(*args, **kwargs)
+
+        monkeypatch.setattr(connectors, "_read_components", update)
+        assert not read()
+    elif change == "same owners":
+        home.config.email_allowed_senders = ["ANN@example.com", "Ben@example.com"]
+    else:
+        home.config.email_allowed_senders = ["ann@example.com"]
+    assert read()[0]["transparent"] == (change != "same owners")
+
+
+@pytest.mark.parametrize("accepted", ["stale", "new", "other calendar"])
+def test_a_mirror_does_not_restore_an_exception_its_own_master_excluded(home, accepted):
+    home.config.email_allowed_senders = ["ben@example.com", "ann@example.com"]
+    first = NOON - timedelta(days=1)
+    series = {"RRULE": "FREQ=DAILY;COUNT=3"}
+    slot = dates(NOON, 1)
+    ben = event("Talk", first, SEQUENCE=2, EXDATE=slot, **series, **{"ATTENDEE;PARTSTAT=DECLINED": "mailto:ben@example.com"})
+    ann = event("Talk", first, SEQUENCE=3, **series, **{"ATTENDEE;PARTSTAT=DECLINED": "mailto:ann@example.com"})
+    old = event("Talk", NOON, SEQUENCE=4 if accepted == "new" else 1, RECURRENCE_ID=slot,
+                **{"ATTENDEE;PARTSTAT=ACCEPTED": "mailto:ben@example.com"})
+    a = calendar(home, ben, old, name="ben.ics")
+    if accepted == "other calendar":
+        ann += "\n" + old.replace("ben@", "ann@")
+    b = calendar(home, ann, name="ann.ics")
+    for sources in ([a, b], [b, a]):
+        home.config.calendar_ics_paths = list(map(str, sources))
+        meetings = home.connectors.fetch_calendar_events(now_utc=first - timedelta(hours=1), hours_ahead=72)
+        assert [m["transparent"] for m in meetings] == [True, accepted == "stale", True]
+
+
+@pytest.mark.parametrize("range_answer", ["ACCEPTED", "DECLINED"])
+def test_a_range_answer_applies_until_the_next_change_in_that_calendar(home, range_answer):
+    home.config.email_allowed_senders = ["ben@example.com", "ann@example.com"]
+    before = "DECLINED" if range_answer == "ACCEPTED" else "ACCEPTED"
+
+    def copies(person, sequence, replies):
+        events = []
+        for n, reply in enumerate(replies):
+            date = NOON + timedelta(days=n * 2 - 1 if n else 0)
+            fields = {"RECURRENCE_ID;RANGE=THISANDFUTURE": dates(date, 1)} if n else {"RRULE": "FREQ=DAILY;COUNT=5"}
+            events.append(event("Talk", date, SEQUENCE=sequence, **fields,
+                                **{f"ATTENDEE;PARTSTAT={reply}": f"mailto:{person}@example.com"}))
+        return calendar(home, *events, name=person + ".ics")
+
+    a = copies("ben", 1, [before, range_answer, before])
+    b = copies("ann", 2, ["DECLINED"] * 3)
+    home.config.calendar_ics_paths = [str(a), str(b)]
+    for _ in range(2):
+        meetings = home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(hours=1), hours_ahead=120)
+        assert [m["transparent"] for m in meetings] == [x == "DECLINED" for x in (before, range_answer, range_answer, before, before)]
+        a.unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("exception", ["EXDATE", "declined", "accepted"])
+def test_a_declined_series_can_be_busy_on_some_days_only(home, exception):
+    home.config.email_allowed_senders = ["ben@example.com", "ann@example.com"]
+    pattern = {"RRULE": "FREQ=DAILY;COUNT=3"}
+    second = dates(NOON + timedelta(days=1), 1)
+    part = "DECLINED" if exception == "accepted" else "ACCEPTED"
+    first = [event("Talk", NOON, SEQUENCE=1, **pattern, **{f"ATTENDEE;PARTSTAT={part}": "mailto:ben@example.com"},
+                   **({"EXDATE": second} if exception == "EXDATE" else {}))]
+    if exception != "EXDATE":
+        first.append(event("Talk", NOON + timedelta(days=1), RECURRENCE_ID=second, SEQUENCE=1,
+                           **{f"ATTENDEE;PARTSTAT={exception.upper()}": "mailto:ben@example.com"}))
+    a = calendar(home, *first, name="one.ics")
+    b = calendar(home, event("Talk", NOON, SEQUENCE=2, **pattern, **{"ATTENDEE;PARTSTAT=DECLINED": "mailto:ann@example.com"}), name="two.ics")
+    home.config.calendar_ics_paths = [str(a), str(b)]
+    for outage in (False, True):
+        meetings = home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(hours=1), hours_ahead=72)
+        # When a detached override itself is missing, its original time
+        # cannot safely be assumed. EXDATE still has the master's time.
+        expected = [True, False, True] if exception == "accepted" else [False, True, False]
+        if outage and exception != "EXDATE":
+            del expected[1]
+        assert [m["transparent"] for m in meetings] == expected, outage
+        a.unlink(missing_ok=True)
 
 
 @pytest.mark.parametrize("excluded", [True, False])

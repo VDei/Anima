@@ -3724,6 +3724,28 @@ def test_connector_calendar_pagination_reaches_every_event(home, action):
     assert "Event 25-0" not in execute_tool(ctx, "connectors", {"action": action, "offset": 25})
 
 
+@pytest.mark.parametrize("action, count, offset, partial, ok", [
+    ("email_inbox", 1, 0, True, True), ("email_inbox", 1, 1, True, False),
+    ("email_bills", 1, 0, True, False), ("email_bills", 15, 0, False, True),
+    ("email_inbox", 15, 15, True, False), ("email_inbox", 15, 15, False, True),
+])
+def test_an_empty_mail_page_with_a_read_error_is_not_a_verified_lookup(home, action, count, offset, partial, ok):
+    cfg = home.config
+    cfg.connectors_enabled = True
+    ctx = ToolContext(home.store, home.memory, "primary", None, cfg.rooms_dir, cfg, connectors=home.connectors)
+
+    def summaries(limit, warnings):
+        if partial:
+            warnings.append("Partial inbox. Invalid message.")
+        return [{"triage": {"category": "other", "severity": "normal"},
+                 "subject": "Hello", "from": "a@example.org", "snippet": "Good morning"}] * count
+
+    with patch.object(home.email_channel, "read_recent_summaries", side_effect=summaries):
+        page = execute_tool(ctx, "connectors", {"action": action, "offset": offset})
+    assert ("Partial inbox" in page) == partial and ("newest 15" in page) == (count == 15)
+    assert ctx.lookup_verified is ok
+
+
 @pytest.mark.parametrize("action", ["email_inbox", "email_bills"])
 def test_connector_mail_pagination_discloses_pending_urgent_items(home, action):
     cfg = home.config
@@ -9441,6 +9463,138 @@ def test_a_feed_fallback_needs_at_least_one_successful_fetch(home, monkeypatch, 
         assert "Nothing was looked up" in result["result_summary"]
 
 
+@pytest.mark.parametrize("inspect", [{"action": "read", "output_id": 1, "offset": 5000},
+                                    {"action": "search", "output_id": 1, "query": "unavailable"},
+                                    {"action": "search", "query": "unavailable"}, {"action": "list"}])
+def test_reading_back_an_offloaded_error_is_not_evidence(home, monkeypatch, inspect):
+    home.config.web_enabled = True
+    home.config.save()
+    error = {"ok": False, "error": "Service unavailable. " * 1200}
+    monkeypatch.setattr("anima.tools.registry.web_search", lambda *a, **kw: error)
+    home.router.complete_with_failover.side_effect = [
+        tool("web_search", query="Museum"), tool("inspect_output", **inspect),
+        (Reply(text="It is open on Sunday.", without_tools=True), "ollama:small")]
+    result = home.subagents.start(being_id="primary", goal="Check the opening hours", run_async=False)
+    assert home.store.query_one("SELECT id FROM tool_outputs")
+    assert not result["ok"] and "Nothing was looked up" in result["result_summary"]
+
+
+@pytest.mark.parametrize("wrapped", [True, False])
+@pytest.mark.parametrize("mixed", [True, False])
+def test_pre_upgrade_feeds_need_at_least_one_successful_source(home, wrapped, mixed):
+    from anima.tools.connectors import wrap_untrusted_external
+    from anima.tools.output_buffer import OutputBuffer
+
+    text = "## Station — error: Feed error: " + "offline " * 1200
+    if mixed:
+        text += "\n\n## Museum (https://museum.example/feed)\n- **Weekend opening hours**"
+    if wrapped:
+        text = wrap_untrusted_external("feeds:read", text)
+    OutputBuffer(home.store).maybe_offload(being_id="primary", episode_id=None, tool_name="feeds",
+                                           label="read", content=text)
+    home.router.complete_with_failover.side_effect = [
+        tool("inspect_output", action="read", output_id=1, offset=4200, limit=6000),
+        (Reply(text="It is open on Sunday.", without_tools=True), "ollama:small")]
+    result = home.subagents.start(being_id="primary", goal="Check the opening hours", run_async=False)
+    assert result["ok"] == mixed
+
+
+@pytest.mark.parametrize("source", ["log", "feeds", "missing letter", "missing pdf", "invalid image", "missing image"])
+@pytest.mark.parametrize("order", ["first", "last", "restart"])
+def test_sleep_uses_the_actual_outcome_of_a_read(home, source, order):
+    from anima.core.being import BeingRoom
+
+    home.config.web_enabled = True
+    home.config.save()
+    BeingRoom(home.config.rooms_dir, "primary").write_file("worker.log", "Error: missing file")
+    read = (tool("room_file", action="read", path="worker.log") if source == "log"
+            else tool("feeds", action="read", url="https://station.example/news"))
+    if source == "missing letter":
+        read = tool("recall", query="message #439")
+    elif source in ("missing pdf", "invalid image"):
+        read = tool("room_file", action="view_page", path="missing.pdf" if source == "missing pdf" else "worker.log")
+    elif source == "missing image":
+        read = tool("view_message_image", message_id=439)
+    both = [*read[0].tool_calls, *tool("sleep", summary="Original")[0].tool_calls]
+    home.router.complete_with_failover.side_effect = [
+        (Reply(tool_calls=both[::-1] if order == "first" else both), "openai:main"),
+        tool("sleep", summary="Checked")]
+    real = home.publish
+
+    def stop(name, payload):
+        if name == "tool_used" and payload["tool"] != "sleep":
+            raise KeyboardInterrupt
+        real(name, payload)
+
+    with patch("anima.tools.feeds.fetch_feed", return_value={"ok": False, "error": "Feed error: offline"}):
+        if order == "restart":
+            with patch.object(home, "publish", side_effect=stop), pytest.raises(KeyboardInterrupt):
+                home.wake_being("primary", "manual")
+        assert home.wake_being("primary", "manual")["ok"]
+    assert home.store.query_one("SELECT summary FROM episodes")["summary"] == ("Original" if source == "log" else "Checked")
+
+
+@pytest.mark.parametrize("lookup", ["web_search", "read_page"])
+@pytest.mark.parametrize("sleep_first", [False, True])
+def test_the_resident_sees_a_web_error_before_sleeping(home, monkeypatch, lookup, sleep_first):
+    home.config.web_enabled = True
+    home.config.save()
+    error = {"ok": False, "error": "Service unavailable. " * 1200}
+    monkeypatch.setattr("anima.tools.registry.web_search", lambda *a, **kw: error)
+    monkeypatch.setattr("anima.tools.registry.read_webpage", lambda *a, **kw: error)
+    args = {"web_search": {"query": "Museum"}, "read_page": {"url": "https://museum.example/"}}[lookup]
+    both = [*tool(lookup, **args)[0].tool_calls, *tool("sleep", summary="Looked it up")[0].tool_calls]
+    home.router.complete_with_failover.side_effect = [(Reply(tool_calls=both[::-1] if sleep_first else both), "openai:main"),
+                                                     tool("sleep", summary="No connection")]
+    assert home.wake_being("primary", "manual")["ok"]
+    assert home.store.query_one("SELECT summary FROM episodes")["summary"] == "No connection"
+
+
+@pytest.mark.parametrize("source", ["mcp", "browser", "run_shell"])
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("ok", [False, True])
+def test_inspecting_a_long_diagnostic_preserves_its_outcome(home, source, legacy, ok):
+    from anima.tools.connectors import wrap_untrusted_external
+
+    home.config.connectors_enabled = home.config.web_enabled = home.config.server_mode = True
+    home.config.save()
+    ctx = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config, browser=Mock(), mcp=Mock())
+    text = "Service unavailable. " * 600
+    ctx.browser.execute.return_value = {"ok": ok, "error": text, "summary": text}
+    ctx.mcp.call_tool.return_value = wrap_untrusted_external("mcp:office:hours", ("" if ok else "[MCP tool reported error]\n") + text)
+    shell = {"ok": ok, "returncode": 0 if ok else 1, "stderr": text}
+    args = {"mcp": {"action": "call", "server": "office", "tool": "hours"},
+            "browser": {"action": "snapshot"}, "run_shell": {"command": "status"}}[source]
+    with patch("anima.tools.registry.run_shell_command", return_value=shell):
+        execute_tool(ctx, source, args)
+    if legacy:
+        with home.store.tx() as c:
+            c.execute("UPDATE tool_outputs SET lookup_verified=NULL")
+    for args in ({"action": "read", "output_id": 1, "offset": 5000}, {"action": "search", "query": "unavailable"}):
+        said = execute_tool(ctx, "inspect_output", args)
+        assert "unavailable" in said
+        assert ctx.lookup_verified == ok
+
+
+@pytest.mark.parametrize("verified", [True, False, None])
+@pytest.mark.parametrize("action", ["read", "search"])
+def test_a_background_task_can_use_a_real_cached_result_but_not_its_failure(home, verified, action):
+    from anima.tools.output_buffer import OutputBuffer
+    from anima.tools.web import wrap_untrusted_web
+
+    text = "Museum hours " * 800
+    if not verified:
+        text = f"Search error: {text}"
+    OutputBuffer(home.store).maybe_offload(being_id="primary", episode_id=None, tool_name="web_search",
+                                           label="Museum", content=wrap_untrusted_web("web_search", text),
+                                           lookup_verified=verified)
+    home.router.complete_with_failover.side_effect = [
+        tool("inspect_output", action=action, output_id=1, query="Museum", offset=5000),
+        (Reply(text="It is open on Sunday.", without_tools=True), "ollama:small")]
+    result = home.subagents.start(being_id="primary", goal="Check the opening hours", run_async=False)
+    assert result["ok"] == bool(verified)
+
+
 @pytest.mark.parametrize("lookup", ["read_note", "web_search", "read_page", "skill", "inspect_output", "recall"])
 def test_a_failed_lookup_cannot_support_a_fallback_report(home, monkeypatch, lookup):
     home.config.web_enabled = True
@@ -9469,6 +9623,23 @@ def test_a_report_cannot_be_verified_by_a_missing_letter(home, steps):
     result = home.subagents.start(being_id="primary", goal="Check the train time", max_steps=steps, run_async=False)
     assert bool(home.router.complete_with_failover.call_args.kwargs["tools"]) == (steps > 2)
     assert not result["ok"] and "Nothing was looked up" in result["result_summary"]
+
+
+@pytest.mark.parametrize("reason", ["unreadable", "refused"])
+def test_a_retried_web_dream_cannot_retire_a_second_batch_of_wakings(home, reason):
+    with home.store.tx() as c:
+        c.executemany("INSERT INTO episodes(being_id,trigger,status,started_at,ended_at,model,system_prompt,summary) VALUES "
+                      "('primary','schedule','done','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00','m','s',?)",
+                      [(f"Talk {n}",) for n in range(25)])
+    home.store.kv_set("dream_failed:primary", 1)
+    failure = ProviderError("refused", status=400) if reason == "refused" else (Reply(text="unreadable"), "openai:bg")
+    home.router.complete_with_failover = Mock(side_effect=[failure, failure])
+    body = {"text": "/dream", "sent_id": "dream-2"}
+    post_json(home, "/api/message", body)
+    assert len(home.store.query("SELECT id FROM episodes WHERE consolidated=1")) == 3
+    again = post_json(home, "/api/message", body)[1]
+    assert len(home.store.query("SELECT id FROM episodes WHERE consolidated=1")) == 3
+    assert again["duplicate"] and home.router.complete_with_failover.call_count == 1
 
 
 @pytest.mark.parametrize("fail", ["episode", "profile", "transaction"])

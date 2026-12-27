@@ -805,28 +805,51 @@ class TelegramBridge:
         sent = self._noted(key, 0)
         if sent is True:  # earlier builds saved only that the whole letter arrived
             return
+        saved_date = ""
         if isinstance(sent, dict):
-            prefix = sent["prefix"]
             if sent.get("complete"):
                 return  # only files or voice are still in the queue
-            # A delay can start midway through the letter. Appending a
-            # date cannot move a split before the last unsent part.
-            late, sent = sent["late"] or late, sent["count"]
+            prefix, saved_date, sent = sent["prefix"], sent["late"], sent["count"]
         whole = prefix + text
+        # Older receipts recorded only a part count. If the letter was
+        # complete before the delay, a new date could split its last
+        # part again and resend the tail along with a pending file.
+        if sent and late and not saved_date and int(sent) >= len(_message_parts(whole)):
+            return
+        late = saved_date or late
         parts = _message_parts(f"{whole}\n\n{late}".rstrip() if late else whole)
         for number in range(int(sent), len(parts)):
             self.send_text(chat_id, parts[number])
             self._note(key, {"count": number + 1, "prefix": prefix, "late": late, "complete": number + 1 == len(parts)})
 
-    def _send_voice_parts(self, chat_id: str, synthesized: dict[str, Any], msg_id: int, words: str, sender: str = "") -> int:
-        """Send OGG_OPUS parts sequentially, resuming after any previously confirmed parts."""
+    def _send_voice_parts(
+        self, chat_id: str, synthesized: dict[str, Any], msg_id: int, words: str, sender: str = "", late: str = "",
+    ) -> int:
+        """Resume only when the audio and part boundaries still agree."""
         parts = synthesized.get("audio_parts") or [synthesized["audio"]]
         part_key = f"tg_voice_parts_sent:{msg_id}"
-        already = int(self._noted(part_key, 0) or 0)
+        saved = self._noted(part_key, 0)
+        signature = hashlib.sha256(b"".join(hashlib.sha256(p).digest() for p in parts)).hexdigest()
+        dated = False
+        if isinstance(saved, dict):
+            if saved["complete"]:
+                return saved["count"]
+            if saved["signature"] != signature:
+                raise TTSError("The remaining voice parts have changed.")
+            already, dated = saved["count"], saved["dated"]
+        else:
+            already = int(saved or 0)
+            # Legacy receipts have no fingerprint. Only a cache hit can
+            # preserve the old split. After regeneration, finish in text.
+            if already and (not synthesized.get("cached") or already > len(parts)):
+                raise TTSError("The original voice parts are unavailable.")
         for idx in range(already, len(parts)):
             suffix = f"_p{idx + 1}" if len(parts) > 1 else ""
-            self.send_voice(chat_id, parts[idx], filename=f"anima_{msg_id}{suffix}.ogg", words=words, **({"caption": sender} if sender and not idx else {}))
-            self._note(part_key, idx + 1)
+            caption = f"{sender} {late}".strip() if not idx else (late if not dated else "")
+            self.send_voice(chat_id, parts[idx], filename=f"anima_{msg_id}{suffix}.ogg", words=words,
+                            **({"caption": caption} if caption else {}))
+            dated = dated or bool(late)
+            self._note(part_key, {"count": idx + 1, "signature": signature, "dated": dated, "complete": idx + 1 == len(parts)})
         return len(parts)
 
     def _send_outgoing_attachments(
@@ -951,10 +974,16 @@ class TelegramBridge:
                         c.execute("DELETE FROM kv WHERE key IN (?, ?, ?, ?, ?)", (part_key, text_key, att_key, fail_key, files_key))
                     self.world.store.kv_set(pair_key, destination)
                 speaks = has_tts and not re.fullmatch(r"\[Sent file: [^\n]*\]", row["content"])  # else there is nothing to be spoken
-                if mode == "auto" and want_voice and speaks and not self._noted(mute_key):
+                voice = self._noted(part_key)
+                voice_complete = isinstance(voice, dict) and voice["complete"]
+                if mode == "auto" and want_voice and voice_complete:
+                    pass  # only files are still pending
+                elif mode == "auto" and want_voice and speaks and not self._noted(mute_key):
                     if leaves_something_out(row["content"]):
                         self._send_text_once(chat_id, row["content"], text_key, prefix=prefix, late=late)
-                    # Resume partial multi-part voice delivery without sending duplicate text after part 1 succeeded.
+                    # Retry a transport failure with the identical audio.
+                    # If it cannot be regenerated, finish in writing.
+                    synthesized = None
                     try:
                         synthesized = self.world.tts.synthesize(
                             row["content"],
@@ -962,9 +991,9 @@ class TelegramBridge:
                             audio_encoding="OGG_OPUS",
                             cache_id=f"msg_{mid}",
                         )
-                        self._send_voice_parts(chat_id, synthesized, mid, row["content"], f"{prefix.strip()} {late}".strip())
+                        self._send_voice_parts(chat_id, synthesized, mid, row["content"], prefix.strip(), late)
                     except Exception as vexc:
-                        if int(self._noted(part_key, 0) or 0) > 0:
+                        if self._noted(part_key) and synthesized is not None and not isinstance(vexc, TTSError):
                             log.warning("Partial voice delivery interrupted for #%s; will resume remaining parts: %s", mid, vexc)
                             raise
                         log.warning("Voice delivery failed for #%s (falling back to text): %s", mid, vexc)
@@ -975,7 +1004,7 @@ class TelegramBridge:
                         finally:
                             if self._noted(text_key, 0):  # what he has begun to read comes in writing to its end
                                 self._note(mute_key, True)
-                elif mode == "always" and speaks:
+                elif mode == "always" and speaks and not voice_complete:
                     self._send_text_once(chat_id, row["content"], text_key, prefix=prefix, late=late)
                     try:
                         synthesized = self.world.tts.synthesize(

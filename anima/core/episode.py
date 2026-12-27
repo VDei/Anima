@@ -1375,6 +1375,10 @@ def run_episode(
         resume.update(plan_asked=True, messaged=False, settled=False, offer_step=None, since=len(messages), plan_since=len(messages))
         return f"The hour of your plan has come: \"{state['intention']}\".{long_over(state, config.get_timezone())} If it still matters and is not done yet, do it now. If a part of it is for later, name that part again with `sleep`, and its time as `wake_at`."
 
+    def failed_call(turn: dict[str, Any]) -> bool:
+        # Older episodes stored only the displayed text.
+        return turn["failed"] if "failed" in turn else not_done(str(turn["content"]))
+
     def carried_out() -> bool:
         """She has done something since she was asked for her plan, and not only looked something up. An empty reply behind that is the end of it.
 
@@ -1385,7 +1389,7 @@ def run_episode(
                 calls = list(turn.get("tool_calls") or [])
             elif turn["role"] == "tool" and calls:
                 call, said = calls.pop(0), str(turn["content"])
-                if not not_done(said) and not said.startswith("File not sent") and not (state.get("intention") and only_looks(call["name"], call["arguments"])):
+                if not failed_call(turn) and not said.startswith("File not sent") and not (state.get("intention") and only_looks(call["name"], call["arguments"])):
                     return planned
         return False
 
@@ -1418,7 +1422,7 @@ def run_episode(
     def left_undone() -> bool:
         """Another call of this reply has failed or was cut off, and she does not know it yet. After three times she may sleep all the same."""
         last = max(i for i, turn in enumerate(messages) if turn["role"] == "assistant")
-        return steps < max_steps and resume.get("unsent", 0) < 3 and any(not_done(str(turn["content"])) for turn in messages[last + 1:] if turn["role"] == "tool")
+        return steps < max_steps and resume.get("unsent", 0) < 3 and any(failed_call(turn) for turn in messages[last + 1:] if turn["role"] == "tool")
 
     def not_yet(decision: dict[str, Any]) -> None:
         """She learns first that something has failed."""
@@ -1439,6 +1443,7 @@ def run_episode(
         index: int, call_id: str, name: str, arguments: dict[str, Any], *, recovering: bool = False,
     ) -> None:
         nonlocal nudge_step
+        ctx.lookup_verified = None
         said_done, again = name == "sleep" and decide(arguments)["done"], name == "sleep" and resume.get("put_off") == steps
         if name == "sleep" and not again:
             said_done = said_done or bool(ctx.sleep_requested and ctx.sleep_requested["done"])
@@ -1493,6 +1498,16 @@ def run_episode(
             else:
                 result = execute_tool(ctx, name, arguments)
                 resume["told_peers"] = sorted(ctx.told_peers)
+            # A log can start with "Error:" and a failed feed with its
+            # title. Keep the actual read outcome until sleep is decided.
+            # Listing cached output names or inspecting a past error is
+            # not itself a failure, even though it proves no new claim.
+            action = str(arguments.get("action") or "").strip().lower()
+            measured = (name in ("room_file", "feeds") and action == "read"
+                        or name == "connectors" and action != "propose_source"
+                        or name == "room_file" and action == "view_page"
+                        or name in ("recall", "read_note", "read_page", "browser", "run_shell", "view_message_image"))
+            failed = not ctx.lookup_verified if measured and ctx.lookup_verified is not None else not_done(result)
             if (name == "message_creator" and not result.startswith("Delivered to your creator")
                     and resume.get("unsent", 0) < 3):  # a model that repeats its mistake may sleep in the end
                 if ctx.sleep_requested is not None:
@@ -1502,7 +1517,7 @@ def run_episode(
                 resume.pop("wake_at", None)
             elif name == "message_creator" and result.startswith("Delivered to your creator"):
                 letter_sent()
-            elif name != "sleep" and ctx.sleep_requested is not None and steps < max_steps and resume.get("unsent", 0) < 3 and not_done(result):
+            elif name != "sleep" and ctx.sleep_requested is not None and steps < max_steps and resume.get("unsent", 0) < 3 and failed:
                 not_yet(ctx.sleep_requested)  # it came first in this reply, and she does not know yet that something else has failed
             resume["messaged"] = ctx.messaged_creator
             if name == "sleep" and result.startswith("Sleep deferred"):
@@ -1515,7 +1530,7 @@ def run_episode(
                     hours=ctx.sleep_requested["wake_in_hours"])).isoformat(timespec="seconds")
             if index in resume.get("local_calls", []):
                 resume["local_calls"].remove(index)
-            messages.append({"role": "tool", "tool_call_id": call_id, "tool_name": name, "content": result})
+            messages.append({"role": "tool", "tool_call_id": call_id, "tool_name": name, "content": result, "failed": failed})
             with store.tx() as c:
                 c.execute(
                     "UPDATE episodes SET messages=?, resume_state=? WHERE id=?",

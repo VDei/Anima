@@ -259,6 +259,9 @@ def consolidate_sleep(
     def give_up() -> None:
         with store.tx() as c:
             c.executemany("UPDATE episodes SET consolidated = 1 WHERE id = ?", [(ep_id,) for ep_id in ep_ids])
+            # A web retry must not retire another batch after a lost reply.
+            if on_consolidated:
+                on_consolidated()
 
     store.kv_set(failed, store.query_one("SELECT MAX(id) AS id FROM episodes WHERE being_id = ?", (being_id,))["id"])  # until it has succeeded
     try:

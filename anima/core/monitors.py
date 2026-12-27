@@ -1221,6 +1221,7 @@ class MonitorEngine:
             if kind == "calendar":
                 new_state["failed_reads"] = prev_state.get("failed_reads", 0) + 1
                 new_state["calendar_sources"] = self.world.connectors.calendar_source_ids()
+                new_state["attendance_for"] = self.world.connectors.calendar_owner_key()
 
         if kind == "calendar" and new_state.get("failed_reads", 0) > 2:
             with contextlib.suppress(ValueError, OverflowError):  # a setting that an earlier build has accepted
@@ -1273,7 +1274,8 @@ class MonitorEngine:
             if failed := mon["last_state"].get("failed_reads"):  # a meeting may begin before the next regular look
                 interval = min(interval, timedelta(minutes=2 ** min(10, failed - 1)))
             if mon["kind"] == "calendar" and self.world.config.connectors_enabled:
-                if mon["last_state"].get("calendar_sources") != self.world.connectors.calendar_source_ids():
+                if (mon["last_state"].get("calendar_sources") != self.world.connectors.calendar_source_ids()
+                        or mon["last_state"].get("attendance_for") != self.world.connectors.calendar_owner_key()):
                     last_dt = None
                 elif mon["last_state"].get("put_off") and not self.world.habits.is_quiet_hours(
                         mon["being_id"], now_local=now_dt.astimezone(self.world.config.get_timezone())):
@@ -2086,6 +2088,7 @@ class MonitorEngine:
             return emitted, {
                 "events_seen": len(events), "conflicts": len(conflicts), "upcoming": configured_count,
                 "calendar_sources": self.world.connectors.calendar_source_ids(),
+                "attendance_for": stamp.get("attendance_for") or self.world.connectors.calendar_owner_key(),
                 "warnings": list(dict.fromkeys(warnings)), "put_off": put_off,
                 "urgent_from": min((moment.isoformat() for moment in moments if moment > now_dt), default=""),  # of the next meeting, see tick_due()
             }
@@ -2188,7 +2191,7 @@ class MonitorEngine:
             with contextlib.suppress(KeyError, TypeError, ValueError):  # a damaged record must not stop the calendar
                 detail = json.loads(row["detail"])
                 if row["category"] == "meeting_prep" or not row["dedup_key"].startswith("cal_over:"):  # an overlap that he has solved is news again
-                    known.append((_meetings_in(detail), row["severity"], set(detail.get("calendar_sources") or ()), there is not None and not entries(detail) <= there, place(detail)))
+                    known.append((_meetings_in(detail), row["severity"], set(detail.get("calendar_sources") or ()), there is not None and not entries(detail) <= there, detail))
                 told += [detail] * (row["category"] == "calendar_conflict" and row["episode_id"] is not None)
 
         renamed = {source for source, ids in (self.store.kv_get("calendar_ids") or {}).items() if "" in ids}
@@ -2196,8 +2199,21 @@ class MonitorEngine:
         def is_copy(entry: dict[str, Any], severity: str) -> bool:
             """She knows of it from another calendar, which cannot be read now. Or this one could not be read before, or it has got a new ID."""
             meetings, own = _meetings_in(entry), set(entry.get("_sources") or ())
-            return any(one == meetings and sources and (sources != own or own <= renamed or gone and at == place(entry)) and (how == "urgent" or severity == "normal")
-                       for one, how, sources, gone, at in known)
+            for one, how, sources, gone, before in known:
+                if one != meetings or not sources or (how != "urgent" and severity == "urgent"):
+                    continue
+                if not (sources != own or own <= renamed or gone and place(before) == place(entry)):
+                    continue
+                # A higher revision can make an older mirror cease to
+                # contribute details. A corrected room or joining link
+                # must still get through if a different feed now wins.
+                if (entry.get("uid") and entry["uid"] == before.get("uid")
+                        and (entry.get("sequence", 0), entry.get("revision_time", "")) >
+                            (before.get("sequence", 0), before.get("revision_time", ""))
+                        and any(entry.get(k) and entry[k] != before.get(k) for k in ("location", "description", "attendees"))):
+                    continue
+                return True
+            return False
 
         for conf in conflicts:
             if is_copy(conf, "normal"):

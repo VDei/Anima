@@ -348,7 +348,8 @@ CREATE TABLE IF NOT EXISTS tool_outputs (
     label TEXT NOT NULL DEFAULT '',
     content TEXT NOT NULL,
     char_count INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    lookup_verified INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_tool_outputs_being ON tool_outputs(being_id, id DESC);
 
@@ -651,6 +652,8 @@ class Store:
                 time.sleep(0.05)
         # Serialize schema inspection and migration across CLI and daemon connections.
         with self.tx():
+            if not any(row["name"] == "lookup_verified" for row in self.conn.execute("PRAGMA table_info(tool_outputs)")):
+                self.conn.execute("ALTER TABLE tool_outputs ADD COLUMN lookup_verified INTEGER")
             cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(beings)").fetchall()}
             if "background_model" not in cols:
                 self.conn.execute("ALTER TABLE beings ADD COLUMN background_model TEXT NOT NULL DEFAULT ''")

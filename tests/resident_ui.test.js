@@ -1949,7 +1949,7 @@ test("a later letter from another channel cannot hide or impersonate a web recei
   const home = await smallHome(page, base);
   const input = page.locator("#chat-input");
   await page.route(base + "/api/message", async (route) => route.abort());
-  for (const arrived of [true, false]) {
+  for (const [channel, arrived] of [["telegram", true], ["telegram", false], ["web", true], ["web", false]]) {
     const text = arrived ? "First" : "Unsent";
     await input.fill(text);
     const posted = page.waitForRequest(base + "/api/message");
@@ -1957,8 +1957,9 @@ test("a later letter from another channel cannot hide or impersonate a web recei
     const id = (await posted).postDataJSON().sent_id;
     await page.waitForFunction(() => !document.getElementById("chat-input").disabled);
     const letter = { sender_type: "creator", created_at: new Date().toISOString(), recipient_id: "primary" };
-    if (arrived) home.life.messages.push({ ...letter, id: 1, channel: "web", web_sent_id: id, content: text });
-    home.life.messages.push({ ...letter, id: arrived ? 2 : 3, channel: "telegram", content: arrived ? "Second" : text });
+    const next = home.life.messages.length + 1;
+    if (arrived) home.life.messages.push({ ...letter, id: next, channel: "web", web_sent_id: id, content: text });
+    home.life.messages.push({ ...letter, id: arrived ? next + 1 : next, channel, web_sent_id: null, content: arrived ? "Second" : text });
     await page.reload();
     await page.waitForFunction(() => !document.getElementById("chat-input").disabled);
     assert.equal(await input.inputValue(), arrived ? "" : text);

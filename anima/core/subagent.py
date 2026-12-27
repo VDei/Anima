@@ -478,6 +478,7 @@ class SubagentRunner:
                         allowed, deny_reason = _filter_subagent_tool_call(tc.name, tc.arguments)
                         result = execute_tool(ctx, tc.name, tc.arguments) if allowed else f"Blocked: {deny_reason}"
                         # Keep the outcome before offloading or shortening the text.
+                        verified = False
                         if allowed:
                             verified = ctx.lookup_verified
                             if verified is None:
@@ -486,7 +487,7 @@ class SubagentRunner:
                         if len(result) > 8000:
                             result = OutputBuffer(self.store).maybe_offload(
                                 being_id=being_id, episode_id=safe_parent_ep, tool_name=tc.name,
-                                label=f"Background task #{task_id}", content=result, force=True,
+                                label=f"Background task #{task_id}", content=result, force=True, lookup_verified=verified,
                             )
                         messages.append({
                             "role": "tool",

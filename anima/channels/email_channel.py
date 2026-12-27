@@ -358,13 +358,13 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
     excess: list[str] = []
 
     nothing = "", False, "", "", "", ""
-    used_alternative = False
+    used_alternative = links_from_alternative = False
 
     # MIME walks descend into attached letters. Keep each forwarded message
     # intact, without treating its text or files as part of the cover letter.
     def read_part(part) -> tuple[str, bool, str, str, str, str]:
         """Its text, whether that is plain, its text for the receipts of SMTP, the text as it is shown, that for her, and the latter with the addresses of its links."""
-        nonlocal used_alternative
+        nonlocal used_alternative, links_from_alternative
         disp = str(part.get_content_disposition() or "").lower()
         ctype = str(part.get_content_type() or "application/octet-stream").lower()
         fname = part.get_filename()
@@ -413,6 +413,11 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
                     if best[1] and len(said) < 300 and len(there) > len(said) * (1 if "html" in said.lower() else 1.8):
                         best = (*best[:3], *other[3:])
                         used_alternative = True
+                    elif best[1] and other[5] != other[4] and best[4].split() == other[4].split():
+                        # Same words, but the plain rendering omitted the
+                        # destinations. Preserve the author's plain layout.
+                        best = (*best[:5], other[5])
+                        links_from_alternative = True
                     return best
                 # Historical receipts used LF *between* parts even in
                 # SMTP messages whose individual parts used CRLF.
@@ -495,6 +500,7 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
         "arrived": _arrival(msg, date_raw)[:100],
         "body": body.strip(),
         "used_alternative": used_alternative,
+        "links_from_alternative": links_from_alternative,
         "shown": _without_padding(shown).strip(),
         "read": _without_padding(read).strip(),  # for her eyes. The triage would take what stands in two cells for one sentence
         "linked": _without_padding(linked).strip(),  # for her eyes. The triage looks at the beginning only, and would take the words of an address for those of the letter
@@ -1277,16 +1283,29 @@ class EmailChannel:
             return (self.enabled and source == self.mailbox_key()
                     and channels == (cfg.email_channel_enabled, cfg.email_triage_enabled))
 
-        # Mark the upgrade before writing the first new receipt. A new
-        # plain letter cannot be a legacy receipt for a later HTML link.
-        # kv_set updates existing rows in place, even on concurrent polls.
-        if entries and not self.world.store.kv_get("email_rendered_receipts"):
-            self.world.store.kv_set("email_rendered_receipts", True)
+        # Set the boundary in the same write transaction as the first
+        # receipt. Fetching and preparing mail must not require a writer.
+        def mark_format():
+            if not self.world.store.kv_get(current):
+                self.world.store.kv_set(current, True)
+
+        def creator_delivery_current():
+            if not (still_current() and cfg.email_channel_enabled and self.is_creator_address(sender_addr)):
+                return False
+            mark_format()
+            return True
+
+        # Direct HTML links were already part of v1 receipts. Only
+        # equivalent multipart alternatives need the later boundary.
+        original = "email_rendered_receipts"
+        current = "email_rendered_receipts_v2"
+        first = original if self.world.store.kv_get(original) else current
 
         def old_receipt(key):
             return self.world.store.query_one(
-                "SELECT 1 FROM kv WHERE key=? AND rowid < (SELECT rowid FROM kv WHERE key='email_rendered_receipts')",
-                (key,),
+                "SELECT 1 FROM kv AS receipt WHERE key=? AND NOT EXISTS "
+                "(SELECT 1 FROM kv WHERE key=? AND rowid<=receipt.rowid)",
+                (key, boundary),
             )
 
         route_changed = False
@@ -1376,6 +1395,7 @@ class EmailChannel:
                       if reading != readings[0] or box or mid != ids[0] or text != content or files != canonical
                       or len(parsed["attachments"]) > 8)
             enhanced = content != body_lf or len(parsed["attachments"]) > 8
+            boundary = current if parsed.get("links_from_alternative") or not enhanced else first
             matched = seen_k if self.world.store.kv_get(seen_k) else next(
                 (k for k in legacy if self.world.store.kv_get(k) and (not enhanced or old_receipt(k))), "")
             if not matched and alternatives != parts:
@@ -1383,6 +1403,12 @@ class EmailChannel:
                                                          parts, alternatives, reencoded)
                               for reading in readings for box in boxes for mid in set(ids))
                 matched = next((k for k in candidates if k and (not enhanced or old_receipt(k))), "")
+            # A pre-upgrade letter could have both LF and CRLF receipts.
+            # Resolve all aliases before the write lock. Once one matches,
+            # none of them may suppress a different link on the next poll.
+            aliases = set()
+            if matched and old_receipt(matched):
+                aliases = {matched, *(k for k in legacy if old_receipt(k))}
             # Earlier builds remembered only the Message-ID. Such a receipt stands for one letter.
             former = self._seen_key(msg_id)
             # What she has sent him herself comes back if the home watches his own mailbox. It is not his word.
@@ -1391,9 +1417,25 @@ class EmailChannel:
                 with self.world.store.tx() as c:
                     # Re-read the exact receipt that matched. A concurrent
                     # address correction may have withdrawn it in the meantime.
+                    mark_format()
+                    old = matched and old_receipt(matched)
+                    if enhanced and matched != seen_k and not old:
+                        matched = ""  # already claimed by a concurrent import
                     prior = (self.world.store.kv_get(matched) if matched else None) or self.world.store.kv_get(former)
                     if own or prior:
                         c.execute("DELETE FROM kv WHERE key=?", (former,))
+                        # The ambiguous pre-upgrade key stands for just one
+                        # letter. Claim it with the rendered receipt, even
+                        # when the first copy turned out to be plain text.
+                        if old:
+                            for alias in aliases:
+                                if not old_receipt(alias):
+                                    continue
+                                if enhanced:
+                                    c.execute("DELETE FROM kv WHERE key=?", (alias,))
+                                else:
+                                    c.execute("INSERT OR REPLACE INTO kv(key, value, updated_at) "
+                                              "SELECT key, value, updated_at FROM kv WHERE key=?", (alias,))
                         for key in keys:
                             if not self.world.store.kv_get(key):
                                 self.world.store.kv_set(key, prior or True)
@@ -1442,8 +1484,7 @@ class EmailChannel:
                     wake_async=wake_async,
                     skip_wake=defer_wake,
                     seen_keys=keys,
-                    delivery_current=lambda: (still_current() and cfg.email_channel_enabled
-                                              and self.is_creator_address(sender_addr)),
+                    delivery_current=creator_delivery_current,
                 )
                 if delivered.get("skipped") == "configuration_changed":
                     route_changed = True
@@ -1458,6 +1499,7 @@ class EmailChannel:
             # committed this message. Reserve the rate limit, signal and
             # mailbox checkpoints in a single transaction.
             with self.world.store.tx():
+                mark_format()
                 receipts = {key: self.world.store.kv_get(key) for key in keys}
                 if any(receipts.values()):
                     # A concurrent reader may have classified this as a stranger's

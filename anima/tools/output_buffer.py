@@ -14,7 +14,7 @@ from ..memory.recall import _UNCUT, Question, cut_out, foreign_words
 from ..store import Store, utc_now
 from .connectors import wrap_untrusted_external
 from .documents import UNTRUSTED_DOC_BANNER, wrap_untrusted_document
-from .web import redact_all_secrets, wrap_untrusted_web
+from .web import UNTRUSTED_WEB_BANNER, redact_all_secrets, wrap_untrusted_web
 
 OFFLOAD_THRESHOLD = 4000
 PREVIEW_HEAD = 1400
@@ -22,6 +22,21 @@ PREVIEW_TAIL = 300
 OFFLOAD_TOOLS = {"read_page", "run_shell", "web_search", "feeds", "browser", "mcp"}
 WEB_UNTRUSTED_TOOLS = frozenset({"read_page", "web_search", "feeds"})
 MARKED = "instr(content, '<untrusted_') > 0 AS marked"  # words of others stand in it between marks of their own, as in a letter that she has kept
+
+
+_NOT_DONE_RE = re.compile(
+    r"Error\b|Tool '|Could not |Home limit |Not added|Subscribe failed|Shell refused|exit=(?!0\b)|Browser error|Unknown |\{\s*\"ok\": false|\(Interrupted by restart"
+    r"|MCP (?:server|tool|client) |<untrusted_external_content source=\"mcp:[^>]*>\s*\[MCP tool reported error\]"
+    r"|(?:Please p|P)rovide |No (?:unique being|animal|relationship proposal|subscription) |\w[\w #]{1,40} (?:not found|must be )"
+    r"|\w[\w ]{2,40} (?:is|are) (?:currently |not )?(?:disabled|available|initialized|active)\b")
+
+
+def not_done(result: str) -> bool:
+    """Whether a tool says that it has not done what was asked, or may not have."""
+    return bool(_NOT_DONE_RE.match(result) or (
+        result.startswith(UNTRUSTED_WEB_BANNER)
+        and re.search(r'<untrusted_web_content tool="(?:read_page|web_search)"[^>]*>\s*(?:Search|Page) error:', result[:1500])
+    ))
 
 
 def _framed(row: dict[str, Any], label: str, text: str, secret: str, *, kind: str = "") -> str:
@@ -106,6 +121,27 @@ class OutputBuffer:
 
     def __init__(self, store: Store) -> None:
         self.store = store
+        # Whether the last read/search actually returned evidence. Error
+        # diagnostics stay inspectable, including slices far past the heading.
+        self.lookup_verified = False
+
+    @staticmethod
+    def _verified(row: dict[str, Any]) -> bool:
+        if row["lookup_verified"] is not None:
+            return bool(row["lookup_verified"])
+        # Older homes kept the outcome only in the full output header.
+        # A file, in contrast, can itself begin with diagnostic text.
+        if row["tool_name"] == "feeds":
+            # A single export could contain up to eight successes and
+            # errors. The last success may be well past the preview.
+            feed = row.get("content") or row["start"]
+            headers = re.findall(r"^## (.+)$", feed, re.MULTILINE)
+            if headers:
+                return any(" — error: " not in header for header in headers)
+        if row["tool_name"] in OFFLOAD_TOOLS and not_done(row["start"]):
+            return False
+        return not (row["tool_name"] in ("read_page", "web_search") and
+                    re.search(r"<untrusted_web_content[^>]*>\s*(?:Search|Page) error:", row["start"]))
 
     def maybe_offload(
         self,
@@ -117,6 +153,7 @@ class OutputBuffer:
         content: str,
         threshold: int = OFFLOAD_THRESHOLD,
         force: bool = False,
+        lookup_verified: bool | None = None,
     ) -> str:
         if (not force and tool_name not in OFFLOAD_TOOLS) or len(content) <= threshold:
             return content
@@ -132,13 +169,14 @@ class OutputBuffer:
                 "ORDER BY id DESC LIMIT 1", (being_id, tool_name, clean_label, len(content), content),
             ).fetchone() if force else None
             if same:  # she has it in her hands again, so it stays for another two weeks
-                c.execute("UPDATE tool_outputs SET created_at = ?, episode_id = ? WHERE id = ?", (now, ep_id, same["id"]))
+                c.execute("UPDATE tool_outputs SET created_at = ?, episode_id = ?, lookup_verified = ? WHERE id = ?",
+                          (now, ep_id, lookup_verified, same["id"]))
             elif force:  # a diary has a new line each time. Its earlier copies made the database a hundred times as large as the diary
                 c.execute("DELETE FROM tool_outputs WHERE being_id = ? AND tool_name = ? AND label = ? AND episode_id IS NOT ?", (being_id, tool_name, clean_label, ep_id))
             out_id = same["id"] if same else int(c.execute(
-                "INSERT INTO tool_outputs(being_id, episode_id, tool_name, label, content, char_count, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (being_id, ep_id, tool_name, clean_label, content, len(content), now),
+                "INSERT INTO tool_outputs(being_id, episode_id, tool_name, label, content, char_count, created_at, lookup_verified) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (being_id, ep_id, tool_name, clean_label, content, len(content), now, lookup_verified),
             ).lastrowid)
 
         lines = content.count("\n") + 1
@@ -215,8 +253,9 @@ class OutputBuffer:
         }
 
     def read_slice(self, being_id: str, output_id: int, *, offset: int = 0, limit: int = 3000, secret: str = "") -> str:
+        self.lookup_verified = False
         row = self.store.query_one(
-            f"SELECT id, tool_name, label, content, substr(content, 1, 1000) AS start, char_count, {MARKED} FROM tool_outputs WHERE id = ? AND being_id = ?",
+            f"SELECT id, tool_name, label, content, lookup_verified, substr(content, 1, 1500) AS start, char_count, {MARKED} FROM tool_outputs WHERE id = ? AND being_id = ?",
             (int(output_id), being_id),
         )
         if not row:
@@ -230,17 +269,19 @@ class OutputBuffer:
         header = f"[Output #{row['id']} · {row['tool_name']} · {safe_label} · chars {start}..{end} of {row['char_count']}]\n"
         if not chunk:
             return header + "(end of output)"
+        self.lookup_verified = self._verified(row)
         framed = _framed(dict(row, marked=0), safe_label, chunk, secret)
         return header + (cut_out(text, start, end) if row["marked"] and framed == chunk and foreign_words(text, start, end) else framed)
 
     def search(self, being_id: str, query: str, *, output_id: int | None = None, limit: int = 5, secret: str = "") -> str:
+        self.lookup_verified = False
         q = str(query or "").strip()
         if not q:
             return "Provide a non-empty 'query' to search offloaded outputs."
 
         if output_id is not None:
             row = self.store.query_one(
-                f"SELECT id, tool_name, label, content, substr(content, 1, 1000) AS start, {MARKED} FROM tool_outputs WHERE id = ? AND being_id = ?",
+                f"SELECT id, tool_name, label, content, lookup_verified, substr(content, 1, 1500) AS start, {MARKED} FROM tool_outputs WHERE id = ? AND being_id = ?",
                 (int(output_id), being_id),
             )
             if not row:
@@ -251,6 +292,7 @@ class OutputBuffer:
                 cut = " Only its beginning is kept here, so it may stand in the rest." if "...[truncated" in text[-300:] else ""
                 return f"No matches for '{q}' in output #{output_id}.{cut}"
             safe_label = redact_all_secrets(str(row["label"]), secret)
+            self.lookup_verified = self._verified(row)
             joined = "\n---\n".join(hit for hit, _, _ in hits)
             framed = _framed(dict(row, marked=0), safe_label, joined, secret)
             if row["marked"] and framed == joined:  # the marks stand around what others have written, and not around her own words beside it
@@ -262,7 +304,8 @@ class OutputBuffer:
             return f"No searchable terms in query '{q}'."
         # The best are chosen first. To cut a piece out of every answer that has one of the words takes much longer than to find them.
         rows = self.store.query(
-            f"SELECT o.id, o.tool_name, o.label, o.char_count, substr(o.content, 1, 1000) AS start, {MARKED.replace('content', 'o.content')}, "
+            f"SELECT o.id, o.tool_name, o.label, o.char_count, o.lookup_verified, substr(o.content, 1, 1500) AS start, {MARKED.replace('content', 'o.content')}, "
+            "       CASE WHEN o.tool_name='feeds' AND o.lookup_verified IS NULL THEN o.content END AS content, "
             "       snippet(tool_outputs_fts, 1, '>>', '<<', '...', 24) AS snip "
             "FROM tool_outputs_fts f "
             "JOIN tool_outputs o ON o.id = f.rowid "
@@ -274,6 +317,7 @@ class OutputBuffer:
         )
         if not rows:
             return f"No offloaded tool outputs matched '{q}'."
+        self.lookup_verified = any(self._verified(row) for row in rows)
         out_lines = [f"Matches for '{q}' across offloaded outputs:"]
         for r in rows:
             safe_label = redact_all_secrets(str(r["label"]), secret)

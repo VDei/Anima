@@ -735,9 +735,14 @@ def _read_components(
             cur["duration_raw"] = val.strip()
 
     # Exchange and KOrganizer sometimes name only the day of an exception, as a date or as midnight.
-    series = {item["uid"]: item for item in components if item.get("uid") and item.get("start_dt") and not item.get("recurrence_id") and not item.get("all_day")}
+    series = {}
     for item in components:
-        if not (whole := series.get(item.get("uid", ""))):
+        uid = item.get("uid")
+        if uid and not item.get("recurrence_id") and (uid not in series or _revision_rank(item) > _revision_rank(series[uid])):
+            series[uid] = item
+    for item in components:
+        whole = series.get(item.get("uid"))
+        if not whole or whole.get("all_day") or not whole.get("start_dt"):
             continue
         tz = default_tz if whole["tz"] is timezone.utc else whole["tz"]  # a day is one where he lives
 
@@ -1048,6 +1053,8 @@ def _expand_components(
                     if window_end and os_dt >= window_end:
                         continue
                     ev = dict(base_ev)
+                    if accepts := cur.get("_accepted_on"):
+                        ev["transparent"] = ev["declined"] = not accepts(cur.get("recurrence_id") or os_dt)
                     ev["start"] = os_dt.isoformat(timespec="seconds")
                     ev["end"] = oe_dt.isoformat(timespec="seconds")
                     ev["_start_dt"] = os_dt
@@ -1301,6 +1308,7 @@ class ConnectorManager:
         self.email_channel = email_channel
         self.on_calendar_read: Callable[..., None] | None = None
         self._answers: dict[str, dict[str, list[Any]]] = {}  # by calendar, see _join_answers()
+        self._answers_for = ""
 
     def status(self) -> dict[str, Any]:
         return {
@@ -1369,6 +1377,7 @@ class ConnectorManager:
                 raise RuntimeError(f"GitHub HTTP {exc.code}: {redact_all_secrets(detail or str(exc.reason), token)}{why}") from exc
 
         lines: list[str] = []
+        warnings: list[str] = []
         more = False
         if act == "github_repo":
             data = read(path)
@@ -1385,27 +1394,33 @@ class ConnectorManager:
                     if not lines:
                         raise
                     lines, more = lines[:offset + lim], False
-                    lines.append(f"- (The list goes on at GitHub, but page {number} could not be read: {str(exc)[:200]})")
+                    warnings.append(f"- (The list goes on at GitHub, but page {number} could not be read: {str(exc)[:200]})")
                     break
                 rows = rows if isinstance(rows, list) else []
                 # GitHub counts pull requests among the issues.
                 lines += [_github_line(act, row) for row in rows if act != "github_issues" or "pull_request" not in row]
                 more = len(rows) == 50
-                if not more or len(lines) > offset + lim or time.monotonic() > deadline:
+                if not more or len(lines) > offset + lim:
                     break
-            if more and number == 10 and len(lines) <= offset + lim:
-                more = False
-                lines.append("- (Only the newest 500 entries can be read here. GitHub may have more.)")
+                if number == 10 or time.monotonic() > deadline:
+                    more = False
+                    warnings.append("- (Only the newest 500 entries can be read here. GitHub may have more.)"
+                                    if number == 10 else "- (The GitHub list is incomplete. Reading the remaining pages timed out.)")
+                    break
             more = more or len(lines) > offset + lim
             lines = lines[:offset + lim]
 
-        lines = [redact_known_secrets(line.replace(token, "[REDACTED]") if token else line) for line in lines]
+        def clean(line):
+            return redact_known_secrets(line.replace(token, "[REDACTED]") if token else line)
+
+        lines, warnings = list(map(clean, lines)), list(map(clean, warnings))
         return {
             "ok": True,
             "action": act,
             "repo": clean_repo,
             "count": len(lines),
             "lines": lines,
+            "warnings": warnings,
             "more": more,
             "notice": _UNTRUSTED_NOTICE,
             "untrusted_text": wrap_untrusted_external(
@@ -1420,10 +1435,14 @@ class ConnectorManager:
             )
 
     def calendar_sources(self) -> tuple:
+        from ..channels.email_channel import addresses_in  # imports this module
+
         with self.config.locked():
             self.config.refresh()
+            owners = addresses_in(" ".join(map(str, self.config.email_allowed_senders or [])))
             return (tuple(self.config.calendar_ics_paths or []), tuple(self.config.calendar_ics_urls or []),
-                    self.config.calendar_cli_cmd, self.config.user_timezone, self.config.connectors_enabled)
+                    self.config.calendar_cli_cmd, self.config.user_timezone, self.config.connectors_enabled,
+                    tuple(sorted(set(map(str.lower, owners)))))
 
     def _source_id(self, kind: str, value: Any) -> str:
         # A floating event's instant and every event's display label depend on this zone.
@@ -1439,8 +1458,14 @@ class ConnectorManager:
                 result.add(self._source_id("cli", command))
             return sorted(result)
 
+    def calendar_owner_key(self) -> str:
+        """Owner addresses change which invitations count as busy."""
+        return _revision_key(self.calendar_sources()[5])
+
     def calendar_read_current(self, stamp: dict[str, str]) -> bool:
         """Check again inside the transaction that publishes a reminder or briefing."""
+        if stamp and "attendance_for" in stamp and stamp["attendance_for"] != self.calendar_owner_key():
+            return False
         return not stamp or self.store is None or self.store.kv_get("calendar_snapshot") == stamp["digest"]
 
     def _queued_calendar_slots(self, shifted: dict[str, set[datetime]]) -> set[tuple[str, str]]:
@@ -1507,7 +1532,7 @@ class ConnectorManager:
             return components
         # Store opaque IDs, revision ranks and range boundaries, never calendar text.
         digest = _revision_key
-        paths, urls, command, zone, _ = self.calendar_sources()
+        paths, urls, command, zone, _, _ = self.calendar_sources()
         sources = digest((sorted(map(str, paths)), sorted(map(str, urls)), command, zone))
         authorized = set(self.calendar_source_ids())
         ranks = {}
@@ -1747,7 +1772,7 @@ class ConnectorManager:
             # publication proof. Identical concurrent reads can still agree.
             current = {
                 "sources": sources, "ranks": {uid: slots for uid, slots in ranks.items() if slots},
-                "attendance": attendance,
+                "attendance": attendance, "attendance_for": proof["attendance_for"], "attendance_version": 2,
                 "exclusions": exclusions,
                 "ranges": ranges, "shapes": shapes,
                 "floors": {uid: values for uid, values in masters.items() if values},
@@ -1795,7 +1820,7 @@ class ConnectorManager:
         return known if known != before else None
 
     def _join_answers(
-        self, components: list[dict[str, Any]], missing: dict[str, set[str]], default_tz: Any,
+        self, components: list[dict[str, Any]], missing: dict[str, set[str]], default_tz: Any, owners: str,
     ) -> dict[str, dict[str, list[Any]]]:
         """"Declined" is what one address has answered, and a calendar knows only its own. Invited in two of them, he may come unless both have declined.
 
@@ -1803,9 +1828,20 @@ class ConnectorManager:
         first one and says nothing. Of a calendar that cannot be read now, the answers of its last look still count.
         """
         sources = set(self.calendar_source_ids())
-        previous = self._answers
+        previous = self._answers if self._answers_for == owners else {}
         if self.store is not None:
-            previous = self.store.kv_get("calendar_revisions", {}).get("attendance", {})
+            cache = self.store.kv_get("calendar_revisions", {})
+            # An unscoped legacy vote could belong to an address that
+            # was removed before the upgrade. Rebuild it on the next read.
+            previous = cache.get("attendance", {}) if cache.get("attendance_for") == owners else {}
+            if cache.get("attendance_version", 1) < 2:
+                # A legacy False meant free, which could equally be a
+                # transparent entry or a cancellation. Relearn explicit
+                # declines when their source is available again.
+                for votes in previous.values():
+                    for record in votes.values():
+                        if isinstance(record, list) and record and record[-1] is False:
+                            record[-1] = None
         # Retain unavailable sources. A damaged entry with a known UID
         # protects only that series, not unrelated meetings now removed.
         def key(uid, occurrence=None):
@@ -1827,6 +1863,26 @@ class ConnectorManager:
             prior = latest.get(identity)
             if prior is None or _revision_rank(item) > _revision_rank(prior):
                 latest[identity] = item
+        # A newer master in another calendar cannot revive a detached
+        # occurrence that this feed already superseded with EXDATE.
+        exclusions, obsolete = {}, set()
+        for (source, uid, occurrence), master in latest.items():
+            if occurrence is not None or not master.get("exdates"):
+                continue
+            dates = exclusions[source, uid] = set()
+            for raw, params in master["exdates"]:
+                day, _, _ = _parse_ics_dt(raw, params, default_tz=master.get("tz") or default_tz)
+                if day is not None:
+                    dates.add(day)
+                    detached = latest.get((source, uid, day))
+                    if detached and _revision_rank(master)[:2] > _revision_rank(detached)[:2]:
+                        obsolete.add((source, uid, day))
+        if obsolete:
+            components[:] = [item for item in components if
+                             (item["_source_id"], item.get("uid"), item.get("recurrence_id")) not in obsolete]
+            for identity in obsolete:
+                del latest[identity]
+
         for (source, uid, occurrence), item in latest.items():
             slot = key(uid, occurrence)
             saved = previous.get(source, {}).get(slot)
@@ -1839,16 +1895,20 @@ class ConnectorManager:
             series = key(uid) if occurrence is not None else slot
             if "declined" in item or not item["attendees"]:
                 busy = not item.get("transparent") and item.get("status") != "CANCELLED"
-                answers[source][slot] = [*rank, series, busy]
+                anchor = occurrence.isoformat() if occurrence and item.get("future") else ""
+                # Explicit refusal is distinct from a free or cancelled
+                # entry. Only the former can establish a decline on a
+                # mirror which lists other guests but no owner.
+                vote = False if item.get("declined") else (True if busy else None)
+                answers[source][slot] = [*rank, series, anchor, vote]
             else:
                 answers[source].pop(slot, None)
             # A series acceptance is not a vote for an excluded day.
             # A detached invitation can supply its own answer for that day.
             if occurrence is None:
-                for raw, params in item.get("exdates", ()):
-                    day, _, _ = _parse_ics_dt(raw, params, default_tz=item.get("tz") or default_tz)
-                    if day is not None and (source, uid, day) not in latest:
-                        answers[source][key(uid, day)] = [*rank, series, False]
+                for day in exclusions.get((source, uid), ()):
+                    if (source, uid, day) not in latest:
+                        answers[source][key(uid, day)] = [*rank, series, None]
 
         for source, unknown in retain.items():
             if unknown:
@@ -1857,16 +1917,48 @@ class ConnectorManager:
                     if series in unknown:
                         answers[source].setdefault(slot, value)
 
-        def attends(record):
-            return record[-1] if isinstance(record, list) else record
+        # A single exception takes precedence over the most recent
+        # THISANDFUTURE edit, which in turn overrides the master.
+        ranges = {}
+        for source, votes in answers.items():
+            for record in votes.values():
+                if isinstance(record, list) and len(record) == 6 and record[4]:
+                    ranges.setdefault((source, record[3]), []).append((record[4], record[-1]))
+        for changes in ranges.values():
+            changes.sort()
+
+        def accepted(source, uid, when, default):
+            day, series = key(uid, when), key(uid)
+            for other_source, other in answers.items():
+                if other_source == source:
+                    continue
+                record = other.get(day)
+                if record is None:
+                    changes = ranges.get((other_source, series))
+                    if when and changes and (end := bisect_right(changes, when.isoformat(), key=lambda change: change[0])):
+                        record = changes[end - 1][1]
+                    else:
+                        record = other.get(series)
+                if isinstance(record, list):
+                    record = record[-1]
+                if record:
+                    return True
+                if record is False:
+                    default = False
+            return default
 
         for item in components:
-            if item.get("declined") and item.get("uid"):
-                day, series = key(item["uid"], item.get("recurrence_id")), key(item["uid"])
-                if any(attends(other.get(day, other.get(series))) for source, other in answers.items() if source != item["_source_id"]):
-                    item["transparent"] = item["declined"] = False
+            mirror = "declined" not in item and item["attendees"] and not item.get("transparent")
+            if (item.get("declined") or mirror) and item.get("uid"):
+                source, uid = item["_source_id"], item["uid"]
+                default = bool(mirror)
+                if item.get("rrule") or item.get("rdates") or item.get("future"):
+                    # Another invitation may cover only some dates. The
+                    # actual slot is known only after recurrence expansion.
+                    item["_accepted_on"] = lambda when, src=source, series=uid, vote=default: accepted(src, series, when, vote)
+                item["transparent"] = item["declined"] = not accepted(source, uid, item.get("recurrence_id"), default)
         if self.store is None:
-            self._answers = answers
+            self._answers, self._answers_for = answers, owners
         return answers
 
     def fetch_calendar_events(
@@ -1909,8 +2001,7 @@ class ConnectorManager:
         missing: dict[str, set[str]] = {}
         skipped: set[str] = set()
         explained = 0
-        from ..channels.email_channel import addresses_in  # here, as it needs this module
-        own = frozenset(map(str.lower, addresses_in(" ".join(map(str, self.config.email_allowed_senders or [])))))
+        own = frozenset(sources[5])
 
         def add_ics(raw: str, source: str, source_id: str, his: frozenset[str] = own) -> None:
             nonlocal loaded, explained
@@ -2004,6 +2095,7 @@ class ConnectorManager:
             return []
         proof = stamp if stamp is not None else {}
         proof["digest"] = _revision_key((sources, fingerprints, problems))
+        proof["attendance_for"] = _revision_key(sources[5])
         changes = []
         # All external reads have finished. Resolve prior attendance and
         # publish it together with the accepted revision, never a stale scan.
@@ -2011,7 +2103,7 @@ class ConnectorManager:
             if self.calendar_sources() != sources:
                 problems.append("Calendar unavailable. Settings changed during the scan.")
                 return []
-            attendance = self._join_answers(components, missing, default_tz)
+            attendance = self._join_answers(components, missing, default_tz, proof["attendance_for"])
             stable_ids = self._steady_ids(components) if self.store is not None else None
             components = self._filter_stale_copies(
                 components, incomplete=len(problems) > explained or not loaded, order=order, proof=proof,

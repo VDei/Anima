@@ -1829,6 +1829,15 @@ def test_the_home_counts_the_hours_until_a_time_on_the_clock(now, said, hours):
     assert hours_until(said, datetime.fromisoformat(now + "+00:00"), ZoneInfo("Europe/Kyiv")) == pytest.approx(hours, abs=1e-6)
 
 
+@pytest.mark.parametrize("said, seconds", [
+    ("08:45:30", 20), ("2026-01-01T08:45:30Z", 20), ("10:45:30.125+02:00", 20.125),
+    ("8:45:30 a.m.", 20), ("08:45:08", 36),  # already passed during the episode
+])
+def test_a_wake_time_with_seconds_does_not_slip_to_tomorrow(said, seconds):
+    now = datetime(2026, 1, 1, 8, 45, 10, tzinfo=timezone.utc)
+    assert hours_until(said, now, timezone.utc, "2026-01-01T08:45:05Z") == pytest.approx(seconds / 3600)
+
+
 @pytest.mark.parametrize("said, hours", [("18:00", 0.01), ("2026-12-28 18:00", 0.01), ("17:57", 23.9), ("18:04", 1 / 60), ("2026-12-28 17:50", 0)])
 def test_a_time_that_has_come_while_she_was_awake_is_not_that_of_tomorrow(said, hours):
     """`Remind me in two minutes`, he wrote at 17:57:42. She thought until 18:03, and the reminder came a day late."""

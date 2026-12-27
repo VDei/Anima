@@ -770,6 +770,63 @@ def test_what_telegram_has_taken_comes_once_although_it_cannot_be_saved(home, te
     assert home.computer.status()["active"]
 
 
+@pytest.mark.parametrize("cached", [False, True])
+def test_a_pre_upgrade_voice_receipt_cannot_skip_a_regenerated_ending(home, telegram, monkeypatch, cached):
+    connect(home)
+    home.config.tts_voice_mode = "auto"
+    monkeypatch.setattr(Config, "get_google_tts_keys", lambda self: ["key"])
+    text = "The plumber arrives tomorrow"
+    write(home, text, voice=True)
+    mid = home.store.query_one("SELECT id FROM messages")["id"]
+    home.store.kv_set(f"tg_voice_parts_sent:{mid}", 1)
+    parts = [b"the plumber", b"arrives tomorrow"] if cached else [b"all"]
+    monkeypatch.setattr(home.tts, "synthesize", lambda *a, **k: {"audio_parts": parts, "cached": cached})
+    sent = []
+    monkeypatch.setattr(telegram, "send_voice", lambda chat, audio, **kw: sent.append(audio))
+    telegram.deliver_pending()
+    telegram.deliver_pending()
+    assert sent == ([parts[1]] if cached else [])
+    assert telegram.sent == ([] if cached else [text])
+
+
+@pytest.mark.parametrize("retry", ["same", "merged", "different split", "no audio"])
+def test_a_partial_voice_message_finishes_even_if_synthesis_changes_overnight(home, telegram, monkeypatch, retry):
+    connect(home)
+    home.config.tts_voice_mode = "auto"
+    monkeypatch.setattr(Config, "get_google_tts_keys", lambda self: ["key"])
+    text, stamp = "The plumber arrives tomorrow", "[Written yesterday]"
+    write(home, text, voice=True)
+    parts = [b"the plumber", b"arrives tomorrow"]
+    outcomes = {"same": {"audio_parts": parts}, "merged": {"audio_parts": [b"all"]},
+                "different split": {"audio_parts": [b"the", b"rest"]}, "no audio": RuntimeError("quota")}
+    monkeypatch.setattr(home.tts, "synthesize", Mock(side_effect=[{"audio_parts": parts}, outcomes[retry]]))
+    sent = []
+
+    def interrupted(chat, audio, *, caption="", **kwargs):
+        if sent:
+            raise TimeoutError("interrupted")
+        sent.append((audio, caption))
+
+    monkeypatch.setattr(telegram, "send_voice", interrupted)
+    telegram.deliver_pending()
+    assert sent == [(parts[0], "")] and not telegram.sent
+    monkeypatch.setattr("anima.channels.telegram.written_earlier", lambda *_: stamp)
+    monkeypatch.setattr(telegram, "send_voice", lambda chat, audio, *, caption="", **kw: sent.append((audio, caption)))
+    telegram.deliver_pending()
+    telegram.deliver_pending()
+    assert sent == [(parts[0], "")] + ([(parts[1], stamp)] if retry == "same" else [])
+    assert telegram.sent == ([] if retry == "same" else [text + "\n\n" + stamp])
+    assert home.store.query_one("SELECT delivered_telegram FROM messages")["delivered_telegram"]
+
+
+@pytest.mark.parametrize("marker", [1, {"count": 1, "prefix": "", "late": ""}])
+def test_a_pre_upgrade_letter_waiting_only_for_its_file_is_not_split_again(home, telegram, marker):
+    connect(home)
+    telegram._note("tg_text_sent:1", marker)
+    telegram._send_text_once("7", "x" * 2400 + "\n" + "y" * 1599, "tg_text_sent:1", late="[Written yesterday]")
+    assert not telegram.sent
+
+
 @pytest.mark.parametrize("overnight", [True, False])
 def test_a_rename_does_not_move_the_boundary_of_an_interrupted_telegram_letter(home, telegram, monkeypatch, overnight):
     from anima.core.being import update_being_identity

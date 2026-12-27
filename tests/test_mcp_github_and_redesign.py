@@ -693,6 +693,15 @@ def test_github_lists_say_when_there_is_more_and_skip_pull_requests(world: World
     assert "Issue #1:" in out and "page 2 could not be read" in out
 
 
+@pytest.mark.parametrize("offset", [45, 50, 60])
+def test_an_unread_github_page_is_not_an_empty_page(world, monkeypatch, offset):
+    _github(monkeypatch, {"repos/a/b/pulls": [[_entry(n) for n in range(50)], TimeoutError("slow")]})
+    ctx = _context(world)
+    out = execute_tool(ctx, "connectors", {"action": "github_prs", "repo": "a/b", "offset": offset})
+    assert "page 2 could not be read" in out and "No more results." not in out
+    assert ("PR #49" in out) == ctx.lookup_verified == (offset < 50)
+
+
 @pytest.mark.parametrize("action", ["github_issues", "github_prs"])
 def test_that_no_entry_is_open_does_not_say_that_there_is_none(world: World, monkeypatch: pytest.MonkeyPatch, action: str) -> None:
     _github(monkeypatch, {"repos/a/b/issues": [[]], "repos/a/b/pulls": [[]]})

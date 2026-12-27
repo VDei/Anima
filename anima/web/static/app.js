@@ -799,7 +799,10 @@
     const last = letters?.filter((m) => m.sender_type === "creator").at(-1);
     // Older drafts had no request ID. For new ones another device may
     // have sent the same words, or a newer letter may have arrived.
-    const legacy = !request?.id || (last && last.web_sent_id == null && (!last.channel || last.channel === "web"));
+    // A null ID is a different client without a receipt. Only old
+    // servers omit the field from every message.
+    const legacy = !request?.id || (last && (!last.channel || last.channel === "web") &&
+      !letters.some((m) => "web_sent_id" in m));
     const sent = legacy
       ? after !== null && last?.id > Number(after) && (keptDraft(id).trim() || "[Image attached]") === last.content
       : letters?.some((m) => m.web_sent_id === request.id);

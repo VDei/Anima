@@ -1141,6 +1141,58 @@ def with_files(pictures, files, **more):
     return letter(body="\r\n".join([*parts, "--b--"]), Content_Type='multipart/mixed; boundary="b"', **more)
 
 
+def test_a_previous_link_aware_receipt_does_not_hide_a_new_destination(home, folder):
+    raw = letter(body="Join meeting", Content_Type="text/html")
+    parsed = mail._parse_mime_bytes(raw)
+    old = (parsed["message_id"], CREATOR, CREATOR, True, "mica@example.org", parsed["date_raw"], "Hello", "Join meeting", [], [])
+    home.store.kv_set("email_rendered_receipts", True)
+    home.store.kv_set(home.email_channel._seen_key(repr(old)), True)
+    new = raw.replace(b"Join meeting", b'<a href="https://video.example/room1">Join meeting</a>')
+    for n, data in enumerate([new, raw, new]):
+        (folder / f"{n}.eml").write_bytes(data)
+        poll(home)
+        only, = received(home)
+        assert "room1" in only
+
+
+@pytest.mark.parametrize("earlier", ["two aliases", "plain alternative"])
+def test_a_letter_imported_by_an_earlier_build_uses_all_its_old_receipts_once(home, folder, earlier):
+    link = '<a href="https://video.example/room1">Join meeting</a>'
+    if earlier == "two aliases":
+        parts = ["--b", "Content-Type: text/html", "", link, "--b", "Content-Type: text/calendar",
+                 'Content-Disposition: attachment; filename="event.ics"', "", "BEGIN:VCALENDAR", "END:VCALENDAR", "--b--"]
+        raw = letter(body="\r\n".join(parts), Content_Type='multipart/mixed; boundary="b"')
+        files = [[("event.ics", "text/calendar", hashlib.sha256(newline.join([b"BEGIN:VCALENDAR", b"END:VCALENDAR"])).hexdigest())]
+                 for newline in (b"\r\n", b"\n")]
+    else:
+        raw = letter(body="\r\n".join(["--a", "Content-Type: text/plain", "", "Join meeting",
+                     "--a", "Content-Type: text/html", "", link, "--a--"]), Content_Type='multipart/alternative; boundary="a"')
+        home.store.kv_set("email_rendered_receipts", True)
+        files = [[]]
+    parsed = mail._parse_mime_bytes(raw)
+    for attachments in files:
+        old = (parsed["message_id"], CREATOR, CREATOR, True, "mica@example.org", parsed["date_raw"], "Hello", "Join meeting", [], attachments)
+        home.store.kv_set(home.email_channel._seen_key(repr(old)), True)
+    for n, which in enumerate([1, 2, 3, 1, 2, 3]):
+        (folder / f"{n}.eml").write_bytes(raw.replace(b"room1", f"room{which}".encode()))
+        poll(home)
+        assert len(received(home)) == min(2, n)
+
+
+@pytest.mark.parametrize("first_link", [True, False])
+def test_a_legacy_letter_claims_only_one_version_of_the_link(home, folder, first_link):
+    raw = letter(body='<a href="https://video.example/room1">Join meeting</a>', Content_Type="text/html")
+    parsed = mail._parse_mime_bytes(raw)
+    old = (parsed["message_id"], CREATOR, CREATOR, True, "mica@example.org", parsed["date_raw"], "Hello", "Join meeting", [], [])
+    home.store.kv_set(home.email_channel._seen_key(repr(old)), True)
+    first = raw if first_link else raw.replace(b'<a href="https://video.example/room1">Join meeting</a>', b"Join meeting")
+    for n, data in enumerate([first, raw.replace(b"room1", b"room2"), raw.replace(b"room1", b"room3")] * 2):
+        (folder / f"{n}.eml").write_bytes(data)
+        poll(home)
+    second, third = received(home)
+    assert "room2" in second and "room3" in third
+
+
 @pytest.mark.parametrize("plain_first", [False, True])
 def test_adding_a_destination_to_a_link_is_news_even_when_the_words_stay(home, folder, plain_first):
     copies = [letter(body="Join meeting", Content_Type="text/plain" if plain_first else "text/html")]
@@ -1153,13 +1205,18 @@ def test_adding_a_destination_to_a_link_is_news_even_when_the_words_stay(home, f
     assert "https://" not in first and "room1" in second and "room2" in third
 
 
-@pytest.mark.parametrize("part", ["html", "ninth", "link"])
+@pytest.mark.parametrize("part", ["html", "ninth", "link", "alternative link"])
 def test_distinct_imported_letters_keep_all_the_content_that_is_read(home, folder, part):
     if part == "html":
         raw = letter(body="\r\n".join(["--a", "Content-Type: text/plain", "", "Please read HTML",
                      "--a", "Content-Type: text/html", "", "<p>The new meeting time is scheduled for 15:00</p>", "--a--"]),
                      Content_Type='multipart/alternative; boundary="a"')
         before, after = b"15:00", b"16:00"
+    elif part == "alternative link":
+        raw = letter(body="\r\n".join(["--a", "Content-Type: text/plain", "", "Join meeting",
+                     "--a", "Content-Type: text/html", "", '<a href="https://video.example/room1">Join meeting</a>', "--a--"]),
+                     Content_Type='multipart/alternative; boundary="a"')
+        before, after = b"room1", b"room2"
     elif part == "link":
         raw = letter(body='<a href="https://video.example/room1">Join meeting</a>', Content_Type="text/html")
         before, after = b"room1", b"room2"
