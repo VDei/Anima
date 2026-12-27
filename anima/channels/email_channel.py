@@ -337,6 +337,18 @@ def _people(msg: Any, header: str) -> list[tuple[str, str]]:
         return []
 
 
+# HTML tag boundaries can insert whitespace before a closing mark that
+# the corresponding plain part writes directly after the word.
+_BEFORE_PUNCTUATION = re.compile(r"\s+([.,;:!?)}\]…»›”’。，、；：！？）】」』])")
+
+
+_AFTER_OPENING = re.compile(r"([({\[«‹“‘（【「『])\s+")
+
+
+def _join_punctuation(text: str) -> str:
+    return _AFTER_OPENING.sub(r"\1", _BEFORE_PUNCTUATION.sub(r"\1", text))
+
+
 def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
     msg = _take_apart(raw_bytes)
     msg_id = str(_first(msg, "Message-ID")).strip()
@@ -416,7 +428,7 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
                         used_alternative = True
                     elif best[1] and other[0]:
                         # Normalize space left by tag stripping before punctuation (e.g. `<a>here</a>.` -> `here .`).
-                        norm = lambda s: re.sub(r"\s+([.,;:!?)}\]])", r"\1", s).split()  # noqa: E731
+                        norm = lambda s: _join_punctuation(s).split()  # noqa: E731
                         # Some clients already write the quote, cell or
                         # strike marks in plain text, others omit them.
                         marked = norm(best[4]) == norm(other[4])
@@ -432,7 +444,7 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
                                 best = (*best[:4], *other[4:])
                             elif other[5] != other[4]:
                                 # Keep the plain letter's layout and indentation.
-                                cleaned_linked = re.sub(r"\s+([.,;:!?)}\]])", r"\1", other[5])
+                                cleaned_linked = _join_punctuation(other[5])
                                 rest = re.findall(r"\s*\S+", best[4])[::-1]
                                 placed = "".join(rest.pop() if rest and rest[-1].strip() == word else f" {word}"
                                                  for word in cleaned_linked.split())

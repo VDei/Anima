@@ -550,8 +550,15 @@ def build_wake_message(
                 parts.append(f"Note left for your arrival (a wish, not an order): {birth_wish}")
     elif state.get("intention"):
         parts.append(f"Intention you left yourself: {state['intention']}")
-    if plan_due:
+    if plan_due and state.get("review_due_plan"):
+        parts.append("Another request arrived when this plan was due. Check what you already did before acting. "
+                     "If it is settled, there is no need to repeat it.")
+    elif plan_due:
         parts.append(f"The hour for it has come.{long_over(state, zone)} If a part of it is for later, name that part again with `sleep`, and its time as `wake_at`.")
+
+    if plan_due and state.get("alarm") and (unread_messages or any(s.get("severity") == "urgent" for s in life_signals or [])):
+        parts.append("This plan and the new request may be separate. If the plan is finished or cancelled, "
+                     "use intention='done' with sleep. Otherwise keep or replace it as you choose.")
 
     if alarm := alarm_ahead(state):
         parts.append(f"You had chosen to wake up at {_wake_time(alarm, zone)}. " + (

@@ -2242,6 +2242,7 @@ class ConnectorManager:
         proof = stamp if stamp is not None else {}
         proof["digest"] = _revision_key((sources, fingerprints, problems))
         proof["attendance_for"] = _revision_key(sources[5])
+        proof["unavailable"] = " ".join(sorted(set(self.calendar_source_ids()) - verified_sources))
         changes = []
         # All external reads have finished. Resolve prior attendance and
         # publish it together with the accepted revision, never a stale scan.

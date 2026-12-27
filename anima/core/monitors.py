@@ -1790,6 +1790,50 @@ class MonitorEngine:
                     c.execute("UPDATE life_signals SET dedup_key='cal_over:' || id WHERE id=?", (row["id"],))
         return stale
 
+    def _keep_missing_rooms(
+        self, bid: str, upcoming: list[dict[str, Any]], missing: set[str], owner: str,
+    ) -> None:
+        """A sparse mirror is not evidence that a room was removed from an unavailable feed."""
+        def slot(event):
+            return event.get("title"), event.get("start"), event.get("end")
+
+        counts = Counter(map(slot, upcoming))
+        sparse = {slot(e): e for e in upcoming if not e.get("location") and counts[slot(e)] == 1}
+        if not sparse:
+            return
+        rooms = {}
+        for row in self.store.query(
+            "SELECT detail, severity FROM life_signals WHERE being_id=? AND dedup_key LIKE 'cal_prep:%' "
+            "AND (consumed_at IS NULL OR episode_id IS NOT NULL) ORDER BY id DESC", (bid,),
+        ):
+            with contextlib.suppress(ValueError, TypeError, KeyError):
+                detail = json.loads(row["detail"])
+                if detail.get("prep_for", owner) != owner:
+                    continue
+                old = detail.get("confirmed_as", detail)
+                current = sparse.get(slot(old))
+                sources = set(old.get("calendar_sources") or []) & missing
+                if not current or not sources or self._calendar_revoked(old):
+                    continue
+                if row["severity"] == "urgent" and current.get("uid") != old.get("uid"):
+                    continue  # another urgent reminder can be a separate parallel session
+                if current.get("uid") == old.get("uid"):
+                    before = (old.get("sequence", 0), old.get("revision_time") or "")
+                    if (current.get("sequence", 0), current.get("revision_time") or "") > before:
+                        continue
+                # Only the latest receipt per occurrence counts, including an explicit removal.
+                rooms.setdefault(slot(old), {}).setdefault(old.get("uid"), (old, sources))
+        for key, choices in rooms.items():
+            current = sparse[key]
+            if len(choices) > 1 and current.get("uid") not in choices:
+                continue
+            old, sources = choices.get(current.get("uid"), next(iter(choices.values())))
+            if old.get("location"):
+                for field in ("location", "description", "attendees"):
+                    if not current.get(field) and old.get(field):
+                        current[field] = old[field]
+                current["_sources"] = sorted(set(current.get("_sources") or []) | sources)
+
     def reconcile_calendar_read(
         self, events: list[dict[str, Any]], cancellations: list[dict[str, Any]], warnings: list[str],
         now: datetime, end: datetime, stamp: dict[str, str], *,
@@ -1821,8 +1865,16 @@ class MonitorEngine:
                 # Refresh all other already-queued items without changing their priority.
                 selected = {occurrence(ev): ev for ev in selected_meetings or []} if bid == monitor_being else {}
                 selected_pairs = {pair(c) for c in selected_conflicts or []} if bid == monitor_being else set()
+                local_upcoming = upcoming
+                if missing := set(stamp.get("unavailable", "").split()):
+                    local_upcoming = [dict(ev) for ev in upcoming]
+                    self._keep_missing_rooms(bid, local_upcoming, missing, stamp["attendance_for"])
+                    for ev in local_upcoming:
+                        chosen = selected.get(occurrence(ev))
+                        if chosen and ev.get("location") and not chosen.get("location"):
+                            chosen.update({field: ev[field] for field in ("location", "description", "attendees", "_sources")})
                 stale = self._retire_calendar_alerts(
-                    bid, now, end, events, conflicts, scan_warnings=warnings, upcoming=upcoming,
+                    bid, now, end, events, conflicts, scan_warnings=warnings, upcoming=local_upcoming,
                     urgent_minutes=urgent_minutes, cancellations=cancellations,
                     promote={self._prep_key(ev, "urgent") for ev in selected.values()},
                 )
@@ -1838,14 +1890,14 @@ class MonitorEngine:
                         if r["category"] == "meeting_prep"}
                 pairs = {pair(json.loads(r["detail"])) for r in stale if r["category"] == "calendar_conflict"}
                 if prep or pairs:
-                    self._refresh_calendar_moves(bid, now, stale, upcoming, conflicts, occurrence, pair,
+                    self._refresh_calendar_moves(bid, now, stale, local_upcoming, conflicts, occurrence, pair,
                                                  selected, selected_pairs)
                 for key in selected.keys() & prep.keys():
                     selected[key]["_retain_urgent"] = prep.pop(key) == "urgent"
                 pairs -= selected_pairs
                 if prep or pairs:
                     refresh = [dict(ev, _retain_urgent=prep[occurrence(ev)] == "urgent")
-                               for ev in upcoming if occurrence(ev) in prep]
+                               for ev in local_upcoming if occurrence(ev) in prep]
                     overlaps = [dict(conf) for conf in conflicts if pair(conf) in pairs]
                     self._calendar_signals(bid, overlaps, refresh, -1, 0, lambda: True)
 

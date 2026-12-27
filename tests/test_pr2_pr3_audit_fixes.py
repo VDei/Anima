@@ -544,3 +544,97 @@ def test_review_searxng_single_soft_captcha_allows_empty_while_timeout_still_rai
     with patch.object(web_mod, "_http_opener", return_value=fake_opener):
         with pytest.raises(RuntimeError, match="unresponsive"):
             web_mod._search_searxng("rare_identifier_xyz", "http://127.0.0.1:8888")
+
+
+@pytest.mark.parametrize("left,punctuation", [("", "…"), ("", "»"), ("", "。"), ("", "."), ("«", "»"), ("(", ")"), ("“", "”"), ("「", "」")])
+def test_alternative_with_punctuation_preserves_link_and_omits_struck_text(left, punctuation):
+    from email.message import EmailMessage
+    from email.policy import SMTP
+
+    mail = EmailMessage(policy=SMTP)
+    mail["Subject"] = "Invoice update"
+    mail["From"] = "bill@example.com"
+    mail.set_content(f"Перегляньте {left}запрошення{punctuation} Status: overdue{punctuation} Now paid.", cte="quoted-printable")
+    mail.add_alternative(f'Перегляньте {left}<a href="https://pay.example.com/1">запрошення</a>{punctuation} '
+                         f'Status: <s>overdue</s>{punctuation} Now paid.', subtype="html", cte="quoted-printable")
+    parsed = _parse_mime_bytes(mail.as_bytes())
+    assert "https://pay.example.com/1" in parsed["linked"]
+    assert "overdue" not in parsed["triage_text"].lower()
+    assert classify_email_triage(parsed["subject"], parsed["from_raw"], parsed["triage_text"])["severity"] != "urgent"
+
+
+def test_idle_daemon_does_not_revive_a_failure_cleared_by_cli(tmp_path):
+    from contextlib import closing
+
+    spec = "openai:main"
+    with closing(World(Config(home=tmp_path, default_model=spec))) as daemon:
+        daemon.ensure_initialized(primary_name="Mica")
+        daemon.router._note_failure(spec, ProviderError("overloaded", status=503))
+        assert spec in daemon._persist_lost_models()
+        with closing(World(Config(home=tmp_path, default_model=spec))) as cli:
+            cli.router.has_answered(spec)
+        assert not daemon.store.kv_get("lost_models")
+        assert not daemon._persist_lost_models()
+        assert not daemon.router.away()
+        daemon.router._note_failure(spec, ProviderError("offline again", status=503))
+        assert daemon._persist_lost_models()[spec]["said"] == "offline again"
+
+
+def test_inline_report_is_seen_once_when_restarting_after_checkpoint(tmp_path):
+    from contextlib import closing
+
+    class StopAfterCheckpoint(BaseException):
+        pass
+
+    cfg = Config(home=tmp_path, default_model="openai:main")
+    report = "The research result was thirty-seven"
+    def interrupt(*args, system, messages, **kwargs):
+        if "background research subagent" in system:
+            return Reply(text=report), "openai:main"
+        if messages[-1]["role"] == "tool":
+            assert report in messages[-1]["content"]
+            raise StopAfterCheckpoint
+        call = ToolCall(id="t", name="background_task", arguments={"action": "start", "goal": "Check status"})
+        return Reply(tool_calls=[call]), "openai:main"
+
+    with closing(World(cfg)) as world:
+        world.ensure_initialized(primary_name="Mica")
+        world.router.complete_with_failover = interrupt
+        with pytest.raises(StopAfterCheckpoint):
+            world.wake_being("primary", "manual")
+    with closing(World(cfg)) as restarted:
+        prompts = []
+        def finish(*args, messages, **kwargs):
+            prompts.append(json.dumps(messages))
+            return Reply(tool_calls=[ToolCall(id="s", name="sleep", arguments={"summary": "Finished"})]), "openai:main"
+        restarted.router.complete_with_failover = finish
+        assert restarted.wake_being("primary", "manual")["ok"]
+        assert restarted.wake_being("primary", "manual")["ok"]
+        assert [p.count(report) for p in prompts] == [1, 0]
+        assert len(restarted.store.query("SELECT id FROM background_tasks")) == 1
+        assert not restarted.monitors.unconsumed_signals("primary")
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_a_failure_racing_with_a_cli_recovery_does_not_inherit_the_old_outage(tmp_path, when):
+    from contextlib import closing
+
+    spec = "openai:main"
+    def home():
+        return closing(World(Config(home=tmp_path, default_model=spec, fallback_model="anthropic:backup")))
+
+    with home() as daemon:
+        daemon.ensure_initialized(primary_name="Mica")
+        daemon.router._note_failure(spec, ProviderError("old failure", status=503))
+        daemon.router.lost[spec]["since"] = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+        daemon._persist_lost_models()
+        with home() as cli:
+            if when == "before":
+                daemon.router._note_failure(spec, ProviderError("earlier failure", status=503))
+            cli.router.has_answered(spec)
+        if when == "after":
+            daemon.router._note_failure(spec, ProviderError("new outage", status=503))
+        daemon._tell_of_lost_models()
+        assert bool(daemon.router.away()) == (when == "after")
+        assert not daemon.router.away(days=1)
+        assert not daemon.store.query("SELECT id FROM life_signals WHERE dedup_key LIKE 'model_away:%'")

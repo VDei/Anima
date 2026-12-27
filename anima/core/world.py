@@ -163,7 +163,8 @@ class World:
         self.router = ModelRouter(config)
         self._model_chosen = self.store.kv_get("model_chosen")
         self._model_choices = self.store.kv_get("model_choices", {})
-        self.router.lost.update(self.store.kv_get("lost_models") or {})
+        self._synced_losses = self.store.kv_get("lost_models") or {}
+        self.router.lost.update({spec: dict(record) for spec, record in self._synced_losses.items()})
         self.animals = AnimalHouse(self.store, config)
         self.feeds = FeedManager(self.store)
         self.computer = ComputerController(self.store, config)
@@ -1645,34 +1646,47 @@ class World:
     def _persist_lost_models(self) -> dict[str, dict[str, str]] | None:
         """Merge and persist router outage state so short-lived CLI runs remember failing primary models."""
         self._follow_his_choice()
-        away = self.router.away()
         try:
-            with self.store.tx():
+            # Only local changes since our last sync may override the database.
+            # An idle daemon must not re-publish a failure the CLI already cleared.
+            # Discovery takes the config lock before the router lock too.
+            with self.store.tx(), self.config.locked(), self.router._state_lock:
+                away = self.router.away()
                 if self.store.kv_get("model_chosen") != self._model_chosen:
-                    return away  # a newer choice has already reset the persisted state
+                    return away
                 stored = self.store.kv_get("lost_models") or {}
-                merged = dict(away)
+                recovered = self.store.kv_get("model_recoveries") or {}
+                merged = {}
                 for spec, prev in stored.items():
-                    if not isinstance(prev, dict):
+                    if not isinstance(prev, dict) or prev.get("way") != self.router._mark_of(spec):
                         continue
-                    if spec in merged and merged[spec].get("way") == prev.get("way"):
-                        merged[spec] = {
-                            **merged[spec],
-                            "since": min(str(prev.get("since") or merged[spec]["since"]), str(merged[spec]["since"])),
-                            "last": max(str(prev.get("last") or merged[spec]["last"]), str(merged[spec]["last"])),
-                        }
-                    elif spec not in merged and spec not in self.router.lost and prev.get("way") == self.router._mark_of(spec):
-                        # Only suppress another process's outage if this process answered AFTER that failure.
-                        rec_at = self.router._recovered_specs.get(spec, "")
-                        if not rec_at or rec_at < str(prev.get("last") or ""):
-                            merged[spec] = prev
+                    answered = self.router._recovered_specs.get(spec)
+                    if answered and answered >= str(prev.get("last") or ""):
+                        # Keep a timestamp only on an actual transition. An older
+                        # pending failure may still arrive from another worker.
+                        recovered[spec] = answered
+                    else:
+                        merged[spec] = prev
+                for spec, local in away.items():
+                    if local == self._synced_losses.get(spec):
+                        continue
+                    recovered_at = recovered.get(spec, "")
+                    if local["last"] <= recovered_at:
+                        continue
+                    if local["since"] <= recovered_at:
+                        local["since"] = local["last"]
+                    prev = merged.get(spec)
+                    if prev:
+                        latest = max((local, prev), key=lambda row: row.get("last") or "")
+                        local = {**latest, "since": min(prev.get("since") or local["since"], local["since"])}
+                    merged[spec] = local
                 if merged != stored:
                     self.store.kv_set("lost_models", merged)
-                with self.router._state_lock:
-                    for spec, rec in merged.items():
-                        self.router.lost[spec] = dict(rec)
-                    # Clear synced recovery markers so healthy daemon wakes stay read-only and never mask newer CLI outages.
-                    self.router._recovered_specs.clear()
+                    if stored.keys() - merged.keys() and recovered:
+                        self.store.kv_set("model_recoveries", recovered)
+                self._synced_losses = merged
+                self.router.lost = {spec: dict(record) for spec, record in merged.items()}
+                self.router._recovered_specs.clear()
                 return merged
         except sqlite3.Error:
             return None

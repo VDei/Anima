@@ -2755,3 +2755,40 @@ def test_new_http_target_starts_with_its_own_cooldown(home, site, remove, promot
     home.monitors.run_monitor(other)
     site.body = b"Monday"
     assert home.monitors.run_monitor(other)["signals"][0]["woke_being"]
+
+
+@pytest.mark.parametrize("read", [True, False])
+@pytest.mark.parametrize("same_uid", [True, False])
+def test_one_missing_calendar_keeps_the_room_at_promotion(home, read, same_uid):
+    rich = calendar(home, event("a", NOON, SUMMARY="Interview", LOCATION="Conference Room"))
+    sparse = calendar(home, event("a" if same_uid else "b", NOON, SUMMARY="Interview"), name="b.ics")
+    home.config.calendar_ics_paths = [str(rich), str(sparse)]
+    home.monitors.add_monitor(kind="calendar", name="Calendar")
+    for minute in range(60, 10, -1):
+        if minute == 35:
+            an_hour_later(home, read=read)
+            rich.unlink()
+        home.monitors.tick_due(now_utc=NOON - timedelta(minutes=minute))
+    alerts = [s for s in home.monitors.unconsumed_signals("primary") if s["category"] == "meeting_prep"]
+    assert [(s["severity"], s["detail"]["location"]) for s in alerts] == [("urgent", "Conference Room")]
+    assert "Conference Room" in alerts[0]["summary"]
+
+
+@pytest.mark.parametrize("stamp", ["DTSTAMP", "LAST_MODIFIED"])
+@pytest.mark.parametrize("read", [True, False])
+def test_newer_revision_without_a_room_supersedes_the_offline_copy(home, stamp, read):
+    fields = {stamp: "20260317T090000Z"}
+    rich = calendar(home, event("a", NOON, SUMMARY="Interview", LOCATION="Room A", **fields))
+    sparse = calendar(home, event("a", NOON, SUMMARY="Interview", **fields), name="b.ics")
+    home.config.calendar_ics_paths = [str(rich), str(sparse)]
+    home.monitors.add_monitor(kind="calendar", name="Calendar")
+    for minute in [60, 45, 34, 25, 15, 12]:
+        if minute == 34:
+            an_hour_later(home, read=read)
+            rich.unlink()
+            calendar(home, event("a", NOON, SUMMARY="Interview", **{stamp: "20260317T110000Z"}), name="b.ics")
+            home.config.calendar_ics_paths = [str(rich), str(sparse)]
+        home.monitors.tick_due(now_utc=NOON - timedelta(minutes=minute))
+    alert, = (s for s in home.monitors.unconsumed_signals("primary") if s["category"] == "meeting_prep")
+    assert alert["severity"] == "urgent"
+    assert not alert["detail"]["location"] and "Room A" not in alert["summary"]

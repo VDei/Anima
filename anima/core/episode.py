@@ -187,7 +187,9 @@ def _format_mid_episode_inbox(
     return "\n".join(lines)
 
 
-def _drain_mid_episode_alerts(store: Store, monitors: Any, being_id: str, episode_id: int, zone: Any) -> list[str]:
+def _drain_mid_episode_alerts(
+    store: Store, monitors: Any, being_id: str, episode_id: int, zone: Any, *, deferred: tuple[int, ...] = (),
+) -> list[str]:
     """Urgent alerts that have come up since she woke. A meeting does not wait until a long waking is over.
 
     Reserved for the time of one request. A briefing or a check-in gets a waking of its own.
@@ -198,6 +200,7 @@ def _drain_mid_episode_alerts(store: Store, monitors: Any, being_id: str, episod
             return []
         monitors.dismiss_disabled_prompts()  # the meeting may be over, or the calendar removed
         new = {row["id"] for row in c.execute(f"SELECT id FROM life_signals WHERE {waiting}", (being_id,))}
+        new.difference_update(deferred)
         entries = signal_entries([s for s in monitors.unconsumed_signals(being_id, limit=100) if s["id"] in new], zone)
         c.executemany("UPDATE life_signals SET episode_id=? WHERE id=?", [(episode_id, signal_id) for signal_id, _ in entries])
     return [entry for _, entry in entries]
@@ -607,7 +610,12 @@ def _goes_on_later(store: Store, episode_id: int, resume: dict[str, Any], exc: E
     too large, not counting two hours for another model that is away and may take it. If the reason is not the
     provider, a tool can be repeated each time, so there are ten attempts in all.
     """
-    limit = 1 if getattr(exc, "status", None) in (400, 408, 413, 422) else 3
+    # A stalled Responses stream used to be a 502. A non-retryable 408
+    # stops immediate provider retries, but a saved tool turn still deserves
+    # the usual bounded recovery after backoff.
+    short_retry = getattr(exc, "status", None) in (400, 413, 422) or (
+        isinstance(exc, ProviderError) and exc.status == 408 and exc.retryable)
+    limit = 1 if short_retry else 3
     with store.tx() as c:
         saved = c.execute("SELECT steps, resume_state FROM episodes WHERE id = ?", (episode_id,)).fetchone()
         resume = json.loads(saved["resume_state"]) or resume
@@ -1054,6 +1062,62 @@ def run_episode(
         lighter = _lighter(store, config, being_id, episode_id, messages)
         if lighter is not None and (taken := attempt(lighter)):
             return taken
+
+        def take_batch(
+            letters: list[dict[str, Any]], signals: list[dict[str, Any]],
+        ) -> tuple[Any, str, list[dict[str, Any]]] | None:
+            # A rejected batch may still contain independent, time-sensitive
+            # requests. Keep the same identity and the full text of each letter
+            # we do show. Release the rest only with the first saved reply.
+            shown: list[int] = []
+            text = compose(letters, signals, shown, history=False, memories=False)
+            if not letters and not shown and not plan_due:
+                return None
+            waiting = [m["id"] for m in unread if m not in letters]
+            deferred = [sid for sid in included_signal_ids if sid not in shown]
+            if waiting or deferred:
+                text += "\n(Home) Other inputs are still waiting. Only act on what you can see."
+            first: dict[str, Any] = {"role": "user", "text": text}
+            if images := _load_message_images(letters, config.home):
+                first["images"] = images
+            if not (taken := attempt([first])):
+                return None
+            urgent = sum(s["severity"] == "urgent" and s["id"] in shown for s in signals)
+            resume.update(letters_wait=bool(waiting or deferred), more_due=max(0, _questions(letters) + urgent - 1),
+                          mixed=bool(urgent), alerts=bool(urgent), return_letters=waiting, return_signals=deferred)
+            resume["voice"] = ctx.creator_sent_voice = any(m.get("channel") == "telegram_voice" for m in letters)
+            return taken
+
+        # Only split before any tool has run. Keep urgent news independent
+        # of letters, and leave old conversation out of the retry. A bounded
+        # rotation avoids pinning the queue behind two rejected messages.
+        if (not steps and compose is not None and not no_room(refusal) and not refusal.wants_no_tools
+                and (refusal.rejected_input or refusal.status in (400, 422) and not refusal.retryable)
+                and (unread or included_signal_ids)):
+            urgent = [s for s in pending_signals if s["id"] in included_signal_ids and s["severity"] == "urgent"]
+            resume.update(without_habits=True, without_plan=False)
+            # A common case is a stuck oldest letter followed by a new
+            # question and an urgent alert. Let both through in one wake.
+            batches = []
+            if urgent and len(unread) > 1:
+                batches.append((unread[1:], urgent))
+            if urgent or plan_due:
+                batches.append(([], urgent))
+            if unread:
+                batches.append((unread[-1:], []))
+                if len(unread) > 1:
+                    batches.append(([unread[episode_id % (len(unread) - 1)]], []))
+            elif len(urgent) > 1:
+                batches.append(([], [urgent[episode_id % len(urgent)]]))
+            if urgent and plan_due:
+                batches.append(([], []))
+            for letters, signals in batches:
+                if not refusal.rejected_input and refusal.status not in (400, 422):
+                    break
+                if taken := take_batch(letters, signals):
+                    return taken
+            resume.pop("without_habits", None)
+            resume.pop("without_plan", None)
         # 2. If a local Ollama model rejected the wake prompt for exceeding context length at step 0,
         # retry at most twice by trimming optional history, then optional memories/habits — never stripping `# Your Self` or letters.
         if not steps and compose is not None and no_room(refusal):
@@ -1070,6 +1134,10 @@ def run_episode(
                 resume.update(without_habits=True, without_plan=not only_too_long(refusal))
                 if taken := attempt(compact_turns(memories=False)):
                     return taken
+                if no_room(refusal) and alerts_due and unread:
+                    resume["without_plan"] = False
+                    if taken := take_batch([], [s for s in signals if s["severity"] == "urgent"]):
+                        return taken
                 resume.pop("without_habits", None)
                 resume.pop("without_plan", None)
             # If a primary model that worked recently is only briefly unavailable, wait for it
@@ -1419,7 +1487,8 @@ def run_episode(
                     f"(Home) You were interrupted here for {_format_elapsed(resume['at'])}. "
                     f"It is {_wake_time(utc_now(), config.get_timezone())} now. Go on where you stopped.")})
             news = _drain_mid_episode_alerts(
-                store, monitors, being_id, episode_id, config.get_timezone()) if steps and nudge_step != steps and monitors is not None else []
+                store, monitors, being_id, episode_id, config.get_timezone(), deferred=tuple(resume.get("return_signals", ())),
+            ) if steps and nudge_step != steps and monitors is not None else []
             if news:  # Saved with the reply, too: until then an alert can still be withdrawn, and she must not go on with an old one.
                 messages.append({"role": "user", "text": "\n".join([ALERTS_HEADER, *news])})
                 something_came("urgent_signal", len(news))
@@ -1555,6 +1624,11 @@ def run_episode(
                                      if tc.name in ("message_creator", "sleep")]
             # Persist immediately after model response (crash safety)
             with store.tx() as c:
+                if steps == 1 and resume.get("letters_wait"):
+                    c.executemany("UPDATE messages SET read_at=NULL, read_episode_id=NULL WHERE id=? AND read_episode_id=?",
+                                  [(mid, episode_id) for mid in resume.get("return_letters", [])])
+                    c.executemany("UPDATE life_signals SET episode_id=NULL WHERE id=? AND episode_id=? AND consumed_at IS NULL",
+                                  [(sid, episode_id) for sid in resume.get("return_signals", [])])
                 # Acknowledge only the inputs the provider has now seen.
                 c.execute("UPDATE messages SET read_episode_id=NULL WHERE read_episode_id=?", (episode_id,))
                 alerts = [row["id"] for row in c.execute("SELECT id FROM life_signals WHERE episode_id=? AND consumed_at IS NULL", (episode_id,))]
@@ -1562,6 +1636,9 @@ def run_episode(
                     c.executemany("UPDATE life_signals SET consumed_at=? WHERE id=?", [(utc_now(), signal_id) for signal_id in alerts])
                     if monitors is not None:
                         monitors.acknowledge_calendar(being_id, alerts)
+                if steps == 1 and resume.get("return_signals") and monitors is not None:
+                    monitors.apply_deferred_scans(being_id)
+                elif alerts:
                     c.execute("DELETE FROM kv WHERE key=?", (f"deferred_scan:{being_id}",))
                 if steps == 1:
                     # The saved reply acknowledges the original live prompt.
@@ -1745,7 +1822,18 @@ def run_episode(
             latest_state["alarm_set_at"] = "" if sleep_info.get("on_the_clock") else ended  # hours are counted from a clock that can be wrong
         intention = sleep_info.get("intention") or ""
         kept = {}
-        if not intention and (still_open or plan_unseen()):
+        # An answer to a simultaneous request is not an explicit decision
+        # about a timed plan. Carry it once, without bouncing sleep or changing
+        # a chosen wake time. Never resurrect a cancelled or replaced plan.
+        collision = bool(plan and plan_due and state.get("alarm") and not planned
+                         and first_trigger in ANSWERED_TRIGGERS and not sleep_info.get("done")
+                         and not intention and not latest_state.get("review_due_plan"))
+        latest_state.pop("review_due_plan", None)
+        if collision:
+            latest_state["review_due_plan"] = True
+            if not sleep_info.get("chosen"):
+                next_wake = min(next_wake, (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(timespec="seconds"))
+        if not intention and (still_open or plan_unseen() or collision):
             intention, kept = plan, latest_state.get("plan_until") or {}
         latest_state["mood"] = mood
         latest_state["intention"] = intention
@@ -1762,7 +1850,10 @@ def run_episode(
             c.execute("UPDATE life_signals SET episode_id=NULL WHERE episode_id=? AND consumed_at IS NULL", (episode_id,))
             # A request can both arrive and be withdrawn during a live
             # thought. Reconcile under the same lock as the sleep decision.
-            follow_up = _follow_up_wake(c, being_id, ended, backoff_after=inbox_at_start if resume.get("letters_wait") else None)
+            # Only the rejected inputs need backoff. Unseen backlog outside
+            # this prompt and concurrent arrivals still request a fresh wake.
+            deferred = (max(resume.get("return_letters") or [0]), set(resume.get("return_signals", ())))
+            follow_up = _follow_up_wake(c, being_id, ended, backoff_after=deferred if resume.get("letters_wait") else None)
             if resume.get("letters_wait"):  # they are tried again in ten minutes, as after a failure
                 next_wake = min(next_wake, (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(timespec="seconds"))
             # The media folder has the pictures of the letters. Every daily backup would hold another copy.

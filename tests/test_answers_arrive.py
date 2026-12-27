@@ -2823,3 +2823,147 @@ def test_a_bad_utc_offset_does_not_trap_a_saved_sleep_call(home):  # noqa: F811
     assert home.get_being()["status"] == "sleeping"
     assert in_hours(2.9) < home.get_being()["next_wake_at"] < in_hours(3.1)
     assert not home.store.query("SELECT id FROM episodes WHERE status='running'")
+
+
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_a_rejected_letter_does_not_hold_other_letters_or_alerts(home, index):
+    items = ["Where is the train?", "And the ticket?"]
+    items.insert(index, "invoice-A")
+    for item in items:
+        home.handle_creator_input(item, skip_wake=True)
+    home.monitors.record_signal(being_id="primary", category="metric_alert", severity="urgent", title="Disk", summary="It is full")
+    seen = []
+    home.router.complete_with_failover.side_effect = objects_to("invoice-A", seen=seen)
+    for _ in range(3):
+        ten_minutes_later(home)
+    assert any("It is full" in prompt for prompt in seen)
+    for item in items:
+        assert any(item in prompt for prompt in seen) == (item != "invoice-A")
+    assert [r["content"] for r in home.store.query("SELECT content FROM messages WHERE read_at IS NULL AND recipient_type='being'")] == ["invoice-A"]
+    assert not home.monitors.unconsumed_signals("primary")
+    home.router.complete_with_failover.side_effect = answer
+    assert ten_minutes_later(home)[0]["ok"]
+    assert "invoice-A" in conversation(home)[0]["text"]
+
+
+def test_a_small_backup_can_take_urgent_news_before_a_stack_of_letters(home):
+    goes_to_sleep(home, "Hello", summary="Hello")
+    away = backup_with_a_small_window(home, lambda text: text.count("word ") < 1500)
+    for _ in range(3):
+        home.handle_creator_input("word " * 700, skip_wake=True)
+    home.monitors.record_signal(being_id="primary", category="metric_alert", severity="urgent", title="Disk", summary="It is full")
+    home.step_once()
+    assert letters_to_creator(home)[-1] == "ollama:small: the disk"
+    assert not home.monitors.unconsumed_signals("primary")
+    assert len(home.store.query("SELECT id FROM messages WHERE recipient_type='being' AND read_at IS NULL")) == 3
+    assert not home.step_once()
+    away[0] = False
+    home.router.clear_cooldown()
+    assert ten_minutes_later(home)[0]["ok"]
+    prompt = json.loads(home.store.query_one("SELECT messages FROM episodes ORDER BY id DESC LIMIT 1")["messages"])[0]["text"]
+    assert prompt.count("word ") >= 2090
+    assert "It is full" not in prompt
+
+
+@pytest.mark.parametrize("by", ["letter", "alert"])
+@pytest.mark.parametrize("decision", ["", "done", "cancelled", "Read a book"])
+def test_a_due_alarm_beside_another_request_can_be_settled_or_replaced(home, by, decision):
+    goes_to_sleep(home, "Remind me about the bank.", summary="I will", wake_in_hours=3, intention=BANK)
+    rings(home, step=False)
+    if by == "letter":
+        home.handle_creator_input("When is the train?", skip_wake=True)
+    else:
+        home.monitors.record_signal(being_id="primary", category="metric_alert", severity="urgent", title="Disk", summary="It is full")
+    home.router.complete_with_failover.side_effect = [
+        tool("message_creator", text="Train at five" if by == "letter" else "The disk is full"),
+        tool("sleep", summary="Answered", **({"intention": decision} if decision else {})),
+    ]
+    assert home.step_once()[0]["ok"]
+    assert home.router.complete_with_failover.call_count == 2
+    state = home.get_being()["state"]
+    assert state["intention"] == (BANK if not decision else "Read a book" if decision == "Read a book" else "")
+    if not decision:
+        home.router.complete_with_failover.side_effect = [tool("sleep", summary="All clear")]
+        rings(home)
+        assert BANK in conversation(home)[0]["text"]
+        assert not home.get_being()["state"]["intention"]
+
+
+def test_stream_timeouts_after_a_tool_keep_the_checkpoint(home):
+    # A short connection check can succeed while the actual response stalls.
+    # Losing this checkpoint would start the task over after just one retry.
+    attempts = []
+    def model(*args, messages, **kwargs):
+        if is_check(messages):
+            return Reply(text="OK"), MAIN
+        if len(messages) == 1:
+            return tool("list_notes")
+        attempts.append(messages[-1]["tool_name"])
+        if len(attempts) <= 2:
+            raise ProviderError("ChatGPT SSE stream aborted", status=408, retryable=False)
+        return answer(messages=messages)
+
+    home.router.complete_with_failover.side_effect = model
+    home.handle_creator_input("Please check the notes", wake_async=False)
+    assert not ten_minutes_later(home)[0]["ok"]
+    assert ten_minutes_later(home)[0]["ok"]
+    assert attempts == ["list_notes"] * 3 + ["message_creator"]
+    assert letters_to_creator(home) == ["Here is my answer"]
+    assert len(home.store.query("SELECT id FROM episodes")) == 1
+
+
+@pytest.mark.parametrize("source", ["urgent", "normal", "recent", "two letters", "letter and alert"])
+def test_a_rejected_part_of_the_prompt_does_not_block_independent_work(home, source):
+    if source == "recent":
+        goes_to_sleep(home, "invoice-A", summary="Read")
+    if source in ("two letters", "letter and alert"):
+        home.handle_creator_input("invoice-A", skip_wake=True)
+    if source == "two letters":
+        home.handle_creator_input("invoice-A again", skip_wake=True)
+    home.handle_creator_input("Where is my train?", skip_wake=True)
+    if source != "recent":
+        home.monitors.record_signal(being_id="primary", category="metric_alert", severity="normal" if source == "normal" else "urgent",
+                                    title="Disk", summary="Disk is full" if source == "two letters" else "invoice-A")
+    seen = []
+    home.router.complete_with_failover.side_effect = objects_to("invoice-A", seen=seen)
+    for _ in range(3):
+        ten_minutes_later(home)
+    assert any("Where is my train?" in s for s in seen)
+    assert len(home.monitors.unconsumed_signals("primary")) == int(source not in ("two letters", "recent"))
+    assert not home.store.query("SELECT id FROM messages WHERE content LIKE '%train%' AND read_at IS NULL")
+
+
+def test_a_rejected_letter_cannot_block_a_due_alarm(home):
+    goes_to_sleep(home, "Remind me about the bank.", summary="I will", wake_in_hours=3, intention=BANK)
+    rings(home, step=False)
+    home.handle_creator_input("invoice-A", skip_wake=True)
+    def model(*args, messages, **kwargs):
+        if "invoice-A" in json.dumps(messages):
+            raise FLAGGED
+        assert BANK in messages[0]["text"]
+        return (tool("sleep", summary="Reminded", intention="done") if len(messages) > 1
+                else tool("message_creator", text="Time to call the bank!"))
+    home.router.complete_with_failover.side_effect = model
+    assert home.step_once()[0]["ok"]
+    assert letters_to_creator(home)[-1] == "Time to call the bank!"
+    assert not home.get_being()["state"]["intention"]
+    assert home.store.query_one("SELECT id FROM messages WHERE content='invoice-A' AND read_at IS NULL")
+
+
+def test_unseen_urgent_backlog_does_not_inherit_the_rejected_letter_backoff(home):
+    home.handle_creator_input("invoice-A", skip_wake=True)
+    for n in range(13):
+        home.monitors.record_signal(being_id="primary", category="metric_alert", severity="urgent",
+                                    title=f"Disk {n}", summary=f"Server {n} is full")
+
+    def model(*args, messages, **kwargs):
+        if "invoice-A" in json.dumps(messages):
+            raise FLAGGED
+        return tool("sleep", summary="Seen")
+
+    home.router.complete_with_failover.side_effect = model
+    assert home.step_once()[0]["ok"]
+    assert len(home.monitors.unconsumed_signals("primary")) == 3
+    assert home.step_once()[0]["ok"]
+    assert not home.monitors.unconsumed_signals("primary")
+    assert not home.step_once()

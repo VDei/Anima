@@ -10,11 +10,10 @@ import socket
 import threading
 import time
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from ..config import PROVIDER_PRESETS, Config
-from ..store import utc_now
 from ..tools.web import redact_all_secrets
 from .anthropic import complete_anthropic
 from .base import ProviderError, Reply, parse_model_spec
@@ -24,6 +23,12 @@ from .ollama import complete_ollama, list_ollama_models
 from .openai_compat import complete_openai_compat, list_openai_compat_models, with_load_state
 
 log = logging.getLogger("anima.router")
+
+
+def utc_now() -> str:
+    """Two model outcomes in separate processes can fall in the same second."""
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
 
 _REFUSAL_FINISH_REASONS = {"content_filter", "refusal", "safety", "prohibited_content", "recitation", "blocklist", "spii", "escalation", "pup_limited_disabled"}
 _REFUSAL_PHRASES = (
