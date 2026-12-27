@@ -18,7 +18,9 @@ def complete_ollama(
     max_tokens: int = 4096,
     num_ctx: int = 32768,
     temperature: float = 0.75,
+    reasoning_effort: str = "",
     timeout: float = 600.0,
+    may_cut: bool = False,
 ) -> Reply:
     url = base_url.rstrip("/") + "/api/chat"
     conv: list[dict[str, Any]] = []
@@ -54,6 +56,12 @@ def complete_ollama(
             "temperature": temperature,
         },
     }
+    if not may_cut:  # a conversation that is too long loses its oldest messages without a word, first of all the letter. Refused, it is cut short at home
+        payload["truncate"] = False
+    if reasoning_effort and "gpt-oss" in model.lower():  # the only one with levels, and it always thinks
+        payload["think"] = {"none": "low", "minimal": "low", "xhigh": "high"}.get(reasoning_effort, reasoning_effort)
+    elif reasoning_effort == "none":
+        payload["think"] = False
     if tools:
         payload["tools"] = [
             {
@@ -104,5 +112,7 @@ def list_ollama_models(base_url: str, *, timeout: float = 2.0) -> list[dict[str,
     models: list[dict[str, Any]] = []
     for row in data.get("models") or []:
         if isinstance(row, dict) and row.get("name"):
-            models.append({"id": str(row["name"]), "loaded": None, "context_length": None})
+            kind = f"{row['name']} {(row.get('details') or {}).get('family')}".lower()
+            if "embed" not in kind and "bert" not in kind:  # those for the memory cannot talk, and the newest one stands first
+                models.append({"id": str(row["name"]), "loaded": None, "context_length": None})
     return models

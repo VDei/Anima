@@ -1,9 +1,9 @@
 """Google Cloud Text-to-Speech (Chirp 3 HD) engine for Anima.
 
 Pure stdlib implementation supporting:
-- Multi-key automatic failover & rotation (`GOOGLE_TTS_API_KEY`, `GOOGLE_TTS_API_KEY_2`, ...)
-- Hard monthly free-tier character cap per key (default 900,000 chars/key/month, safely under
-  Google's 1,000,000 free Chirp 3 HD monthly allowance — guaranteed $0/month)
+- Multi-key automatic failover & rotation (`GOOGLE_TTS_API_KEY`, `GOOGLE_TTS_API_KEY_2`, `GOOGLE_TTS_API_KEY_3`)
+- Local monthly character cap per key slot (default 900,000 characters).
+  A request with an uncertain outcome counts against the cap.
 - Improved script + stopword language matching (`uk-UA`, `ru-RU`, `en-US`, `es-ES`, `de-DE`,
   `fr-FR`, `pl-PL`) paired with each being's chosen Chirp 3 HD voice persona (30 voices)
 - Configurable speaking rate (`tts_speaking_rate`, 0.25..2.0)
@@ -23,6 +23,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import ssl
 import stat
 import subprocess
@@ -67,7 +68,11 @@ _UK_WORDS = frozenset({
 _RU_WORDS = frozenset({
     "что", "это", "очень", "привет", "спасибо", "сейчас", "может", "также", "если",
     "чтобы", "она", "они", "здесь", "хорошо", "когда", "почему", "нужно", "будет",
-    "его", "пожалуйста", "тоже", "просто", "можно", "дела",
+    "его", "пожалуйста", "тоже", "можно", "дела",
+})
+_EN_WORDS = frozenset({  # none of them is a word of the others
+    "the", "and", "are", "you", "your", "this", "that", "with", "for", "how", "what", "from", "they", "have",
+    "is", "it", "of", "hello", "please", "thanks", "today",
 })
 _ES_WORDS = frozenset({
     "hola", "gracias", "como", "cómo", "estás", "esta", "está", "esto", "para", "pero",
@@ -88,6 +93,9 @@ _PL_WORDS = frozenset({
     "ale", "już", "bardzo", "też", "może", "tutaj", "dobrze", "dzisiaj", "jeden", "przez",
     "przy", "oraz", "lub", "czyli", "gdzie", "kiedy", "tylko", "jeszcze", "wszystko",
 })
+_LATIN = {  # with the letters that only this one of them has
+    "en-US": (_EN_WORDS, ""), "pl-PL": (_PL_WORDS, "łąęśćżźń"), "de-DE": (_DE_WORDS, "ß"), "es-ES": (_ES_WORDS, "ñ"), "fr-FR": (_FR_WORDS, "çœ"),
+}
 _POLISH_ASCII_BIGRAMS = ("cz", "sz", "rz", "dz", "dź", "dż", "ch")
 
 
@@ -124,15 +132,35 @@ def clamp_speaking_rate(raw: Any, default: float = 1.0) -> float:
     return round(max(0.25, min(2.0, val)), 2)
 
 
+_NUMBER = r"\s?=?\s?[*_]*[^\w\s>]?\s?[*_]*\d"  # behind the sign of a limit, also `€250`, `-5` or `**38.5**`
+
+
 def strip_markdown_for_speech(text: str) -> str:
     """Clean Markdown symbols and raw URLs so TTS reads natural speech instead of punctuation."""
     s = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)
+    if "~~" in s:
+        # A retracted time, name or address is not a second choice.
+        s = re.sub(r"(?<!~)~~(?!~).+?(?<!~)~~(?!~)", " ", s, flags=re.DOTALL)
+        s = re.sub(r"(?<!\s),?\s+([.,!?])", r"\1", s)
     s = re.sub(r"`([^`]+)`", r"\1", s)
     s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
     s = re.sub(r"https?://\S+", " ", s)
-    s = re.sub(r"[*_~#>]+", "", s)
+    # Inside a word or between numbers these signs are meant: olena_koval@example.org, 3*4 m, 3 * 4 m. A row of them is looked at once, however long.
+    s = re.sub(r"(?<=\d) ([*~>]) (?=\d)", r"\1", s)
+    s = re.sub(r"(?m)^[ \t]*>[> \t]*", "", s)  # the marks of a quotation
+    s = re.sub(rf">(?={_NUMBER})", "\x01", s)  # a limit: `> 38.5 °C`
+    s = re.sub(r"(?<!\w)[*_~#>]+|(?<![*_~#>])[*_~#>]+(?!\w)", "", s).replace("\x01", ">")
     s = re.sub(r"\s+", " ", s)
     return s.strip()
+
+
+def leaves_something_out(text: str) -> bool:
+    """Whether a voice note of this text would lack an address, a code or the sign of a limit, or could not spell it. He needs them in writing."""
+    # Also gov.ua/forms/12, t.me/+AbC and nas.local:5000, but not Booking.com, which he can remember. And #45*78, the code of a door.
+    if any(ch.isalpha() and not _voice_letter(ch) for ch in text):
+        return True
+    return bool(re.search(r"`|~~|https?://|\bwww\.|(?i:\w\.[a-z]{2,}(?:/\S|:\d))|\]\(|\S@\S|#\d|\d#|(?:[<>≤≥]|(?<!\w)~)"
+                          + _NUMBER, text))
 
 
 def detect_language_code(text: str, default: str = "uk-UA") -> str:
@@ -156,9 +184,9 @@ def detect_language_code(text: str, default: str = "uk-UA") -> str:
             return "ru-RU"
         uk_hits = len(words & _UK_WORDS)
         ru_hits = len(words & _RU_WORDS)
-        if ru_hits > uk_hits:
-            return "ru-RU"
-        return "uk-UA"
+        if ru_hits != uk_hits:
+            return "ru-RU" if ru_hits > uk_hits else "uk-UA"
+        return "ru-RU" if default == "ru-RU" else "uk-UA"  # a sentence that tells nothing is in the language of its letter
 
     if lat > 0:
         if any(ch in low for ch in "łąęśćżźń"):
@@ -174,15 +202,38 @@ def detect_language_code(text: str, default: str = "uk-UA") -> str:
             "de-DE": len(words & _DE_WORDS) + (1 if any(ch in low for ch in "äöü") and len(words & _DE_WORDS) >= 1 else 0),
             "es-ES": len(words & _ES_WORDS) + (1 if any(ch in low for ch in "áéíóú") and len(words & _ES_WORDS) >= 1 else 0),
             "fr-FR": len(words & _FR_WORDS) + (1 if any(ch in low for ch in "àâèêîôûé") and len(words & _FR_WORDS) >= 1 else 0),
+            "en-US": len(words & _EN_WORDS),
         }
         best_lang, best_score = max(scores.items(), key=lambda kv: kv[1])
         if best_score >= 2:
             return best_lang
         if scores["pl-PL"] == 1 and any(bg in low for bg in _POLISH_ASCII_BIGRAMS):
             return "pl-PL"
-        return "en-US"
+        return "en-US" if default in ("uk-UA", "ru-RU") else default
 
     return default
+
+
+def _voice_letter(ch: str) -> bool:
+    return ch < "\u0250" or "\u0400" <= ch <= "\u052f" or "\u1e00" <= ch <= "\u1eff"
+
+
+def _foreign_script(text: str) -> bool:
+    """Greek or Japanese, for example. No voice here can read it."""
+    letters = [ch for ch in text if ch.isalpha()]
+    return sum(not _voice_letter(ch) for ch in letters) * 2 > len(letters)
+
+
+def _letter_language(sentences: list[str]) -> str:
+    """The language of a letter, by its words but not by names: François, Las Vegas or «Мы» can stand in a letter of any language."""
+    found = [word for sent in sentences for n, word in enumerate(re.findall(r"\w+", sent)) if not n or word[0].islower()]
+    if (lang := detect_language_code(" ".join(found))) in ("uk-UA", "ru-RU"):
+        return lang
+    words, small = {word.lower() for word in found}, {word for word in found if word[0].islower()}
+    count = {code: len(words & listed | {word for word in small if set(word) & set(letters)}) for code, (listed, letters) in _LATIN.items()}
+    count["es-ES"] += 2 * any(mark in sent for sent in sentences for mark in "¿¡")
+    best = max(count, key=lambda code: count[code])
+    return best if count[best] > 1 or best == "pl-PL" else "en-US"  # one word can be borrowed, as jalapeños
 
 
 def split_chunks(text: str, max_bytes: int = MAX_CHUNK_BYTES) -> list[str]:
@@ -247,7 +298,7 @@ def split_chunks_mixed_language(
         lang = detect_language_code(cleaned)
         return [(c, lang) for c in split_chunks(cleaned, max_bytes=max_bytes)]
 
-    default_lang = detect_language_code(cleaned)
+    default_lang = _letter_language(sentences)
     runs: list[tuple[str, str]] = []
     for sent in sentences:
         sent_lang = detect_language_code(sent, default=default_lang)
@@ -292,6 +343,7 @@ def _concat_ogg_with_ffmpeg(parts: list[bytes]) -> bytes | None:
             proc = subprocess.run(
                 [ffmpeg_exe, "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", "list.txt", "-c", "copy", str(out_path)],
                 cwd=str(td_path),
+                stdin=subprocess.DEVNULL,  # it would take what is typed in the terminal of the home
                 capture_output=True,
                 timeout=30,
             )
@@ -458,16 +510,27 @@ class TTSEngine:
         return f"tts_usage:{datetime.now(timezone.utc).strftime('%Y-%m')}"
 
     def monthly_usage(self) -> dict[str, int]:
-        raw = self.store.kv_get(self._month_key(), {})
+        return self._usage(self._month_key())
+
+    def _usage(self, month: str) -> dict[str, int]:
+        raw = self.store.kv_get(month, {})
         if not isinstance(raw, dict):
             return {}
         return {str(k): int(v) for k, v in raw.items() if isinstance(v, (int, float))}
 
-    def _record_usage(self, slot: str, chars: int) -> None:
-        key = self._month_key()
-        usage = self.monthly_usage()
-        usage[slot] = int(usage.get(slot, 0)) + int(chars)
-        self.store.kv_set(key, usage)
+    def _record_usage(self, slot: str, chars: int, *, month: str | None = None, cap: int | None = None) -> bool:
+        with self.store.tx():
+            month = month or self._month_key()
+            usage = self._usage(month)
+            total = usage.get(slot, 0) + chars
+            if cap is not None and total > cap:
+                return False
+            if total > 0:
+                usage[slot] = total
+            else:
+                usage.pop(slot, None)
+            self.store.kv_set(month, usage)
+            return True
 
     def status(self) -> dict[str, Any]:
         keys = self.config.get_google_tts_keys()
@@ -529,8 +592,8 @@ class TTSEngine:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         b64 = data.get("audioContent")
         if not b64:
-            raise TTSError("Google TTS returned empty audioContent")
-        return base64.b64decode(b64)
+            raise ValueError("Google TTS returned empty audioContent")
+        return base64.b64decode(b64, validate=True)
 
     def _cache_stem(
         self,
@@ -568,6 +631,8 @@ class TTSEngine:
         chunks = split_chunks(text)
         if not chunks:
             raise TTSError("Nothing to speak after cleaning text.")
+        if not language_code and _foreign_script(" ".join(chunks)):
+            raise TTSError("There is no voice here for the letters of this text.")
 
         ext = "ogg" if audio_encoding == "OGG_OPUS" else "mp3"
         vname = normalize_voice_name(voice_name, default=self.config.tts_voice)
@@ -633,33 +698,49 @@ class TTSEngine:
 
             keys = self.config.get_google_tts_keys()
             if not keys:
-                raise TTSError("No Google Cloud TTS key configured (set GOOGLE_TTS_API_KEY in .env or Settings).")
+                raise TTSError("No Google Cloud TTS key configured (set GOOGLE_TTS_API_KEY in .env).")
 
             total_chars = sum(len(c) for c, _ in chunk_plan)
             cap = int(self.config.tts_monthly_char_cap_per_key)
-            usage = self.monthly_usage()
-
-            # Select eligible keys still inside their guaranteed-free monthly cap
-            eligible = [(slot, k) for slot, k in keys if int(usage.get(slot, 0)) + total_chars <= cap]
-            if not eligible:
-                raise TTSError(
-                    f"Monthly free-tier TTS safety cap reached ({cap:,} chars/key). "
-                    "Voice paused until next month to guarantee $0 cost."
-                )
-
+            # Reserve before contacting the service. Separate SQLite
+            # connections (web and Telegram) can race for the same key.
             last_err: Exception | None = None
-            for slot, api_key in eligible:
+            for slot, api_key in keys:
+                month = self._month_key()
+                if not self._record_usage(slot, total_chars, month=month, cap=cap):
+                    continue
                 try:
                     parts: list[bytes] = []
-                    for chunk, chunk_lang in chunk_plan:
-                        parts.append(self._synthesize_chunk(
-                            api_key,
-                            text=chunk,
-                            language_code=chunk_lang,
-                            voice_name=vname,
-                            audio_encoding=audio_encoding,
-                            speaking_rate=rate,
-                        ))
+                    remaining = total_chars
+                    try:
+                        for chunk, chunk_lang in chunk_plan:
+                            if (current := self._month_key()) != month:
+                                if not self._record_usage(slot, remaining, month=current, cap=cap):
+                                    raise TTSError("Monthly free-tier TTS safety cap reached.")
+                                self._record_usage(slot, -remaining, month=month)
+                                month = current
+                            # A timeout or unreadable success may follow a
+                            # billable synthesis. Release only definite
+                            # rejections and parts we never attempted.
+                            remaining -= len(chunk)
+                            try:
+                                parts.append(self._synthesize_chunk(
+                                    api_key,
+                                    text=chunk,
+                                    language_code=chunk_lang,
+                                    voice_name=vname,
+                                    audio_encoding=audio_encoding,
+                                    speaking_rate=rate,
+                                ))
+                            except Exception as exc:
+                                reason = getattr(exc, "reason", exc)
+                                if (isinstance(exc, TTSError) or isinstance(reason, (socket.gaierror, ConnectionRefusedError))
+                                        or isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500 and exc.code != 408):
+                                    remaining += len(chunk)
+                                raise
+                    finally:
+                        if remaining:  # completed parts count even if the next one fails
+                            self._record_usage(slot, -remaining, month=month)
 
                     audio_parts: list[bytes]
                     if audio_encoding == "OGG_OPUS" and len(parts) > 1:
@@ -674,7 +755,6 @@ class TTSEngine:
                         audio = b"".join(parts)
                         audio_parts = [audio]
 
-                    self._record_usage(slot, total_chars)
                     saved_path = ""
                     if persist_cache:
                         with self._cache_lock:
@@ -715,7 +795,10 @@ class TTSEngine:
                     log.warning("%s — trying next key if available", last_err)
                     continue
 
-            raise last_err or TTSError("Google TTS synthesis failed.")
+            raise last_err or TTSError(
+                f"Monthly free-tier TTS safety cap reached ({cap:,} chars/key). "
+                "Voice paused until next month to guarantee $0 cost."
+            )
         finally:
             if persist_cache and safe_cid:
                 with self._cache_lock:

@@ -63,6 +63,40 @@ def test_immutability_triggers(tmp_path: Path) -> None:
         store.close()
 
 
+@pytest.mark.parametrize("earlier_build", [False, True])
+def test_a_diary_that_only_grows_keeps_no_copy_for_every_line(tmp_path: Path, earlier_build: bool) -> None:
+    store = Store(tmp_path / "anima.db")
+    being = create_being_record(store, name="Aura", model="unsloth:test")["id"]
+    if earlier_build:
+        with store.tx() as c:
+            c.execute("DROP TRIGGER notes_au")
+            c.execute("CREATE TRIGGER notes_au AFTER UPDATE OF content ON notes BEGIN "
+                      "INSERT INTO note_versions(note_id, being_id, title, content, saved_at, episode_id) "
+                      "VALUES (OLD.id, OLD.being_id, OLD.title, OLD.content, OLD.updated_at, OLD.episode_id); "
+                      "INSERT INTO notes_fts(notes_fts, rowid, title, content) VALUES ('delete', OLD.id, OLD.title, OLD.content); "
+                      "INSERT INTO notes_fts(rowid, title, content) VALUES (NEW.id, NEW.title, NEW.content); END")
+        store.close()
+        store = Store(tmp_path / "anima.db")
+
+    def write(text: str) -> None:
+        with store.tx() as c:
+            c.execute("UPDATE notes SET content = ?", (text,))
+
+    try:
+        with store.tx() as c:
+            c.execute("INSERT INTO notes(being_id, title, content, created_at, updated_at) VALUES (?, 'diary', 'Monday: rain', 'x', 'x')", (being,))
+        write("Monday: rain\nTuesday: sun")
+        write("Monday: rain\nTuesday: sun\nWednesday: \u0441\u043d\u0456\u0433")
+        assert not store.query("SELECT 1 FROM note_versions")  # nothing of them is lost
+        write("Monday: rain\nWednesday: \u0441\u043d\u0456\u0433")
+        write("monday: rain\nWednesday: \u0441\u043d\u0456\u0433")
+        assert [row["content"].count("\n") for row in store.query("SELECT content FROM note_versions ORDER BY id")] == [2, 1]
+        store.query("INSERT INTO notes_fts(notes_fts) VALUES ('integrity-check')")
+        assert [len(store.query("SELECT rowid FROM notes_fts WHERE notes_fts MATCH ?", (word,))) for word in ("rain", "sun", "\u0441\u043d\u0456\u0433")] == [1, 0, 1]
+    finally:
+        store.close()
+
+
 def test_legacy_db_schema_migration(tmp_path: Path) -> None:
     """Opening Store on an older DB without newer columns must migrate cleanly before indexing."""
     db_path = tmp_path / "legacy.db"

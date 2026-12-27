@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
+import re
 import threading
 import urllib.request
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
+
+import pytest
 
 from anima.config import Config
 from anima.core.world import World
@@ -222,6 +230,73 @@ def test_rss_and_atom_feed_parsing_and_manager(tmp_path: Path, monkeypatch):
     assert "Unsubscribed" in fm.unsubscribe("primary", "https://example.com/rss")
     assert len(fm.list_feeds("primary")) == 0
     w.close()
+
+
+@pytest.mark.parametrize("newest_first, dated", [(True, True), (False, True), (True, False)])
+def test_she_reads_the_newest_entries_and_how_many_more_there_are(tmp_path: Path, monkeypatch, newest_first: bool, dated: bool) -> None:
+    """The news of the school had thirty entries. She saw five, nobody said that there are more, and of a feed that begins with its oldest one she never saw a new one."""
+    from anima.tools import feeds as feeds_mod
+    order = range(30, 0, -1) if newest_first else range(1, 31)
+    entries = "".join(f"<item><title>News {n}</title>" + (f"<pubDate>{format_datetime(datetime(2026, 12, 1, tzinfo=timezone.utc) + timedelta(hours=n))}</pubDate>" if dated else "") + "</item>" for n in order)
+    monkeypatch.setattr(feeds_mod, "fetch_feed", lambda url, **more: {"ok": True, "url": url, **parse_feed_xml(f"<rss><channel><title>School</title>{entries}</channel></rss>", **more)})
+    with closing(World(Config(home=tmp_path))) as w:
+        w.ensure_initialized()
+        w.feeds.subscribe("primary", "https://example.org/rss")
+        seen = w.feeds.read_feeds("primary")
+        assert re.findall(r"News (\d+)", seen) == [str(n) for n in range(30, 22, -1)] and "(22 more entries. The next ones: feeds(action='read', url='https://example.org/rss', offset=8))" in seen
+        rest = w.feeds.read_feeds("primary", url="https://example.org/rss", offset=8)
+        assert re.findall(r"News (\d+)", rest) == [str(n) for n in range(22, 0, -1)] and "more entries" not in rest
+
+
+@pytest.mark.parametrize("bing, duck, status, said", [
+    ("<html>Please solve this riddle</html>", "<form>Select all squares</form>", 202, "perhaps a check for robots"), ("<p>x</p>", "", 200, "perhaps a check for robots"),
+    ('<li class="b_no">There are no results for this</li>', '<div class="no-results">No results.</div>', 200, "bing: no results; duckduckgo: no results"),
+])
+def test_a_check_for_robots_is_no_empty_list(monkeypatch, bing: str, duck: str, status: int, said: str) -> None:
+    """Both services had stopped the home with a riddle, and she told him that there is nothing about it on the web."""
+    from anima.tools import web as web_mod
+
+    class Opener:
+        def open(self, request, timeout=0):
+            answer = io.BytesIO((bing if "bing" in request.full_url else duck).encode())
+            answer.status, answer.headers, answer.length = status, {}, None
+            return answer
+
+    monkeypatch.setattr(web_mod, "_http_opener", lambda *a, **k: Opener())
+    found = web_mod.web_search("vaccination on Saturday in Lviv")
+    assert not found["ok"] and said in found["error"] and found["error"].count("robots") == 2 * ("robots" in said)
+
+
+def test_the_words_below_a_result_belong_to_it(monkeypatch) -> None:
+    """One result had none, and all others got those of their neighbour: the dentist who had closed for good was open until 20:00."""
+    from anima.tools import web as web_mod
+    shown = "".join(f'<div><h2><a rel="nofollow" class="result__a" href="https://{name}.example/">Dr. {name}</a></h2>' + (f'<a class="result__snippet" href="x">{words}</a>' if words else "") + "</div>"
+                    for name, words in (("Koval", ""), ("Melnyk", "Closed <b>for good</b>."), ("Bondar", "Open until 20:00.")))
+    answer = io.BytesIO(shown.encode())
+    answer.status, answer.headers, answer.length = 200, {}, None
+    monkeypatch.setattr(web_mod, "_http_opener", lambda *a, **k: Mock(open=lambda *a, **k: answer))
+    assert [(one["title"], one["snippet"]) for one in web_mod._search_duckduckgo("dentist")] == [("Dr. Koval", ""), ("Dr. Melnyk", "Closed for good."), ("Dr. Bondar", "Open until 20:00.")]
+
+
+def test_feeds_of_other_forms_are_read() -> None:
+    # RSS 1.0, as Nature and Slashdot send it: the entries stand beside the channel.
+    rdf = parse_feed_xml("""<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://purl.org/rss/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+        <channel rdf:about="x"><title>Nature</title><items><rdf:Seq><rdf:li resource="a"/></rdf:Seq></items></channel>
+        <item rdf:about="a"><title>Bees</title><link>https://example.org/a</link><dc:date>2026-12-25</dc:date></item></rdf:RDF>""")
+    assert rdf == {"title": "Nature", "items": [{"title": "Bees", "link": "https://example.org/a", "published": "2026-12-25", "summary": ""}], "more": 0}
+    # Blogger names the comments first, and a title can hold markup.
+    atom = parse_feed_xml("""<feed xmlns="http://www.w3.org/2005/Atom"><title type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml">My <b>blog</b></div></title>
+        <entry><title>Spring</title><link rel="replies" href="https://example.org/comments"/><link rel="edit" href="https://example.org/edit"/>
+        <link rel="alternate" href="https://example.org/spring"/><content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>Snow <i>melts</i>.</p><p>Rain<br/>soon.</p>
+        <table><tr><td>2</td><td>15.00</td></tr></table></div></content></entry>
+        <entry><title>Winter</title><link href="https://example.org/winter"/></entry></feed>""")
+    assert atom["title"] == "My blog" and atom["items"][0]["summary"] == "Snow melts. Rain soon. 2 15.00"
+    assert [item["link"] for item in atom["items"]] == ["https://example.org/spring", "https://example.org/winter"]
+    # The names of other formats must not replace those of the entry.
+    rss = parse_feed_xml("""<rss xmlns:media="http://search.yahoo.com/mrss/" xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>News</title><item><title>Storm</title>
+        <link>https://example.org/storm</link><atom:link rel="replies" href="https://example.org/comments"/><media:title>Photo 7</media:title>
+        <description>Trees <b>fell</b>.</description></item></channel></rss>""")
+    assert rss["items"] == [{"title": "Storm", "link": "https://example.org/storm", "published": "", "summary": "Trees fell."}]
 
 
 def test_computer_use_permission_lifecycle_and_api(tmp_path: Path):

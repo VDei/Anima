@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import unicodedata
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -11,6 +12,7 @@ from typing import Any
 
 from anima.channels.telegram import TelegramBridge
 from anima.config import Config
+from anima.core.being import BeingRoom
 from anima.core.world import World
 from anima.providers.base import Reply, ToolCall
 from anima.web.server import create_server
@@ -23,6 +25,54 @@ def _req(url: str, method: str = "GET", payload: dict[str, Any] | None = None) -
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(req, timeout=5.0) as resp:
         return resp.status, dict(resp.headers), resp.read()
+
+
+def test_a_letter_that_the_page_sends_again_arrives_once(tmp_path: Path) -> None:
+    """The home had it, and only its answer got lost on the way to the phone. He pressed Send once more, and she got it twice."""
+    world = World(Config(home=tmp_path, default_model="openai:x"))
+    world.ensure_initialized()
+    world.set_paused(True)
+    srv = create_server(world, host="127.0.0.1", port=0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        def send(text: str, number: Any) -> dict[str, Any]:
+            return json.loads(_req(f"http://127.0.0.1:{srv.server_address[1]}/api/message", method="POST", payload={"text": text, "being_id": "primary", "sent_id": number})[2])
+        assert all(send("When does the train leave?", "17-0.5")["ok"] for _ in range(2))
+        for number in ("18-0.5", None, None, "x" * 500, ["odd"]):  # he may ask the same again, and an older page sends no number
+            assert send("And now?", number)["ok"]
+        assert [m["content"] for m in world.store.query("SELECT content FROM messages ORDER BY id")] == ["When does the train leave?", *["And now?"] * 5]
+        with world.store.tx() as c:
+            c.execute("UPDATE kv SET updated_at='2026-01-01T00:00:00+00:00' WHERE key LIKE 'web_sent:%'")
+        world.set_paused(False)
+        world.router.complete_with_failover = lambda *args, **kwargs: (Reply(text="Quiet."), "openai:x")  # type: ignore[method-assign]
+        world.step_once()
+        assert not world.store.query("SELECT 1 FROM kv WHERE key LIKE 'web_sent:%'")
+        assert send("When does the train leave?", "17-0.5")["duplicate"]
+        assert len([m for m in world.conversation("primary") if m.get("web_sent_id") == "17-0.5"]) == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        world.close()
+
+
+def test_a_file_whose_name_is_no_text_does_not_take_her_from_the_page(tmp_path: Path, monkeypatch) -> None:
+    """One file from an old archive in her room on a Linux server, and the page had no name of hers, no letters, and a letter box that was locked."""
+    name = b"\xc7\xe2\xb3\xf2.txt".decode("utf-8", "surrogateescape")  # as Python reads it there. A Mac allows no such file
+    files = BeingRoom.list_files
+    monkeypatch.setattr(BeingRoom, "list_files", lambda room: [*files(room), {"path": name, "size": 5, "modified": 1.0}])
+    world = World(Config(home=tmp_path, default_model="openai:x"))
+    world.ensure_initialized(primary_name="Міка")
+    srv = create_server(world, host="127.0.0.1", port=0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        status, headers, raw = _req(f"http://127.0.0.1:{srv.server_address[1]}/api/beings/primary")
+        shown = json.loads(raw)
+        assert status == 200 and int(headers["Content-Length"]) == len(raw)
+        assert shown["being"]["name"] == "Міка" and [file["path"] for file in shown["room_files"]] == ["????.txt"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        world.close()
 
 
 def test_web_ui_api_and_model_switch(tmp_path: Path) -> None:
@@ -183,7 +233,7 @@ def test_telegram_reactions(tmp_path: Path, monkeypatch) -> None:
 
     def fake_call(method, payload=None, timeout=0):
         if method == "getUpdates":
-            assert set(payload["allowed_updates"]) == {"message", "message_reaction"}
+            assert set(payload["allowed_updates"]) == {"message", "edited_message", "message_reaction"}
             return {"result": [u for u in updates if u["update_id"] >= payload["offset"]]}
         assert method == "sendMessage"
         sent.append(payload["text"])
@@ -251,6 +301,7 @@ def test_telegram_groq_whisper_stt_and_redirect_protection(tmp_path: Path, monke
             raw = self.rfile.read(length)
             groq_calls.append({
                 "auth": self.headers.get("Authorization", ""),
+                "agent": self.headers.get("User-Agent", ""),
                 "body": raw,
             })
             resp = json.dumps({"text": "Привіт з Groq Whisper Turbo!"}).encode("utf-8")
@@ -294,7 +345,7 @@ def test_telegram_groq_whisper_stt_and_redirect_protection(tmp_path: Path, monke
         })
         assert tg.poll_once() == 1
         assert len(groq_calls) == 1
-        assert groq_calls[0]["auth"] == "Bearer GROQ_SECRET"
+        assert groq_calls[0]["auth"] == "Bearer GROQ_SECRET" and groq_calls[0]["agent"] == "Anima/1.0"  # Groq answers "Python-urllib" with 403
         assert b"whisper-large-v3-turbo" in groq_calls[0]["body"]
         assert b"OggS_FAKE_VOICE_BYTES" in groq_calls[0]["body"]
 
@@ -356,6 +407,7 @@ def test_telegram_queue_never_blocks_on_voice_or_permanent_4xx(tmp_path: Path, m
         sent_texts: list[str] = []
 
         def fake_send_text(chat_id: str, text: str) -> None:
+            text = text.partition("\n\n[Written on 2026-01-01 ")[0]  # the day of a letter that had to wait
             if text == "BAD_400_MSG":
                 raise urllib.error.HTTPError("http://tg", 400, "Bad Request", {}, None)  # type: ignore[arg-type]
             if text == "TRANSIENT_500_MSG":
@@ -596,6 +648,10 @@ def test_telegram_pdf_docx_text_documents_and_room_reading(tmp_path: Path, monke
 
     assert sanitize_filename("../../etc/passwd") == "passwd"
     assert sanitize_filename("C:\\Users\\test\\Звіт 2026.pdf") == "Звіт 2026.pdf"
+    assert sanitize_filename(unicodedata.normalize("NFD", "Мій договір і їжа é.pdf")) == "Мій договір і їжа é.pdf"  # as a Mac writes it
+    for name in ("क्रिया समझौता.txt", "สัญญาเช่าบ้าน.txt", "ভাড়া চুক্তি.txt"):  # their vowels are signs
+        assert sanitize_filename(name) == unicodedata.normalize("NFC", name) and "_" in sanitize_filename(name, composed=False)
+    assert sanitize_filename("list ❤️ of <gifts>.txt") == "list _ of _gifts_.txt"
 
     world = World(Config(home=tmp_path, telegram_bot_token="TEST_TOKEN", telegram_chat_id="555"))
     world.ensure_initialized()
@@ -682,7 +738,7 @@ def test_telegram_pdf_docx_text_documents_and_room_reading(tmp_path: Path, monke
         assert "Привіт із DOCX документа!" in rows[1]["content"]
 
         # 3. Long document saves extracted text sidecar & gives preview; room_file(read) auto-offloads >8000 chars
-        assert "inbox/big_notes.extracted.txt" in rows[2]["content"]
+        assert "inbox/big_notes.extracted.txt" in rows[2]["content"] and long_txt_bytes.decode()[:3200] in rows[2]["content"]
         assert (tmp_path / "rooms" / "primary" / "inbox" / "big_notes.extracted.txt").exists()
 
         # 4. Oversized document (>20 MB) is honestly reported instead of silently dropped

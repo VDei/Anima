@@ -1,18 +1,22 @@
 """Core autonomous being engine."""
 
-from .being import BeingRoom, create_being_record, update_being_identity
-from .charter import CHARTER, DEFAULT_VOICE_SEED, build_system_prompt, build_wake_message
-from .episode import run_episode
-from .world import World
+_HOME_OF = {
+    "BeingRoom": "being",
+    "CHARTER": "charter",
+    "DEFAULT_VOICE_SEED": "charter",
+    "World": "world",
+    "build_system_prompt": "charter",
+    "build_wake_message": "charter",
+    "create_being_record": "being",
+    "run_episode": "episode",
+    "update_being_identity": "being",
+}
+__all__ = list(_HOME_OF)
 
-__all__ = [
-    "BeingRoom",
-    "CHARTER",
-    "DEFAULT_VOICE_SEED",
-    "World",
-    "build_system_prompt",
-    "build_wake_message",
-    "create_being_record",
-    "run_episode",
-    "update_being_identity",
-]
+
+def __getattr__(name: str):
+    # The tools need `core.being`, and `core.world` needs the tools: loading everything here would make a circle.
+    if name in _HOME_OF:
+        from importlib import import_module
+        return getattr(import_module(f".{_HOME_OF[name]}", __name__), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
