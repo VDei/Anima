@@ -179,7 +179,13 @@ class CliAgentRunner:
                 for same in c.execute("SELECT id FROM background_tasks WHERE being_id=? AND mode='cli' AND model=? AND goal=? AND status IN ('queued','running')",
                                       (being_id, name, shown)).fetchall():
                     if (self.store.kv_get(f"cli_agent:{same['id']}") or {}).get("asked") == asked:
-                        return {"ok": True, "id": same["id"], "status": "running", "note": "This very task runs already, so it was not started once more."}
+                        # As with background_task, a later request can opt into
+                        # a wake without losing an earlier request for one.
+                        if notify_when_done:
+                            c.execute("UPDATE background_tasks SET notify_when_done=1 WHERE id=?", (same["id"],))
+                        return {"ok": True, "id": same["id"], "status": "running",
+                                "note": "This very task runs already, so it was not started once more."
+                                        + " It wakes you when it is done." * bool(notify_when_done)}
                 limit = max(1, int(config.cli_agents_max_concurrent or 1))
                 slot = self.world.reserve_task_slot(limit, kind="cli")
                 if slot is None:
@@ -193,6 +199,10 @@ class CliAgentRunner:
                     lock = None
                     raise RuntimeError(f"Task #{task_id} is already owned.")
                 job = {"folder": f"{FOLDER}/{task_id}_{name}", "mark": f"{task_id}-{uuid.uuid4().hex}", "minutes": bound, "asked": asked}
+                # Single input files are copied by basename. Keep a supplied
+                # TASK.md (or a directory of that name) intact on every OS.
+                if not AGENTS[name].stdin and any(target.parts[0].casefold() == "task.md" for _, target in copies):
+                    job["instructions"] = f"TASK-{uuid.uuid4().hex}.md"
                 if os.path.lexists(room.root / job["folder"]):  # the database has gone back to a daily copy, and counts from there
                     job["folder"] += f"_{uuid.uuid4().hex[:8]}"
                 self.store.kv_set(f"cli_agent:{task_id}", job)
@@ -225,7 +235,7 @@ class CliAgentRunner:
             shutil.copy(source, work / target)
         write_private_bytes(folder / "goal.md", text.encode("utf-8", "replace"), exclusive=True)
         if not AGENTS[name].stdin:
-            write_private_bytes(work / "TASK.md", text.encode("utf-8", "replace"))
+            write_private_bytes(work / job.get("instructions", "TASK.md"), text.encode("utf-8", "replace"), exclusive=True)
         if not os.path.lexists(work / ".env"):  # Qwen Code looks for one upwards, and would find that of the home with all its keys
             write_private_bytes(work / ".env", b"")
         write_private_bytes(folder / "answer.txt", b"", exclusive=True)
@@ -322,23 +332,48 @@ def _marked(mark: str) -> list[int]:
 
 def _end_all(mark: str, leader: subprocess.Popen[bytes] | None = None) -> bool:
     """End everything that a task has started, first politely. False if something is still there."""
-    def left() -> list[int]:
+    # The CLI starts its own session. Its group outlives the leader when
+    # a child is still writing, even if ps is unavailable. Never reuse a
+    # saved group ID after a restart. The marker covers separate sessions.
+    group = leader.pid if leader is not None else None
+
+    def group_alive() -> bool:
+        if group is None:
+            return False
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+        return True
+
+    def left() -> set[int]:
         running = leader is not None and leader.poll() is None
-        return list(dict.fromkeys([*(_family([leader.pid]) if running else []), *_marked(mark)]))
+        return set(_family([leader.pid]) if running else ()) | set(_marked(mark))
 
     for sig, patience in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
-        until, told = time.monotonic() + patience, set()
-        while pids := left():
-            for pid in pids:
-                if pid not in told:
-                    told.add(pid)
-                    _signal(pid, sig)
+        until, told, signalled_group = time.monotonic() + patience, set(), False
+        while True:
+            # Find descendants before stopping the parent so those already
+            # in another session can still be identified by their ancestry.
+            pids = left()
+            alive = group_alive()
+            if not pids and not alive:
+                return True
+            if alive and not signalled_group:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(group, sig)
+                    signalled_group = True
+            for pid in pids - told:
+                told.add(pid)
+                with contextlib.suppress(ProcessLookupError):
+                    if not signalled_group or os.getpgid(pid) != group:
+                        _signal(pid, sig)
             if time.monotonic() > until:
                 break
             time.sleep(0.1)
-        else:
-            return True
-    return not left()
+    return not left() and not group_alive()
 
 
 def _said(file: Path) -> str:
@@ -354,6 +389,8 @@ def _finish(store: Store, config: Any, task_id: int, status: str, error: str) ->
     task, job = store.query_one("SELECT * FROM background_tasks WHERE id=?", (task_id,)), store.kv_get(f"cli_agent:{task_id}")
     folder, agent = BeingRoom(config.rooms_dir, task["being_id"]).root / job["folder"], AGENTS[task["model"]]
     source, answer, journal = f"cli:{task['model']}", _said(folder / "answer.txt"), _said(folder / "log.txt")
+    if task["status"] == "interrupted":
+        status, error = "interrupted", task["error"] or _CUT_OFF
     outcome = f"{agent.title} has finished." if status == "done" else error
     words = answer or journal[-3000:]
     report = f"{job['folder']}/report.md"
@@ -398,6 +435,8 @@ def _run(config: Config, store: Store, task: dict[str, Any], job: dict[str, Any]
     if problem := why_not(config, name):
         return "cancelled", problem
     options = agent.full if name in config.cli_agents_full_access else agent.limited
+    if not agent.stdin and "instructions" in job:
+        options = tuple(arg.replace("TASK.md", job["instructions"]) if arg == _IN_FILE else arg for arg in options)
     with (folder / "goal.md").open("rb") if agent.stdin else open(os.devnull, "rb") as goal:
         cli = subprocess.Popen([installed(agent) or agent.program, *options], cwd=folder / "work", stdin=goal,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, start_new_session=True)
@@ -426,7 +465,10 @@ def _run(config: Config, store: Store, task: dict[str, Any], job: dict[str, Any]
     if ended is None:
         answer, journal = _said(folder / "answer.txt"), _said(folder / "log.txt")
         ended = ("done", "") if cli.returncode == 0 and answer else ("failed", _what_went_wrong(agent, cli.returncode, answer, journal))
-    return ended if gone else (ended[0], f"{ended[1]} Something of it still runs and could not be stopped.".strip())
+    if not gone:
+        status = "failed" if ended[0] == "done" else ended[0]
+        return status, f"{ended[1]} Something of it still runs and could not be stopped.".strip()
+    return ended
 
 
 def keep(home: str, task_id: int) -> None:

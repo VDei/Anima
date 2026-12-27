@@ -124,7 +124,8 @@ def _family(pids: list[int]) -> list[int]:
         if sys.platform != "darwin":
             return pids
         try:
-            listing = subprocess.run(["lsof", "-a", "-u", str(os.geteuid()), "-d", "cwd", "-F", "pR"],
+            # A service can have a minimal PATH without /usr/sbin.
+            listing = subprocess.run(["/usr/sbin/lsof", "-a", "-u", str(os.geteuid()), "-d", "cwd", "-F", "pR"],
                                      capture_output=True, text=True, timeout=3).stdout
             parents = [(int(child), int(parent)) for child, parent in re.findall(r"^p(\d+)\nR(\d+)$", listing, re.M)]
         except (OSError, subprocess.SubprocessError):

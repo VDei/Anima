@@ -1093,6 +1093,11 @@ class World:
                 c.execute("UPDATE life_signals SET episode_id=NULL WHERE consumed_at IS NULL AND episode_id IN "
                           "(SELECT id FROM episodes WHERE being_id=? AND status='running' AND steps > 0)", (being_id,))
             queued = trigger == "pending"
+            # A short-lived command can finish before its CLI keeper.
+            # Both "say" (pending) and "wake" (manual) can run without a heartbeat.
+            if not self._daemon_started:
+                self.cli_agents.sweep()
+                self.subagents.deliver_pending_notices()
             if queued:
                 latest = time.monotonic() + 30
                 while time.monotonic() < min(latest, self._more_letters_until):

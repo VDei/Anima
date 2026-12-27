@@ -24,8 +24,8 @@ from homes import SILENT
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="Agent CLIs are not offered on Windows")
 SECRET = "sk-of-the-home-0123456789"
-SLEEPS = "print('Began.', flush=True); time.sleep(60)"
-AWAY = "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)"
+SLEEPS = "Path('owners').write_text(f'{os.getpid()} {os.getppid()}')\nprint('Began.', flush=True); time.sleep(60)"
+AWAY = "away = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\nPath('away').write_text(str(away.pid))"
 
 
 @pytest.fixture
@@ -86,8 +86,20 @@ def signal_of(world, task_id):
     return until(lambda: world.store.query_one("SELECT * FROM life_signals WHERE title LIKE ?", (f"Background task #{task_id} %",)))
 
 
-def pids(world, task_id):
-    return cli_agents._marked(world.store.kv_get(f"cli_agent:{task_id}")["mark"])
+def pids(folder):
+    # Check the children independently of the lookup being tested, including
+    # on macOS where ps may not be available even for our own processes.
+    work = folder / "work"
+    owners = list(map(int, (work / "owners").read_text().split()))
+    return owners + ([int((work / "away").read_text())] if (work / "away").exists() else [])
+
+
+def gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
 
 
 def test_a_report_comes_back_as_that_of_any_background_task(home, fake):
@@ -150,7 +162,7 @@ def test_the_time_limit_ends_all_that_it_has_started(home, fake, monkeypatch):
     mark = home.store.kv_get(f"cli_agent:{task_id}")["mark"]
     task = settled(home, task_id)
     assert task["status"] == "failed" and "was stopped after" in task["error"] and "Began." in task["result_summary"]
-    until(lambda: not cli_agents._marked(mark))
+    until(lambda: not cli_agents._marked(mark) and all(map(gone, pids(folder))))
 
 
 @pytest.mark.parametrize("by", ["her", "creator", "switch"])
@@ -159,7 +171,10 @@ def test_a_stopped_task_leaves_nothing_behind(home, fake, by):
     task_id, folder = started(home)
     mark = home.store.kv_get(f"cli_agent:{task_id}")["mark"]
     until(lambda: (folder / "answer.txt").read_text())
-    assert len(pids(home, task_id)) == 3 and home.work_in_progress()  # the keeper, the CLI, and what that has put into another group
+    running = pids(folder)
+    assert len(set(running)) == 3 and not any(map(gone, running)) and home.work_in_progress()
+    if os.path.isdir("/proc/self"):
+        assert set(cli_agents._marked(mark)) == set(running)
     if by == "her":
         assert use(home, action="stop", task_id=task_id)["status"] == "cancelled"
     elif by == "creator":
@@ -167,7 +182,7 @@ def test_a_stopped_task_leaves_nothing_behind(home, fake, by):
     else:
         assert cli.main(["--home", str(home.config.home), "cli-agents", "off"]) == 0
     assert settled(home, task_id)["status"] == "cancelled"
-    until(lambda: not cli_agents._marked(mark) and not home.work_in_progress())
+    until(lambda: not cli_agents._marked(mark) and all(map(gone, running)) and not home.work_in_progress())
     if by != "her":
         assert "Your creator has stopped it" in signal_of(home, task_id)["summary"]
 
@@ -249,7 +264,7 @@ def test_systemd_tells_the_keeper_and_the_cli_at_the_same_moment(home, fake):
     fake(SLEEPS)
     task_id, folder = started(home)
     until(lambda: (folder / "answer.txt").read_text())
-    for pid in sorted(pids(home, task_id), reverse=True):  # the CLI first
+    for pid in pids(folder):  # the CLI first
         os.kill(pid, signal.SIGTERM)
     task = settled(home, task_id)
     assert task["status"] == "interrupted" and "Began." in task["result_summary"]
@@ -424,3 +439,107 @@ def test_the_page_names_the_clis_and_never_gives_full_access(home):
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("command", ["wake", "say"])
+def test_a_cli_waking_gets_the_report_left_by_an_earlier_command(home, fake, monkeypatch, command):
+    from anima.providers.base import Reply, ToolCall
+    from anima.providers.router import ModelRouter
+
+    fake("time.sleep(.6)\nprint('Completed scan 482617')")
+    home.set_paused(False)
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET state=?", (json.dumps({"birth_done": True}),))
+    prompts = []
+
+    def respond(self, *args, messages, **kwargs):
+        if len(messages) == 1:
+            prompts.append(messages[0]["text"])
+            if len(prompts) == 1:
+                call = ToolCall(id="task", name="cli_agent", arguments={
+                    "action": "start", "agent": "codex", "goal": "Count files", "notify_when_done": True,
+                })
+                return Reply(tool_calls=[call]), "openai:main"
+        return Reply(tool_calls=[ToolCall(id="sleep", name="sleep", arguments={"summary": "Rest"})]), "openai:main"
+
+    monkeypatch.setattr(ModelRouter, "complete_with_failover", respond)
+    args = ["--home", str(home.config.home)]
+    assert cli.main([*args, "wake"]) == 0
+    until(lambda: home.store.query_one("SELECT id FROM background_tasks WHERE status='done'"))
+    assert home.store.query("SELECT task_id FROM pending_task_notices")
+    assert cli.main([*args, command, *(["Any news?"] if command == "say" else [])]) == 0
+    assert "Completed scan 482617" in prompts[-1]
+    assert cli.main([*args, "wake"]) == 0
+    assert "Completed scan 482617" not in prompts[-1]
+    assert len(home.store.query("SELECT id FROM life_signals WHERE category='subagent_done' AND consumed_at IS NOT NULL")) == 1
+    assert not home.store.query("SELECT task_id FROM pending_task_notices")
+
+
+def test_a_fast_restart_waits_for_the_partial_report(home, fake):
+    from contextlib import closing
+
+    fake(SLEEPS)
+    with closing(World(Config.load(home.config.home))) as service:
+        service.start_daemon()
+        task_id, folder = started(service, notify_when_done=True)
+        until(lambda: (folder / "answer.txt").read_text())
+    with closing(World(Config.load(home.config.home))) as restarted:
+        restarted.start_daemon()
+        assert settled(restarted, task_id)["status"] == "interrupted"
+        restarted.subagents.deliver_pending_notices()
+        restarted.subagents.deliver_pending_notices()
+        notice = signal_of(restarted, task_id)
+        assert "Began." in notice["summary"] and "without a report" not in notice["summary"]
+        assert notice["severity"] == "urgent" and json.loads(notice["detail"])["report_path"].endswith("/report.md")
+        assert len(home.store.query("SELECT id FROM life_signals WHERE category='subagent_interrupted'")) == 1
+
+
+def test_a_creator_stop_mentions_the_partial_report(home, fake):
+    fake(SLEEPS)
+    task_id, folder = started(home, notify_when_done=True)
+    until(lambda: (folder / "answer.txt").read_text())
+    assert home.subagents.cancel(task_id)["ok"]
+    assert settled(home, task_id)["status"] == "cancelled"
+    notice = signal_of(home, task_id)
+    assert "Your creator has stopped it" in notice["summary"]
+    assert "Began." in notice["summary"] and "no report" not in notice["summary"]
+    assert notice["severity"] == "normal" and json.loads(notice["detail"])["report_path"].endswith("/report.md")
+
+
+@pytest.mark.parametrize("agent", ["agy", "opencode"])
+def test_an_input_named_task_is_preserved_beside_the_instructions(home, fake, agent):
+    home.config.mutate(lambda c: setattr(c, "cli_agents", [agent]))
+    if agent == "opencode":
+        home.config.mutate(lambda c: setattr(c, "cli_agents_full_access", [agent]))
+    room = home.config.rooms_dir / "primary"
+    (room / "notes").mkdir()
+    (room / "notes" / "TASK.md").write_text("Original brief")
+    fake("print(Path('TASK.md').read_text())\nprint(Path(sys.argv[-1].split('file ')[1].split()[0]).read_text())", agent)
+    task_id, folder = started(home, agent=agent, files=["notes/TASK.md"])
+    assert settled(home, task_id)["status"] == "done"
+    assert (folder / "answer.txt").read_text().splitlines() == ["Original brief", "Count the lines."]
+    assert (room / "notes" / "TASK.md").read_text() == "Original brief"
+
+
+def test_repeating_the_request_can_ask_to_wake_for_the_same_task(home, fake):
+    fake("time.sleep(.6)\nprint('Finished')")
+    task_id, _ = started(home)
+    for notify in (True, False):
+        again = use(home, action="start", agent="codex", goal="Count the lines.", notify_when_done=notify)
+        assert again["ok"] and again["id"] == task_id
+    assert settled(home, task_id)["notify_when_done"] == 1
+    assert signal_of(home, task_id)["severity"] == "urgent"
+    assert len(home.store.query("SELECT id FROM background_tasks")) == 1
+
+
+def test_a_finished_cli_leaves_no_writer_in_its_group_without_process_listings(home, fake):
+    # This child keeps neither the standard streams nor the CLI environment.
+    fake("""child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(8)"],
+            env={}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+Path("child").write_text(str(child.pid))
+print("Done")""")
+    task_id, folder = started(home)
+    task = settled(home, task_id)
+    assert task["status"] == "done"
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((folder / "work" / "child").read_text()), 0)
