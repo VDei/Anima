@@ -14,9 +14,11 @@ except ImportError:  # Windows fallback
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
+import socket
 import ssl
 import tempfile
 import threading
@@ -55,6 +57,11 @@ USER_AGENT = "Anima/1.0"
 _SHA256_DER_PREFIX = bytes.fromhex("3031300d060960864801650304020105000420")
 _JWKS_CACHE_TTL = 3600.0
 _REVOKE_RETRY_DELAYS = (0.25, 0.75)
+_SSE_MAX_BYTES = 4 * 1024 * 1024      # Normal Responses replies are 28-162 KB; runaway streams reached ~13 MB.
+_SSE_MAX_LINE_BYTES = 2 * 1024 * 1024 # Cap single SSE line before parsing to prevent unbounded buffering.
+_SSE_READ_CHUNK_BYTES = 16 * 1024
+_SSE_MAX_NO_PROGRESS_S = 90.0         # Abort streams that send keepalives/meta frames without content progress.
+log = logging.getLogger("anima.chatgpt")
 _SECRET_VALUE_RE = re.compile(
     r"(?i)(\b(?:access_token|refresh_token|id_token|client_secret|authorization|code_verifier)\b\s*[:=]\s*['\"]?)([^'\"\s&,;}]+)"
 )
@@ -1123,8 +1130,23 @@ def complete_chatgpt(
             method="POST",
         )
         try:
-            with opener.open(req, timeout=timeout) as resp:
-                return _read_sse_response(resp)
+            req_started = time.monotonic()
+            with _open_stream(opener, req, timeout) as resp:
+                rem_total = max(1.0, float(timeout) - (time.monotonic() - req_started))
+                effort = str(reasoning_effort or "").strip().lower()
+                is_reasoning_model = bool(effort) or bool(re.match(r"^(?:gpt-5|o[1-9])", str(model or "").strip().lower()))
+                if effort in ("high", "xhigh"):
+                    no_prog = min(rem_total, max(_SSE_MAX_NO_PROGRESS_S, min(rem_total, 240.0)))
+                elif is_reasoning_model:
+                    no_prog = min(rem_total, max(_SSE_MAX_NO_PROGRESS_S, min(rem_total, 180.0)))
+                else:
+                    no_prog = min(rem_total, _SSE_MAX_NO_PROGRESS_S)
+                return _read_sse_response(
+                    resp,
+                    max_stream_bytes=_SSE_MAX_BYTES,
+                    max_no_progress_s=no_prog,
+                    max_total_s=rem_total,
+                )
         except urllib.error.HTTPError as exc:
             if exc.code == 401 and attempt == 0:
                 failed_token = token
@@ -1154,7 +1176,57 @@ def complete_chatgpt(
     raise ProviderError("ChatGPT authentication failed after refresh.", status=401)
 
 
-def _read_sse_response(resp: Any) -> Reply:
+def _open_stream(opener: Any, req: urllib.request.Request, timeout: float) -> Any:
+    """A timeout waiting for the response must enter the same cooldown as a stalled stream."""
+    try:
+        return opener.open(req, timeout=timeout)
+    except (TimeoutError, urllib.error.URLError) as exc:
+        # HTTPError is a URLError too. Pass authentication and quota errors
+        # through intact so the caller can refresh the token or report them.
+        if isinstance(exc, urllib.error.HTTPError):
+            if exc.code != 408:
+                raise
+            exc.close()
+        elif not isinstance(getattr(exc, "reason", exc), TimeoutError):
+            raise
+        raise ProviderError("Responses request timed out", status=408, retryable=False) from None
+
+
+def _get_resp_socket(resp: Any) -> Any:
+    """Best-effort lookup of the underlying blocking socket for real per-read deadlines."""
+    seen: set[int] = set()
+    cur: Any = resp
+    for _ in range(6):
+        if cur is None or id(cur) in seen:
+            return None
+        seen.add(id(cur))
+        if callable(getattr(cur, "settimeout", None)):
+            return cur
+        nxt = None
+        for attr in ("_sock", "sock", "raw", "fp", "_connection"):
+            cand = getattr(cur, attr, None)
+            if cand is not None:
+                nxt = cand
+                break
+        if nxt is None:
+            return None
+        cur = nxt
+    return None
+
+
+def _read_sse_response(
+    resp: Any,
+    *,
+    max_stream_bytes: int = _SSE_MAX_BYTES,
+    max_line_bytes: int = _SSE_MAX_LINE_BYTES,
+    max_no_progress_s: float = _SSE_MAX_NO_PROGRESS_S,
+    max_total_s: float = 300.0,
+    clock: Any = None,
+) -> Reply:
+    now_mono = clock or time.monotonic
+    started_mono = now_mono()
+    last_progress_mono = started_mono
+    bytes_read = 0
     completed: dict[str, Any] | None = None
     incomplete_reason = ""
     delta_text: list[str] = []
@@ -1163,6 +1235,132 @@ def _read_sse_response(resp: Any) -> Reply:
     done_tool_calls: list[ToolCall] = []
     event_name = ""
     data_lines: list[str] = []
+    sock = _get_resp_socket(resp)
+    # Duplicate the underlying OS socket into a plain socket owned by the watchdog so shutdown()
+    # never mutates SSLSocket._sslobj across threads or races with resp.close().
+    wd_sock: socket.socket | None = None
+    if sock is not None and isinstance(sock, socket.socket):
+        try:
+            dup_fd = os.dup(sock.fileno())
+            wd_sock = socket.socket(family=sock.family, type=sock.type, proto=sock.proto, fileno=dup_fd)
+        except Exception:
+            wd_sock = None
+    # Local per-stream watchdog enforcing an absolute monotonic deadline independent of socket.settimeout(),
+    # so slow HTTP chunk headers/bodies cannot reset the read deadline indefinitely.
+    wd_lock = threading.Lock()
+    wd_stop = threading.Event()
+    wd_done = False
+    wd_shutdown_once = False
+    wd_abort_reason: str | None = None
+    wd_abort_detail = ""
+    wd_thread: threading.Thread | None = None
+    aborted = False
+
+    def _shutdown_this_socket() -> None:
+        nonlocal wd_shutdown_once
+        with wd_lock:
+            if wd_shutdown_once:
+                return
+            wd_shutdown_once = True
+        if wd_sock is not None:
+            try:
+                wd_sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            return
+        if sock is not None:
+            try:
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            except Exception:
+                shutdown_fn = getattr(sock, "shutdown", None)
+                if callable(shutdown_fn):
+                    try:
+                        shutdown_fn(socket.SHUT_RDWR)
+                    except Exception:
+                        pass
+
+    def _check_watchdog_abort() -> None:
+        with wd_lock:
+            r_code = wd_abort_reason
+            r_detail = wd_abort_detail
+        if r_code:
+            _abort_runaway(r_code, r_detail)
+
+    def _set_progress() -> None:
+        nonlocal last_progress_mono
+        t_now = now_mono()
+        with wd_lock:
+            last_progress_mono = t_now
+
+    def _abort_runaway(reason: str, detail: str) -> None:
+        nonlocal aborted
+        aborted = True
+        elapsed_ms = int(max(0.0, (now_mono() - started_mono) * 1000.0))
+        log.warning(
+            "chatgpt_sse_aborted reason=%s bytes=%d elapsed_ms=%d",
+            reason,
+            bytes_read,
+            elapsed_ms,
+        )
+        _shutdown_this_socket()
+        status = 408 if reason in ("max_stream_duration", "no_stream_progress") else 502
+        raise ProviderError(
+            f"ChatGPT SSE stream aborted ({reason}: {detail}; bytes={bytes_read}, elapsed_ms={elapsed_ms})",
+            retryable=False,
+            status=status,
+        )
+
+    def _check_deadlines() -> float | None:
+        """Enforce wall-clock and no-progress deadlines; return remaining seconds for blocking I/O."""
+        _check_watchdog_abort()
+        now_t = now_mono()
+        with wd_lock:
+            lp = last_progress_mono
+        rem_total = (max_total_s - (now_t - started_mono)) if max_total_s > 0 else float("inf")
+        rem_prog = (max_no_progress_s - (now_t - lp)) if max_no_progress_s > 0 else float("inf")
+        if rem_total <= 0:
+            _abort_runaway("max_stream_duration", f"exceeded {max_total_s:.0f}s wall-clock")
+        if rem_prog <= 0:
+            _abort_runaway("no_stream_progress", f"no content progress for {max_no_progress_s:.0f}s")
+        rem = min(rem_total, rem_prog)
+        return None if rem == float("inf") else rem
+
+    def _timeout_reason() -> tuple[str, str]:
+        with wd_lock:
+            if wd_abort_reason:
+                return wd_abort_reason, wd_abort_detail
+            lp = last_progress_mono
+        now_t = now_mono()
+        rem_total = (max_total_s - (now_t - started_mono)) if max_total_s > 0 else float("inf")
+        rem_prog = (max_no_progress_s - (now_t - lp)) if max_no_progress_s > 0 else float("inf")
+        if rem_total <= rem_prog and max_total_s > 0:
+            return "max_stream_duration", f"exceeded {max_total_s:.0f}s wall-clock"
+        return "no_stream_progress", f"no content progress for {max_no_progress_s:.0f}s"
+
+    def _watchdog_loop() -> None:
+        nonlocal wd_done, wd_abort_reason, wd_abort_detail
+        while True:
+            with wd_lock:
+                if wd_done:
+                    return
+                now_t = now_mono()
+                rem_total = (max_total_s - (now_t - started_mono)) if max_total_s > 0 else float("inf")
+                rem_prog = (max_no_progress_s - (now_t - last_progress_mono)) if max_no_progress_s > 0 else float("inf")
+                if rem_total <= 0:
+                    wd_abort_reason = "max_stream_duration"
+                    wd_abort_detail = f"exceeded {max_total_s:.0f}s wall-clock"
+                    wd_done = True
+                    break
+                if rem_prog <= 0:
+                    wd_abort_reason = "no_stream_progress"
+                    wd_abort_detail = f"no content progress for {max_no_progress_s:.0f}s"
+                    wd_done = True
+                    break
+                wait_s = min(rem_total, rem_prog)
+            if wd_stop.wait(timeout=max(0.01, min(wait_s, 0.25))):
+                return
+        # Unblock the stuck HTTPResponse.read1() via kernel shutdown on THIS socket only.
+        _shutdown_this_socket()
 
     def _raise_stream_error(err_obj: Any) -> None:
         code = str(err_obj.get("code") or "") if isinstance(err_obj, dict) else ""
@@ -1197,13 +1395,23 @@ def _read_sse_response(resp: Any) -> Reply:
         etype = str(evt.get("type") or ev)
         if etype == "response.output_text.delta" and isinstance(evt.get("delta"), str):
             delta_text.append(evt["delta"])
-        elif etype == "response.reasoning_summary_text.delta" and isinstance(evt.get("delta"), str):
+            if evt["delta"]:
+                _set_progress()
+        elif etype in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta") and isinstance(evt.get("delta"), str):
             delta_thinking.append(evt["delta"])
+            if evt["delta"]:
+                _set_progress()
         elif etype == "response.refusal.delta" and isinstance(evt.get("delta"), str):
             delta_refusal.append(evt["delta"])
+            if evt["delta"]:
+                _set_progress()
+        elif etype == "response.function_call_arguments.delta" and isinstance(evt.get("delta"), str):
+            if evt["delta"]:
+                _set_progress()
         elif etype == "response.output_item.done" and isinstance(evt.get("item"), dict):
             item = evt["item"]
-            if item.get("type") == "function_call":
+            itype = item.get("type")
+            if itype == "function_call":
                 name = str(item.get("name") or "").strip()
                 if name:
                     done_tool_calls.append(ToolCall(
@@ -1211,12 +1419,28 @@ def _read_sse_response(resp: Any) -> Reply:
                         name=name,
                         arguments=safe_json_loads(item.get("arguments")),
                     ))
+                    _set_progress()
+            elif itype == "reasoning":
+                # OpenAI Responses API with store=false emits completed reasoning items with empty
+                # summary or encrypted_content and no text deltas; treat them as real progress.
+                _set_progress()
+            elif itype == "message":
+                # Completed text/refusal blocks are real content progress even without deltas.
+                parts: list[Any] = []
+                for key in ("content", "summary"):
+                    val = item.get(key)
+                    if isinstance(val, list):
+                        parts.extend(val)
+                if any(isinstance(p, dict) and (p.get("text") or p.get("refusal")) for p in parts) or item.get("text"):
+                    _set_progress()
         elif etype == "response.completed":
+            _set_progress()
             completed = evt.get("response") if isinstance(evt.get("response"), dict) else evt
             if completed.get("status") == "failed":
                 _raise_stream_error(completed.get("error") or {})
             return True
         elif etype == "response.incomplete":
+            _set_progress()
             completed = evt.get("response") if isinstance(evt.get("response"), dict) else evt
             details = completed.get("incomplete_details") or {}
             incomplete_reason = str(details.get("reason") or "incomplete") if isinstance(details, dict) else "incomplete"
@@ -1226,26 +1450,125 @@ def _read_sse_response(resp: Any) -> Reply:
             _raise_stream_error(evt.get("error") or (evt.get("response") or {}).get("error") or {key: evt[key] for key in ("code", "message") if evt.get(key)})
         return False
 
-    for raw_line in resp:
+    def _process_line(raw_line: bytes) -> bool:
+        nonlocal event_name
         line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
         if not line:
             if data_lines:
-                if _dispatch():
-                    break
-            else:
-                event_name = ""
-            continue
+                return _dispatch()
+            event_name = ""
+            return False
         if line.startswith(":"):
-            continue
+            return False
         if line.startswith("event:"):
             val = line[6:]
             event_name = (val[1:] if val.startswith(" ") else val).strip()
         elif line.startswith("data:"):
             val = line[5:]
             data_lines.append(val[1:] if val.startswith(" ") else val)
+        return False
 
-    if completed is None and data_lines:
-        _dispatch()
+    # Prefer bounded chunk reads (read1 / read) so an unbounded single line or silent socket
+    # cannot block indefinitely or exhaust memory before deadline/size checks run.
+    read_fn = getattr(resp, "read1", None)
+    if not callable(read_fn):
+        read_fn = getattr(resp, "read", None)
+
+    done = False
+    use_watchdog = (sock is not None) and (max_total_s > 0 or max_no_progress_s > 0) and (clock is None)
+    try:
+        if use_watchdog:
+            wd_thread = threading.Thread(target=_watchdog_loop, name="anima-sse-watchdog", daemon=True)
+            wd_thread.start()
+
+        if callable(read_fn):
+            line_buf = bytearray()
+            while not done:
+                rem = _check_deadlines()
+                if sock is not None and rem is not None:
+                    try:
+                        sock.settimeout(max(0.05, rem))
+                    except Exception:
+                        pass
+                try:
+                    chunk = read_fn(_SSE_READ_CHUNK_BYTES)
+                except (TimeoutError, socket.timeout):
+                    r_code, r_detail = _timeout_reason()
+                    _abort_runaway(r_code, r_detail)
+                except Exception:
+                    _check_watchdog_abort()
+                    raise
+                _check_watchdog_abort()
+                _check_deadlines()
+                if not chunk:
+                    break
+                if isinstance(chunk, str):
+                    chunk = chunk.encode("utf-8", errors="replace")
+                line_buf.extend(chunk)
+                while True:
+                    nl = line_buf.find(b"\n")
+                    if nl == -1:
+                        if max_line_bytes > 0 and len(line_buf) > max_line_bytes:
+                            _abort_runaway("max_line_bytes", f"single SSE line exceeded {max_line_bytes} bytes")
+                        if max_stream_bytes > 0 and (bytes_read + len(line_buf)) > max_stream_bytes:
+                            bytes_read += len(line_buf)
+                            _abort_runaway("max_stream_bytes", f"exceeded {max_stream_bytes} bytes")
+                        break
+                    raw_line = bytes(line_buf[: nl + 1])
+                    del line_buf[: nl + 1]
+                    if max_line_bytes > 0 and len(raw_line) > max_line_bytes:
+                        _abort_runaway("max_line_bytes", f"single SSE line exceeded {max_line_bytes} bytes")
+                    bytes_read += len(raw_line)
+                    if max_stream_bytes > 0 and bytes_read > max_stream_bytes:
+                        _abort_runaway("max_stream_bytes", f"exceeded {max_stream_bytes} bytes")
+                    if _process_line(raw_line):
+                        done = True
+                        break
+            if not done and line_buf:
+                if max_line_bytes > 0 and len(line_buf) > max_line_bytes:
+                    _abort_runaway("max_line_bytes", f"single SSE line exceeded {max_line_bytes} bytes")
+                bytes_read += len(line_buf)
+                if max_stream_bytes > 0 and bytes_read > max_stream_bytes:
+                    _abort_runaway("max_stream_bytes", f"exceeded {max_stream_bytes} bytes")
+                done = _process_line(bytes(line_buf))
+                line_buf.clear()
+        else:
+            for raw_line in resp:
+                bytes_read += len(raw_line)
+                if max_line_bytes > 0 and len(raw_line) > max_line_bytes:
+                    _abort_runaway("max_line_bytes", f"single SSE line exceeded {max_line_bytes} bytes")
+                if max_stream_bytes > 0 and bytes_read > max_stream_bytes:
+                    _abort_runaway("max_stream_bytes", f"exceeded {max_stream_bytes} bytes")
+                _check_deadlines()
+                if _process_line(raw_line):
+                    done = True
+                    break
+
+        if completed is None and data_lines:
+            _dispatch()
+    finally:
+        with wd_lock:
+            wd_done = True
+        wd_stop.set()
+        if wd_thread is not None:
+            wd_thread.join(timeout=1.0)
+        if wd_sock is not None:
+            try:
+                wd_sock.close()
+            except Exception:
+                pass
+        if aborted:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+    # Never return a successful reply if the watchdog fired or the absolute wall-clock deadline expired.
+    _check_watchdog_abort()
+    if max_total_s > 0 and (now_mono() - started_mono) > max_total_s:
+        _abort_runaway("max_stream_duration", f"exceeded {max_total_s:.0f}s wall-clock")
 
     if completed is None:
         if delta_text or delta_refusal or done_tool_calls:
