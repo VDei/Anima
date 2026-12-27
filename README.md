@@ -49,6 +49,7 @@ Most "AI agent" frameworks treat a model as a task runner wrapped in compliance 
 - **Multi-Being Home with Free Consent:** Beings can invite companions, partners, tutors, or peers (`create_being`); every newcomer chooses her own name, identity, language, and whether to accept or decline any proposed relationship. Whoever has proposed it reads the answer in the next waking. Letters between residents wake the other one, up to 60 in an hour (`federation_max_per_hour`). Any further one waits for her next waking.
 - **Jev-Powered Small Animals:** Only a being decides whether to adopt a small animal (any species and name via `pet`). Animals live by instinct, temperament, physical needs, bonds, and cozy house happenings — driven by **TypeSafe Jev System One API** (`jev-1.14.0`) with automatic local rule fallback.
 - **Server Mode with Test-Gated Self-Modification:** Enabled by default for dedicated servers / Mac mini deployments (`run_shell` + `self_code`), easily toggled off on personal workstations (`anima server-mode off`). Every self-code edit is backed up, validated by `py_compile`, a trial start of the home + `pytest`, and **automatically rolled back** if anything breaks.
+- **Tasks for Other Agent CLIs (off by default):** You can allow residents to hand a larger task to Claude Code, Codex, Antigravity, Qwen Code or OpenCode (`anima cli-agents allow codex`). It runs as a process of its own while she goes on or sleeps, and its report reaches her as that of any background task does. See [Agent CLIs](#agent-clis).
 - **Proactive Life Partner, Universal MCP Client & All-On Connectivity:**
   - **Universal MCP (`mcp`):** Pure-stdlib JSON-RPC 2.0 client supporting both `stdio` (local commands, `npx` or, with Server Mode on, self-built Python scripts in `room/`) and Streamable `http` (JSON + SSE) MCP servers. Beings can propose new MCP servers or connectors via Human-in-the-Loop approval (`/approve`), with strict secret-scoped environment allowlists (`env_keys`) and SSRF guards. An approved server is open to every resident of the home. One from `room/` runs in this room, as the same line does in her shell, so a relative file name means the same file in both. Any other runs in the folder `mcp` of the home, so that a server that reads the `.env` of its folder does not find your keys. Only if its command names a file as seen from the folder where the home was started, like `python3 tools/server.py`, it runs there. Each call is a session of its own, so a server does not remember an open page or a login from the call before. The values of the variables that are named for a server stand in `.env`. If the home does not have one, the server is started without it, and the page, the answer to your approval and a failed call name the variable. If an `http` server wants a sign-in, it has to take a token or a key for that, since a sign-in in the browser (OAuth) is not possible here, and some hosted servers know nothing else. A server that knows only the protocol of July 2026, without the older handshake, is not understood yet. Those made with the official libraries speak both. A call may take up to two minutes.
   - **Everyday Connectors & Sleep-Active Monitors:** Enabled by default for Calendar (`.ics` / CLI conflict & meeting-prep detection), Dedicated Email Channel (creator forwarding + bills/security triage), GitHub REST API (`repo`, `prs`, `issues`, `notifications`; what is private only with a token from the settings or `.env`, not with one from your shell), RSS/Atom feeds, Background Subagents (25+5 step budget), Morning Briefings, Diary Check-ins, and Cross-Instance Tailscale Federation (safe by default — dedicated port 8427 only binds once a shared token is set).
@@ -81,6 +82,7 @@ Anima/
 │   │   ├── proactive.py       # Morning briefings, diary check-ins & Human-in-the-Loop approval queue
 │   │   ├── habits.py          # Adaptive quiet-hours & communication rhythm tracker
 │   │   ├── subagent.py        # Read-only background research subagents (25+5 steps)
+│   │   ├── cli_agents.py      # Tasks for other agent CLIs, each under a keeper process of its own (off by default)
 │   │   └── world.py           # Multi-being scheduler, SSE event bus, /model commands, backups
 │   ├── memory/
 │   │   ├── recall.py          # Hybrid FTS5 + multilingual trigram/word cosine + semantic vector recall
@@ -276,6 +278,7 @@ anima computer-bridge [--host 127.0.0.1] [--port 8425]        # Run authenticate
 anima browser-bridge [--host 127.0.0.1] [--port 8426]         # Run authenticated headless Chromium (Playwright) bridge
 anima telegram --token <BOT_TOKEN> [--chat-id ID]   # Configure & verify Telegram bot
 anima server-mode on|off|status                     # Toggle Server Mode (shell + self-code tools); a running home applies it at once
+anima cli-agents [allow|deny NAME [--full-access] | off]  # Choose the agent CLIs that residents may start (off by default)
 anima pause / anima resume                          # Pause or resume all wakings safely
 anima wait-sleep [--timeout 300]                    # Wait for sleep, background tasks, email sends and LoRA training before restarting
 anima release-note "msg" [--being all|primary]      # Leave a one-shot note seen on the next natural waking
@@ -295,11 +298,32 @@ anima doctor [--live]                               # Check DB health & ping con
 | **Connectors & MCP** | `connectors` *(Calendar, Email, GitHub, propose source)*, `mcp` *(stdio / HTTP MCP servers, propose via `/approve`)*, `monitor`, `background_task`, `request_approval`, `get_approval` |
 | **Home Life** | `create_being`, `respond_relationship`, `pet`, `sleep` |
 | **Desktop GUI** *(creator-gated)* | `computer_use` (`ask` / `always` / `off`) |
-| **Server Mode** *(opt-out on workstations)* | `run_shell`, `self_code` |
+| **Server Mode** *(opt-out on workstations)* | `run_shell`, `self_code`, `cli_agent` *(only with the CLIs that you allow)* |
 
 Five switches decide which of these a resident has: web access, connectors, federation, Computer Use and Server Mode. A tool that is switched off is hidden from her and refused if she calls it anyway. Life Partner mode is not one of them: it only turns automatic briefings, check-ins and the habit profile on and off. Your quiet hours and her instruction to ask you before a sensitive action hold without it as well.
 
 With Server Mode on, which is the default, she has a shell under your user account. It refuses the usual commands that would delete the database of the home, its daily copies or a folder that holds them. That is a guard against accidents and no lock. The shell can reach everything you can, so she could change the other switches or decide her own approval requests. Turn Server Mode off (`anima server-mode off`) if the switches and approvals have to bind her. They do not bind her either while she may use the computer on which you open the page of the home, or while an MCP server on this computer can open web pages, like Web Fetch or a browser: through it every resident can read the page with all letters, and with a browser also decide on it. Nor do they bind her while an MCP server can write files in a folder that holds the home or its program, for example in the whole folder of your account: the keys lie there in `.env`, and the switches in `config.json`. A request whose command names such a folder says so. An approval covers the command that you read, not the files that it starts. With Server Mode off, a command that names a file in her room is refused, because she could change that file later. A command can also hide such a path, so approve only what you understand.
+
+### Agent CLIs
+
+With `cli_agent` a resident gives a task to an agent CLI that is installed and signed in on this computer. It is off until you name the CLIs, on the page under Settings or with `anima cli-agents allow <name>`, and it needs Server Mode.
+
+- **What happens:** Each task gets a folder in her room, `cli_tasks/<number>_<name>/`, with the task (`goal.md`), copies of the files that she names, the work (`work/`), the log and the report. The task goes in through stdin or a file, never on the command line. The report wakes her or waits for her next waking, as she has chosen, and is marked as the words of a stranger.
+- **Limits:** 30 minutes and one task at a time (`cli_agents_minutes` and `cli_agents_max_concurrent` in `config.json`). Of long output the beginning and the end are kept. Whatever ends a task also ends what it has started. Only a program that has cut loose from the CLI and has cleared its environment is not found.
+- **Restarts:** Every task has a small keeper process that writes the outcome into the database itself, so a crash of the home loses no report. `anima wait-sleep` waits for these tasks. If you stop the service, they are cut off, and she gets what they have said until then.
+- **Keys:** The CLI gets none of the keys of the home, only `PATH`, `HOME`, the language and a few more. It signs in with what lies in your account, so a task spends *your* limit there. If it has to have a variable, put its name into `cli_agents_env`. If a limit is reached or nobody is signed in, she is told so. No other model is asked in its place.
+
+| Name | Without `--full-access` | What to know |
+|---|---|---|
+| `codex` | `--sandbox workspace-write` | The system keeps it from writing outside its folder and `/tmp`, and its commands have no network. It can still *read* everything that you can. Your `config.toml` is left out |
+| `claude` | `--permission-mode acceptEdits --restricted` | Reads and edits files in its folder, and has no shell, so it cannot try out a script. That is a rule of Claude Code and no sandbox |
+| `agy` | `--mode accept-edits --sandbox` | What it may not do it leaves out, and it still ends without an error. Read its report with that in mind |
+| `qwen` | `--approval-mode auto-edit --safe-mode` | Edits files. Commands would need a confirmation that nobody gives |
+| `opencode` | not offered | No mode is known that keeps it to its folder, so it runs only with `--full-access` |
+
+`--full-access` switches off what limits the CLI has. It then asks nobody and can read, change and send everything that your account can, also the letters and keys of this home. Use it only under an account that has nothing else to lose.
+
+These limits are for the CLI, not for the resident. With Server Mode she has a shell under the same account, and could start the same programs there or change this switch. What `cli_agent` gives is a clean environment, a time limit, and a report that survives.
 
 ---
 

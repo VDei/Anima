@@ -304,7 +304,7 @@ class BeingRoom:
         from ..tools.documents import MAX_DOC_BYTES, wrap_untrusted_document
         from ..tools.web import guess_charset, page_text
 
-        inbox = target.relative_to(self.root).parts[0].casefold() == "inbox"  # on a Mac `Inbox/` is the same folder
+        inbox = target.relative_to(self.root).parts[0].casefold() in ("inbox", "cli_tasks")  # Written by others. On a Mac `Inbox/` is the same folder
         size = target.stat().st_size
         if size > self.MAX_FILE_BYTES:
             if size > MAX_DOC_BYTES:

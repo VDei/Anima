@@ -406,6 +406,11 @@ def written_earlier(at: float, zone: tzinfo, as_of: float | None = None) -> str:
     return f"[Written on {datetime.fromtimestamp(at, zone):%Y-%m-%d %H:%M %Z}]" if (time.time() if as_of is None else as_of) - at > 1800 else ""
 
 
+def progress(task: dict[str, Any]) -> str:
+    """How far a background task is. An agent CLI does not tell its steps."""
+    return task["model"] if task["mode"] == "cli" else f"{task['steps']}/{task['max_steps']}"
+
+
 def signal_title(signal: dict[str, Any]) -> str:
     """The subject of a stranger's mail is no text of the home. It stands in the marked summary, too."""
     title = str(signal.get("title") or "")
@@ -419,7 +424,7 @@ def signal_entries(signals: list[dict[str, Any]], zone: tzinfo | None = None) ->
     for s in signals[:10]:
         sev = str(s.get("severity") or "normal").upper()
         cat = str(s.get("category") or "info")
-        per_cap = {"briefing": 1900, "subagent_done": 1900, "approval_decision": 1900, "meeting_prep": 2800}.get(cat, 600)
+        per_cap = {"briefing": 1900, "subagent_done": 1900, "subagent_failed": 1900, "subagent_interrupted": 1900, "approval_decision": 1900, "meeting_prep": 2800}.get(cat, 600)
         fitted = _fit_text(str(s.get("summary") or ""), per_cap, "`monitor(action='signals')` shows all of it")
         if "<untrusted_external_content" in fitted and "</untrusted_external_content>" not in fitted:
             fitted = fitted.rstrip() + "\n</untrusted_external_content>"

@@ -422,6 +422,46 @@ launchctl load -w ~/Library/LaunchAgents/com.anima.home.plist
 
 ---
 
+## 7a. Agent CLIs on a Server (Optional)
+
+Residents can hand larger tasks to Claude Code, Codex, Antigravity, Qwen Code or OpenCode. This is off until you allow it. The [README](../README.md#agent-clis) says what each of them may do.
+
+**1. Think about the user.** The CLI runs as the user of the home. It can read what this user can, and that includes `.env` and the letters of the home, even where it can write only in its own folder. A text in the files that you give it can talk it into something. So:
+- Use the separate user `anima` of section 2 and no account of a person. Never run this as root.
+- Sign in with an account whose limit you can spare, and set a spending limit there if it is paid by use.
+- Allow `--full-access` only on a server that has nothing on it but Anima.
+
+**2. Install it as this user** (`ssh anima@<VPS_IP>`), by the guide of its maker, and look where it is with `command -v codex`. This folder has to stand in the `PATH` of the service (section 6). With section 6a, type `anima service install` once more in a shell that finds the CLI.
+
+**3. Sign in as this user**, without a screen:
+
+| CLI | Sign in | Where it is kept |
+|---|---|---|
+| Codex | `codex login --device-auth`, and open the address on your laptop. Or copy `~/.codex/auth.json` from a computer where you are signed in | `~/.codex/auth.json` |
+| Claude Code | `claude`, then `/login`, and paste the code. Or `claude setup-token` on your laptop: put `CLAUDE_CODE_OAUTH_TOKEN=...` into the `.env` of the home and the name into `cli_agents_env` | `~/.claude/.credentials.json`, or `.env` |
+| Antigravity | `agy login --no-browser`, and check with `agy login --status` | The keyring of the system. On a server there is often none that is open. If it needs the session bus, put `DBUS_SESSION_BUS_ADDRESS` into `cli_agents_env` |
+| Qwen Code | A key in its settings | `~/.qwen/settings.json` |
+| OpenCode | `opencode auth login` | `~/.local/share/opencode/` |
+
+`cli_agents_env` is a list in `config.json`, for example `"cli_agents_env": ["CLAUDE_CODE_OAUTH_TOKEN"]`. The CLI and all that it starts can read these variables, so name only what it needs. A proxy belongs there, too (`HTTPS_PROXY`).
+
+**4. Try it by hand**, in an empty folder:
+```bash
+mkdir -p /tmp/try && cd /tmp/try && echo "Write the word ready." | codex exec --sandbox workspace-write --skip-git-repo-check -
+```
+On Linux the sandbox of Codex needs the help of the kernel. If the server does not allow that, as in some containers, the commands of Codex fail with a message about the sandbox. Look into its guide for the setting rather than taking `--full-access`.
+
+**5. Allow it**, and look at the result:
+```bash
+anima cli-agents allow codex
+anima cli-agents            # what is installed and allowed
+```
+Then ask her to give Codex a small task. `anima cli-agents off` ends running tasks as well.
+
+A task that runs when the service stops or crashes is cut off by systemd together with it. She gets what there is of a report and can start the task again. `anima wait-sleep` (section 9) waits for its end.
+
+---
+
 ## 8. Post-Deploy Verification Checklist
 
 ```bash

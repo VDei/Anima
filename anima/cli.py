@@ -640,6 +640,30 @@ def cmd_server_mode(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_cli_agents(args: argparse.Namespace) -> int:
+    from .core.cli_agents import AGENTS, installed, why_not
+
+    cfg = Config.load(args.home)
+    if args.action in ("allow", "deny"):
+        if not args.name:
+            print(f"Name one of: {', '.join(AGENTS)}.", file=sys.stderr)
+            return 2
+        cfg.cli_agents = [one for one in cfg.cli_agents if one != args.name] + [args.name] * (args.action == "allow")
+        cfg.cli_agents_full_access = [one for one in cfg.cli_agents_full_access if one != args.name] + [args.name] * (args.action == "allow" and args.full_access)
+        cfg.save()
+    elif args.action == "off":
+        cfg.cli_agents, cfg.cli_agents_full_access = [], []
+        cfg.save()
+    print(f"Agent CLIs: {'ON' if cfg.cli_agents and cfg.server_mode else 'OFF'} ({cfg.config_path})")
+    for name, agent in AGENTS.items():
+        full = name in cfg.cli_agents and name in cfg.cli_agents_full_access
+        print(f"- {name} ({agent.title}): {installed(agent) or 'not installed'}, "
+              + (why_not(cfg, name) or ("allowed with FULL ACCESS" if full else "allowed, writes only in the folder of its task")))
+        if full:
+            print("  It asks nobody and can read, change and send everything that your account can, also the letters and keys of this home.")
+    return 0
+
+
 def cmd_pause(args: argparse.Namespace, paused: bool) -> int:
     w = _world(args, existing=True)
     try:
@@ -1032,6 +1056,12 @@ def build_parser() -> argparse.ArgumentParser:
     s_sm = sub.add_parser("server-mode", help="Enable, disable, or inspect Server Mode (shell & self-code tools)")
     s_sm.add_argument("state", choices=["on", "off", "status"], help="Desired state")
     s_sm.set_defaults(func=cmd_server_mode)
+
+    s_ca = sub.add_parser("cli-agents", help="Choose which agent CLIs (Claude Code, Codex, ...) residents may start as background tasks (off by default)")
+    s_ca.add_argument("action", nargs="?", choices=["status", "allow", "deny", "off"], default="status", help="Action (default: status)")
+    s_ca.add_argument("name", nargs="?", choices=["claude", "codex", "agy", "qwen", "opencode"], help="Which CLI (for allow/deny)")
+    s_ca.add_argument("--full-access", action="store_true", help="Switch off the CLI's own limits. It can then do all that your account can")
+    s_ca.set_defaults(func=cmd_cli_agents)
 
     s_pause = sub.add_parser("pause", help="Pause all wakings safely")
     s_pause.set_defaults(func=lambda a: cmd_pause(a, True))

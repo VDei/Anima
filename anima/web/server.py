@@ -26,6 +26,7 @@ from ..channels.email_channel import addresses_in
 from ..channels.telegram import TelegramBridge, wrong_setting
 from ..config import PROVIDER_PRESETS, ZONES
 from ..core.being import BeingRoom
+from ..core.cli_agents import AGENTS
 from ..core.world import DuplicateCommand, HomeInUse, World, is_creator_command
 from ..providers.base import parse_model_spec
 from ..store import parse_row_id
@@ -54,6 +55,8 @@ def _would_do_nothing(data: dict[str, Any], world: World) -> str:
     senders = data.get("email_allowed_senders")
     if odd := next((text for one in (senders if isinstance(senders, list) else ()) if (text := str(one).strip()) and not addresses_in(text)), ""):
         return f"Your addresses for letters to the home: '{odd[:80]}' holds no email address."
+    if isinstance(clis := data.get("cli_agents"), list) and (odd := next((str(one) for one in clis if str(one) not in AGENTS), "")):
+        return f"There is no agent CLI '{odd[:40]}' here, only {', '.join(AGENTS)}."
     urls = data["provider_urls"].values() if isinstance(data.get("provider_urls"), dict) else ()
     single = data["provider_url"].get("base_url") if isinstance(data.get("provider_url"), dict) else ""
     if odd := next((text for one in (*urls, single) if (text := str(one or "").strip()) and not re.match(r"https?://", text, re.IGNORECASE)), ""):
@@ -292,6 +295,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     "fallback_model": world.config.fallback_model,
                     "web_enabled": world.config.web_enabled,
                     "server_mode": world.config.server_mode,
+                    "cli_agents": list(world.config.cli_agents),
                     "computer_use_mode": world.config.computer_use_mode,
                     "computer_use_backend": world.config.computer_use_backend,
                     "computer_use_remote_url": world.config.computer_use_remote_url,
@@ -891,6 +895,10 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         changed = True
                     if "server_mode" in data:
                         world.config.server_mode = bool(data["server_mode"])
+                        changed = True
+                    if isinstance(data.get("cli_agents"), list):
+                        world.config.cli_agents = list(dict.fromkeys(data["cli_agents"]))
+                        world.config.cli_agents_full_access = [one for one in world.config.cli_agents_full_access if one in data["cli_agents"]]
                         changed = True
                     if data.get("computer_use_mode") in ("ask", "always", "off"):
                         world.config.computer_use_mode = data["computer_use_mode"]

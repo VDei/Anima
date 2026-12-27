@@ -497,7 +497,7 @@ CREATE TABLE IF NOT EXISTS background_tasks (
     being_id TEXT NOT NULL REFERENCES beings(id),
     parent_episode_id INTEGER,
     goal TEXT NOT NULL,
-    mode TEXT NOT NULL DEFAULT 'research',       -- research | check
+    mode TEXT NOT NULL DEFAULT 'research',       -- research | check | cli (then `model` names the CLI)
     status TEXT NOT NULL DEFAULT 'queued',       -- queued | running | done | failed | cancelled
     model TEXT NOT NULL DEFAULT '',
     steps INTEGER NOT NULL DEFAULT 0,

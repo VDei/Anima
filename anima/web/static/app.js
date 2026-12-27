@@ -189,6 +189,7 @@
       enable_email_triage: "Bills & Security Triage",
       enable_web: "Web Search & Public Page Reading",
       enable_server_mode: "Server Mode (Shell & Test-Gated Self-Code)",
+      cli_agents_label: "Agent CLIs for Background Tasks (needs Server Mode; empty = off)",
       tts_mode_label: "Telegram Voice Mode (Chirp 3 HD)",
       tts_mode_auto: "Auto — her choice or voice replies",
       tts_mode_always: "Always — voice on every reply",
@@ -559,6 +560,7 @@
       enable_email_triage: "Тріаж рахунків і безпеки",
       enable_web: "Веб-пошук і читання публічних сторінок",
       enable_server_mode: "Режим сервера (shell і тест-перевірений self-code)",
+      cli_agents_label: "CLI-агенти для фонових задач (потрібен режим сервера; порожньо = вимкнено)",
       tts_mode_label: "Режим голосу в Telegram (Chirp 3 HD)",
       tts_mode_auto: "Авто — її вибір або відповідь на голос",
       tts_mode_always: "Завжди — голосове до кожної відповіді",
@@ -2274,7 +2276,7 @@
         const rowNode = el(
           "div",
           { class: "act-item", "data-key": `task${tk.id}` },
-          el("div", {}, el("span", { class: "badge " + badgeCls, text: `#${tk.id} ${stateWord(tk.status)} (${tk.steps}/${tk.max_steps})` }), " ", el("span", { text: tk.goal })),
+          el("div", {}, el("span", { class: "badge " + badgeCls, text: `#${tk.id} ${stateWord(tk.status)} (${tk.mode === "cli" ? tk.model : `${tk.steps}/${tk.max_steps}`})` }), " ", el("span", { text: tk.goal })),
         );
         if (tk.result_summary) rowNode.appendChild(el("p", { class: "muted", text: tk.result_summary }));
         if (tk.status === "running" || tk.status === "queued") {
@@ -2871,6 +2873,7 @@
     $("mcp-transport").dispatchEvent(new Event("change"));  // after "Back" the browser itself fills in the choice again, and tells nobody
     $("set-web-enabled").checked = Boolean(hs.web_enabled ?? true);
     $("set-server-mode").checked = Boolean(hs.server_mode ?? true);
+    $("set-cli-agents").value = (hs.cli_agents || []).join(", ");
     $("set-cu-mode").value = hs.computer_use_mode || "ask";
     $("set-embedding-model").value = hs.embedding_model || "";
     $("set-lora-base").value = hs.lora_base_model || "";
@@ -3380,6 +3383,7 @@
     const payload = {
       web_enabled: $("set-web-enabled").checked,
       server_mode: $("set-server-mode").checked,
+      cli_agents: split($("set-cli-agents").value.toLowerCase(), /[\s,]+/),
       computer_use_mode: $("set-cu-mode").value,
       embedding_model: $("set-embedding-model").value.trim(),
       lora_base_model: $("set-lora-base").value.trim(),
