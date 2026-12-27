@@ -61,13 +61,15 @@ def test_a_name_does_not_choose_the_voice_of_the_whole_letter(letter: str, voice
     ("# Today\n* 5 apples\n* milk\n> **_Bread_**, __too__", "Today 5 apples milk Bread, too"), ("Наголос: зам**о**к.", "Наголос: замок."),
     ("Settings > Privacy, at 5 *sharp*", "Settings Privacy, at 5 sharp"),
     ("Only if the fever is > 38.5, and >= 18.", "Only if the fever is > 38.5, and >= 18."), ("> 5 apples\n>> 3 pears\n-> 7", "5 apples 3 pears -> 7"),
+    ("Sell if it is > \u20ac250, or > -5, or > **38.5**.", "Sell if it is > \u20ac250, or > -5, or > 38.5."),
 ])
 def test_a_voice_note_says_addresses_passwords_and_measures_as_they_are(letter: str, spoken: str) -> None:
     """He wrote to olenakoval@example.org, and bought paint for a room of 34 m. What only emphasizes a word is not spoken."""
     assert strip_markdown_for_speech(letter) == spoken
 
 
-@pytest.mark.parametrize("letter, needed", [("Call the doctor at >140.", True), ("About ~5 km, < 10 minutes.", True), ("a -> b", False), ("From 3 to 5, and 2 < 3 is true.", True), ("I love it <3", True), ("See you at nine.", False)])
+@pytest.mark.parametrize("letter, needed", [("Call the doctor at >140.", True), ("About ~5 km, < 10 minutes.", True), ("a -> b", False), ("From 3 to 5, and 2 < 3 is true.", True), ("I love it <3", True), ("See you at nine.", False),
+                                             ("Sell if it is > \u20ac250.", True), ("If it is > -5 \u00b0C.", True), ("> **38.5** \u00b0C", True), ("if t>38 then", True), ("Settings > Privacy", False)])
 def test_a_limit_is_also_sent_in_writing(letter: str, needed: bool) -> None:
     """He heard `only if the fever is 38.5`, and had nothing to look it up in."""
     assert leaves_something_out(letter) is needed

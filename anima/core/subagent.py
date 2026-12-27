@@ -184,8 +184,10 @@ class SubagentRunner:
         cfg_steps = int(self.world.config.subagent_max_steps or 25)
         step_limit = max(1, min(int(max_steps or cfg_steps), cfg_steps))
         same = self.store.query_one("SELECT id FROM background_tasks WHERE being_id = ? AND goal = ? AND mode = ? AND status IN ('queued', 'running')", (being_id, clean_goal, clean_mode))
-        if same:  # small models repeat themselves
-            return {"ok": True, "id": same["id"], "status": "running", "note": "This very task runs already, so it was not started once more."}
+        if same:  # small models repeat themselves. But she can have thought better of being woken
+            with self.store.tx() as c:
+                told = notify_when_done and c.execute("UPDATE background_tasks SET notify_when_done = 1 WHERE id = ? AND status IN ('queued', 'running') AND notify_when_done = 0", (same["id"],)).rowcount
+            return {"ok": True, "id": same["id"], "status": "running", "note": "This very task runs already, so it was not started once more." + " It wakes you when it is done." * bool(told)}
         cancel_ev = threading.Event()
         slot = self.world.reserve_task_slot(cap_conc)
         if slot is None:

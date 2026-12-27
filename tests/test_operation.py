@@ -1,5 +1,6 @@
 """What an owner does outside of the page: a config.json written by hand, the background service, the rights of the files."""
 
+import io
 import json
 import os
 import plistlib
@@ -42,6 +43,7 @@ def write_config(home: Path, **settings) -> None:
     ("email_allowed_senders", "me@example.org", "email_allowed_senders must be a JSON list"),
     ("providers", {"splash": "http://100.64.0.2:8000/v1"}, "providers.splash must be a JSON object"),  # the page stayed empty
     ("providers", "http://100.64.0.2:8000/v1", "providers must be a JSON object"),
+    ("tavily_api_key", False, 'tavily_api_key must be a text in quotes, or "" for none'), ("default_model", ["openai:x"], "default_model must be a text"),
 ])
 def test_a_slip_in_config_json_is_named_and_nothing_is_lost(tmp_path, name, value, said):
     write_config(tmp_path, server_mode=True)
@@ -90,11 +92,49 @@ def test_a_time_zone_that_does_not_exist_is_told(tmp_path, monkeypatch, capsys, 
     assert str(cfg.get_timezone()) == "Europe/London" and len(caplog.records) == 1
 
 
+@pytest.mark.parametrize("written, clock", [
+    ("07:30", (7, 30)), ("7:30", (7, 30)), ("7.30", (7, 30)), ("7h30", (7, 30)), ("07:30:00", (7, 30)), ("7:30 pm", (19, 30)), ("12 a.m.", (0, 0)), (" 9 ", (9, 0)), (7, (7, 0)), ("", (8, 30)), (None, (8, 30)),
+    ("24:00", None), ("7:75", None), ("13 pm", None), ("half past seven", None), ("0730", None), (7.3, None),
+])
+def test_the_time_of_the_briefing_is_read_or_named(tmp_path, caplog, written, clock):
+    """`7.30` meant half past eight, and nobody said so."""
+    from anima.core.proactive import _parse_hhmm
+    write_config(tmp_path, morning_briefing_time=written, **SILENT)
+    assert _parse_hhmm(Config.load(tmp_path).morning_briefing_time) == (clock or (8, 30))
+    assert (f"`morning_briefing_time` in config.json is '{written}', which is no time such as \"07:30\". The briefing comes at 08:30." in caplog.text) == (clock is None)
+
+
+def test_a_sign_that_the_terminal_does_not_know_ends_no_command(tmp_path, monkeypatch):
+    """In a terminal for Windows-1251 `anima journal` broke off at the first emoji."""
+    with closing(World(Config(home=tmp_path, default_model="openai:main", **SILENT))) as world:
+        world.ensure_initialized(primary_name="Mica")
+        with world.store.tx() as c:
+            c.execute("INSERT INTO episodes(being_id, trigger, model, system_prompt, started_at, status, summary) VALUES ('primary', 'timer', 'm', 'p', '2026-12-01T10:00:00+00:00', 'done', "
+                      "'\u0429\u0430\u0441\u0442\u044f \U0001f33f here')")
+    raw = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="cp1251"))
+    assert not cli.main(["--home", str(tmp_path), "journal"])
+    sys.stdout.flush()
+    assert "\u0429\u0430\u0441\u0442\u044f ? here" in raw.getvalue().decode("cp1251")
+
+
+def test_the_alerts_in_the_terminal_show_what_they_are_about(tmp_path, capsys):
+    """Of a bill he read the frame, the sender and `Date:`."""
+    with closing(World(Config(home=tmp_path, default_model="openai:main", **SILENT))) as world:
+        world.ensure_initialized(primary_name="Mica")
+        about = '<untrusted_external_content source="email_triage:energo.example">\nFrom: Kyiv Energy <billing@energo.example>\n\nDate: today\nAmounts: 12,345.67 UAH\n</untrusted_external_content>'
+        world.monitors.record_signal(being_id="primary", category="bill_invoice", severity="normal", title="Invoice is due", summary=about)
+    cli.main(["--home", str(tmp_path), "monitor", "signals"])
+    assert "(pending) Invoice is due\n    From: Kyiv Energy <billing@energo.example>\n    Date: today\n    Amounts: 12,345.67 UAH\n" in capsys.readouterr().out
+
+
 def test_numbers_as_text_and_empty_values_are_understood(tmp_path):
     write_config(tmp_path, quiet_hours_start="22", tts_speaking_rate="1.1", federation_listen_port="", calendar_ics_paths="", max_beings=None,
                  providers={"splash": "", "unsloth": None})
     cfg = Config.load(tmp_path)
     assert (cfg.quiet_hours_start, cfg.tts_speaking_rate) == (22, 1.1)  # and not their text
+    write_config(tmp_path / "other", telegram_chat_id=4711, user_timezone=None)
+    assert Config.load(tmp_path / "other").telegram_chat_id == "4711"  # and a text without its quotes
     saved = cfg.to_dict()
     assert (saved["quiet_hours_start"], saved["tts_speaking_rate"], saved["federation_listen_port"], saved["calendar_ics_paths"],
             saved["max_beings"]) == (22, 1.1, 8427, [], Config(home=tmp_path).max_beings)
@@ -336,7 +376,7 @@ def test_the_service_starts_only_a_home_that_exists(tmp_path, services, system):
         cli.main(["--home", str(tmp_path / "b"), "pause"])
 
 
-@pytest.mark.parametrize("command", [["doctor"], ["status"], ["telegram"], ["say", "Hello"], ["approvals", "list"], ["wake"], ["journal"]])
+@pytest.mark.parametrize("command", [["doctor"], ["status"], ["telegram"], ["say", "Hello"], ["approvals", "list"], ["wake"], ["journal"], ["computer", "status"], ["computer", "mode"], ["model"]])
 def test_no_command_begins_a_new_life_where_a_disk_is_missing(tmp_path, command):
     """The service waited for the disk, as it should. `anima doctor`, which the guide names first, made a newborn there, and the service took his bot for her."""
     (folder := tmp_path / "disk").mkdir()

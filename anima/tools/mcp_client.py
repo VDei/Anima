@@ -164,7 +164,7 @@ def _format_mcp_result(result: dict[str, Any]) -> str:
     return f"[MCP tool reported error]\n{text}" if is_err else text
 
 
-def _read_sse_answer(resp: Any, expected_id: int) -> dict[str, Any]:
+def _read_sse_answer(resp: Any, expected_id: int, reply: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
     """The JSON-RPC answer from an event stream, without waiting for the end of the stream."""
     data: list[str] = []
     size = 0
@@ -183,6 +183,9 @@ def _read_sse_answer(resp: Any, expected_id: int) -> dict[str, Any]:
                 msg = None
             if isinstance(msg, dict) and msg.get("id") == expected_id and "method" not in msg:
                 return msg
+            if isinstance(msg, dict) and "method" in msg and msg.get("id") is not None:  # the server waits for that, as over stdio
+                reply({"jsonrpc": "2.0", "id": msg["id"], **(
+                    {"result": {}} if msg["method"] == "ping" else {"error": {"code": -32601, "message": "Not supported"}})})
             data = []
         if not raw:
             raise RuntimeError("MCP HTTP SSE stream ended without an answer.")  # progress notes are not one
@@ -665,7 +668,13 @@ class MCPManager:
                         return {}
                     ctype = str(resp.headers.get("Content-Type") or "").lower()
                     if "text/event-stream" in ctype:
-                        msg = _read_sse_answer(resp, req_id)
+                        def reply(said: dict[str, Any]) -> None:
+                            more = urllib.request.Request(url, data=json.dumps(said).encode(), method="POST", headers={
+                                **base_headers, **({"Mcp-Session-Id": session_id} if session_id else {})})
+                            with contextlib.suppress(Exception):  # her own answer still comes over the first line
+                                send(more, max(1.0, deadline - time.monotonic())).close()
+
+                        msg = _read_sse_answer(resp, req_id, reply)
                     else:
                         try:
                             msg = json.loads(_read_bounded(resp, MAX_MCP_RESPONSE_BYTES, timeout=left).decode("utf-8", errors="replace"))
@@ -780,7 +789,7 @@ class MCPManager:
         tool_name: str,
         arguments: dict[str, Any] | None = None,
         *,
-        timeout: float = 30.0,
+        timeout: float = 120.0,
     ) -> str:
         srv = self.get_server(server_ref)
         if not srv:

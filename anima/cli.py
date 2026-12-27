@@ -12,6 +12,7 @@ import os
 import re
 import sqlite3
 import sys
+import textwrap
 import time
 from pathlib import Path
 from typing import Any, Sequence
@@ -183,7 +184,7 @@ def cmd_say(args: argparse.Namespace) -> int:
 
 
 def cmd_model(args: argparse.Namespace) -> int:
-    w = _world(args, existing=False)
+    w = _world(args, existing=False if args.spec else None)
     try:
         w.ensure_initialized()
         if not args.spec:
@@ -380,7 +381,7 @@ def cmd_service(args: argparse.Namespace) -> int:
 
 
 def cmd_computer(args: argparse.Namespace) -> int:
-    w = _world(args, existing=args.action in ("allow", "deny", "revoke"))
+    w = _world(args, existing=args.action in ("allow", "deny", "revoke") or None)
     try:
         w.ensure_initialized()
         if args.action == "status":
@@ -843,7 +844,9 @@ def cmd_monitor(args: argparse.Namespace) -> int:
                 state = "pending"
                 if s.get("consumed_at"):
                     state = "delivered" if s.get("episode_id") else "withdrawn"
-                print(f"- #{s['id']} [{s['severity']}/{s['category']}] ({state}) {s['title']}: {s['summary'][:140]}")
+                plain = re.sub(r"</?untrusted_[a-z_]+[^<>]*>", "", s["summary"])  # the frame is for the resident
+                print(f"- #{s['id']} [{s['severity']}/{s['category']}] ({state}) {s['title']}")
+                print(textwrap.indent("\n".join(line for line in plain.splitlines() if line.strip()), "    "))
             return 0
         if args.action == "tick":
             res = world.monitors.tick_due(being_id=bid)
@@ -1080,6 +1083,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")  # a terminal of another country may lack a sign
     if args.cmd in ("ui", "run", "computer-bridge", "browser-bridge", "chatgpt") and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)  # so that the log of a service shows each line at once, and has it after a stop
     logging.lastResort.setFormatter(_HarmlessLog())  # it writes the warnings to stderr, as nothing here sets up another handler

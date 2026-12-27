@@ -1,6 +1,7 @@
 // Run with Node and Playwright installed: node --test tests/resident_ui.test.js
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
@@ -1356,6 +1357,7 @@ test("a second tap does not decide what has just come under the finger", () => w
     ["#btn-cu-allow", "btn-cu-allow", { computer_use: computer("nora") }, { computer_use: computer("primary") }],
     ["#settings-mcp-list .danger", "Remove: server 2", { mcp_servers: [server(1), server(2)] }, { mcp_servers: [server(2)] }],
   ]) {
+    await page.mouse.move(1, 1);
     Object.assign(home, { posts: [], pressed: () => Object.assign(home.state, quiet, then) });
     Object.assign(home.state, quiet, first);
     await home.news();
@@ -1536,6 +1538,20 @@ test("what is under his mouse stays there", () => withPage({ viewport: { width: 
   await home.news();
   await page.waitForSelector("#btn-cu-allow");
   assert.equal(await under(page, below), "btn-app-approve");
+  // He has decided it by Telegram, and the other one comes up under his mouse. For a second a click does not count there.
+  home.posts = [];
+  await page.mouse.move(...below);
+  home.state.pending_approvals = [];
+  await home.news();
+  await page.waitForFunction(() => document.getElementById("approval-banner").hidden);
+  assert.equal(await under(page, below), "btn-cu-allow");
+  await page.mouse.click(...below);
+  await settled(page);
+  assert.deepEqual(home.posts, [], "a click that was meant for another request gives her the computer");
+  await page.waitForTimeout(1000);
+  await page.mouse.click(...below);
+  await settled(page);
+  assert.deepEqual(home.posts, ["/api/computer/allow"]);
 }));
 
 // He had marked an address in a mail to copy it, and with the next event in the home the mark was gone.
@@ -1553,6 +1569,71 @@ test("what he has marked to copy stays marked", () => withPage({}, async (page, 
   await home.news();
   await page.waitForSelector('#panel-notes [data-key="note2"]');
   assert.equal(await page.evaluate(() => getSelection().toString()), "Heroes 5");
+  // The same in Activity: the number of an account in an alert, and why a letter has not gone out.
+  home.activity.life_signals = [{ id: 7, severity: "normal", category: "bill_invoice", title: "Bill", summary: "Account 26007233566001", created_at: "2026-12-01T10:00:00+00:00" }];
+  home.activity.recent_deliveries = [{ id: 5, action_type: "send_email", status: "failed", result: "Refused by mx.example.org" }];
+  await home.news();
+  await page.click('[data-tab="activity"]');
+  for (const [n, [key, words]] of [["signal7", "26007233566001"], ["result5", "mx.example.org"]].entries()) {
+    await page.evaluate(([entry, text]) => {
+      const walk = document.createTreeWalker(document.querySelector(`#panel-activity [data-key="${entry}"]`), NodeFilter.SHOW_TEXT);
+      while (!walk.nextNode().textContent.includes(text));
+      const from = walk.currentNode.textContent.indexOf(text);
+      getSelection().setBaseAndExtent(walk.currentNode, from, walk.currentNode, from + text.length);
+    }, [key, words]);
+    home.activity.life_signals = [{ id: 8 + n, severity: "info", category: "weather", title: "Rain", summary: "Rain", created_at: "2026-12-02T10:00:00+00:00" }, ...home.activity.life_signals];
+    await home.news();
+    await page.waitForSelector(`#panel-activity [data-key="signal${8 + n}"]`);
+    assert.equal(await page.evaluate(() => getSelection().toString()), words);
+  }
+}));
+
+// Of 3,204 immutable memories 40 stood there, and nothing said that there are more.
+test("a list that is cut says how many entries are older", () => withPage({}, async (page, base) => {
+  const home = await smallHome(page, base);
+  const at = "2026-12-01T10:00:00+00:00";
+  Object.assign(home.life, { memories: [{ id: 1, kind: "note", importance: 3, content: "Tea", created_at: at }], mental_models: [{ id: 1, subject: "Anna", summary: "Calm", updated_at: at }],
+    episodes: [{ id: 1, trigger: "timer", status: "done", model: "m", summary: "Quiet", started_at: at }] });
+  const said = async (tab) => {
+    await page.click(`[data-tab="${tab}"]`);
+    return page.locator(`#panel-${tab} > p.muted`).allTextContents();
+  };
+  await home.news();
+  assert.deepEqual([await said("positions"), await said("journal")].flat().filter((text) => /older/i.test(text)), []);
+  home.life.older = { memories: 3164, mental_models: 28, episodes: 2380 };
+  await home.news();
+  assert.deepEqual((await said("positions")).slice(-2), ["Older ones that are not listed here: 28", "Older ones that are not listed here: 3164"]);
+  assert.deepEqual(await said("journal"), ["Older ones that are not listed here: 2380"]);
+}));
+
+// In a form she read "on" for every checkbox, whether it was checked or not, and a timetable or a YAML file had lost its columns and its levels.
+test("in her browser she reads a page as it shows itself", () => withPage({}, async (page) => {
+  const script = /_DOM_INSPECT_JS = r"""\n([\s\S]*?)"""/.exec(fs.readFileSync(path.join(__dirname, "../anima/tools/browser.py"), "utf8"))[1].trim();
+  const read = async (html) => {
+    await page.route("http://shop.example/**", (route) => route.fulfill({ contentType: "text/html", body: route.request().url().endsWith("/") ? `<!doctype html>${html}` : "" }));
+    await page.goto("http://shop.example/");
+    return page.evaluate(`(${script})()`);
+  };
+  const form = await read(`<label>Name <input value="Ada"></label> <label for="to">Country</label> <select id="to"><option>Austria<option selected>Ukraine</select>
+    <label><input type="checkbox" checked> News</label> <label><input type="checkbox"> Terms</label> <div role="checkbox" aria-checked="true">Insurance</div>
+    <button role="switch" aria-checked="false" aria-label="Night mode"></button> <input type="password" value="a1B2" placeholder="Password"> <input type="submit" value="Send">
+    <label>Card <select><option>Visa<option>Master</select></label> <input name="q"> <textarea placeholder="Remarks">hello</textarea>`);
+  assert.deepEqual(form.elements.map(({ kind, label }) => `${kind}: ${label}`), ["input: Name = Ada", "select: Country = Ukraine (one of: Austria | Ukraine)", "input:checkbox: News (chosen)",
+    "input:checkbox: Terms (not chosen)", "checkbox: Insurance (chosen)", "switch: Night mode (not chosen)", "input:password: Password", "input:submit: Send", "select: Card = Visa (one of: Visa | Master)",
+    "input: q", "textarea: Remarks = hello"]);
+  const page2 = await read(`<pre>web:\n  image: nginx\nall:\n\tgcc  -o x</pre><table><tr><td>a</td><td></td><td>c</td></tr></table>
+    <iframe src="/ad" width="300" height="250"></iframe><iframe src="/pay?id=1" width="600" height="300"></iframe><iframe width="900" height="900"></iframe>`);
+  assert.equal(page2.text, "web:\n  image: nginx\nall:\n\tgcc  -o x\na | | c");
+  assert.deepEqual(page2.frames, ["http://shop.example/pay?id=1"]);
+  // Elements that the site has made itself, one inside the other. What stands further up is read first.
+  const own = await read(`<h1>Shop</h1><x-foot></x-foot><x-card><b>In your basket: 1</b></x-card><script>
+    const made = (name, html) => customElements.define(name, class extends HTMLElement { connectedCallback() { this.attachShadow({ mode: "open" }).innerHTML = html; } });
+    made("x-price", "<style>b { color: red }</style><b>49 EUR</b>");
+    made("x-card", "<p>Teapot</p><x-price></x-price><p hidden>Sold out</p><slot></slot><button>Buy</button><table><tr><td>Tea</td><td></td><td>5</td></tr></table>");
+    made("x-foot", "<a style='position: absolute; top: 700px' href='/help'>Help</a>");
+  </script>`);
+  assert.equal(own.text.replace(/\n+/g, "\n"), "Shop\nIn your basket: 1\nHelp\nTeapot\nBuy\nTea | | 5\n49 EUR");
+  assert.deepEqual(own.elements.map(({ kind, label }) => `${kind}: ${label}`), ["link: Help", "button: Buy"]);
 }));
 
 // He was reading a long mail that waited for him, or her report, and with every event in the home the text jumped back to its first line.

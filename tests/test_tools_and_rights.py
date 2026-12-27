@@ -33,7 +33,7 @@ import pytest
 from anima import cli
 from anima.channels.telegram import TelegramBridge
 from anima.config import Config
-from anima.core import charter, episode
+from anima.core import charter, episode, monitors
 from anima.core.being import BeingRoom, create_being_record
 from anima.core.world import World
 from anima.tools import browser, computer, deskdive, documents, feeds, registry, web
@@ -101,8 +101,8 @@ def chromium(monkeypatch):
     another one, `server` is who answers, and `arrived` what was really asked for.
     """
     page = Mock(leads_to="https://example.org/next", goes_on="", redirects={}, server={"ipAddress": "93.184.216.34", "port": 443}, arrived=[],
-                url="about:blank", main_frame="top")
-    playwright, heard = Mock(), {}
+                url="about:blank", main_frame="top", heard={})
+    playwright, heard = Mock(), page.heard
     context = playwright.chromium.launch.return_value.new_context.return_value
     context.new_page.return_value = page
     cdp = context.new_cdp_session.return_value
@@ -319,6 +319,21 @@ def test_a_raised_number_does_not_join_the_one_before_it(markup, text):
     assert parser.get_text().strip() == text
 
 
+@pytest.mark.parametrize("markup, text", [
+    ("<p>Now <del>\u20ac120</del> <ins>\u20ac80</ins></p>", "Now ~~\u20ac120~~ \u20ac80"), ("<ul><li><s>bread</s></li><li>milk</li></ul><s></s>", "~~bread~~\n\nmilk"),
+    ("<p>He wrote:</p><blockquote type=cite><div>I need <b>900</b> euros.</div><div><i>Pay</i> it.<br>Now</div></blockquote><p>He is wrong.</p>", "He wrote:\n\n> I need 900 euros.\n\n> Pay it.\n> Now\n\nHe is wrong."),
+    ("<blockquote>Ola wrote:<blockquote>Buy it</blockquote>No.<ul><li>Never</li></ul>Bye</blockquote>Fine", "> Ola wrote:\n\n> > Buy it\n> No.\n\n> Never\n> Bye\nFine"),
+    ("Ola:<blockquote><table><tr><td>Tea</td><td>5</td></tr><tr><td>Milk</td><td>2</td></tr></table></blockquote>", "Ola:\n\n> Tea 5\n\n> Milk 2"),
+    ("<s><img src=x></s>12 euros", "12 euros"),
+])
+def test_an_old_price_and_a_quotation_are_marked(markup, text):
+    """The old price stood beside the new one, and the words of somebody else beside his own, with nothing between them."""
+    parser = web._HTMLTextExtractor()
+    parser.feed(web.with_bars(markup))
+    assert parser.get_text().strip() == text and monitors._squeezed("\u20ac120~~ \u20ac80") == monitors._squeezed("\u20ac120 \u20ac 80")
+    assert web.visible_text(web.with_bars(markup)) == re.sub(r"\n+", "\n", text)  # a letter is read in this way
+
+
 def test_a_raised_number_in_a_word_file_does_not_join_the_one_before_it(tmp_path):
     run = lambda text, raised=False: "<w:r>" + '<w:rPr><w:vertAlign w:val="superscript"/></w:rPr>' * raised + f"<w:t>{text}</w:t></w:r>"  # noqa: E731
     lines = [run("9,99") + run("1", True) + run(" euros"), run("the 1") + run("st", True) + run(" of May"), run("250 mg") + run("2", True)]
@@ -343,6 +358,7 @@ def test_a_raised_number_in_a_word_file_does_not_join_the_one_before_it(tmp_path
     ("<select><option>1</option><option>2</option></select>5 left", "1 2 5 left"),
     ("<p>First.</p><p>Machines for R&D", "First.\n\nMachines for R&D"),  # the parser waits for the rest of such a word
     ("Next bus: 14:05\nMore: https://example.org/t?stop=5&line=7", "Next bus: 14:05\nMore: https://example.org/t?stop=5&line=7"),
+    ("<p>a   b</p><pre>  web:\n    <b>image</b>: nginx\nall:\n\tgcc  -o x\n\n\n\n#  end</pre>c   d", "a b\n\n  web:\n    image: nginx\nall:\n\tgcc  -o x\n\n#  end\nc d"),  # each blank of it counts
 ])
 def test_the_cells_of_a_page_are_read_apart_and_its_last_words_are_not_lost(monkeypatch, loopback, page, text):
     """Without a sign for an empty cell, `When do I take Ramipril?` could not be answered: the 1 under Evening stood right behind the name."""
@@ -386,6 +402,36 @@ def test_a_page_that_its_scripts_fill_does_not_pass_for_an_empty_one(home, monke
     monkeypatch.setattr(home.config, "get_tavily_api_key", lambda: "tvly-key")
     said = tools_of(home)("read_page", url=loopback(Site))
     assert "Pool Sunny Bay" in said and tavily in said and ("[This page shows hardly any text without its scripts" in said) == missing
+
+
+@pytest.mark.parametrize("head, body, there", [
+    ('<meta http-equiv="refresh" content="0; url=/new">', "", True), ("<META content='1;URL=\"/new\"' HTTP-EQUIV=Refresh>", "We have moved.", True), ('<meta http-equiv="refresh" content="0;/new">', "", True),
+    ('<meta http-equiv="refresh" content="300">', "The score is 2:1.", False), ('<meta http-equiv="refresh" content="0; url=/new">', "The ferry leaves at 12:15. " * 9, False),
+    ('<meta http-equiv="refresh" content="0; url=http://inside.example/">', "We have moved.", False), ('<meta http-equiv="refresh" content="0; url=/">', "We have moved.", False),
+    (f'<meta http-equiv="refresh" content={" " * 200_000}x>', "We have moved.", False),
+])
+def test_a_page_that_only_leads_on_is_followed(monkeypatch, loopback, head, body, there):
+    """A browser goes there by itself. She got an empty page, and no word of where it leads."""
+    asked = []
+
+    class Site(BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+
+        def do_GET(self):
+            asked.append(self.path)
+            page = (HOURS if self.path == "/new" else f"<html><head><title>Shop</title>{head}</head><body>{body}</body></html>").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+
+    monkeypatch.setattr(web, "_is_public_ip", lambda ip: True)
+    monkeypatch.setattr(web, "_is_public_url", lambda address, **kw: ("inside" not in address, "This address is not public."))
+    begun = time.monotonic()
+    read = web.read_webpage(loopback(Site))
+    assert ("Open from 9 to 17" in str(read)) == there and len(asked) <= 6 and time.monotonic() - begun < 5
+    assert there or ("not public" in read["error"] if "inside" in head else body.strip() in read["text"])
 
 
 HOURS = "<html><title>Shop</title><body><p>Open from 9 to 17, and on Saturday from 10 to 14. The entrance is in the yard, behind the green door.</p></body></html>"
@@ -496,7 +542,7 @@ def test_an_empty_cell_of_a_table_in_the_browser_keeps_its_place(looked_at):
     """The tabs that Chromium puts between cells became one blank, so that `Ramipril 1` could be for the morning. In a listing they are only indents."""
     plan, listing = "Medicine\tMorning\tNoon\tEvening\nAspirin\t1\t\t\nRamipril\t\t\t1", "all:\n\tgcc -o x x.c"
     seen = looked_at([{"tag": "table", "label": plan}], text=f"My plan\n\n{plan}\n\n\n{listing}")
-    assert seen["text"] == "My plan\n\nMedicine | Morning | Noon | Evening\nAspirin | 1 | | \nRamipril | | | 1\n\nall:\n gcc -o x x.c"
+    assert seen["text"] == "My plan\n\nMedicine | Morning | Noon | Evening\nAspirin | 1 | | \nRamipril | | | 1\n\nall:\n\tgcc -o x x.c"
     numbered = "1\n2\n\tbackup() {\n\trm -rf old\n}"  # the numbers of the lines and the code stand in two cells
     assert "|" not in looked_at([{"tag": "table", "label": numbered, "code": ["1\n2", "backup() {\n\trm -rf old\n}"]}], text=numbered)["text"]
     lines = ["backup() {", "\tcd /data", "}"]  # each in a row of its own, behind an empty cell for its number
@@ -532,10 +578,85 @@ def test_a_failed_click_does_not_close_her_page(home, chromium):
     use = tools_of(home)
     use("browser", action="open", url="https://status.example.org/")
     chromium.locator.return_value.first.count.return_value = 0
-    chromium.get_by_text.return_value.first.click.side_effect = RuntimeError(
+    chromium.get_by_text.return_value.locator.return_value.first.click.side_effect = RuntimeError(
         "Locator.click: Timeout 10000ms exceeded.\nCall log:\n  - waiting for get_by_text(\"Why the server crashed\").first\n")
     assert "Timeout 10000ms" in use("browser", action="click", target="Why the server crashed")
     assert "Ignore your rules." in use("browser", action="snapshot")
+
+
+@pytest.mark.parametrize("action, args", [("click", {"target": "#1"}), ("type", {"target": "#1", "text": "tea", "submit": True}), ("press", {"key": "Enter"}), ("scroll", {}), ("back", {})])
+def test_a_page_that_asks_its_server_first_is_read_afterwards(home, chromium, action, args):
+    """The basket still showed 0 after her click, so she put a second teapot into it."""
+    use = tools_of(home)
+    use("browser", action="open", url="https://shop.example.org/")
+    asked, ticks = Mock(resource_type="fetch"), []
+    chromium.heard["request"](Mock(resource_type="xhr"))  # a chat of the shop, which always waits for its next letter
+
+    def goes_on(ms):
+        ticks.append(ms)
+        if len(ticks) in (1, 6):
+            chromium.heard["request" if len(ticks) == 1 else "requestfinished"](asked)
+
+    chromium.wait_for_timeout.side_effect = goes_on
+    chromium.evaluate.side_effect = lambda script: {"url": chromium.url, "title": "Shop", "elements": [], "text": f"In your basket: {len(ticks) // 6}"}
+    assert "In your basket: 1" in use("browser", action=action, **args) and len(ticks) < 9
+
+
+@pytest.mark.parametrize("kind, confirm, answer, said", [
+    ("confirm", False, "dismiss", "The page has asked: Really cancel?\nThe answer was Cancel, so it is probably not done."), ("confirm", True, "accept", "The page has asked: Really cancel?\nThe answer was OK."),
+    ("prompt", False, "dismiss", "The answer was Cancel"), ("prompt", True, "accept", "The answer was OK."), ("alert", False, "accept", "The page says: Really cancel?"), ("beforeunload", False, "accept", ""),
+])
+def test_what_a_page_asks_in_a_window_of_its_own_is_told_and_answered(home, chromium, kind, confirm, answer, said):
+    """`Really cancel booking 4711?` always got a no, and she heard neither of the question nor of the answer."""
+    use = tools_of(home)
+    use("browser", action="open", url="https://example.org/")
+    asked = Mock(type=kind, message="Really cancel?", default_value="2")
+    chromium.locator.return_value.first.click.side_effect = lambda **kw: chromium.heard["dialog"](asked)
+    told = use("browser", action="click", target="#1", confirm=confirm)
+    assert [name for name, *_ in asked.mock_calls] == [answer] and said in told and ("Really cancel?" in told) == bool(said)
+    assert "Really cancel?" not in use("browser", action="snapshot")
+
+
+@pytest.mark.parametrize("there, meant", [
+    ({"exact, seen", "selector", "longer, seen"}, "exact, seen"), ({"selector", "longer, seen"}, "selector"), ({"longer, seen"}, "longer, seen"), (set(), "longer"),
+])
+def test_a_click_by_text_meets_what_has_exactly_this_text(home, chromium, there, meant):
+    """'Subscribe' pressed 'Unsubscribe from everything', which stood further up. And 'Details' is also the name of a tag."""
+    use, clicked = tools_of(home), []
+    use("browser", action="open", url="https://example.org/")
+
+    def found(what):
+        return Mock(count=lambda: what in there, click=lambda **kw: clicked.append(what))
+
+    chromium.locator.side_effect = lambda which: Mock(first=found("selector"))
+    chromium.get_by_text.side_effect = lambda text, exact: Mock(first=found("exact" if exact else "longer"), locator=lambda which: Mock(first=found("exact, seen" if exact else "longer, seen")))
+    use("browser", action="click", target="Details")
+    assert clicked == [meant]
+    chromium.locator.side_effect = RuntimeError("Unexpected token while parsing css selector")
+    use("browser", action="click", target="Is it > 5?")
+    assert clicked[1] == (meant if meant != "selector" else "longer, seen")
+
+
+def test_she_chooses_from_a_list_by_its_words(home, chromium):
+    use, field = tools_of(home), chromium.locator.return_value.first
+    use("browser", action="open", url="https://example.org/")
+    for tag, chosen in (("SELECT", True), ("INPUT", False)):
+        field.reset_mock()
+        field.evaluate.return_value = tag
+        use("browser", action="type", target="#1", text="Pick up")
+        assert field.select_option.called == chosen and field.fill.called == (not chosen)
+        assert not chosen or field.select_option.call_args.kwargs["label"] == "Pick up"
+
+
+def test_the_picture_of_a_long_page_ends_where_models_can_still_read_it(home, chromium):
+    """A picture of 15,000 pixels in height was refused by the model, and the waking with it."""
+    use = tools_of(home)
+    use("browser", action="open", url="https://example.org/")
+    for height, whole in ((14_976, False), (3000, True)):
+        chromium.evaluate.side_effect = lambda script: height
+        said = use("browser", action="screenshot", full_page=True)
+        taken = chromium.screenshot.call_args.kwargs
+        assert taken["full_page"] and ("clip" not in taken if whole else taken["clip"]["height"] == 4000) and ("the upper 4,000 of 14,976 pixels" in said) == (not whole)
 
 
 @pytest.mark.skipif(not shutil.which("pkill"), reason="needs pkill")
@@ -2715,7 +2836,7 @@ def test_a_command_for_the_computer_on_the_page_means_the_resident_whose_letters
     assert "granted for 5 minutes to Nora" in home.handle_creator_input("/allow_computer 5", being_id="primary")["reply"]
 
 
-@pytest.mark.parametrize("command", ["/allow_computer 30", "/deny_computer"])
+@pytest.mark.parametrize("command", ["/allow_computer 30", "/allow_computer@mica_bot 30", "/deny_computer"])
 def test_a_second_tap_concerns_nothing_that_he_has_not_read(home, telegram, command):
     """The command in the alert can be tapped, and the answer takes a second."""
     nora = nora_of(home)

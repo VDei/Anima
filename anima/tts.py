@@ -131,6 +131,9 @@ def clamp_speaking_rate(raw: Any, default: float = 1.0) -> float:
     return round(max(0.25, min(2.0, val)), 2)
 
 
+_NUMBER = r"\s?=?\s?[*_]*[^\w\s>]?\s?[*_]*\d"  # behind the sign of a limit, also `€250`, `-5` or `**38.5**`
+
+
 def strip_markdown_for_speech(text: str) -> str:
     """Clean Markdown symbols and raw URLs so TTS reads natural speech instead of punctuation."""
     s = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)
@@ -140,7 +143,7 @@ def strip_markdown_for_speech(text: str) -> str:
     # Inside a word or between numbers these signs are meant: olena_koval@example.org, 3*4 m, 3 * 4 m. A row of them is looked at once, however long.
     s = re.sub(r"(?<=\d) ([*~>]) (?=\d)", r"\1", s)
     s = re.sub(r"(?m)^[ \t]*>[> \t]*", "", s)  # the marks of a quotation
-    s = re.sub(r">(?=\s?=?\s?\d)", "\x01", s)  # a limit: `> 38.5 °C`
+    s = re.sub(rf">(?={_NUMBER})", "\x01", s)  # a limit: `> 38.5 °C`
     s = re.sub(r"(?<!\w)[*_~#>]+|(?<![*_~#>])[*_~#>]+(?!\w)", "", s).replace("\x01", ">")
     s = re.sub(r"\s+", " ", s)
     return s.strip()
@@ -149,7 +152,8 @@ def strip_markdown_for_speech(text: str) -> str:
 def leaves_something_out(text: str) -> bool:
     """Whether a voice note of this text would lack an address, a code or the sign of a limit, or could not spell it. He needs them in writing."""
     # Also gov.ua/forms/12, t.me/+AbC and nas.local:5000, but not Booking.com, which he can remember. And #45*78, the code of a door.
-    return bool(re.search(r"`|~~~|https?://|\bwww\.|(?i:\w\.[a-z]{2,}(?:/\S|:\d))|\]\(|\S@\S|#\d|\d#|(?<!\w)[~<>≤≥]=?\s?\d", text))
+    return bool(re.search(r"`|~~~|https?://|\bwww\.|(?i:\w\.[a-z]{2,}(?:/\S|:\d))|\]\(|\S@\S|#\d|\d#|(?:[<>≤≥]|(?<!\w)~)"
+                          + _NUMBER, text))
 
 
 def detect_language_code(text: str, default: str = "uk-UA") -> str:

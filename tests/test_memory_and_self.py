@@ -815,11 +815,21 @@ def test_a_dream_that_breaks_off_leaves_no_memory_and_loses_no_waking(home, text
     assert not home.memory.recent_memories("primary")
     with home.store.tx() as c:
         c.execute("UPDATE beings SET state=json_set(state, '$.focus_threads', json('[\"Garden\"]'))")
-    assert "Consolidated 5 episodes into 1 insights." in dream(home, "Two {braces} in my thoughts. </think>\n```json\n" + DREAM + "\n```")
+    assert "Consolidated 5 episodes of Mica into 1 insights." in dream(home, "Two {braces} in my thoughts. </think>\n```json\n" + DREAM + "\n```")
     assert home.get_being()["state"]["focus_threads"] == ["Spanish"]  # it has seen the earlier one
     assert [m["content"] for m in home.memory.recent_memories("primary")] == ["Mornings suit us both."]
     wakings(home)
     assert "Consolidated 5 episodes" in dream(home, "", thinking=DREAM)  # some servers take the whole answer for a thought
+
+
+def test_what_a_dream_learns_from_old_wakings_has_their_time(home):  # noqa: F811
+    """Her nights had failed for weeks. `He has a talk with the bank tomorrow`, which was in November, became a memory of January."""
+    wakings(home)
+    with home.store.tx() as c:
+        c.execute("UPDATE episodes SET started_at = '2026-11-15T10:00:00+00:00', ended_at = '2026-11-15T10:0' || (id % 10) || ':00+00:00'")
+    last = home.store.query_one("SELECT MAX(ended_at) AS at FROM episodes")["at"]
+    assert "Consolidated 5" in dream(home, DREAM)
+    assert [m["created_at"] for m in home.memory.recent_memories("primary")] == [last]
 
 
 def test_a_waking_with_which_every_dream_fails_does_not_end_all_dreams(home):  # noqa: F811
@@ -1470,6 +1480,9 @@ KNOWN = ["runs on Tuesdays and Fridays", "calls his mother on Sundays", "works l
     (["calls his mother on Sundays"], ["calls his mother on Sundays"]),  # nothing new in it, so the others are over
     (["reads on Sundays"], ["reads on Sundays", *KNOWN]),
     (["No new routines observed."], KNOWN), (["Nothing new this time."], KNOWN), (["No significant changes."], KNOWN), (["Same as before."], KNOWN), (["Not enough data."], KNOWN), (["No new routines observed in this period."], KNOWN), (["No changes since last night."], KNOWN), (["Unchanged."], KNOWN), ([], KNOWN),
+    *([[empty], KNOWN] for empty in ("No new routines today.", "No changes in his routines.", "Nothing new today.", "No additional routines.", "No new data available.", "No new routines mentioned this week.", "There were no new observations.",
+                                     "No new information about his habits.", "Same routines as before.", "Nothing new since last night", "\u041d\u0456\u0447\u043e\u0433\u043e \u043d\u043e\u0432\u043e\u0433\u043e.", "\u0411\u0435\u0437 \u0437\u043c\u0456\u043d")),
+    *([[more], [more, *KNOWN]] for more in ("No new routines observed, but he now swims on Saturdays.", "No major changes noted; he still avoids calls before ten.", "No updates during the night", "Not before nine")),
     *([[wish], [wish, *KNOWN]] for wish in ("No updates on weekends", "No changes without asking him first", "No information about politics", "Nothing new in the evening, please", "None of his friends may know", "No calls before noon")), ("reads in bed", ["reads in bed", *KNOWN]),
     (["the dog and his cat"], ["the dog and his cat", *KNOWN]),
 ])

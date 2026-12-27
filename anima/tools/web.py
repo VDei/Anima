@@ -231,10 +231,29 @@ def _raised(found: re.Match[str]) -> str:
     return f"{found[1]}^({said})" if len(said) < 12 and re.search(r"\d", said) else found[0]
 
 
+# What is crossed out, for example the old price beside the new one, and what somebody quotes.
+_STRUCK_RE = re.compile(r"<(s|strike|del)\b[^<>]*>((?:[^<]|<(?!/?(?:s|strike|del|p|div|tr|td|li|table)\b)[^<>]*>){1,300})</\1\s*>", re.IGNORECASE)
+_QUOTED_RE = re.compile(r"<blockquote\b[^<>]*>((?:[^<]|<(?!/?blockquote\b))*)</blockquote\s*>", re.IGNORECASE)
+_LINE = r"(br|/?(?:p|div|li|tr|h[1-6]|ul|ol|table))\b"  # the tags at which a line begins or ends
+_LINE_BEGINS_RE = re.compile(rf"<{_LINE}[^<>]*>(?=(?:\s|<(?!{_LINE})[^<>]*>)*[^\s<])", re.IGNORECASE)
+
+
+def _quoted(found: re.Match[str]) -> str:
+    """With `>` before each line. The outer quotation of two is found when the inner one is a paragraph."""
+    lines = _LINE_BEGINS_RE.sub(lambda tag: f"{tag[0]}{'' if tag[1][0] in 'bB/' else '<br>'}&gt; ", f"<p>{found[1].strip()}")
+    return f"<div>{lines}</div>"
+
+
 def with_bars(markup: str) -> str:
-    """The markup with signs for what a reader sees only by its place. Behind a digit a raised number gets `^( )`: 9,99 with a footnote 1 is not 9,991.
+    """The markup with signs for what a reader sees only by its place or form. Behind a digit a raised number gets `^( )`: 9,99 with a footnote 1 is not 9,991.
+    What is crossed out stands between `~~`, and what is quoted behind `>`.
     And a bar stands between the cells of each table that has an empty one. Without it, what stands behind that one moves into its column."""
     markup = _RAISED_RE.sub(_raised, markup)
+    markup = _STRUCK_RE.sub(lambda found: f"~~{found[2].strip()}~~" if strip_tags(found[2]).strip() else found[0], markup)
+    for _ in range(5):  # one inside another
+        markup, before = _QUOTED_RE.sub(_quoted, markup), markup
+        if markup == before:
+            break
     parts = _TABLE_RE.split(markup) if len(markup) < 2_000_000 else [markup]  # a letter can be ten times as long, and nobody reads that
     for n in range(1, len(parts) - 2, 2):
         if (parts[n] + parts[n + 2]).lower() == "<table</table":  # one around another is only a layout
@@ -679,6 +698,10 @@ def plain_http_refusal(url: str, what: str) -> str:
     return f"Plain http would show {what[0].lower()}{what[1:]} to anyone on the way. Use https://, or the Tailscale or local IP address."
 
 
+_LEADS_ON_RE = re.compile(
+    r"""<meta\b(?=[^<>]*\bhttp-equiv\s*=\s*["']?refresh)[^<>]*\bcontent\s*=["'\s]*\d+\s*[;,]\s*(?:url\s*=\s*)?["']?([^"'<>\s]+)""", re.IGNORECASE)
+
+
 class _HTMLTextExtractor(HTMLParser):
     _SKIP_TAGS = {"script", "style", "noscript", "svg", "iframe", "template"}
     _BLOCK_TAGS = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "article", "section", "blockquote", "pre"}
@@ -687,12 +710,14 @@ class _HTMLTextExtractor(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self._skip_depth = 0
+        self._pre = 0
         self._in_title = False
         self.title = ""
         self._chunks: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
+        self._pre += t == "pre"
         if t in self._SKIP_TAGS:
             self._skip_depth += 1
         elif t == "title":
@@ -704,6 +729,7 @@ class _HTMLTextExtractor(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
+        self._pre -= t == "pre" and self._pre > 0
         if t in self._SKIP_TAGS and self._skip_depth > 0:
             self._skip_depth -= 1
         elif t == "title":
@@ -719,7 +745,7 @@ class _HTMLTextExtractor(HTMLParser):
         if self._in_title:
             self.title += data
         else:
-            self._chunks.append(data)
+            self._chunks.append(data.replace(" ", "\ue000").replace("\t", "\ue001") if self._pre else data)  # in a listing each blank counts
 
     def get_text(self) -> str:
         raw = "".join(self._chunks)
@@ -734,7 +760,7 @@ class _HTMLTextExtractor(HTMLParser):
             else:
                 blank_run = 0
                 compact.append(line)
-        return "\n".join(compact).strip()
+        return "\n".join(compact).strip().replace("\ue000", " ").replace("\ue001", "\t").strip()
 
 
 def _extract_tavily(url: str, api_key: str, *, timeout: float = 25.0) -> dict[str, Any] | None:
@@ -786,6 +812,7 @@ def read_webpage(
     timeout: float = 20.0,
     max_chars: int = MAX_TEXT_CHARS,
     tavily_api_key: str = "",
+    hops: int = 5,
 ) -> dict[str, Any]:
     safe_in_url = scrub_url_credentials(url, tavily_api_key)
     ok, reason = _is_public_url(url, resolve_dns=True, check_query_secrets=True)
@@ -819,6 +846,9 @@ def read_webpage(
             parser.feed(_ENDLESS_NUMBER_RE.sub("\ufffd", with_bars(decoded)) + "\n")  # after an & it would wait for more, and keep the last text to itself
             text = parser.get_text()
             title = re.sub(r"\s+", " ", parser.title).strip()
+            if hops and len(text) < 200 and (on := _LEADS_ON_RE.search(decoded)):  # a browser goes there by itself
+                there = urllib.parse.urljoin(resp.geturl(), unescape(on[1]))
+                return read_webpage(there, timeout=timeout, max_chars=max_chars, tavily_api_key=tavily_api_key, hops=hops - 1)
             bare = len(text) < 80 and re.search(r"<script\b", decoded, re.IGNORECASE)
         else:
             text = decoded.strip()
@@ -1009,19 +1039,18 @@ def _search_duckduckgo(query: str, limit: int = 5) -> list[dict[str, str]]:
         return []
 
     results: list[dict[str, str]] = []
-    blocks = re.findall(r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', body, re.DOTALL)
-    snippets = re.findall(r'class="result__snippet"[^>]*>(.*?)</(?:a|div|span)>', body, re.DOTALL)
+    blocks = [(*found.groups(), re.search(r'class="result__snippet"[^>]*>(.*?)</(?:a|div|span)>', part, re.DOTALL))
+              for part in re.split(r'(?=<a[^>]+class="result__a")', body)
+              if (found := re.match(r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', part, re.DOTALL))]
 
-    for idx, (href, raw_title) in enumerate(blocks[:limit]):
+    for href, raw_title, described in blocks[:limit]:
         link = unescape(href)
         if "uddg=" in link:
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(link).query)
             if qs.get("uddg"):
                 link = qs["uddg"][0]
         title = re.sub(r"<[^>]+>", "", unescape(raw_title)).strip()
-        snippet = ""
-        if idx < len(snippets):
-            snippet = re.sub(r"<[^>]+>", "", unescape(snippets[idx])).strip()
+        snippet = re.sub(r"<[^>]+>", "", unescape(described[1])).strip() if described else ""
         if title and _is_valid_http_url(link):
             results.append({"title": title, "url": link, "snippet": cut_short(snippet, 350)})
     return results

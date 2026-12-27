@@ -385,13 +385,14 @@ class MemoryEngine:
         tags: list[str] | None = None,
         episode_id: int | None = None,
         supersedes_id: int | None = None,
+        created_at: str = "",
     ) -> int:
         text = content.strip()
         if not text:
             raise ValueError("Memory content cannot be empty")
         imp = max(1, min(5, int(importance)))
         clean_tags = [str(t).strip() for t in (tags or []) if str(t).strip()][:10]
-        now = utc_now()
+        now = created_at or utc_now()
         sup_target = int(supersedes_id) if supersedes_id else None
         with self.store.tx() as c:
             if sup_target is not None:

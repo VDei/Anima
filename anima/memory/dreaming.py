@@ -364,7 +364,8 @@ def consolidate_sleep(
         for ins in insights:
             if c.execute("SELECT 1 FROM memories WHERE being_id = ? AND content = ? AND superseded_by IS NULL LIMIT 1", (being_id, ins)).fetchone():
                 continue  # she has learned it before
-            memory.add_memory(being_id, ins, kind="dream", importance=4, tags=["dream", "consolidation"], episode_id=dream_ep_id)
+            memory.add_memory(being_id, ins, kind="dream", importance=4, tags=["dream", "consolidation"], episode_id=dream_ep_id,
+                              created_at=episodes[-1]["ended_at"] or now)  # `tomorrow` was said then. The nights before can have failed for weeks
 
     store.log_event(
         "dream_consolidated",

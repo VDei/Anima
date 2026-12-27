@@ -34,19 +34,24 @@ from typing import Any
 
 from .web import _LOCAL_SUFFIXES, _REBINDING_SUFFIXES, _is_public_ip, _is_public_url, proxy_handlers
 
+MAX_PICTURE_HEIGHT = 4000
+
 log = logging.getLogger("anima.browser")
 
 _DOM_INSPECT_JS = r"""
 () => {
-  const prev = document.querySelectorAll('[data-anima-ref]');
-  prev.forEach(el => el.removeAttribute('data-anima-ref'));
+  // The elements that a site has made itself can keep their text and buttons to themselves, in a root of their own.
+  const roots = [document];
+  for (const root of roots) for (const el of root.querySelectorAll('*')) if (el.shadowRoot) roots.push(el.shadowRoot);
+  const every = (which) => roots.flatMap((root) => [...root.querySelectorAll(which)]);
+  every('[data-anima-ref]').forEach(el => el.removeAttribute('data-anima-ref'));
   // A second window is blocked, so a link or a form that asks for one would do nothing. A frame of the page keeps its name.
   for (const name of ['target', 'formtarget'])
-    for (const el of document.querySelectorAll(`[${name}]`))
+    for (const el of every(`[${name}]`))
       if (!document.getElementsByName(el.getAttribute(name)).length) el.setAttribute(name, '_self');
 
-  const selectors = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [role="searchbox"]';
-  const nodes = Array.from(document.querySelectorAll(selectors));
+  const selectors = 'a[href], button, input, textarea, select, ' + ['button', 'link', 'textbox', 'searchbox', 'checkbox', 'radio', 'switch'].map((role) => `[role="${role}"]`);
+  const nodes = every(selectors);
   const items = [];
   let ref = 1, more = 0;
   for (const el of nodes) {
@@ -61,28 +66,42 @@ _DOM_INSPECT_JS = r"""
     const role = el.getAttribute('role') || '';
     const type = (el.getAttribute('type') || '').toLowerCase();
     let kind = tag === 'a' ? 'link' : (tag === 'input' ? (type ? `input:${type}` : 'input') : (role || tag));
-    let label = (
-      el.innerText || el.value || el.getAttribute('aria-label') ||
-      el.getAttribute('placeholder') || el.getAttribute('title') || ''
+    const field = tag === 'select' || tag === 'textarea' || tag === 'input' && !['button', 'submit', 'reset', 'image'].includes(type);
+    const named = field ? [...(el.labels || [])].map((one) => {  // without the entries of a list that stands inside it
+      const copy = one.cloneNode(true);
+      for (const inner of copy.querySelectorAll('select, textarea, input, button')) inner.remove();
+      return copy.textContent;
+    }).join(' ') : '';
+    let label = (field
+      ? el.getAttribute('aria-label') || named.trim() || el.getAttribute('placeholder') || el.title || el.name
+      : el.innerText || el.value || el.getAttribute('aria-label') || el.title || ''
     ).replace(/\s+/g, ' ').trim().slice(0, 80);
+    const chosen = ['checkbox', 'radio'].includes(type) ? el.checked : el.getAttribute('aria-checked') && el.getAttribute('aria-checked') === 'true';
+    if (typeof chosen === 'boolean') label += chosen ? ' (chosen)' : ' (not chosen)';
+    else if (tag === 'select') label += ` = ${[...el.selectedOptions].map((one) => one.text).join(', ')} (one of: ${[...el.options].map((one) => one.text).join(' | ').slice(0, 300)})`;
+    else if (field && el.value && type !== 'password') label += ` = ${el.value.slice(0, 80)}`;
     let href = tag === 'a' ? String(el.href.baseVal ?? el.href) : '';  // within a picture (SVG) it is an object
     if (href.length > 2048) href = '(too long for open, so click it)';
     items.push({ ref, kind, label, href });
     ref += 1;
   }
   // Between two cells of a table stands a tab, also behind an empty one. In a listing it is only an indent.
-  let shown = document.body ? document.body.innerText : '';
-  for (const table of document.querySelectorAll('table')) {
+  const own = roots.slice(1).map((root) => [root.host.getBoundingClientRect().top, [...root.children].filter((one) => window.getComputedStyle(one).display !== 'none')
+    .map((one) => one.innerText).join('\n')]).sort(([one], [other]) => one - other);
+  let shown = [document.body ? document.body.innerText : '', ...own.map(([, text]) => text)].join('\n');
+  for (const table of every('table')) {
     const all = table.innerText;  // a cell that is not shown gives its source instead, which does not stand here
     const listing = [...table.querySelectorAll('td, th')].some((cell) => !cell.querySelector('table') && /\t.*\S|\S.*\t/.test(cell.innerText) && all.includes(cell.innerText));
-    if (!listing) shown = shown.replace(all, (rows) => rows.replace(/\t/g, ' | '));
+    if (!listing) shown = shown.replace(all, (rows) => rows.replace(/\t/g, ' | ').replace(/ {2,}/g, ' '));
   }
-  const bodyText = shown.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+  const bodyText = shown.replace(/\n{3,}/g, '\n\n').trim();
   return {
     url: location.href,
     title: (document.title || '').trim(),
     elements: items,
     more,
+    frames: every('iframe').filter((one) => one.offsetWidth * one.offsetHeight > 100000 && /^https?:.{1,2000}$/.test(one.src))
+      .map((one) => one.src).slice(0, 3),  // the small ones are advertisements
     text: bodyText.slice(0, 200000),
     missing: Math.max(0, bodyText.length - 200000),
   };
@@ -187,6 +206,8 @@ def _format_snapshot(snap: dict[str, Any]) -> str:
     txt = str(snap.get("text") or "").strip()
     if txt:
         lines.append("\nPage text:\n" + txt)  # all of it, not only what the window shows
+    if snap.get("frames"):
+        lines.append("\nA part of this page is another page in a frame, which is not read here. Open its address to see it: " + ", ".join(snap["frames"]))
     if snap.get("missing"):
         lines.append(f"...[truncated, {snap['missing']:,} more characters of this page are not kept]")
     return "\n".join(lines).strip()
@@ -248,13 +269,17 @@ class LocalPlaywrightController:
         pw = None
         browser = None
         sessions: dict[str, tuple[Any, Any, float]] = {}  # session_id -> (context, page, last_used)
+        busy: dict[Any, set[Any]] = {}  # page -> what its scripts have asked for and not got yet
+        questions: dict[Any, list[str]] = {}  # page -> what it has said or asked in a window of its own
+        confirm: bool = False
         landed: dict[Any, list[Any]] = {}  # page -> the answers that have led it on, until they are checked
 
         def _teardown_session(sid: str) -> None:
             entry = sessions.pop(sid, None)
             if entry is not None:
                 ctx, page, _ts = entry
-                landed.pop(page, None)
+                for kept in (landed, busy, questions):
+                    kept.pop(page, None)
                 try:
                     ctx.close()
                 except Exception:
@@ -336,6 +361,25 @@ class LocalPlaywrightController:
             answers = landed[page] = []
             page.on("response", lambda answer: answers.append(answer)
                     if answer.request.is_navigation_request() and answer.frame == page.main_frame else None)
+            under_way, said = busy.setdefault(page, set()), questions.setdefault(page, [])
+            page.on("request", lambda asked: under_way.add(asked) if asked.resource_type in ("xhr", "fetch") else None)
+            for end in ("requestfinished", "requestfailed"):
+                page.on(end, under_way.discard)
+
+            def _answer(dialog: Any) -> None:
+                if dialog.type == "beforeunload":  # she has decided to leave it
+                    return dialog.accept()
+                if dialog.type == "alert":
+                    dialog.accept()
+                    said.append(f"The page says: {dialog.message}")
+                elif confirm:
+                    dialog.accept(dialog.default_value)
+                    said.append(f"The page has asked: {dialog.message}\nThe answer was OK.")
+                else:
+                    dialog.dismiss()
+                    said.append(f"The page has asked: {dialog.message}\nThe answer was Cancel, so it is probably not done. To say OK, repeat the action with confirm=true.")
+
+            page.on("dialog", _answer)
             page.set_default_timeout(20_000)
             sessions[sid] = (ctx, page, time.monotonic())
             return page
@@ -347,6 +391,15 @@ class LocalPlaywrightController:
                 reason = "It has come from this computer or a private network."
             if reason:
                 raise PermissionError(f"the page has led to an address that is not public. {reason} Open another one.")
+
+        def _settle(page: Any, before: set[Any]) -> None:
+            """A site that changes by its scripts asks its server first. Read before the answer, it looks as if nothing had happened.
+            What was under way before does not count: a chat always waits for its next letter."""
+            until = time.monotonic() + 4.0
+            page.wait_for_timeout(100)
+            while busy[page] - before and time.monotonic() < until:
+                page.wait_for_timeout(100)
+            page.wait_for_timeout(100)
 
         def _inspect(page: Any) -> dict[str, Any]:
             try:
@@ -365,7 +418,7 @@ class LocalPlaywrightController:
                 "title": snap.get("title") or "",
                 "elements": snap.get("elements") or [],
                 "text": snap.get("text") or "",
-                "summary": _format_snapshot(snap),
+                "summary": "\n\n".join([*(questions[page].pop(0) for _ in questions[page][:]), _format_snapshot(snap)]),
             }
 
         def _resolve_locator(page: Any, target: str) -> Any:
@@ -376,12 +429,12 @@ class LocalPlaywrightController:
                 return page.locator(f'[data-anima-ref="{raw[1:]}"]').first
             if raw.isdigit():
                 return page.locator(f'[data-anima-ref="{raw}"]').first
-            try:
-                loc = page.locator(raw).first
-                if loc.count() > 0:
-                    return loc
-            except Exception:
-                pass
+            ways = (lambda: page.get_by_text(raw, exact=True).locator("visible=true"), lambda: page.locator(raw),  # 'Details' is also the name of a tag
+                    lambda: page.get_by_text(raw, exact=False).locator("visible=true"))  # and 'Subscribe' not 'Unsubscribe'
+            for way in ways:
+                with contextlib.suppress(Exception):  # what she names is no selector
+                    if (found := way().first).count():
+                        return found
             return page.get_by_text(raw, exact=False).first
 
         try:
@@ -404,6 +457,7 @@ class LocalPlaywrightController:
                     continue
                 act = str(action or "").strip().lower()
                 self._busy_since = time.monotonic()
+                confirm = bool(args.get("confirm", False))
                 try:
                     if browser is not None and not browser.is_connected():  # killed, for example for want of memory
                         _teardown_all()
@@ -442,19 +496,25 @@ class LocalPlaywrightController:
                         continue
                     page = _ensure_page(sid)
                     _stay_outside(page)  # a link or a script may have led on
+                    before = set(busy[page])
 
                     if act == "snapshot":
                         reply_q.put(_inspect(page))
                     elif act == "screenshot":
-                        full_page = bool(args.get("full_page", False))
-                        raw = page.screenshot(type="jpeg", quality=78, full_page=full_page)
+                        full_page, height = bool(args.get("full_page", False)), 0
+                        if full_page:
+                            height = int(page.evaluate("() => Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0)"))
+                        cut = height > MAX_PICTURE_HEIGHT  # models refuse a longer one, or make it so small that nobody can read it
+                        raw = page.screenshot(type="jpeg", quality=78, full_page=full_page, **(
+                            {"clip": {"x": 0, "y": 0, "width": self.viewport["width"], "height": MAX_PICTURE_HEIGHT}} if cut else {}))
                         _stay_outside(page)
                         b64 = base64.b64encode(raw).decode("ascii")
                         reply_q.put({
                             "ok": True,
                             "url": page.url,
                             "title": page.title(),
-                            "summary": f"Captured browser screenshot of '{page.title() or page.url}' ({len(raw)} bytes JPEG).",
+                            "summary": f"Captured browser screenshot of '{page.title() or page.url}' ({len(raw)} bytes JPEG)." + (
+                                f" These are the upper {MAX_PICTURE_HEIGHT:,} of {height:,} pixels. For the rest scroll, and take one without full_page." if cut else ""),
                             "image": {"mime_type": "image/jpeg", "data_b64": b64},
                         })
                     elif act == "click":
@@ -464,32 +524,39 @@ class LocalPlaywrightController:
                             page.wait_for_load_state("domcontentloaded", timeout=4_000)
                         except Exception:
                             pass
+                        _settle(page, before)
                         reply_q.put(_inspect(page))
                     elif act == "type":
                         loc = _resolve_locator(page, str(args.get("target") or args.get("selector") or ""))
                         text = str(args.get("text") or "")
-                        loc.fill(text, timeout=10_000)
+                        if loc.evaluate("(one) => (one.closest('label')?.control ?? one).tagName", timeout=10_000) == "SELECT":
+                            loc.select_option(label=text, timeout=10_000)
+                        else:
+                            loc.fill(text, timeout=10_000)
                         if bool(args.get("submit", False)):
                             loc.press("Enter")
                             try:
                                 page.wait_for_load_state("domcontentloaded", timeout=5_000)
                             except Exception:
                                 pass
+                        _settle(page, before)
                         reply_q.put(_inspect(page))
                     elif act == "press":
                         key = str(args.get("key") or "Enter").strip()
                         page.keyboard.press(key)
                         page.wait_for_timeout(300)  # in time.sleep() Playwright would stand still, and the page with it
+                        _settle(page, before)
                         reply_q.put(_inspect(page))
                     elif act == "scroll":
                         direction = str(args.get("direction") or "down").strip().lower()
                         amt = max(100, min(3000, int(args.get("amount") or 650)))
                         delta = amt if direction != "up" else -amt
                         page.mouse.wheel(0, delta)
-                        page.wait_for_timeout(250)
+                        _settle(page, before)  # a long list fetches its next part
                         reply_q.put(_inspect(page))
                     elif act == "back":
                         page.go_back(wait_until="domcontentloaded", timeout=15_000)
+                        _settle(page, before)
                         reply_q.put(_inspect(page))
                     else:
                         reply_q.put({

@@ -74,12 +74,13 @@ ATTEMPTS = 5  # at a letter that cannot be read, before the later ones are read 
 OLD_NEWS = timedelta(days=14)  # how far back the first look into a mailbox goes
 _FAILED_CHECK_RE = re.compile(r"\bdmarc\s*=\s*fail\b", re.IGNORECASE)
 _NO_SERVER = "Inbox unavailable. The mail server could not be reached."
+_NOT_SECURE = "Inbox unavailable. No secure connection to the mail server is possible. Its certificate may not be valid."
 _NO_LETTERS = "Mailbox folder unavailable. It holds neither letters nor the folders `new` and `cur` of a Maildir."
 _MANY_IN_ONE = "Partial inbox. The mail folder holds a file with many letters in one (mbox), which is not read. It needs one file for each letter (Maildir)."
 _NO_SIGN_IN = "Inbox unavailable. The mail server has refused the address or the password."
 _PROBLEMS = {  # of the mailbox itself, for the page. The other warnings are about single letters that have arrived
     "Mailbox folder unavailable.": "folder", "Partial inbox. A mailbox folder could not be checked.": "folder",
-    "Partial inbox. Some files could not be checked.": "folder", _MANY_IN_ONE: "mbox", _NO_LETTERS: "folder", _NO_SERVER: "server", _NO_SIGN_IN: "login",
+    "Partial inbox. Some files could not be checked.": "folder", _MANY_IN_ONE: "mbox", _NO_LETTERS: "folder", _NO_SERVER: "server", _NOT_SECURE: "certificate", _NO_SIGN_IN: "login",
     "Inbox unavailable. Could not select the mailbox.": "inbox", "Inbox unavailable. IMAP search failed.": "inbox",
     "Partial inbox. Some files could not be read.": "letters", "Partial inbox. Message size unavailable.": "letters",
     "Partial inbox. A message could not be retrieved.": "letters",
@@ -180,7 +181,7 @@ def _header(msg: Any, name: str) -> str:
     return _one_line(_decode_header_str(_first(msg, name)))
 
 
-_ANSWERS_RE = re.compile(r"(?:^|\W)(?:re|aw|fwd?|wg|sv|vs|vb|antw|odp|rv|res|enc|tr|rif|ref|отв|відп|ha|пер)\.?(?:\[\d+\])?:$")  # in lower case and without blanks
+_ANSWERS_RE = re.compile(r"(?:^|\W)(?:re|aw|fwd?|wg|sv|vs|vb|antw|odp|rv|res|enc|tr|rif|ref|r|i|pd|vl|ynt|antwort|отв|відп|ha|пер)\.?(?:\[\d+\])?:")  # in lower case and without blanks
 
 
 def _in_old_letters(msg: Any, name: str) -> Any:
@@ -277,7 +278,7 @@ def _arrival(msg: Any, date: str) -> str:
     """When the mail server of the owner has got the letter. The clock of a sender can be wrong. A program that has fetched it from there over POP or
     IMAP writes a line of its own above that of the server, with the time of the download, and so may do the one that puts it into the folder."""
     lines = [" ".join(str(value)[:MAX_HEADER].split()) for key, value in msg.raw_items() if key.lower() == "received"]
-    fetched = max((n for n, line in enumerate(lines, 1) if re.search(r"\bwith (?:POP|IMAP)", line)), default=0)
+    fetched = max((n for n, line in enumerate(lines, 1) if re.search(r"\bwith (?:POP|IMAP)|\(fdm ", line)), default=0)
     return next((said for line in lines[fetched:fetched + 1] if email.utils.parsedate(said := line.rpartition(";")[2].strip())), date)
 
 
@@ -767,8 +768,8 @@ class EmailChannel:
         ctx = ssl.create_default_context()
         try:
             conn = imaplib.IMAP4_SSL(host, port, ssl_context=ctx, timeout=20)
-        except (OSError, ValueError, imaplib.IMAP4.error):
-            warn(_NO_SERVER)
+        except (OSError, ValueError, imaplib.IMAP4.error) as exc:
+            warn(_NOT_SECURE if isinstance(exc, ssl.SSLError) else _NO_SERVER)
             raise
         cursor_update: dict[str, Any] | None = None
         try:

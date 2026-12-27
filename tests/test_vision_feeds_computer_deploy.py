@@ -14,6 +14,7 @@ from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -264,6 +265,17 @@ def test_a_check_for_robots_is_no_empty_list(monkeypatch, bing: str, duck: str, 
     monkeypatch.setattr(web_mod, "_http_opener", lambda *a, **k: Opener())
     found = web_mod.web_search("vaccination on Saturday in Lviv")
     assert not found["ok"] and said in found["error"] and found["error"].count("robots") == 2 * ("robots" in said)
+
+
+def test_the_words_below_a_result_belong_to_it(monkeypatch) -> None:
+    """One result had none, and all others got those of their neighbour: the dentist who had closed for good was open until 20:00."""
+    from anima.tools import web as web_mod
+    shown = "".join(f'<div><h2><a rel="nofollow" class="result__a" href="https://{name}.example/">Dr. {name}</a></h2>' + (f'<a class="result__snippet" href="x">{words}</a>' if words else "") + "</div>"
+                    for name, words in (("Koval", ""), ("Melnyk", "Closed <b>for good</b>."), ("Bondar", "Open until 20:00.")))
+    answer = io.BytesIO(shown.encode())
+    answer.status, answer.headers, answer.length = 200, {}, None
+    monkeypatch.setattr(web_mod, "_http_opener", lambda *a, **k: Mock(open=lambda *a, **k: answer))
+    assert [(one["title"], one["snippet"]) for one in web_mod._search_duckduckgo("dentist")] == [("Dr. Koval", ""), ("Dr. Melnyk", "Closed for good."), ("Dr. Bondar", "Open until 20:00.")]
 
 
 def test_feeds_of_other_forms_are_read() -> None:

@@ -16,11 +16,12 @@ from anima.config import Config
 from anima.core import world as world_module
 from anima.core.being import BeingRoom, create_being_record
 from anima.core.episode import _in_use, _keep_letter
+from anima.core.plans import left_out, restates
 from anima.core.world import World
 from anima.providers.base import ProviderError, Reply, ToolCall, safe_json_loads
 from anima.providers.router import ModelRouter
 from anima.tools.connectors import wrap_untrusted_external
-from anima.tools.registry import ToolContext, execute_tool, hours_until, not_done, sleep_decision, sleep_problem
+from anima.tools.registry import ToolContext, available_tools, execute_tool, hours_until, not_done, sleep_decision, sleep_problem
 from anima.tools.skills import SkillManager
 
 from homes import SILENT
@@ -1642,8 +1643,8 @@ def test_her_plan_for_the_night_survives_the_question(home, news):  # noqa: F811
     home.handle_creator_input("Good night!", wake_async=False)
     row = home.store.query_one("SELECT summary, intention FROM episodes")
     hours = (datetime.fromisoformat(home.get_being()["next_wake_at"]) - datetime.now(timezone.utc)) / timedelta(hours=1)
-    if news:  # the plan did not know of this letter
-        assert row["summary"] == "Quiet waking." and hours < 5
+    if news:  # as if she had slept since, and he had woken her
+        assert row["summary"] == "Quiet waking." and home.get_being()["state"]["intention"] == "Ask about the exam" and hours > 11
     else:
         assert row == {"summary": "He said good night", "intention": "Ask about the exam"} and hours > 11
 
@@ -2076,6 +2077,19 @@ def test_an_alarm_that_falls_into_a_waking_rings_after_it(home, said):  # noqa: 
 BANK = "Remind him of the bank."
 
 
+def test_the_day_in_an_example_lies_ahead(home, monkeypatch):  # noqa: F811
+    """From January on, `2026-12-31 08:30` was the example of a time that lies ahead. Small models copy its year."""
+    class February(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2027, 2, 3, 12, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr("anima.tools.registry.datetime", February)
+    schema = json.dumps(next(one for one in available_tools(home.config) if one["name"] == "sleep"))
+    days = re.findall(r"20\d\d-\d\d-\d\d", schema + sleep_problem(sleep_decision({"wake_at": "2020-01-01 08:30"}, 4.0), {"wake_at": "2020-01-01 08:30"}, timezone.utc).partition(", and ")[0])
+    assert len(days) == 2 and min(days) > "2027-02-03"
+
+
 def test_a_plan_is_dropped_with_its_hour(home):  # noqa: F811
     """He had called the bank himself. She chose another hour and named no plan, and was told of the old one for days."""
     goes_to_sleep(home, "Remind me in three hours to call the bank.", summary="I will.", wake_in_hours=3, intention="Remind him of the bank.")
@@ -2097,6 +2111,7 @@ def without_hours(plan):
     ({"wake_in_hours": 3, "intention": "Remind him of the bank. And on Friday of the tax."}, None, "Remind him of the bank. And on Friday of the tax.", 2),
     ({"wake_in_hours": 2, "intention": "Remind him of the bank"}, {}, "Remind him of the bank", 3), ({"wake_in_hours": 5, "intention": "Remind him of the bank."}, {}, "Remind him of the bank.", 3),
     ({"wake_in_hours": 3, "intention": "Remind him of the bank."}, {}, "Remind him of the bank.", 2), ({"wake_in_hours": 8, "intention": "Done."}, None, "", 2), ({"intention": "cancelled"}, None, "", 2),
+    ({"wake_in_hours": 2, "intention": "The cake first. Remind him of the bank."}, None, "The cake first. Remind him of the bank.", 2),
 ])
 def test_a_promise_is_not_dropped_without_a_question(home, says, then, plan, requests):  # noqa: F811
     """`Remind me in three hours of the bank.` He wrote once more, she slept her usual four hours, and nobody said that her promise was gone with that."""
@@ -2221,9 +2236,14 @@ def test_the_answer_to_the_question_about_her_plan_counts(home, says, then, wake
     assert (then.get("intention") == BANK != says.get("intention", BANK)) == bool(re.fullmatch(r"Remind him of the bank. \(20[^()]+ UTC\) Ask about his tea. \(20[^()]+ UTC\)", kept))
 
 
+def in_words(hours):
+    """A time on the clock, as she would name it."""
+    return (datetime.now(timezone.utc) + timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M")
+
+
 def test_a_promise_that_ends_with_a_bracket_gets_its_hour_too(home):  # noqa: F811
     goes_to_sleep(home, "Remind me in three hours of the bank.", summary="I will.", wake_in_hours=3, intention="Remind him of the bank (Main Street)")
-    replies = iter([tool("message_creator", text="Fine."), tool("sleep", summary="Yes.", wake_in_hours=5, intention="Ask about his tea (green)"), tool("sleep", summary="Yes.")])
+    replies = iter([tool("message_creator", text="Fine."), tool("sleep", summary="Yes.", wake_at=in_words(5), intention="Ask about his tea (green)"), tool("sleep", summary="Yes.")])
     home.router.complete_with_failover.side_effect = lambda *a, **k: next(replies)
     home.handle_creator_input("And the tea!", wake_async=False)
     assert re.fullmatch(r"Remind him of the bank \(Main Street\) \(20[^()]+ UTC\) Ask about his tea \(green\) \(20[^()]+ UTC\)", home.get_being()["state"]["intention"])
@@ -2233,10 +2253,10 @@ def test_three_promises_keep_an_hour_each(home):  # noqa: F811
     """The home has room for one hour, so it writes them behind the parts. Those that stand there already are not written again."""
     goes_to_sleep(home, "Remind me in three hours of the bank.", summary="I will.", wake_in_hours=3, intention=BANK)
     for hours, new in ((5, "Ask about his tea."), (6, "Water the roses.")):
-        replies = iter([tool("message_creator", text="Fine."), tool("sleep", summary="Yes.", wake_in_hours=hours, intention=new), tool("sleep", summary="Yes.")])
+        replies = iter([tool("message_creator", text="Fine."), tool("sleep", summary="Yes.", wake_at=in_words(hours), intention=new), tool("sleep", summary="Yes.")])
         home.router.complete_with_failover.side_effect = lambda *a, **k: next(replies)
         home.handle_creator_input("And another thing!", wake_async=False)
-    hour = lambda n: r"\(" + in_hours(n)[:10] + r"[^()]+ UTC\)"  # noqa: E731
+    hour = lambda n: r"\(" + in_words(n)[:10] + r"[^()]+ UTC\)"  # noqa: E731
     assert re.fullmatch(rf"Remind him of the bank. {hour(3)} Ask about his tea. {hour(5)} Water the roses. {hour(6)}", home.get_being()["state"]["intention"])
     assert in_hours(2.9) < home.get_being()["next_wake_at"] < in_hours(3.1)
     replies = iter([tool("message_creator", text="Fine."), tool("sleep", summary="Yes.", intention="Remind him of the bank. Ask about his tea. Water the roses. Buy milk.")])
@@ -2252,8 +2272,8 @@ def pills(*days):
     ([{"wake_in_hours": 3, "intention": pills(2, 4, 6)}], "", pills(2, 4, 6)),  # a new part in the middle
     ([{"wake_in_hours": 3, "intention": pills(6)}, {"intention": pills(6)}], f'a part of your plan for 20[^"]* is gone: "{re.escape(pills(2))}"', pills(6)),  # he has taken a part back
     ([{"wake_in_hours": 2, "intention": pills(6, 2)}, {}], "your plan stays at", pills(6, 2)),
-    ([{"wake_in_hours": 3, "intention": pills(5, 6)}, {}], "a part of your plan", pills(2, 5, 6)),
-    ([{"wake_in_hours": 3, "intention": pills(4, 6)}, {"intention": pills(2, 6)}], "a part of your plan", pills(2, 4, 6)),  # she says her old plan once more, without what was new
+    ([{"wake_in_hours": 3, "intention": pills(5, 6)}, {}], "a part of your plan", f"{pills(2, 6)} {pills(5, 6)}"),
+    ([{"wake_in_hours": 3, "intention": pills(4, 6)}, {"intention": pills(2, 6)}], "a part of your plan", f"{pills(2, 6)} {pills(4, 6)}"),  # she says her old plan once more, without what was new
 ])
 def test_a_plan_is_compared_part_by_part(home, calls, asked, plan):  # noqa: F811
     """She writes her plan anew each time, all of it in the order of the hours. The home took that for the loss of the old one, and put both together."""
@@ -2281,10 +2301,230 @@ def test_two_questions_in_one_waking_are_two(home, calls, questions, plan):  # n
     assert without_hours(home.get_being()["state"]["intention"]) == plan and in_hours(2.9) < home.get_being()["next_wake_at"] < in_hours(3.1)
 
 
+PILL = "Remind him of his pill."
+
+
+@pytest.mark.parametrize("knew, says, then, plan, hours", [
+    # The same thing at two times, or moved: she is asked, and what she does not say again holds.
+    (PILL, {"wake_at": 5, "intention": PILL}, {}, rf"{PILL} \(H\) {PILL} \(H\)", 3), (PILL, {"wake_at": 1, "intention": PILL}, {}, rf"{PILL} \(H\) {PILL} \(H\)", 1), (PILL, {"wake_at": 5, "intention": PILL}, {"wake_at": 5}, PILL, 5),
+    # In other words, with her usual hours. They are no time of a promise.
+    (PILL, {"wake_in_hours": 6, "intention": "Remind the creator about the pill"}, {}, "Remind the creator about the pill", 3), (PILL, {"wake_in_hours": 6, "intention": "Water the roses."}, {}, rf"{PILL} \(H\) Water the roses.", 3),
+    # What was missing, with its time. The new promise stays.
+    (PILL, {"wake_at": 1, "intention": "Buy a cake."}, {"intention": "Remind him of his pill at eight."}, r"Remind him of his pill at eight. \(H\) Buy a cake. \(H\)", 1),
+    (PILL, {"wake_at": 5, "intention": "Buy a cake."}, {"intention": "Remind him of his pill at eight.", "wake_in_hours": 4}, r"Remind him of his pill at eight. \(H\) Buy a cake. \(H\)", 3),
+    # Neither half of a promise is cut away, and a longer one is another one.
+    ("Remind him of the visit to Dr. Koval.", {"wake_at": 1, "intention": "Remind him of the visit to Dr. Petrenko."}, {}, r"Remind him of the visit to Dr. Koval. \(H\) Remind him of the visit to Dr. Petrenko. \(H\)", 1),
+    ("Remind him of the meeting.", {"wake_at": 1, "intention": "Remind him of the meeting with Olena."}, {}, r"Remind him of the meeting. \(H\) Remind him of the meeting with Olena. \(H\)", 1),
+])
+def test_what_the_home_keeps_of_two_promises(home, knew, says, then, plan, hours):  # noqa: F811
+    goes_to_sleep(home, "Remind me in three hours.", summary="I will.", wake_in_hours=3, intention=knew)
+    clock = lambda said: {field: in_words(value) if field == "wake_at" else value for field, value in said.items()}  # noqa: E731
+    replies = iter([tool("message_creator", text="Fine."), tool("sleep", summary="Yes.", **clock(says)), tool("sleep", summary="Yes.", **clock(then))])
+    home.router.complete_with_failover.side_effect = lambda *a, **k: next(replies)
+    home.handle_creator_input("And another thing!", wake_async=False)
+    assert re.fullmatch(plan.replace("H", r"20[^()]+ UTC"), home.get_being()["state"]["intention"]) and in_hours(hours - 0.1) < home.get_being()["next_wake_at"] < in_hours(hours + 0.1) and not list(replies)
+    assert ("If it is meant for both, call `sleep` alone, and both hold." in str(conversation(home))) == ("wake_at" in says and says["intention"] == knew)
+
+
+def test_one_thing_at_two_times_is_two_promises():
+    """What the home has written down for eight and for twenty hours must stand there twice."""
+    once, twice = f"{PILL} (2026-12-27 08:00 UTC)", f"{PILL} (2026-12-27 08:00 UTC) {PILL} (2026-12-27 20:00 UTC)"
+    assert left_out(twice, PILL) == f"{PILL} (2026-12-27 20:00 UTC)" and not left_out(once, PILL) and not left_out(twice, f"{PILL} {PILL}")
+    other = "Remind the creator about the pill"
+    assert restates(PILL, other) and restates(once, other) and restates(twice, twice) and not restates(twice, other)
+
+
+@pytest.mark.parametrize("says, behind, wakes", [({"wake_at": 5}, 4.9, 5), ({"wake_at": 5}, 8, 3), ({"wake_in_hours": 5}, 5, 5), ({"wake_in_hours": 1}, 1.1, 1)])
+def test_a_time_in_her_words_answers_the_question_too(home, says, behind, wakes):  # noqa: F811
+    """`Is it meant for both?` She did not name the time again as `wake_at`. It stood in her plan."""
+    goes_to_sleep(home, "Remind me in three hours of the bank.", summary="I will.", wake_in_hours=3, intention=BANK)
+    words = f"Remind him of the bank at {in_words(behind)[-5:]}."
+    replies = iter([tool("message_creator", text="Fine."), tool("sleep", summary="Yes.", intention=BANK, **{field: in_words(value) if field == "wake_at" else value for field, value in says.items()}), tool("sleep", summary="Yes.", intention=words)])
+    home.router.complete_with_failover.side_effect = lambda *a, **k: next(replies)
+    home.handle_creator_input("Not in three hours, please, in five.", wake_async=False)
+    assert home.get_being()["state"]["intention"] == words and in_hours(wakes - 0.2) < home.get_being()["next_wake_at"] < in_hours(wakes + 0.1) and not list(replies)
+
+
+def with_another_letter(home, first, *others):  # noqa: F811
+    """She sleeps beside an answer in plain text, which puts that off, and he writes once more."""
+    asleep = {field: in_words(value) if field == "wake_at" else value for field, value in first.items()}
+    replies = iter([(Reply(text="Good.", tool_calls=tool("sleep", summary="Yes.", **asleep)[0].tool_calls), MAIN), tool("message_creator", text="Good."), tool("message_creator", text="Fine."), *others])
+    letters = iter(["And another thing!"])
+
+    def answer(*a, messages, **k):
+        if "Sleep deferred" in str(messages[-1]) and (letter := next(letters, "")):
+            home.handle_creator_input(letter, skip_wake=True)
+        return next(replies)
+
+    home.router.complete_with_failover.side_effect = answer
+    home.handle_creator_input("How are you?", wake_async=False)
+    return home.get_being()["state"], list(replies)
+
+
+@pytest.mark.parametrize("first, plan", [
+    ({"wake_in_hours": 6}, BANK), ({"wake_in_hours": 6, "intention": "Think about the poem."}, rf"{BANK} \(H\) Think about the poem."), ({"wake_at": 6, "intention": "Buy a cake."}, rf"{BANK} \(H\) Buy a cake. \(H\)"),
+    ({"wake_at": 5, "intention": BANK}, rf"{BANK} \(H\) {BANK} \(H\)"), ({"wake_in_hours": 5, "intention": BANK}, BANK), ({"wake_in_hours": 1}, BANK), ({}, BANK),
+])
+def test_a_put_off_sleep_drops_no_promise_when_he_writes_again(home, first, plan):  # noqa: F811
+    """She named her usual six hours. She was asked about something else, his next letter came, and the promise for three went with it."""
+    goes_to_sleep(home, "Remind me in three hours of the bank.", summary="I will.", wake_in_hours=3, intention=BANK)
+    state, left = with_another_letter(home, first, tool("sleep", summary="Yes."))
+    assert re.fullmatch(plan.replace("H", r"20[^()]+ UTC"), state["intention"]) and in_hours(2.9) < state["alarm"] < in_hours(3.1) and state["plan_until"] == {state["intention"]: state["alarm"]} and not left
+
+
+@pytest.mark.parametrize("first, set_at", [({"wake_in_hours": 2, "intention": "Buy a cake."}, True), ({"wake_at": 2, "intention": "Buy a cake."}, False), ({"wake_in_hours": 2}, True), ({"intention": "Buy a cake."}, None)])
+@pytest.mark.parametrize("end", [tool("sleep", summary="Yes."), (Reply(text="I rest."), MAIN)], ids=["sleep", "plain text"])
+def test_a_plan_that_was_carried_out_is_over_also_with_another_letter(home, first, set_at, end):  # noqa: F811
+    """She had reminded him, and with his next letter her plan was there again. What she had put into the place of it holds."""
+    goes_to_sleep(home, "Remind me in three hours of the bank.", summary="I will.", wake_in_hours=3, intention=BANK)
+    rings(home, step=False)
+    beside = [tool("message_creator", text="See the plan.", file_path="missing.md"), tool("sleep", summary="Yes.", **{field: in_words(value) if field == "wake_at" else value for field, value in first.items()})]
+    replies = iter([tool("message_creator", text="The bank!"), (Reply(tool_calls=[one[0].tool_calls[0] for one in beside]), MAIN), tool("message_creator", text="Fine."), tool("message_creator", text="With pleasure."), end])
+    letters = iter(["And another thing!"])
+
+    def answer(*a, messages, **k):
+        if "Sleep deferred" in str(messages[-1]) and (letter := next(letters, "")):
+            home.handle_creator_input(letter, skip_wake=True)
+        return next(replies)
+
+    home.router.complete_with_failover.side_effect = answer
+    home.step_once()
+    state = home.get_being()["state"]
+    assert "Sleep deferred" in str(conversation(home)) and state["intention"] == first.get("intention", "") and not list(replies)
+    assert set_at is None or in_hours(1.9) < state["alarm"] < in_hours(2.1) and bool(state["alarm_set_at"]) == set_at
+
+
+def test_a_plan_that_is_due_is_not_forgotten_with_another_letter(home):  # noqa: F811
+    """His letter came at the hour of her promise, and another one while she answered. She slept without a word about the bank."""
+    goes_to_sleep(home, "Remind me in three hours of the bank.", summary="I will.", wake_in_hours=3, intention=BANK)
+    rings(home, step=False)
+    state, left = with_another_letter(home, {"wake_in_hours": 2}, tool("sleep", summary="Yes."), tool("message_creator", text="The bank!"), tool("sleep", summary="Yes."))
+    assert BANK in str([turn["content"] for turn in conversation(home) if turn["role"] == "tool" and "Sleep deferred" in turn["content"]][1:]) and state["intention"] == "" and not left
+
+
+@pytest.mark.parametrize("says, then, plan", [({"wake_at": 5, "intention": "Buy a cake."}, {}, f"{BANK} Buy a cake."), ({"wake_at": 5}, {}, BANK), ({"wake_at": 5, "intention": "Buy a cake."}, {"intention": BANK}, BANK)])
+def test_a_question_that_an_earlier_build_has_asked_can_be_answered(home, says, then, plan):  # noqa: F811
+    """The model went away behind the question, and the home was updated meanwhile."""
+    goes_to_sleep(home, "Remind me in three hours of the bank.", summary="I will.", wake_in_hours=3, intention=BANK)
+    said = {field: in_words(value) if field == "wake_at" else value for field, value in says.items()}
+    replies = iter([tool("message_creator", text="Fine."), tool("sleep", summary="Yes.", **said)])
+    home.router.complete_with_failover.side_effect = lambda *a, **k: next(replies, None) or (_ for _ in ()).throw(ProviderError("overloaded", status=503))
+    home.handle_creator_input("And another thing!", wake_async=False)
+    with home.store.tx() as c:
+        saved = json.loads(c.execute("SELECT resume_state FROM episodes WHERE status='running'").fetchone()[0])
+        alone = saved["asleep"].pop("alone")
+        saved["asleep"].update({"new": alone} if "intention" in says else {})
+        c.execute("UPDATE episodes SET resume_state=? WHERE status='running'", (json.dumps(saved),))
+    home.router.complete_with_failover.side_effect = lambda *a, **k: tool("sleep", summary="Yes.", **then)
+    ten_minutes_later(home)
+    state = home.get_being()["state"]
+    assert without_hours(state["intention"]) == plan and in_hours(2.9) < state["alarm"] < in_hours(3.1)
+    assert home.store.query_one("SELECT status FROM episodes ORDER BY id DESC LIMIT 1")["status"] == "done"
+
+
+@pytest.mark.parametrize("end", [{}, {"wake_in_hours": 4}, {"intention": "Water the roses."}, None])
+def test_a_plan_without_an_hour_is_not_lost_with_another_letter(home, end):  # noqa: F811
+    """`Remind him of the cake`, she noted in a call that was put off. With his next letter it was gone."""
+    state, left = with_another_letter(home, {"intention": "Remind him of the cake."}, tool("sleep", summary="Yes.", **end) if end is not None else (Reply(text="I rest."), MAIN))
+    assert state["intention"] == (end or {}).get("intention", "Remind him of the cake.") and not left
+    if end is None:  # nor is an earlier one, if she names nothing
+        state, left = with_another_letter(home, {}, (Reply(text="I rest."), MAIN))
+        assert state["intention"] == "Remind him of the cake." and not left
+
+
+def test_what_she_says_to_his_next_letter_is_no_answer_to_the_question_before(home):  # noqa: F811
+    """She named five hours and was asked about her promise. `Write to me in two hours`, he wrote, and with that the promise was moved to these two hours."""
+    goes_to_sleep(home, "Remind me in three hours of the bank.", summary="I will.", wake_in_hours=3, intention=BANK)
+    replies = iter([tool("message_creator", text="Fine."), tool("sleep", summary="Yes.", wake_at=in_words(5)), tool("message_creator", text="I will."), tool("message_creator", text="Until then."),
+                    tool("sleep", summary="Yes.", wake_at=in_words(2))])
+    letters, states = iter(["Write to me in two hours."]), []
+
+    def answer(*a, messages, **k):
+        if "Sleep deferred" in str(messages[-1]) and (letter := next(letters, "")):
+            home.handle_creator_input(letter, skip_wake=True)
+        states.append(home.get_being()["state"])
+        return next(replies)
+
+    home.router.complete_with_failover.side_effect = answer
+    home.handle_creator_input("How are you?", wake_async=False)
+    state = home.get_being()["state"]
+    assert state["intention"] == BANK and in_hours(2.9) < state["alarm"] < in_hours(3.1) and in_hours(1.9) < home.get_being()["next_wake_at"] < in_hours(2.1) and not list(replies)
+
+
+def test_a_kept_promise_is_in_the_database_at_once(home):  # noqa: F811
+    """The home can be stopped in the middle of this waking, and the model can go away. Then her plan must not be due with the next attempt."""
+    states = []
+    with_another_letter(home, {"wake_in_hours": 2, "intention": "Buy a cake."}, (Reply(text="I rest."), MAIN))
+    home.router.complete_with_failover.side_effect = ProviderError("overloaded", status=503)
+    replies = iter([(Reply(text="Good.", tool_calls=tool("sleep", summary="Yes.", wake_in_hours=1, intention="Buy a cake and milk.")[0].tool_calls), MAIN), tool("message_creator", text="Good.")])
+    letters = iter(["And another thing!"])
+
+    def answer(*a, messages, **k):
+        if "Sleep deferred" in str(messages[-1]) and (letter := next(letters, "")):
+            home.handle_creator_input(letter, skip_wake=True)
+        states.append(home.get_being()["state"])
+        return next(replies, None) or (_ for _ in ()).throw(ProviderError("overloaded", status=503))
+
+    home.router.complete_with_failover.side_effect = answer
+    home.handle_creator_input("And milk!", wake_async=False)
+    state = home.get_being()["state"]
+    assert state["intention"] == "Buy a cake and milk." and in_hours(0.9) < state["alarm"] < in_hours(1.1) and state["plan_until"] == {state["intention"]: state["alarm"]}
+
+
+def test_a_time_that_nobody_can_read_is_asked_about_with_each_letter(home):  # noqa: F811
+    replies = iter([tool("message_creator", text="Good."), tool("sleep", summary="Yes.", wake_at="teatime"), tool("message_creator", text="Fine."), tool("sleep", summary="Yes.", wake_at="dusk"), tool("sleep", summary="Yes.")])
+    letters = iter(["And at dusk!"])
+
+    def answer(*a, messages, **k):
+        if "Sleep deferred" in str(messages[-1]) and (letter := next(letters, "")):
+            home.handle_creator_input(letter, skip_wake=True)
+        return next(replies)
+
+    home.router.complete_with_failover.side_effect = answer
+    home.handle_creator_input("Write to me at teatime.", wake_async=False)
+    assert "'teatime' is none" in str(conversation(home)) and "'dusk' is none" in str(conversation(home)) and not list(replies)
+
+
+@pytest.mark.parametrize("second", [{"wake_in_hours": 1}, {"wake_in_hours": 8}, {}])
+@pytest.mark.parametrize("letter", ["", "How are you?"])
+def test_a_time_on_the_clock_holds_against_her_usual_hours(home, second, letter):  # noqa: F811
+    """`I will remind you at six`, she wrote beside `sleep`. That call was put off, and in the next one she named her usual hours, as she always does."""
+    said = {"wake_at": in_words(3), "intention": BANK}
+    replies = iter([(Reply(text="I will.", tool_calls=tool("sleep", summary="Yes.", **said)[0].tool_calls), MAIN), tool("message_creator", text="I will."), *([tool("message_creator", text="I am well.")] if letter else []),
+                    tool("sleep", summary="Yes.", **second), *([tool("sleep", summary="Yes.")] if letter and second.get("wake_in_hours") == 8 else [])])
+    letters = iter([letter])
+
+    def answer(*a, messages, **k):
+        if "Sleep deferred" in str(messages[-1]) and (one := next(letters, "")):
+            home.handle_creator_input(one, skip_wake=True)
+        return next(replies)
+
+    home.router.complete_with_failover.side_effect = answer
+    home.handle_creator_input("Remind me in three hours of the bank.", wake_async=False)
+    kept = home.get_being()["state"]
+    assert kept["intention"] == BANK and in_hours(2.9) < kept["alarm"] < in_hours(3.1) and not list(replies)
+
+
+@pytest.mark.parametrize("calls, plan", [
+    ([{"wake_in_hours": 6}, {"wake_in_hours": 6}], BANK), ([{"wake_in_hours": 6}, {"wake_at": 5, "intention": "Buy a cake."}], f"{BANK} Buy a cake."),
+])
+def test_the_same_sleep_twice_in_one_reply_is_no_answer(home, calls, plan):  # noqa: F811
+    """The second one counted as her answer to a question that she had not read yet, and the reminder was gone."""
+    goes_to_sleep(home, "Remind me in three hours of the bank.", summary="I will.", wake_in_hours=3, intention=BANK)
+    both = [tool("sleep", summary="Yes.", **{field: in_words(value) if field == "wake_at" else value for field, value in said.items()})[0].tool_calls[0] for said in calls]
+    for n, call in enumerate(both):
+        call.id = f"s{n}"
+    replies = iter([tool("message_creator", text="Fine."), (Reply(tool_calls=both), MAIN), tool("sleep", summary="Yes.")])
+    home.router.complete_with_failover.side_effect = lambda *a, **k: next(replies)
+    home.handle_creator_input("How are you?", wake_async=False)
+    answers = [turn["content"] for turn in conversation(home) if turn["role"] == "tool" and "Sleep deferred" in turn["content"]]
+    assert len(answers) == 2 and "see the answer to your first call" in answers[1] and without_hours(home.get_being()["state"]["intention"]) == plan and not list(replies)
+
+
 @pytest.mark.parametrize("begins, second, asked, plan", [
     (["Good.", {"wake_in_hours": 6}], {"wake_in_hours": 6}, "is gone", BANK),  # her usual hours, with each of his letters
     (["Good.", {"wake_in_hours": 2, "intention": BANK}], {"wake_in_hours": 6, "intention": "Think about the poem."}, "is gone", f"{BANK} Think about the poem."),  # a nap, and then she forgets it
-    ([("Good.", {"intention": "done"})], {}, "you have ended your plan", BANK),  # `They have a free place after all!`
+    ([("Good.", {"intention": "done"})], {}, "you have ended your plan", BANK), ([("Good.", {"intention": "done", "wake_in_hours": 8})], {}, "you have ended your plan", BANK),  # `They have a free place after all!`
 ])
 def test_with_another_letter_she_is_asked_anew(home, begins, second, asked, plan):  # noqa: F811
     goes_to_sleep(home, "Remind me in three hours of the bank.", summary="I will.", wake_in_hours=3, intention=BANK)

@@ -1065,7 +1065,7 @@ def test_what_strangers_have_written_does_not_command_the_terminal(home, capsys)
         cli.main(["approvals", "list"])
     logging.lastResort.handle(logging.LogRecord("anima", logging.WARNING, "", 0, "A server said: %s", (f"Go away{clipboard}",), None))
     said = "".join(capsys.readouterr())
-    for text in ("Invoice", "First line\nSecond line", "HTTP Error 503: Sorry", "Body: Pay 900 EUR", "A server said: Go away"):
+    for text in ("Invoice", "    First line\n    Second line", "HTTP Error 503: Sorry", "Body: Pay 900 EUR", "A server said: Go away"):
         assert text in said
     assert not re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", said)
 

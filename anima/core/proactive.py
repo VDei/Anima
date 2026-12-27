@@ -13,6 +13,7 @@ from email.utils import getaddresses, parseaddr
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+from ..config import read_clock
 from ..store import Store, parse_row_id, utc_now
 from ..tools.connectors import (
     COMMAND_ONLY, HOLDS_THE_HOME, ROOM_NEEDS_SERVER_MODE, TEXT_ONLY_COMMAND, calendar_address, holds_the_home, names_a_room, needs_a_shell,
@@ -528,11 +529,7 @@ class ApprovalQueue:
 
 
 def _parse_hhmm(raw: str) -> tuple[int, int]:
-    try:
-        h_s, m_s = str(raw or "08:30").strip().split(":", 1)
-        return max(0, min(23, int(h_s))), max(0, min(59, int(m_s)))
-    except Exception:
-        return 8, 30
+    return read_clock(raw or "08:30") or (8, 30)  # Config.load() says if it is no time
 
 
 class ProactiveLifeEngine:

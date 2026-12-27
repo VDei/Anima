@@ -275,7 +275,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "Interactive headless Chromium browser for JavaScript sites, archives, forms, and visual inspection. "
             "Actions: 'open' (load URL, returns numbered '#N' elements + text), 'snapshot' (re-read current page), "
             "'screenshot' (attach visual screenshot to your next turn), 'click' (click '#N', selector, or text), "
-            "'type' (fill '#N' or selector, optionally submit=true), 'press' (keyboard key), "
+            "'type' (fill '#N' or selector, optionally submit=true; for a list the entry to choose), 'press' (keyboard key), "
             "'scroll' (direction='down'|'up', amount), 'back', 'close'."
         ),
         "parameters": _schema(
@@ -289,10 +289,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "target": {"type": "string", "description": "Element reference like '#3', CSS selector, or visible text (for 'click' / 'type')."},
                 "text": {"type": "string", "description": "Text to type (for 'type')."},
                 "submit": {"type": "boolean", "description": "Press Enter after typing (for 'type', default false)."},
+                "confirm": {"type": "boolean", "description": "Answer OK if the page asks back in a window of its own (default false: Cancel, and you read the question)."},
                 "key": {"type": "string", "description": "Key name like 'Enter', 'Escape', 'PageDown' (for 'press')."},
                 "direction": {"type": "string", "enum": ["down", "up"], "description": "Scroll direction (for 'scroll')."},
                 "amount": {"type": "integer", "description": "Pixels to scroll (for 'scroll', default 650)."},
-                "full_page": {"type": "boolean", "description": "Capture full scrollable page (for 'screenshot', default false)."},
+                "full_page": {"type": "boolean", "description": "Capture the whole page and not only the window, at most its upper 4,000 pixels (for 'screenshot', default false)."},
             },
             required=["action"],
         ),
@@ -538,7 +539,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "description": (
             "Connect to and invoke ANY external or self-built Model Context Protocol (MCP) server (stdio or HTTP — e.g. GitHub, Notion, Linear, Slack, Google Calendar, or custom MCP servers you write in room/, which needs Server Mode). "
             "Use action='propose' to request creator approval for registering a new MCP server; once approved, use 'tools' and 'call'. "
-            "Every call is a session of its own, so a server does not remember an open page or a login from the call before."
+            "Every call is a session of its own, so a server does not remember an open page or a login from the call before. An answer has to come within two minutes."
         ),
         "parameters": _schema(
             {
@@ -657,7 +658,8 @@ def available_tools(config: Any) -> list[dict[str, Any]]:
         if t["name"] == "message_peer" and not fed_on:
             continue
         if t["name"] == "sleep":  # what she reads there is the setting of this home
-            t = json.loads(json.dumps(t).replace("default 4)", f"default {sleep_decision({}, getattr(config, 'default_sleep_hours', 4.0))['wake_in_hours']:g})"))
+            t = json.loads(json.dumps(t).replace("default 4)", f"default {sleep_decision({}, getattr(config, 'default_sleep_hours', 4.0))['wake_in_hours']:g})")
+                           .replace("2026-12-31", f"{datetime.now(timezone.utc) + timedelta(days=30):%Y-%m-%d}"))  # small models copy the year of an example
         out.append(t)
     return out
 
@@ -743,7 +745,7 @@ def sleep_problem(decision: dict[str, Any], args: dict[str, Any], zone: tzinfo |
     if decision["too_far"]:
         return "A year is the most. If somebody counts on that day, tell them, or write it down in a note."
     if decision["unclear"] and decision["wake_at"]:
-        return f"`wake_at` is a time on the clock that lies ahead, for example `18:00` or `2026-12-31 08:30`, and {decision['wake_at'][:60]!r} is none."
+        return f"`wake_at` is a time on the clock that lies ahead, for example `18:00` or `{here + timedelta(days=2):%Y-%m-%d} 08:30`, and {decision['wake_at'][:60]!r} is none."
     if decision["unclear"]:
         return f"`wake_in_hours` is a number of hours, for example 1.5 or 48, and {str(args['wake_in_hours'])[:60]!r} is none. `wake_at` takes a time on the clock."
     hour = (datetime.now(timezone.utc) + timedelta(hours=decision["wake_in_hours"] + decision["later"])).astimezone(zone)

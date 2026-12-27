@@ -50,10 +50,15 @@ HOME_COMMANDS = frozenset({
 _CREATOR_COMMANDS = HOME_COMMANDS | {"/model", "/dream", "/briefing", "/monitors", "/tasks", "/skills"}
 
 
+def command_in(text: str) -> str:
+    """The command with which a text begins, or nothing. In a group Telegram writes the name of the bot behind it: `/pause@mica_bot`."""
+    word = re.sub(r"@\w+bot\Z", "", (text.split(None, 1) or [""])[0].lower())
+    return word if word in _CREATOR_COMMANDS else ""
+
+
 def is_creator_command(text: str) -> bool:
     """Identify a command before any attachment annotation is appended."""
-    parts = text.split(None, 1)
-    return bool(parts) and parts[0].lower() in _CREATOR_COMMANDS
+    return bool(command_in(text))
 
 
 def _listed(title: str, lines: list[str], most: int, command: str) -> str:
@@ -423,7 +428,7 @@ class World:
         # Slash commands work identically in Web UI, CLI, and Telegram
         if is_creator_command(cleaned):
             parts = cleaned.split(None, 1)
-            cmd = parts[0].lower()
+            cmd = command_in(cleaned)
             arg = parts[1].strip() if len(parts) > 1 else ""
 
             def check_source() -> None:
@@ -509,7 +514,7 @@ class World:
                     "dream": res,
                     "reply": (f"Nothing was consolidated: {being['name']} is awake or dreaming already." if res.get("skipped") == "busy"
                               else "Nothing was consolidated: the model's answer was not a readable dream." if res.get("skipped")
-                              else f"Consolidated {res['consolidated']} episodes into {len(res['insights'])} insights."),
+                              else f"Consolidated {res['consolidated']} episodes of {being['name']} into {len(res['insights'])} insights."),
                 }
 
             if cmd == "/status":
@@ -1232,6 +1237,8 @@ class World:
             "episodes": episodes,
             "room_files": sorted(sorted(files, key=lambda file: file["modified"])[-500:], key=lambda file: file["path"]),
             "older_files": max(0, len(files) - 500),
+            "older": {name: max(0, self.store.query_one(f"SELECT COUNT(*) AS n FROM {name} WHERE being_id = ?{only}", (bid,))["n"] - len(shown)) for name, shown, only in (
+                ("memories", memories, " AND archived = 0"), ("mental_models", mental_models, ""), ("episodes", episodes, ""))},
             "relationships": rels,
             "animals": self.animals.list_animals(),
             "feeds": self.feeds.list_feeds(bid),

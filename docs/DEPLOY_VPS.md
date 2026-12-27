@@ -76,7 +76,7 @@ Install the one matching your host:
 - **Speaking rate & voice commands:** use `/voice rate <0.25..2.0>` (or Web UI **Settings → Speaking Rate**) and `/voice <VoiceName>` (e.g. `Leda`, `Aoede`, `Kore`). Installing `ffmpeg` also enables seamless single-file remuxing for extra-long `OGG_OPUS` voice notes (otherwise Anima delivers every part sequentially without truncation).
 
 ### Optional Browser for Pages with JavaScript
-`pip install playwright && playwright install chromium` (on a server `playwright install --with-deps chromium`, which asks for `sudo`). Install it where the browser is to run, start `anima browser-bridge` there, and enter its address and token as in section 3. Then she has the tool `browser`.
+`pip install playwright && playwright install chromium` (on a server `playwright install --with-deps chromium`, which asks for `sudo`). Install it in the `.venv` of the home and start the home again. Then she has the tool `browser`. If the browser is to run on another computer, install it there instead, start `anima browser-bridge` there, and enter its address and token as in section 3.
 
 ### Optional Dev / PDF / Self-Test / LoRA / GUI Dependencies
 - **`pypdf`** (recommended for full PDF text extraction, filled-in forms, remarks, the addresses of links and visual page detection alongside `poppler-utils`; `pip install "pypdf[crypto]"` also reads encrypted PDFs that open without a password):
@@ -230,7 +230,7 @@ Run Anima 24/7 on a cloud VPS while automatically using your Mac's local uncenso
    sudo ufw allow in on tailscale0
    sudo tailscale up --hostname=anima-vps
    ```
-   Open the printed Tailscale login link in your browser to authorize the VPS.
+   Open the printed Tailscale login link in your browser to authorize the VPS. The key of a machine runs out after 180 days, and then the home reaches neither the models on your Mac nor other homes. So choose **Disable key expiry** in the menu of both machines in the Tailscale admin console.
 3. **Point Anima's `splash` and/or `unsloth` providers to your Mac's Tailscale IP** in the `config.json` of the home, in place of the entry `"providers"` that stands there already (or via Web UI **Settings → Splash Base URL / Unsloth Base URL**):
    ```json
    "providers": {

@@ -37,7 +37,7 @@ from typing import Any
 from ..config import PROVIDER_PRESETS
 from ..core.being import BeingRoom, one_apostrophe, one_key
 from ..core.charter import written_earlier
-from ..core.world import HOME_COMMANDS, ApprovalBusy, World, is_creator_command
+from ..core.world import HOME_COMMANDS, ApprovalBusy, World, command_in, is_creator_command
 from ..tools.connectors import wrap_untrusted_external
 from ..tools.documents import (
     MAX_DOC_BYTES,
@@ -521,14 +521,15 @@ class TelegramBridge:
             return False
         old_label = json.dumps(old, ensure_ascii=False) if old else "none"
         new_label = json.dumps(new, ensure_ascii=False) if new else "none"
-        sender, quoted = self._reply_target(chat_id, message_id)
+        sender, quoted = self._reply_target(chat_id, message_id, include_creator=True)
         if not sender:
             return False
+        his = self.world.store.telegram_letter("inbound", self._sent_key(chat_id, message_id))  # the number of Telegram would lead her to another letter
         context = json.dumps(quoted, ensure_ascii=False) if quoted else None
         previous = self.world.store.kv_get("telegram_sent_context", {}).get(f"{chat_id}:{message_id}")
         legacy_quote = json.dumps(previous, ensure_ascii=False) if isinstance(previous, str) and previous else None
         res = self.world.handle_creator_input(
-            f"[Creator changed their Telegram reaction on message #{message_id}: {old_label} → {new_label}]",
+            f"[Creator changed their Telegram reaction on {'their own message' if his else f'message #{message_id}'}: {old_label} → {new_label}]",
             reply_context=context,
             legacy_reply_context=legacy_quote,
             being_id=sender,
@@ -913,8 +914,8 @@ class TelegramBridge:
                     if self.world.store.kv_get(pair_key, destination) != destination:
                         c.execute("DELETE FROM kv WHERE key IN (?, ?, ?, ?, ?)", (part_key, text_key, att_key, fail_key, files_key))
                     self.world.store.kv_set(pair_key, destination)
-                has_tts = has_tts and not re.fullmatch(r"\[Sent file: [^\n]*\]", row["content"])  # nothing to be spoken
-                if mode == "auto" and want_voice and has_tts and not self._noted(mute_key):
+                speaks = has_tts and not re.fullmatch(r"\[Sent file: [^\n]*\]", row["content"])  # else there is nothing to be spoken
+                if mode == "auto" and want_voice and speaks and not self._noted(mute_key):
                     if leaves_something_out(row["content"]):
                         self._send_text_once(chat_id, prefix + row["content"], text_key)
                     # Resume partial multi-part voice delivery without sending duplicate text after part 1 succeeded.
@@ -933,8 +934,12 @@ class TelegramBridge:
                         log.warning("Voice delivery failed for #%s (falling back to text): %s", mid, vexc)
                         if isinstance(vexc, TTSError):  # while Telegram takes no letters, each round would buy the first parts of it again
                             self._note(mute_key, True)
-                        self._send_text_once(chat_id, prefix + row["content"], text_key)
-                elif mode == "always" and has_tts:
+                        try:
+                            self._send_text_once(chat_id, prefix + row["content"], text_key)
+                        finally:
+                            if self._noted(text_key, 0):  # what he has begun to read comes in writing to its end
+                                self._note(mute_key, True)
+                elif mode == "always" and speaks:
                     self._send_text_once(chat_id, prefix + row["content"], text_key)
                     try:
                         synthesized = self.world.tts.synthesize(
@@ -1283,16 +1288,25 @@ class TelegramBridge:
 
     @staticmethod
     def _text_of(msg: dict[str, Any]) -> str:
-        """The text or the caption. An address that Telegram hides behind some words is written out, as she sees only the words."""
+        """The text or the caption. An address that Telegram hides behind some words is written out, as she sees only the words. What he has crossed out
+        stands between `~~`, and behind `>` what he quotes."""
         if rich := msg.get("rich_message"):
             return "\n".join(_rich_lines(rich.get("blocks"))).strip()
         if tasks := msg.get("checklist"):
             return "\n".join([str(tasks.get("title") or ""), *(f"[{'x' if 'completion_date' in one else ' '}] {one.get('text')}" for one in tasks.get("tasks") or ())]).strip()
         data = str(msg.get("text") or msg.get("caption") or "").encode("utf-16-le", "surrogatepass")  # so Telegram counts
-        for one in reversed(msg.get("entities") or msg.get("caption_entities") or []):
+        added: list[tuple[int, str]] = []
+        for one in msg.get("entities") or msg.get("caption_entities") or []:
             start, end = 2 * one["offset"], 2 * (one["offset"] + one["length"])
-            if one.get("type") == "text_link" and data[start:end].decode("utf-16-le", "replace").rstrip("/") != one["url"].rstrip("/"):
-                data = data[:end] + f" ({one['url']})".encode("utf-16-le", "replace") + data[end:]
+            words = data[start:end].decode("utf-16-le", "replace")
+            if one.get("type") == "text_link" and words.rstrip("/") != one["url"].rstrip("/"):
+                added.append((end, f" ({one['url']})"))
+            elif one.get("type") == "strikethrough" and words.strip():
+                added += [(start + 2 * (len(words) - len(words.lstrip())), "~~"), (end - 2 * (len(words) - len(words.rstrip())), "~~")]
+            elif one.get("type") in ("blockquote", "expandable_blockquote"):
+                added += [(start + at, "> ") for at in range(0, end - start, 2) if not at or data[start + at - 2:start + at] == b"\n\0"]
+        for at, sign in sorted(added, key=lambda one: one[0], reverse=True):
+            data = data[:at] + sign.encode("utf-16-le", "replace") + data[at:]
         return data.decode("utf-16-le", "replace").strip()
 
     @staticmethod
@@ -1510,7 +1524,7 @@ class TelegramBridge:
             store = self.world.store
             pinned = store.kv_get("telegram_recipients", {}).get(route_id)
             album = msg.get("media_group_id")
-            home_command = bool(text) and not author and text.split(maxsplit=1)[0].lower() in HOME_COMMANDS
+            home_command = not author and command_in(text) in HOME_COMMANDS
             if album and not home_command:
                 pinned = self._album_recipient(chat_id, album, batch or ([original] if original else updates))
                 if not pinned:
@@ -1843,7 +1857,7 @@ class TelegramBridge:
                     raise _CommandReplay("This command may have run before the upgrade. Please send it again if needed.")
                 # For example the second half of a double tap. It must not answer what has come in between.
                 chat, number = store.kv_get("telegram_last_cu_message") or ("", 0)
-                if (text.split(None, 1)[0].lower() in ("/allow_computer", "/approve_computer", "/deny_computer")
+                if (command_in(text) in ("/allow_computer", "/approve_computer", "/deny_computer")
                         and chat == f"{bot}:{chat_id}" and (msg.get("message_id") or 0) < number):
                     raise _CommandReplay("You sent this before you could read the last question about Computer Use, so it changes nothing.")
                 self._advance_offset(uid + 1)

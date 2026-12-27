@@ -456,6 +456,8 @@ def test_a_task_knows_the_day_and_runs_only_once_at_a_time(home):
         assert begun.wait(5)
         again = [home.subagents.start(being_id="primary", goal="Trains to Lviv tomorrow", run_async=True) for _ in range(3)]
         assert {one["id"] for one in again} == {first["id"]} and "not started once more" in again[0]["note"]
+        assert "wakes you" in home.subagents.start(being_id="primary", goal="Trains to Lviv tomorrow", run_async=True, notify_when_done=True)["note"]
+        assert home.store.query_one("SELECT notify_when_done FROM background_tasks")["notify_when_done"] == 1
         assert home.subagents.cancel(first["id"], being_id="primary")["ok"]
     finally:
         go.set()

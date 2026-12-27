@@ -13,6 +13,7 @@ import os
 import random
 import re
 import socket
+import ssl
 import threading
 import time
 import unicodedata
@@ -347,6 +348,14 @@ def test_a_letter_to_her_alone_is_for_her_also_if_the_home_does_not_know_its_add
     assert ("can be meant for one of them" in received(home)[0]) == said
 
 
+def test_a_letter_in_html_shows_what_is_quoted_and_crossed_out(home, folder):
+    page = "<p>Order only: <s>bread</s>, milk.</p><blockquote>Pay it at once.</blockquote><p>I think he is wrong.</p>"
+    (folder / "1.eml").write_bytes(letter(body=page, Content_Type="text/html; charset=utf-8"))
+    poll(home)
+    text, = received(home)
+    assert "Order only: ~~bread~~, milk." in text and re.search(r"\n> Pay it at once.\n+I think he is wrong.", text)
+
+
 def test_one_letter_that_the_home_cannot_handle_does_not_keep_back_the_others(home, folder, monkeypatch):
     """Whatever is wrong in it: at each look the same letter failed, and all behind it waited for ever."""
     whole = home.email_channel._who_else_has_it
@@ -362,6 +371,7 @@ def test_one_letter_that_the_home_cannot_handle_does_not_keep_back_the_others(ho
 
 @pytest.mark.parametrize("fetched", [
     [], ["from imap.example.net by mac with IMAP4-SSL getmail6 msgid:1 for <mica@example.org>; {now}"],
+    ['by nas (fdm 2.2, account "mail"); {now}'],
     ["by mac.local (Postfix, from userid 501) id 4; {now}", "from imap.example.net [192.0.2.1] by mac with IMAP (fetchmail-6.4.39) for <mica@localhost> (single-drop); {now}"],
 ])
 def test_an_old_letter_that_a_program_has_only_now_fetched_is_old(home, folder, fetched):
@@ -411,7 +421,7 @@ def test_a_letter_of_his_own_that_comes_back_is_not_taken_for_hers(home, folder,
     (folder / "2.eml").write_bytes(report("failed", "Not found", to="ann@xn--mller-kva.example"))
     poll(home)
     assert sum("came back" in one["title"] for one in alerts(home)) == 1
-    for n, (subject, told) in enumerate([("Re: Rent contract", 1), ("[EXTERNAL] AW: Rent contract", 1), ("Re[2]: Rent contract", 1), ("Rent contract 4711, second reminder", 1), ("[EXTERNAL] Rent  contract", 2)]):
+    for n, (subject, told) in enumerate([("Re: Rent contract", 1), ("[EXTERNAL] AW: Rent contract", 1), ("Re[2]: Rent contract", 1), ("Re: [EXTERNAL] Rent contract", 1), ("R: Rent contract", 1), ("Rent contract 4711, second reminder", 1), ("[EXTERNAL] Rent  contract", 2)]):
         marked = report("failed", "Not found", to="ann@firm.example").replace(b"Subject: Offer\r\n\r\nHi", f"Subject: {subject}\r\n\r\nHi {n}".encode())
         (folder / f"{n + 3}.eml").write_bytes(marked.replace(b"Message-ID: <", f"Message-ID: <{n}".encode()))
         poll(home)
@@ -1608,6 +1618,9 @@ def test_the_page_says_what_is_wrong_with_the_mailbox_until_a_good_look(home, im
     with patch.object(mail.imaplib, "IMAP4_SSL", side_effect=socket.gaierror(8, "name not known")), pytest.raises(OSError):
         poll(home)
     assert problem() == "server"
+    with patch.object(mail.imaplib, "IMAP4_SSL", side_effect=ssl.SSLCertVerificationError("certificate has expired")), pytest.raises(OSError):
+        poll(home)
+    assert problem() == "certificate"  # and not his network
     with patch.object(home, "handle_creator_input", side_effect=ValueError("broken")), pytest.raises(ValueError):
         poll(home)
     assert problem() == "other"

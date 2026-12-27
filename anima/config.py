@@ -123,6 +123,15 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
+def read_clock(text: str) -> tuple[int, int] | None:
+    """The hour and the minute of a setting that somebody has written by hand: `07:30`, `7.30`, `7:30 pm` or `7`. None if it is no time."""
+    said = re.fullmatch(r"(\d{1,2})(?:[:.h](\d\d))?(?::\d\d)?\s*(?:([ap])\.?m\.?)?", str(text).strip().lower())
+    hour, minute = (int(said[1]), int(said[2] or 0)) if said else (24, 0)
+    if said and said[3]:
+        hour = hour % 12 + 12 * (said[3] == "p") if 0 < hour < 13 else 24
+    return (hour, minute) if hour < 24 and minute < 60 else None
+
+
 def _read_dotenv(path: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     try:
@@ -745,6 +754,10 @@ class Config:
                     if key == "server_mode" and raw.get(key) is None:
                         continue
                     usual = getattr(cfg, key)
+                    if isinstance(usual, str) and raw.get(key) is not None and not isinstance(raw[key], str):
+                        if isinstance(raw[key], bool) or not isinstance(raw[key], (int, float)):
+                            raise ValueError(f'{key} must be a text in quotes, or "" for none')
+                        raw[key] = str(raw[key])  # a number without quotes
                     if key in raw and isinstance(usual, bool) and not isinstance(raw[key], bool):
                         raise ValueError(f"{key} must be a JSON boolean (true or false)")
                     if isinstance(usual, list) and raw.get(key) not in (None, "") and not isinstance(raw[key], list):
@@ -770,6 +783,8 @@ class Config:
                     cfg.providers = entries
                 if isinstance(raw.get("api_keys"), dict):
                     cfg.api_keys = raw["api_keys"]
+        if cfg.morning_briefing_time and not read_clock(cfg.morning_briefing_time):
+            log.warning("`morning_briefing_time` in config.json is %r, which is no time such as \"07:30\". The briefing comes at 08:30.", cfg.morning_briefing_time)
         cfg._synced = cfg._settings()
         cfg._assigned.clear()
         return cfg

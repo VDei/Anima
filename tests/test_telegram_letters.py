@@ -482,6 +482,67 @@ def test_a_voice_that_fails_leaves_the_text_once(home, telegram, monkeypatch, mo
     assert "".join(telegram.sent) == text
 
 
+@pytest.mark.parametrize("name", ["", "@Mica_Bot", "@mica_bot"])
+def test_a_command_works_as_telegram_writes_it_in_a_group(home, telegram, name):
+    """`/pause@mica_bot` went to her as a letter, and the home did not pause."""
+    connect(home)
+    home.set_paused(False)
+    arrive(telegram, {"text": f"/pause{name}"})
+    assert home.is_paused() and "Home paused" in "".join(telegram.sent) and not letters(home)
+    arrive(telegram, {"text": f"/voice{name} status"})
+    assert "peech" in telegram.sent[-1] or "oice" in telegram.sent[-1] and not letters(home)
+    home.set_paused(False)
+    create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")
+    arrive(telegram, {"text": f"/pause{name}", "reply_to_message": {"message_id": 999, "text": "A letter of long ago"}}, first=200)  # whoever has written it
+    assert home.is_paused() and not letters(home)
+
+
+def test_what_he_has_crossed_out_or_quoted_reads_like_that(home, telegram):
+    """`To order: bread, ~~four chairs~~`. She read both, and ordered the chairs. And the words of his landlord stood there as his own."""
+    connect(home)
+    text = "\U0001f35e To order: bread, four chairs. I raise your rent.\nYou agree?\nWhat do you think?"
+    entity = lambda kind, words: {"type": kind, "offset": len(text[:text.index(words)].encode("utf-16-le")) // 2, "length": len(words)}  # noqa: E731
+    arrive(telegram, {"text": text, "entities": [entity("strikethrough", "four chairs"), entity("blockquote", "I raise your rent.\nYou agree?")]})
+    assert letters(home)[0][1] == "\U0001f35e To order: bread, ~~four chairs~~. > I raise your rent.\n> You agree?\nWhat do you think?"
+
+
+@pytest.mark.parametrize("text, failing, arrives", [
+    ("Two days in Kyiv, then Lviv.", {"sendVoice", "sendDocument"}, "Two days in Kyiv, then Lviv.(plan.md)"), ("a" * 4000 + "b" * 2000, {"sendVoice", "b"}, "a" * 4000 + "b" * 2000 + "(plan.md)"),
+    ("Two days in Kyiv, then Lviv.", {"sendVoice", "T"}, "(spoken)(plan.md)"),
+], ids=["the file fails", "the second part fails", "nothing has gone out"])
+def test_what_he_has_begun_to_read_is_not_read_out_to_him_afterwards(home, telegram, monkeypatch, text, failing, arrives):
+    """The voice note was not taken, then the text went through and the file did not. A second later he got the same words once more, spoken."""
+    connect(home)
+    (home.config.rooms_dir / "primary").mkdir(parents=True, exist_ok=True)
+    (home.config.rooms_dir / "primary" / "plan.md").write_text("1. Kyiv")
+    monkeypatch.setattr(Config, "get_google_tts_keys", lambda self: ["key"])
+    monkeypatch.setattr(home.tts, "synthesize", lambda *args, **more: {"audio_parts": [b"ogg"]})
+    write(home, text, voice=True, file_path="plan.md")
+    call, upload, failing = telegram._call, telegram._send_multipart_media, set(failing)
+
+    def fails(name):
+        if name in failing:
+            failing.discard(name)
+            raise refusal(502, "Bad Gateway")
+
+    telegram._call = lambda method, payload=None, timeout=0: (method == "sendMessage" and fails(payload["text"][0]), call(method, payload, timeout))[1]
+    telegram._send_multipart_media = lambda method, *args, **more: (fails(method), upload(method, *args, **more))[1]
+    telegram.send_voice = lambda *args, **more: (fails("sendVoice"), telegram.sent.append("(spoken)"))
+    for _ in range(3):
+        telegram.deliver_pending()
+    assert not failing and "".join(telegram.sent) == arrives
+
+
+def test_a_heart_on_a_message_of_his_own_leads_her_to_it(home, telegram):
+    """She read only `on message #7`, and under this number the home has another letter."""
+    connect(home)
+    arrive(telegram, {"text": "Shall we go to Lviv?"}, first=10)
+    telegram.updates = [{"update_id": 400, "message_reaction": {"chat": {"id": 7, "type": "private"}, "user": {"id": 7}, "message_id": 10, "old_reaction": [], "new_reaction": [{"type": "emoji", "emoji": "\u2764"}]}}]
+    telegram.poll_once()
+    note = letters(home)[-1][1]
+    assert "reaction on their own message: none" in note and "Shall we go to Lviv?" in note
+
+
 def test_speech_that_has_failed_is_not_bought_again_while_telegram_is_away(home, telegram, monkeypatch):
     """Google refused one long sentence. Its first part was paid for every four seconds, as long as Telegram took no letters."""
     connect(home)
@@ -509,7 +570,8 @@ def test_a_file_without_words_is_not_announced_by_voice(home, telegram, monkeypa
     context = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config, creator_sent_voice=True)
     answer = execute_tool(context, "message_creator", {"file_path": "report.txt", **({"text": said} if said else {})})
     assert "Delivered" in answer and (" as a voice note" in answer) == bool(said)
-    assert telegram.deliver_pending() == 1 and speak.call_count == bool(said) and telegram.send_document.call_count == 1
+    write(home, "Good night", voice=True)  # in the same delivery
+    assert telegram.deliver_pending() == 2 and speak.call_count == bool(said) + 1 and telegram.send_document.call_count == 1
 
 
 @pytest.mark.parametrize("keys, mode", [(["key"], "auto"), (["key"], "always"), (["key"], "off"), (["key"], "Off"), ([], "auto"), (["key"], "no bot")])
@@ -827,7 +889,7 @@ def test_letters_and_commands_go_through_while_she_dreams(home, telegram, monkey
         for thread in threading.enumerate():
             if thread.name == "anima-dream":
                 thread.join(30)
-    assert telegram.sent[2:] == ["Consolidated 1 episodes into 1 insights."] and dreams == [True]
+    assert telegram.sent[2:] == ["Consolidated 1 episodes of Mica into 1 insights."] and dreams == [True]
     assert [call.args[0] for call in again._call.call_args_list] == ["getUpdates"]  # and nothing was carried out twice
 
 

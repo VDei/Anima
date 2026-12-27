@@ -1372,6 +1372,54 @@ def test_an_event_stream_is_read_up_to_the_answer(world: World, stays_open: bool
         httpd.server_close()
 
 
+@pytest.mark.parametrize("method, answer", [("ping", {"result": {}}), ("elicitation/create", {"error": {"code": -32601, "message": "Not supported"}})])
+def test_a_server_that_asks_back_over_http_is_answered(world: World, method: str, answer: dict[str, Any]) -> None:
+    """It waited for that, and the call ended after its whole time without a result."""
+    answered, heard = threading.Event(), []
+
+    class Asks(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            asked = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if "method" not in asked:
+                heard.append((self.headers.get("Mcp-Session-Id"), asked))
+                answered.set()
+                self.send_response(202)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Mcp-Session-Id", "s1")
+            self.end_headers()
+            if asked["method"] == "tools/call":
+                self.wfile.write(f"data: {json.dumps({'jsonrpc': '2.0', 'id': 'srv-1', 'method': method, 'params': {}})}\n\n".encode())
+                self.wfile.flush()
+                answered.wait(10)
+            self.wfile.write(f"data: {json.dumps({'jsonrpc': '2.0', 'id': asked.get('id'), 'result': {'content': [{'type': 'text', 'text': 'booked'}]}})}\n\n".encode())
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Asks)
+    threading.Thread(target=httpd.serve_forever, args=(0.01,), daemon=True).start()
+    try:
+        world.mcp.add_server(name="asks", transport="http", url=f"http://127.0.0.1:{httpd.server_address[1]}/", allow_private=True)
+        started = time.monotonic()
+        assert "booked" in world.mcp.call_tool("asks", "x", {}, timeout=15) and time.monotonic() - started < 5
+        assert heard == [("s1", {"jsonrpc": "2.0", "id": "srv-1", **answer})]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_a_tool_that_works_for_a_minute_is_waited_for(world: World) -> None:
+    """A picture or a booking took 40 seconds. It was done and paid for each time, and she got only a word about the time."""
+    about = next(tool["description"] for tool in available_tools(world.config) if tool["name"] == "mcp")
+    world.mcp.add_server(name="slow", transport="stdio", command="python3")
+    with patch.object(world.mcp, "_run_requests", return_value=([{"content": []}], [])) as run:
+        world.mcp.call_tool("slow", "x", {})
+    assert run.call_args.kwargs["timeout"] == 120 and "within two minutes" in about
+
+
 def test_one_time_limit_covers_all_requests_of_a_session(world: World) -> None:
     class Slow(BaseHTTPRequestHandler):
         def log_message(self, *args: Any) -> None:
@@ -1575,6 +1623,18 @@ def test_the_page_names_the_newest_files_of_a_room(world: World, ask: Any) -> No
         os.utime(folder / f"{number:03}.js", (1_700_000_000 + number,) * 2)
     shown = ask("/api/beings/primary")[1]
     assert [file["path"] for file in shown["room_files"]] == [f"clone/{number:03}.js" for number in range(20, 520)] and shown["older_files"] == 20
+
+
+def test_the_page_says_how_many_older_entries_there_are(world: World, ask: Any) -> None:
+    """Of 3,204 immutable memories the page showed 40, as if the others had been lost."""
+    for number in range(45):
+        world.memory.add_memory("primary", f"Memory {number}")
+    with world.store.tx() as c:
+        c.execute("UPDATE memories SET archived = 1 WHERE content = 'Memory 1'")
+        c.executemany("INSERT INTO mental_models(being_id, subject, summary, created_at, updated_at) VALUES ('primary', ?, 'x', 'x', 'x')", [(f"Model {n}",) for n in range(23)])
+        c.executemany("INSERT INTO episodes(being_id, trigger, status, model, system_prompt, started_at) VALUES ('primary', 'timer', 'done', 'm', 'p', ?)", [("x",)] * 20)
+    shown = ask("/api/beings/primary")[1]
+    assert shown["older"] == {"memories": 4, "mental_models": 3, "episodes": 0} and len(shown["memories"]) == 40
 
 
 def test_the_page_can_reach_every_letter(world: World, ask: Any) -> None:

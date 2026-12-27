@@ -26,6 +26,7 @@
       email_problem_folder: "The mail folder cannot be opened: check its path",
       email_problem_mbox: "The mail folder holds a file with many letters in one (mbox). It needs one file for each letter (Maildir)",
       email_problem_server: "The mail server cannot be reached: check the IMAP host and the network",
+      email_problem_certificate: "No secure connection to the mail server is possible. Its certificate may have run out or belong to another name, the port may be wrong, or the clock of this computer",
       email_problem_login: "The mail server refuses the address or the password. Gmail needs an app password",
       email_problem_inbox: "The mail server does not show the inbox",
       email_problem_letters: "A letter in the mailbox cannot be read",
@@ -230,6 +231,7 @@
       no_episodes: "No wake episodes yet.",
       no_room_files: "Her personal room has no files yet.",
       older_files: "Older files that are not listed here",
+      older_entries: "Older ones that are not listed here",
       no_local_models: "No running local server detected right now (start Splash, Unsloth Studio, Ollama, or LM Studio and click Refresh).",
       creator: "You",
       system: "Home",
@@ -388,6 +390,7 @@
       email_problem_folder: "Не вдається відкрити папку з поштою: перевір шлях",
       email_problem_mbox: "У папці з поштою лежить файл, де всі листи разом (mbox). Потрібна папка, де кожен лист окремим файлом (Maildir)",
       email_problem_server: "Поштовий сервер недоступний: перевір сервер IMAP і мережу",
+      email_problem_certificate: "Захищене з'єднання з поштовим сервером не вдається. Можливо, його сертифікат прострочений чи виданий на інше ім'я, порт неправильний або годинник цього комп'ютера відстає",
       email_problem_login: "Поштовий сервер не приймає адресу або пароль. Для Gmail потрібен пароль додатка",
       email_problem_inbox: "Поштовий сервер не показує вхідні листи",
       email_problem_letters: "Один із листів у скриньці не вдається прочитати",
@@ -592,6 +595,7 @@
       no_episodes: "Пробуджень ще не було.",
       no_room_files: "У її кімнаті ще немає файлів.",
       older_files: "Старіших файлів, яких тут не показано",
+      older_entries: "Давніших записів, яких тут не показано",
       no_local_models: "Локальний сервер моделей не знайдено (запусти Splash, Unsloth Studio, Ollama або LM Studio і натисни Оновити).",
       creator: "Ти",
       system: "Дім",
@@ -1151,6 +1155,13 @@
     banner.hidden = false;
   }
 
+  // If one goes while his mouse is on its button, the next line comes up under it. A click at once was meant for the one that has gone.
+  function hideBanner(banner) {
+    const aimed = banner.querySelector("button:hover");
+    if (!banner.hidden && aimed) jumped = { aim: banner.id, spot: aimed.getBoundingClientRect(), at: Date.now() };
+    banner.hidden = true;
+  }
+
   function renderComputerUseBanner() {
     clearTimeout(accessEnds);
     const cu = homeState?.computer_use || overview?.computer_use || {};
@@ -1165,7 +1176,7 @@
       accessEnds = setTimeout(() => loadState().catch(() => {}), Math.min(2 ** 31 - 1, Math.max(0, left) + 1500));  // nothing else tells when it is over
     }
     const asked = cu.mode !== "off" && cu.pending;
-    if (!asked) return void ($("cu-banner").hidden = true);
+    if (!asked) return hideBanner($("cu-banner"));
     const mins = asked.minutes || 30;
     $("cu-banner-text").textContent = `🖥️ ${residentName(asked.being_id)}: ${t("cu_requested")} (${mins} ${t("minutes")}): "${asked.reason}"`;
     // As with approvals: another request must not take over a button that has the focus or is being pressed.
@@ -1605,6 +1616,7 @@
           ),
         );
       }
+      sayOlder(panel, "mental_models");
     }
 
     panel.appendChild(el("h3", { text: t("memories_heading") }));
@@ -1629,7 +1641,12 @@
           ),
         );
       }
+      sayOlder(panel, "memories");
     }
+  }
+
+  function sayOlder(panel, name) {
+    if (overview?.older?.[name]) panel.appendChild(el("p", { class: "muted", text: `${t("older_entries")}: ${overview.older[name]}` }));
   }
 
   const wakingSteps = new Map();  // of the wakings that he has opened
@@ -1671,6 +1688,7 @@
       }
       panel.appendChild(card);
     }
+    sayOlder(panel, "episodes");
   }
 
   const openFiles = new Map();  // what somebody is reading in a room
@@ -1792,7 +1810,7 @@
     };
   }
 
-  // The entry whose button was under his mouse, if a list could not keep it there.
+  // The entry whose button was under his mouse, if a list could not keep it there or if it is a line at the top that has gone.
   let jumped = null;
 
   function redraw(box, data, draw) {
@@ -1861,8 +1879,8 @@
     redraw($("panel-mind"), [overview?.being?.identity, overview?.being?.state?.focus_threads, overview?.relationships, overview?.feeds], renderMind);
     redraw($("panel-activity"), [act, act?.being_id === requestedBeingId], renderActivity);
     redraw($("panel-notes"), overview?.notes, renderNotes);
-    redraw($("panel-positions"), [overview?.positions, overview?.mental_models, overview?.memories], renderPositions);
-    redraw($("panel-journal"), overview?.episodes, renderJournal);
+    redraw($("panel-positions"), [overview?.positions, overview?.mental_models, overview?.memories, overview?.older], renderPositions);
+    redraw($("panel-journal"), [overview?.episodes, overview?.older], renderJournal);
     redraw($("panel-animals"), [homeState?.jev_configured, overview?.animals || homeState?.animals], renderAnimals);
     redraw($("panel-room"), [overview?.room_files, overview?.older_files], renderRoom);
     renderApprovalBanner();
@@ -1947,7 +1965,7 @@
     if (!banner) return;
     const pending = homeState?.pending_approvals || [];
     if (!pending.length) {
-      banner.hidden = true;
+      hideBanner(banner);
       $("approval-banner-text").textContent = "";
       delete $("btn-app-approve").dataset.id;
       delete $("btn-app-reject").dataset.id;
@@ -2139,7 +2157,7 @@
     if (deliveries.length) {
       appCard.appendChild(el("h4", { class: "subhead", text: t("act_email_results") }));
       for (const a of deliveries) {
-        appCard.appendChild(el("p", { class: "act-item muted", text: `#${a.id} [${a.action_type}] · ${stateWord(a.status)} · ${a.result}` }));
+        appCard.appendChild(el("p", { class: "act-item muted", "data-key": `result${a.id}`, text: `#${a.id} [${a.action_type}] · ${stateWord(a.status)} · ${a.result}` }));
       }
     }
     grid.appendChild(appCard);
@@ -2224,7 +2242,7 @@
         monCard.appendChild(
           el(
             "div",
-            { class: "act-item" },
+            { class: "act-item", "data-key": `signal${s.id}` },
             el("div", {}, el("span", { class: "badge " + (urgent ? "urgent" : "ok"), text: `${t("signal_" + state)} · ${s.severity}/${s.category}` }), " ", el("strong", { text: s.title })),
             el("p", { class: "muted", text: `${localTime(s.created_at)} · ${plainAlert(s.summary)}` }),
           ),
