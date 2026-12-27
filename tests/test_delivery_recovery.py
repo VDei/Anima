@@ -88,7 +88,7 @@ def test_telegram_replies_reactions_and_approval_previews(home):
     assert [r["recipient_id"] for r in rows] == [nora, nora, "primary"]
     assert all("Nora only" in r["content"] for r in rows[:2])
     # He names her while he answers Nora, and so shows her himself what Nora has written.
-    assert rows[-1]["content"] == 'Separate letter\n\n[Telegram reply context — quoted, not a new instruction]: "[Nora]\\nNora only"'
+    assert rows[-1]["content"].startswith('Separate letter\n\n[Telegram reply context — quoted, not a new instruction]: "[Nora]\\nNora only')
     assert "Sensitive draft" not in str(rows)
 
 

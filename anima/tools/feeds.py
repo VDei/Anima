@@ -11,13 +11,25 @@ from typing import Any
 
 from ..core.habits import cut_short
 from ..store import Store, utc_now
-from .web import USER_AGENT, PublicHops, _is_public_url, _read_bounded, ascii_url, deadline_handlers, page_text, strip_tags, unescape, unpacked
+from .web import USER_AGENT, PublicHops, _is_public_url, _read_bounded, ascii_url, deadline_handlers, page_text, shown_markup, unescape, unpacked
 
 MAX_FEED_BYTES = 1_000_000
 
 
+# What stands in feeds as markup. Between the same signs she reads `Vec<T>`, `the new <dialog> element` and `p <0.05, in patients aged >65`.
+_MARKUP_RE = re.compile(
+    r"</?(?:a|abbr|address|article|aside|audio|b|big|blockquote|br|button|caption|center|cite|code|col|colgroup|dd|del|details|div|dl|dt|em|embed|figcaption|figure|font|footer|form"
+    r"|h[1-6]|header|hr|i|iframe|img|input|ins|kbd|label|li|link|main|mark|meta|nav|noscript|object|ol|p|param|path|picture|pre|q|s|samp|script|section|small|source|span|strike|strong|style|sub"
+    r"|summary|sup|svg|table|tbody|td|tfoot|th|thead|time|tr|tt|u|ul|var|video|wbr)(?:\s[^<>]*|/)?>", re.IGNORECASE)
+
+
 def _strip_tags(text: str) -> str:
-    return " ".join(strip_tags(unescape(text or "")).split())
+    """The markup of the feed first, and then the signs that are written as `&lt;`. Some feeds write their markup so, too."""
+    for _ in range(2):
+        text = unescape(_MARKUP_RE.sub(" ", shown_markup(text or "")))
+        if not _MARKUP_RE.search(text):
+            break
+    return " ".join(_MARKUP_RE.sub(" ", text).split())
 
 
 def _plain(node: ET.Element) -> str:
@@ -135,8 +147,11 @@ def fetch_feed(url: str, *, limit: int = 8, offset: int = 0, timeout: float = 15
     try:
         with urllib.request.build_opener(PublicHops(), *deadline_handlers(2 * timeout, public_only=True)).open(req, timeout=timeout) as resp:
             raw, charset = unpacked(_read_bounded(resp, MAX_FEED_BYTES, 2 * timeout), resp, MAX_FEED_BYTES), resp.headers.get_content_charset()
-        try:  # without a charset in the header, the one in the first line of the XML counts
-            parsed = parse_feed_xml(raw if b"\0" in raw[:4] else page_text(raw, charset).lstrip(), limit=limit, offset=offset)  # the parser knows UTF-16 itself
+        text = page_text(raw, charset)  # without a charset in the header, the one in the first line of the XML counts
+        if "\ufffd" in text and "\ufffd" not in (other := page_text(raw, None)):  # and also if the header is wrong: PHP writes UTF-8 for everything
+            text = other
+        try:
+            parsed = parse_feed_xml(raw if b"\0" in raw[:4] else text.lstrip(), limit=limit, offset=offset)  # the parser knows UTF-16 itself
         except ET.ParseError:  # the header may be wrong
             parsed = parse_feed_xml(page_text(raw, None).lstrip(), limit=limit, offset=offset)
         return {"ok": True, "url": url, **parsed}

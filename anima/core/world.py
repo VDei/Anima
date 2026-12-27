@@ -588,7 +588,9 @@ class World:
                     res = save_voice("tts_voice", chosen)
                     if not res.get("ok"):
                         return {"ok": False, "command": "/voice", "reply": f"Failed to save voice setting: {res.get('error')}"}
-                    return {"ok": True, "command": "/voice", "reply": f"Default spoken voice set to `{chosen}` (Chirp 3 HD)."}
+                    own = [f"{one['name']} (`{hers}`)" for one in self.list_beings() if (hers := normalize_voice_name(one["identity"].get("tts_voice"), default="")) and hers != chosen]
+                    return {"ok": True, "command": "/voice", "reply": f"Default spoken voice set to `{chosen}` (Chirp 3 HD)." + (
+                        f" It does not change the voice of those who have chosen their own: {', '.join(own)}. Ask them for it." if own else "")}
                 st = self.tts.status()
                 slot_lines = [f"  - {s['slot']}: {s['used_chars']:,}/{s['cap_chars']:,} chars used" for s in st["slots"]]
                 return {
@@ -775,6 +777,7 @@ class World:
                 # Bind replies to the actual recipient in the letter transaction.
                 # Commands never reach this point.
                 key, quote = telegram_context
+                quote = quote or f"[message #{msg_id}] {cleaned[:300]}"  # a photo, a file or a place without words. She must know which one he answers
                 self.store.note_telegram_letters("inbound", {key: {"sender": bid, "text": quote}})
             if advance_telegram_offset is not None and int(advance_telegram_offset) > 0:
                 next_off = int(advance_telegram_offset)

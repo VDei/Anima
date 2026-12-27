@@ -53,7 +53,7 @@ pip install -e .
 
 The line with `git config` is for the edits that a resident makes to her own code with `self_code`: each of them is a commit.
 
-`anima` is known only in the Terminal window in which you have typed the line with `activate`. In each new one type `cd ~/Anima && source .venv/bin/activate` first, or add it to your shell once and for all, as the point about `PATH` in section 7 shows for a server. On a Mac this is `echo 'export PATH="$HOME/Anima/.venv/bin:$PATH"' >> ~/.zshrc`.
+`anima` is known only in the Terminal window in which you have typed the line with `activate`. In each new one type `cd ~/Anima && source .venv/bin/activate` first, or add it to your shell once and for all, as the point about `PATH` in section 7 shows for a server. On a Mac this is `echo 'export PATH="$PATH:$HOME/Anima/.venv/bin"' >> ~/.zshrc`. At the end of the list, so that `python3` and `pip3` stay your own.
 
 ### Optional Voice Speech-to-Text (STT) Packages
 Anima's Telegram bridge automatically tries STT backends in this priority order:
@@ -493,7 +493,7 @@ Once a day the home copies its database to `backups/`, also while it is paused, 
    ```
 4. Run `anima doctor` again. It should say `[OK] Home database`. Then start the service.
 
-Letters and memories that are newer than the copy are lost. The rooms and the settings stay as they are.
+Letters and memories that are newer than the copy are lost. The rooms and the settings stay as they are. What you have decided since then is open again, so reject the requests that were carried out already: an approved mail would go out once more. Monitors, peers and MCP servers that were added since the copy have to be added again, also the monitor that the home makes with your first calendar.
 
 ---
 

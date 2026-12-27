@@ -112,6 +112,30 @@ def _ask(send: Callable[[str, dict[str, Any]], dict[str, Any]], method: str, par
     return {**answer, "tools": list(tools.values())}
 
 
+def _reason(error: Any) -> str:
+    """What an error says. Many servers call it only `Invalid params` and name the reason in `data`."""
+    if not isinstance(error, dict):
+        return str(error)
+    said, more = str(error.get("message") or ""), error.get("data")
+    more = more if isinstance(more, str) else json.dumps(more, ensure_ascii=False) if more else ""
+    return f"{said} ({cut_short(more, 400)})" if more and more not in said else said
+
+
+_PROTOCOLS = "2025-06-18", "2025-03-26", "2024-11-05"  # GitLab and Basecamp no longer take the first one, and http came with the second
+
+
+def _shake_hands(send: Callable[[str, dict[str, Any]], dict[str, Any]]) -> str:
+    """The version of the protocol that both sides speak. A server may name another one than it was asked for, or refuse what it does not know."""
+    for version in _PROTOCOLS:
+        try:
+            answer = send("initialize", {"protocolVersion": version, "capabilities": {}, "clientInfo": {"name": "Anima", "version": "1.0"}})
+            return str(answer.get("protocolVersion") or version)
+        except RuntimeError as exc:
+            if version == _PROTOCOLS[-1] or not re.search(r"protocol.{0,3}version", str(exc), re.IGNORECASE):
+                raise
+    raise AssertionError  # the last one has returned or raised
+
+
 def _unsure(method: str) -> str:
     """Said about a request that has gone out, but whose answer is lost. She must not simply repeat it."""
     return " The call may have been carried out." if method == "tools/call" else ""
@@ -531,17 +555,11 @@ class MCPManager:
                             proc.stdin.flush()
                         elif isinstance(msg, dict) and msg.get("id") == req_id:
                             if msg.get("error") is not None:
-                                e = msg["error"]
-                                emsg = e.get("message") if isinstance(e, dict) else str(e)
-                                raise RuntimeError(f"MCP error ({method}): {emsg}")
+                                raise RuntimeError(f"MCP error ({method}): {_reason(msg['error'])}")
                             res = msg.get("result")
                             return res if isinstance(res, dict) else {"value": res}
 
-                send_rpc("initialize", {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {},
-                    "clientInfo": {"name": "Anima", "version": "1.0"},
-                })
+                _shake_hands(send_rpc)
                 proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}) + "\n")
                 proc.stdin.flush()
                 for method, params in requests:
@@ -691,7 +709,9 @@ class MCPManager:
                     except Exception:
                         pass
                 unsure = _unsure(method) if exc.code == 408 or exc.code >= 500 else ""
-                raise RuntimeError(f"MCP HTTP {exc.code}:{unsure} {detail or exc.reason}") from exc
+                sign_in = (" This server offers a sign-in in the browser (OAuth), which is not possible here. It can only be used with a token or a key that its provider gives out."
+                           if exc.code == 401 and "resource_metadata" in str((exc.headers or {}).get("WWW-Authenticate") or "") else "")
+                raise RuntimeError(f"MCP HTTP {exc.code}:{unsure} {detail or exc.reason}{sign_in}") from exc
             except Exception as exc:
                 if not _unsure(method) or isinstance(exc, urllib.error.URLError):  # this one has not been sent
                     raise
@@ -700,18 +720,12 @@ class MCPManager:
             if not isinstance(msg, dict) or (msg.get("id") != req_id and msg.get("error") is None):
                 raise RuntimeError(f"MCP HTTP server gave no answer to {method}.{_unsure(method)}")
             if msg.get("error") is not None:
-                e = msg["error"]
-                emsg = e.get("message") if isinstance(e, dict) else str(e)
-                raise RuntimeError(f"MCP error ({method}): {emsg}")
+                raise RuntimeError(f"MCP error ({method}): {_reason(msg['error'])}")
             res = msg.get("result")
             return res if isinstance(res, dict) else {"value": res}
 
         try:
-            post_rpc("initialize", {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "Anima", "version": "1.0"},
-            })
+            base_headers["MCP-Protocol-Version"] = re.sub(r"[^\w.-]", "", _shake_hands(post_rpc))[:40]
             try:
                 post_rpc("notifications/initialized", {}, is_notification=True)
             except Exception:

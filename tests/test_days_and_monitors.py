@@ -1179,6 +1179,7 @@ def test_a_second_rise_of_the_load_on_one_day_is_told(home, monkeypatch):
 @pytest.mark.parametrize("disk, memory, load, told", [
     (100, [91, 91, 99, 99], [0, 0, 0, 0], 2), (920, [10, 95, 10, 95], [0, 0, 0, 0], 3), (920, [10, 10, 10, 10], [0, 9, 0, 9], 3),
     (100, [10, 10, 10, 10], [9, 9, 10, 9], 1), (100, [10, 10, 10, 10], [9, 9, 19, 19], 2), (920, [95, 95, 95, 95], [9, 9, 9, 9], 1),
+    (100, [99, 95, 95, 91], [0, 0, 0, 0], 1), (100, [10, 10, 10, 10], [70, 40, 20, 9], 1), (920, [99, 91, 99, 91], [0, 0, 0, 0], 1),
 ])
 def test_trouble_that_is_new_or_worse_is_told_beside_one_that_stays(home, monkeypatch, disk, memory, load, told):
     """She heard of a memory of 91%, and two hours later not of 99%. Nor of the load of the afternoon, on a server whose disk is full for weeks."""

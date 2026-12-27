@@ -1242,6 +1242,12 @@ async function checkLivePage(page, base) {
   await page.click("#btn-settings");
   await page.click('[data-section="integrations"]');
   check((await page.textContent("#tg-state")).includes("the token is wrong: HTTP 401: Unauthorized"), "the page hides that Telegram does not know the token");
+  Object.assign(state, { telegram_problem: "", telegram_stranger: "4711" });
+  await page.click("#close-settings-modal");
+  await news();
+  await page.click("#btn-settings");
+  await page.click('[data-section="integrations"]');
+  check((await page.textContent("#tg-state")).includes("from chat 4711, which is not the one above. If that was you, enter 4711 here."), "the page hides that he writes from another chat");
   await page.click("#close-settings-modal");
 
   // A phone loads the page again when he comes back to it. Each resident keeps her draft and her mark until then.
@@ -1275,6 +1281,11 @@ async function checkLivePage(page, base) {
   const again = [await page.inputValue("#chat-input")];
   await visit("Mica");
   check((await page.inputValue("#chat-input")) + again === "", "a letter that has arrived can be sent a second time");
+  life.messages.push(letter(996, "creator", "[Image attached]"));  // a picture without words, of which the page has heard nothing, either
+  await page.evaluate(() => sessionStorage.setItem("anima_draft_pictures_primary", "only.png"));
+  await page.reload();
+  await page.waitForFunction(() => !document.getElementById("chat-input").disabled);
+  check(!(await page.textContent("#toast")).includes("only.png"), "a picture without words that she has got counts as lost");
   await page.fill("#chat-input", "A long letter to Mica");
   await page.setInputFiles("#chat-image-input", { name: "sent.png", mimeType: "image/png", buffer: Buffer.from("pixels") });
   await page.waitForFunction(() => !document.getElementById("btn-send").disabled);
@@ -1645,12 +1656,13 @@ test("in her browser she reads a page as it shows itself", () => withPage({}, as
   assert.equal(page2.text, "web:\n  image: nginx\nall:\n\tgcc  -o x\na | | c");
   assert.deepEqual(page2.frames, ["http://shop.example/pay?id=1"]);
   // Elements that the site has made itself, one inside the other. What stands further up is read first.
-  const own = await read(`<h1>Shop</h1><x-foot></x-foot><x-alert hidden></x-alert><div style="display: none"><x-alert></x-alert></div><x-window><x-alert></x-alert></x-window><x-card><b>In your basket: 1</b></x-card><script>
+  const own = await read(`<h1>Shop</h1><x-foot></x-foot><x-alert hidden></x-alert><div style="display: none"><x-alert></x-alert></div><x-window><x-alert></x-alert></x-window><x-later><x-alert></x-alert></x-later><x-card><b>In your basket: 1</b></x-card><script>
     const made = (name, html) => customElements.define(name, class extends HTMLElement { connectedCallback() { this.attachShadow({ mode: "open" }).innerHTML = html; } });
     made("x-price", "<style>b { color: red }</style><b>49 EUR</b>");
     made("x-alert", "<style>:host([hidden]) { display: none }</style><p>Payment failed</p>");
     made("x-card", "<p>Teapot</p><x-price></x-price><p hidden>Sold out</p><slot></slot><button>Buy</button><table><tr><td>Tea</td><td></td><td>5</td></tr></table>");
     made("x-window", "<div hidden><slot></slot></div>");
+    made("x-later", "<p hidden>It draws a place for this only when it is open</p>");
     made("x-foot", "<a style='position: absolute; top: 700px' href='/help'>Help</a>");
   </script>`);
   assert.equal(own.text.replace(/\n+/g, "\n"), "Shop\nIn your basket: 1\nHelp\nTeapot\nBuy\nTea | | 5\n49 EUR");

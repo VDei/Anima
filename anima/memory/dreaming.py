@@ -79,6 +79,12 @@ def _without_the_form(value: Any, form: str) -> Any:
     return None if isinstance(value, str) and len(value) > 20 and f'"{value.strip()}"' in form else value
 
 
+def _has_words(value: Any) -> bool:
+    if isinstance(value, (dict, list)):
+        return any(map(_has_words, value.values() if isinstance(value, dict) else value))
+    return isinstance(value, str) and bool(value.strip())
+
+
 def _of_the_same(before: str, now: str) -> bool:
     """Whether two summaries speak of the same. Роман is a man, and роман a novel, and one word that both have can be the name of the creator."""
     about = Question(before)
@@ -197,7 +203,7 @@ def consolidate_sleep(
         '{"insights": ["1 to 3 concise autobiographical insights or lessons"], '
         '"focus_threads": ["up to 4 active questions, curiosities, or ongoing projects"], '
         '"mental_models": [{"subject": "one of up to 8 persons, projects, or concepts (2-40 chars)", "summary": "concise evolving synthesis of what you have learned (1-3 sentences)", "caveat": "optional short open check, uncertainty, or boundary condition (empty string if none)", "confidence": 0.8}], '
-        + ('"creator_profile": {"routines": ["optional observed daily/weekly habits"], "preferences": ["optional communication or life preferences"], "life_priorities": ["optional ongoing life priorities/projects"], "open_hypotheses": ["optional tentative hypotheses to verify gently"], "no_longer": ["optional entries of the present profile that are over"]}, ' if life_partner_mode else '')
+        + ('"creator_profile": {"routines": ["optional, up to 6 observed daily/weekly habits"], "preferences": ["optional, up to 6 communication or life preferences"], "life_priorities": ["optional, up to 6 ongoing life priorities/projects"], "open_hypotheses": ["optional, up to 4 tentative hypotheses to verify gently"], "no_longer": ["optional entries of the present profile that are over"]}, ' if life_partner_mode else '')
         + '"voice_anchor": "optional 1-2 sentence quote from your own perspective that feels unmistakably like you"}'
     )
     mm_lines = (
@@ -262,7 +268,10 @@ def consolidate_sleep(
         raise
 
     said = reply.text if reply.text.strip() else reply.thinking or ""
-    parsed = _without_the_form(_read_dream(said), system)
+    dream = _read_dream(said)
+    parsed = _without_the_form(dream, system)
+    if parsed != dream and not _has_words(parsed):  # nothing but the form. The wakings wait, as after an answer that nobody can read
+        parsed = None
     insights: list[str] = []
     focus_threads: list[str] = list(state.get("focus_threads") or [])
     mental_models_in: list[dict[str, Any]] = []

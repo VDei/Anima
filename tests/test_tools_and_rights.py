@@ -639,8 +639,10 @@ def test_what_a_page_asks_in_a_window_of_its_own_is_told_and_answered(home, chro
     assert "Really cancel?" not in use("browser", action="snapshot")
 
 
-WAYS_TO_PRESS = ["button showing it", "link showing it", "text outside a heading", "button called so", "link called so", "seen text", "text in capitals", "selector", "button showing more", "link showing more", "longer text"]
-WAYS_TO_FILL = ["label", "placeholder", "seen text", "text in capitals", "selector", "longer label", "longer placeholder", "longer text"]
+TO_PRESS = "button", "link", "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "switch", "treeitem"
+WAYS_TO_PRESS = [*(f"{role} showing it" for role in TO_PRESS), "button called so", "link called so", "text outside a heading", "seen text", "text in capitals", "selector",
+                 *(f"{role} showing more" for role in TO_PRESS), "longer text"]
+WAYS_TO_FILL = ["label", "placeholder", "marked label", "marked placeholder", "title", "name", "seen text", "text in capitals", "selector", "longer label", "longer placeholder", "longer text"]
 
 
 @pytest.mark.parametrize("ways, action", [(WAYS_TO_PRESS, "click"), (WAYS_TO_FILL, "type")], ids=["click", "type"])
@@ -663,11 +665,16 @@ def test_what_she_names_by_its_words_is_the_nearest_to_them(home, chromium, ways
         return found("unseen", locator=lambda which: found(what), and_=lambda other: Mock(locator=lambda which: found("text outside a heading")))
 
     def by_name(what):
-        return lambda text, exact: found("unseen", locator=lambda which: found("longer " * (not exact) + what), and_=lambda other: Mock(locator=lambda which: found("longer " * (not exact) + what)))
+        def look(text, exact):
+            way = what if exact else f"longer {what}" if isinstance(text, str) else f"marked {what}" if text.search("details (optional) *:") and not text.search("More details") and not text.search("Details of it") else "nothing"
+            return found("unseen", locator=lambda which: found(way), and_=lambda other: Mock(locator=lambda which: found(way)))
+        return look
 
     chromium.get_by_role.side_effect, chromium.get_by_text.side_effect = by_role, by_text
     chromium.get_by_label.side_effect, chromium.get_by_placeholder.side_effect = by_name("label"), by_name("placeholder")
-    chromium.locator.side_effect = lambda which: found("selector" if which == "Details" else "nothing")
+    chromium.get_by_title.side_effect = lambda text, exact: found("unseen", and_=lambda other: Mock(locator=lambda which: found("title")))
+    chromium.locator.side_effect = lambda which: found("selector" if which == "Details" else "nothing", and_=lambda other: Mock(
+        locator=lambda shown: found("name" if which == '[name="Details"]' else "nothing")))
     for n, way in enumerate(ways):
         there.clear()
         there.update(ways[n:])
@@ -788,6 +795,29 @@ def test_the_words_of_a_manual_are_no_secrets(home, monkeypatch, line):
     assert all("REDACTED" in web.redact_all_secrets(f"{name}{sign}hunter2abc9") for name in ("password", "secret", "api_key", "cookie") for sign in (": ", "=", '="'))
 
 
+def test_two_boards_that_take_turns_are_read_once_each(monkeypatch, loopback):
+    """She read `Departures ... Arrivals ... Departures ... Arrivals ...`, three times."""
+    asked = []
+
+    class Site(BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+
+        def do_GET(self):
+            asked.append(self.path)
+            other = "/two" if self.path == "/one" else "/one"
+            page = f'<html><meta http-equiv="refresh" content="15; url={other}"><body>Board {self.path}</body></html>'.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+
+    monkeypatch.setattr(web, "_is_public_ip", lambda ip: True)
+    monkeypatch.setattr(web, "_is_public_url", lambda address, **kw: (True, ""))
+    text = web.read_webpage(loopback(Site).rstrip("/") + "/one")["text"]
+    assert asked == ["/one", "/two"] and text.count("Board /one") == text.count("Board /two") == 1
+
+
 @pytest.mark.parametrize("address, refused", [
     ("https://example.com/docs/config#auth", False), ("https://example.com/docs#password", False), ("https://example.com/program?session=12", False), ("https://example.com/list?key=1", False), ("https://example.com/?token=", False),
     ("https://example.com/?token=abc", True), ("https://example.com/?password=x", True), ("https://example.com/?key=a1b2c3d4e5", True), ("https://example.com/#access_token=a1b2c3d4", True),
@@ -797,7 +827,7 @@ def test_a_place_on_a_page_is_no_password(address, refused):
 
 
 @pytest.mark.parametrize("query, refused", [("Moonlight Sonata key signature: C sharp minor", False), ("what does api_key: mean", False), ("password=abc", True), ("secret: a1b2c3d4e5", True),
-                                            ("ssh Enter password: prompt hangs", False), ("Postgres password: authentication failed", False), ("session_id: how it works", False), ("My router: user admin, password: hunter2. Why can I not sign in?", True),
+                                            ("ssh Enter password: prompt hangs", False), ("Postgres password: authentication failed", False), ("Access denied for user 'root'@'localhost' (using password: YES)", False), ("(wifi password: sunflower)", True), ("session_id: how it works", False), ("My router: user admin, password: hunter2. Why can I not sign in?", True),
                                             ("pwd: 471199", True), ("api_key: AbCdEfGhIjKl", True), ("wifi password: sunflower", True), ('login "password": "sunflower"', True), ("\u041f\u0430\u0440\u043e\u043b\u044c: \u0441\u043e\u043d\u044f\u0448\u043d\u0438\u043a27 \u043d\u0435 \u043f\u0456\u0434\u0445\u043e\u0434\u0438\u0442\u044c", True)])
 def test_an_ordinary_search_is_not_refused(query, refused):
     assert web.contains_likely_secret(query) == refused
@@ -1959,7 +1989,8 @@ def test_feeds_beyond_the_eighth_are_named_and_old_encodings_are_read(home, loop
             text = '<?xml version="1.0" encoding="{}"?>' + RSS.format("Новини Львова").replace("{", "")
             coding, header = {"/cp1251": ("windows-1251", ""), "/header": ("windows-1251", "; charset=windows-1251"), "/utf8": ("utf-8", ""),
                               "/gb": ("gb2312", ""), "/utf16": ("utf-16", ""), "/wrong": ("utf-8", "; charset=utf-16"),
-                              "/odd": ("x-nobody", "; charset=x-nobody"), "/blank": ("windows-1251", "; charset=windows-1251"), "/blank-wrong": ("utf-8", "; charset=utf-16")}[self.path]
+                              "/odd": ("x-nobody", "; charset=x-nobody"), "/blank": ("windows-1251", "; charset=windows-1251"), "/blank-wrong": ("utf-8", "; charset=utf-16"),
+                              "/php": ("windows-1251", "; charset=UTF-8")}[self.path]
             body = "\r\n " + text.replace("{}", "utf-8") if "/blank" in self.path else text  # what a template has printed before it, and in its head
             body = body.replace("{}", coding).encode("utf-8" if coding == "x-nobody" else coding)
             self.send_response(200)
@@ -1970,7 +2001,7 @@ def test_feeds_beyond_the_eighth_are_named_and_old_encodings_are_read(home, loop
 
     base = loopback(Site)
     with patch.object(feeds, "_is_public_url", return_value=(True, "")), patch.object(feeds, "deadline_handlers", return_value=[]):
-        assert [feeds.fetch_feed(base + path)["title"] for path in ("/cp1251", "/header", "/utf8", "/gb", "/utf16", "/wrong", "/blank", "/blank-wrong")] == ["Новини Львова"] * 8
+        assert [feeds.fetch_feed(base + path)["title"] for path in ("/cp1251", "/header", "/utf8", "/gb", "/utf16", "/wrong", "/blank", "/blank-wrong", "/php")] == ["Новини Львова"] * 9
         assert not feeds.fetch_feed(base + "/odd")["ok"] or feeds.fetch_feed(base + "/odd")["title"] == "Новини Львова"
     with home.store.tx() as c:
         for n in range(10):
@@ -2124,6 +2155,23 @@ def mac(monkeypatch):
     monkeypatch.setattr(computer, "find_deskdive_binary", lambda: None)
     monkeypatch.setattr(computer, "_osascript", lambda script: ran.append(script.removeprefix('tell application "System Events" to ')) or (True, ""))
     return ran
+
+
+def test_what_he_has_copied_is_there_again_after_she_has_typed(home, mac, monkeypatch):
+    """He had cut a paragraph, she typed one word, and his next Command+V brought her word."""
+    clipboard, pasted = ["https://bank.example/invoice/4711".encode()], []
+
+    def run(command, input=None, env=None, **kw):
+        assert command[0] in ("pbcopy", "pbpaste") and env["LC_ALL"] == "en_US.UTF-8"  # a service has no locale, and `Привіт` would be another text
+        if command[0] == "pbcopy":
+            clipboard[0] = input
+        return types.SimpleNamespace(stdout=clipboard[0], returncode=0)
+
+    monkeypatch.setattr(computer.subprocess, "run", run)
+    monkeypatch.setattr(computer, "_osascript", lambda script: pasted.append(clipboard[0].decode()) or (True, ""))
+    monkeypatch.setattr(computer.time, "sleep", lambda seconds: pasted.append(seconds))
+    assert home.computer.execute_local_action("type_text", {"text": "Привіт, це я."})["ok"]
+    assert pasted == ["Привіт, це я.", 0.5] and clipboard == ["https://bank.example/invoice/4711".encode()]
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="CoreGraphics is a part of macOS")
@@ -2810,6 +2858,21 @@ def test_her_own_program_is_shown_as_it_is(home):
         assert use("inspect_output", action="read", output_id=number, offset=offset, limit=3000).partition("]\n")[2] == whole[offset:offset + 3000]
 
 
+@pytest.mark.parametrize("text", [
+    "Mortality was lower (p<0.001) in patients aged >65 years.", "Orders < 30 EUR pay 4.90 EUR for delivery, orders > 30 EUR nothing.", "Why Vec<T> is not Box<[T]>", "The new <dialog> element is here", "I <3 this & that phone",
+])
+def test_the_signs_of_a_feed_are_no_markup(text):
+    """She read `Orders 30 EUR nothing.`, and of a study `Mortality was lower (p 65 years.`"""
+    escaped = lambda said: said.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")  # noqa: E731
+    head = '<p class="x">New:<br/>', "</p><style>p { color: red }</style><!-- p -->"
+    rss = (f"<rss><channel><title>T</title><item><title>{escaped(escaped(text))}</title><description>{escaped(head[0] + escaped(text) + head[1])}</description></item>"
+           f"<item><title>Twice</title><description>{escaped(escaped(head[0] + escaped(text) + head[1]))}</description></item></channel></rss>")
+    atom = f'<feed xmlns="http://www.w3.org/2005/Atom"><title>T</title><entry><title>{escaped(text)}</title><summary type="html">{escaped(head[0] + escaped(text) + head[1])}</summary></entry></feed>'
+    first, twice = feeds.parse_feed_xml(rss)["items"]
+    other, = feeds.parse_feed_xml(atom)["items"]
+    assert first["title"] == other["title"] == text and first["summary"] == other["summary"] == twice["summary"] == f"New: {text}"
+
+
 def test_a_feed_that_unfolds_is_refused(home):
     """Its entities stand for others. Under a megabyte it took gigabytes of memory at each reading, and a hundred megabytes of the database."""
     entities = '<!ENTITY a "' + "x" * 1000 + '"><!ENTITY b "' + "&a;" * 100 + '">'
@@ -3021,10 +3084,36 @@ def test_each_resident_has_an_end_of_her_own(home, telegram):
     assert f"Mica may go on until {ends['primary'][:16]} UTC" in (said := telegram("/deny_computer")) and f"Nora may go on until {ends[nora][:16]} UTC" in said
 
 
+@pytest.mark.parametrize("mode, title, wakes", [("always", "always allows Computer Use now", True), ("off", "has switched Computer Use off", False)])
+def test_she_hears_that_he_has_answered_with_the_switch(home, mode, title, wakes):
+    """He set Computer Use to `always` in place of `Allow`. She might act from then on, and slept until her usual hour."""
+    mica, nora = tools_of(home), nora_of(home)
+    mica("computer_use", action="request_access", reason="Sort the photos")
+    home.config.computer_use_mode = mode
+    for _ in range(2):  # the page asks all the time
+        home.computer.status()
+    told, = home.monitors.recent_signals("primary")
+    assert title in told["title"] and "Sort the photos" in told["summary"] and bool(home.get_being()["wake_requested_at"]) == wakes and not home.monitors.recent_signals(nora)
+    home.config.computer_use_mode = "ask"
+    assert not home.computer.status()["pending"]
+
+
 def test_she_learns_that_he_has_said_no(home):
-    """Her next attempt was told to wait, and asked him again."""
+    """Her next attempt was told to wait, and asked him again. Or she had gone to sleep, and never heard of it."""
     mica, nora = tools_of(home), tools_of(home, nora_of(home))
     mica("computer_use", action="screenshot", reason="Look at your mail")
+    home.computer.deny_access()
+    told, = home.monitors.recent_signals("primary")
+    assert "turned down" in told["title"] and "Look at your mail" in told["summary"] and told["severity"] == "normal" and not home.get_being()["wake_requested_at"]
+    assert "has turned down your request (reason: 'Look at your mail')" in mica("computer_use", action="status") and not home.monitors.recent_signals("primary")
+    for last_word in (lambda: home.computer.grant_access(5), lambda: mica("computer_use", action="screenshot")):
+        mica("computer_use", action="request_access", reason="Print the map")
+        home.computer.deny_access()
+        assert len(home.monitors.recent_signals("primary")) == 1
+        last_word()
+        assert not home.monitors.recent_signals("primary")
+        home.store.kv_set(computer.KV_GRANT, {})
+    mica("computer_use", action="request_access", reason="Look at your mail")
     home.computer.deny_access()
     assert "has turned down your request (reason: 'Look at your mail')" in mica("computer_use", action="screenshot", reason="Look at your mail")
     assert not home.computer.status()["pending"]

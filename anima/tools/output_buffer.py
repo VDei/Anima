@@ -133,6 +133,8 @@ class OutputBuffer:
             ).fetchone() if force else None
             if same:  # she has it in her hands again, so it stays for another two weeks
                 c.execute("UPDATE tool_outputs SET created_at = ?, episode_id = ? WHERE id = ?", (now, ep_id, same["id"]))
+            elif force:  # a diary has a new line each time. Its earlier copies made the database a hundred times as large as the diary
+                c.execute("DELETE FROM tool_outputs WHERE being_id = ? AND tool_name = ? AND label = ? AND episode_id IS NOT ?", (being_id, tool_name, clean_label, ep_id))
             out_id = same["id"] if same else int(c.execute(
                 "INSERT INTO tool_outputs(being_id, episode_id, tool_name, label, content, char_count, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -186,7 +188,7 @@ class OutputBuffer:
             stats = c.execute(
                 "SELECT COUNT(*) AS cnt, COALESCE(SUM(o.char_count), 0) AS bytes "
                 "FROM tool_outputs o LEFT JOIN episodes e ON e.id = o.episode_id "
-                "WHERE o.tool_name IN ('web_search', 'read_page', 'browser', 'read_note', 'list_notes', 'room_file') AND o.created_at < ? "
+                "WHERE o.created_at < ? "
                 "AND (o.episode_id IS NULL OR (e.status = 'done' AND e.consolidated = 1))",
                 (cutoff,),
             ).fetchone()
@@ -196,7 +198,7 @@ class OutputBuffer:
                 c.execute(
                     "DELETE FROM tool_outputs WHERE id IN ("
                     "  SELECT o.id FROM tool_outputs o LEFT JOIN episodes e ON e.id = o.episode_id "
-                    "  WHERE o.tool_name IN ('web_search', 'read_page', 'browser', 'read_note', 'list_notes', 'room_file') AND o.created_at < ? "
+                    "  WHERE o.created_at < ? "
                     "  AND (o.episode_id IS NULL OR (e.status = 'done' AND e.consolidated = 1))"
                     ")",
                     (cutoff,),

@@ -405,6 +405,7 @@ def test_telegram_queue_never_blocks_on_voice_or_permanent_4xx(tmp_path: Path, m
         sent_texts: list[str] = []
 
         def fake_send_text(chat_id: str, text: str) -> None:
+            text = text.partition("\n\n[Written on 2026-01-01 ")[0]  # the day of a letter that had to wait
             if text == "BAD_400_MSG":
                 raise urllib.error.HTTPError("http://tg", 400, "Bad Request", {}, None)  # type: ignore[arg-type]
             if text == "TRANSIENT_500_MSG":

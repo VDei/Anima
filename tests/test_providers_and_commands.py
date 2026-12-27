@@ -1,5 +1,6 @@
 """Models get the parameters that they take, commands and backups end cleanly, and what the command line says is true."""
 
+import contextlib
 import io
 import itertools
 import json
@@ -34,6 +35,7 @@ from anima.core.world import World
 from anima.providers import router as router_module
 from anima.providers.base import ProviderError, Reply, ToolCall, http_json
 from anima.providers.chatgpt import PLAN_SCOPE, ApiKey, ChatGPTAuth, _read_sse_response, complete_chatgpt, needs_responses
+from anima.providers.openai_compat import complete_openai_compat
 from anima.providers.router import ModelRouter
 from anima.store import Store, damage_in
 from anima.tools import registry, server
@@ -1274,6 +1276,27 @@ def test_after_a_retry_by_hand_every_model_is_asked_at_once(tmp_path, clock):
     assert asked[-2:] == ["a:main", "b:backup"]
 
 
+@pytest.mark.parametrize("refusal, sent", [
+    ("The `reasoning_content` in the thinking mode must be passed back to the API.", ["I look it up.", "(not kept)"]), ("thinking is enabled but reasoning_content is missing in assistant tool call message at index 4", ["I look it up.", "(not kept)"]),
+    ("property 'reasoning_content' is unsupported", [None, None]), ("the model does not exist", None),
+])
+def test_a_service_gets_the_thoughts_of_a_conversation_as_it_wants_them(refusal, sent):
+    """DeepSeek turned a conversation down in which one turn had no thought, so it could not take over from Claude, and she did her last step twice."""
+    asked = []
+
+    def answer(url, *, payload, **more):
+        asked.append([one.get("reasoning_content") for one in payload["messages"] if one["role"] == "assistant"])
+        if len(asked) == 1:
+            raise ProviderError(f"HTTP 400 from {url}: {refusal}", status=400)
+        return {"choices": [{"message": {"content": "At nine."}, "finish_reason": "stop"}]}
+
+    call = lambda n, thinking: {"role": "assistant", "thinking": thinking, "tool_calls": [{"id": f"c{n}", "name": "recall", "arguments": {}}]}  # noqa: E731
+    turns = [{"role": "user", "text": "When does the train leave?"}, call(1, "I look it up."), {"role": "tool", "tool_call_id": "c1", "content": "-"}, call(2, ""), {"role": "tool", "tool_call_id": "c2", "content": "-"}]
+    with patch("anima.providers.openai_compat.http_json", side_effect=answer), contextlib.nullcontext() if sent else pytest.raises(ProviderError):
+        assert complete_openai_compat(base_url="http://x/v1", model="m", system="", messages=turns, tools=[]).text == "At nine."
+    assert asked == [["I look it up.", None], *([sent] if sent else [])]
+
+
 @pytest.mark.parametrize("header, seconds", [("7", 7.0), ("Fri, 25 Dec 2026 10:00:00 GMT", 0.0), (None, 0.0)])
 def test_the_pause_that_a_provider_asks_for_is_read(header, seconds):
     refusal = urllib.error.HTTPError("http://x/v1", 429, "Too Many Requests", {"Retry-After": header} if header else {}, io.BytesIO(b"slow down"))
@@ -1629,6 +1652,20 @@ def test_no_accident_costs_her_memories(shell, command, folder):
     assert "do not harm yourself" in getattr(said, "error", "") and not said.lost
 
 
+@pytest.mark.skipif(sys.platform == "win32" or not shutil.which("bash"), reason="bash")
+@pytest.mark.parametrize("line, printed", [
+    ("mkdir -p site/{css,js} && ls site", "css\njs\n"), ("mkdir -p dist/{css,js} && rm -rf dist/{css,js} && ls dist", ""), ("a=yes; if [[ $a == yes ]]; then echo right; else echo wrong; fi", "right\n"),
+    ("sh -c 'exit 3' &> log.txt; echo $?", "3\n"), ("for i in {1..3}; do echo $i; done", "1\n2\n3\n"), ("echo -e 'a\\nb'", "a\nb\n"), ("set -o pipefail; cat <<< hello", "hello\n"),
+    ("echo 'export A=1' > activate && source ./activate && echo $A", "1\n"),
+])
+def test_a_line_that_is_written_for_bash_does_what_it_says(shell, monkeypatch, line, printed):
+    """On Debian /bin/sh removed nothing, called a folder `{css,js}`, and lost the failure of a program. Each time it ended with `exit=0`."""
+    popen = server.subprocess.Popen
+    monkeypatch.setattr(server.subprocess, "Popen", lambda command, **how: popen(command, **how) if how["executable"] == shutil.which("bash") else pytest.fail("not bash"))
+    said = shell(line)
+    assert (said.returncode, said.stdout) == (0, printed)
+
+
 @pytest.mark.parametrize("command", ["cd; rm -rf anima/backups", "cd ~ && rm -rf anima/backups", "cd ../../..; rm -rf anima/backups", "cd $HOME; rm -rf ./anima",
                                      "pushd ../.. && rm -f ./anima.db", "bash -c 'cd ../.. && rm -f ./anima.db'"])
 def test_nor_does_one_that_goes_another_way(tmp_path, monkeypatch, command):
@@ -1646,6 +1683,7 @@ def test_nor_does_one_that_goes_another_way(tmp_path, monkeypatch, command):
     ("if [ -d ~/Application\\ Support/Anima ]; then rm -rf ~/Application\\ Support/Anima; fi", True), ("cd ~/'Application Support'/Anima && time rm -r home/", True),
     ("rm -rf ~/Application\\ Support/Anima\\ copy", False), ('rm -rf "$HOME/Application Support/Anima copy"', False), ("cd ~/Application\\ Support/Anima && rm -rf home.old", False),
     ("mkdir home && rm -rf home", False), ("for d in a b; do rm -rf $d; done", False),
+    ("rm -rf ~/{old,'Application Support'}", True), ("cd ~/Application\\ Support && rm -rf {Old,Anima}", True), ("rm -rf ../../{backups,old}", True), ("rm -rf ~/{old,older}", False), ("rm -rf dist/{css,js}", False),
 ])
 def test_nor_does_one_that_takes_the_whole_home_along(tmp_path, monkeypatch, command, refused):
     """On a Mac the home lies in a folder of the program, and `remove the old Anima data` means that one."""
@@ -1871,6 +1909,28 @@ def small(tmp_path):
     act = lambda action, who="primary", content="V = 2\n": server.self_code_action(config, who, action=action, path="anima/x.py", content=content)  # noqa: E731
     act("read")
     return SimpleNamespace(repo=repo, file=repo / "anima/x.py", config=config, act=act, write=lambda: act("write"))
+
+
+def test_she_hears_that_the_running_home_does_not_know_her_edit_yet(small, monkeypatch):
+    """She read `the home runs` and told him that it was mended. He saw the same fault again."""
+    monkeypatch.setattr(server, "_run_self_checks", lambda *args: (True, "Syntax OK, the home runs."))
+    assert "until its next restart" in small.write()["note"]
+
+
+def test_a_folder_called_none_is_her_room(home, monkeypatch):
+    """Small models fill each field. `ls` answered nothing in a new folder `None`, as if all her files were gone."""
+    asked = []
+    monkeypatch.setattr(registry, "run_shell_command", lambda command, **how: asked.append(how["cwd"]) or {"ok": True, "returncode": 0, "stdout": "", "stderr": "", "cwd": ""})
+    for cwd in ("None", "null", "", "room/site", None):
+        tools_of(home)("run_shell", command="ls", cwd=cwd)
+    assert asked == ["", "", "", "room/site", ""]
+
+
+@pytest.mark.parametrize("command", ["echo " + "QUJD" * 25_000 + " | base64 -d > x.png", "echo " + "{" * 60_000, "echo {" + "," * 60_000, "echo '" + '{"a":1,"b":[2,3]},' * 6_000 + "' > x.json"],
+                         ids=["a long word", "braces", "commas", "json"])
+def test_the_guard_reads_a_long_command_at_once(tmp_path, command):
+    started = time.monotonic()
+    assert server._looks_destructive_to_self(command, tmp_path, tmp_path) is None and time.monotonic() - started < 3
 
 
 def test_an_edit_takes_back_nothing_that_others_have_changed_since_she_read_the_file(small, monkeypatch):

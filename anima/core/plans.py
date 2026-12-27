@@ -105,7 +105,9 @@ def says_again(plan: str, said: str, known: frozenset[str] = frozenset()) -> boo
     """The same, but the text may say more in small words, as in `Next: remind him of the bank without fail`. All that the plan says stands in it."""
     from ..memory.recall import FILLERS
 
-    return restates(plan, said, known) or len(re.findall(_HOUR, plan)) < 2 and not own_words(plan, said, known) and not own_words(said, plan, known | FILLERS | _DAYS)
+    small, parts = known | FILLERS | _DAYS, [part for part in _PARTS_RE.findall(plan) if own_words(part, "", known)]
+    return restates(plan, said, known) or len(re.findall(_HOUR, plan)) < 2 and not own_words(plan, said, known) and not own_words(said, plan, small) and not any(
+        own_words(part, "", small) and all(own_words(one, part, known) for one in parts) for part in _PARTS_RE.findall(said))  # `Send the contract.` behind `Read the contract.`
 
 
 def restates(plan: str, said: str, known: frozenset[str] = frozenset()) -> bool:

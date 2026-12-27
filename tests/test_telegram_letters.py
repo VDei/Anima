@@ -11,7 +11,7 @@ import threading
 import time
 import urllib.error
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,6 +33,11 @@ from homes import SILENT
 NOW = int(time.time())
 OLD_LETTER = ("INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at, delivered_telegram) "
               "VALUES ('being', 'primary', 'creator', 'creator', ?, 'web', '2026-11-01T10:00:00+00:00', ?)")
+
+
+def as_written(sent):
+    """Without the day that a letter bears if it had to wait."""
+    return [text.partition("\n\n[Written on 2026-11-01 ")[0] for text in sent]
 
 
 @pytest.fixture(autouse=True)
@@ -319,7 +324,7 @@ def test_letters_wait_for_a_bot_that_is_out_of_reach_also_after_an_upgrade(home,
         call, bridge._call = bridge._call, Mock(side_effect=OSError("no network"))
         assert bridge.deliver_pending() == 0
         bridge._call = call
-        assert bridge.deliver_pending() == 1 and sent == ["Written while Telegram was down"]
+        assert bridge.deliver_pending() == 1 and as_written(sent) == ["Written while Telegram was down"]
 
 
 def test_a_command_that_does_not_know_the_token_leaves_letters_to_the_service(home):
@@ -330,7 +335,7 @@ def test_a_command_that_does_not_know_the_token_leaves_letters_to_the_service(ho
         write(command, "Good morning")
     connect(home)
     bridge, sent = bridge_of(home)
-    assert bridge.deliver_pending() == 2 and sent == ["Written while Telegram was down", "Good morning"]
+    assert bridge.deliver_pending() == 2 and as_written(sent) == ["Written while Telegram was down", "Good morning"]
 
 
 # ---- what goes out
@@ -636,6 +641,21 @@ def test_a_speech_service_that_fails_is_not_called_missing(home, telegram, monke
     assert reason in letters(home)[0][1] and open_.called
 
 
+@pytest.mark.parametrize("service, answer, refused", [
+    ("openai", refusal(401, "Incorrect API key provided"), True), ("groq", refusal(403, "Forbidden"), True), ("gemini", refusal(403, "Permission denied"), True),
+    ("gemini", refusal(400, "API key not valid. Please pass a valid API key."), True), ("gemini", refusal(400, "Request contains an invalid argument."), False),
+])
+def test_she_hears_that_the_key_for_his_voice_is_wrong(home, telegram, monkeypatch, service, answer, refused):
+    """`Temporarily unavailable`, she read for weeks, and asked him to try later."""
+    connect(home)
+    home.config.mutate(lambda c: setattr(c, "api_keys", {service: "x"}))
+    monkeypatch.setattr(telegram_module, "_secure_opener", lambda url: Mock(open=Mock(side_effect=answer)))
+    monkeypatch.setattr(telegram_module.shutil, "which", lambda name: None)
+    monkeypatch.setattr(telegram, "_paired_download", lambda *a, **k: b"OggS")
+    arrive(telegram, {"voice": {"file_id": "v"}})
+    assert ("Tell them to correct the key in the settings." in letters(home)[0][1]) == refused == ("temporarily" not in letters(home)[0][1])
+
+
 @pytest.mark.parametrize("engine", ["mlx_whisper", "faster_whisper", "the command whisper"])
 @pytest.mark.parametrize("fate, reason", [("fails", "unavailable (local_error)"), ("hears nothing", "could not be transcribed (empty_transcript)"),
                                           ("skips it", "unavailable (local_error)"), ("takes too long", "unavailable (local_error)")])
@@ -686,7 +706,7 @@ def test_an_empty_letter_does_not_stand_in_the_way(home, telegram):
     for text in ("", "Your train leaves at nine"):
         with home.store.tx() as c:
             c.execute(OLD_LETTER, (text, 0))
-    assert telegram.deliver_pending() == 2 and telegram.sent == ["Your train leaves at nine"]
+    assert telegram.deliver_pending() == 2 and as_written(telegram.sent) == ["Your train leaves at nine"]
 
 
 def test_a_blocked_bot_is_reported_once(home, telegram, caplog):
@@ -1074,7 +1094,7 @@ def test_he_can_ask_one_resident_about_a_letter_of_another(home, telegram, monke
     assert [(name, json.loads(quote) if quote[0] == '"' else quote) for name, _, quote in said] == [
         ("Mica", "[Nora]\nWe could paint the kitchen green."), ("Mica", "[Nora]\npaint the kitchen green"), ("Nora", "[Mica]\nBlue is better."),
         ("Mica", "[Your creator to Nora]\nAny idea for the kitchen?"), ("Mica", telegram.sent[2]),
-        ("Mica", "[Your creator to Nora]\n(a message without words)"), ("Nora", "[Nora]\nWe could paint the kitchen green."), ("Mica", "(an older message, whose words are not at hand here)")]
+        ("Mica", "[Your creator to Nora]\n[Creator sent a dice, which you cannot open. Tell them if it matters.]"), ("Nora", "[Nora]\nWe could paint the kitchen green."), ("Mica", "(an older message, whose words are not at hand here)")]
     monkeypatch.setattr(telegram, "_paired_download", lambda *a, **k: b"\x89PNG\r\n\x1a\n")
     photo = {"photo": [{"file_id": "p"}], "media_group_id": "kitchen", "reply_to_message": {"message_id": 1, "text": telegram.sent[0]}}  # each of them can carry the reply
     arrive(telegram, {**photo, "caption": "@Mica Like these?", "message_id": 60}, {**photo, "message_id": 61}, first=300)
@@ -1133,7 +1153,7 @@ def test_a_message_that_holds_only_a_name_shows_her_what_he_answers(home, telegr
     arrive(telegram, {"text": "@Nora", "message_id": 40, "reply_to_message": {"message_id": 1, "text": telegram.sent[0]}}, {"text": "@nora", "message_id": 41})
     (who, words), = letters(home)
     assert who == "Nora" and words.startswith("[Creator shows you this message]") and "[Mica]\\nThe dentist has moved to Friday." in words
-    assert "holds only a name, so nobody has got it" in telegram.sent[-1] and home.store.query_one("SELECT COUNT(*) AS n FROM messages WHERE recipient_id=?", (nora,))["n"] == 1
+    assert "holds only a name. What you forward together with it goes to Nora." in telegram.sent[-1] and home.store.query_one("SELECT COUNT(*) AS n FROM messages WHERE recipient_id=?", (nora,))["n"] == 1
 
 
 def test_what_belongs_together_stays_together_when_a_download_fails(home, telegram, monkeypatch):
@@ -1182,9 +1202,53 @@ def test_a_message_that_he_changes_later_arrives_again(home, telegram, monkeypat
     telegram.updates = [{"update_id": 200 + n, "edited_message": {**chat, **change}} for n, change in enumerate(changes)]
     telegram.poll_once()
     note = "[Your creator has changed an earlier message. It says now:]\n"
-    assert letters(home)[2:] == [("Nora", f"{note}The train leaves at seven"), ("Mica", f"{note}Our garden in May")]
+    assert letters(home)[2:] == [("Nora", f"{note}The train leaves at seven"), ("Mica", f"{note}Our garden in May\n[A new picture or file does not come with a change. If they mean one, ask them to send it as a new message.]")]
     assert ["not reached anybody" in text for text in telegram.sent[1:]] == [True, True]  # of `/resume` and of the old message
     assert download.call_count == 1 and home.is_paused() and home.store.kv_get("telegram_offset") == 200 + len(changes)
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["in one answer", "in two"])
+@pytest.mark.parametrize("comment, behind, to", [
+    ("@Norra what do you think of this?", {"text": "I am leaving him, do not tell anybody.", "forward_origin": {"type": "user", "sender_user": {"id": 9, "first_name": "Olha"}}}, None),
+    ("@Norra " + "My diary. " * 400, {"text": "And the rest, only for you."}, None),
+    ("@Nora", {"text": "I am leaving him, do not tell anybody.", "forward_origin": {"type": "user", "sender_user": {"id": 9, "first_name": "Olha"}}}, "Nora"),
+])
+def test_what_he_sends_behind_a_wrong_name_reaches_nobody_else(home, telegram, comment, behind, to, split):
+    """He mistyped the name in the comment. The bot refused it, and the message of his friend went to the first resident, who was not meant."""
+    connect(home)
+    create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")
+    both = [{"text": comment}, behind]
+    for n, part in enumerate([both[:1], both[1:]] if split else [both]):
+        arrive(telegram, *({"message_id": 10 + 5 * n + k if not split else 10 + n, **one} for k, one in enumerate(part)), first=100 + 10 * n)
+    got = letters(home)
+    if to:
+        assert [name for name, _ in got] == [to] and "holds only a name. What you forward together with it goes to Nora." in telegram.sent[-1]
+    else:
+        assert got == [] and ["Unknown or ambiguous" in text for text in telegram.sent] == [True, False] and "has not reached anybody either" in telegram.sent[-1]
+    arrive(telegram, {"message_id": 40, "text": "And how are you?", "date": NOW + 60}, first=300)
+    assert letters(home)[-1] == ("Mica", "And how are you?")
+
+
+def test_a_reply_to_something_without_words_says_what_it_was(home, telegram, monkeypatch):
+    """He sent three photos of shoes and answered the second one: `Order this one, please.` She read `(original message has no text or caption)`."""
+    connect(home)
+    monkeypatch.setattr(telegram, "_paired_download", lambda *a, **k: b"\x89PNG\r\n\x1a\n" + bytes(40))
+    monkeypatch.setattr("anima.channels.telegram.validate_static_image_bytes", lambda data: (True, "image/png", ".png", ""))
+    arrive(telegram, *({"photo": [{"file_id": f"p{n}"}], "date": NOW + 9 * n} for n in range(3)), {"location": {"latitude": 50.45, "longitude": 30.52}, "date": NOW + 40},
+           {"photo": [{"file_id": "p9"}], "date": NOW + 60, **FORWARDED})
+    ids = [row["id"] for row in home.store.query("SELECT id FROM messages WHERE sender_type='creator' ORDER BY id")]
+    for n, (answered, words) in enumerate(((11, f'"[message #{ids[1]}] [Image attached]"'), (13, "50.45, 30.52"), (14, f'"[message #{ids[4]}] '))):
+        arrive(telegram, {"message_id": 30 + n, "text": "This one, please.", "reply_to_message": {"message_id": answered}}, first=200 + 10 * n)
+        assert words in letters(home)[-1][1] and "no text or caption" not in letters(home)[-1][1]
+    telegram.updates = [{"update_id": 300, "message_reaction": {"chat": {"id": 7, "type": "private"}, "user": {"id": 7}, "message_id": 12, "old_reaction": [], "new_reaction": [{"type": "emoji", "emoji": "\u2764"}]}}]
+    telegram.poll_once()
+    assert f"[message #{ids[2]}] [Image attached]" in letters(home)[-1][1]
+    telegram.updates = [{"update_id": 301, "edited_message": {"message_id": 10, "date": NOW, "edit_date": NOW + 60, "chat": {"id": 7, "type": "private"}, "photo": [{"file_id": "p0"}], "caption": "Size 42"}}]
+    telegram.poll_once()  # it had no words, and now it has
+    assert "It says now:]\nSize 42" in letters(home)[-1][1]
+    telegram.updates = [{"update_id": 302, "edited_message": {"message_id": 11, "date": NOW, "edit_date": NOW + 70, "chat": {"id": 7, "type": "private"}, "photo": [{"file_id": "p7"}]}}]
+    telegram.poll_once()  # another picture, and again no words
+    assert "brings no new picture" in telegram.sent[-1]
 
 
 PHOTO = {"photo": [{"file_id": "p"}], "caption": "Is this bill right?"}
@@ -1512,10 +1576,82 @@ def test_a_file_arrives_whatever_stands_behind_the_last_dot_of_its_name(home, na
     assert "11 bytes) — saved in your room" in letters(home)[0][1]
 
 
-def test_a_service_message_and_a_command_with_a_video_stay_what_they_are(home, telegram):
+@pytest.mark.parametrize("command", ["/status", "/dream"])
+def test_a_service_message_and_a_command_with_a_video_stay_what_they_are(home, telegram, command):
+    """`/dream` answers only when it is done, and so nobody told him that his picture has reached nobody."""
     connect(home)
-    arrive(telegram, {"new_chat_title": "x"}, {"video": {"file_id": "v"}, "caption": "/status"})
-    assert not letters(home) and "Attachment not delivered" in telegram.sent[-1]
+    arrive(telegram, {"new_chat_title": "x"}, {"video": {"file_id": "v"}, "caption": command})
+    until(lambda: len(telegram.sent) == (2 if command == "/dream" else 1))
+    assert not letters(home) and "Attachment not delivered" in "".join(telegram.sent)
+
+
+@pytest.mark.parametrize("hours, by_voice", [(0.1, False), (3, False), (75, False), (3, True)])
+def test_a_letter_that_had_to_wait_bears_its_day(home, telegram, monkeypatch, hours, by_voice):
+    """The bot was blocked for three days. `The plumber comes tomorrow` came as if she had just written it, and he waited on the wrong day."""
+    connect(home)
+    if by_voice:
+        monkeypatch.setattr(Config, "get_google_tts_keys", lambda self: ["key"])
+        monkeypatch.setattr(home.tts, "synthesize", lambda *a, **k: {"audio_parts": [b"1", b"2"]})
+        telegram.send_voice = lambda chat, sound, *, caption="", **more: telegram.sent.append(caption)
+    write(home, "The plumber comes tomorrow.", voice=by_voice)
+    at = datetime.fromtimestamp(time.time() - 3600 * hours, timezone.utc)
+    with home.store.tx() as c:
+        c.execute("UPDATE messages SET created_at = ?", (at.isoformat(timespec="seconds"),))
+    telegram.deliver_pending()
+    day = f"[Written on {at.astimezone(home.config.get_timezone()):%Y-%m-%d %H:%M %Z}]"
+    assert telegram.sent == ([day, ""] if by_voice else ["The plumber comes tomorrow." + f"\n\n{day}" * (hours > 1)])
+
+
+@pytest.mark.parametrize("hours, granted", [(0.1, True), (11, False)])
+def test_a_permission_that_waited_for_the_home_is_none_for_now(home, telegram, hours, granted):
+    """He answered in the evening, and the laptop was closed. In the morning somebody else sat there, and she had the pointer for half an hour."""
+    connect(home)
+    home.computer.request_access("primary", "Sort the photos")
+    telegram.deliver_pending()  # and he reads it
+    arrive(telegram, {"text": "/allow_computer 30", "date": NOW - int(3600 * hours)})
+    assert bool(home.computer.status()["grants"]) == granted and ("Send it again if you want to allow it now." in telegram.sent[-1]) == (not granted)
+    assert bool(home.computer.status()["pending"]) == (not granted)
+    arrive(telegram, {"text": "/deny_computer", "date": NOW - 40_000, "message_id": 900}, first=200)  # a no is one at any time
+    assert not home.computer.status()["pending"]
+
+
+def test_a_thumb_that_waited_for_the_home_bears_its_day(home, telegram):
+    """`Shall I book the table for tonight?` In the morning his thumb of last night read like a yes for today."""
+    connect(home)
+    write(home, "Shall I book the table for tonight?")
+    telegram.deliver_pending()
+    for ago, update in ((36_000, 500), (60, 501)):
+        telegram.updates = [{"update_id": update, "message_reaction": {
+            "chat": {"id": 7, "type": "private"}, "user": {"id": 7}, "message_id": 1, "date": NOW - ago,
+            "old_reaction": [], "new_reaction": [{"type": "emoji", "emoji": "\N{THUMBS UP SIGN}"}]}}]
+        telegram.poll_once()
+    first, second = (text for _, text in letters(home))
+    assert "[Written on " in first and "[Written on " not in second and "changed their Telegram reaction" in second
+
+
+def test_he_is_told_that_the_chat_id_is_not_his(home, telegram, caplog):
+    """One wrong digit, and the bot was silent to him as to any stranger. The page said that all was well."""
+    connect(home, "77")
+    arrive(telegram, {"text": "Hello, are you there?"}, {"text": "Hello?"})
+    assert not telegram.sent and not letters(home) and telegram.stranger == "7"
+    assert [r.getMessage() for r in caplog.records if "from chat 7" in r.getMessage()] == [
+        "Somebody has written to the bot from chat 7, and it answers only to chat 77. If that was you, enter 7 as your chat ID."]
+    connect(home, "7")
+    assert telegram.stranger == ""
+    arrive(telegram, {"text": "Here I am."}, first=300)
+    arrive(telegram, {"text": "Buy my coins!", "chat": {"id": 9, "type": "private"}}, first=400)
+    assert telegram.stranger == "" and len(letters(home)) == 1  # he has written from his own, so this is a stranger
+
+
+def test_he_hears_whose_voice_he_does_not_change(home, telegram):
+    """`/voice Puck`, and she spoke on as Kore, whom she has chosen for herself."""
+    connect(home)
+    arrive(telegram, {"text": "/voice Puck"})
+    assert telegram.sent[-1] == "Default spoken voice set to `Puck` (Chirp 3 HD)."
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET identity = json_set(identity, '$.tts_voice', 'Kore')")
+    arrive(telegram, {"text": "/voice Puck"}, first=200)
+    assert "have chosen their own: Mica (`Kore`)" in telegram.sent[-1]
 
 
 def test_a_voice_message_with_a_caption_is_heard(home, telegram, monkeypatch):

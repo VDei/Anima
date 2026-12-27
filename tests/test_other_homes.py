@@ -454,6 +454,7 @@ def test_the_same_words_reach_everybody_they_are_meant_for(homes):
     for more in ({"to_being": "primary"}, {"to_being": "Nora"}, {"to_being": "Nora", "thread_id": "another"}):
         assert "Delivered" in write(**more) and "was not sent once more" in write(**more)
     assert len(there.letters()) == 3
+    assert "Delivered" in write(text=["Привіт!", "Як справи?"], to_being="Nora") and there.letters()[-1][1] == "Як справи?"
     first = write(text="How are you?")
     thread = re.search(r"thread=([\w-]+)", first)[1]
     assert "Delivered" in first and all("was not sent once more" in write(text="How are you?", **more) for more in ({"thread_id": thread}, {"thread_id": thread, "to_being": "primary"}))

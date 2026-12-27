@@ -294,6 +294,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     "telegram_configured": bool(world.config.get_telegram_token()),
                     "telegram_chat_id": world.config.telegram_chat_id,
                     "telegram_problem": telegram.problem if telegram else "",
+                    "telegram_stranger": telegram.stranger if telegram else "",
                     "provider_urls": {
                         pname: str(world.config.provider_settings(pname).get("base_url") or "")
                         for pname in ("splash", "unsloth")

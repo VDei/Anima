@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import threading
 import time
@@ -94,6 +95,16 @@ def test_what_google_has_spoken_counts_also_if_the_rest_fails(tmp_path: Path, mo
         with pytest.raises(TTSError):
             engine.synthesize(letter, cache_id="msg_1")
     assert 0 < sum(spoken) == engine.monthly_usage()["key_1"] <= 20_000
+
+
+@pytest.mark.parametrize("letter, spoken", [("Καλημέρα! Πώς είσαι σήμερα; Θα σου γράψω αργότερα.", False), ("おはようございます。今日は大阪に行きます。", False), ("Доброго ранку! У Токіо (東京) зараз вечір.", True), ("Dobrý den, jak se máte?", True)])
+def test_what_no_voice_can_read_comes_as_text(tmp_path: Path, monkeypatch, letter: str, spoken: bool) -> None:
+    """A Ukrainian voice read out a letter in Greek."""
+    engine = TTSEngine(Store(tmp_path / "anima.db"), Config(home=tmp_path))
+    monkeypatch.setattr(Config, "get_google_tts_keys", lambda self: [("key_1", "k1")])
+    monkeypatch.setattr(engine, "_synthesize_chunk", lambda key, **more: b"x")
+    with contextlib.nullcontext() if spoken else pytest.raises(TTSError, match="no voice here"):
+        engine.synthesize(letter)
 
 
 def test_a_long_row_of_signs_does_not_hold_up_a_voice_note() -> None:

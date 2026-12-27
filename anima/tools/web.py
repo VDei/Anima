@@ -80,7 +80,7 @@ _KV_SECRET_RE = re.compile(
 _ASSIGNED_RE = re.compile(  # for what she sends out: `password=abc`, `password: hunter2`, `password: sunflower.`, but not `Enter password: prompt hangs`
     r"(?i)\b(?:password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|auth[_-]?token|session[_-]?id"
     r"|csrf[_-]?token|cookie|signature)=['\"]?[^'\"\s&,;}]"
-    r"|\b(?:password|passwd|pwd|\u043f\u0430\u0440\u043e\u043b\u044c)\b['\"]?\s*:\s*['\"]?(?:(?=[^'\"\s,;]{0,99}\d)[^'\"\s,;]{4}|[^'\"\s,;.!?]{4,99}['\"]?\s*(?:[,;.!?]|\Z))"
+    r"|\b(?:password|passwd|pwd|\u043f\u0430\u0440\u043e\u043b\u044c)\b['\"]?\s*:\s*['\"]?(?:(?=[^'\"\s,;]{0,99}\d)[^'\"\s,;]{4}|[^'\"\s,;.!?()]{4,99}['\")]*\s*(?:[,;.!?]|\Z))"
     r"|\b(?:api[_-]?key|(?:access|refresh|id|auth|csrf)[_-]?token|client[_-]?secret|session[_-]?id)\b['\"]?\s*:\s*['\"]?(?=[^'\"\s,;]{0,99}(?:\d|(?-i:[a-z][A-Z])))[^'\"\s,;]{8}")
 _OPAQUE_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]{40})(?=[a-z0-9_-]*[A-Z])(?=[A-Z0-9_-]*[a-z])(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]+"
@@ -299,8 +299,8 @@ def with_bars(markup: str) -> str:
     return "".join(parts)
 
 
-def visible_text(markup: str, *, links: bool = False) -> str:
-    """The lines that a reader of the page sees, without style sheets, scripts and comments."""
+def shown_markup(markup: str) -> str:
+    """Without style sheets, scripts and comments."""
     out, at, hidden = [], 0, ""
     for m in _HIDDEN_MARKUP_RE.finditer(markup):
         token = m.group().lower().replace("!>", ">")
@@ -311,7 +311,12 @@ def visible_text(markup: str, *, links: bool = False) -> str:
             hidden = "-->" if token == "<!--" else "</" + token[1:]
     if not hidden:
         out.append(markup[at:])
-    text = _with_addresses(" ".join(out)) if links else " ".join(out)
+    return " ".join(out)
+
+
+def visible_text(markup: str, *, links: bool = False) -> str:
+    """The lines that a reader of the page sees."""
+    text = _with_addresses(shown_markup(markup)) if links else shown_markup(markup)
     text = re.sub(r"<(?![a-zA-Z/!?])", "&lt;", _LINE_END_RE.sub("\n<", text))  # "5 < 7" is no tag
     text = unescape(strip_tags(text))
     return "\n".join(line for line in (" ".join(part.split()) for part in text.splitlines()) if line)
@@ -842,6 +847,7 @@ def read_webpage(
     max_chars: int = MAX_TEXT_CHARS,
     tavily_api_key: str = "",
     hops: int = 5,
+    seen: tuple[Any, ...] = (),
 ) -> dict[str, Any]:
     safe_in_url = scrub_url_credentials(url, tavily_api_key)
     ok, reason = _is_public_url(url, resolve_dns=True, check_query_secrets=True)
@@ -878,8 +884,8 @@ def read_webpage(
             on = _LEADS_ON_RE.search(_NOT_SHOWN_RE.sub("", decoded)) if hops and len(text) < 200 else None
             there = urllib.parse.urljoin(resp.geturl(), unescape(on[1])) if on else ""
             here, to = ((one.scheme, one.netloc, one.path or "/", one.query) for one in map(urllib.parse.urlsplit, (resp.geturl(), there)))
-            if there and to != here:  # a browser goes there by itself, and shows this one before
-                further = read_webpage(there, timeout=timeout, max_chars=max_chars, tavily_api_key=tavily_api_key, hops=hops - 1)
+            if there and to not in (here, *seen):  # a browser goes there by itself, and shows this one before. Two boards can take turns
+                further = read_webpage(there, timeout=timeout, max_chars=max_chars, tavily_api_key=tavily_api_key, hops=hops - 1, seen=(here, *seen))
                 if not text:
                     return further
                 text += f"\n[This page leads on to {further['url']}]\n{further['text'] if further['ok'] else further['error']}"

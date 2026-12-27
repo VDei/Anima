@@ -1374,7 +1374,8 @@ class EmailChannel:
                     warnings.extend(parsed["receipt_omissions"])  # without the names of his files: a companion can read this at her monitor
                     header_line += "\n[Incomplete email. " + " ".join(parsed["omissions"]) + "]"
                 body_wrapped = wrap_untrusted_external(f"email:{sender_addr}", body)
-                other = _one_line(self._answers_to(parsed))
+                # Only the addresses: the names are words of a stranger, and this line is the home's own.
+                other = self._answers_to(parsed) and ", ".join(re.sub(r"[^\w.@+-]", "", address) for _, address in parsed["answers"][:3])
                 full_text = f"{header_line}\n{IN_HIS_NAME.format(other) if other else HIS_WORD}\n{body_wrapped}"
                 if doc_notes:
                     full_text += "\n\n" + "\n\n".join(doc_notes)
@@ -1576,7 +1577,7 @@ class EmailChannel:
             if sending:
                 raise
             if smtp is None:
-                raise RuntimeError(f"There is no server {host}. No message was submitted. Correct the SMTP host in the settings." if isinstance(exc, socket.gaierror) else
+                raise RuntimeError(f"The server {host} was not found. No message was submitted. If this computer is online, correct the SMTP host in the settings." if isinstance(exc, socket.gaierror) else
                                    f"{host} does not answer on port {port}. No message was submitted." + (
                     f" Some providers take mail only on port 465. Then enter `{host}:465` as the SMTP host." if port != 465 else "")) from exc
             raise RuntimeError("SMTP disconnected before sending. No message was submitted.") from exc

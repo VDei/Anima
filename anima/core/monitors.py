@@ -2238,6 +2238,12 @@ class MonitorEngine:
                  "warnings": warnings}
         if issues:
             nothing_new = {one.split()[0] for one in issues} <= {str(one).split(" ")[0] for one in before}
+            state["steps"] = steps = {re.sub(r"-?\d+$", "", kind): int(re.search(r"-?\d+$", kind)[0]) for kind in kinds}
+            key, since = f"sys_metric:{name}:", (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat(timespec="seconds")
+            told = [json.loads(row["detail"]).get("steps") or {} for row in self.store.query(
+                "SELECT detail FROM life_signals WHERE being_id=? AND substr(dedup_key, 1, ?)=? AND created_at > ?", (being_id, len(key), key, since))]
+            if nothing_new and all(any(one.get(kind, -99) >= step for one in told) for kind, step in steps.items()):
+                return emitted, state  # he has heard of it when it was as bad or worse. On the way back it is no news
             sig = self.record_signal(
                 still_current=still_current,
                 being_id=being_id,

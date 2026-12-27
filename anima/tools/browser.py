@@ -37,6 +37,8 @@ from typing import Any
 from .web import _LOCAL_SUFFIXES, _REBINDING_SUFFIXES, _is_public_ip, _is_public_url, proxy_handlers
 
 MAX_PICTURE_HEIGHT = 4000
+_TO_PRESS = ("button", "link", "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "switch", "treeitem")
+_FIELDS = "input, textarea, select, [contenteditable]"
 _NO_HEADING = ":not(:is(h1, h2, h3, h4, h5, h6), :is(h1, h2, h3, h4, h5, h6) *)"
 
 log = logging.getLogger("anima.browser")
@@ -89,7 +91,8 @@ _DOM_INSPECT_JS = r"""
     ref += 1;
   }
   // Between two cells of a table stands a tab, also behind an empty one. In a listing it is only an indent.
-  const gone = (one) => one && (window.getComputedStyle(one).display === 'none' || gone(one.assignedSlot ?? one.parentElement ?? one.getRootNode().host));
+  const gone = (one) => one && (window.getComputedStyle(one).display === 'none' || one.parentElement?.shadowRoot && !one.assignedSlot  // it has no place there yet
+    || gone(one.assignedSlot ?? one.parentElement ?? one.getRootNode().host));
   const own = roots.slice(1).filter((root) => !gone(root.host)).map((root) => [root.host.getBoundingClientRect().top, [...root.children].filter((one) => window.getComputedStyle(one).display !== 'none')
     .map((one) => one.innerText).join('\n')]).sort(([one], [other]) => one - other);
   let shown = [document.body ? document.body.innerText : '', ...own.map(([, text]) => text)].join('\n');
@@ -436,20 +439,25 @@ class LocalPlaywrightController:
             said = re.compile(rf"^\s*{words}\s*$", re.IGNORECASE)  # a site can show `Menu` as `MENU`
             among = re.compile(rf"(?:^|[^\w\u0080-\uffff]){words}(?![\w\u0080-\uffff])", re.IGNORECASE)  # `Subscribe now`, but not `Unsubscribe`
 
-            def named(exact: bool) -> list[Callable[[], Any]]:
+            def named(name: Any, exact: bool) -> list[Callable[[], Any]]:
                 """The fields that somebody sees. A picture, a part of the page or a closed window can have the same name."""
-                return [lambda: page.get_by_label(raw, exact=exact).and_(page.locator("input, textarea, select, [contenteditable]")).locator("visible=true"),
-                        lambda: page.get_by_placeholder(raw, exact=exact).locator("visible=true")]
+                return [lambda: page.get_by_label(name, exact=exact).and_(page.locator(_FIELDS)).locator("visible=true"),
+                        lambda: page.get_by_placeholder(name, exact=exact).locator("visible=true")]
 
             def shows(what: re.Pattern[str]) -> list[Callable[[], Any]]:
-                return [lambda role=role: page.get_by_role(role).filter(has_text=what) for role in ("button", "link")]
+                return [lambda role=role: page.get_by_role(role).filter(has_text=what) for role in _TO_PRESS]
 
-            # What shows these words comes before a picture that only a screen reader calls so, and before the heading above it.
-            ways = [*(named(True) if typing else [*shows(said), lambda: page.get_by_text(raw, exact=True).and_(page.locator(_NO_HEADING)).locator("visible=true"),
-                                                  *(lambda role=role: page.get_by_role(role, name=said) for role in ("button", "link"))]),
+            # What can be pressed and shows these words comes before a picture that only a screen reader calls so, and both before the label of a field or
+            # a heading above them.
+            marked = re.compile(rf"^\s*{words}\s*(?:[*:]|\([^()]*\)|\s)*$", re.IGNORECASE)  # `City *`, `Phone (optional):`
+            # The list names a field without a label by its title or its name.
+            by_name = [lambda: page.get_by_title(raw, exact=True).and_(page.locator(_FIELDS)).locator("visible=true"),
+                       lambda: page.locator(f"[name={json.dumps(raw)}]").and_(page.locator(_FIELDS)).locator("visible=true")]
+            ways = [*([*named(raw, True), *named(marked, False), *by_name] if typing else [*shows(said), *(lambda role=role: page.get_by_role(role, name=said) for role in ("button", "link")),
+                                                  lambda: page.get_by_text(raw, exact=True).and_(page.locator(_NO_HEADING)).locator("visible=true")]),
                     lambda: page.get_by_text(raw, exact=True).locator("visible=true"), lambda: page.get_by_text(said).locator("visible=true"),
                     lambda: page.locator(raw),  # 'Details' is also the name of a tag
-                    *(named(False) if typing else shows(among)), lambda: page.get_by_text(raw, exact=False).locator("visible=true")]
+                    *(named(raw, False) if typing else shows(among)), lambda: page.get_by_text(raw, exact=False).locator("visible=true")]
             for way in ways:
                 with contextlib.suppress(Exception):  # what she names is no selector
                     if (found := way().first).count():

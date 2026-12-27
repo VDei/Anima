@@ -202,6 +202,7 @@ class TelegramBridge:
         self._last_poll = "", ""  # with which token, and why Telegram has handed out no messages
         self._told_problems: set[tuple[str, str]] = set()
         self._refused_album = ""
+        self._strangers: list[str] = []
         self._unsaved: dict[tuple[str | None, str], Any] = {}  # what Telegram has taken, as long as the database cannot save that
         self._unsaved_context: dict[str, Any] = {}
 
@@ -214,6 +215,13 @@ class TelegramBridge:
         """Why Telegram hands out no messages. What it has said about a token that was corrected since does not count."""
         token, problem = self._last_poll
         return problem if token == self.world.config.get_telegram_token() else ""
+
+    @property
+    def stranger(self) -> str:
+        """The chat from which somebody has written to the bot, as long as nobody has from the one that is set. With a wrong digit there, the bot is silent to him."""
+        current = str(self.world.config.telegram_chat_id or "").strip()
+        others = [chat for chat in self._strangers if chat != current and not chat.startswith("-")]
+        return others[-1] if current and others and not self.world.store.query_one("SELECT 1 FROM messages WHERE sender_type = 'creator' AND channel = 'telegram' LIMIT 1") else ""
 
     def _current_token(self) -> str:
         # Recheck the pairing per request, including multipart uploads and
@@ -529,7 +537,7 @@ class TelegramBridge:
         previous = self.world.store.kv_get("telegram_sent_context", {}).get(f"{chat_id}:{message_id}")
         legacy_quote = json.dumps(previous, ensure_ascii=False) if isinstance(previous, str) and previous else None
         res = self.world.handle_creator_input(
-            f"[Creator changed their Telegram reaction on {'their own message' if his else f'message #{message_id}'}: {old_label} → {new_label}]",
+            self._dated(f"[Creator changed their Telegram reaction on {'their own message' if his else f'message #{message_id}'}: {old_label} → {new_label}]", reaction),
             reply_context=context,
             legacy_reply_context=legacy_quote,
             being_id=sender,
@@ -632,6 +640,10 @@ class TelegramBridge:
     @staticmethod
     def _why_unheard(exc: Exception) -> str:
         if isinstance(exc, urllib.error.HTTPError):
+            if exc.code in (400, 401, 403):  # Gemini says 400 to a wrong key, and says so in words
+                with contextlib.suppress(Exception):
+                    if exc.code != 400 or "API key" in exc.read(20_000).decode("utf-8", errors="replace"):
+                        return "key_refused"
             return "redirect_blocked" if exc.code in (301, 302, 303, 307, 308) else "rate_limited" if exc.code == 429 else "http_error"
         return "network_error" if isinstance(exc, OSError) else "bad_response"
 
@@ -884,7 +896,7 @@ class TelegramBridge:
                                            "Run `anima doctor` on its computer soon: it names the newest sound copy.")
             self._note("telegram_told_of_damage", damaged)
         rows = self.world.store.query(
-            "SELECT m.id, m.sender_id, m.content, m.want_voice, m.attachments, b.name AS sender_name, b.identity AS sender_identity "
+            "SELECT m.id, m.sender_id, m.content, m.want_voice, m.attachments, m.created_at, b.name AS sender_name, b.identity AS sender_identity "
             "FROM messages m LEFT JOIN beings b ON b.id = m.sender_id "
             "WHERE m.sender_type = 'being' AND m.recipient_type = 'creator' AND m.delivered_telegram = 0 "
             "ORDER BY m.id ASC LIMIT 10"
@@ -894,6 +906,11 @@ class TelegramBridge:
         for row in rows:
             mid = int(row["id"])
             prefix = f"[{row['sender_name'] or row['sender_id']}]\n" if row["sender_id"] != "primary" else ""
+            whole, late = prefix + row["content"], ""
+            if row["content"].strip():  # with the bot blocked for three days, `The plumber comes tomorrow` read like news of today
+                with contextlib.suppress(ValueError):
+                    late = written_earlier(datetime.fromisoformat(row["created_at"].replace("Z", "+00:00")).timestamp(), self.world.config.get_timezone())
+                whole = f"{whole}\n\n{late}".rstrip() if late else whole  # at its end, so that a letter that has gone out in part goes on at the same place
             want_voice = bool(row.get("want_voice"))
             being_voice = None
             if row.get("sender_identity"):
@@ -917,7 +934,7 @@ class TelegramBridge:
                 speaks = has_tts and not re.fullmatch(r"\[Sent file: [^\n]*\]", row["content"])  # else there is nothing to be spoken
                 if mode == "auto" and want_voice and speaks and not self._noted(mute_key):
                     if leaves_something_out(row["content"]):
-                        self._send_text_once(chat_id, prefix + row["content"], text_key)
+                        self._send_text_once(chat_id, whole, text_key)
                     # Resume partial multi-part voice delivery without sending duplicate text after part 1 succeeded.
                     try:
                         synthesized = self.world.tts.synthesize(
@@ -926,7 +943,7 @@ class TelegramBridge:
                             audio_encoding="OGG_OPUS",
                             cache_id=f"msg_{mid}",
                         )
-                        self._send_voice_parts(chat_id, synthesized, mid, row["content"], prefix.strip())
+                        self._send_voice_parts(chat_id, synthesized, mid, row["content"], f"{prefix.strip()} {late}".strip())
                     except Exception as vexc:
                         if int(self._noted(part_key, 0) or 0) > 0:
                             log.warning("Partial voice delivery interrupted for #%s; will resume remaining parts: %s", mid, vexc)
@@ -935,12 +952,12 @@ class TelegramBridge:
                         if isinstance(vexc, TTSError):  # while Telegram takes no letters, each round would buy the first parts of it again
                             self._note(mute_key, True)
                         try:
-                            self._send_text_once(chat_id, prefix + row["content"], text_key)
+                            self._send_text_once(chat_id, whole, text_key)
                         finally:
                             if self._noted(text_key, 0):  # what he has begun to read comes in writing to its end
                                 self._note(mute_key, True)
                 elif mode == "always" and speaks:
-                    self._send_text_once(chat_id, prefix + row["content"], text_key)
+                    self._send_text_once(chat_id, whole, text_key)
                     try:
                         synthesized = self.world.tts.synthesize(
                             row["content"],
@@ -952,7 +969,7 @@ class TelegramBridge:
                     except Exception as vexc:
                         log.warning("Telegram voice attachment skipped for #%s: %s", mid, vexc)
                 else:
-                    self._send_text_once(chat_id, prefix + row["content"], text_key)
+                    self._send_text_once(chat_id, whole, text_key)
 
                 self._send_outgoing_attachments(chat_id, str(row["sender_id"]), row.get("attachments"), mid)
 
@@ -1421,6 +1438,8 @@ class TelegramBridge:
         key = self._sent_key(chat_id, msg.get("message_id") or 0)
         paired = chat_id == str(self.world.config.telegram_chat_id or "").strip()
         before = self.world.store.telegram_letter("inbound", key) if paired else None  # not of a command, nor of what was refused or has never arrived
+        if before and re.match(r"\[message #\d+\] ", before["text"]):
+            before = {**before, "text": ""}  # it had no words
         named, text = (None, text) if author else self._addressed(text)
         elsewhere = named is not None and named != (before or {}).get("sender")
         shows = any(msg.get(kind) for kind in _ATTACHMENTS)  # with the same words it is another picture
@@ -1433,6 +1452,7 @@ class TelegramBridge:
         known_as = f"[Forwarded. Written by {author}] {text}" if author else text
         if before and text and before["text"] not in (text, known_as):  # it also comes if only the picture of a link or a button has changed
             shown = wrap_untrusted_external("telegram:forwarded", f"Written by {author}\n\n{text}") if author else text
+            shown += "\n[A new picture or file does not come with a change. If they mean one, ask them to send it as a new message.]" * shows
             who = "A bot has changed what it had written for your creator" if author else "Your creator has changed an earlier message"
             res = self.world.handle_creator_input(
                 self._dated(f"[{who}. It says now:]\n{shown}", msg), being_id=before["sender"], channel="telegram",
@@ -1495,6 +1515,10 @@ class TelegramBridge:
 
             allowed, newly_paired, chat_id = self._claim_or_check_chat(msg)
             if not allowed:
+                if chat_id and chat_id not in self._strangers and len(self._strangers) < 20:
+                    self._strangers.append(chat_id)
+                    log.warning("Somebody has written to the bot from chat %s, and it answers only to chat %s. If that was you, enter %s as your chat ID.",
+                                chat_id, self.world.config.telegram_chat_id, chat_id)
                 self._advance_offset(uid + 1)
                 continue
             scope = self._destination.get()
@@ -1539,6 +1563,7 @@ class TelegramBridge:
                 if not found:
                     # Reject before downloading any media. A missing or ambiguous
                     # address never grants permission to deliver to primary.
+                    self._rest_of_a_long_letter(msg, chat_id, "", addressed=True, forwarded=False)  # what comes right behind it was meant for the same one
                     self._advance_offset(uid + 1)
                     self._send_notice(chat_id, "Unknown or ambiguous recipient. Please resend using @<being-id>.")
                     continue
@@ -1554,6 +1579,10 @@ class TelegramBridge:
 
             if not home_command and not album:
                 being_id = self._rest_of_a_long_letter(msg, chat_id, being_id, addressed=address or isinstance(replied, dict), forwarded=bool(author))
+                if not being_id:  # its beginning, or the comment on it, has named nobody
+                    self._advance_offset(uid + 1)
+                    self._send_notice(chat_id, "What you sent with it has not reached anybody either. Please send it again, too.")
+                    continue
             if not home_command and (address or album or being_id != "primary" or isinstance(replied, dict)):
                 with store.tx():
                     bindings = store.kv_get("telegram_recipients", {})
@@ -1569,7 +1598,7 @@ class TelegramBridge:
             telegram_context = None
             if isinstance(msg.get("message_id"), int) and msg["message_id"] > 0:
                 bot_id = self._current_token().rpartition(":")[0]
-                telegram_context = (self._sent_key(chat_id, msg["message_id"], bot_id), f"[Forwarded. Written by {author}] {text}" if author else text)
+                telegram_context = (self._sent_key(chat_id, msg["message_id"], bot_id), f"[Forwarded. Written by {author}] {text}" if author and text else text)
 
             # Keep commands separate from generated file notes and extracted content.
             caption_command = text if not author and is_creator_command(text) and (voice_obj or photos or has_doc or has_anim or described) else ""
@@ -1605,6 +1634,8 @@ class TelegramBridge:
                     text = f"[Voice message]: {wrap_untrusted_external('telegram:forwarded', heard) if author else heard}"
                 elif self._last_stt_reason in ("rate_limited", "http_error", "network_error", "redirect_blocked", "bad_response", "download_error", "local_error"):
                     text = f"[Creator sent a voice message, but speech-to-text is temporarily unavailable ({self._last_stt_reason}).]"
+                elif self._last_stt_reason == "key_refused":
+                    text = "[Creator sent a voice message, but the speech-to-text service refuses the key of this home. That does not pass by itself. Tell them to correct the key in the settings.]"
                 elif self._last_stt_reason in ("oversized_audio", "empty_transcript"):
                     text = f"[Creator sent a voice message, but the audio could not be transcribed ({self._last_stt_reason}).]"
                 else:
@@ -1824,7 +1855,8 @@ class TelegramBridge:
                     if reply_target and reply_target != being_id:
                         name = self.world.names_of([reply_target])
                         his = store.telegram_letter("inbound", self._sent_key(chat_id, replied.get("message_id", 0)))
-                        quoted = f"[{'Your creator to ' * bool(his)}{name}]\n" + (quoted.removeprefix(f"[{name}]\n") or "(a message without words)")
+                        quoted = f"[{'Your creator to ' * bool(his)}{name}]\n" + (
+                            re.sub(r"^\[message #\d+\] ", "", quoted.removeprefix(f"[{name}]\n")) or "(a message without words)")  # a number that she cannot look up
                     reply_context = self._quote(quoted) if replied.get("message_id") else legacy_quote
                     if replied.get("message_id") and not quoted and (replied.get("text") or replied.get("caption")):
                         reply_context = "(an older message, whose words are not at hand here)"
@@ -1838,7 +1870,8 @@ class TelegramBridge:
             if address and not text and not attachments:
                 if not reply_context:
                     self._advance_offset(uid + 1)
-                    self._send_notice(chat_id, "This message holds only a name, so nobody has got it. Please send the name and your words together, as a new message.")
+                    self._send_notice(chat_id, f"This message holds only a name. What you forward together with it goes to {self.world.names_of([being_id])}. "
+                                               "Your own words have to stand in the same message as the name.")
                     continue
                 text = "[Creator shows you this message]"
 
@@ -1860,6 +1893,10 @@ class TelegramBridge:
                 if (command_in(text) in ("/allow_computer", "/approve_computer", "/deny_computer")
                         and chat == f"{bot}:{chat_id}" and (msg.get("message_id") or 0) < number):
                     raise _CommandReplay("You sent this before you could read the last question about Computer Use, so it changes nothing.")
+                waited = time.time() - (msg.get("date") or time.time())
+                if command_in(text) in ("/allow_computer", "/approve_computer") and waited > 900:  # somebody else may sit there by now
+                    raise _CommandReplay(f"You sent this {waited / 3600:.1f} hours ago, and it has reached this home only now. So nobody has got access to the computer. "
+                                         "Send it again if you want to allow it now.")
                 self._advance_offset(uid + 1)
                 return route_id
 
@@ -1890,6 +1927,8 @@ class TelegramBridge:
                 continue
             if (res.get("command") or not res.get("ok")) and int(store.kv_get("telegram_offset", 0) or 0) <= uid:
                 self._advance_offset(uid + 1)
+            if caption_command and res.get("command") and not res.get("reply"):  # `/dream` answers only when it is done
+                self._send_notice(chat_id, "Attachment not delivered. Send it separately.")
             if res.get("reply"):
                 note = "\nAttachment not delivered. Send it separately." if caption_command else ""
                 number = self._send_notice(chat_id, res["reply"] + note)

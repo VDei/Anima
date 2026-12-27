@@ -11,6 +11,7 @@ import shlex
 import socket
 import sqlite3
 import urllib.parse
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any, Callable
@@ -134,11 +135,13 @@ def _what_to_write(args: dict[str, Any]) -> tuple[str, str]:
     return content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, indent=2), mode
 
 
-def _ask_for_mode(args: dict[str, Any], there: str, content: str, what: str) -> None:
-    """Many models leave `mode` out, also when they only add the line of today to a diary. What was there before, she could not read any more."""
-    lines = [line for line in map(str.strip, there.splitlines()) if line]
-    if not str(args.get("mode") or "").strip() and 2 * sum(line in content for line in lines) < len(lines):
-        raise ValueError(f"{what} holds {len(there):,} characters already. Say mode='append' to add your text at the end, or mode='replace' to put it in their place. Nothing was written.")
+def _ask_for_mode(args: dict[str, Any], there: str | None, content: str, what: str) -> None:
+    """Many models leave `mode` out, also when they only add the line of today to a diary. What was there before, she could not read any more.
+    `Morning pill: taken` stands there for each day, so equal lines count one by one, and a form can have only one line that differs."""
+    lines = Counter(line for line in map(str.strip, (there or "").splitlines()) if line)
+    if not str(args.get("mode") or "").strip() and (there is None or lines - Counter(map(str.strip, content.splitlines()))):
+        held = f"more than {BeingRoom.MAX_FILE_BYTES:,} bytes" if there is None else f"{len(there):,} characters"
+        raise ValueError(f"{what} holds {held} already. Say mode='append' to add your text at the end, or mode='replace' to put it in their place. Nothing was written.")
 
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -450,7 +453,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "run_shell",
-        "description": "Run a shell command on your server to install dependencies, configure services, or work with tools (Server Mode only; the usual commands that would delete the memory database or its copies are refused).",
+        "description": "Run a shell command (bash) on your server to install dependencies, configure services, or work with tools (Server Mode only; the usual commands that would delete the memory database or its copies are refused).",
         "parameters": _schema(
             {
                 "command": {"type": "string", "description": "Shell command to execute."},
@@ -546,6 +549,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "mcp",
         "description": (
             "Connect to and invoke ANY external or self-built Model Context Protocol (MCP) server (stdio or HTTP — e.g. GitHub, Notion, Linear, Slack, Google Calendar, or custom MCP servers you write in room/, which needs Server Mode). "
+            "An http server has to take a token or a key: a sign-in in the browser (OAuth) is not possible. "
             "Use action='propose' to request creator approval for registering a new MCP server; once approved, use 'tools' and 'call'. "
             "Every call is a session of its own, so a server does not remember an open page or a login from the call before. An answer has to come within two minutes."
         ),
@@ -747,7 +751,7 @@ def sleep_problem(decision: dict[str, Any], args: dict[str, Any], zone: tzinfo |
     here = datetime.now(timezone.utc).astimezone(zone)
     if decision["too_soon"]:
         return f"It is {here:%H:%M}, and you wake up in 15 minutes at the earliest. If somebody counts on an earlier time, tell them now." + (
-            f" If you mean another day, name it as well: `{here + timedelta(days=1):%Y-%m-%d} {decision['wake_at'][:20]}`." if re.match(r"\d{1,2}(?!\d)", decision["wake_at"]) else "")
+            f" If you mean another day, name it as well: `{here + timedelta(hours=hours_until(decision['wake_at'], here, zone)):%Y-%m-%d} {decision['wake_at'][:20]}`." if re.match(r"\d{1,2}(?!\d)", decision["wake_at"]) else "")
     if decision["odd_word"]:
         return (f"`wake_at` is a time on the clock here ({here:%Z}), and `{decision['odd_word']}` behind it is not understood. "
                 f"For another zone write `10:00-05:00`, for another day `{here + timedelta(days=2):%Y-%m-%d} 10:00`.")
@@ -1073,7 +1077,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             value = args.get("value")
             if value is None:
                 return "Error: value is required."
-            update_being_identity(ctx.store, ctx.being_id, section=section, value=value if section in ("values", "rules") else _in_words(value), episode_id=ctx.episode_id)
+            update_being_identity(ctx.store, ctx.being_id, section=section, value=[_in_words(one, " / ") for one in value] if section in ("values", "rules") and isinstance(value, list) else _in_words(value), episode_id=ctx.episode_id)
             if ctx.on_event:
                 ctx.on_event("identity_updated", {"being_id": ctx.being_id, "section": section})
             return f"Updated your self-description section '{section}' (previous version archived)."
@@ -1348,7 +1352,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
 
         if name == "message_being":
             target_ref = str(args.get("to") or "").strip()
-            text = str(args.get("text") or "").strip()
+            text = _in_words(args.get("text") or "").strip()
             if not target_ref or not text:
                 return "Error: 'to' and 'text' are required."
             target = resolve_being(ctx.store, target_ref)
@@ -1485,7 +1489,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 str(args.get("command") or ""),
                 home=ctx.config.home,
                 default_cwd=room.root,
-                cwd=str(args.get("cwd") or ""),
+                cwd="" if str(args.get("cwd") or "").strip().lower() in _NOTHING else str(args["cwd"]),  # a folder called `None` would be a new, empty one
                 timeout=float(args.get("timeout") or 60.0),
             )
             ctx.store.log_event("server_shell", {"command": str(args.get("command") or "")[:300], "ok": res.get("ok")}, being_id=ctx.being_id)
@@ -1597,14 +1601,14 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if ctx.federation is None:
                 return "Federation hub is not available."
             args = {key: "" if key in ("to_being", "thread_id", "topic") and str(value).strip().lower() in _NOTHING else value for key, value in args.items()}
-            peer, words = str(args.get("peer") or "").strip(), str(args.get("text") or "").strip()
+            peer, words = str(args.get("peer") or "").strip(), _in_words(args.get("text") or "").strip()
             letter = (one_key(peer), *(str(args.get(key) or "").strip() for key in ("to_being", "thread_id")), words)
             if letter in ctx.told_peers and _has_got_it(ctx, "peer", lambda one: one["content"].endswith(f"] {words}"), peer):
                 return f"'{peer}' has got this very letter from you in this waking, so it was not sent once more."
             res = ctx.federation.send_to_peer(
                 from_being_id=ctx.being_id,
                 peer_name=str(args.get("peer") or ""),
-                text=str(args.get("text") or ""),
+                text=words,
                 topic=str(args.get("topic") or ""),
                 to_being=str(args.get("to_being") or ""),
                 thread_id=str(args.get("thread_id") or ""),

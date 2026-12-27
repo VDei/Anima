@@ -207,6 +207,12 @@ def detect_language_code(text: str, default: str = "uk-UA") -> str:
     return default
 
 
+def _foreign_script(text: str) -> bool:
+    """Greek or Japanese, for example. No voice here can read it."""
+    letters = [ch for ch in text if ch.isalpha()]
+    return sum(not (ch < "\u0250" or "\u0400" <= ch <= "\u052f" or "\u1e00" <= ch <= "\u1eff") for ch in letters) * 2 > len(letters)
+
+
 def _letter_language(sentences: list[str]) -> str:
     """The language of a letter, by its words but not by names: François, Las Vegas or «Мы» can stand in a letter of any language."""
     found = [word for sent in sentences for n, word in enumerate(re.findall(r"\w+", sent)) if not n or word[0].islower()]
@@ -603,6 +609,8 @@ class TTSEngine:
         chunks = split_chunks(text)
         if not chunks:
             raise TTSError("Nothing to speak after cleaning text.")
+        if not language_code and _foreign_script(" ".join(chunks)):
+            raise TTSError("There is no voice here for the letters of this text.")
 
         ext = "ogg" if audio_encoding == "OGG_OPUS" else "mp3"
         vname = normalize_voice_name(voice_name, default=self.config.tts_voice)

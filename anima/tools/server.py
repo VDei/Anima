@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import os
 import py_compile
 import re
@@ -47,6 +48,14 @@ def _repo_root(config: Any) -> Path:
 _RM_RE = re.compile(r"\s*(?:(?:sudo|then|do|else|time|[{!])\s+)*rm\s")
 
 
+def _each(word: re.Match[str]) -> str:
+    """`dist/{css,js}` is two words for bash."""
+    if "{" not in word[0] or "," not in word[0]:
+        return word[0]
+    ways = itertools.product(*(part[1:-1].split(",") if part[:1] == "{" and part[-1] == "}" and "," in part else [part] for part in re.split(r"(\{[^{}]*\})", word[0])))
+    return " ".join("".join(way) for way in itertools.islice(ways, 100))
+
+
 def _spelled_out(command: str, *, names: bool = False) -> str:
     """A command with whole paths in place of those like `../../backups`, which mean another folder after each `cd`. With `names` also in `rm backups`."""
     here, steps = "/", re.split(r"([;&|()\n]+)", command)
@@ -69,7 +78,7 @@ def _looks_destructive_to_self(command: str, home: Path, work_dir: Path) -> str 
         return str(name).replace(" ", "\0")
 
     said = re.sub(r"\\ |(['\"])[^'\"\n]*\1", lambda part: whole(part[0]), command.replace("\\\n", " "))
-    text = re.sub(r"['\"\\]", "", f"cd {whole(work_dir)};{said}").lower()
+    text = re.sub(r"[^\s;&|()]+", _each, re.sub(r"['\"\\]", "", f"cd {whole(work_dir)};{said}").lower())
     for name, path in (("${home}", user), ("$home", user), ("~/", f"{user}/"), ("${anima_home}", place), ("$anima_home", place)):
         text = text.replace(name, whole(path))
     text = re.sub(r"\bcd(?:[ \t]+~)?[ \t]*(?=[;&|)\n]|$)", f"cd {whole(user)}", text)
@@ -184,6 +193,7 @@ def run_shell_command(
         proc = subprocess.Popen(
             cmd,
             shell=True,
+            executable=None if os.name == "nt" else shutil.which("bash"),  # models write for bash, and /bin/sh of Debian does some of it otherwise, without a word
             cwd=str(work_dir),
             stdin=subprocess.DEVNULL,  # not the terminal in which the home runs
             stdout=subprocess.PIPE,
@@ -522,6 +532,7 @@ def _self_code(config: Any, being_id: str, act: str, path: str, content: str, re
             "path": str(target.relative_to(repo)),
             "committed": committed,
             "check_output": check_output[:1000],
+            "note": "Saved. The home that runs now goes on with the old code until its next restart. Say so to your creator if they wait for this change.",
         }
 
     if act == "history":

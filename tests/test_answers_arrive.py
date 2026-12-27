@@ -1191,6 +1191,7 @@ def test_of_many_letters_two_at_most_want_an_answer_of_their_own(home, kinds, le
 
 @pytest.mark.parametrize("call, sent", [
     (("message_creator", {"text": "The train leaves at nine."}), "SELECT COUNT(*) AS n FROM messages WHERE recipient_type='creator'"),
+    (("message_creator", {"text": ["Hi!", "The train leaves at nine."]}), "SELECT COUNT(*) AS n FROM messages WHERE recipient_type='creator'"),
     (("message_being", {"to": "Nora", "text": "Hello!"}), "SELECT COUNT(*) AS n FROM messages WHERE recipient_id!='primary' AND sender_id='primary'"),
     (("remember", {"content": "The train leaves at nine."}), "SELECT COUNT(*) AS n FROM memories"),
     (("request_approval", {"action_type": "external_action", "summary": "Buy a ticket"}), "SELECT COUNT(*) AS n FROM pending_approvals"),
@@ -2226,6 +2227,22 @@ def test_a_promise_that_he_moves_to_an_earlier_hour_comes_then(home, second, wak
     assert len(home.store.query("SELECT 1 FROM episodes")) == before + 1 and "Sleep deferred" not in str(conversation(home))
 
 
+@pytest.mark.parametrize("hours, later, asked", [(0.33, 9, True), (0.33, 1, False), (0.5, 9, True), (1, 5, False), (3, 9, False), (3, 12, True)])
+def test_a_short_timer_that_he_sets_anew_is_not_taken_for_the_old_one(home, monkeypatch, hours, later, asked):  # noqa: F811
+    """`I have put in new ones. Remind me in 20 minutes of the eggs.` It was nine minutes after the first, and the reminder came after eleven."""
+    goes_to_sleep(home, "Remind me of the eggs.", summary="I will.", wake_in_hours=hours, intention="Remind him of the eggs.")
+    with home.store.tx() as c:  # as if that had been some minutes ago
+        for field in ("alarm", "alarm_set_at"):
+            before = datetime.fromisoformat(home.get_being()["state"][field].replace("Z", "+00:00")) - timedelta(minutes=later)
+            c.execute("UPDATE beings SET state = json_set(state, ?, ?)", (f"$.{field}", before.isoformat(timespec="seconds")))
+        c.execute("UPDATE beings SET next_wake_at = json_extract(state, '$.alarm')")
+    replies = iter([tool("message_creator", text="Fine."), *([tool("sleep", summary="Yes.", wake_in_hours=hours, intention="Remind him of the eggs.")] * (1 + asked))])
+    home.router.complete_with_failover.side_effect = lambda *a, **k: next(replies)
+    home.handle_creator_input("I have put in new ones. The same again, please.", wake_async=False)
+    end = home.get_being()["next_wake_at"]
+    assert not list(replies) and (end > in_hours(hours - 0.02) if asked else in_hours(hours - later / 60 - 0.02) < end < in_hours(hours - later / 60 + 0.02))
+
+
 @pytest.mark.parametrize("then", [{}, {"wake_in_hours": 8}, {"intention": "done"}])
 @pytest.mark.parametrize("first", [{"intention": "done"}, {"intention": "done", "wake_in_hours": 8}])
 def test_a_promise_that_he_takes_back_is_gone_also_if_her_call_was_put_off(home, first, then):  # noqa: F811
@@ -2755,6 +2772,21 @@ def test_the_question_about_a_plan_in_other_small_words_is_the_right_one(home): 
     assert "is planned for" in str(conversation(home)) and state["intention"] == "Next: remind him of the bank." and in_hours(2.9) < state["alarm"] < in_hours(3.1)
 
 
+@pytest.mark.parametrize("first, second", [
+    ("Remind him of the pill tomorrow.", "Remind him of the pill today."), ("Remind him to read the contract.", "Remind him to send the contract."), ("Call his mother.", "Write to his mother."), ("Нагадати йому завтра про ліки.", "Нагадати йому сьогодні про ліки."),
+])
+@pytest.mark.parametrize("answer", [{}, "both"], ids=["alone", "both"])
+def test_two_promises_about_the_same_thing_keep_their_hours(home, first, second, answer):  # noqa: F811
+    """`Remind me tomorrow of the pill`, and then `And today in two hours as well`. The second sentence looked like the first one once more, and both came tomorrow."""
+    goes_to_sleep(home, "Remind me in twenty hours.", summary="I will.", wake_at=in_words(20), intention=first)
+    then = {"wake_in_hours": 2, "intention": f"{first} {second}"} if answer else {}
+    replies = iter([tool("message_creator", text="Fine."), tool("sleep", summary="Yes.", wake_in_hours=2, intention=second), tool("sleep", summary="Yes.", **then)])
+    home.router.complete_with_failover.side_effect = lambda *a, **k: next(replies)
+    home.handle_creator_input("And in two hours as well.", wake_async=False)
+    state = home.get_being()["state"]
+    assert first in state["intention"] and second in state["intention"] and in_hours(1.9) < state["alarm"] < in_hours(2.1)
+
+
 SIX = time_words("2026-12-28 18:00 EET", day=True)
 
 
@@ -2783,6 +2815,14 @@ def test_what_makes_a_difference_makes_a_new_promise(one, other):
 def test_a_time_shortly_before_midnight_is_not_that_of_tomorrow(said, now, since, hours):
     """`Remind me at 23:59 to take my pill`, and her reply was ready two minutes after midnight. She would have come a day late."""
     assert hours_until(said, datetime.fromisoformat(f"{now}+00:00"), timezone.utc, since and f"{since}+00:00") == pytest.approx(hours, abs=0.02)
+
+
+@pytest.mark.parametrize("now, woke, says, day", [("2026-12-29T00:01", "2026-12-28T23:50", "23:55", "2026-12-29"), ("2026-12-28T18:12", "2026-12-28T18:00", "18:10", "2026-12-29"), ("2026-12-28T18:12", "2026-12-28T18:00", "18:20", "2026-12-28")])
+def test_the_home_proposes_the_day_on_which_a_time_comes_next(monkeypatch, now, woke, says, day):
+    """`Remind me tomorrow at 23:55`, he wrote at 23:50, and she answered after midnight. The home proposed the day after that, and she took it."""
+    monkeypatch.setattr("anima.tools.registry.datetime", type("Fixed", (datetime,), {"now": classmethod(lambda cls, tz=None: datetime.fromisoformat(f"{now}+00:00").astimezone(tz))}))
+    decision = sleep_decision({"wake_at": says}, 4, timezone.utc, f"{woke}+00:00")
+    assert decision["too_soon"] and f"name it as well: `{day} {says}`" in sleep_problem(decision, {"wake_at": says}, timezone.utc)
 
 
 def test_a_promise_whose_hour_came_while_the_model_was_away_comes_at_once(home):  # noqa: F811

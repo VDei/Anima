@@ -204,6 +204,7 @@
       tg_chat: "Telegram Chat ID",
       tg_first: "Whoever writes to the bot first is taken for you and gets the letters that wait. So write to it right after the setup, or enter your chat ID.",
       tg_refused: "⚠ Telegram hands out no messages to this bot. If it says 401 or 404, the token is wrong",
+      tg_stranger: "⚠ Somebody has written to the bot from chat {id}, which is not the one above. If that was you, enter {id} here.",
       save: "Save Changes",
       status_sleeping: "sleeping",
       status_awake: "awake",
@@ -570,6 +571,7 @@
       tg_chat: "ID чату в Telegram",
       tg_first: "Хто напише ботові першим, той вважатиметься тобою й отримає листи, що чекають. Тож напиши йому одразу після налаштування або введи ID свого чату.",
       tg_refused: "⚠ Telegram не віддає повідомлень цьому ботові. Якщо тут 401 або 404, токен неправильний",
+      tg_stranger: "⚠ Хтось написав ботові з чату {id}, а він не збігається з указаним вище. Якщо це ти, введи тут {id}.",
       save: "Зберегти зміни",
       status_sleeping: "спить",
       status_awake: "не спить",
@@ -767,8 +769,9 @@
   }
   // Or nothing if she has it already: the page was thrown away after "Send", before the home could answer.
   function unsentDraft(id, letters) {
-    const sent = keptDraft(id).trim() === letters?.filter((m) => m.sender_type === "creator").at(-1)?.content;
-    const lost = !sent && sessionStorage.getItem(`anima_draft_pictures_${id}`);
+    const names = sessionStorage.getItem(`anima_draft_pictures_${id}`);
+    const sent = (keptDraft(id).trim() || (names ? "[Image attached]" : "")) === letters?.filter((m) => m.sender_type === "creator").at(-1)?.content;
+    const lost = !sent && names;
     keepNames(id, []);
     if (sent) keepDraft(id, "");
     if (lost) showToast(`${t("pictures_lost")} ${lost}`);
@@ -2796,7 +2799,8 @@
         `${t("tts_voice")}: ${tts.voice_default}`, `${t("tts_speed")}: ${Number(tts.speaking_rate ?? 1.0).toFixed(2)}×`].join(" · ")
       : t("tts_missing");
     $("set-tg-chat").value = hs.telegram_chat_id || "";
-    $("tg-state").textContent = hs.telegram_problem ? `${t("tg_refused")}: ${hs.telegram_problem}` : hs.telegram_chat_id ? "" : t("tg_first");
+    $("tg-state").textContent = hs.telegram_problem ? `${t("tg_refused")}: ${hs.telegram_problem}` : hs.telegram_stranger ? t("tg_stranger").replaceAll("{id}", hs.telegram_stranger)
+      : hs.telegram_chat_id ? "" : t("tg_first");
     if ($("set-life-partner")) $("set-life-partner").checked = Boolean(hs.life_partner_mode ?? true);
     if ($("set-briefing-enabled")) $("set-briefing-enabled").checked = Boolean(hs.morning_briefing_enabled ?? true);
     if ($("set-briefing-time")) $("set-briefing-time").value = hs.morning_briefing_time || "08:30";

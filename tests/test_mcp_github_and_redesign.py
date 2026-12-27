@@ -1340,6 +1340,94 @@ def test_a_key_in_the_command_or_in_the_address_is_not_told_in_an_error(world: W
         httpd.server_close()
 
 
+GITLAB = {"code": -32602, "message": "Invalid params", "data": "Unsupported protocol version '{}'. Supported: 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26"}
+
+
+@pytest.mark.parametrize("speaks, code, spoken", [
+    (("2025-06-18", "2025-03-26"), 400, "2025-06-18"), (("2025-03-26",), 400, "2025-03-26"), (("2024-11-05",), 200, "2024-11-05"), (("2025-06-18",), 200, "2025-06-18"), ((), 200, "2025-11-25"),
+])
+def test_a_server_and_the_home_agree_on_a_version(world: World, speaks: tuple[str, ...], code: int, spoken: str) -> None:
+    """The home offered only the first version of the protocol. GitLab no longer takes it, and he read `MCP HTTP 400: Invalid params`."""
+    heard: list[str | None] = []
+
+    class Strict(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            asked = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            answer: dict[str, Any] = {"result": {"content": [{"type": "text", "text": "two issues"}]}}
+            status = 200
+            if asked["method"] == "initialize":
+                wanted = asked["params"]["protocolVersion"]
+                if speaks and wanted not in speaks:
+                    answer, status = {"error": {**GITLAB, "data": GITLAB["data"].format(wanted)}}, code
+                else:
+                    answer = {"result": {"protocolVersion": spoken, "capabilities": {"tools": {}}}}
+            else:
+                heard.append(self.headers.get("MCP-Protocol-Version"))
+            data = json.dumps({"jsonrpc": "2.0", "id": asked.get("id"), **answer}).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Strict)
+    threading.Thread(target=httpd.serve_forever, args=(0.02,), daemon=True).start()
+    try:
+        world.mcp.add_server(name="gitlab", transport="http", url=f"http://127.0.0.1:{httpd.server_address[1]}/mcp", allow_private=True)
+        assert "two issues" in world.mcp.call_tool("gitlab", "list_issues", {}) and heard == [spoken] * 2
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_a_local_server_that_knows_only_the_first_version_is_understood(world: World, tmp_path: Path) -> None:
+    """And what an error means stands in `data` with many of them."""
+    script = tmp_path / "old.py"
+    script.write_text("""import json, sys
+for line in sys.stdin:
+    asked = json.loads(line)
+    if "id" not in asked:
+        continue
+    said = {"result": {"content": [{"type": "text", "text": "tea"}]}}
+    if asked["method"] == "initialize":
+        said = {"result": {"protocolVersion": "2024-11-05"}} if asked["params"]["protocolVersion"] == "2024-11-05" else {"error": {"code": -32602, "message": "Unsupported protocol version"}}
+    elif asked["params"].get("name") == "fail":
+        said = {"error": {"code": -32602, "message": "Invalid params", "data": {"missing": "project_id"}}}
+    print(json.dumps({"jsonrpc": "2.0", "id": asked["id"], **said}), flush=True)
+""")
+    world.mcp.add_server(name="old", transport="stdio", command=sys.executable, args=[str(script)])
+    assert "tea" in world.mcp.call_tool("old", "drink", {}) and "project_id" in world.mcp.call_tool("old", "fail", {})
+
+
+@pytest.mark.parametrize("header, said", [('Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource"', True), ("Bearer", False)])
+def test_he_reads_that_a_server_wants_a_sign_in_in_the_browser(world: World, header: str, said: bool) -> None:
+    """`invalid_token`, as with a wrong key. He made new ones again and again."""
+    class Hosted(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", header)
+            self.send_header("Content-Length", "26")
+            self.end_headers()
+            self.wfile.write(b'{"error": "invalid_token"}')
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Hosted)
+    threading.Thread(target=httpd.serve_forever, args=(0.02,), daemon=True).start()
+    try:
+        world.mcp.add_server(name="notion", transport="http", url=f"http://127.0.0.1:{httpd.server_address[1]}/mcp", allow_private=True)
+        answer = world.mcp.call_tool("notion", "search", {})
+        assert "invalid_token" in answer and ("sign-in in the browser (OAuth)" in answer) == said
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 @pytest.mark.parametrize("stays_open", [True, False])
 def test_an_event_stream_is_read_up_to_the_answer(world: World, stays_open: bool) -> None:
     released = threading.Event()

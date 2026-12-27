@@ -19,12 +19,14 @@ import contextlib
 import ctypes
 import logging
 import math
+import os
 import platform
 import re
 import shutil
 import struct
 import subprocess
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -172,8 +174,19 @@ class ComputerController:
         self._save_requests([*(r for r in requests if r is not asked), *late])
         return asked
 
+    def _answered_by_the_mode(self, mode: str) -> None:
+        """In place of `Allow` he can set the mode. Those who wait for his answer would sleep on until their usual hour."""
+        with self.store.tx():
+            for one in self._requests():
+                self.tell(being_id=one["being_id"], category="approval_decision", severity="urgent" if mode == "always" else "normal",
+                          title=f"Creator {'always allows Computer Use now' if mode == 'always' else 'has switched Computer Use off'}",
+                          summary=f"Your request: {one['reason']}", dedup_key=f"computer_use:{one['requested_at']}")
+            self.store.kv_set(KV_PENDING, {})
+
     def status(self) -> dict[str, Any]:
         mode = str(self.config.computer_use_mode or "ask").lower()
+        if mode in ("always", "off") and self._requests():
+            self._answered_by_the_mode(mode)
         requests = self._requests() if mode == "ask" else []
         grants = self._grants()
         remote_url = str(getattr(self.config, "computer_use_remote_url", "") or "").strip()
@@ -237,6 +250,8 @@ class ComputerController:
             grant = {"until": until, "minutes": mins, "granted_by": granted_by, "granted_at": utc_now(), "granted_to": who,
                      "beings": {**self._grants(), who: until}}
             self.store.kv_set(KV_GRANT, grant)
+            for one in self.store.query("SELECT id FROM beings WHERE ? IN ('', id)", (who,)):  # his last word counts
+                self._has_heard(one["id"])
             for one in [asked] if asked else [r for r in earlier if not to or r["being_id"] == to]:  # she may have gone to sleep since, and the time is running. Or he answers only the next day
                 self.tell(being_id=one["being_id"], category="approval_decision", severity="urgent", title=f"Creator granted Computer Use for {mins} minutes",
                           summary=f"You may use the computer until {until[:16]} UTC.\nYour request: {one['reason']}",
@@ -252,8 +267,15 @@ class ComputerController:
             asked = self._take_request(shown, to)
             if asked:
                 self.store.kv_set(KV_REFUSED + asked["being_id"], f"has turned down your request (reason: '{asked['reason']}')")
+                self.tell(being_id=asked["being_id"], category="approval_decision", severity="normal", title="Creator has turned down your request for Computer Use",
+                          summary=f"Your request: {asked['reason']}", dedup_key=f"computer_refused:{asked['requested_at']}")
                 self.store.log_event("computer_use_denied", asked)
         return asked
+
+    def _has_heard(self, being_id: str) -> None:
+        """Of his no, before the home has told her."""
+        with self.store.tx() as c:
+            c.execute("DELETE FROM life_signals WHERE being_id = ? AND dedup_key LIKE 'computer_refused:%' AND consumed_at IS NULL AND episode_id IS NULL", (being_id,))
 
     def revoke_access(self, *, keep_requests: bool = False) -> list[str]:
         """The stop for everybody, also for those who still wait, unless he has their requests in sight.
@@ -287,6 +309,7 @@ class ComputerController:
             return True, ""
         req = next((r for r in self._requests() if r["being_id"] == being_id), None)
         if not req and (refused := self.store.kv_get(KV_REFUSED + being_id)):
+            self._has_heard(being_id)
             return False, f"Your creator {refused}. Nothing new was asked for. If something has changed, ask again with action='request_access'."
         # Mode is 'ask' and no active grant -> file a polite pending request automatically, unless she has already asked
         req = req or self.request_access(being_id, reason or f"Wants to perform Computer Use action: {action}", minutes=30)
@@ -304,7 +327,9 @@ class ComputerController:
             own = next((r for r in self._requests() if r["being_id"] == being_id), None) if state["mode"] == "ask" else None
             # The bridge knows the system there: is it command+c or ctrl+c? It is asked only here, as the page reads the status all the time.
             there = RemoteComputerClient(state["remote_url"], self.config.get_computer_use_token()).health() if state["remote_url"] else {}
-            return {**state, **there, "active": self._may_act(being_id), "pending": own}
+            if refused := "" if own or self._may_act(being_id) else self.store.kv_get(KV_REFUSED + being_id):
+                self._has_heard(being_id)
+            return {**state, **there, "active": self._may_act(being_id), "pending": own, **({"refused": f"Your creator {refused}."} if refused else {})}
 
         if act == "status":
             return {"ok": True, **shown()}
@@ -334,7 +359,7 @@ class ComputerController:
         with self.store.tx() as c:
             self.store.log_event("computer_use_action", {"action": act, "args": {k: str(v)[:120] for k, v in args.items()}}, being_id=being_id)
             # She was still awake and has found out herself that she may, so she need not be woken for it.
-            c.execute("DELETE FROM life_signals WHERE being_id = ? AND dedup_key LIKE 'computer_use:%' "
+            c.execute("DELETE FROM life_signals WHERE being_id = ? AND dedup_key LIKE 'computer_%:%' "
                       "AND consumed_at IS NULL AND episode_id IS NULL", (being_id,))
 
         if act in ("click", "double_click", "right_click", "move") and None in (args.get("x"), args.get("y")):
@@ -538,9 +563,14 @@ class ComputerController:
         if not text:
             return {"ok": False, "error": "Text cannot be empty."}
         if sys_name == "Darwin":
-            # Use pbcopy + Cmd+V so full Ukrainian / Unicode text types reliably regardless of keyboard layout
-            subprocess.run(["pbcopy"], input=text.encode("utf-8"), timeout=5, check=True)
+            # Use pbcopy + Cmd+V so full Ukrainian / Unicode text types reliably regardless of keyboard layout. As a service the home has no
+            # locale, and both programs would take the text for another encoding.
+            as_text: dict[str, Any] = {"timeout": 5, "env": {**os.environ, "LC_ALL": "en_US.UTF-8"}}
+            before = subprocess.run(["pbpaste"], capture_output=True, **as_text).stdout
+            subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True, **as_text)
             ok, out = _osascript('tell application "System Events" to keystroke "v" using {command down}')
+            time.sleep(0.5)  # the program fetches it only now
+            subprocess.run(["pbcopy"], input=before, **as_text)  # what he has copied. A picture is lost, and then her text must not stay there either
             return {"ok": ok, "message": f"Typed {len(text)} characters." if ok else out}
         if shutil.which("xdotool"):
             size = 50 if may_go_on else len(text)  # it waits 12 ms after each character, and the creator can end her access meanwhile

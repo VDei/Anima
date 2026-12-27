@@ -317,12 +317,14 @@ class BeingRoom:
         text = page_text(data, None).replace("\r\n", "\n").replace("\r", "\n")  # a table of Excel is in the encoding of its Windows, in whatever folder it lies
         return wrap_untrusted_document(target.name, text) if inbox else text
 
-    def text_of(self, rel_path: str) -> str:
-        """What a text file holds that is to be written, or nothing."""
+    def text_of(self, rel_path: str) -> str | None:
+        """What a text file holds that is to be written. None if that is more than can be written at once."""
         from ..tools.web import page_text
 
         target = self._safe_path(rel_path)
-        return page_text(target.read_bytes(), None) if target.is_file() and target.stat().st_size <= self.MAX_FILE_BYTES else ""
+        if not target.is_file():
+            return ""
+        return page_text(target.read_bytes(), None) if target.stat().st_size <= self.MAX_FILE_BYTES else None
 
     def write_file(self, rel_path: str, content: str, *, mode: str = "replace") -> str:
         from ..tools.web import guess_charset, page_text

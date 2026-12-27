@@ -190,6 +190,8 @@ _GROUPS_RE = re.compile(r"(?<![\w.,:/-])(?:\d{1,3}(?:[ \u00a0\u202f.,']\d{3})+|\
 
 def _as_one(found: re.Match[str]) -> str:
     digits = re.sub(r"\D", "", found[0])
+    if re.search(r"\b\d{1,2}\.\d{1,2}\.\d\d|(?<!\d)(?:19|20)\d\d(?!\d)", found[0]):  # days and years: 27.12.2026 18.00, 2024 2025 2026
+        return found[0]
     return digits if len(digits) > 8 or re.fullmatch(r"\d{1,3}(?:\D\d{3})+", found[0]) else found[0]
 
 
@@ -198,7 +200,8 @@ def _in_groups(number: str) -> re.Pattern[str]:
     """The same number as somebody else may write it. Of a telephone number the last nine digits count, as the country can be missing."""
     if len(number) > 8:
         return re.compile(rf"[{re.escape(_BETWEEN)}]{{0,3}}".join(number[-9:]) + r"(?!\d)")
-    return re.compile(r"(?<!\d)" + rf"[{re.escape(_BETWEEN)}]?".join(re.findall(r"^\d{1,3}(?=(?:\d{3})*$)|\d{3}", number)) + r"(?![ .,']?\d)")
+    return re.compile(r"(?<!\d)" + rf"[{re.escape(_BETWEEN)}]?".join(re.findall(r"^\d{1,3}(?=(?:\d{3})*$)|\d{3}", number))
+                      + r"(?!\d|[ \u00a0\u202f.,']\d{3}(?!\d))")  # 1 250.00 is this number, and 1 250 000 is another one
 
 
 def _squeezed(column: str) -> str:
@@ -228,7 +231,7 @@ class Question:
                 self.words.append(word)
                 self._word_of.update(dict.fromkeys(word_stems(word), word))
         self._initials = {word[0] for word in self.words}
-        self.numbers = {word: _in_groups(word) for word in self.words if re.fullmatch(r"(?!(?:19|20)\d\d$)[0-9]{4,15}", word)}  # and no year
+        self.numbers = {word: _in_groups(word) for word in self.words if re.fullmatch(r"(?!(?:19|20)\d\d$)[0-9]{4,40}", word)}  # and no year
 
     def word_for(self, token: str) -> str | None:
         """The word of the question of which this is a form, or which it begins with."""

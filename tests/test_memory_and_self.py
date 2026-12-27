@@ -23,6 +23,7 @@ from anima import animals
 from anima.channels.telegram import TelegramBridge
 from anima.config import Config
 from anima.core.being import create_being_record
+from anima.core.habits import HabitTracker
 from anima.core.subagent import _found_nothing
 from anima.core.world import World
 from anima.memory.lora import export_lora_dataset
@@ -89,12 +90,12 @@ def test_of_a_diary_she_sees_three_places_and_hears_of_the_others(home):  # noqa
 
 
 NUMBERS = ["Заплатив майстру 15 000 грн за ремонт балкона", "Сантехнік Петро: 067 123-45-67", "The new rent is 1,250 euros", "Заплатив 27000 грн за ноутбук", "Номер Олени 0509876543", "Перші 000 рядків порожні",
-           "Номер замовлення 4500123", "His passport number is FA 123456", "Квартира за 15 000 000 грн", "We met on 2026-12-27 at 18:30"]
+           "Номер замовлення 4500123", "His passport number is FA 123456", "Квартира за 15 000 000 грн", "We met on 2026-12-27 at 18:30", "From 15 to 20 December 2026 (15.12 to 20.12) he is away"]
 
 
 @pytest.mark.parametrize("asked, number", [
     ("15000", 0), ("15 000 грн", 0), ("15000 грн", 0), ("0671234567", 1), ("+380671234567", 1), ("067-123-45-67", 1), ("1250", 2), ("1 250", 2), ("27 000", 3), ("27 000 грн", 3), ("27.000", 3),
-    ("050 987 65 43", 4), ("+38 (050) 987-65-43", 4), ("4500123", 6), ("2026-12-27", 9),
+    ("050 987 65 43", 4), ("+38 (050) 987-65-43", 4), ("4500123", 6), ("2026-12-27", 9), ("15.12.2026 - 20.12.2026", 10),
 ])
 def test_a_number_is_found_in_whatever_groups_it_stands(home, asked, number):  # noqa: F811
     """`Whose number is this, +380671234567?` In his letter it was 067 123-45-67, and she had never heard of it."""
@@ -103,6 +104,22 @@ def test_a_number_is_found_in_whatever_groups_it_stands(home, asked, number):  #
         letter(home, f"Привіт! {text}.")
     found = tools_of(home)("recall", query=asked).split("\n- ")
     assert NUMBERS[number] in found[0] and any(NUMBERS[number] in one for one in found if "[message" in one)
+
+
+@pytest.mark.parametrize("asked, written", [
+    ("1 250.00", "Оплата 1 250.00 грн за інтернет"), ("1 250 грн", "Оплата 1 250.00 грн за інтернет"), ("$1,250.00", "Paid $1,250.00 for the laptop"), ("1250", "Rechnung über 1.250,00 Euro"), ("15 000,50", "Заплатив 15 000,50 грн"),
+    ("4149 4999 1234 5678", "Картка мами 4149 4999 1234 5678"), ("4149499912345678", "Картка мами 4149 4999 1234 5678"), ("2023 2024 2025", "Податки за 2024 рік: 500"), ("27.12.2026 18.00", "Прийом 27.12.2026 о 18.00"),
+    ("192.168.1.100", "Router: 192.168.1.100"), ("1000000", "Готівка: 1 000 000 в сейфі"), ("101 102 103", "Кімнати 101 102 103 вільні"), ("12 345,678", "Лічильник газу 12 345,678"), ("01.12.2026 - 05.12.2026", "Відпустка з 01.12.2026 до 05.12.2026"),
+])
+def test_an_amount_with_its_cents_and_a_card_are_found_as_they_stand(home, asked, written):  # noqa: F811
+    """`What was the 1 250.00 on 14 May?` She got three other payments that end in `.00`, and of the card she had never heard."""
+    others = [f"Сільпо {n} {n * 37 % 900 + 100}.00 грн, {n * 7919}, {n}.03.2025" for n in range(1, 30)]
+    for text in (*others, written, *others):
+        letter(home, text)
+    use = tools_of(home)
+    use("write_note", title="payments", content="\n".join([*others * 2, written, *others * 2]))
+    found = use("recall", query=asked).split("\n- ")
+    assert all(any(written in one for one in found if kind in one) for kind in ("[message", "[note"))
 
 
 @pytest.mark.parametrize("length", [100, 1500, 6000])
@@ -1033,6 +1050,24 @@ def test_only_a_dream_that_speaks_of_it_settles_an_open_question(home, caveat, l
         ("Vlad", "He likes to write at night.", left, 0.8)]
 
 
+@pytest.mark.parametrize("behind", [True, False])
+def test_what_is_new_finds_room_in_a_full_profile(home, behind):  # noqa: F811
+    """`No letters before ten, please.` The night wrote it behind the six wishes that it knew, as it was told, and it was cut off, each night again."""
+    home.config.life_partner_mode = True
+    knew = ["Short letters", "No jokes about money", "Ukrainian on weekdays", "Metric units", "Links and not whole articles", "A summary on Fridays"]
+    tracker = HabitTracker(home.store, home.config)
+    tracker.update_dialectical_profile("primary", {"preferences": knew})
+    held = knew
+    for new in ("Nothing before ten in the morning", "Tea and no coffee"):
+        tracker.update_dialectical_profile("primary", {"preferences": [*held, new] if behind else [new, *held]})
+        now = tracker.get_snapshot("primary")["profile"]["preferences"]
+        assert len(now) == 6 and new in now and set(now) < {new, *held}
+        held = now
+    changed = held[-1].replace("coffee", "milk") if behind else held[-1] + ", please"
+    tracker.update_dialectical_profile("primary", {"preferences": [*held[:-1], changed, "A joke now and then"]})
+    assert {changed, "A joke now and then"} <= set(tracker.get_snapshot("primary")["profile"]["preferences"])  # nor is it the one of tonight that goes
+
+
 def test_a_night_that_names_no_confidence_leaves_it_as_it_was(home):  # noqa: F811
     """`He may change his job` with 30%. One night added `in May`, and it stood in her prompts with 70%."""
     know(home, ("Job", "He may change his job.", "Will he?"))
@@ -1062,6 +1097,18 @@ def test_the_words_of_the_form_are_nothing_that_a_night_has_learned(home):  # no
     shown = str(home.router.complete_with_failover.call_args.kwargs)
     assert "He sings on Mondays." in shown and "He sings in a choir." in shown and "optional " not in shown
     assert not home.store.query("SELECT 1 FROM memories WHERE content LIKE '%insights or lessons%'") and [m["subject"] for m in home.store.query("SELECT subject FROM mental_models ORDER BY id")] == ["Anna", "Choir"]
+
+
+def test_a_night_that_gives_back_the_empty_form_uses_up_no_waking(home):  # noqa: F811
+    """Eight wakings were taken for consolidated. No memory came of them, and nothing showed it."""
+    wakings(home)
+    dream(home, DREAM)
+    form = home.router.complete_with_failover.call_args.kwargs["system"]
+    form = json.dumps(json.loads(form[form.index('{"insights"'):]))
+    wakings(home)
+    before = waiting(home)
+    assert "Nothing was consolidated" in dream(home, form) and waiting(home) == before > 0
+    assert "Nothing was consolidated" not in dream(home, '{"insights": [], "focus_threads": []}') and waiting(home) < before  # an answer of her own: there was nothing to learn
 
 
 @pytest.mark.parametrize("head", ["name: Borscht\nsummary: How to cook it\ntriggers: borscht, борщ", "name: Borscht\ndescription: How to cook it\ntriggers:\n  - borscht\n  - 'борщ'\ntags:\n  - food", 'name: Borscht\nsummary: How to cook it\ntriggers: ["borscht", "борщ"]'])
@@ -1283,9 +1330,38 @@ def test_a_diary_without_a_mode_keeps_its_earlier_days(home):  # noqa: F811
         said = write("2 March: rain.")
         assert "mode='append'" in said and "Nothing was written." in said and not_done(said)
         assert "Nothing" not in write("2 March: rain.", mode="append") and "hospital" in read() and "rain" in read()
-        assert "Nothing" not in write("1 March: his mother goes into hospital on 15 May.\n2 March: rain.\n3 March: sun.")  # most of it is still there
-        assert "15 May" in read() and "14 May" not in read()
+        assert "mode='replace'" in write("1 March: his mother goes into hospital on 15 May.\n2 March: rain.")
+        assert "Nothing" not in write("1 March: his mother goes into hospital on 14 May.\n2 March: rain.\n3 March: sun.") and "sun" in read()  # all of it is still there
         assert "Nothing" not in write("Begun anew.", mode="replace") and "hospital" not in read()
+
+
+@pytest.mark.parametrize("day", [
+    "2026-12-{:02} \nMorning pill: taken\nEvening pill: taken", "# Diary\nDate: 2026-12-{0:02}\n## Events\n- walk {0}\n## Thoughts\n- quiet\n## Plans\n- none",
+    "Day {}: he told me of his mother.", "2026-12-{:02}" + "".join(f"\nPill {n}: taken" for n in range(1, 13)),
+])
+def test_a_diary_with_a_form_holds_all_its_days(home, day):  # noqa: F811
+    """`Morning pill: taken` stands there each day, and so counted as kept. After thirty evenings one of them was there, and the home had asked nothing."""
+    use = tools_of(home)
+    for write, read in (
+        (lambda text, **more: use("write_note", title="diary", content=text, **more), lambda: use("read_note", title="diary")),
+        (lambda text, **more: use("room_file", action="write", path="log.md", content=text, **more), lambda: use("room_file", action="read", path="log.md")),
+    ):
+        for n in range(1, 31):
+            if "mode='append'" in write(day.format(n)):
+                write(day.format(n), mode="append")
+        assert all(day.format(n).splitlines()[0].strip() in read() for n in range(1, 31)) and read().count(day.splitlines()[-1].format(30)) >= 1
+        write("A cup of tea\nA cup of tea", mode="replace")
+        assert "mode='append'" in write("A cup of tea") and read().count("A cup of tea") == 2  # she counts them with lines that are all the same
+
+
+def test_one_line_without_a_mode_does_not_take_the_place_of_a_large_table(home):  # noqa: F811
+    """His table of 724,809 bytes had 16 after it, and the answer was `Saved`."""
+    use, table = tools_of(home), home.config.rooms_dir / "primary" / "inbox" / "costs.csv"
+    table.parent.mkdir(parents=True, exist_ok=True)
+    table.write_text("".join(f"{n:05};Rent;450\n" for n in range(40_000)))
+    for more in ({}, {"mode": "append"}):
+        assert not_done(use("room_file", action="write", path="inbox/costs.csv", content="03.12;Gas;450", **more)) and table.stat().st_size > 512_000
+    assert "Saved" in use("room_file", action="write", path="inbox/costs.csv", content="03.12;Gas;450", mode="replace")
 
 
 @pytest.mark.parametrize("charset, mark, end", [("cp1251", b"", "\r\n"), ("utf-16-le", b"\xff\xfe", "\r\n"), ("utf-8", b"\xef\xbb\xbf", "\n"), ("utf-8", b"", "\n")])
@@ -1321,12 +1397,19 @@ def test_what_is_no_text_is_not_written_as_one(home):  # noqa: F811
 def test_a_list_in_place_of_a_text_reaches_nobody_as_code(home):  # noqa: F811
     """`['Привіт!', 'Таблиця готова.']`, he read."""
     use = tools_of(home)
-    use("message_creator", text=["Привіт!", "Таблиця готова."])
+    home.router.complete_with_failover.side_effect = [tool("message_creator", text=["Привіт!", "Таблиця готова."])] * 2 + [tool("sleep", summary="Yes.")]
+    home.wake_being("primary")  # and what she says twice is sent once
     use("record_position", topic="Tea", stance=["Green tea is better."], reasoning=["It is calmer.", "He sleeps better."], counterargument={"text": "Coffee is quicker."})
     use("update_self", section="narrative", value=["I am Mica.", "I like tea."])
     use("skill", action="save", slug="borscht", content=["Boil the beets.", "Add the cabbage."])
     said = [row["content"] for row in home.store.query("SELECT content FROM messages")]
     held = home.store.query_one("SELECT stance, reasoning, counterargument FROM positions")
+    use("update_self", section="values", value=[{"value": "Honesty"}, "Kindness"])
+    use("update_self", section="rules", value={"text": "Never lie."})
+    assert (home.get_being()["identity"]["values"], home.get_being()["identity"]["rules"]) == (["Honesty", "Kindness"], ["Never lie."])
+    create_being_record(home.store, name="Nora", kind="partner", parent_id="primary", model="openai:main")
+    use("message_being", to="Nora", text=["Привіт, Норо!", "Борщ готовий."])
+    assert home.store.query_one("SELECT content FROM messages WHERE sender_id='primary' AND recipient_type='being'")["content"] == "Привіт, Норо!\nБорщ готовий."
     assert said == ["Привіт!\nТаблиця готова."] and dict(held) == {"stance": "Green tea is better.", "reasoning": "It is calmer.\nHe sleeps better.", "counterargument": "Coffee is quicker."}
     assert home.get_being()["identity"]["narrative"] == "I am Mica.\nI like tea." and "['" not in use("skill", action="read", slug="borscht")
     assert registry.sleep_decision({"intention": ["Remind him of the bank.", "And of the cake."]}, 4)["intention"] == "Remind him of the bank. And of the cake."
@@ -1422,6 +1505,23 @@ def test_a_slip_in_a_call_does_not_empty_what_she_has_written(home, given, says,
     assert home.store.query_one("SELECT content FROM notes")["content"] == kept == use("room_file", action="read", path="log")
 
 
+def test_of_her_diary_only_the_newest_copy_is_kept(home):  # noqa: F811
+    """She read it in each waking and added a line. After a year the database had 1.2 GB, all but 16 MB of it copies of this one note."""
+    kept = lambda: [row["episode_id"] for row in home.store.query("SELECT episode_id FROM tool_outputs WHERE tool_name='read_note' ORDER BY id")]  # noqa: E731
+    context = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config, animals=home.animals, monitors=home.monitors)
+    use = lambda name, **args: execute_tool(context, name, args)  # noqa: E731
+    use("write_note", title="ideas", content=QUIET * 100)
+    use("read_note", title="ideas")
+    for n in range(1, 4):
+        with home.store.tx() as c:
+            c.execute("INSERT INTO episodes(id, being_id, trigger, status, started_at, model, system_prompt, messages) VALUES (?, 'primary', 'schedule', 'done', '2026-01-01', '', '', '[]')", (n,))
+        context.episode_id = n
+        for _ in range(2):  # in one waking both stay: she may still look something up in the first one
+            use("write_note", title="diary", mode="append", content=QUIET * 100)
+            assert "offloaded" in use("read_note", title="diary")
+        assert kept() == [None, n, n]
+
+
 def test_copies_of_what_she_has_read_are_deleted_after_two_weeks(home):  # noqa: F811
     use = tools_of(home)
     for n in range(3):
@@ -1433,10 +1533,11 @@ def test_copies_of_what_she_has_read_are_deleted_after_two_weeks(home):  # noqa:
     assert (kept(13), kept(15)) == (6, 0) and "offloaded" in use("read_note", title="diary")
 
 
-def test_pages_that_she_has_seen_in_the_browser_are_deleted_after_two_weeks(home):  # noqa: F811
+@pytest.mark.parametrize("tool", ["browser", "run_shell", "mcp", "feeds"])
+def test_long_answers_of_tools_are_deleted_after_two_weeks(home, tool):  # noqa: F811
     """Each click keeps the whole page once more, up to 200,000 characters, and none of them was ever deleted."""
     buffer = OutputBuffer(home.store)
-    buffer.maybe_offload(being_id="primary", episode_id=None, tool_name="browser", label="open", content="page " * 2000)
+    buffer.maybe_offload(being_id="primary", episode_id=None, tool_name=tool, label="open", content="page " * 2000)
     kept = lambda days: buffer.prune_web_outputs(now_dt=datetime.now(timezone.utc) + timedelta(days=days)) and len(home.store.query("SELECT 1 FROM tool_outputs"))  # noqa: E731
     assert (kept(13), kept(15)) == (1, 0)
 

@@ -24,7 +24,7 @@ from ..providers.base import ProviderError
 from ..providers.router import ModelRouter
 from ..store import Store, utc_now
 from ..tools.documents import MAX_STATIC_IMAGE_BYTES, media_file, write_private_bytes
-from ..tools.registry import NO_ACCOUNT, ToolContext, _parse_bool, available_tools, execute_tool, not_done, only_looks, sleep_decision, sleep_problem
+from ..tools.registry import NO_ACCOUNT, ToolContext, _in_words, _parse_bool, available_tools, execute_tool, not_done, only_looks, sleep_decision, sleep_problem
 from ..tools.web import contains_likely_secret, redact_all_secrets, scrub_url_credentials
 from .being import BeingRoom
 from .habits import cut_short
@@ -37,6 +37,7 @@ from .charter import (
     _wake_time,
     alarm_ahead,
     alarm_holds,
+    nearly,
     plan_is_due,
     build_system_prompt,
     home_guidance,
@@ -1264,7 +1265,7 @@ def run_episode(
         # `The meeting` can stand in `the meeting with Olena` and be another one. But only with a time on the clock she means something for certain.
         clock = decision.get("on_the_clock")
         gone, first = "" if not said or same or not clock and not own_words(plan, said, its) else left_out(plan, said, its), chosen and hour[:16] < alarm[:16]
-        if not gone and (hour[:16] == alarm[:16] or same and _apart(hour, alarm) < 10) or resume.get("nap_asked") and same and decision.get("on_the_clock"):  # that was her answer
+        if not gone and (hour[:16] == alarm[:16] or same and _apart(hour, alarm) < nearly(state) / timedelta(minutes=1)) or resume.get("nap_asked") and same and decision.get("on_the_clock"):  # that was her answer
             return ""
         if same and decision.get("on_the_clock"):
             return (f"\"{plan}\" is planned for {at} already. If it has moved to {named}, name this time once more. If it is meant for both, call `sleep` alone, "
@@ -1482,7 +1483,7 @@ def run_episode(
                 resume.update({"nap_asked" if loss.startswith("With this call your plan stays") else "drop_asked": True}, asleep=keep_both(decide(arguments)))  # once
                 result = f"Sleep deferred. {loss}"
             elif name == "message_creator" and not attachment and not recovering and says_it_again(
-                    str(arguments.get("text") or "").strip(), voice=_parse_bool(arguments.get("voice"), default=ctx.creator_sent_voice)):
+                    _in_words(arguments.get("text") or "").strip(), voice=_parse_bool(arguments.get("voice"), default=ctx.creator_sent_voice)):
                 result = "Delivered to your creator already: they have got this very letter in this waking, so it was not sent once more."
             elif name == "mcp" and str(arguments.get("action") or "").strip().lower() == "call" and any(
                     call["name"] == name and call["arguments"] == arguments for call in next(turn for turn in reversed(messages) if turn["role"] == "assistant")["tool_calls"][:index]):
