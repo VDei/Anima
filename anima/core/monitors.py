@@ -1228,7 +1228,7 @@ class MonitorEngine:
                 emitted, new_state = self._check_http(bid, monitor["name"], cfg, prev_state, cooldown, still_current)
             elif kind == "calendar":
                 emitted, new_state = self._check_calendar(bid, cfg, cooldown, now_dt, still_current)
-                if any("unavailable" in w for w in new_state.get("warnings", ())):
+                if any(w == PARTIAL_CALENDAR or "unavailable" in w for w in new_state.get("warnings", ())):
                     new_state["failed_reads"] = prev_state.get("failed_reads", 0) + 1
             elif kind == "email_triage":
                 if self.world.config.email_triage_enabled:
@@ -1253,13 +1253,14 @@ class MonitorEngine:
                         "state": {"skipped": "configuration_changed"}}
             if kind == "calendar" and (failures := new_state.get("failed_reads", 0)):
                 with contextlib.suppress(ValueError, OverflowError):
-                    urgent = min(_calendar_windows(cfg, saved=True)[1:])
+                    hours, prep, urgent = _calendar_windows(cfg, saved=True)
+                    urgent = min(prep, urgent)
                     # A third scan is too late if the meeting starts by
                     # the next retry. Zero never promotes ordinary prep.
                     if failures < 3:
                         urgent = min(urgent, 2 ** (failures - 1))
                     if urgent > 0:
-                        self._wake_for_known_meetings(bid, now_dt, urgent)
+                        self._wake_for_known_meetings(bid, now_dt, urgent, hours)
             c.execute(
                 "UPDATE monitors SET last_checked_at = ?, last_state = ?, last_alert_at = COALESCE(?, last_alert_at) WHERE id = ?",
                 (None if retry_incomplete and (new_state.get("warnings") or new_state.get("last_error")) else now,
@@ -1628,6 +1629,7 @@ class MonitorEngine:
         live = {slot(e) for e in busy}
         prep = {slot(e): e for e in upcoming}
         overlaps = {frozenset((conflict_slot(c["event_a"]), conflict_slot(c["event_b"]))) for c in conflicts}
+        owner = self.world.connectors.calendar_owner_key()
         pending = self.store.query(
             "SELECT id, being_id, category, detail, episode_id, severity, summary FROM life_signals "
             "WHERE being_id=? AND consumed_at IS NULL "
@@ -1708,6 +1710,10 @@ class MonitorEngine:
                 del deferred[str(row["id"])]
                 restored = True
             updated = False
+            if (retained and row["category"] == "meeting_prep" and row["severity"] == "normal"
+                    and slot(detail) in prep and detail.get("prep_for") != owner):
+                detail["prep_for"] = owner
+                updated = True
             for event in retained:
                 observed_event = active.get(conflict_slot(event))
                 if observed_event is None:
@@ -1728,13 +1734,26 @@ class MonitorEngine:
         cooldown = (datetime.now(timezone.utc) - timedelta(minutes=90)).isoformat(timespec="seconds")
         with self.store.tx() as c:
             for row in self.store.query(
-                "SELECT id, category, detail, consumed_at FROM life_signals WHERE being_id=? AND consumed_at IS NOT NULL "
+                "SELECT id, category, detail, severity, consumed_at FROM life_signals WHERE being_id=? AND consumed_at IS NOT NULL "
                 "AND (dedup_key LIKE 'cal_prep:%' OR dedup_key LIKE 'cal_conflict:%')", (being_id,),
             ):
                 try:
                     told = json.loads(row["detail"])
                     if row["category"] == "meeting_prep":
-                        off = (row["consumed_at"] < cooldown and not_expected(told)
+                        withdrawn = not_expected(told)
+                        # A delivered reminder keeps its cooldown even after
+                        # cancellation, but is no longer a fallback alarm.
+                        if row["severity"] == "normal" and datetime.fromisoformat(told["start"]) >= now:
+                            current = prep.get(slot(told))
+                            eligible = told.get("prep_for")
+                            if withdrawn or self._calendar_revoked(told):
+                                eligible = None
+                            elif current:
+                                eligible = owner if self._prep_key(current, "") == self._prep_key(told, "") else None
+                            if eligible != told.get("prep_for"):
+                                told["prep_for"] = eligible
+                                c.execute("UPDATE life_signals SET detail=? WHERE id=?", (json.dumps(told, ensure_ascii=False), row["id"]))
+                        off = (row["consumed_at"] < cooldown and withdrawn
                                and not any(self._same_occurrence(told, ev) for ev in upcoming))
                     else:
                         off = gone(told) and not any(self._same_conflict(told, conf) or _meetings_in(told) == _meetings_in(conf) for conf in conflicts)
@@ -2130,24 +2149,41 @@ class MonitorEngine:
             }
         return [], {"warnings": ["Calendar changed during both scans. Check again."]}
 
-    def _wake_for_known_meetings(self, being_id: str, now: datetime, urgent_minutes: int) -> None:
+    def _wake_for_known_meetings(self, being_id: str, now: datetime, urgent_minutes: int, hours: int) -> None:
         """A calendar cannot be read. A reminder that waits for her next waking must not wait beyond its meeting."""
         with self.store.tx() as c:
-            told = []
+            told, urgent_keys, promote = [], set(), []
+            owner = self.world.connectors.calendar_owner_key()
             for row in c.execute("SELECT id, severity, detail, consumed_at, episode_id FROM life_signals WHERE being_id=? AND dedup_key LIKE 'cal_prep:%' "
                                  "AND (consumed_at IS NULL OR episode_id IS NOT NULL) ORDER BY severity DESC", (being_id,)).fetchall():
                 with contextlib.suppress(KeyError, TypeError, ValueError):  # a damaged record must not stop the calendar
                     detail = json.loads(row["detail"])
                     meeting, sources = (detail.get("title"), detail["start"], detail.get("end")), detail.get("calendar_sources")
                     if row["severity"] == "urgent":
+                        urgent_keys.add(self._prep_key(detail, "urgent"))
                         told += [(meeting, sources)] * bool(sources)
-                    elif (row["consumed_at"] is None and row["episode_id"] is None
-                          and timedelta() <= datetime.fromisoformat(detail["start"]) - now <= timedelta(minutes=urgent_minutes)):
+                        continue
+                    remaining = datetime.fromisoformat(detail["start"]) - now
+                    if (timedelta() <= remaining <= timedelta(minutes=urgent_minutes) and remaining < timedelta(hours=hours)
+                            and not self._calendar_revoked(detail)):
+                        key = self._prep_key(detail, "urgent")
+                        if key in urgent_keys or (row["episode_id"] is not None and row["consumed_at"] is None):
+                            continue
+                        if detail.get("prep_for", owner if row["consumed_at"] is None else None) != owner:
+                            continue
                         if copy := next((one for one in told if one[0] == meeting and one[1] != sources), None):
                             told.remove(copy)  # his other calendar has it as well, and has just woken her
                             continue
-                        c.execute("UPDATE life_signals SET severity='urgent', dedup_key=? WHERE id=?", (self._prep_key(detail, "urgent"), row["id"]))
+                        urgent_keys.add(key)
+                        if row["consumed_at"] is not None:
+                            # Preserve the read receipt and queue the same
+                            # urgent signal a successful scan would create.
+                            promote.append(dict(detail, _sources=sources or [], minutes_until=math.ceil(remaining.total_seconds() / 60)))
+                            continue
+                        c.execute("UPDATE life_signals SET severity='urgent', dedup_key=? WHERE id=?", (key, row["id"]))
                         c.execute("UPDATE beings SET wake_requested_at=COALESCE(wake_requested_at, ?) WHERE id=?", (utc_now(), being_id))
+            if promote:
+                self._calendar_signals(being_id, [], promote, urgent_minutes, 0, lambda: True)
 
     def _request_calendar_scan(self, being_id: str, *, retry_incomplete: bool = False) -> None:
         """Invalidate an in-flight result as well as the saved interval."""
@@ -2295,6 +2331,8 @@ class MonitorEngine:
                 (being_id, self._prep_key(ev, "urgent")),
             ):
                 continue
+            if not urgent:
+                ev["prep_for"] = self.world.connectors.calendar_owner_key()
             ev["calendar_sources"] = ev.pop("_sources", [])
             sig = self.record_signal(
                 still_current=still_current,

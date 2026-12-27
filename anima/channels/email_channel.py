@@ -413,11 +413,16 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
                     if best[1] and len(said) < 300 and len(there) > len(said) * (1 if "html" in said.lower() else 1.8):
                         best = (*best[:3], *other[3:])
                         used_alternative = True
-                    elif best[1] and other[5] != other[4] and best[4].split() == other[4].split():
-                        # Same words, but the plain rendering omitted the
-                        # destinations. Preserve the author's plain layout.
-                        best = (*best[:5], other[5])
-                        links_from_alternative = True
+                    elif best[1] and (best[3].split() == other[3].split()
+                                      or (">" in other[4] and re.sub(r"(?m)^[ \t]*(?:>[ \t]*)+", "", best[3]).split() == other[3].split())):
+                        # Compare the words before adding quote and strike
+                        # marks. Keep the plain layout unless structure matters.
+                        if other[4] != other[3] and best[4].split() != other[4].split():
+                            best = (*best[:4], *other[4:])
+                        elif other[5] != other[4]:
+                            best = (*best[:5], other[5])
+                        if other[5] != other[4]:
+                            links_from_alternative = True
                     return best
                 # Historical receipts used LF *between* parts even in
                 # SMTP messages whose individual parts used CRLF.

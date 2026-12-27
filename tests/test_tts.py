@@ -54,6 +54,13 @@ def test_a_name_does_not_choose_the_voice_of_the_whole_letter(letter: str, voice
     assert [code[:2] for _, code in split_chunks_mixed_language(letter)] == voices.split()
 
 
+def test_spoken_directions_omit_the_retracted_choice():
+    text = "Your gate is ~~A3~~ B2."
+    assert [chunk for chunk, _ in split_chunks_mixed_language(text)] == ["Your gate is B2."]
+    assert not split_chunks_mixed_language("~~A3~~")
+    assert leaves_something_out(text)
+
+
 @pytest.mark.parametrize("backup", [False, True])
 def test_web_and_telegram_cannot_spend_the_same_remaining_allowance(tmp_path, monkeypatch, backup):
     from concurrent.futures import ThreadPoolExecutor
@@ -87,6 +94,35 @@ def test_web_and_telegram_cannot_spend_the_same_remaining_allowance(tmp_path, mo
         assert web.monthly_usage() == ({"one": 13, "two": 13} if backup else {"one": 13})
 
 
+@pytest.mark.parametrize("lost, used", [("timeout", 8), ("corrupt", 8), (503, 8), (400, 0), (429, 0), ("refused", 0)])
+def test_an_uncertain_voice_request_stays_reserved_but_unsent_parts_are_released(tmp_path, monkeypatch, lost, used):
+    import urllib.error
+
+    cfg = Config(home=tmp_path, tts_monthly_char_cap_per_key=10)
+    monkeypatch.setattr(Config, "get_google_tts_keys", lambda self: [("one", "a")])
+    monkeypatch.setattr("anima.tts.split_chunks_mixed_language", lambda text: [("Accepted", "en-US"), ("Hi", "en-US")])
+    sent = []
+
+    def interrupted(key, *, text, **kw):
+        sent.append(text)
+        if lost == "timeout":
+            raise TimeoutError("no response")
+        if lost == "corrupt":
+            raise ValueError("invalid response")
+        if lost == "refused":
+            raise urllib.error.URLError(ConnectionRefusedError())
+        raise urllib.error.HTTPError("https://example.org", lost, "error", {}, None)
+
+    with contextlib.closing(Store(cfg.db_path)) as store:
+        engine = TTSEngine(store, cfg)
+        monkeypatch.setattr(engine, "_synthesize_chunk", interrupted)
+        for _ in range(2):
+            with pytest.raises(TTSError):
+                engine.synthesize("Accepted Hi", persist_cache=False)
+        assert engine.monthly_usage().get("one", 0) == used
+        assert sent == ["Accepted"] * (1 if used else 2)
+
+
 @pytest.mark.parametrize("full", [False, True])
 def test_voice_reservations_follow_the_month_across_chunks(tmp_path, monkeypatch, full):
     cfg = Config(home=tmp_path, tts_monthly_char_cap_per_key=10)
@@ -109,7 +145,7 @@ def test_voice_reservations_follow_the_month_across_chunks(tmp_path, monkeypatch
     ("Olena has a new address: olena_koval@example.org.", "Olena has a new address: olena_koval@example.org."),
     ("The password is `Rose_Garden*2026`, the user anna__k.", "The password is Rose_Garden*2026, the user anna__k."),
     ("The room is 3*4 m, the paint needs 3~5 days.", "The room is 3*4 m, the paint needs 3~5 days."), ("12 * 4 = 48", "12*4 = 48"),
-    ("That is *really* nice, **thank you**! See you at _nine_, ~~ten~~.", "That is really nice, thank you! See you at nine, ten."),
+    ("That is *really* nice, **thank you**! See you at _nine_, ~~ten~~.", "That is really nice, thank you! See you at nine."),
     ("# Today\n* 5 apples\n* milk\n> **_Bread_**, __too__", "Today 5 apples milk Bread, too"), ("Наголос: зам**о**к.", "Наголос: замок."),
     ("Settings > Privacy, at 5 *sharp*", "Settings Privacy, at 5 sharp"),
     ("Only if the fever is > 38.5, and >= 18.", "Only if the fever is > 38.5, and >= 18."), ("> 5 apples\n>> 3 pears\n-> 7", "5 apples 3 pears -> 7"),

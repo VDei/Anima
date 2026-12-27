@@ -136,6 +136,10 @@ def test_a_path_and_a_time_without_seconds_are_read_as_they_are_written(line: st
 
 
 @pytest.mark.parametrize("entries, seen", [
+    (["Swim;15;RRULE:FREQ=DAILY", "Yoga;12;RRULE:FREQ=DAILY", "Yoga;13;RECURRENCE-ID:20261228T120000Z"], "Yoga 13, Swim 15"),
+    (["Yoga;12;RRULE:FREQ=DAILY", "Swim;15;RRULE:FREQ=DAILY", "Dance;14;RECURRENCE-ID:20261228T150000Z"], "Yoga 12, Dance 14"),
+    (["Yoga;12;RRULE:FREQ=DAILY", "Swim;15;RRULE:FREQ=DAILY", "Swim;15;RECURRENCE-ID:20261228T150000Z;STATUS:CANCELLED"], "Yoga 12"),
+    (["Sync;14;STATUS:CANCELLED", "Sync;12"], ""),
     (["Paper;12", "Glass;14", "Paper;16"], "Paper 12, Glass 14, Paper 16"), (["Out;12;DTSTAMP:20261201T100000Z", "Back;18;DTSTAMP:20261201T100001Z"], "Out 12, Back 18"),
     (["Yoga;12;RRULE:FREQ=DAILY", "Swim;15;RRULE:FREQ=DAILY", "Yoga;13;RECURRENCE-ID:20261228T120000Z"], "Yoga 13, Swim 15"),
     (["Exam;09;STATUS:CANCELLED", "Paper;18", "Yoga;12;SEQUENCE:1;RRULE:FREQ=DAILY", "Yoga;13;SEQUENCE:1;RECURRENCE-ID:20261228T120000Z"], "Yoga 13, Paper 18"),

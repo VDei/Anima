@@ -1011,11 +1011,13 @@ class TelegramBridge:
                         )
                         self._send_voice_parts(chat_id, synthesized, mid, row["content"], prefix.strip(), late)
                     except Exception as vexc:
-                        if self._noted(part_key) and synthesized is not None and not isinstance(vexc, TTSError):
+                        refused_media = (isinstance(vexc, urllib.error.HTTPError) and _is_permanent(vexc)
+                                         and not self._about_the_chat(vexc, self._error_text(vexc)))
+                        if self._noted(part_key) and synthesized is not None and not isinstance(vexc, TTSError) and not refused_media:
                             log.warning("Partial voice delivery interrupted for #%s; will resume remaining parts: %s", mid, vexc)
                             raise
                         log.warning("Voice delivery failed for #%s (falling back to text): %s", mid, vexc)
-                        if isinstance(vexc, TTSError):  # while Telegram takes no letters, each round would buy the first parts of it again
+                        if isinstance(vexc, TTSError) or refused_media:  # while Telegram takes no letters, each round would buy the first parts of it again
                             self._note(mute_key, True)
                         try:
                             self._send_text_once(chat_id, row["content"], text_key, prefix=prefix, late=late)
@@ -1058,7 +1060,7 @@ class TelegramBridge:
                         log.warning("Telegram takes no letters at the moment, so they wait: %s", error)
                     self._refusal = error
                     break
-                if 400 <= exc.code < 500 and exc.code != 429:
+                if _is_permanent(exc):
                     # Permanent per-message client error (e.g. HTTP 400) — never wedge the entire queue forever
                     fails = int(self.world.store.kv_get(fail_key, 0) or 0) + 1
                     self.world.store.kv_set(fail_key, fails)
@@ -1324,7 +1326,7 @@ class TelegramBridge:
         """True if a file has failed too often. It must not hold back every later letter."""
         error = self._error_text(exc)
         if isinstance(exc, urllib.error.HTTPError):
-            if self._about_the_chat(exc, error) or exc.code == 429 or exc.code >= 500:
+            if self._about_the_chat(exc, error) or not _is_permanent(exc):
                 return False
         else:  # is it the size of the file, or is there no connection at all?
             try:
@@ -1344,7 +1346,11 @@ class TelegramBridge:
         text = f"{type(exc).__name__}: {exc}"
         if isinstance(exc, urllib.error.HTTPError):
             try:
-                text = f"HTTP {exc.code}: {json.loads(exc.read(2000))['description']}"
+                # Files and voice parts can pass the same error to the
+                # queue. Read the one-shot response body only once.
+                if not hasattr(exc, "telegram_description"):
+                    exc.telegram_description = json.loads(exc.read(2000))["description"]
+                text = f"HTTP {exc.code}: {exc.telegram_description}"
             except Exception:
                 text = f"HTTP {exc.code}: {exc.reason}"
         return redact_all_secrets(text, self.world.config.get_telegram_token())[:300]
@@ -2061,7 +2067,7 @@ class TelegramBridge:
                 except Exception as exc:
                     log.debug("Telegram poll error: %s", exc)
                     failing_since = failing_since or time.monotonic()  # which stands still while the computer sleeps
-                    if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500 and exc.code != 429:
+                    if isinstance(exc, urllib.error.HTTPError) and _is_permanent(exc):
                         self._report(token, self._error_text(exc), ". 401 and 404 mean that it does not know the token of the bot.")
                         failing_since = None
                     elif time.monotonic() - failing_since > OUT_OF_REACH_AFTER:

@@ -639,6 +639,7 @@ async function checkLivePage(page, base) {
   let changed = false;
   let refuse = false;
   let gateway = false;
+  let voiceReads = 0, brokenAudio = false, pendingVoice;
   let dreamt;
   let wholeDiary = { content: "It begins. It ends.", versions: [{ content: "It began.", saved_at: minute(1) }] };
   const dreams = [{ skipped: "busy" }, { skipped: "empty_reply" }, { consolidated: 3, insights: ["Trains"] }];
@@ -652,9 +653,13 @@ async function checkLivePage(page, base) {
     const url = route.request().url().slice(base.length);
     asked.push(url);
     if (!up) return route.abort();
+    if (url.startsWith("/api/tts/")) {
+      voiceReads++;
+      if (pendingVoice) await pendingVoice;
+    }
     if (gateway) return route.fulfill({ status: 502, contentType: "text/html", body: "<html><h1>502 Bad Gateway</h1></html>" });
     if (url === "/api/tts/60") return route.fulfill({ status: 503, json: { error: "The voice service is off." } });
-    if (url.startsWith("/api/tts/")) return route.fulfill({ contentType: "audio/wav", body: silence });
+    if (url.startsWith("/api/tts/")) return route.fulfill({ contentType: "audio/wav", body: brokenAudio ? "invalid wave" : silence });
     if (changed && url.includes("/files/")) return route.fulfill({ status: 410, json: { error: "The file has been changed since it was sent." } });
     if (url.endsWith("/files/0")) return route.fulfill({ contentType: "image/png", body: picture });
     if (url === "/api/dream" && dreams.length === 1) await new Promise((done) => { dreamt = done; });
@@ -872,9 +877,37 @@ async function checkLivePage(page, base) {
   };
   const heard = [await aloud("Another letter"), await aloud("Newest letter"), await aloud("Newest letter")];
   check(heard.join("|") === "Another letter|Newest letter|", "read aloud: " + heard.join("|"));
+  const paid = voiceReads;
   await listen("Letter 60.").click();
   await page.waitForFunction(() => document.getElementById("toast").textContent.includes("The voice service is off."), null, { timeout: 3000 })
     .catch(() => errors.push("a missing voice does not say why"));
+
+  check(voiceReads === paid + 1, "voice failure fetched the same letter again");
+  brokenAudio = true;
+  await listen("Another letter").click();
+  const idle = await listen("Letter 59.").textContent();
+  await page.waitForFunction((label) => Array.from(document.querySelectorAll(".msg-row .msg-meta button")).every((btn) => btn.textContent === label),
+    idle, { timeout: 3000 });
+  check(voiceReads === paid + 2, "audio decode failure repeated synthesis");
+  check(await listen("Another letter").textContent() === await listen("Letter 59.").textContent(), "broken audio is still playing");
+  brokenAudio = false;
+
+  const beforeStop = await page.evaluate(() => window.sounds.length);
+  let finishVoice;
+  pendingVoice = new Promise((resolve) => { finishVoice = resolve; });
+  const slowVoice = listen("Another letter");
+  const requested = page.waitForRequest("**/api/tts/62", { timeout: 3000 });
+  await slowVoice.click();
+  await requested;
+  try {
+    await slowVoice.click({ timeout: 1500 });
+    check(await slowVoice.textContent() === idle, "could not stop a voice while it was loading");
+  } finally {
+    pendingVoice = null;
+    finishVoice();
+  }
+  await page.waitForTimeout(150);
+  check(await page.evaluate(() => window.sounds.length) === beforeStop, "stopped audio played when synthesis finished");
 
   // A proxy that answers in place of the home sends a page of its own, and he read what the browser thinks of it: "Unexpected token '<'".
   gateway = true;

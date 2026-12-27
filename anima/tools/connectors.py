@@ -730,17 +730,7 @@ def _read_components(
         elif prop == "DURATION":
             cur["duration_raw"] = val.strip()
 
-    # Some timetables give all their entries one ID. If two of the same version begin at different times, they are no versions of one meeting.
-    begins: dict[Any, set[datetime]] = {}
-    newest: dict[str, dict[str, Any]] = {}
-    for item in components:
-        if (uid := item.get("uid")) and item.get("start_dt") and not item.get("recurrence_id"):
-            begins.setdefault((uid, item.get("sequence", 0), item.get("LAST-MODIFIED")), set()).add(item["start_dt"])
-            newest[uid] = max(newest.get(uid, item), item, key=_revision_rank)
-    shared = {uid: newest[uid]["start_dt"] for (uid, *_), starts in begins.items() if len(starts) > 1}
-    for item in components:  # a moved day goes with the one that counts as the newest version
-        if item.get("uid") in shared and (start := shared[item["uid"]] if item.get("recurrence_id") else item.get("start_dt")):
-            item["uid"] = _name(f"{item['uid']} {start.isoformat()}")
+    _split_shared_uids(components)
 
     # Exchange and KOrganizer sometimes name only the day of an exception, as a date or as midnight.
     series = {}
@@ -764,6 +754,85 @@ def _read_components(
                     item["recurrence_id"] = slot(item["recurrence_day"])
                 item["exdates"] = [(f"{slot(raw):%Y%m%dT%H%M%SZ}", "") if re.fullmatch(r"\d{8}(T000000)?", raw) else (raw, params) for raw, params in item.get("exdates", ())]
     return components
+
+
+def _split_shared_uids(components: list[dict[str, Any]]) -> None:
+    """Distinguish timetable entries sharing an ID from edits of one meeting."""
+    starts, rows = {}, {}
+    shared = set()
+    for item in components:
+        uid, start = item.get("uid"), item.get("start_dt")
+        if not uid or not start or item.get("recurrence_id"):
+            continue
+        seq, stamp, _ = _revision_rank(item)
+        # Some publishers stamp each row when exporting. Distinct named
+        # rows are evidence of a timetable, unlike a move or cancellation.
+        name = item.get("summary")
+        version = uid, seq, stamp
+        if starts.setdefault(version, start) != start:
+            shared.add(uid)
+        if name and not item.get("LAST-MODIFIED") and (item.get("status") != "CANCELLED" or not item.get("DTSTAMP")):
+            times, titles = rows.setdefault((uid, seq), (set(), set()))
+            times.add(start)
+            titles.add(name)
+            if len(times) > 1 and len(titles) > 1:
+                shared.add(uid)
+    if not shared:
+        return
+
+    # An exception identifies its series by the *original* slot. A title
+    # or the start of the series may change, and export order is arbitrary.
+    masters, clocks, names, slots = {}, {}, {}, {}
+    for item in components:
+        uid, start = item.get("uid"), item.get("start_dt")
+        if uid not in shared or not start or item.get("recurrence_id"):
+            continue
+        rows_for_uid = masters.setdefault(uid, {})
+        rows_for_uid[start] = max(rows_for_uid.get(start, item), item, key=_revision_rank)
+    for uid, series in masters.items():
+        for start, master in series.items():
+            if not (master.get("rrule") or master.get("rdates")):
+                continue
+            tz = master.get("tz") or timezone.utc
+            names.setdefault((uid, master.get("summary")), set()).add(start)
+            for raw, params in master.get("rdates", ()):
+                date, _, _ = _parse_ics_dt(raw, params, default_tz=tz)
+                slots.setdefault((uid, date), set()).add(start)
+            if master.get("rrule"):
+                clock = start.astimezone(tz).time()
+                clocks.setdefault(uid, {}).setdefault(tz, {}).setdefault(clock, []).append(start)
+
+    counted = [0, 0]
+
+    def original_start(uid, original, title):
+        series = masters[uid]
+        if original in series:
+            return original
+        # A later slot may be on the other side of a clock change, or
+        # share its wall time with a class on another weekday.
+        matches = set(slots.get((uid, original), ()))
+        for tz, times in clocks.get(uid, {}).items():
+            for begin in times.get(original.astimezone(tz).time(), ()):
+                counted[0] += 1
+                if counted[0] > MAX_COUNTED:
+                    break
+                master = series[begin]
+                with contextlib.suppress(ValueError, OverflowError):
+                    if _recurring_starts(begin, tz, master["rrule"].upper(), original, original, bool(master.get("all_day")), counted):
+                        matches.add(begin)
+        named = names.get((uid, title), set()) if title else set()
+        candidates = matches & named or matches or named or series
+        return max(candidates, key=lambda dt: (_revision_rank(series[dt]), dt))
+
+    for item in components:
+        uid = item.get("uid")
+        if uid not in shared:
+            continue
+        start = item.get("start_dt")
+        if original := item.get("recurrence_id"):
+            start = original_start(uid, original, item.get("summary"))
+        if start:
+            item["uid"] = _name(f"{uid} {start.isoformat()}")
 
 
 def _revision_key(value: Any) -> str:

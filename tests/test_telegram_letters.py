@@ -598,6 +598,7 @@ def test_she_is_told_whether_he_hears_her(home, telegram, monkeypatch, keys, mod
     ("Type `ssh -p 2222 anna_k@10.0.0.4` in the terminal.", True), ("The form is at www.city.example.org/forms/permit_2027.", True),
     ("[Here](city.example.org/forms) is the form.", True), ("Olena has a new address: olena.koval@example.org.", True), ("The code of the door is #45*78.", True),
     ("The form is at city.example.org/forms/permit_2027.", True), ("Olena invites you: T.me/+AbC_d", True), ("The photos are on nas.local:5000.", True),
+    ("Your gate is ~~A3~~ B2.", True), ("The hotel is in 東京駅, show the taxi driver this name.", True),
     ("Good night, see you at 9", False), ("The room is 3*4 m. *Really* nice, and the train leaves at **9:40**!", False),
     ("I like Booking.com. The room is free on 24.12/25.12, and/or it costs 9.30 a day.", False),
 ])
@@ -787,6 +788,55 @@ def test_a_pre_upgrade_voice_receipt_cannot_skip_a_regenerated_ending(home, tele
     telegram.deliver_pending()
     assert sent == ([parts[1]] if cached else [])
     assert telegram.sent == ([] if cached else [text])
+
+
+@pytest.mark.parametrize("code, reason, fallback", [
+    (400, "Bad Request: VOICE_MESSAGES_FORBIDDEN", True), (413, "Request Entity Too Large", True),
+    (400, "Bad Request: chat not found", False), (403, "blocked", False), (408, "timeout", False),
+    (429, "try later", False), (503, "unavailable", False),
+])
+def test_a_refused_voice_part_does_not_cost_the_letter_or_its_file(home, telegram, monkeypatch, code, reason, fallback):
+    connect(home)
+    home.config.tts_voice_mode = "auto"
+    monkeypatch.setattr(Config, "get_google_tts_keys", lambda self: ["key"])
+    monkeypatch.setattr(home.tts, "synthesize", Mock(return_value={"audio_parts": [b"one", b"two"]}))
+    room = home.config.rooms_dir / "primary"
+    room.mkdir(parents=True, exist_ok=True)
+    (room / "map.txt").write_text("left, right")
+    write(home, "A long letter", voice=True, file_path="map.txt")
+
+    def send(chat, audio, **kwargs):
+        if audio == b"two" and blocked:
+            error = refusal(code, reason)
+            error.msg = "Bad Request"  # only the response body explains the cause
+            raise error
+        telegram.sent.append(audio)
+
+    monkeypatch.setattr(telegram, "send_voice", send)
+    blocked = True
+    for _ in range(4):
+        telegram.deliver_pending()
+    assert telegram.sent == [b"one"] + (["A long letter", "(map.txt)"] if fallback else [])
+    blocked = False
+    telegram.deliver_pending()
+    telegram.deliver_pending()
+    assert telegram.sent == [b"one", "A long letter" if fallback else b"two", "(map.txt)"]
+    assert home.store.query_one("SELECT delivered_telegram FROM messages")["delivered_telegram"] == 1
+
+
+@pytest.mark.parametrize("method", ["sendMessage", "sendDocument"])
+def test_a_telegram_timeout_never_counts_as_a_permanent_refusal(home, telegram, method):
+    connect(home)
+    room = home.config.rooms_dir / "primary"
+    room.mkdir(parents=True, exist_ok=True)
+    (room / "map.txt").write_text("left, right")
+    write(home, "A long letter", file_path="map.txt")
+    telegram.answers[method] = lambda: refusal(408, "Request timeout")
+    for _ in range(4):
+        telegram.deliver_pending()
+    telegram.answers.clear()
+    telegram.deliver_pending()
+    assert telegram.sent == ["A long letter", "(map.txt)"]
 
 
 @pytest.mark.parametrize("retry", ["same", "merged", "different split", "no audio"])

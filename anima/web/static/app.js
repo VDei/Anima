@@ -1447,11 +1447,15 @@
               before.stop();
               if (before.button === playBtn) return;  // else go on with this letter
             }
-            playBtn.disabled = true;
-            const audio = new Audio(`/api/tts/${m.id}`);
+            const audio = new Audio();
+            const request = new AbortController();
+            let url;
             audio.button = playBtn;
             audio.stop = () => {
+              request.abort();
               audio.pause();
+              if (url) URL.revokeObjectURL(url);
+              url = null;
               playBtn.textContent = t("listen");
               if (activeAudio === audio) activeAudio = null;
             };
@@ -1459,15 +1463,22 @@
             activeAudio = audio;
             playBtn.textContent = t("playing");
             try {
+              // Each request can spend voice credits. Use the same response
+              // for playback and for explaining a refusal.
+              const answer = await fetch(`/api/tts/${m.id}`, { signal: request.signal });
+              if (!answer.ok) {
+                const reason = await answer.json().catch(() => null);
+                throw new Error(reason?.error || t("no_connection"));
+              }
+              const sound = await answer.blob();
+              if (activeAudio !== audio) return;
+              url = URL.createObjectURL(sound);
+              audio.src = url;
               await audio.play();
             } catch (err) {
               if (activeAudio !== audio) return;  // stopped before it began
               audio.stop();
-              // The player does not tell why the home has refused it.
-              const answer = await fetch(audio.src).then((res) => (res.ok ? {} : res.json())).catch(() => ({ error: t("no_connection") }));
-              showToast(answer.error || err.message || t("action_failed"));
-            } finally {
-              playBtn.disabled = false;
+              showToast(err.name === "TypeError" ? t("no_connection") : err.message || t("action_failed"));
             }
           },
         });

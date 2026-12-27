@@ -1213,6 +1213,24 @@ def test_a_letter_imported_by_an_earlier_build_uses_all_its_old_receipts_once(ho
         assert len(received(home)) == min(2, n)
 
 
+@pytest.mark.parametrize("quote", [False, True])
+def test_plain_alternative_does_not_hide_a_crossed_out_time_or_a_new_link(home, folder, quote):
+    plain = "Meet at 10:00 or 15:00"
+    change = plain.replace("10:00", "<s>10:00</s>")
+    linked = change.replace("15:00", '<a href="https://example.org/room">15:00</a>')
+    for n, html in enumerate((plain, change, linked) * 2):
+        if quote:
+            html = "<blockquote>Which time?</blockquote><div>" + html + "</div>"
+        data = letter(body="\r\n".join(["--a", "Content-Type: text/plain", "", ("> Which time?\r\n" if quote else "") + plain,
+                                        "--a", "Content-Type: text/html", "", html, "--a--"]),
+                      Content_Type='multipart/alternative; boundary="a"')
+        (folder / f"{n}.eml").write_bytes(re.sub(rb"(?im)^(Date|Message-ID):[^\n]*\n", b"", data))
+        poll(home)
+        assert len(received(home)) == min(3, n + 1)
+    assert ["~~10:00~~" in text for text in received(home)] == [False, True, True]
+    assert ["https://example.org/room" in text for text in received(home)] == [False, False, True]
+
+
 @pytest.mark.parametrize("original, correction, visible", [
     ("<p>Meet at 10:00 or 15:00</p>", "<p>Meet at <s>10:00</s> or 15:00</p>", "~~10:00~~"),
     ("<p>Yes</p>", "<blockquote>Yes</blockquote>", "> Yes"),

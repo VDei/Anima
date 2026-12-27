@@ -2,8 +2,8 @@
 
 Pure stdlib implementation supporting:
 - Multi-key automatic failover & rotation (`GOOGLE_TTS_API_KEY`, `GOOGLE_TTS_API_KEY_2`, `GOOGLE_TTS_API_KEY_3`)
-- Hard monthly free-tier character cap per key (default 900,000 chars/key/month, safely under
-  Google's 1,000,000 free Chirp 3 HD monthly allowance — guaranteed $0/month)
+- Local monthly character cap per key slot (default 900,000 characters).
+  A request with an uncertain outcome counts against the cap.
 - Improved script + stopword language matching (`uk-UA`, `ru-RU`, `en-US`, `es-ES`, `de-DE`,
   `fr-FR`, `pl-PL`) paired with each being's chosen Chirp 3 HD voice persona (30 voices)
 - Configurable speaking rate (`tts_speaking_rate`, 0.25..2.0)
@@ -23,6 +23,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import ssl
 import stat
 import subprocess
@@ -137,6 +138,10 @@ _NUMBER = r"\s?=?\s?[*_]*[^\w\s>]?\s?[*_]*\d"  # behind the sign of a limit, als
 def strip_markdown_for_speech(text: str) -> str:
     """Clean Markdown symbols and raw URLs so TTS reads natural speech instead of punctuation."""
     s = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)
+    if "~~" in s:
+        # A retracted time, name or address is not a second choice.
+        s = re.sub(r"(?<!~)~~(?!~).+?(?<!~)~~(?!~)", " ", s, flags=re.DOTALL)
+        s = re.sub(r"(?<!\s),?\s+([.,!?])", r"\1", s)
     s = re.sub(r"`([^`]+)`", r"\1", s)
     s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
     s = re.sub(r"https?://\S+", " ", s)
@@ -152,7 +157,9 @@ def strip_markdown_for_speech(text: str) -> str:
 def leaves_something_out(text: str) -> bool:
     """Whether a voice note of this text would lack an address, a code or the sign of a limit, or could not spell it. He needs them in writing."""
     # Also gov.ua/forms/12, t.me/+AbC and nas.local:5000, but not Booking.com, which he can remember. And #45*78, the code of a door.
-    return bool(re.search(r"`|~~~|https?://|\bwww\.|(?i:\w\.[a-z]{2,}(?:/\S|:\d))|\]\(|\S@\S|#\d|\d#|(?:[<>≤≥]|(?<!\w)~)"
+    if any(ch.isalpha() and not _voice_letter(ch) for ch in text):
+        return True
+    return bool(re.search(r"`|~~|https?://|\bwww\.|(?i:\w\.[a-z]{2,}(?:/\S|:\d))|\]\(|\S@\S|#\d|\d#|(?:[<>≤≥]|(?<!\w)~)"
                           + _NUMBER, text))
 
 
@@ -207,10 +214,14 @@ def detect_language_code(text: str, default: str = "uk-UA") -> str:
     return default
 
 
+def _voice_letter(ch: str) -> bool:
+    return ch < "\u0250" or "\u0400" <= ch <= "\u052f" or "\u1e00" <= ch <= "\u1eff"
+
+
 def _foreign_script(text: str) -> bool:
     """Greek or Japanese, for example. No voice here can read it."""
     letters = [ch for ch in text if ch.isalpha()]
-    return sum(not (ch < "\u0250" or "\u0400" <= ch <= "\u052f" or "\u1e00" <= ch <= "\u1eff") for ch in letters) * 2 > len(letters)
+    return sum(not _voice_letter(ch) for ch in letters) * 2 > len(letters)
 
 
 def _letter_language(sentences: list[str]) -> str:
@@ -581,8 +592,8 @@ class TTSEngine:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         b64 = data.get("audioContent")
         if not b64:
-            raise TTSError("Google TTS returned empty audioContent")
-        return base64.b64decode(b64)
+            raise ValueError("Google TTS returned empty audioContent")
+        return base64.b64decode(b64, validate=True)
 
     def _cache_stem(
         self,
@@ -708,15 +719,25 @@ class TTSEngine:
                                     raise TTSError("Monthly free-tier TTS safety cap reached.")
                                 self._record_usage(slot, -remaining, month=month)
                                 month = current
-                            parts.append(self._synthesize_chunk(
-                                api_key,
-                                text=chunk,
-                                language_code=chunk_lang,
-                                voice_name=vname,
-                                audio_encoding=audio_encoding,
-                                speaking_rate=rate,
-                            ))
+                            # A timeout or unreadable success may follow a
+                            # billable synthesis. Release only definite
+                            # rejections and parts we never attempted.
                             remaining -= len(chunk)
+                            try:
+                                parts.append(self._synthesize_chunk(
+                                    api_key,
+                                    text=chunk,
+                                    language_code=chunk_lang,
+                                    voice_name=vname,
+                                    audio_encoding=audio_encoding,
+                                    speaking_rate=rate,
+                                ))
+                            except Exception as exc:
+                                reason = getattr(exc, "reason", exc)
+                                if (isinstance(exc, TTSError) or isinstance(reason, (socket.gaierror, ConnectionRefusedError))
+                                        or isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500 and exc.code != 408):
+                                    remaining += len(chunk)
+                                raise
                     finally:
                         if remaining:  # completed parts count even if the next one fails
                             self._record_usage(slot, -remaining, month=month)
