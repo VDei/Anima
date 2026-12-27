@@ -716,11 +716,19 @@ async function checkLivePage(page, base) {
     await page.waitForFunction((who) => document.querySelector("#being-name").textContent === who, name);
   };
 
-  // The page is open before the home is there.
+  // The page is open before its script is there, and then before the home is.
+  const later = (route) => route.fulfill({ contentType: "text/javascript", body: "" });
+  await page.route("**/app.js*", later);
+  await page.goto(base + "/");
+  check((await Promise.all(["#chat-input", "#btn-attach-image", "#btn-send"].map((one) => page.isDisabled(one)))).every(Boolean), "he can write before anybody listens, and his words are replaced");
+  await page.unroute("**/app.js*", later);
   await page.goto(base + "/");
   await page.waitForFunction(() => window.streams.length);
   await page.evaluate(() => window.news("error"));
   check(await page.textContent("#live-status") === "No connection to the home", "a home that does not answer looks alive");
+  await page.click("#btn-settings");
+  await page.waitForFunction(() => document.getElementById("toast").textContent === "No connection to the home");
+  check(!await page.evaluate(() => document.getElementById("settings-dialog").open), "the settings show values that are not his");
   up = true;
   await news("open");
   check(await page.textContent("#live-status") === "Home alive · listening" && await page.textContent("#being-name") === "Mica",
@@ -1247,9 +1255,17 @@ async function checkLivePage(page, base) {
   await visit("Nora");
   check(await page.inputValue("#chat-input") === "" && await marked() === "", "the draft has gone to somebody else");
   await page.fill("#chat-input", "Between us");
+  for (const name of ["one.png", "two.png"]) await page.setInputFiles("#chat-image-input", { name, mimeType: "image/png", buffer: Buffer.from("pixels") });
+  await page.click(".attach-chip button");
   await page.reload();
   await page.waitForFunction(() => !document.getElementById("chat-input").disabled);
   check(await page.inputValue("#chat-input") === "Between us" && (await page.textContent("#open-model-modal")).includes(nora.model), "the page has gone over to another resident");
+  const lost = async (name) => check(new RegExp(`: ${name}$`).test(await page.textContent("#toast")), `he is not told that ${name} is gone: ${await page.textContent("#toast")}`);
+  await lost("two.png");
+  await page.setInputFiles("#chat-image-input", { name: "three.png", mimeType: "image/png", buffer: Buffer.from("pixels") });
+  await page.reload();
+  await page.waitForFunction(() => !document.getElementById("chat-input").disabled);
+  await lost("three.png");
   // They have got a letter, but the page was thrown away before the home could say so.
   noras.messages.push(letter(993, "creator", "Good night, nora"), letter(995, "being", "Good night!"));
   life.messages.push(letter(994, "creator", "Good night, primary"));
@@ -1260,10 +1276,13 @@ async function checkLivePage(page, base) {
   await visit("Mica");
   check((await page.inputValue("#chat-input")) + again === "", "a letter that has arrived can be sent a second time");
   await page.fill("#chat-input", "A long letter to Mica");
+  await page.setInputFiles("#chat-image-input", { name: "sent.png", mimeType: "image/png", buffer: Buffer.from("pixels") });
+  await page.waitForFunction(() => !document.getElementById("btn-send").disabled);
   await page.click("#btn-send");
   await page.waitForFunction(() => !document.getElementById("chat-input").value && !document.getElementById("chat-input").disabled);
   await page.reload();
   await page.waitForFunction(() => !document.getElementById("chat-input").disabled);
+  check(!(await page.textContent("#toast")).includes("sent.png"), "a picture that she has got counts as lost");
   check(await page.inputValue("#chat-input") === "", "a letter that was sent is there again as a draft");
   // After "Back" the browser itself fills in what he had chosen. The form said http, and asked for a command.
   await page.click("#btn-settings");
@@ -1626,11 +1645,12 @@ test("in her browser she reads a page as it shows itself", () => withPage({}, as
   assert.equal(page2.text, "web:\n  image: nginx\nall:\n\tgcc  -o x\na | | c");
   assert.deepEqual(page2.frames, ["http://shop.example/pay?id=1"]);
   // Elements that the site has made itself, one inside the other. What stands further up is read first.
-  const own = await read(`<h1>Shop</h1><x-foot></x-foot><x-alert hidden></x-alert><div style="display: none"><x-alert></x-alert></div><x-card><b>In your basket: 1</b></x-card><script>
+  const own = await read(`<h1>Shop</h1><x-foot></x-foot><x-alert hidden></x-alert><div style="display: none"><x-alert></x-alert></div><x-window><x-alert></x-alert></x-window><x-card><b>In your basket: 1</b></x-card><script>
     const made = (name, html) => customElements.define(name, class extends HTMLElement { connectedCallback() { this.attachShadow({ mode: "open" }).innerHTML = html; } });
     made("x-price", "<style>b { color: red }</style><b>49 EUR</b>");
     made("x-alert", "<style>:host([hidden]) { display: none }</style><p>Payment failed</p>");
     made("x-card", "<p>Teapot</p><x-price></x-price><p hidden>Sold out</p><slot></slot><button>Buy</button><table><tr><td>Tea</td><td></td><td>5</td></tr></table>");
+    made("x-window", "<div hidden><slot></slot></div>");
     made("x-foot", "<a style='position: absolute; top: 700px' href='/help'>Help</a>");
   </script>`);
   assert.equal(own.text.replace(/\n+/g, "\n"), "Shop\nIn your basket: 1\nHelp\nTeapot\nBuy\nTea | | 5\n49 EUR");
@@ -1642,7 +1662,7 @@ test("a long text stays where he reads it", () => withPage({}, async (page, base
   const long = "A line of a long text.\n".repeat(100);
   const steps = [{ role: "assistant", thinking: long, tool_calls: [] }, { role: "assistant", text: long, tool_calls: [] }];
   const home = await smallHome(page, base, { others: {
-    "/api/beings/primary/room?path=report.md": () => ({ content: long }),
+    "/api/beings/primary/room?path=report.md": () => ({ content: long, shown: 512000, size: 1053015 }),
     "/api/beings/primary/wakings/1": () => ({ steps }),
   } });
   home.activity.pending_approvals = [{ id: 1, being_id: "primary", action_type: "send_email", summary: "Mail", payload: { body: long } }];
@@ -1667,6 +1687,7 @@ test("a long text stays where he reads it", () => withPage({}, async (page, base
     assert.equal(await boxes.nth(at).evaluate((box) => box.scrollTop), 700, `the text jumps in ${tab}`);
     if (at) assert.equal(await boxes.nth(0).evaluate((box) => box.scrollTop), 0, "another text goes along");
   }
+  assert.match(await page.textContent("#panel-room"), /The file is longer. Shown are its first 512,000 \/ 1,053,015 B\./);
 }));
 
 // He chose the dark theme, and it was gone again as soon as he looked at another tab in which the page was open, too.

@@ -20,6 +20,7 @@ import ipaddress
 import json
 import logging
 import queue
+import re
 import socket
 import ssl
 import subprocess
@@ -29,12 +30,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from .web import _LOCAL_SUFFIXES, _REBINDING_SUFFIXES, _is_public_ip, _is_public_url, proxy_handlers
 
 MAX_PICTURE_HEIGHT = 4000
+_NO_HEADING = ":not(:is(h1, h2, h3, h4, h5, h6), :is(h1, h2, h3, h4, h5, h6) *)"
 
 log = logging.getLogger("anima.browser")
 
@@ -86,7 +89,7 @@ _DOM_INSPECT_JS = r"""
     ref += 1;
   }
   // Between two cells of a table stands a tab, also behind an empty one. In a listing it is only an indent.
-  const gone = (one) => one && (window.getComputedStyle(one).display === 'none' || gone(one.parentElement ?? one.getRootNode().host));
+  const gone = (one) => one && (window.getComputedStyle(one).display === 'none' || gone(one.assignedSlot ?? one.parentElement ?? one.getRootNode().host));
   const own = roots.slice(1).filter((root) => !gone(root.host)).map((root) => [root.host.getBoundingClientRect().top, [...root.children].filter((one) => window.getComputedStyle(one).display !== 'none')
     .map((one) => one.innerText).join('\n')]).sort(([one], [other]) => one - other);
   let shown = [document.body ? document.body.innerText : '', ...own.map(([, text]) => text)].join('\n');
@@ -429,10 +432,24 @@ class LocalPlaywrightController:
                 return page.locator(f'[data-anima-ref="{raw[1:]}"]').first
             if raw.isdigit():
                 return page.locator(f'[data-anima-ref="{raw}"]').first
-            ways = (*((lambda: page.get_by_label(raw, exact=True), lambda: page.get_by_placeholder(raw, exact=True)) if typing else
-                      [lambda role=role: page.get_by_role(role, name=raw, exact=True) for role in ("button", "link")]),  # not the heading above it
-                    lambda: page.get_by_text(raw, exact=True).locator("visible=true"), lambda: page.locator(raw),  # 'Details' is also the name of a tag
-                    lambda: page.get_by_text(raw, exact=False).locator("visible=true"))  # and 'Subscribe' not 'Unsubscribe'
+            words = r"\s+".join(map(re.escape, raw.split()))
+            said = re.compile(rf"^\s*{words}\s*$", re.IGNORECASE)  # a site can show `Menu` as `MENU`
+            among = re.compile(rf"(?:^|[^\w\u0080-\uffff]){words}(?![\w\u0080-\uffff])", re.IGNORECASE)  # `Subscribe now`, but not `Unsubscribe`
+
+            def named(exact: bool) -> list[Callable[[], Any]]:
+                """The fields that somebody sees. A picture, a part of the page or a closed window can have the same name."""
+                return [lambda: page.get_by_label(raw, exact=exact).and_(page.locator("input, textarea, select, [contenteditable]")).locator("visible=true"),
+                        lambda: page.get_by_placeholder(raw, exact=exact).locator("visible=true")]
+
+            def shows(what: re.Pattern[str]) -> list[Callable[[], Any]]:
+                return [lambda role=role: page.get_by_role(role).filter(has_text=what) for role in ("button", "link")]
+
+            # What shows these words comes before a picture that only a screen reader calls so, and before the heading above it.
+            ways = [*(named(True) if typing else [*shows(said), lambda: page.get_by_text(raw, exact=True).and_(page.locator(_NO_HEADING)).locator("visible=true"),
+                                                  *(lambda role=role: page.get_by_role(role, name=said) for role in ("button", "link"))]),
+                    lambda: page.get_by_text(raw, exact=True).locator("visible=true"), lambda: page.get_by_text(said).locator("visible=true"),
+                    lambda: page.locator(raw),  # 'Details' is also the name of a tag
+                    *(named(False) if typing else shows(among)), lambda: page.get_by_text(raw, exact=False).locator("visible=true")]
             for way in ways:
                 with contextlib.suppress(Exception):  # what she names is no selector
                     if (found := way().first).count():

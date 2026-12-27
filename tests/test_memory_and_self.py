@@ -29,11 +29,11 @@ from anima.memory.lora import export_lora_dataset
 from anima.memory import recall as recall_module
 from anima.memory.recall import MemoryEngine, Question, cut_out, foreign_words
 from anima.providers.base import ProviderError, Reply
-from anima.tools import server
+from anima.tools import registry, server
 from anima.tools.connectors import wrap_untrusted_external
 from anima.tools.documents import wrap_untrusted_document
 from anima.tools.output_buffer import OutputBuffer
-from anima.tools.registry import TOOL_SCHEMAS, ToolContext, execute_tool
+from anima.tools.registry import TOOL_SCHEMAS, ToolContext, execute_tool, not_done
 from anima.tools.skills import SkillManager
 
 from homes import SILENT
@@ -72,12 +72,37 @@ def test_a_question_finds_the_place_in_a_long_diary(home, question, place):  # n
     assert place in use("recall", query=question).split("\n- ")[0]
 
 
-def test_of_several_places_in_a_diary_the_newest_is_shown(home):  # noqa: F811
+def test_of_a_diary_she_sees_three_places_and_hears_of_the_others(home):  # noqa: F811
+    """`When was my surgery, and in which clinic?` She got the line about its last bill, and nothing told her that there are three more."""
     use = tools_of(home)
-    for text in ("The train was late.", "The train was early."):
-        use("write_note", title="diary", mode="append", content=f"{text} {QUIET * 6}")
-    found = use("recall", query="trains")
-    assert "The train was early." in found and "The train was late." not in found
+    days = ["2 May: his knee surgery is on 14 May.", "9 May: the surgery will be in the clinic on the hill.", "15 May: the surgery went well.", "5 December: the last bill for the surgery."]
+    for day in days[:3]:
+        use("write_note", title="diary", mode="append", content=f"{day} {QUIET * 6}")
+    found = use("recall", query="surgeries")
+    assert all(day in found for day in days[:3]) and "more place" not in found and found.index(days[0]) < found.index(days[2])
+    use("write_note", title="diary", mode="append", content=f"{days[3]} {QUIET * 6}")
+    found = use("recall", query="surgeries")
+    assert "(1 more places. `read_note`" in found and days[3] in found and days[0] not in found
+    assert "14 May" in use("recall", query="knee surgery").split("\n…")[0]  # only one has both
+    remembered, = home.memory.associate("primary", ["What about the surgery?"])
+    assert days[3] in remembered["text"] and days[2] not in remembered["text"]
+
+
+NUMBERS = ["Заплатив майстру 15 000 грн за ремонт балкона", "Сантехнік Петро: 067 123-45-67", "The new rent is 1,250 euros", "Заплатив 27000 грн за ноутбук", "Номер Олени 0509876543", "Перші 000 рядків порожні",
+           "Номер замовлення 4500123", "His passport number is FA 123456", "Квартира за 15 000 000 грн", "We met on 2026-12-27 at 18:30"]
+
+
+@pytest.mark.parametrize("asked, number", [
+    ("15000", 0), ("15 000 грн", 0), ("15000 грн", 0), ("0671234567", 1), ("+380671234567", 1), ("067-123-45-67", 1), ("1250", 2), ("1 250", 2), ("27 000", 3), ("27 000 грн", 3), ("27.000", 3),
+    ("050 987 65 43", 4), ("+38 (050) 987-65-43", 4), ("4500123", 6), ("2026-12-27", 9),
+])
+def test_a_number_is_found_in_whatever_groups_it_stands(home, asked, number):  # noqa: F811
+    """`Whose number is this, +380671234567?` In his letter it was 067 123-45-67, and she had never heard of it."""
+    for text in NUMBERS:
+        home.memory.add_memory("primary", text)
+        letter(home, f"Привіт! {text}.")
+    found = tools_of(home)("recall", query=asked).split("\n- ")
+    assert NUMBERS[number] in found[0] and any(NUMBERS[number] in one for one in found if "[message" in one)
 
 
 @pytest.mark.parametrize("length", [100, 1500, 6000])
@@ -1008,6 +1033,49 @@ def test_only_a_dream_that_speaks_of_it_settles_an_open_question(home, caveat, l
         ("Vlad", "He likes to write at night.", left, 0.8)]
 
 
+def test_a_night_that_names_no_confidence_leaves_it_as_it_was(home):  # noqa: F811
+    """`He may change his job` with 30%. One night added `in May`, and it stood in her prompts with 70%."""
+    know(home, ("Job", "He may change his job.", "Will he?"))
+    with home.store.tx() as c:
+        c.execute("UPDATE mental_models SET confidence = 0.3")
+    wakings(home)
+    dream(home, json.dumps({"mental_models": [{"subject": "Job", "summary": "He may change his job in May."}, {"subject": "Tea", "summary": "He drinks tea."}]}))
+    assert {m["subject"]: m["confidence"] for m in home.store.query("SELECT subject, confidence FROM mental_models")} == {"Job": 0.3, "Tea": 0.7}
+
+
+def test_the_words_of_the_form_are_nothing_that_a_night_has_learned(home):  # noqa: F811
+    """A small model filled in what it knew and gave back the rest of the form. `optional communication or life preferences` stood in each prompt as his wish."""
+    home.config.life_partner_mode = True
+    wakings(home)
+    dream(home, DREAM)
+    form = home.router.complete_with_failover.call_args.kwargs["system"]
+    form = json.loads(form[form.index('{"insights"'):])
+    form.update(insights=["He sings in a choir."], creator_profile={**form["creator_profile"], "routines": ["He sings on Mondays.", *form["creator_profile"]["routines"]]},
+                mental_models=[{**form["mental_models"][0], "subject": "Choir", "summary": "It meets on Mondays."}, *form["mental_models"]])
+    wakings(home)
+    dream(home, json.dumps(form))
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET next_wake_at='2020-01-01T00:00:00+00:00'")
+    home.router.complete_with_failover.side_effect = None
+    home.router.complete_with_failover.return_value = (Reply(text="I rest."), "openai:main")
+    home.handle_creator_input("Hello", wake_async=False)
+    shown = str(home.router.complete_with_failover.call_args.kwargs)
+    assert "He sings on Mondays." in shown and "He sings in a choir." in shown and "optional " not in shown
+    assert not home.store.query("SELECT 1 FROM memories WHERE content LIKE '%insights or lessons%'") and [m["subject"] for m in home.store.query("SELECT subject FROM mental_models ORDER BY id")] == ["Anna", "Choir"]
+
+
+@pytest.mark.parametrize("head", ["name: Borscht\nsummary: How to cook it\ntriggers: borscht, борщ", "name: Borscht\ndescription: How to cook it\ntriggers:\n  - borscht\n  - 'борщ'\ntags:\n  - food", 'name: Borscht\nsummary: How to cook it\ntriggers: ["borscht", "борщ"]'])
+def test_a_playbook_with_its_head_in_the_text_comes_up(home, head):  # noqa: F811
+    """As every SKILL.md has one. It got `---` as its summary and no triggers, and never came up."""
+    use = tools_of(home)
+    assert "(triggers: borscht, борщ)" in use("skill", action="save", slug="borscht", content=f"---\n{head}\n---\n# Steps\nBoil the beets.")
+    skill = SkillManager(home.config.rooms_dir, "primary").read_skill("borscht")
+    assert (skill["name"], skill["summary"], skill["content"].strip()) == ("Borscht", "How to cook it", "# Steps\nBoil the beets.")
+    assert [one["slug"] for one in SkillManager(home.config.rooms_dir, "primary").find_relevant("Приготуємо борщ у неділю?")] == ["borscht"]
+    use("skill", action="save", slug="borscht", content="---\nname: Red soup\n---\n# Steps\nBoil them longer.")  # what is not named stays
+    assert (skill := SkillManager(home.config.rooms_dir, "primary").read_skill("borscht"))["triggers"] == ["borscht", "борщ"] and skill["name"] == "Red soup" and skill["summary"] == "How to cook it"
+
+
 @pytest.mark.parametrize("said, remembered", [
     ("I like to answer slowly.", "I like to answer slowly."), (["I like to answer slowly.", "", None], "I like to answer slowly."),
     ([{"kind": "habit", "insight": "I like to answer slowly.", "importance": 4}, {"importance": 4}], "habit - I like to answer slowly."),
@@ -1191,12 +1259,95 @@ def test_a_note_and_its_links_are_found_however_the_title_is_written(home):  # n
     assert len(home.store.query("SELECT 1 FROM notes")) == 2 and "Перший день." in use("read_note", title="Щоденник")
 
 
+@pytest.mark.parametrize("asked, written", [
+    ("ціна", "Ціни від 500 грн за добу"), ("вода", "Без гарячої води до п'ятниці"), ("кіт", "Лікування кота"), ("keys", "The key costs 5"), ("taxes", "The tax is 18%"),
+    ("大阪", "祖母は大阪に住んでいます"), ("서울", "내일은 서울에서 만나요"), ("ремонт", "Після ремонту"),
+])
+def test_all_saved_answers_are_searched_like_one(home, asked, written):  # noqa: F811
+    """She asked for `ціна`, and the page that says `Ціни від 500 грн` was not among them."""
+    buffer = OutputBuffer(home.store)
+    for text in (written, "Something about котлета, summary, runway and citrus"):
+        buffer.maybe_offload(being_id="primary", episode_id=None, tool_name="read_page", label=text, content=f"{text}\n" + "x y. " * 1500)
+    said = tools_of(home)("inspect_output", action="search", query=asked)
+    assert said.count("[read_page") == 1 and written in said
+
+
+def test_a_diary_without_a_mode_keeps_its_earlier_days(home):  # noqa: F811
+    """After sixty evenings her diary held the last one, and `recall` found nothing of what he had told her in the others."""
+    use = tools_of(home)
+    for write, read in (
+        (lambda text, **more: use("write_note", title="diary", content=text, **more), lambda: use("read_note", title="diary")),
+        (lambda text, **more: use("room_file", action="write", path="log.md", content=text, **more), lambda: use("room_file", action="read", path="log.md")),
+    ):
+        assert "Nothing" not in write("1 March: his mother goes into hospital on 14 May.")
+        said = write("2 March: rain.")
+        assert "mode='append'" in said and "Nothing was written." in said and not_done(said)
+        assert "Nothing" not in write("2 March: rain.", mode="append") and "hospital" in read() and "rain" in read()
+        assert "Nothing" not in write("1 March: his mother goes into hospital on 15 May.\n2 March: rain.\n3 March: sun.")  # most of it is still there
+        assert "15 May" in read() and "14 May" not in read()
+        assert "Nothing" not in write("Begun anew.", mode="replace") and "hospital" not in read()
+
+
+@pytest.mark.parametrize("charset, mark, end", [("cp1251", b"", "\r\n"), ("utf-16-le", b"\xff\xfe", "\r\n"), ("utf-8", b"\xef\xbb\xbf", "\n"), ("utf-8", b"", "\n")])
+@pytest.mark.parametrize("folder", ["inbox", "finance"])
+def test_a_line_that_she_adds_to_his_table_destroys_nothing(home, charset, mark, end, folder):  # noqa: F811
+    """`Add the gas bill of today.` Every letter that is not English became a question mark, and the answer was `Saved`."""
+    use, rows = tools_of(home), ["Дата;Витрата;Сума", "01.12;Оренда;15000", "02.12;Світло;900"]
+    (home.config.rooms_dir / "primary" / folder).mkdir(parents=True, exist_ok=True)
+    file = home.config.rooms_dir / "primary" / folder / "costs.csv"
+    before = mark + (end.join(rows) + end).encode(charset)
+    file.write_bytes(before)
+    assert "Світло" in use("room_file", action="read", path=f"{folder}/costs.csv")
+    assert "Saved" in use("room_file", action="write", mode="append", path=f"{folder}/costs.csv", content="03.12;Газ;450")
+    assert file.read_bytes() == before + "03.12;Газ;450".encode(charset) and "Газ" in use("room_file", action="read", path=f"{folder}/costs.csv")
+    if charset == "cp1251":  # a sign that this encoding does not have
+        use("room_file", action="write", mode="append", path=f"{folder}/costs.csv", content="04.12;\u6771\u4eac;1")
+        assert file.read_bytes().startswith(b"\xef\xbb\xbf") and all(word in file.read_text(encoding="utf-8-sig") for word in ("Оренда", "Газ", "\u6771\u4eac"))
+
+
+def test_what_is_no_text_is_not_written_as_one(home):  # noqa: F811
+    """He asked for a Word file, and got plain text under this name, which no program opened."""
+    use = tools_of(home)
+    for name in ("resume.docx", "report.PDF", "budget.xlsx"):
+        said = use("room_file", action="write", path=name, content="# Resume")
+        assert "Nothing was written." in said and not_done(said) and not (home.config.rooms_dir / "primary" / name).exists()
+    assert "Saved" in use("room_file", action="write", path="resume.html", content="<h1>Resume</h1>")
+    (home.config.rooms_dir / "primary" / "tool").write_bytes(b"\x7fELF\0\0\1")
+    for call in (dict(action="write", mode="append", content="x"), dict(action="read")):
+        assert "not a text file" in use("room_file", path="tool", **call)
+    assert (home.config.rooms_dir / "primary" / "tool").read_bytes() == b"\x7fELF\0\0\1"
+
+
+def test_a_list_in_place_of_a_text_reaches_nobody_as_code(home):  # noqa: F811
+    """`['Привіт!', 'Таблиця готова.']`, he read."""
+    use = tools_of(home)
+    use("message_creator", text=["Привіт!", "Таблиця готова."])
+    use("record_position", topic="Tea", stance=["Green tea is better."], reasoning=["It is calmer.", "He sleeps better."], counterargument={"text": "Coffee is quicker."})
+    use("update_self", section="narrative", value=["I am Mica.", "I like tea."])
+    use("skill", action="save", slug="borscht", content=["Boil the beets.", "Add the cabbage."])
+    said = [row["content"] for row in home.store.query("SELECT content FROM messages")]
+    held = home.store.query_one("SELECT stance, reasoning, counterargument FROM positions")
+    assert said == ["Привіт!\nТаблиця готова."] and dict(held) == {"stance": "Green tea is better.", "reasoning": "It is calmer.\nHe sleeps better.", "counterargument": "Coffee is quicker."}
+    assert home.get_being()["identity"]["narrative"] == "I am Mica.\nI like tea." and "['" not in use("skill", action="read", slug="borscht")
+    assert registry.sleep_decision({"intention": ["Remind him of the bank.", "And of the cake."]}, 4)["intention"] == "Remind him of the bank. And of the cake."
+
+
+def test_what_she_does_not_name_in_a_belief_stays(home):  # noqa: F811
+    """A certainty of 95% became 65%, and her strongest counterargument was gone."""
+    use, held = tools_of(home), lambda: dict(home.store.query_one("SELECT stance, confidence, counterargument FROM positions"))
+    use("record_position", topic="Tea", stance="Green tea is better.", reasoning="It is calmer.", confidence=0.95, counterargument="Coffee keeps him awake.")
+    use("record_position", topic="tea", stance="Green tea is much better.", reasoning="He says so.")
+    assert held() == {"stance": "Green tea is much better.", "confidence": 0.95, "counterargument": "Coffee keeps him awake."}
+    use("record_position", topic="Tea", stance="Both are fine.", reasoning="He says so.", confidence=40, counterargument="")
+    assert held() == {"stance": "Both are fine.", "confidence": 0.4, "counterargument": ""}
+
+
 def test_a_note_about_a_man_is_not_replaced_by_one_about_a_novel(home):  # noqa: F811
     """Роман is his friend, роман is her novel. The friend was gone, with his birthday and what he must not eat."""
     use = tools_of(home)
     use("write_note", title="Роман", content="Друг. Не їсть горіхів.")
     assert "Nothing was written." in use("write_note", title="роман", content="Розділ другий.")
-    assert "горіхів" in use("read_note", title="Роман") and "Updated note" in use("write_note", title="Роман", content="Друг. Їсть усе.")
+    assert "горіхів" in use("read_note", title="Роман") and "Updated note" in use("write_note", title="Роман", content="Друг. Їсть усе.", mode="replace")
     assert "Created note" in use("write_note", title="Мій роман", content="Розділ другий.")
 
 
@@ -1275,7 +1426,7 @@ def test_copies_of_what_she_has_read_are_deleted_after_two_weeks(home):  # noqa:
     use = tools_of(home)
     for n in range(3):
         use("write_note", title="diary", mode="append", content=QUIET * 100)
-        use("room_file", action="write", path="diary.md", content=f"{n} {QUIET * 100}")
+        use("room_file", action="write", path="diary.md", content=f"{n} {QUIET * 100}", mode="replace")
         assert "offloaded" in use("read_note", title="diary") and "offloaded" in use("room_file", action="read", path="diary.md")
     kept = lambda days: OutputBuffer(home.store).prune_web_outputs(now_dt=datetime.now(timezone.utc) + timedelta(days=days)) and len(
         home.store.query("SELECT 1 FROM tool_outputs"))
@@ -1306,12 +1457,12 @@ def test_a_file_that_only_grows_keeps_no_copy_for_every_line(home):  # noqa: F81
     for day in ("Monday: rain", "Tuesday: sun", "Wednesday: wind"):
         use("room_file", action="write", path="log.txt", content=day, mode="append")
     assert not versions.exists()
-    use("room_file", action="write", path="log.txt", content="Monday: rain")
+    use("room_file", action="write", path="log.txt", content="Monday: rain", mode="replace")
     assert [path.read_text() for path in versions.iterdir()] == ["Monday: rain\nTuesday: sun\nWednesday: wind"]
     old = home.config.rooms_dir / "primary" / "old.txt"
-    old.write_bytes(b"caf\xe9")  # its last letter cannot be read, and would be lost
-    use("room_file", action="write", path="old.txt", content="closed", mode="append")
-    assert old.read_text() == "caf\ufffd\nclosed" and b"caf\xe9" in [path.read_bytes() for path in versions.iterdir()]
+    old.write_bytes(b"caf\xe9 ouvert le lundi")  # not in UTF-8
+    use("room_file", action="write", path="old.txt", content="ferm\u00e9 le mardi", mode="append")
+    assert old.read_bytes() == b"caf\xe9 ouvert le lundi\nferm\xe9 le mardi" and len(list(versions.iterdir())) == 1
 
 
 def test_a_file_does_not_outgrow_what_she_can_read_at_once(home):  # noqa: F811
@@ -1325,7 +1476,7 @@ def test_two_changes_within_a_second_keep_both_versions(home, monkeypatch, tmp_p
     monkeypatch.setattr("anima.core.being.utc_now", lambda: "2026-12-25T10:00:00+00:00")
     use = tools_of(home)
     for text in ("A year of entries.", "Part one.", "Part two."):
-        use("room_file", action="write", path="diary.md", content=text)
+        use("room_file", action="write", path="diary.md", content=text, mode="replace")
     kept = sorted((home.config.rooms_dir / "primary" / ".versions").iterdir())
     assert [path.read_text() for path in kept] == ["A year of entries.", "Part one."]
     home.config.self_repo_path = str(tmp_path / "repo")
@@ -1714,7 +1865,7 @@ def test_the_training_does_not_teach_her_to_write_the_label_of_a_file(home, tmp_
 def test_a_file_with_a_long_path_can_be_replaced(home):  # noqa: F811
     """The earlier version gets the whole path as its name, and no usual disk takes more than 255 bytes."""
     use, path = tools_of(home), "/".join(["\u041f\u043e\u0434\u043e\u0440\u043e\u0436\u0456 \u0437 \u0434\u0456\u0442\u044c\u043c\u0438 \u0432\u043b\u0456\u0442\u043a\u0443"] * 11 + ["day.md"])
-    assert "Saved" in use("room_file", action="write", path=path, content="first") and "Saved" in use("room_file", action="write", path=path, content="second")
+    assert "Saved" in use("room_file", action="write", path=path, content="first") and "Saved" in use("room_file", action="write", path=path, content="second", mode="replace")
     kept, = (one for one in (home.config.rooms_dir / "primary" / ".versions").iterdir() if one.is_file())
     assert kept.read_text() == "first" and kept.name.endswith("day.md") and use("room_file", action="read", path=path).strip().endswith("second")
 

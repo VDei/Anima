@@ -69,6 +69,16 @@ def _read_dream(said: str) -> dict[str, Any] | None:
     return dream
 
 
+def _without_the_form(value: Any, form: str) -> Any:
+    """Small models leave the words of the form where they have nothing to say. `optional observed daily/weekly habits` stood in each prompt as a habit of his."""
+    if isinstance(value, dict):
+        return {key: _without_the_form(one, form) for key, one in value.items()}
+    if isinstance(value, list):
+        kept = [one for one in (_without_the_form(one, form) for one in value) if one is not None]
+        return kept if kept or not value else None  # an empty list ends what stood there before
+    return None if isinstance(value, str) and len(value) > 20 and f'"{value.strip()}"' in form else value
+
+
 def _of_the_same(before: str, now: str) -> bool:
     """Whether two summaries speak of the same. Роман is a man, and роман a novel, and one word that both have can be the name of the creator."""
     about = Question(before)
@@ -252,7 +262,7 @@ def consolidate_sleep(
         raise
 
     said = reply.text if reply.text.strip() else reply.thinking or ""
-    parsed = _read_dream(said)
+    parsed = _without_the_form(_read_dream(said), system)
     insights: list[str] = []
     focus_threads: list[str] = list(state.get("focus_threads") or [])
     mental_models_in: list[dict[str, Any]] = []
@@ -272,7 +282,7 @@ def consolidate_sleep(
                 summ = cut_short(" ".join(texts_in(item.get("summary"))), 800)
                 caveat = cut_short(" ".join(texts_in(item["caveat"])), 240) if item.get("caveat") is not None else None  # not mentioned, and so not answered either
                 if subj and summ:
-                    mental_models_in.append({"subject": subj, "summary": summ, "caveat": caveat, "confidence": confidence_in(item.get("confidence"), 0.7)})
+                    mental_models_in.append({"subject": subj, "summary": summ, "caveat": caveat, "confidence": confidence_in(item.get("confidence"), -1)})
         profile = parsed.get("creator_profile")
         for part in profile if isinstance(profile, list) else [profile]:
             creator_profile_in.update(part if isinstance(part, dict) else {})
@@ -341,14 +351,16 @@ def consolidate_sleep(
             (json.dumps(state, ensure_ascii=False), being_id),
         )
         for mm in mental_models_in:
-            known = c.execute("SELECT subject, summary, caveat FROM mental_models WHERE being_id = ? ORDER BY updated_at DESC", (being_id,)).fetchall()
+            known = c.execute("SELECT subject, summary, caveat, confidence FROM mental_models WHERE being_id = ? ORDER BY updated_at DESC", (being_id,)).fetchall()
             old = next((m for m in known if m["subject"] == mm["subject"]), None) or next(
                 (m for m in known if one_key(m["subject"]) == one_key(mm["subject"]) and _of_the_same(m["summary"], mm["summary"])), None)
             mm["subject"] = old["subject"] if old else mm["subject"]
             if old and mm["subject"] not in {m["subject"] for m in existing_models}:  # what the dream has not seen it cannot have refined
                 mm.update(summary=f"{old['summary']} {mm['summary']}", caveat=mm["caveat"] or old["caveat"])
-            if mm["caveat"] is None:
+            if mm["caveat"] is None:  # not mentioned, and so it stays
                 mm["caveat"] = old["caveat"] if old else ""
+            if mm["confidence"] < 0:
+                mm["confidence"] = old["confidence"] if old else 0.7
             c.execute(
                 "INSERT INTO mental_models(being_id, subject, summary, caveat, confidence, evidence_count, created_at, updated_at, episode_id) "
                 "VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?) "

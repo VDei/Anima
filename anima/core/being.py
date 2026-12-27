@@ -238,6 +238,7 @@ class BeingRoom:
     """Personal workspace directory on disk for a being (safe path containment, versioned overwrites)."""
 
     MAX_FILE_BYTES = 512_000
+    NO_TEXT = frozenset(".pdf .docx .doc .odt .xlsx .xls .ods .pptx .ppt .odp .epub .zip .png .jpg .jpeg .webp .gif".split())
 
     def __init__(self, rooms_root: Path, being_id: str) -> None:
         self.root = (rooms_root / being_id).resolve()
@@ -265,7 +266,7 @@ class BeingRoom:
                 })
         return out
 
-    def read_file(self, rel_path: str, *, offset: int = 0) -> str:
+    def read_file(self, rel_path: str, *, offset: int = 0, part: int = 6000) -> str:
         target = self._safe_path(rel_path)
         if not target.exists() or not target.is_file():
             raise FileNotFoundError(f"No file at '{rel_path}'")
@@ -302,7 +303,7 @@ class BeingRoom:
                 if b"\x00" in beginning[:4096] and not charset.startswith("utf-16"):
                     raise ValueError("This is not a text file.")
                 stream.seek(offset)
-                data = stream.read(6000)
+                data = stream.read(part)
             decoder = codecs.getincrementaldecoder(charset)(errors="replace")
             chunk = decoder.decode(data, final=offset + len(data) >= size)
             end = offset + len(data) - len(decoder.getstate()[0])
@@ -310,28 +311,46 @@ class BeingRoom:
             return f"[Bytes {offset}..{end} of {size}.{more}]\n" + (wrap_untrusted_document(target.name, chunk) if inbox else chunk)
         if offset:
             raise ValueError("Offset is only available for large text files.")
-        if inbox:
-            data = target.read_bytes()
-            if b"\x00" in data[:4096] and not guess_charset(data).startswith("utf-16"):
-                raise ValueError("This attachment is not a text file.")
-            return wrap_untrusted_document(target.name, page_text(data, None).replace("\r\n", "\n").replace("\r", "\n"))
-        return target.read_text(encoding="utf-8", errors="replace")
+        data = target.read_bytes()
+        if b"\x00" in data[:4096] and not guess_charset(data).startswith("utf-16"):
+            raise ValueError("This attachment is not a text file." if inbox else "This is not a text file.")
+        text = page_text(data, None).replace("\r\n", "\n").replace("\r", "\n")  # a table of Excel is in the encoding of its Windows, in whatever folder it lies
+        return wrap_untrusted_document(target.name, text) if inbox else text
+
+    def text_of(self, rel_path: str) -> str:
+        """What a text file holds that is to be written, or nothing."""
+        from ..tools.web import page_text
+
+        target = self._safe_path(rel_path)
+        return page_text(target.read_bytes(), None) if target.is_file() and target.stat().st_size <= self.MAX_FILE_BYTES else ""
 
     def write_file(self, rel_path: str, content: str, *, mode: str = "replace") -> str:
+        from ..tools.web import guess_charset, page_text
+
         target = self._safe_path(rel_path)
-        before = target.read_bytes() if target.is_file() else b""
-        if mode == "append" and target.exists():
-            prev = target.read_text(encoding="utf-8", errors="replace")
-            content = prev + ("\n" if prev and not prev.endswith("\n") else "") + content
-        if len(content.encode("utf-8")) > self.MAX_FILE_BYTES:  # a larger one is read only in parts
+        if (kind := target.suffix.lower()) in self.NO_TEXT:
+            raise ValueError(f"Only plain text can be written here, and no program would open it as a {kind} file. Take .md, .txt, .csv or .html, which Word opens as well. Nothing was written.")
+        before, data = target.read_bytes() if target.is_file() else b"", content.encode("utf-8")
+        if mode == "append" and before:  # what stands there stays as it is, also in the encoding of his Excel
+            charset, there = guess_charset(before), page_text(before, None)
+            if b"\x00" in before[:4096] and not charset.startswith("utf-16"):
+                raise ValueError(f"'{rel_path}' is not a text file, so nothing was written.")
+            content = ("" if there.endswith(("\n", "\r")) else "\n") + content
+            if "\r\n" in there:
+                content = content.replace("\r\n", "\n").replace("\n", "\r\n")
+            try:
+                data = before + content.encode(charset)
+            except UnicodeEncodeError:  # it has no room for one of these letters
+                data = (there + content).encode("utf-8-sig")
+        if len(data) > self.MAX_FILE_BYTES:  # a larger one is read only in parts
             raise ValueError(f"'{rel_path}' would have more than {self.MAX_FILE_BYTES:,} bytes, so nothing was written. Go on in a new file.")
         target.parent.mkdir(parents=True, exist_ok=True)
         # Preserve previous version before modifying (honoring "do not harm yourself"), unless all of it stays in the file
-        if not content.encode("utf-8").startswith(before):
+        if not data.startswith(before):
             keep_version(self.history_dir, rel_path.replace("/", "__"), before)
         part = target.with_name(f".{uuid.uuid4().hex}.part")  # on a full disk the file stays as it is
         try:
-            part.write_text(content, encoding="utf-8")
+            part.write_bytes(data)
             if target.exists():
                 target.open("ab").close()  # one that is write-protected stays so
                 shutil.copymode(target, part)

@@ -12,7 +12,7 @@ import time
 from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
 
-from .plans import restates
+from .plans import says_again
 
 INCLINATIONS = [
     "patterns, logic, and hidden structures",
@@ -445,12 +445,14 @@ def alarm_ahead(state: dict[str, Any], since: str = "") -> str:
 
 def alarm_holds(state: dict[str, Any], decision: dict[str, Any], hour: str, since: str = "", known: frozenset[str] = frozenset()) -> str:
     """The hour that she has chosen before, if it counts beside the `hour` that she has named now. A nap before it takes back nothing that she has
-    promised for it, nor does a longer sleep if it has come during this waking. Many models say their plan again each time. Only with a time on the
-    clock they mean it for that time. `known` are the words for these hours, which can stand in it."""
-    alarm = "" if decision.get("done") else alarm_ahead(state, since)
+    promised for it, nor does a longer sleep if it has come during this waking. Many models say their plan and its hours again each time, and with each
+    letter `three hours` end some minutes later. Only with a time on the clock they mean it for that time. `known` are the words for these hours, which
+    can stand in it."""
+    if not (alarm := "" if decision.get("done") else alarm_ahead(state, since)):
+        return ""
     plan, said = (str(one.get("intention") or "") for one in (state, decision))
-    keeps_plan = bool(plan) and (not said or not decision.get("wake_at") and restates(plan, said, known)) and (
-        hour[:16] <= alarm[:16] or alarm <= datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    keeps_plan = bool(plan) and (not said or not decision.get("wake_at") and says_again(plan, said, known)) and (
+        datetime.fromisoformat(hour) - datetime.fromisoformat(alarm) < timedelta(minutes=10) or alarm <= datetime.now(timezone.utc).isoformat(timespec="seconds"))
     return alarm if not decision.get("chosen") or keeps_plan else ""
 
 

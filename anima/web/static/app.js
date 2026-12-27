@@ -40,8 +40,8 @@
       unsloth_key: "Unsloth Key",
       email_address: "Being Email Address",
       email_senders: "Allowed Creator Senders (comma-separated)",
-      email_imap: "IMAP Host",
-      email_smtp: "SMTP Host",
+      email_imap: "IMAP Host (host:port if not 993)",
+      email_smtp: "SMTP Host (host:port if not 587)",
       email_maildir: "Local Maildir Path (optional offline inbox)",
       github_token: "GitHub Personal Access Token (optional)",
       github_hint: "For notifications GitHub wants a classic token (ghp_…) with the scope notifications.",
@@ -231,6 +231,8 @@
       no_episodes: "No wake episodes yet.",
       no_room_files: "Her personal room has no files yet.",
       older_files: "Older files that are not listed here",
+      file_cut: "The file is longer. Shown are its first",
+      pictures_lost: "The page was loaded anew, and these pictures are no longer attached. Add them again:",
       older_entries: "Older ones that are not listed here",
       no_local_models: "No running local server detected right now (start Splash, Unsloth Studio, Ollama, or LM Studio and click Refresh).",
       creator: "You",
@@ -404,8 +406,8 @@
       unsloth_key: "Ключ Unsloth",
       email_address: "Поштова адреса істоти",
       email_senders: "Твої адреси, з яких приймати листи (через кому)",
-      email_imap: "Сервер IMAP",
-      email_smtp: "Сервер SMTP",
+      email_imap: "Сервер IMAP (сервер:порт, якщо не 993)",
+      email_smtp: "Сервер SMTP (сервер:порт, якщо не 587)",
       email_maildir: "Локальна папка Maildir (необов'язково)",
       github_token: "Токен GitHub (необов'язково)",
       github_hint: "Для сповіщень GitHub потребує класичного токена (ghp_…) з дозволом notifications.",
@@ -595,6 +597,8 @@
       no_episodes: "Пробуджень ще не було.",
       no_room_files: "У її кімнаті ще немає файлів.",
       older_files: "Старіших файлів, яких тут не показано",
+      file_cut: "Файл довший. Показано його перші",
+      pictures_lost: "Сторінка завантажилася наново, і цих зображень у листі вже немає. Додай їх ще раз:",
       older_entries: "Давніших записів, яких тут не показано",
       no_local_models: "Локальний сервер моделей не знайдено (запусти Splash, Unsloth Studio, Ollama або LM Studio і натисни Оновити).",
       creator: "Ти",
@@ -757,9 +761,17 @@
     try { sessionStorage.setItem(`anima_draft_${id}`, text); } catch (_) {}  // too long for it
   }
   const keptDraft = (id) => sessionStorage.getItem(`anima_draft_${id}`) || "";
+  // Pictures are too large for that, but he has to know that they are gone.
+  function keepNames(id, images) {
+    try { sessionStorage.setItem(`anima_draft_pictures_${id}`, images.map((img) => img.name).join(", ")); } catch (_) {}
+  }
   // Or nothing if she has it already: the page was thrown away after "Send", before the home could answer.
   function unsentDraft(id, letters) {
-    if (keptDraft(id).trim() === letters?.filter((m) => m.sender_type === "creator").at(-1)?.content) keepDraft(id, "");
+    const sent = keptDraft(id).trim() === letters?.filter((m) => m.sender_type === "creator").at(-1)?.content;
+    const lost = !sent && sessionStorage.getItem(`anima_draft_pictures_${id}`);
+    keepNames(id, []);
+    if (sent) keepDraft(id, "");
+    if (lost) showToast(`${t("pictures_lost")} ${lost}`);
     return keptDraft(id);
   }
   const sending = new Set();
@@ -1217,6 +1229,7 @@
             onclick: () => {
               if (slipped || sending.has(activeBeingId)) return;
               pendingImages.splice(idx, 1);
+              keepNames(activeBeingId, pendingImages);
               renderAttachPreview();
               updateResidentControls();
             },
@@ -1703,9 +1716,10 @@
     for (const f of files) {
       const key = `${activeBeingId}/${f.path}`;
       const box = el("div");
-      const show = ({ content, picture }) => {
+      const show = ({ content, picture, shown, size }) => {
         const goOn = placesIn(box);
         box.replaceChildren(picture ? el("img", { src: picture, alt: f.path }) : el("pre", { class: "code-view", text: content }));
+        if (shown) box.append(el("p", { class: "muted", text: `${t("file_cut")} ${shown.toLocaleString()} / ${size.toLocaleString()} B.` }));
         goOn();
       };
       const read = async () => {
@@ -2762,8 +2776,9 @@
   let settingsHome = {};
   async function openSettings(section = "general") {
     // The CLI may have changed settings since this tab last looked.
-    const hs = (await askState().catch(() => homeState)) || {};
+    const hs = (await askState().catch(() => homeState));
     if ($("settings-dialog").open) return;  // clicked twice on a slow line
+    if (!hs) return showToast(t("no_connection"));  // the usual values would look like his
     for (const secret of document.querySelectorAll("#settings-form input[type=password]")) secret.value = "";
     Object.keys(NEW_ENTRY).forEach(clearNewEntry);
     $("mcp-transport").dispatchEvent(new Event("change"));  // after "Back" the browser itself fills in the choice again, and tells nobody
@@ -3019,6 +3034,7 @@
       };
       reader.readAsDataURL(file);
     }
+    keepNames(activeBeingId, images);
     renderAttachPreview();
     updateResidentControls();
   });
@@ -3076,6 +3092,7 @@
       });
       unanswered.delete(recipient);
       keepDraft(recipient, "");
+      keepNames(recipient, []);
       if (recipient === activeBeingId) {
         input.value = "";
         autoSizeTextarea(input);

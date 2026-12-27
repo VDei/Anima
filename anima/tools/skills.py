@@ -50,14 +50,19 @@ def _parse_frontmatter(raw: str) -> tuple[dict[str, Any], str]:
     if end_idx == -1:
         return {}, text
     meta: dict[str, Any] = {}
+    listed = ""
     for ln in lines[1:end_idx]:
+        if listed and re.match(r"\s*-\s", ln):  # one entry on each line
+            meta[listed].append(ln.strip(" -\t\"'"))
+            continue
+        listed = name if (name := ln.partition(":")[0].strip().lower()) in ("triggers", "tags") else ""
         if ":" not in ln:
             continue
         k, v = ln.split(":", 1)
         k = k.strip().lower()
         v = v.strip()
         if k in ("triggers", "tags"):
-            meta[k] = [x.strip() for x in re.split(r"[,;]", v) if x.strip()]
+            meta[k] = [x.strip(" \"'") for x in re.split(r"[,;]", v.strip("[]")) if x.strip()]
         else:
             meta[k] = v
     body = "\n".join(lines[end_idx + 1:]).lstrip("\n")
@@ -196,6 +201,10 @@ class SkillManager:
             raise ValueError(f"Skill content exceeds {MAX_SKILL_BYTES} byte limit.")
 
         target = self._safe_skill_path(clean)
+        given, inner = _parse_frontmatter(body)  # many models write the head of the file as well, as the format is known
+        if inner.strip() and given.keys() & {"name", "summary", "description", "triggers", "tags"}:
+            body, name, summary = inner.strip(), name or given.get("name", ""), summary or given.get("summary") or given.get("description", "")
+            triggers, tags = triggers or given.get("triggers"), tags or given.get("tags")
 
         def opening(text: str) -> str:
             return cut_short(next((ln.strip().lstrip("#-* ") for ln in text.splitlines() if ln.strip()), ""), 180)

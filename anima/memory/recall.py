@@ -183,6 +183,31 @@ def word_stems(word: str) -> frozenset[str]:
     return frozenset(stems or {word})
 
 
+# A price or a telephone number stands in groups in one place and as one in the other: 15 000, 1,250, 067 123-45-67. But 2026-12-27 is a day.
+_BETWEEN = " \u00a0\u202f.,'()-"
+_GROUPS_RE = re.compile(r"(?<![\w.,:/-])(?:\d{1,3}(?:[ \u00a0\u202f.,']\d{3})+|\+?\(?\d[\d()\u00a0\u202f .-]{7,18}\d)(?![\w:/-])")
+
+
+def _as_one(found: re.Match[str]) -> str:
+    digits = re.sub(r"\D", "", found[0])
+    return digits if len(digits) > 8 or re.fullmatch(r"\d{1,3}(?:\D\d{3})+", found[0]) else found[0]
+
+
+@lru_cache(maxsize=256)
+def _in_groups(number: str) -> re.Pattern[str]:
+    """The same number as somebody else may write it. Of a telephone number the last nine digits count, as the country can be missing."""
+    if len(number) > 8:
+        return re.compile(rf"[{re.escape(_BETWEEN)}]{{0,3}}".join(number[-9:]) + r"(?!\d)")
+    return re.compile(r"(?<!\d)" + rf"[{re.escape(_BETWEEN)}]?".join(re.findall(r"^\d{1,3}(?=(?:\d{3})*$)|\d{3}", number)) + r"(?![ .,']?\d)")
+
+
+def _squeezed(column: str) -> str:
+    """In SQL, without what can stand between the digits of a number."""
+    for sign in _BETWEEN:
+        column = f"replace({column}, char({ord(sign)}), '')"
+    return column
+
+
 def question_words(text: str) -> list[str]:
     """The different words of a text, as the indexes know them."""
     return list(dict.fromkeys(_MARKS_RE.sub("", token) for token in _TOKEN_RE.findall(_plain(text))))
@@ -192,6 +217,7 @@ class Question:
     """What a text is about: its words without the fillers, to be found in any form in another text."""
 
     def __init__(self, text: str) -> None:
+        text = _GROUPS_RE.sub(_as_one, text)
         words = [word[:40] for word in question_words(text)]
         self.texts: Counter[str] = Counter()  # in how many texts each word stands, as far as they have been searched
         self._before = {word[:40]: before for before, word in _APOSTROPHE_RE.findall(_plain(text))}
@@ -202,6 +228,7 @@ class Question:
                 self.words.append(word)
                 self._word_of.update(dict.fromkeys(word_stems(word), word))
         self._initials = {word[0] for word in self.words}
+        self.numbers = {word: _in_groups(word) for word in self.words if re.fullmatch(r"(?!(?:19|20)\d\d$)[0-9]{4,15}", word)}  # and no year
 
     def word_for(self, token: str) -> str | None:
         """The word of the question of which this is a form, or which it begins with."""
@@ -214,8 +241,9 @@ class Question:
 
     def forms_in(self, text: str) -> list[tuple[int, int, str]]:
         """Where a text has a word of the question in any form, and which word that is."""
-        return [(*m.span(), word) for m in _TOKEN_RE.finditer(_plain(text))
-                if m[0][0] in self._initials and (word := self.word_for(_MARKS_RE.sub("", m[0])))]
+        text = _plain(text)
+        return sorted({*((*m.span(), word) for m in _TOKEN_RE.finditer(text) if m[0][0] in self._initials and (word := self.word_for(_MARKS_RE.sub("", m[0])))),
+                       *((*m.span(), word) for word, same in self.numbers.items() for m in same.finditer(text))})
 
     def beginnings(self, word: str) -> set[str]:
         """The letters with which the forms of a word begin."""
@@ -237,7 +265,7 @@ class Question:
         """Take note of the words of the question that a text has."""
         text = _plain(text)
         here = {self.word_for(_MARKS_RE.sub("", token)) for token in _TOKEN_RE.findall(text) if token[0] in self._initials}
-        self.texts.update(word for word in self.words if word in here or word[0] >= _UNCUT and word in text)
+        self.texts.update(word for word in self.words if word in here or word[0] >= _UNCUT and word in text or word in self.numbers and self.numbers[word].search(text))
 
     def weigh(self, word: str) -> float:
         """How much a word counts. One that stands in hundreds of texts, like the name of her creator, says little about each of them."""
@@ -248,6 +276,7 @@ class Question:
         text = _plain(text)
         found = [(m.start(), word, 1.0 if token == word else 0.9) for m in _TOKEN_RE.finditer(text)
                  if m.group()[0] in self._initials and (word := self.word_for(token := _MARKS_RE.sub("", m.group())))]
+        found.extend((m.start(), word, 1.0) for word, same in self.numbers.items() for m in same.finditer(text))
         for word in self.words:
             if word[0] >= _UNCUT:  # anywhere, also between other letters
                 found.extend((m.start(), word, 1.0 if m[1] else 0.9) for m in re.finditer(rf"(?<![^\W_])({word})(?![^\W_])|{word}", text))
@@ -266,6 +295,17 @@ class Question:
             if here >= near:  # the last of several, which is the newest in a diary
                 near, at = here, first
         return (0.6 * share(found) + 0.4 * near, at) if found else (0.0, 0)
+
+
+    def places(self, text: str, at: int, size: int, most: int) -> tuple[list[int], int]:
+        """Of a long text the best place `at` and others that hold as much of the question, the later ones first, and how many more there are."""
+        found = self.forms_in(text)
+        held = lambda first: sum(self.weigh(word) for word in {word for start, _, word in found if first <= start < first + size})  # noqa: E731
+        best, others = held(at), []
+        for start, _, _ in reversed(found):
+            if all(abs(start - other) >= size for other in (at, *others)) and held(start) >= 0.99 * best:
+                others.append(start)
+        return sorted([at, *others[:most - 1]]), max(0, len(others) - most + 1)
 
 
 # The marks around the words of somebody else. An opening one without an attribute is only mentioned, as in her instructions.
@@ -561,6 +601,8 @@ class MemoryEngine:
             for word in uncut:  # it does so in Hebrew, Arabic or Korean, where the letters of a short word also stand in many others
                 search(matches, f'"{word}"', order="rank, ")
                 question.texts[word] += search(f"instr({text}, ?)", word)
+            for word in sorted(question.numbers, key=len)[-5:]:  # it can stand there in groups
+                question.texts[word] = max(question.texts[word], search(f"instr({_squeezed(text)}, ?)", word[-9:]))
         except sqlite3.Error as exc:  # a damaged index must not end a waking
             log.warning("Could not search the index of %s: %s", index, exc)
         return list(rows.values())
@@ -572,8 +614,9 @@ class MemoryEngine:
         *,
         limit: int = 8,
         now_utc: datetime | None = None,
+        places: int = 1,
     ) -> list[dict[str, Any]]:
-        """Hybrid search across memories, notes (with 1-hop [[wikilinks]]), positions, and living mental models."""
+        """Hybrid search across memories, notes (with 1-hop [[wikilinks]]), positions, and living mental models. Of a long note up to so many `places`."""
         q = query.strip()
         if not q:
             return [
@@ -717,6 +760,7 @@ class MemoryEngine:
             (being_id,),
         )
         note_result_ids: set[int] = set()
+        diaries: dict[int, tuple[str, int]] = {}
         strong_note_hits: list[tuple[dict[str, Any], float]] = []
         for nrow in {**notes, **{n["id"]: n for n in latest}}.values():
             sim = _cosine(q_vec, _tokenize_hybrid(f"{nrow['title']} {nrow['content'][:2000]}"))
@@ -732,6 +776,8 @@ class MemoryEngine:
                     "score": round(nscore, 4),
                 })
                 note_result_ids.add(int(nrow["id"]))
+                if by_words and len(nrow["content"]) > 400:
+                    diaries[int(nrow["id"])] = nrow["content"], at
                 if nscore > 0.12:
                     strong_note_hits.append((nrow, nscore))
 
@@ -795,6 +841,13 @@ class MemoryEngine:
 
         results.sort(key=lambda item: item["score"], reverse=True)
         top = results[:limit]
+        for hit in top if places > 1 else ():  # she asked for the surgery, and got only the line about its last bill
+            if hit["source"] == "note" and hit["id"] in diaries:
+                text, at = diaries[hit["id"]]
+                shown, more = question.places(text, at, 250, places)
+                if len(shown) > 1:
+                    hit["text"] = f"[{hit['title']}] " + "\n…\n".join(excerpt(text, place, 250).strip() for place in shown) + (
+                        f"\n({more} more places. `read_note` shows the whole note, and `inspect_output` searches in it.)" if more else "")
 
         # Touch access counters for returned memories
         mem_ids = [r["id"] for r in top if r["source"] == "memory"]

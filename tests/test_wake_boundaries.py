@@ -1822,7 +1822,7 @@ def test_slow_first_monitor_does_not_dispatch_stale_second_check(home, change):
     second = monitors.add_monitor(kind="system_metric", name="Two", config={"disk_pct_warn": 0.001})
     check = monitors._check_system_metric
 
-    def slow(bid, name, cfg, cooldown, still_current):
+    def slow(bid, name, cfg, cooldown, still_current, **kw):
         if name == "One":
             if change == "disable":
                 monitors.toggle_monitor(second["id"], False)
@@ -1831,7 +1831,7 @@ def test_slow_first_monitor_does_not_dispatch_stale_second_check(home, change):
             else:
                 monitors.add_monitor(kind="system_metric", name="Two", config={"disk_pct_warn": 101})
             return [], {}
-        return check(bid, name, cfg, cooldown, still_current)
+        return check(bid, name, cfg, cooldown, still_current, **kw)
 
     with patch.object(monitors, "_check_system_metric", side_effect=slow) as calls:
         monitors.tick_due()
@@ -2709,7 +2709,7 @@ def test_file_letter_cannot_send_unconfirmed_draft_and_sleep(home, stage):
     file.parent.mkdir(exist_ok=True, parents=True)
     file.write_text("Old draft")
     batch = Reply(text="Prepare report", tool_calls=[
-        ToolCall(id="w", name="room_file", arguments={"action": "write", "path": file.name, "text" if stage == "text_misnamed" else "content": "Final"}),
+        ToolCall(id="w", name="room_file", arguments={"action": "write", "path": file.name, "mode": "replace", "text" if stage == "text_misnamed" else "content": "Final"}),
         ToolCall(id="m", name="message_creator", arguments=dict(text="Report", file_path="./report.txt")),
         sleep()[0].tool_calls[0],
     ])

@@ -20,6 +20,7 @@ from anima.core.being import create_being_record
 from anima.core.world import World
 from anima.memory.lora import export_lora_dataset
 from anima.providers.base import ProviderError, Reply, ToolCall
+from anima.store import utc_now
 from anima.tools.registry import ToolContext, execute_tool
 
 
@@ -456,6 +457,12 @@ def test_the_same_words_reach_everybody_they_are_meant_for(homes):
     first = write(text="How are you?")
     thread = re.search(r"thread=([\w-]+)", first)[1]
     assert "Delivered" in first and all("was not sent once more" in write(text="How are you?", **more) for more in ({"thread_id": thread}, {"thread_id": thread, "to_being": "primary"}))
+    # What she reads from a third home is no answer of this one. She asked Tess the same question twice, and Tess answered twice.
+    for sender, again in (("olga@lab", "was not sent once more"), ("mica@Tess", "Delivered")):
+        with here.world.store.tx() as c:
+            c.execute("INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at, read_at) VALUES ('peer', ?, 'being', 'primary', 'Hello', 'federation', ?, ?)",
+                      (sender, utc_now(), utc_now()))
+        assert again in write(text="How are you?", thread_id=thread)
 
 
 @pytest.mark.parametrize("pinged", [False, True])

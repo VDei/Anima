@@ -134,6 +134,13 @@ def _what_to_write(args: dict[str, Any]) -> tuple[str, str]:
     return content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, indent=2), mode
 
 
+def _ask_for_mode(args: dict[str, Any], there: str, content: str, what: str) -> None:
+    """Many models leave `mode` out, also when they only add the line of today to a diary. What was there before, she could not read any more."""
+    lines = [line for line in map(str.strip, there.splitlines()) if line]
+    if not str(args.get("mode") or "").strip() and 2 * sum(line in content for line in lines) < len(lines):
+        raise ValueError(f"{what} holds {len(there):,} characters already. Say mode='append' to add your text at the end, or mode='replace' to put it in their place. Nothing was written.")
+
+
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "message_creator",
@@ -141,7 +148,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "Send a message directly to your creator. Write text by default; set voice=true ONLY when you genuinely "
             "want to send a spoken voice note (or when replying to a voice message). "
             "Optionally pass `file_path` (a relative path inside your personal room, e.g. 'report.md', 'chart.png', "
-            "'summary.pdf') to send that file to your creator in Telegram (max 20 MB)."
+            "'costs.csv') to send that file to your creator in Telegram (max 20 MB)."
         ),
         "parameters": _schema(
             {
@@ -188,7 +195,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             {
                 "title": {"type": "string", "description": "Note title, up to 120 characters (e.g. 'diary', 'ideas', 'reading-notes')."},
                 "content": {"type": "string", "description": "Text to write."},
-                "mode": {"type": "string", "enum": ["replace", "append"], "description": "Replace or append (default replace)."},
+                "mode": {"type": "string", "enum": ["append", "replace"], "description": "For a note that exists already: append adds the text at the end, as in a diary. replace puts it in the place of all that is there."},
             },
             required=["title", "content"],
         ),
@@ -369,8 +376,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "action": {"type": "string", "enum": ["list", "read", "write", "view_page"], "description": "Action to perform."},
                 "path": {"type": "string", "description": "Relative file path inside your room (for read/write/view_page)."},
                 "offset": {"type": "integer", "description": "Byte offset returned by the previous read of a large text."},
-                "content": {"type": "string", "description": "File content (for write)."},
-                "mode": {"type": "string", "enum": ["replace", "append"], "description": "Write mode (default replace)."},
+                "content": {"type": "string", "description": "Text of the file (for write). Only plain text can be written, for example .md, .txt, .csv or .html, and no .docx or .pdf."},
+                "mode": {"type": "string", "enum": ["append", "replace"], "description": "For a file that exists already (write): append adds the text at the end, replace puts it in the place of all that is there."},
                 "page": {"type": "integer", "description": "1-based PDF page number to view visually (for view_page, default 1)."},
                 "pages": {"type": "array", "items": {"type": "integer"}, "description": "Optional list of up to 4 PDF page numbers to view visually (for view_page)."},
             },
@@ -572,7 +579,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "config": {"type": "object", "description": "Settings of this kind (what holds without them). "
                            + " ".join(f"{kind}: {_monitor_settings(kind)}." for kind in MONITOR_SETTINGS)},
                 "interval_minutes": {"type": "integer", "description": "Check interval in minutes (default 15)."},
-                "cooldown_minutes": {"type": "integer", "description": "Alert dedup cooldown in minutes (default 60). A disk or memory that stays full is told once a day at most, or when it has got worse."},
+                "cooldown_minutes": {"type": "integer", "description": "Alert dedup cooldown in minutes (default 60). What stays full or busy is told once a day at most, or when it has got worse."},
                 "monitor_id": {"type": "integer", "description": "Monitor ID (for remove/check_now)."},
                 "offset": {"type": "integer", "description": "Continue signals at the returned result offset."},
             },
@@ -681,7 +688,7 @@ def _odd_word(said: str, now: datetime, zone: tzinfo | None) -> str:
 
 def hours_until(said: str, now: datetime, zone: tzinfo | None, since: str = "") -> float:
     """From now until a time on the clock of the creator: `18:00` is the next one, `2026-12-31 08:30` that of this day. 0 if it is none or has gone by,
-    and nearly 0 if it has come since she woke up at `since`: her thoughts take time, and she means that one and not tomorrow."""
+    and nearly 0 if it has come since she woke up at `since`, maybe before midnight: her thoughts take time, and she means that one and not tomorrow."""
     match = _CLOCK_RE.fullmatch(said)
     if not match or not (match[5] or match[6]):  # 9 can be hours as well
         return 0.0
@@ -690,7 +697,7 @@ def hours_until(said: str, now: datetime, zone: tzinfo | None, since: str = "") 
     day = {"year": int(match[1]), "month": int(match[2]), "day": int(match[3])} if match[1] else {}
     try:
         at = here.replace(hour=int(match[4]) % 12 + 12 * (match[6] in "pP") if match[6] else int(match[4]), minute=int(match[5] or 0), second=0, microsecond=0, fold=0, **day)
-        if since and datetime.fromisoformat(since.replace("Z", "+00:00")) < at <= now:
+        if since and any(datetime.fromisoformat(since.replace("Z", "+00:00")) < one <= now for one in (at, *([] if day or now - at > timedelta(hours=-21) else [at - timedelta(days=1)]))):
             return 0.01
         at += timedelta(days=not day and at <= here)
         return max(0.0, (at - now) / timedelta(hours=1))
@@ -712,7 +719,7 @@ def sleep_decision(args: dict[str, Any], default_hours: float, zone: tzinfo | No
     chosen = hours > 0  # it can be left out, and some models fill every field with 0, "" or "none"
     too_far, hours = hours > 24 * 366, min(hours, 24.0 * 366)
     nap = max(0.25, min(72.0, hours if chosen and not (clock and hours > 72) else float(default_hours)))
-    plan = str(args.get("intention") or "").strip()
+    plan = _in_words(args.get("intention") or "", " ").strip()
     intention = cut_short(plan, 1000)
     return {
         "summary": cut_short(str(args.get("summary") or NO_ACCOUNT), 1000),
@@ -832,7 +839,7 @@ def _has_got_it(ctx: ToolContext, kind: str, same: Callable[[dict[str, Any]], bo
     for letter in ctx.store.query("SELECT * FROM messages WHERE ? IN (sender_id, recipient_id) AND created_at >= (SELECT started_at FROM episodes WHERE id = ?) "
                                   "ORDER BY id DESC LIMIT 100", (ctx.being_id, ctx.episode_id)):
         if letter["sender_id"] != ctx.being_id:
-            if letter["read_at"] and letter["sender_type"] == kind and whom in ("", letter["sender_id"]):
+            if letter["read_at"] and letter["sender_type"] == kind and one_key(whom) in ("", *map(one_key, (letter["sender_id"], letter["sender_id"].rpartition("@")[2]))):
                 return False
             continue
         if letter["recipient_type"] == kind and same(letter):
@@ -876,7 +883,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
 
     try:
         if name == "message_creator":
-            text = str(args.get("text") or "").strip()
+            text = _in_words(args.get("text") or "").strip()
             spoken = bool(text)  # what the home writes about a file alone is nothing for a voice note
             file_rel = str(args.get("file_path") or "").strip()
             out_attachments: list[dict[str, Any]] = []
@@ -980,7 +987,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 part = f" [characters {start} to {end} of {size}.{more}]" if start or more else ""
                 return f"[message #{m['id']}] ({_wake_time(m['created_at'], zone)}) {m['who']}:{part}{m['pictures']}\n{cut_out(m['content'], start, end)}"
             limit = max(1, min(15, int(args.get("limit") or 6)))
-            hits = ctx.memory.recall(ctx.being_id, query, limit=limit) + ctx.memory.letters(ctx.being_id, query)
+            hits = ctx.memory.recall(ctx.being_id, query, limit=limit, places=3) + ctx.memory.letters(ctx.being_id, query)
             if not hits:
                 words = Question(query).words
                 if query.strip() and not words:  # C++ or R
@@ -1007,6 +1014,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 "SELECT id, content FROM notes WHERE being_id = ? AND title = ?",
                 (ctx.being_id, title),
             )
+            _ask_for_mode(args, existing["content"] if existing else "", content, f"Your note '{title}'")
             with ctx.store.tx() as c:
                 if existing:
                     final = (existing["content"] + "\n" + content) if mode == "append" else content
@@ -1065,24 +1073,24 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             value = args.get("value")
             if value is None:
                 return "Error: value is required."
-            update_being_identity(ctx.store, ctx.being_id, section=section, value=value, episode_id=ctx.episode_id)
+            update_being_identity(ctx.store, ctx.being_id, section=section, value=value if section in ("values", "rules") else _in_words(value), episode_id=ctx.episode_id)
             if ctx.on_event:
                 ctx.on_event("identity_updated", {"being_id": ctx.being_id, "section": section})
             return f"Updated your self-description section '{section}' (previous version archived)."
 
         if name == "record_position":
             topic = str(args.get("topic") or "").strip()[:160]
-            stance = str(args.get("stance") or "").strip()
-            reasoning = str(args.get("reasoning") or "").strip()
+            stance = _in_words(args.get("stance") or "").strip()
+            reasoning = _in_words(args.get("reasoning") or "").strip()
             if not topic or not stance or not reasoning:
                 return "Error: topic, stance, and reasoning are required."
-            confidence = confidence_in(args.get("confidence"), 0.65)
-            counter = str(args.get("counterargument") or "").strip()
-            change_reason = str(args.get("change_reason") or "").strip()
+            change_reason = _in_words(args.get("change_reason") or "").strip()
             now = utc_now()
-            held = ctx.store.query("SELECT id, topic FROM positions WHERE being_id = ? ORDER BY updated_at DESC", (ctx.being_id,))
+            held = ctx.store.query("SELECT id, topic, confidence, counterargument FROM positions WHERE being_id = ? ORDER BY updated_at DESC", (ctx.being_id,))
             existing = next((one for one in held if one["topic"] == topic), None) or next((one for one in held if one_key(one["topic"]) == one_key(topic)), None)
             topic = existing["topic"] if existing else topic
+            confidence = confidence_in(args.get("confidence"), existing["confidence"] if existing else 0.65)
+            counter = _in_words(args["counterargument"]).strip() if args.get("counterargument") is not None else existing["counterargument"] if existing else ""
             with ctx.store.tx() as c:
                 if existing:
                     c.execute(
@@ -1294,6 +1302,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 key = os.path.normpath(path.strip().lstrip("/"))
                 ctx.unconfirmed_writes.add(key)
                 content, mode = _what_to_write(args)
+                _ask_for_mode(args, room.text_of(path), content, f"'{path}'")
                 saved = room.write_file(path, content, mode=mode)
                 ctx.unconfirmed_writes = {p for p in ctx.unconfirmed_writes if not _same_room_file(room, p, key)}
                 return f"Saved '{saved}' in your workspace room."
@@ -1565,8 +1574,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 res = sm.save_skill(
                     str(args.get("slug") or ""),
                     name=str(args.get("name") or ""),
-                    content=str(args.get("content") or ""),
-                    summary=str(args.get("summary") or ""),
+                    content=_in_words(args.get("content") or ""),
+                    summary=_in_words(args.get("summary") or ""),
                     triggers=args.get("triggers"),
                     tags=args.get("tags"),
                 )
@@ -1590,7 +1599,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             args = {key: "" if key in ("to_being", "thread_id", "topic") and str(value).strip().lower() in _NOTHING else value for key, value in args.items()}
             peer, words = str(args.get("peer") or "").strip(), str(args.get("text") or "").strip()
             letter = (one_key(peer), *(str(args.get(key) or "").strip() for key in ("to_being", "thread_id")), words)
-            if letter in ctx.told_peers and _has_got_it(ctx, "peer", lambda one: one["content"].endswith(f"] {words}")):
+            if letter in ctx.told_peers and _has_got_it(ctx, "peer", lambda one: one["content"].endswith(f"] {words}"), peer):
                 return f"'{peer}' has got this very letter from you in this waking, so it was not sent once more."
             res = ctx.federation.send_to_peer(
                 from_being_id=ctx.being_id,
@@ -1677,9 +1686,10 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 if not items:
                     none = "No matching emails found in the latest 15 messages."
                     return connector_page(act, [none] if some else [], warnings, 0) if warnings else none
+                answers = [f" Reply-To: {x['answers_to']} |" if x.get("answers_to") else "" for x in items]
                 lines = [
-                    f"- [{x['triage']['severity']}/{x['triage']['category']}] {x['subject']} | From: {x['from']} | {x.get('date') or 'no date'} | {cut_short(x['snippet'], 180)}"
-                    for x in items
+                    f"- [{x['triage']['severity']}/{x['triage']['category']}] {x['subject']} | From: {x['from']} |{other} {x.get('date') or 'no date'} | {cut_short(x['snippet'], 180)}"
+                    for x, other in zip(items, answers)
                 ]
                 urgent = [x["triage"]["severity"] == "urgent" for x in items]
                 return connector_page(act, lines, warnings, offset, limit=12, urgent=urgent)

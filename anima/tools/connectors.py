@@ -116,7 +116,9 @@ _ACCOUNT_URGENT_RE = re.compile(
     re.IGNORECASE,
 )
 # A run of digits and blanks is tried only once, from its beginning. Tried from each digit on, a short letter full of them froze the home.
-_AMOUNT_RE = re.compile(r"[$€£₴]\s*\d[\d\s,.]*|(?<![\d\s,.])[\s,.]*(\d[\d\s,.]*(?:UAH|USD|EUR|GBP|грн))", re.IGNORECASE)
+# The sign stands behind the number in most of Europe, and then the next number is that of another line.
+_NUMBER = r"\d[\d,.]{0,20}(?:[^\S\n]\d{3}(?!\d)[\d,.]{0,8}){0,4}"
+_AMOUNT_RE = re.compile(rf"(?<![\d,.$£€₴])(?<!\d[^\S\n]){_NUMBER}[^\S\n]{{0,3}}(?:(?:UAH|USD|EUR|GBP|PLN|CHF|грн|zł)(?!\w)|[€₴$£](?![^\S\n]?\d))|(?:[$€£₴]|\b(?:UAH|USD|EUR|GBP|PLN|CHF))[^\S\n]{{0,3}}{_NUMBER}", re.IGNORECASE)
 
 
 _UNTRUSTED_EXT_TAG_RE = re.compile(r"<([\s/]*)untrusted_external_content\b(?:[^<>]{0,300}>)?", re.IGNORECASE)
@@ -1160,7 +1162,7 @@ def upcoming_meeting_prep(
 def classify_email_triage(subject: str, sender: str, body: str) -> dict[str, Any]:
     """Deterministic zero-LLM email triage for bills/invoices, account/security alerts, and normal mail."""
     blob = f"{subject}\n\n{sender}\n\n{body[:2500]}"  # no sentence goes on from one to the next
-    amounts = [(m[1] or m[0]).strip() for m in _AMOUNT_RE.finditer(blob)][:3]
+    amounts = [found[0].rstrip(" ,.") for found in _AMOUNT_RE.finditer(blob)][:3]
     if _ACCOUNT_URGENT_RE.search(blob):
         return {
             "category": "account_update",

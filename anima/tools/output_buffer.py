@@ -38,14 +38,22 @@ def _framed(row: dict[str, Any], label: str, text: str, secret: str, *, kind: st
     return text
 
 
-def _safe_fts_query(raw: str) -> str:
-    tokens = re.findall(r"[\w]{2,}", raw, flags=re.UNICODE)
+def _safe_fts_query(store: Store, raw: str) -> str:
+    question = Question(raw)
+    tokens = re.findall(r"[\w]{2,}", raw, flags=re.UNICODE) or question.words
     if not tokens:
         return ""
-    question = Question(raw)
+    # What begins with fewer letters is a form of the word only if its end fits, as in `ціна` and `ціни`. In Chinese a word stands within a whole sentence.
+    forms: set[str] = set()
+    for word in question.words[:8]:
+        if word[0] >= _UNCUT:
+            forms.update(row["term"] for row in store.query("SELECT term FROM tool_outputs_words WHERE term >= ? AND instr(term, ?) LIMIT 200", (_UNCUT, word)))
+        for start in (one for one in question.beginnings(word) if len(one) < 4 and word[0] < _UNCUT):
+            forms.update(row["term"] for row in store.query("SELECT term FROM tool_outputs_words WHERE term >= ? AND term < ?", (start, start + "\U0010ffff"))
+                         if question.word_for(row["term"]) == word)
     # Also `Заставу` if she asks for `застава`. With fewer letters it would be the beginning of too many other words.
     starts = [(not word.startswith(start), start) for word in question.words[:8] if word[0] < _UNCUT for start in question.beginnings(word) if len(start) > 3]
-    return " OR ".join([*(f'"{t}"' for t in tokens[:8]), *(f'"{start}"*' for _, start in sorted(starts)[:60])])
+    return " OR ".join([*(f'"{t}"' for t in [*tokens[:8], *sorted(forms, key=lambda form: (len(form), form))[:200]]), *(f'"{start}"*' for _, start in sorted(starts)[:60])])
 
 
 _AROUND_WORDS = "\"'`*.,;:!?()[]{}<>\u00ab\u00bb\u201c\u201d\u201e\u2018\u2019\u201a\u2026"  # she writes "deposit", (deposit) or deposit?
@@ -247,7 +255,7 @@ class OutputBuffer:
                 framed = "\n---\n".join(_framed(dict(row, marked=foreign_words(text, start, end)), safe_label, hit, secret) for hit, start, end in hits)
             return f"Matches in output #{output_id} ({safe_label}):\n\n{framed}"
 
-        fts_q = _safe_fts_query(q)
+        fts_q = _safe_fts_query(self.store, q)
         if not fts_q:
             return f"No searchable terms in query '{q}'."
         # The best are chosen first. To cut a piece out of every answer that has one of the words takes much longer than to find them.

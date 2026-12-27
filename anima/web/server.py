@@ -56,6 +56,9 @@ def _would_do_nothing(data: dict[str, Any], config: Config) -> str:
         return f"The address of a model server begins with http:// or https://, and '{odd[:80]}' does not."
     if isinstance(command := data.get("calendar_cli_cmd"), str) and command.strip() != config.calendar_cli_cmd and (problem := needs_a_shell(command)):
         return problem
+    for key, kind in (("email_imap_host", "IMAP"), ("email_smtp_host", "SMTP")):
+        if isinstance(server := data.get(key), str) and server.strip() and not re.fullmatch(r"(?:\[[0-9A-Fa-f:]+\]|[^\s:/]+)(?::\d{1,5})?", server.strip()):
+            return f"The {kind} host is the name of a server, as imap.gmail.com, or with its port, as smtp.ukr.net:465. '{server.strip()[:80]}' is none."
     monthly, model = data.get("lora_auto_monthly", config.lora_auto_monthly), data.get("lora_base_model", config.lora_base_model)
     if monthly and not str(model or "").strip() and {"lora_auto_monthly", "lora_base_model"} & set(data):
         return "The monthly training needs a base model."
@@ -445,10 +448,10 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                             if is_picture:
                                 self._send_json({"path": rel_file, "picture": f"data:{mime};base64,{base64.b64encode(data).decode()}"})
                                 return
-                            content = room.read_file(rel_file)
-                            if "\0" in content and file.suffix.lower() not in (".pdf", ".docx", ".odt") and data[:2] not in (b"\xff\xfe", b"\xfe\xff"):  # UTF-16
-                                raise ValueError(f"'{rel_file}' cannot be shown, because it is not a text.")
-                            self._send_json({"path": rel_file, "content": content})
+                            cut, content = {}, room.read_file(rel_file, part=room.MAX_FILE_BYTES)
+                            if content.startswith("[Bytes 0..") and (size := file.stat().st_size) > room.MAX_FILE_BYTES:  # that line is for her
+                                cut, content = {"shown": room.MAX_FILE_BYTES, "size": size}, content.partition("\n")[2]
+                            self._send_json({"path": rel_file, "content": content, **cut})
                         else:
                             self._send_json({"files": room.list_files()})
                     except Exception as exc:
@@ -1051,7 +1054,6 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     if changed:
                         try:
                             world.config.save()
-                            world.computer.status()  # another mode ends a permission for some minutes
                         except OSError as exc:
                             vars(world.config).update(_cfg_snapshot)
                             self._send_json({"ok": False, "error": f"Failed to persist settings: {exc}"}, 500)
@@ -1064,6 +1066,9 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     world.router.clear_resolved_url(pname)
                 world.follow_federation_settings(retry=True)
                 if changed:
+                    # Another mode ends a permission for some minutes. This asks the database, and must not be done above: a waking that holds the lock of
+                    # the database waits for that of the settings, and the two would wait for each other for ever.
+                    world.computer.status()
                     if {"life_partner_mode", "morning_briefing_enabled", "life_checkin_enabled",
                         "connectors_enabled", "email_triage_enabled"} & data.keys():
                         world.monitors.dismiss_disabled_prompts()
@@ -1086,7 +1091,7 @@ class _WebHTTPServer(ThreadingHTTPServer):
 
 
 def create_server(world: World, *, host: str | None = None, port: int | None = None, telegram: TelegramBridge | None = None) -> ThreadingHTTPServer:
-    bind_host = host or world.config.ui_host
+    bind_host = host or world.config.ui_host or "127.0.0.1"  # without a host it would be open to the whole network
     bind_port = world.config.ui_port if port is None else port
     return _WebHTTPServer((bind_host, bind_port), _make_handler(world, telegram))
 

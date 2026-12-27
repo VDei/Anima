@@ -1176,6 +1176,53 @@ def test_a_second_rise_of_the_load_on_one_day_is_told(home, monkeypatch):
     assert len(home.store.query("SELECT 1 FROM life_signals WHERE category='metric_alert'")) == 2
 
 
+@pytest.mark.parametrize("disk, memory, load, told", [
+    (100, [91, 91, 99, 99], [0, 0, 0, 0], 2), (920, [10, 95, 10, 95], [0, 0, 0, 0], 3), (920, [10, 10, 10, 10], [0, 9, 0, 9], 3),
+    (100, [10, 10, 10, 10], [9, 9, 10, 9], 1), (100, [10, 10, 10, 10], [9, 9, 19, 19], 2), (920, [95, 95, 95, 95], [9, 9, 9, 9], 1),
+])
+def test_trouble_that_is_new_or_worse_is_told_beside_one_that_stays(home, monkeypatch, disk, memory, load, told):
+    """She heard of a memory of 91%, and two hours later not of 99%. Nor of the load of the afternoon, on a server whose disk is full for weeks."""
+    at = [0]
+    monkeypatch.setattr(monitors_module, "_read_linux_mem_pct", lambda: float(memory[at[0]]))
+    monkeypatch.setattr(monitors_module.os, "getloadavg", lambda: (float(load[at[0]]), 0.0, 0.0))
+    monkeypatch.setattr(monitors_module.shutil, "disk_usage", lambda path: SimpleNamespace(total=1000, used=disk, free=1000 - disk))
+    monitor = home.monitors.add_monitor(kind="system_metric", name="Server", config={"load_warn": 8})
+    for at[0] in range(4):
+        for _ in range(4):
+            home.monitors.run_monitor(monitor)
+        with home.store.tx() as c:  # two hours pass, and she has read it
+            c.execute("UPDATE life_signals SET created_at=strftime('%Y-%m-%dT%H:%M:%S+00:00', created_at, '-2 hours'), consumed_at=COALESCE(consumed_at, created_at)")
+    assert len(home.store.query("SELECT 1 FROM life_signals WHERE category='metric_alert'")) == told
+
+
+@pytest.mark.parametrize("titles, days, severities", [
+    (("Interview", "Dentist"), 0, ["urgent", "urgent"]), (("Busy", "Busy"), 1, ["urgent", "urgent"]), (("Interview", "Dentist"), 1, ["urgent", "normal"]),
+])
+def test_an_overlap_that_is_news_wakes_her(home, titles, days, severities):
+    """He had moved the dentist, and in the evening the office put the entry back with a new ID. And a calendar that calls everything `Busy` tells nothing by it."""
+    home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 0})
+    for look, there in enumerate((True, False, True)):
+        day = NOON + timedelta(days=days * look // 2)
+        calendar(home, event(f"a{day:%d}", day, SUMMARY=titles[0]), *([event(f"b{look}", day + timedelta(minutes=30), SUMMARY=titles[1])] if there else []))
+        home.monitors.tick_due(now_utc=day - timedelta(hours=20 - 2 * look))
+        an_hour_later(home)
+    assert [s["severity"] for s in signals(home, "calendar_conflict")] == severities
+
+
+def test_a_meeting_that_gets_another_place_with_a_new_id_is_told_again(home):
+    """`Rynok 1`, she told him. Five minutes later the office wrote `Airport, gate 4` in a new entry."""
+    home.monitors.add_monitor(kind="calendar", name="Calendar")
+    for look, place in enumerate(("Rynok 1", "Rynok 1", "Airport, gate 4", "Airport, gate 4")):
+        calendar(home, event(f"steady", NOON + timedelta(days=2)), event(f"interview{look}", NOON, SUMMARY="Interview", LOCATION=place))
+        home.monitors.tick_due(now_utc=NOON - timedelta(minutes=24 - 5 * look))
+        with home.store.tx() as c:  # she has read it
+            c.execute("INSERT OR IGNORE INTO episodes(id, being_id, trigger, status, started_at, model, system_prompt, messages) VALUES (1, 'primary', 'schedule', 'done', '2026-01-01', '', '', '[]')")
+            c.execute("UPDATE life_signals SET episode_id=1, consumed_at=COALESCE(consumed_at, created_at)")
+            c.execute("UPDATE monitors SET last_checked_at=NULL")
+    told = [row["summary"] for row in home.store.query("SELECT summary FROM life_signals WHERE category='meeting_prep' ORDER BY id")]
+    assert len(told) == 2 and "Rynok 1" in told[0] and "Airport" in told[1]
+
+
 def test_a_calendar_with_new_ids_at_each_export_wakes_her_once(home):
     """Only the second look shows that the IDs are new each time. On the first day each overlap and each meeting was told twice."""
     home.monitors.add_monitor(kind="calendar", name="Calendar")

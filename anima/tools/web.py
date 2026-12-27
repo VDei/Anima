@@ -75,11 +75,13 @@ _KNOWN_KEY_RE = re.compile(
 _KV_SECRET_RE = re.compile(
     r"(?i)(\b(?:password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|"
     r"id[_-]?token|client[_-]?secret|auth[_-]?token|session[_-]?id|csrf[_-]?token|cookie|signature)\b"
-    r"['\"]?\s*[:=]\s*['\"]?)((?=[^'\"\s&,;}]*\d)(?=[^'\"\s&,;}]*[A-Za-z])[^'\"\s&,;}\r\n]{8,})"  # no word, type or name of a variable
+    r"['\"]?\s*[:=]\s*['\"]?)((?=[^'\"\s&,;}]{0,99}\d)(?=[^'\"\s&,;}]{0,99}[A-Za-z])[^'\"\s&,;}\r\n]{8,})"  # no word, type or name of a variable
 )
-_ASSIGNED_RE = re.compile(  # `password=abc`, for what she sends out
+_ASSIGNED_RE = re.compile(  # for what she sends out: `password=abc`, `password: hunter2`, `password: sunflower.`, but not `Enter password: prompt hangs`
     r"(?i)\b(?:password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|auth[_-]?token|session[_-]?id"
-    r"|csrf[_-]?token|cookie|signature)=['\"]?[^'\"\s&,;}]")
+    r"|csrf[_-]?token|cookie|signature)=['\"]?[^'\"\s&,;}]"
+    r"|\b(?:password|passwd|pwd|\u043f\u0430\u0440\u043e\u043b\u044c)\b['\"]?\s*:\s*['\"]?(?:(?=[^'\"\s,;]{0,99}\d)[^'\"\s,;]{4}|[^'\"\s,;.!?]{4,99}['\"]?\s*(?:[,;.!?]|\Z))"
+    r"|\b(?:api[_-]?key|(?:access|refresh|id|auth|csrf)[_-]?token|client[_-]?secret|session[_-]?id)\b['\"]?\s*:\s*['\"]?(?=[^'\"\s,;]{0,99}(?:\d|(?-i:[a-z][A-Z])))[^'\"\s,;]{8}")
 _OPAQUE_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]{40})(?=[a-z0-9_-]*[A-Z])(?=[A-Z0-9_-]*[a-z])(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]+"
 )
@@ -236,7 +238,8 @@ def _raised(found: re.Match[str]) -> str:
 
 
 # What is crossed out, for example the old price beside the new one, and what somebody quotes.
-_STRIKE_RE = re.compile(r"<(/?)(s|strike|del)\b[^<>]*>", re.IGNORECASE)
+# `e<s;e++)` in a script is no tag, nor is <s-text> this one.
+_STRIKE_RE = re.compile(r"<(?:!--(?!-?>).*?(?:--!?>|\Z)|(script|style)(?=[\s/>]).*?(?:</\1(?=[\s/>])|\Z)|(/?)(s|strike|del)(?=[\s/>])[^<>]*>)", re.IGNORECASE | re.DOTALL)
 _BLOCK_RE = re.compile(r"(</?(?:p|div|br|li|ul|ol|t[dhr]|table|tbody|h[1-6]|section|article|blockquote|pre)\b[^<>]*>)", re.IGNORECASE)
 _QUOTED_RE = re.compile(r"<blockquote\b[^<>]*>([^<]*(?:<(?!/?blockquote\b)[^<]*)*)</blockquote\s*>", re.IGNORECASE)  # in runs, or each character costs memory
 _LINE = r"(br|/?(?:p|div|li|tr|h[1-6]|ul|ol|table))\b"  # the tags at which a line begins or ends
@@ -245,13 +248,15 @@ _LINE_BEGINS_RE = re.compile(rf"<{_LINE}[^<>]*>(?=(?:\s|<(?!{_LINE})[^<>]*>)*[^\
 
 def _with_strikes(markup: str) -> str:
     """With `~~` around each piece that is crossed out, also if whole paragraphs are."""
-    begun: dict[str, tuple[int, int]] = {}
+    begun: dict[str, list[tuple[int, int]]] = {"s": [], "strike": [], "del": []}
     spans, parts, at = [], [], 0
     for tag in _STRIKE_RE.finditer(markup):
-        if not tag[1]:
-            begun.setdefault(tag[2].lower(), tag.span())
-        elif first := begun.pop(tag[2].lower(), None):
-            spans.append((*first, *tag.span()))
+        if not tag[3]:
+            continue  # what nobody sees
+        if not tag[2]:
+            begun[tag[3].lower()].append(tag.span())
+        elif first := begun[tag[3].lower()]:
+            spans.append((*first.pop(), *tag.span()))
     for before, start, end, behind in sorted(spans):
         if before >= at:  # and not within another one
             parts.append(markup[at:before])
@@ -872,8 +877,8 @@ def read_webpage(
             title = re.sub(r"\s+", " ", parser.title).strip()
             on = _LEADS_ON_RE.search(_NOT_SHOWN_RE.sub("", decoded)) if hops and len(text) < 200 else None
             there = urllib.parse.urljoin(resp.geturl(), unescape(on[1])) if on else ""
-            here = urllib.parse.urlsplit(resp.geturl())
-            if there and urllib.parse.urlsplit(there)[:4] != (here.scheme, here.netloc, here.path or "/", here.query):  # a browser goes there by itself, and shows this one before
+            here, to = ((one.scheme, one.netloc, one.path or "/", one.query) for one in map(urllib.parse.urlsplit, (resp.geturl(), there)))
+            if there and to != here:  # a browser goes there by itself, and shows this one before
                 further = read_webpage(there, timeout=timeout, max_chars=max_chars, tavily_api_key=tavily_api_key, hops=hops - 1)
                 if not text:
                     return further

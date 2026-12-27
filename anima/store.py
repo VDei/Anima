@@ -356,6 +356,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS tool_outputs_fts USING fts5(
     content='tool_outputs', content_rowid='id',
     tokenize='unicode61 remove_diacritics 2'
 );
+CREATE VIRTUAL TABLE IF NOT EXISTS tool_outputs_words USING fts5vocab(tool_outputs_fts, row);
 CREATE TRIGGER IF NOT EXISTS tool_outputs_ai AFTER INSERT ON tool_outputs BEGIN
     INSERT INTO tool_outputs_fts(rowid, label, content) VALUES (NEW.id, NEW.label, NEW.content);
 END;

@@ -138,17 +138,18 @@
 
           <div class="composer-dock">
             <div id="slash-menu" class="slash-menu" hidden></div>
+            <!-- Locked until the script has come and knows to whom he writes. Over a slow line it would replace his first words, or the browser would send the form. -->
             <form id="chat-form" class="composer">
               <div id="attach-preview" class="attach-preview" hidden></div>
-              <textarea id="chat-input" rows="1" autocomplete="off" placeholder="Write a message… or type / for commands"></textarea>
+              <textarea id="chat-input" rows="1" autocomplete="off" placeholder="Write a message… or type / for commands" disabled></textarea>
               <div class="composer-bar">
                 <div class="composer-tools">
                   <input type="file" id="chat-image-input" accept="image/jpeg,image/png,image/webp" hidden>
-                  <button type="button" class="composer-pill" id="btn-attach-image" data-i18n="attach_image">+ Image</button>
+                  <button type="button" class="composer-pill" id="btn-attach-image" data-i18n="attach_image" disabled>+ Image</button>
                   <button type="button" class="composer-pill" id="btn-slash-trigger" data-i18n="slash_commands">/ Commands</button>
                   <span class="hint composer-hint" data-i18n="composer_hint">Enter to send · Shift+Enter newline · /model · /briefing</span>
                 </div>
-                <button type="submit" class="send-btn" id="btn-send" data-i18n-label="send" aria-label="Send" title="Send">
+                <button type="submit" class="send-btn" id="btn-send" data-i18n-label="send" aria-label="Send" title="Send" disabled>
                   <span class="send-label" data-i18n="send">Send</span>
                   <span class="send-arrow" aria-hidden="true">↑</span>
                 </button>
@@ -507,11 +508,11 @@
                   <textarea id="set-email-senders" rows="2" placeholder="you@gmail.com"></textarea>
                 </div>
                 <div>
-                  <label class="field-label" for="set-email-imap" data-i18n="email_imap">IMAP Host</label>
+                  <label class="field-label" for="set-email-imap" data-i18n="email_imap">IMAP Host (host:port if not 993)</label>
                   <input id="set-email-imap" type="text" placeholder="imap.gmail.com">
                 </div>
                 <div>
-                  <label class="field-label" for="set-email-smtp" data-i18n="email_smtp">SMTP Host</label>
+                  <label class="field-label" for="set-email-smtp" data-i18n="email_smtp">SMTP Host (host:port if not 587)</label>
                   <input id="set-email-smtp" type="text" placeholder="smtp.gmail.com">
                 </div>
               </div>

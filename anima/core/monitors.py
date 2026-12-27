@@ -1181,7 +1181,7 @@ class MonitorEngine:
                 else:
                     new_state = {"skipped": "triage_disabled"}
             elif kind == "system_metric":
-                emitted, new_state = self._check_system_metric(bid, monitor["name"], cfg, max(cooldown, 24 * 60) if prev_state.get("issues") else cooldown, still_current)
+                emitted, new_state = self._check_system_metric(bid, monitor["name"], cfg, cooldown, still_current, before=prev_state.get("issues") or [])
         except Exception as exc:
             log.warning("Monitor #%s (%s) check error: %s", mid, monitor["name"], exc)
             new_state["last_error"] = str(exc)[:240]
@@ -1752,11 +1752,15 @@ class MonitorEngine:
             return sorted(conf[key]["uid"] for key in ("event_a", "event_b") if conf[key].get("uid") and conf[key].get("series_slot"))
 
         def shape(conf: dict[str, Any]) -> list[tuple[str, str]]:  # some programs write each date of a timetable as an entry of its own
-            return sorted((conf[key]["title"], datetime.fromisoformat(conf[key]["start"]).astimezone(zone).strftime("%H:%M")) for key in ("event_a", "event_b"))
+            return sorted((conf[key]["title"], begins(conf, key).strftime("%H:%M")) for key in ("event_a", "event_b"))
+
+        def begins(conf: dict[str, Any], key: str = "event_a") -> datetime:
+            return datetime.fromisoformat(conf[key]["start"]).astimezone(zone)
 
         try:
             alike = told["overlap_minutes"] == conflict["overlap_minutes"] and not cls._same_conflict(told, conflict)
-            return alike and (len(series(conflict)) == 2 and series(told) == series(conflict) or shape(told) == shape(conflict))
+            return alike and (len(series(conflict)) == 2 and series(told) == series(conflict) or (  # `Busy` and `Busy` say nothing
+                shape(told) == shape(conflict) and begins(told).date() != begins(conflict).date() and conflict["event_a"]["title"] != conflict["event_b"]["title"]))
         except (KeyError, TypeError, ValueError):  # a damaged record must not stop the calendar
             return False
 
@@ -2112,6 +2116,9 @@ class MonitorEngine:
         def entries(one: dict[str, Any]) -> set[tuple[str, str, str]]:
             return {(ev.get("uid") or "", ev["title"], ev["start"]) for ev in ((one["event_a"], one["event_b"]) if "event_a" in one else (one,))}
 
+        def place(one: dict[str, Any]) -> str:  # only a reminder names it
+            return str(one.get("location") or "")[:200]
+
         emitted: list[dict[str, Any]] = []
         there = None if events is None else {(ev.get("uid") or "", ev["title"], ev["start"]) for ev in events}
         if conflicts or upcoming:
@@ -2124,7 +2131,7 @@ class MonitorEngine:
             with contextlib.suppress(KeyError, TypeError, ValueError):  # a damaged record must not stop the calendar
                 detail = json.loads(row["detail"])
                 if row["category"] == "meeting_prep" or not row["dedup_key"].startswith("cal_over:"):  # an overlap that he has solved is news again
-                    known.append((_meetings_in(detail), row["severity"], set(detail.get("calendar_sources") or ()), there is not None and not entries(detail) <= there))
+                    known.append((_meetings_in(detail), row["severity"], set(detail.get("calendar_sources") or ()), there is not None and not entries(detail) <= there, place(detail)))
                 told += [detail] * (row["category"] == "calendar_conflict" and row["episode_id"] is not None)
 
         renamed = {source for source, ids in (self.store.kv_get("calendar_ids") or {}).items() if "" in ids}
@@ -2132,8 +2139,8 @@ class MonitorEngine:
         def is_copy(entry: dict[str, Any], severity: str) -> bool:
             """She knows of it from another calendar, which cannot be read now. Or this one could not be read before, or it has got a new ID."""
             meetings, own = _meetings_in(entry), set(entry.get("_sources") or ())
-            return any(one == meetings and sources and (sources != own or own <= renamed or gone) and (how == "urgent" or severity == "normal")
-                       for one, how, sources, gone in known)
+            return any(one == meetings and sources and (sources != own or own <= renamed or gone and at == place(entry)) and (how == "urgent" or severity == "normal")
+                       for one, how, sources, gone, at in known)
 
         for conf in conflicts:
             if is_copy(conf, "normal"):
@@ -2195,6 +2202,7 @@ class MonitorEngine:
         cfg: dict[str, Any],
         cooldown: int,
         still_current: Callable[[], bool],
+        before: list[str] | tuple[()] = (),
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         disk_warn, mem_warn, load_warn = _metric_thresholds(cfg, saved=True)
         disk_path = str(cfg.get("path") or self.world.config.home)
@@ -2220,15 +2228,16 @@ class MonitorEngine:
             kinds.append(f"Disk{int(disk_pct - disk_warn) // 4}")
         if mem_pct is not None and mem_pct >= mem_warn:
             issues.append(f"RAM usage {mem_pct}% >= {mem_warn}%")
-            kinds.append("RAM")
+            kinds.append(f"RAM{int(mem_pct - mem_warn) // 4}")
         if load_warn > 0 and load_1m is not None and load_1m >= load_warn:
             issues.append(f"CPU load {load_1m} >= {load_warn}")
-            kinds.append("CPU")
+            kinds.append(f"CPU{int(load_1m / load_warn).bit_length()}")  # twice as much, four times as much
 
         emitted: list[dict[str, Any]] = []
         state = {"disk_pct": disk_pct, "mem_pct": mem_pct, "load_1m": load_1m, "issues": issues,
                  "warnings": warnings}
         if issues:
+            nothing_new = {one.split()[0] for one in issues} <= {str(one).split(" ")[0] for one in before}
             sig = self.record_signal(
                 still_current=still_current,
                 being_id=being_id,
@@ -2239,7 +2248,7 @@ class MonitorEngine:
                 detail=state,
                 dedup_key=f"sys_metric:{name}:{'|'.join(kinds)}",
                 # A disk stays full for weeks, and so does the memory of some servers. He hears of it once a day, or when it has got worse or was over.
-                cooldown_minutes=max(cooldown, 24 * 60) if len(kinds) == 1 and kinds[0].startswith("Disk") else cooldown,
+                cooldown_minutes=max(cooldown, 24 * 60) if nothing_new or len(kinds) == 1 and kinds[0].startswith("Disk") else cooldown,
                 wake_if_urgent=True,
             )
             emitted.append(sig)

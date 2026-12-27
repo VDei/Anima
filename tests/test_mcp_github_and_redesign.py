@@ -13,6 +13,7 @@ import sqlite3
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 from contextlib import closing
@@ -1615,6 +1616,49 @@ def test_the_page_gets_the_whole_of_a_long_note_when_it_asks(world: World, ask: 
     assert ask("/api/beings/primary/notes/7")[1]["content"] == "Diary. " * 500 and ask("/api/beings/nora/notes/7")[1]["content"] == ""
 
 
+EVERY_SETTING = dict(
+    ui_language="uk", web_enabled=False, server_mode=False, computer_use_mode="off", computer_use_backend="native", computer_use_remote_url="http://100.64.0.7:8425", computer_use_token="t1", embedding_model="ollama:x",
+    lora_base_model="b", lora_auto_monthly=True, search_provider="bing", searxng_url="http://127.0.0.1:8888", tavily_api_key="t2", groq_api_key="t3", github_token="t4", typesafe_api_key="t5", tts_voice_mode="off",
+    tts_voice="Kore", tts_speaking_rate=1.25, telegram_bot_token="1:x", telegram_chat_id="7", life_partner_mode=False, user_timezone="Europe/Kyiv", morning_briefing_enabled=True, morning_briefing_time="07:30",
+    life_checkin_enabled=True, life_checkin_min_hours=30.0, quiet_hours_start=21, quiet_hours_end=6, connectors_enabled=True, calendar_ics_paths=["a.ics"], calendar_ics_urls=["https://example.org/a.ics"],
+    calendar_cli_cmd="khal list", email_channel_enabled=True, email_imap_host="imap.example.org", email_imap_port=1993, email_smtp_host="smtp.example.org", email_smtp_port=1465, email_address="m@example.org",
+    email_username="m", email_allowed_senders=["o@example.org"], email_maildir_path="mail", email_triage_enabled=True, federation_enabled=True, federation_instance_name="Attic", federation_token="t6",
+    federation_listen_host="127.0.0.1", federation_listen_port=9427)
+
+
+class InOrder:
+    """The lock of the database. Everywhere else it is taken before that of the settings, so nobody may wait for it who holds that one already."""
+
+    def __init__(self, lock: Any, settings: Any) -> None:
+        self.lock, self.settings, self.turned = lock, settings, []
+
+    def __enter__(self) -> Any:
+        if self.settings._is_owned() and not self.lock._is_owned():
+            self.turned.append(traceback.format_stack(limit=4))
+        return self.lock.__enter__()
+
+    def __exit__(self, *exc: Any) -> Any:
+        return self.lock.__exit__(*exc)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.lock, name)
+
+
+def test_each_setting_of_the_page_is_saved_and_shown(world: World, ask: Any, monkeypatch) -> None:
+    """While he saved one, a letter of hers went out. Each held what the other one waited for, and the home stood still until somebody restarted it."""
+    monkeypatch.setattr("anima.channels.telegram.TelegramBridge.start", lambda self: None)
+    monkeypatch.setattr("anima.channels.federation.create_federation_server", Mock(side_effect=OSError("not in a test")))
+    monkeypatch.setattr(world.store, "_lock", InOrder(world.store._lock, world.config._lock))
+    for name, value in EVERY_SETTING.items():
+        status, answer = ask("/api/settings", {name: value})
+        assert status == 200 and answer["ok"], (name, answer)
+        assert getattr(Config.load(world.config.home), name) == value == getattr(world.config, name), name
+    shown = ask("/api/state")[1]
+    assert world.store._lock.turned == []
+    hidden = {name for name in EVERY_SETTING if name.endswith(("_token", "_api_key"))} | {"search_provider", "searxng_url"}  # the page has no fields for these two
+    assert [name for name, value in EVERY_SETTING.items() if (json.dumps(value) in json.dumps(shown)) == (name in hidden)] == []
+
+
 def test_the_page_names_the_newest_files_of_a_room(world: World, ask: Any) -> None:
     folder = world.config.rooms_dir / "primary" / "clone"
     folder.mkdir(parents=True)
@@ -1664,8 +1708,41 @@ def test_a_file_of_a_room_is_shown_or_refused_with_a_reason(world: World, ask: A
     assert get("photo.png") == (200, {"path": "photo.png", "picture": "data:image/png;base64," + base64.b64encode(picture).decode()})
     status, answer = get("sheet.xlsx")
     assert status == 400 and "not a text" in answer["error"]
-    assert get("notes.png")[1]["content"] == "only words" and "M\0i\0c\0a" in get("windows.txt")[1]["content"]
+    assert get("notes.png")[1]["content"] == "only words" and get("windows.txt")[1]["content"] == "Mica"
     assert get("../../config.json")[0] == get("missing.png")[0] == 400
+    (room / "book.txt").write_text("A line of a book.\n" * 60_000)  # what stands above the text is not for him, and he has no tool to go on with
+    book = get("book.txt")[1]
+    assert book["content"].startswith("A line of a book.\n") and len(book["content"]) == book["shown"] == 512_000 and book["size"] == 60_000 * 18
+    (room / "costs.csv").write_bytes("Дата;Сума".encode("cp1251"))
+    assert get("costs.csv")[1] == {"path": "costs.csv", "content": "Дата;Сума"}
+
+
+def test_a_permission_ends_when_he_switches_the_computer_off_and_on(world: World, ask: Any) -> None:
+    """He had allowed it for 30 minutes, and then switched it off. After `ask` she must ask again."""
+    ask("/api/settings", {"computer_use_mode": "ask"})
+    world.computer.grant_access(30)
+    assert world.computer.status()["active"]
+    for mode in ("off", "ask"):
+        assert ask("/api/settings", {"computer_use_mode": mode})[0] == 200
+    assert not world.computer.status()["active"]
+
+
+@pytest.mark.parametrize("host", ["", False])
+def test_the_page_is_not_open_to_the_network_without_a_word(world: World, host: Any) -> None:
+    """He wanted no page and wrote `false`. It had no password, and everybody in the Wi-Fi could open it."""
+    data = json.loads(world.config.config_path.read_text()) if world.config.config_path.exists() else {}
+    world.config.config_path.write_text(json.dumps({**data, "ui_host": host}))
+    world.config.ui_host = Config.load(world.config.home).ui_host
+    assert world.config.ui_host == ""
+    with patch("anima.web.server._WebHTTPServer") as opened:
+        create_server(world, port=8420)
+    assert opened.call_args.args[0] == ("127.0.0.1", 8420)
+
+
+@pytest.mark.parametrize("server, fine", [("smtp.ukr.net:465", True), ("smtp.gmail.com", True), ("", True), ("[2001:db8::1]:465", True), ("https://mail.example.org", False), ("smtp.gmail.com 465", False), ("smtp.gmail.com:ssl", False)])
+def test_a_mail_server_is_a_name_maybe_with_its_port(world: World, ask: Any, server: str, fine: bool) -> None:
+    status, answer = ask("/api/settings", {"email_smtp_host": server})
+    assert (status == 200) == fine and (fine or "smtp.ukr.net:465" in answer["error"]) and world.config.email_smtp_host == (server if fine else "")
 
 
 def test_a_pause_and_a_dream_say_what_is_true(world: World) -> None:

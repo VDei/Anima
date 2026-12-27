@@ -53,6 +53,8 @@ pip install -e .
 
 The line with `git config` is for the edits that a resident makes to her own code with `self_code`: each of them is a commit.
 
+`anima` is known only in the Terminal window in which you have typed the line with `activate`. In each new one type `cd ~/Anima && source .venv/bin/activate` first, or add it to your shell once and for all, as the point about `PATH` in section 7 shows for a server. On a Mac this is `echo 'export PATH="$HOME/Anima/.venv/bin:$PATH"' >> ~/.zshrc`.
+
 ### Optional Voice Speech-to-Text (STT) Packages
 Anima's Telegram bridge automatically tries STT backends in this priority order:
 1. `mlx_whisper` *(Apple Silicon GPU — fastest & free on Mac)*
@@ -446,10 +448,10 @@ When shipping new features or code updates to a live Anima server, never interru
 cd ~/Anima && git pull --ff-only && .venv/bin/pytest -q
 
 # Wait cleanly until all beings have status='sleeping'
-anima wait-sleep --timeout 300
+.venv/bin/anima wait-sleep --timeout 300
 
 # Optional: leave a factual one-shot note delivered on their next natural waking
-anima release-note "Added <new ability or improvement> while you slept."
+.venv/bin/anima release-note "Added <new ability or improvement> while you slept."
 ```
 
 If you have stopped the service before, leave out `anima wait-sleep`: nothing runs that it could wait for. What was cut off goes on after the next start, except background tasks: the resident is told and can start them again. So wait for them before you stop the service, if you can.
