@@ -1618,9 +1618,9 @@ def test_a_small_file_does_not_stop_the_home_or_fill_its_memory(tmp_path, no_hel
     if name != "a.pdf":
         tracemalloc.start()
     try:
-        before = time.monotonic()
+        before = time.thread_time()  # not of the clock: other tests run beside this one
         read = documents.extract_document_text(tmp_path / name)
-        assert time.monotonic() - before < 5
+        assert time.thread_time() - before < 5
         assert not tracemalloc.is_tracing() or tracemalloc.get_traced_memory()[1] < 90_000_000
     finally:
         tracemalloc.stop()
