@@ -1494,7 +1494,7 @@ class FullDisk:
         return self.conn.execute(sql, *args)
 
 
-@pytest.mark.parametrize("cut_off", ["nothing", "a waking", "a task"])
+@pytest.mark.parametrize("cut_off", ["nothing", "a waking", "a task", "a reminder"])
 def test_a_home_starts_on_a_full_disk(home: World, cut_off: str) -> None:
     """If the disk had filled up in the middle of a waking or a task, the service ended at each start, until he had made room himself."""
     with closing(World(home.config)) as before:  # it is no new home, which has to note some things at its first start
@@ -1504,6 +1504,8 @@ def test_a_home_starts_on_a_full_disk(home: World, cut_off: str) -> None:
             c.execute("UPDATE beings SET status = 'awake'")
         elif cut_off == "a task":
             c.execute("INSERT INTO background_tasks(being_id, goal, status, started_at) VALUES ('primary', 'Compare the offers', 'running', '')")
+        elif cut_off == "a reminder":  # of a day that is over, so each heartbeat wants to take it away before it makes room
+            c.execute("INSERT INTO life_signals(being_id, category, severity, title, summary, created_at) VALUES ('primary', 'life_checkin', 'urgent', 'Ask how he is', '', '')")
     conn, home.store.conn = home.store.conn, FullDisk(home.store.conn)
     home.start_daemon()
     home.step_once(wake=False)
@@ -1512,6 +1514,7 @@ def test_a_home_starts_on_a_full_disk(home: World, cut_off: str) -> None:
     home.pulse()
     assert home.get_being("primary")["status"] == "sleeping"  # type: ignore[index]
     assert not home.store.query("SELECT 1 FROM background_tasks WHERE status = 'running'")
+    assert not home.store.query("SELECT 1 FROM life_signals WHERE consumed_at IS NULL")
 
 
 def test_a_disk_that_fills_up_in_a_waking_does_not_keep_the_oldest_copies(home: World, monkeypatch) -> None:

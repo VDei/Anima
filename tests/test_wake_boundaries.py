@@ -9186,6 +9186,28 @@ def test_wake_route_and_saved_prompt_follow_arrivals_before_first_turn(home, sta
     assert home.router.complete_with_failover.call_count == 1
 
 
+def test_an_album_that_begins_while_her_prompt_is_written_is_read_as_a_whole(home):
+    """She answered the first photo, and then the others in a waking of their own."""
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET next_wake_at='2001-01-01T00:00:00+00:00'")
+    recall = home.memory.associate
+
+    def arriving(*args, **kwargs):
+        home.memory.associate = recall
+        home.expect_letters(30.0)
+        home.handle_creator_input("The first photo", skip_wake=True)
+        return recall(*args, **kwargs)
+
+    home.memory.associate = arriving
+    assert not home.step_once()
+    home.router.complete_with_failover.assert_not_called()
+    home.handle_creator_input("The second photo", skip_wake=True)
+    home.expect_letters(0.0)
+    assert home.step_once()[0]["ok"]
+    assert "The first photo" in prompt(home) and "The second photo" in prompt(home)
+    assert home.router.complete_with_failover.call_count == 1
+
+
 def test_wait_sleep_observes_training_child_after_parent_exits(home):
     import os
     from pathlib import Path
@@ -9624,6 +9646,40 @@ def test_a_report_cannot_be_verified_by_a_missing_letter(home, steps):
     result = home.subagents.start(being_id="primary", goal="Check the train time", max_steps=steps, run_async=False)
     assert bool(home.router.complete_with_failover.call_args.kwargs["tools"]) == (steps > 2)
     assert not result["ok"] and "Nothing was looked up" in result["result_summary"]
+
+
+@pytest.mark.parametrize("lookup, args, report", [
+    ("read_note", {"title": "Marta"}, "There is no such note."),
+    ("read_page", {"url": "https://museum.example/"}, "The site cannot be reached."), ("web_search", {"query": "Museum"}, "Nobody writes about it."),
+    ("connectors", {"action": "calendar_today"}, "No calendar is connected."), ("inspect_output", {"action": "read", "output_id": 1}, "Two of the tests fail."),
+])
+def test_she_can_read_what_a_helper_says_after_a_search_in_vain(home, monkeypatch, lookup, args, report):
+    """That nothing is there was the whole answer. She only heard that the task had failed, and that there was no report."""
+    from anima.tools.output_buffer import OutputBuffer
+
+    home.config.web_enabled = home.config.connectors_enabled = True
+    home.config.save()
+    for name in ("web_search", "read_webpage"):
+        monkeypatch.setattr(f"anima.tools.registry.{name}", lambda *a, **kw: {"ok": False, "error": "HTTP 503"})
+    OutputBuffer(home.store).maybe_offload(being_id="primary", episode_id=None, tool_name="run_shell", label="pytest",
+                                           content="exit=1 (cwd: /room)\nSTDOUT:\n" + "FAILED tests/test_a.py\n" * 400, lookup_verified=False)
+    home.router.complete_with_failover.side_effect = [tool(lookup, **args), (Reply(text=report), "openai:bg")]
+    task = home.subagents.start(being_id="primary", goal="Look it up", run_async=False)
+    assert not task["ok"] and task["result_summary"].startswith("Nothing was looked up.") and task["result_summary"].endswith(report)
+    ctx = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config, subagents=home.subagents)
+    assert report in execute_tool(ctx, "background_task", {"action": "status", "task_id": task["id"]})
+
+
+@pytest.mark.parametrize("lookup, query, ok", [
+    ("recall", "birthday", True), ("web_search", "museum", True), ("recall", "C", False), ("web_search", "offline", False)])
+def test_a_report_can_say_that_a_search_has_found_nothing(home, monkeypatch, lookup, query, ok):
+    """The task had failed because `nothing was looked up`, and she was not told that there is nothing."""
+    home.config.web_enabled = True
+    home.config.save()
+    monkeypatch.setattr("anima.tools.registry.web_search", lambda q, **kw: {"ok": q != "offline", "error": "Service unavailable", "results": []})
+    home.router.complete_with_failover.side_effect = [tool(lookup, query=query), (Reply(text="There is nothing about it."), "openai:bg")]
+    result = home.subagents.start(being_id="primary", goal="Look it up", run_async=False)
+    assert result["ok"] == ok and "There is nothing about it." in result["result_summary"] and ("without a source" in result["result_summary"]) != ok
 
 
 @pytest.mark.parametrize("reason", ["unreadable", "refused"])

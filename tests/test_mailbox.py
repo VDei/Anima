@@ -998,6 +998,16 @@ def test_the_address_behind_a_link_arrives_with_his_letter(home, folder, link, r
     assert f"\nDear Olena,\n{read}\n<" in received(home)[0]
 
 
+def test_the_addresses_come_into_the_plain_part_as_it_was_written(home, folder):
+    """The script that he sent had lost its indentation, because a link stood below it."""
+    code = ["def f(x):", "    if x:", "        return 1", "", "Tests here", "- one", "  - two"]
+    page = "<pre>def f(x):\r\n    if x:\r\n        return 1</pre><p><a href='https://a.example/t'>Tests</a> <a href='https://a.example/h'>here</a></p>- one<br>&nbsp; - two"
+    parts = ["--a", "Content-Type: text/plain", "", *code, "--a", "Content-Type: text/html", "", page, "--a--"]
+    (folder / "1.eml").write_bytes(letter(body="\r\n".join(parts), Content_Type='multipart/alternative; boundary="a"'))
+    poll(home)
+    assert "\n".join(code).replace("Tests here", "Tests <https://a.example/t> here <https://a.example/h>") in received(home)[0].replace("\r", "")
+
+
 def test_the_addresses_of_a_letter_do_not_stand_before_its_words(home, folder):
     """They are long. Newsletters lost their middle, a bill below its menu was no bill any more, and a word in an address made one of an advertisement."""
     menu = "".join(f'<a href="https://click.example/{n}?u={"aB3" * 90}">Menu {n}</a> ' for n in range(40))
@@ -1310,6 +1320,30 @@ def test_distinct_imported_letters_keep_all_the_content_that_is_read(home, folde
         poll(home)
     assert len(received(home)) == 2
     assert before.decode() in received(home)[0] and after.decode() in received(home)[1]
+
+
+@pytest.mark.parametrize("before", [{"links": False}, {"wrapped": False}])
+@pytest.mark.parametrize("sender", [CREATOR, "olha@example.com"])
+@pytest.mark.parametrize("alternative", [False, True])
+def test_a_letter_stays_known_when_a_later_build_shows_it_differently(home, folder, monkeypatch, before, sender, alternative):
+    """His letters of two weeks are read again when he corrects the list of his addresses. After an update, those with a link came as new orders."""
+    page = 'Please <a href="https://bank.example/pay?id=47">pay the\r\nbill</a> today, or the light goes out.'
+    raw = letter(sender=sender, body=page, Content_Type="text/html")
+    if alternative:
+        raw = letter(sender=sender, body="\r\n".join(["--a", "Content-Type: text/plain", "", "Please read the HTML", "--a", "Content-Type: text/html", "", page, "--a--"]),
+                     Content_Type='multipart/alternative; boundary="a"')
+    with monkeypatch.context() as earlier:
+        earlier.setattr(mail, "visible_text", lambda markup, **how: web.visible_text(markup, **{**how, **before}))
+        (folder / "1.eml").write_bytes(raw)
+        poll(home)
+    seen = len(received(home)), len(alerts(home))
+    assert sum(seen) == 1
+    (folder / "1.eml").rename(folder / "2.eml")
+    poll(home)
+    assert (len(received(home)), len(alerts(home))) == seen
+    (folder / "3.eml").write_bytes(raw.replace(b"id=47", b"id=48"))
+    poll(home)
+    assert len(received(home)) == 2 * seen[0]
 
 
 @pytest.mark.parametrize("pictures, files, missing", [

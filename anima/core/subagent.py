@@ -399,7 +399,7 @@ class SubagentRunner:
         final_text = ""
         err_text = ""
         status = "done"
-        attempted_lookup = looked_up = False
+        attempted_lookup = looked_up = searched = False
 
         def cancelled() -> bool:
             # The daemon and a CLI worker share SQLite, not threading.Event.
@@ -484,6 +484,7 @@ class SubagentRunner:
                             if verified is None:
                                 verified = not _found_nothing(result)
                             looked_up = looked_up or verified
+                            searched = searched or result.startswith(("No matching memories, notes", "No web search results"))
                         if len(result) > 8000:
                             result = OutputBuffer(self.store).maybe_offload(
                                 being_id=being_id, episode_id=safe_parent_ep, tool_name=tc.name,
@@ -518,9 +519,12 @@ class SubagentRunner:
                     continue
                 if not final_text or spoiled and len(final_text) < 450:  # a long report can speak of such a call
                     raise ValueError("No final report received from the model.")
-                if not looked_up and (attempted_lookup or reply.without_tools or is_final_forced_wrapup):
-                    final_text = ""
-                    raise ValueError(f"Nothing was looked up. No verified report is available from {used_model}.")
+                # That a search has found nothing is an answer as well, but only from a model that has seen it as the result of its own call.
+                if not (looked_up or searched and not reply.without_tools) and (attempted_lookup or reply.without_tools or is_final_forced_wrapup):
+                    unverified = f"Nothing was looked up. No verified report is available from {used_model}."
+                    # Also that a page cannot be reached can be the whole answer. She reads it, but not as something that was found.
+                    final_text = f"{unverified} It has written this without a source:\n\n{final_text}" if attempted_lookup and not reply.without_tools else ""
+                    raise ValueError(unverified)
                 if _was_cut(reply):
                     final_text += "\n\n(Home) The report breaks off here: the answer of the model had reached its greatest length."
                 break

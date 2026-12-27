@@ -1459,6 +1459,19 @@ test("a letter whose answer got lost is not there again as a draft", () => withP
   await send();
   assert.equal(await again(), "");
   assert.equal(await page.textContent("#toast"), "");
+  // Or the phone threw the page away before he could send it once more.
+  for (const [n, words, photo] of [[6, "Soon", false], [7, "This one", true]]) {
+    await page.fill("#chat-input", words);
+    if (photo) await attach();
+    home.pressed = () => { home.life.messages = [...home.life.messages, { id: n, sender_type: "creator", content: words }]; return "lost"; };
+    await send();
+    await home.news();
+    if (!photo) await attach();
+    await page.click("#attach-preview button");
+    if (photo) await attach();
+    assert.equal(await again(), "");
+    assert.equal(await page.textContent("#toast"), "");
+  }
 }));
 
 // He closed the laptop with the home. Nobody ends the connections then: on his phone it said "Home alive", and his letter stood in a locked box for good.

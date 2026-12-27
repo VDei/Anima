@@ -1821,6 +1821,7 @@ def test_an_earlier_hour_than_possible_is_told_to_him(home):  # noqa: F811
     ("2026-12-27T12:37", "18:00", 3 + 23 / 60), ("2026-12-27T12:37", "8:05", 17 + 28 / 60), ("2026-12-27T12:37", "2026-12-31 08:30", 89 + 53 / 60),
     ("2026-12-27T12:37", "2026-12-31T08:30:00Z", 91 + 53 / 60), ("2026-12-27T12:37", "2026-12-27 18:00 EET", 3 + 23 / 60), ("2026-12-27T12:37", "18:00 UTC", 5 + 23 / 60),
     ("2026-12-27T12:37", "18:00+05:30", 23 + 53 / 60), ("2026-12-27T12:37", "6 pm", 3 + 23 / 60), ("2026-12-27T12:37", "6:30 p.m.", 3 + 53 / 60), ("2026-12-27T12:37", "12 AM", 9 + 23 / 60),
+    ("2026-12-27T12:37", "18:00 PM", 3 + 23 / 60), ("2026-12-27T12:37", "15:00 AM", 0), ("2026-12-27T12:37", "24:00 PM", 0),
     ("2026-03-28T19:00", "08:00", 10), ("2026-10-24T18:00", "08:00", 12),  # in these nights the clocks change
     *(("2026-12-27T12:37", none, 0) for none in ("2026-12-26 08:00", "25:00", "9", "tomorrow at 9", "2026-02-30 10:00", "0000-01-01 10:00", "18:00 o'clock", "10:00+24:00", "11:00-03:60", "13 pm", "00:45 am", "10:31:99")),
 ])
@@ -2361,7 +2362,7 @@ def test_a_promise_holds_if_nobody_could_ask_her_about_it(home, beside, wakes, p
     # Something new. She says only what was missing, or that the old plan is done, or both in words of her own.
     ({"wake_at": 5, "intention": "Ask about his tea."}, {"intention": BANK}, 3, f"{BANK} Ask about his tea."), ({"wake_at": 1, "intention": "Ask about his tea."}, {"intention": BANK, "wake_at": 1}, 1, f"{BANK} Ask about his tea."),
     ({"wake_at": 5, "intention": "Ask about his tea."}, {"intention": "done"}, 5, "Ask about his tea."), ({"wake_at": 1, "intention": "Ask about his tea."}, {"intention": "Tea, then the bank."}, 1, "Tea, then the bank."),
-    ({"wake_at": 5, "intention": "Ask about his tea."}, {"intention": "Ask about his tea."}, 5, "Ask about his tea."), ({"wake_at": 5, "intention": "The bank, now at 5."}, {"intention": "The bank, now at 5."}, 5, "The bank, now at 5."),
+    ({"wake_at": 5, "intention": "Ask about his tea."}, {"intention": "Ask about his tea."}, 5, "Ask about his tea."), ({"wake_at": 5, "intention": "The bank, now with Olena."}, {"intention": "The bank, now with Olena."}, 5, "The bank, now with Olena."),
 ])
 def test_the_answer_to_the_question_about_her_plan_counts(home, says, then, wakes, plan):  # noqa: F811
     goes_to_sleep(home, "Remind me in three hours of the bank.", summary="I will.", wake_in_hours=3, intention=BANK)

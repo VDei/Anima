@@ -796,6 +796,13 @@
       if (request) sessionStorage.setItem(key, JSON.stringify(pendingImages.length ? { id: request.id } : request));
     }
   }
+  // With a photo more or less it is another letter, or again the one whose answer got lost.
+  function keepPhotos() {
+    const first = unanswered.get(activeBeingId);
+    const same = first && first.letter === JSON.stringify([$("chat-input").value.trim(), pendingImages.map((im) => ({ mime_type: im.mime_type, data_b64: im.data_b64 }))]);
+    keepNames(activeBeingId, pendingImages);
+    keepSending(activeBeingId, same ? first.after : null, same ? first : null);
+  }
   // Or nothing if she has it already: the page was thrown away after "Send", before the home could answer.
   function unsentDraft(id, letters) {
     const names = sessionStorage.getItem(`anima_draft_pictures_${id}`);
@@ -1286,8 +1293,7 @@
             onclick: () => {
               if (slipped || sending.has(activeBeingId)) return;
               pendingImages.splice(idx, 1);
-              keepNames(activeBeingId, pendingImages);
-              keepSending(activeBeingId, null);
+              keepPhotos();
               renderAttachPreview();
               updateResidentControls();
             },
@@ -1448,6 +1454,7 @@
               if (before.button === playBtn) return;  // else go on with this letter
             }
             const audio = new Audio();
+            audio.load();  // still within the click. Else Safari refuses to play what has come only seconds later
             const request = new AbortController();
             let url;
             audio.button = playBtn;
@@ -3128,6 +3135,7 @@
         image.failed = !image.data_b64;
         if (images !== pendingImages || !images.includes(image)) return;
         if (image.failed) showToast(t("image_read_error"));
+        keepPhotos();
         renderAttachPreview();
         updateResidentControls();
       };

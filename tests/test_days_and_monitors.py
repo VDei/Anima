@@ -400,6 +400,22 @@ def test_the_same_overlap_is_told_once(home):
     assert len(signals(home, "calendar_conflict")) == 1
 
 
+def test_a_look_at_one_day_does_not_end_an_overlap_that_lies_beyond_it(home):
+    """Apple and Thunderbird change a series from one day on. He edited it again, she asked for the next 24 hours, and an overlap in 27 hours woke her once more."""
+    def edited(minute):
+        stamp, day = {"LAST_MODIFIED": f"20260317T00{minute:02}00Z"}, NOON - timedelta(days=1)
+        return [event("Call", NOON - timedelta(days=4), RRULE="FREQ=DAILY", **stamp), event("Dentist", NOON + timedelta(days=1), 90),
+                event("Call", day + timedelta(minutes=30), **{"RECURRENCE_ID;RANGE=THISANDFUTURE": dates(day, 1)}, **stamp)]
+
+    monitor = home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 0})
+    for minute in (0, 1):
+        calendar(home, *edited(minute))
+        home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(hours=3), hours_ahead=24)
+        home.monitors.run_monitor(monitor, now_utc=NOON - timedelta(hours=3))
+        an_hour_later(home)
+    assert len(signals(home, "calendar_conflict")) == 1
+
+
 @pytest.mark.parametrize("meanwhile", ["moved", "deleted", "free", "deleted beside an entry that cannot be read"])
 def test_an_overlap_that_was_solved_and_comes_back_is_told_again(home, meanwhile):
     interview, half_past = event("Interview", NOON), NOON + timedelta(minutes=30)
@@ -517,6 +533,27 @@ def test_a_meeting_in_two_calendars_is_told_once_although_one_of_them_fails_now_
     told = sorted((s["category"], s["severity"], json.loads(s["detail"]).get("title", "")) for s in home.store.query("SELECT * FROM life_signals"))
     assert told == [("calendar_conflict", "urgent", ""), ("meeting_prep", "normal", "Dentist"), ("meeting_prep", "normal", "Planning"),
                     ("meeting_prep", "urgent", "Dentist"), ("meeting_prep", "urgent", "Planning")]
+
+
+@pytest.mark.parametrize("away, room, told", [((25,), 4, ["4 link", "4"]), ((25,), 9, ["4 link", "4", "9 link"]), ((60, 25), 4, ["4", "4", "4 link"])],
+                         ids=["with nothing new", "with another room", "with a link that she does not know"])
+def test_a_calendar_that_is_back_wakes_her_again_only_with_something_new(home, away, room, told):
+    """He is invited in Google and in Outlook, which stamps each export anew. Outlook could not be read for some minutes, and she was woken for one meeting twice."""
+    heard = []
+    monitor = home.monitors.add_monitor(kind="calendar", name="Calendar")
+    for minutes in (60, 25, 20, 15):
+        now, moved = NOON - timedelta(minutes=minutes), room == 9 and minutes < 25
+        google = calendar(home, event("Talk", NOON, LOCATION="Room 4", LAST_MODIFIED="20260301T100000Z"), name="google.ics")
+        outlook = calendar(home, event("Talk", NOON, LOCATION=f"Room {9 if moved else 4}", DESCRIPTION="https://meet.example/abc", SEQUENCE=int(moved), DTSTAMP=dates(now, 1)), name="outlook.ics")
+        if minutes in away:
+            outlook.unlink()
+        home.config.calendar_ics_paths = [str(google), str(outlook)]
+        home.monitors.run_monitor(monitor, now_utc=now)
+        for row in home.store.query("SELECT summary FROM life_signals WHERE consumed_at IS NULL"):
+            heard.append(re.search(r"Room (\d)", row["summary"])[1] + " link" * ("meet.example" in row["summary"]))
+        with home.store.tx() as c:
+            c.execute("UPDATE life_signals SET episode_id=1, consumed_at=created_at WHERE consumed_at IS NULL")
+    assert heard == told
 
 
 @pytest.mark.parametrize("back", [20, 0], ids=["for some minutes", "for good"])
@@ -1242,6 +1279,21 @@ def test_a_range_answer_applies_until_the_next_change_in_that_calendar(home, ran
         meetings = home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(hours=1), hours_ahead=120)
         assert [m["transparent"] for m in meetings] == [x == "DECLINED" for x in (before, range_answer, range_answer, before, before)]
         a.unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_an_answer_for_one_day_does_not_hold_for_all_that_follow_it_in_the_other_calendar(home, order):
+    """From the second day on he has declined it as Ben, but as Ann only on that day. She was reminded of none of the days after it."""
+    home.config.email_allowed_senders = ["ben@example.com", "ann@example.com"]
+    copies = []
+    for person, scope, notes in (("ben", ";RANGE=THISANDFUTURE", {}), ("ann", "", {"DESCRIPTION": "Out of office"})):
+        invited = [event("Talk", NOON, SEQUENCE=1, RRULE="FREQ=DAILY;COUNT=4", **{"ATTENDEE;PARTSTAT=ACCEPTED": f"mailto:{person}@example.com"}),
+                   event("Talk", NOON + timedelta(days=1), SEQUENCE=1, **{f"RECURRENCE_ID{scope}": dates(NOON + timedelta(days=1), 1)}, **notes,
+                         **{"ATTENDEE;PARTSTAT=DECLINED": f"mailto:{person}@example.com"})]
+        copies.append(str(calendar(home, *invited, name=f"{person}.ics")))
+    home.config.calendar_ics_paths = copies[::order]
+    meetings = home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(hours=1), hours_ahead=120)
+    assert [m["transparent"] for m in meetings] == [False, True, False, False]
 
 
 @pytest.mark.parametrize("exception", ["EXDATE", "declined", "accepted"])

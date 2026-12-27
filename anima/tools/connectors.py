@@ -919,8 +919,10 @@ def _latest_components(
                             kept.setdefault("_also", []).append(item["_source_id"])
         # Explicit dates belong to the current revision.
         current = [item for item in copies if _revision_rank(item) == rank]
-        if any(item.get("future") for item in current):
+        if later := next((item for item in current if item.get("future")), None):
             kept["future"] = True
+            if accepts := later.get("_accepted_on"):  # the other copy may know only what he has answered for this one day
+                kept["_accepted_on"] = accepts
         for field in ("exdates", "rdates"):
             kept[field] = [date for item in current for date in item.get(field, ())]
         revisions[key] = (rank, kept)

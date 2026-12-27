@@ -714,7 +714,8 @@ def hours_until(said: str, now: datetime, zone: tzinfo | None, since: str = "") 
     if not match or not (match["minute"] or match["period"]):  # 9 can be hours as well
         return 0.0
     named = (match["offset"] or "").upper().replace(":", "")
-    if match["period"] and not 1 <= int(match["hour"]) <= 12:
+    # `18:00 PM` is a habit of small models, and can only be that hour. `15:00 AM` can be two.
+    if match["period"] and not 1 <= int(match["hour"]) <= (23 if match["minute"] and match["period"] in "pP" else 12):
         return 0.0
     try:
         # A model may name a syntactically plausible but invalid offset.

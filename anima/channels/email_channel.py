@@ -359,6 +359,7 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
 
     nothing = "", False, "", "", "", ""
     used_alternative = links_from_alternative = False
+    pages: list[str] = []  # what stands in HTML, for the receipts
 
     # MIME walks descend into attached letters. Keep each forwarded message
     # intact, without treating its text or files as part of the cover letter.
@@ -420,7 +421,9 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
                         if other[4] != other[3] and best[4].split() != other[4].split():
                             best = (*best[:4], *other[4:])
                         elif other[5] != other[4]:
-                            best = (*best[:5], other[5])
+                            rest = re.findall(r"\s*\S+", best[4])[::-1]
+                            placed = "".join(rest.pop() if rest and rest[-1].strip() == word else f" {word}" for word in other[5].split())
+                            best = (*best[:5], other[5] if rest else placed)
                         if other[5] != other[4]:
                             links_from_alternative = True
                     return best
@@ -462,6 +465,7 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
         text = decode_text(payload, charset)
         shown = read = linked = page_text(payload, charset or (None if ctype == "text/html" else guess_charset(payload)))
         if ctype == "text/html":
+            pages.append(hashlib.sha256(text.replace("\r\n", "\n").strip().encode("utf-8", "replace")).hexdigest())
             text = re.sub(r"[ \t]{2,}", " ", unescape(strip_tags(text)))
             page, barred = without_signs(shown), with_bars(shown)
             shown, linked = visible_text(page, wrapped=True) or text, visible_text(barred, links=True, wrapped=True) or text
@@ -506,6 +510,7 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
         "body": body.strip(),
         "used_alternative": used_alternative,
         "links_from_alternative": links_from_alternative,
+        "pages": pages,
         "shown": _without_padding(shown).strip(),
         "read": _without_padding(read).strip(),  # for her eyes. The triage would take what stands in two cells for one sentence
         "linked": _without_padding(linked).strip(),  # for her eyes. The triage looks at the beginning only, and would take the words of an address for those of the letter
@@ -1392,6 +1397,10 @@ class EmailChannel:
             keys = (seen_k,)
             if originals != parts:
                 keys += (receipt(ids[0], content, originals),)
+            # How a letter in HTML is shown can change with a build, and with it
+            # the receipt above. By these, which rest on what was sent, it stays known.
+            if parsed["pages"]:
+                keys += tuple(receipt(ids[0], repr((body_lf, parsed["pages"])), files) for files in (parts, originals))
             if fkey:
                 keys += (fkey,)
             # Only old receipts used the first eight parts irrespective of

@@ -1142,8 +1142,8 @@ class World:
                     on_event=self.publish,
                     more_letters_expected=lambda: time.monotonic() < self._more_letters_until,
                 )
-                if not queued or res.get("skipped") not in ("trigger_changed", "prompt_changed"):
-                    break
+                if not queued or res.get("skipped") not in ("trigger_changed", "prompt_changed") or time.monotonic() < self._more_letters_until:
+                    break  # if an album has just begun to come in, the next heartbeat waits for the rest of it
             if res.get("skipped"):
                 return res
             with self.store.tx() as c:  # see _try_again_after_a_change()
@@ -1490,7 +1490,8 @@ class World:
         """Run sleep-active monitors/email/proactive checks and wake any due beings, unless `wake` leaves that to `pulse`."""
         recover_model_default(self.store, self.config)
         self.config.refresh()
-        self.monitors.dismiss_disabled_prompts()
+        with although_the_disk_is_full():
+            self.monitors.dismiss_disabled_prompts()
         if self._daemon_started and self.store.query_one(
             "SELECT id FROM background_tasks WHERE status IN ('queued', 'running') LIMIT 1"
         ):

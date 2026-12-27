@@ -1589,7 +1589,8 @@ class MonitorEngine:
                 anchor = max((t for t in boundaries if t <= (original or event["start"])), default=None)
                 if anchor:
                     rank = boundaries[anchor]
-                    if (rank[-1] or event.get("range_start") != anchor or tuple(rank[:2]) > revision):
+                    if (rank[-1] or event.get("range_start") != anchor
+                            or tuple(rank[:2]) > revision and datetime.fromisoformat(event["start"]) < end):  # beyond it, nobody has looked
                         return True
                 elif generated:
                     # The cache includes even unavailable range owners. A
@@ -2278,7 +2279,11 @@ class MonitorEngine:
 
         def is_copy(entry: dict[str, Any], severity: str) -> bool:
             """She knows of it from another calendar, which cannot be read now. Or this one could not be read before, or it has got a new ID."""
+            def version(ev: dict[str, Any]) -> tuple[int, str]:
+                return ev.get("sequence", 0), ev.get("revision_time", "")
+
             meetings, own = _meetings_in(entry), set(entry.get("_sources") or ())
+            last = max((before for one, *_, before in known if one == meetings and before.get("uid") == entry.get("uid")), key=version, default={})
             for one, how, sources, gone, before in known:
                 if one != meetings or not sources or (how != "urgent" and severity == "urgent"):
                     continue
@@ -2286,11 +2291,10 @@ class MonitorEngine:
                     continue
                 # A higher revision can make an older mirror cease to
                 # contribute details. A corrected room or joining link
-                # must still get through if a different feed now wins.
-                if (entry.get("uid") and entry["uid"] == before.get("uid")
-                        and (entry.get("sequence", 0), entry.get("revision_time", "")) >
-                            (before.get("sequence", 0), before.get("revision_time", ""))
-                        and any(entry.get(k) and entry[k] != before.get(k) for k in ("location", "description", "attendees"))):
+                # must still get through if a different feed now wins. But a feed
+                # that was away for a while says nothing new when it is back.
+                if (entry.get("uid") and entry["uid"] == before.get("uid") and version(entry) > version(last)
+                        and any(entry.get(k) and entry[k] != last.get(k) for k in ("location", "description", "attendees"))):
                     continue
                 return True
             return False
