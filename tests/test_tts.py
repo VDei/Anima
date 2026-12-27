@@ -54,6 +54,57 @@ def test_a_name_does_not_choose_the_voice_of_the_whole_letter(letter: str, voice
     assert [code[:2] for _, code in split_chunks_mixed_language(letter)] == voices.split()
 
 
+@pytest.mark.parametrize("backup", [False, True])
+def test_web_and_telegram_cannot_spend_the_same_remaining_allowance(tmp_path, monkeypatch, backup):
+    from concurrent.futures import ThreadPoolExecutor
+
+    cfg = Config(home=tmp_path, tts_monthly_char_cap_per_key=20)
+    keys = [("one", "a")] + ([("two", "b")] if backup else [])
+    monkeypatch.setattr(Config, "get_google_tts_keys", lambda self: keys)
+    started, finish = threading.Event(), threading.Event()
+
+    def speak(key, *, text, **kwargs):
+        if text == "First message":
+            started.set()
+            assert finish.wait(10)
+        return b"voice"
+
+    monkeypatch.setattr(TTSEngine, "_synthesize_chunk", staticmethod(speak))
+    with contextlib.closing(Store(cfg.db_path)) as store, contextlib.closing(Store(cfg.db_path)) as other:
+        web, tg = TTSEngine(store, cfg), TTSEngine(other, cfg)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(web.synthesize, "First message", persist_cache=False)
+            try:
+                assert started.wait(10)
+                if backup:
+                    assert tg.synthesize("Other message", audio_encoding="OGG_OPUS", persist_cache=False)["slot"] == "two"
+                else:
+                    with pytest.raises(TTSError, match="safety cap"):
+                        tg.synthesize("Other message", audio_encoding="OGG_OPUS", persist_cache=False)
+            finally:
+                finish.set()
+            assert first.result()["slot"] == "one"
+        assert web.monthly_usage() == ({"one": 13, "two": 13} if backup else {"one": 13})
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_voice_reservations_follow_the_month_across_chunks(tmp_path, monkeypatch, full):
+    cfg = Config(home=tmp_path, tts_monthly_char_cap_per_key=10)
+    monkeypatch.setattr(Config, "get_google_tts_keys", lambda self: [("one", "a")])
+    monkeypatch.setattr("anima.tts.split_chunks_mixed_language", lambda text: [("First", "en-US"), ("Next", "en-US")])
+    with contextlib.closing(Store(cfg.db_path)) as store:
+        engine = TTSEngine(store, cfg)
+        store.kv_set("february", {"one": 10 if full else 1})
+        spoken = []
+        monkeypatch.setattr(engine, "_month_key", lambda: "february" if spoken else "january")
+        monkeypatch.setattr(engine, "_synthesize_chunk", lambda key, *, text, **kw: spoken.append(text) or b"audio")
+        with pytest.raises(TTSError, match="safety cap") if full else contextlib.nullcontext():
+            engine.synthesize("First Next", persist_cache=False)
+        assert spoken == (["First"] if full else ["First", "Next"])
+        assert store.kv_get("january") == {"one": 5}
+        assert store.kv_get("february") == {"one": 10 if full else 5}
+
+
 @pytest.mark.parametrize("letter, spoken", [
     ("Olena has a new address: olena_koval@example.org.", "Olena has a new address: olena_koval@example.org."),
     ("The password is `Rose_Garden*2026`, the user anna__k.", "The password is Rose_Garden*2026, the user anna__k."),

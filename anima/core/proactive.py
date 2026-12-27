@@ -704,7 +704,7 @@ class ProactiveLifeEngine:
                     put_off = self.store.kv_get(f"briefing_put_off:{bid}", {})
                     if put_off.get("briefing") != [today_str, *schedule]:
                         put_off = {}
-                    if 0.0 <= delta_mins <= 150.0 or put_off:
+                    if 0.0 <= delta_mins <= 150.0:
                         waited = (now_utc - datetime.fromisoformat(put_off["until"])).total_seconds() if put_off else 0
                         if -240 <= waited < 0:
                             continue
@@ -712,7 +712,7 @@ class ProactiveLifeEngine:
 
                         def may_wait() -> bool:
                             """Two more looks for a calendar that cannot be read, and more of them without a connection. But it comes today."""
-                            if (now_l + timedelta(minutes=10)).date() != now_l.date():
+                            if delta_mins + 2 ** min(looks, 2) > 150 or (now_l + timedelta(minutes=10)).date() != now_l.date():
                                 return False
                             found, answered = (self.world.monitors.connection() if looks >= 2 and delta_mins < 140 else None) or (0, True)
                             return looks < 2 or not answered and (found != 1 or looks < 5)

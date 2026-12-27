@@ -1965,6 +1965,10 @@ def run_episode(
             summary = f"Unexpected error: {error}"
         ended = utc_now()
         retry_at = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(timespec="seconds")
+        # An unrelated failed turn must not borrow the next ten minutes
+        # past her own alarm. An expired alarm still needs normal backoff.
+        if alarm := alarm_ahead(state, since=ended):
+            retry_at = min(retry_at, alarm)
         if goes_on:  # the episode stays open, with everything she has read
             with store.tx() as c:
                 c.execute("UPDATE episodes SET summary = ? WHERE id = ?", (f"Interrupted, goes on later. {summary}"[:1000], episode_id))

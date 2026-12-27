@@ -1186,12 +1186,15 @@ def test_a_previous_link_aware_receipt_does_not_hide_a_new_destination(home, fol
         assert "room1" in only
 
 
-@pytest.mark.parametrize("earlier", ["two aliases", "plain alternative"])
+@pytest.mark.parametrize("earlier", ["two aliases", "base64 aliases", "plain alternative"])
 def test_a_letter_imported_by_an_earlier_build_uses_all_its_old_receipts_once(home, folder, earlier):
     link = '<a href="https://video.example/room1">Join meeting</a>'
-    if earlier == "two aliases":
+    if earlier != "plain alternative":
         parts = ["--b", "Content-Type: text/html", "", link, "--b", "Content-Type: text/calendar",
                  'Content-Disposition: attachment; filename="event.ics"', "", "BEGIN:VCALENDAR", "END:VCALENDAR", "--b--"]
+        if earlier == "base64 aliases":
+            encoded = base64.b64encode(b"BEGIN:VCALENDAR\r\nEND:VCALENDAR").decode()
+            parts[-4:-1] = ["Content-Transfer-Encoding: base64", "", encoded]
         raw = letter(body="\r\n".join(parts), Content_Type='multipart/mixed; boundary="b"')
         files = [[("event.ics", "text/calendar", hashlib.sha256(newline.join([b"BEGIN:VCALENDAR", b"END:VCALENDAR"])).hexdigest())]
                  for newline in (b"\r\n", b"\n")]
@@ -1208,6 +1211,35 @@ def test_a_letter_imported_by_an_earlier_build_uses_all_its_old_receipts_once(ho
         (folder / f"{n}.eml").write_bytes(raw.replace(b"room1", f"room{which}".encode()))
         poll(home)
         assert len(received(home)) == min(2, n)
+
+
+@pytest.mark.parametrize("original, correction, visible", [
+    ("<p>Meet at 10:00 or 15:00</p>", "<p>Meet at <s>10:00</s> or 15:00</p>", "~~10:00~~"),
+    ("<p>Yes</p>", "<blockquote>Yes</blockquote>", "> Yes"),
+    ("<table><tr><td>12</td><td></td></tr></table>", "<table><tr><td></td><td>12</td></tr></table>", "| 12"),
+])
+@pytest.mark.parametrize("corrected_first", [False, True])
+def test_a_visible_correction_survives_an_html_reimport(home, folder, original, correction, visible, corrected_first):
+    copies = (correction, original) if corrected_first else (original, correction)
+    for n, html in enumerate(copies * 2):
+        data = letter(body=html, Content_Type="text/html")
+        (folder / f"{n}.eml").write_bytes(re.sub(rb"(?im)^(Date|Message-ID):[^\n]*\n", b"", data))
+        poll(home)
+    assert len(received(home)) == 2
+    assert sum(visible in text for text in received(home)) == 1
+
+
+def test_a_reimported_plain_v2_receipt_cannot_hide_a_later_correction(home, folder):
+    raw = letter(body="<p>Yes</p>", Content_Type="text/html")
+    parsed = mail._parse_mime_bytes(raw)
+    old = (parsed["message_id"], CREATOR, CREATOR, True, "mica@example.org", parsed["date_raw"], "Hello", "Yes", [], [])
+    home.store.kv_set("email_rendered_receipts_v2", True)
+    home.store.kv_set(home.email_channel._seen_key(repr(old)), True)
+    for n, data in enumerate([raw, raw.replace(b"Yes", b"<s>Yes</s>"), raw]):
+        (folder / f"{n}.eml").write_bytes(data)
+        poll(home)
+    only, = received(home)
+    assert "~~Yes~~" in only
 
 
 @pytest.mark.parametrize("first_link", [True, False])

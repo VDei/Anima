@@ -21,14 +21,35 @@ class ProviderError(RuntimeError):
 
     def __init__(
         self, message: str, *, retryable: bool = False, status: int | None = None, unreachable: bool = False, retry_after: float = 0.0,
+        content_blocked: bool = False,
     ) -> None:
         super().__init__(message)
         self.retryable = retryable
         self.status = status
+        self.content_blocked = content_blocked
         self.retry_after = retry_after  # seconds, if the provider has named a time
         self.unreachable = unreachable  # nobody has read the request
         self.waits = False  # another model may take this request as it is, once it is back
         self.failures: list[tuple[str, ProviderError | None]] = []  # of each model that was asked. None: it still rests from an earlier one
+
+    @property
+    def rejected_input(self) -> bool:
+        """A refusal specific to this input rather than a provider outage."""
+        if self.unreachable or self.retryable:
+            return False
+        if self.content_blocked or self.status == 413:
+            return True
+        if self.status not in (400, 403, 422):
+            return False
+        # 403 can be an account restriction, 400/422 can be invalid model
+        # settings. None of those failures depend on the selected episodes.
+        reason = str(self).lower().replace("_", " ").replace("-", " ")
+        return bool(re.search(
+            r"\b(content (?:policy|filter\w*|moderation)|prohibited content|safety (?:policy|filter\w*|system)|"
+            r"(?:input|prompt|request|content|message) (?:was |is |has been )?flagged|"
+            r"maximum context length|context length exceeded|(?:input|prompt|request) (?:is )?too long)\b",
+            reason,
+        ))
 
     @property
     def refused(self) -> bool:
@@ -88,6 +109,7 @@ class Reply:
     usage: Usage = field(default_factory=Usage)
     raw_assistant: dict[str, Any] | None = None
     without_tools: bool = False  # the model cannot call any, so it was asked without them
+    alternative_unavailable: bool = False  # another model could still take this input after recovery
 
     def __post_init__(self) -> None:
         self.text, self.thinking, self.raw_assistant = _storable(self.text), _storable(self.thinking), _storable(self.raw_assistant)

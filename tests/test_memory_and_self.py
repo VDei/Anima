@@ -935,6 +935,103 @@ def test_wakings_are_given_up_only_if_the_model_objects_to_them(home, error, giv
     assert waiting(home) == (0 if given_up else 20) and bool(home.memory.recent_memories("primary")) == given_up
 
 
+@pytest.mark.parametrize("kind", ["permission", "settings", "validation", "mixed", "cooldown", "disconnected"])
+def test_a_provider_problem_does_not_discard_pending_memories(home, kind):  # noqa: F811
+    wakings(home, 20)
+    error = {
+        "permission": ProviderError("API key does not have permission to access this model", status=403),
+        "settings": ProviderError("unsupported temperature", status=400),
+        "validation": ProviderError("invalid model parameter", status=422),
+        "disconnected": ProviderError("unreachable", status=403, unreachable=True),
+    }.get(kind, ProviderError("content policy", status=400))
+    if kind in ("mixed", "cooldown"):
+        other = ProviderError("busy", status=503) if kind == "mixed" else None
+        error.failures = [("primary", error), ("fallback", other)]
+    home.router.complete_with_failover.side_effect = error
+    for _ in range(3):
+        home.handle_creator_input("/dream")
+    assert waiting(home) == 20
+    home.router.complete_with_failover.side_effect = None
+    home.router.complete_with_failover.return_value = (Reply(text=DREAM), "openai:main")
+    for _ in range(10):
+        home.dream_being("primary")
+    assert not waiting(home) and home.memory.recent_memories("primary")
+
+
+@pytest.mark.parametrize("reason", ["SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "output", "unknown"])
+def test_a_blocked_gemini_prompt_does_not_hold_back_all_following_memories(home, reason):  # noqa: F811
+    wakings(home, 20)
+    del home.router.complete_with_failover  # exercise the actual router and adapter
+    home.config.providers = {"gemini": {"api_key": "test"}}
+    home.config.save()
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET model='gemini:gemini-3-flash-preview', background_model='', fallback_model=''")
+
+    def gemini(*args, payload, **kwargs):
+        if "part 0." in json.dumps(payload["contents"]):
+            if reason == "output":
+                return {"candidates": [{"finishReason": "SAFETY"}]}
+            return {"promptFeedback": {"blockReason": reason}}
+        return {"candidates": [{"content": {"parts": [{"text": DREAM}]}}]}
+
+    with patch("anima.providers.gemini.http_json", side_effect=gemini) as asked:
+        for _ in range(12):
+            home.handle_creator_input("/dream")
+    assert asked.called
+    if reason == "unknown":
+        assert waiting(home) == 20
+    else:
+        assert waiting(home) == 0 and home.memory.recent_memories("primary")
+
+
+@pytest.mark.parametrize("order", ["first", "last"])
+def test_a_refusal_in_words_does_not_hide_another_models_outage(home, order):  # noqa: F811
+    wakings(home, 20)
+    del home.router.complete_with_failover
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET model='openai:main', background_model='', fallback_model='openai:other'")
+
+    def complete(spec, **kwargs):
+        if (spec == "openai:main") == (order == "first"):
+            raise ProviderError("temporarily unavailable", status=503, retryable=True)
+        return Reply(text="I cannot help with this request.")
+
+    with patch.object(home.router, "complete", side_effect=complete):
+        for _ in range(3):
+            home.handle_creator_input("/dream")
+    assert waiting(home) == 20
+    with patch.object(home.router, "complete", return_value=Reply(text=DREAM)):
+        home.router.clear_cooldown()
+        for _ in range(10):
+            home.dream_being("primary")
+    assert waiting(home) == 0 and home.memory.recent_memories("primary")
+
+
+def test_unreadable_backup_does_not_discard_memories_while_the_main_model_is_resting(home):  # noqa: F811
+    wakings(home, 20)
+    del home.router.complete_with_failover
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET model='openai:main', background_model='', fallback_model='openai:other'")
+    seen = []
+
+    def complete(spec, **kwargs):
+        seen.append(spec)
+        if spec == "openai:main":
+            if seen.count(spec) == 1:
+                raise ProviderError("temporarily unavailable", status=503, retryable=True)
+            return Reply(text=DREAM)
+        return Reply(text='{"insights":["partly written', stop_reason="length")
+
+    with patch.object(home.router, "complete", side_effect=complete):
+        for _ in range(3):
+            home.handle_creator_input("/dream")
+        assert waiting(home) == 20
+        home.router.clear_cooldown()
+        for _ in range(10):
+            home.dream_being("primary")
+    assert not waiting(home) and home.memory.recent_memories("primary")
+
+
 def test_a_mental_model_to_which_the_model_objects_does_not_end_all_dreams(home):  # noqa: F811
     def model(*args, messages, **kwargs):
         if "a body in the cellar" in messages[0]["text"]:

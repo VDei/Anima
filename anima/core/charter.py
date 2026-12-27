@@ -401,9 +401,9 @@ def _wake_time(value: str, zone: tzinfo | None) -> str:
     return value[:16]
 
 
-def written_earlier(at: float, zone: tzinfo) -> str:
+def written_earlier(at: float, zone: tzinfo, as_of: float | None = None) -> str:
     """She sees when a letter has arrived. If the home was off, its `tomorrow` is another day."""
-    return f"[Written on {datetime.fromtimestamp(at, zone):%Y-%m-%d %H:%M %Z}]" if time.time() - at > 1800 else ""
+    return f"[Written on {datetime.fromtimestamp(at, zone):%Y-%m-%d %H:%M %Z}]" if (time.time() if as_of is None else as_of) - at > 1800 else ""
 
 
 def signal_title(signal: dict[str, Any]) -> str:

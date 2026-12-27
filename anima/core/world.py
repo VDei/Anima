@@ -161,6 +161,8 @@ class World:
         self.embeddings = EmbeddingClient(self.store, config)
         self.memory = MemoryEngine(self.store, embeddings=self.embeddings)
         self.router = ModelRouter(config)
+        self._model_chosen = self.store.kv_get("model_chosen")
+        self._model_choices = self.store.kv_get("model_choices", {})
         self.router.lost.update(self.store.kv_get("lost_models") or {})
         self.animals = AnimalHouse(self.store, config)
         self.feeds = FeedManager(self.store)
@@ -191,7 +193,6 @@ class World:
         self._sub_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._more_letters_until = 0.0
-        self._model_chosen = self.store.kv_get("model_chosen")
         self._clock = time.time(), time.monotonic()  # at the end of the last heartbeat
         self._opened = self._clock[1]
         self._network_from = 0.0  # monotonic time from which the network is probably there, see _look_at_the_clock()
@@ -419,7 +420,14 @@ class World:
                 else:
                     updated.extend(r["id"] for r in c.execute("SELECT id FROM beings ORDER BY rowid"))
                     c.execute(f"UPDATE beings SET {col} = ?", (full,))
-                self.store.kv_set("model_chosen", f"{time.time_ns()} {full}")  # for the running home, if this is `anima model` in a shell
+                choice = f"{time.time_ns()} {full}"
+                self.store.kv_set("model_chosen", choice)
+                if full:
+                    # More than one selection can arrive before the daemon
+                    # checks again. Remember the last selection of each model.
+                    choices = self.store.kv_get("model_choices", {})
+                    choices[full] = choice
+                    self.store.kv_set("model_choices", choices)
                 self.store.kv_set("lost_models", {spec: one for spec, one in (self.store.kv_get("lost_models") or {}).items() if spec != full})  # for one that is closed
                 if set_default:
                     setting = "default_model" if role == "primary" else col
@@ -436,9 +444,13 @@ class World:
     def _follow_his_choice(self) -> None:
         """He has chosen a model, here or in a shell. One that rests is asked at once, and why the chosen one did not answer may be over: he can have bought credit."""
         if (chosen := self.store.kv_get("model_chosen")) != self._model_chosen:
-            self._model_chosen = chosen
+            choices = self.store.kv_get("model_choices", {})
+            reset = {spec for spec, mark in choices.items() if self._model_choices.get(spec) != mark}
+            reset.add(str(chosen).partition(" ")[2])  # compatibility with earlier builds
             self.router.clear_cooldown()
-            self.router.has_answered(str(chosen).partition(" ")[2])  # earlier builds have not named it
+            for spec in reset:
+                self.router.has_answered(spec)
+            self._model_choices, self._model_chosen = choices, chosen
 
     # ---- Creator messaging & slash commands (/model, /pause, /dream, /status) ----
 
@@ -1105,6 +1117,7 @@ class World:
                     if not being_now or not being_now.get("wake_requested_at"):
                         return {"ok": True, "skipped": "automatic_prompt_disabled", "being_id": being_id}
                 self._follow_his_choice()
+                self._dismiss_model_notices(self.router.away())
                 ways = self._ways(being_id)
                 res = run_episode(
                     store=self.store,
@@ -1594,18 +1607,26 @@ class World:
                 threading.Thread(target=train, name="anima-lora", daemon=True).start()
         return results
 
+    def _dismiss_model_notices(self, away: dict) -> None:
+        """A letter can wake a resident before the next housekeeping pass."""
+        for row in self.store.query("SELECT s.id, s.dedup_key, b.model FROM life_signals s JOIN beings b ON b.id=s.being_id "
+                                    "WHERE s.dedup_key LIKE 'model_away:%' AND s.consumed_at IS NULL AND s.episode_id IS NULL"):
+            if row["model"] not in away or row["dedup_key"] != f"model_away:{row['model']}":
+                with self.store.tx() as c:
+                    c.execute("UPDATE life_signals SET consumed_at=?, dedup_key='' WHERE id=? AND consumed_at IS NULL AND episode_id IS NULL",
+                              (utc_now(), row["id"]))
+
     def _tell_of_lost_models(self) -> None:
         """With a backup everything goes on. That a key was revoked he noticed weeks later, by the bill or because she had become dull."""
         self._follow_his_choice()
         beings, away = self.store.query("SELECT id, model, fallback_model, background_model FROM beings ORDER BY id != 'primary', created_at"), self.router.away()
         with contextlib.suppress(sqlite3.Error):  # on a full disk nothing can be noted, and what makes room there comes after this
-            if away != (self.store.kv_get("lost_models") or {}):  # a computer that is off at night would never get to a whole day
-                self.store.kv_set("lost_models", away)
-            for row in self.store.query("SELECT s.id, b.model FROM life_signals s JOIN beings b ON b.id = s.being_id "
-                                        "WHERE s.dedup_key LIKE 'model_away:%' AND s.consumed_at IS NULL AND s.episode_id IS NULL"):
-                if row["model"] not in away:  # he has put it right before she could read of it
-                    with self.store.tx() as c:
-                        c.execute("UPDATE life_signals SET consumed_at=?, dedup_key='' WHERE id=? AND consumed_at IS NULL AND episode_id IS NULL", (utc_now(), row["id"]))
+            if away != (self.store.kv_get("lost_models") or {}):
+                with self.store.tx():
+                    if self.store.kv_get("model_chosen") != self._model_chosen:
+                        return  # a newer choice has already reset the persisted state
+                    self.store.kv_set("lost_models", away)
+            self._dismiss_model_notices(away)
             week_ago = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="seconds")
             for spec, one in self.router.away(days=1).items():
                 if self.store.query_one("SELECT 1 FROM life_signals WHERE dedup_key = ? AND consumed_at BETWEEN ? AND ?", (f"model_away:{spec}", week_ago, utc_now())):

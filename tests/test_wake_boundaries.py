@@ -9633,7 +9633,7 @@ def test_a_retried_web_dream_cannot_retire_a_second_batch_of_wakings(home, reaso
                       "('primary','schedule','done','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00','m','s',?)",
                       [(f"Talk {n}",) for n in range(25)])
     home.store.kv_set("dream_failed:primary", 1)
-    failure = ProviderError("refused", status=400) if reason == "refused" else (Reply(text="unreadable"), "openai:bg")
+    failure = ProviderError("content policy", status=400) if reason == "refused" else (Reply(text="unreadable"), "openai:bg")
     home.router.complete_with_failover = Mock(side_effect=[failure, failure])
     body = {"text": "/dream", "sent_id": "dream-2"}
     post_json(home, "/api/message", body)

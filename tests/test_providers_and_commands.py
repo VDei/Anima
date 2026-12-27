@@ -685,6 +685,34 @@ def test_an_alert_that_he_has_forestalled_is_withdrawn(home, lost_model, change)
         assert len(unread()) == 1
 
 
+@pytest.mark.parametrize("change", ["primary", "reselect", "new key"])
+def test_a_direct_wake_cannot_consume_an_obsolete_model_alert(home, lost_model, change):
+    for hours in (0, 13, 13):
+        lost_model.letter_after(hours)
+    assert lost_model.alerts()
+    if change == "new key":
+        home.config.mutate(lambda c: c.providers.update(anthropic={**c.providers["anthropic"], "api_key": "new"}))
+    else:
+        home.set_model("openrouter:small" if change == "primary" else "anthropic:claude-opus-5-6", being_id="primary")
+    lost_model.gone = None
+    with patch.object(home.router, "complete", wraps=home.router.complete) as asked:
+        home.handle_creator_input("Hello again", wake_async=False)
+        assert asked.called and "The key was revoked" not in str(asked.call_args_list)
+    assert not home.store.query("SELECT id FROM life_signals WHERE dedup_key LIKE 'model_away:%' AND episode_id IS NOT NULL")
+
+
+def test_two_choices_in_a_shell_do_not_restore_a_cleared_outage(home, lost_model):
+    for hours in (0, 13, 13):
+        lost_model.letter_after(hours)
+    assert home.store.kv_get("lost_models")
+    with closing(World(Config.load(home.config.home))) as shell:
+        shell.set_model("anthropic:claude-opus-5-6", being_id="primary")
+        shell.set_model("openrouter:large", being_id="primary", role="fallback")
+    assert not home.store.kv_get("lost_models")
+    home.pulse()
+    assert not home.store.kv_get("lost_models") and not home.router.away()
+
+
 @pytest.mark.parametrize("running", [True, False])
 def test_what_he_has_chosen_in_a_shell_counts_from_then_on(home, lost_model, running):
     """He bought credit and chose the model once more over SSH. `/status` kept the old reason until her next waking."""

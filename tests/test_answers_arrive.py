@@ -3733,6 +3733,23 @@ def test_a_plan_outlives_a_waking_before_it_that_fails_first(home, by):  # noqa:
     assert letters_to_creator(home)[-1] == "Here I am." and home.get_being()["state"]["intention"] == plan
 
 
+@pytest.mark.parametrize("minutes", [2, -1, 25])
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_an_outage_during_another_waking_does_not_postpone_an_alarm(home, minutes, interrupted):  # noqa: F811
+    alarm = in_hours(minutes / 60)
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET next_wake_at=?, state=json_set(state, '$.alarm', ?, '$.intention', 'Catch the train')",
+                  (alarm, alarm))
+    error = ProviderError("overloaded", status=503)
+    home.router.complete_with_failover.side_effect = [tool("list_notes"), error] if interrupted else error
+    home.handle_creator_input("How are you?", wake_async=False)
+    next_wake = home.get_being()["next_wake_at"]
+    if minutes == 2:
+        assert next_wake == alarm
+    else:
+        assert in_hours(9 / 60) <= next_wake <= in_hours(11 / 60)
+
+
 def test_sleep_names_the_hour_that_holds(home):  # noqa: F811
     """She had chosen ten hours, he said good night, and the journal told him of a waking in four."""
     goes_to_sleep(home, "I will write tomorrow.", summary="Fine.", wake_in_hours=10)

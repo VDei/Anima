@@ -499,16 +499,27 @@ class TTSEngine:
         return f"tts_usage:{datetime.now(timezone.utc).strftime('%Y-%m')}"
 
     def monthly_usage(self) -> dict[str, int]:
-        raw = self.store.kv_get(self._month_key(), {})
+        return self._usage(self._month_key())
+
+    def _usage(self, month: str) -> dict[str, int]:
+        raw = self.store.kv_get(month, {})
         if not isinstance(raw, dict):
             return {}
         return {str(k): int(v) for k, v in raw.items() if isinstance(v, (int, float))}
 
-    def _record_usage(self, slot: str, chars: int) -> None:
-        with self.store.tx():  # Telegram and the page can ask for a voice at the same moment
-            usage = self.monthly_usage()
-            usage[slot] = int(usage.get(slot, 0)) + int(chars)
-            self.store.kv_set(self._month_key(), usage)
+    def _record_usage(self, slot: str, chars: int, *, month: str | None = None, cap: int | None = None) -> bool:
+        with self.store.tx():
+            month = month or self._month_key()
+            usage = self._usage(month)
+            total = usage.get(slot, 0) + chars
+            if cap is not None and total > cap:
+                return False
+            if total > 0:
+                usage[slot] = total
+            else:
+                usage.pop(slot, None)
+            self.store.kv_set(month, usage)
+            return True
 
     def status(self) -> dict[str, Any]:
         keys = self.config.get_google_tts_keys()
@@ -680,30 +691,35 @@ class TTSEngine:
 
             total_chars = sum(len(c) for c, _ in chunk_plan)
             cap = int(self.config.tts_monthly_char_cap_per_key)
-            usage = self.monthly_usage()
-
-            # Select eligible keys still inside their guaranteed-free monthly cap
-            eligible = [(slot, k) for slot, k in keys if int(usage.get(slot, 0)) + total_chars <= cap]
-            if not eligible:
-                raise TTSError(
-                    f"Monthly free-tier TTS safety cap reached ({cap:,} chars/key). "
-                    "Voice paused until next month to guarantee $0 cost."
-                )
-
+            # Reserve before contacting the service. Separate SQLite
+            # connections (web and Telegram) can race for the same key.
             last_err: Exception | None = None
-            for slot, api_key in eligible:
+            for slot, api_key in keys:
+                month = self._month_key()
+                if not self._record_usage(slot, total_chars, month=month, cap=cap):
+                    continue
                 try:
                     parts: list[bytes] = []
-                    for chunk, chunk_lang in chunk_plan:
-                        parts.append(self._synthesize_chunk(
-                            api_key,
-                            text=chunk,
-                            language_code=chunk_lang,
-                            voice_name=vname,
-                            audio_encoding=audio_encoding,
-                            speaking_rate=rate,
-                        ))
-                        self._record_usage(slot, len(chunk))  # Google counts it, whatever becomes of the next one
+                    remaining = total_chars
+                    try:
+                        for chunk, chunk_lang in chunk_plan:
+                            if (current := self._month_key()) != month:
+                                if not self._record_usage(slot, remaining, month=current, cap=cap):
+                                    raise TTSError("Monthly free-tier TTS safety cap reached.")
+                                self._record_usage(slot, -remaining, month=month)
+                                month = current
+                            parts.append(self._synthesize_chunk(
+                                api_key,
+                                text=chunk,
+                                language_code=chunk_lang,
+                                voice_name=vname,
+                                audio_encoding=audio_encoding,
+                                speaking_rate=rate,
+                            ))
+                            remaining -= len(chunk)
+                    finally:
+                        if remaining:  # completed parts count even if the next one fails
+                            self._record_usage(slot, -remaining, month=month)
 
                     audio_parts: list[bytes]
                     if audio_encoding == "OGG_OPUS" and len(parts) > 1:
@@ -758,7 +774,10 @@ class TTSEngine:
                     log.warning("%s — trying next key if available", last_err)
                     continue
 
-            raise last_err or TTSError("Google TTS synthesis failed.")
+            raise last_err or TTSError(
+                f"Monthly free-tier TTS safety cap reached ({cap:,} chars/key). "
+                "Voice paused until next month to guarantee $0 cost."
+            )
         finally:
             if persist_cache and safe_cid:
                 with self._cache_lock:

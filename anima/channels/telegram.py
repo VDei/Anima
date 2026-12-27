@@ -815,6 +815,19 @@ class TelegramBridge:
             if sent.get("complete"):
                 return  # only files or voice are still in the queue
             prefix, saved_date, sent = sent["prefix"], sent["late"], sent["count"]
+        elif sent and late:
+            # Numeric receipts predate the saved split. A delayed letter
+            # already included its date before it was split, which can move
+            # a whole paragraph into the next part.
+            receipt = self.world.store.query_one(
+                "SELECT m.created_at, k.updated_at FROM messages m JOIN kv k ON k.key=? WHERE m.id=?",
+                (key, key.rpartition(":")[2]),
+            )
+            if receipt:
+                with contextlib.suppress(ValueError):
+                    created, delivered = (datetime.fromisoformat(receipt[k].replace("Z", "+00:00")).timestamp()
+                                          for k in ("created_at", "updated_at"))
+                    saved_date = written_earlier(created, self.world.config.get_timezone(), delivered)
         whole = prefix + text
         # Older receipts recorded only a part count. If the letter was
         # complete before the delay, a new date could split its last

@@ -75,7 +75,8 @@ def _accepted(reply: Reply, spec: str) -> Reply:
     """
     reason = str(reply.stop_reason or "").strip().lower()
     if reason in _REFUSAL_FINISH_REASONS or reason in ("language", "other") and not reply.tool_calls and not reply.text:
-        raise ProviderError(f"{spec} refused the request ({reply.stop_reason})", status=400)
+        raise ProviderError(f"{spec} refused the request ({reply.stop_reason})", status=400,
+                            content_blocked=reason in _REFUSAL_FINISH_REASONS)
     return reply
 
 
@@ -251,8 +252,19 @@ class ModelRouter:
         once_more = [m for m in active if m != regular[-1]]  # the last one gets its second attempt at once
         errors: list[tuple[str, ProviderError]] = []
         refused_fallback: tuple[Reply, str] | None = None
+
+        resting = set(ordered).difference(active)
+
+        def result(reply: Reply, used: str) -> tuple[Reply, str]:
+            # A refusal in ordinary text can accompany a provider error
+            # or cooldown. Preserve that distinction for consolidation.
+            reply.alternative_unavailable = bool(resting) or any(
+                not error.rejected_input for _, error in errors)
+            return reply, used
+
         with_tools = bool(tools)
         for idx, spec in enumerate(plan):
+            resting.discard(spec)
             is_last = idx == len(plan) - 1
             mute = [name for name, said in errors if tools and said.wants_no_tools]
             way = self.way_to(spec)  # he can change it while he waits for this very answer
@@ -272,7 +284,7 @@ class ModelRouter:
                 self.clear_cooldown(spec)
                 self.has_answered(spec)
                 if is_last and not mute or not is_model_refusal(reply):
-                    return reply, used_spec
+                    return result(reply, used_spec)
                 # Keep this healthy model out of cooldown, but try next (e.g. uncensored local) model for this turn
                 refused_fallback = refused_fallback or (reply, used_spec)
             except ProviderError as exc:
@@ -304,7 +316,7 @@ class ModelRouter:
                 tools, errors = None, [one for one in errors if one[0] not in mute]
                 plan += mute
         if refused_fallback is not None:
-            return refused_fallback
+            return result(*refused_fallback)
         errors.sort(key=lambda one: plan.index(one[0]))  # in the order in which they were asked first
         # An objection to the request says more than another model that is away, or that is still over its limit.
         said = [exc for spec, exc in errors if spec in regular or (exc.refused and exc.status != 429)]

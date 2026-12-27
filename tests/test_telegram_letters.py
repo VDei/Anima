@@ -819,6 +819,27 @@ def test_a_partial_voice_message_finishes_even_if_synthesis_changes_overnight(ho
     assert home.store.query_one("SELECT delivered_telegram FROM messages")["delivered_telegram"]
 
 
+@pytest.mark.parametrize("old_delay", [60, 3600])
+def test_an_old_telegram_receipt_remembers_whether_the_date_was_already_there(home, telegram, old_delay):
+    connect(home)
+    text = "x" * 2400 + "\n" + "y" * 1599
+    write(home, text)
+    at = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=2)
+    mid = home.store.query_one("SELECT id FROM messages")["id"]
+    key = f"tg_text_sent:{mid}"
+    home.store.kv_set(key, 1)
+    with home.store.tx() as c:
+        c.execute("UPDATE messages SET created_at=? WHERE id=?", (at.isoformat(), mid))
+        c.execute("UPDATE kv SET updated_at=? WHERE key=?", ((at + timedelta(seconds=old_delay)).isoformat(), key))
+    telegram.deliver_pending()
+    telegram.deliver_pending()
+    if old_delay == 60:
+        assert not telegram.sent
+    else:
+        last, = telegram.sent
+        assert last.startswith("y" * 1599 + "\n\n[Written on ")
+
+
 @pytest.mark.parametrize("marker", [1, {"count": 1, "prefix": "", "late": ""}])
 def test_a_pre_upgrade_letter_waiting_only_for_its_file_is_not_split_again(home, telegram, marker):
     connect(home)

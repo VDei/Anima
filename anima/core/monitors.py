@@ -248,6 +248,11 @@ def _calendar_windows(cfg: dict[str, Any], *, saved: bool = False) -> tuple[int,
     return hours, number("meeting_prep_minutes", max(60, min(urgent, 60 * hours))), urgent
 
 
+def _reminder_window(hours: int, prep: int, urgent: int) -> int:
+    """An ordinary reminder still has a deadline when escalation is off."""
+    return min(hours * 60, prep, urgent if urgent > 0 else prep)
+
+
 _FIELD_RE = re.compile(r"<input\b", re.IGNORECASE)
 _VALUE_RE = re.compile(r"""\svalue\s*=\s*(?:"([^"]*)|'([^']*)|([^\s>"']+))""", re.IGNORECASE)
 _HIDDEN_FIELD_RE = re.compile(r"""\stype\s*=\s*["']?hidden""", re.IGNORECASE)  # it holds the token of the form
@@ -556,6 +561,8 @@ class MonitorEngine:
             elif row["dedup_key"].startswith(("cal_prep:", "cal_conflict:")):
                 events = [detail] if category == "meeting_prep" else [detail["event_a"], detail["event_b"]]
                 retire = self._calendar_revoked(detail)
+                if retire:
+                    row["rescan_calendar"] = True  # a quick re-enable can still precede the meeting
                 # A rescheduled event may outlive its original slot. Keep
                 # that slot for the imminent pre-wake reconciliation. If
                 # housekeeping expires it instead, make the next scan due
@@ -1239,14 +1246,20 @@ class MonitorEngine:
                 new_state["calendar_sources"] = self.world.connectors.calendar_source_ids()
                 new_state["attendance_for"] = self.world.connectors.calendar_owner_key()
 
-        if kind == "calendar" and new_state.get("failed_reads", 0) > 2:
-            with contextlib.suppress(ValueError, OverflowError):  # a setting that an earlier build has accepted
-                self._wake_for_known_meetings(bid, now_dt, min(_calendar_windows(cfg, saved=True)[1:]))
         last_alert = now if any(s.get("created") for s in emitted) else None
         with self.store.tx() as c:
             if not still_current():
                 return {"monitor_id": mid, "name": monitor["name"], "kind": kind, "signals": [],
                         "state": {"skipped": "configuration_changed"}}
+            if kind == "calendar" and (failures := new_state.get("failed_reads", 0)):
+                with contextlib.suppress(ValueError, OverflowError):
+                    urgent = min(_calendar_windows(cfg, saved=True)[1:])
+                    # A third scan is too late if the meeting starts by
+                    # the next retry. Zero never promotes ordinary prep.
+                    if failures < 3:
+                        urgent = min(urgent, 2 ** (failures - 1))
+                    if urgent > 0:
+                        self._wake_for_known_meetings(bid, now_dt, urgent)
             c.execute(
                 "UPDATE monitors SET last_checked_at = ?, last_state = ?, last_alert_at = COALESCE(?, last_alert_at) WHERE id = ?",
                 (None if retry_incomplete and (new_state.get("warnings") or new_state.get("last_error")) else now,
@@ -1283,8 +1296,12 @@ class MonitorEngine:
             interval = timedelta(minutes=max(1, int(mon.get("interval_minutes") or 15)))
             if mon["kind"] == "calendar":
                 try:  # at least one look has to fall into the time in which a meeting wakes her
-                    _, prep, urgent = _calendar_windows(mon["config"], saved=True)
-                    interval = min(interval, timedelta(minutes=min(prep, urgent) or 1440))
+                    hours, prep, urgent = _calendar_windows(mon["config"], saved=True)
+                    window = _reminder_window(hours, prep, urgent)
+                    # The horizon is exclusive. Leave a heartbeat margin
+                    # even when this monitor only checks for overlaps.
+                    horizon = min(1440, hours * 60 - 1)
+                    interval = min(interval, timedelta(minutes=min(window or horizon, horizon)))
                 except ValueError:
                     pass
             if failed := mon["last_state"].get("failed_reads"):  # a meeting may begin before the next regular look
@@ -1871,12 +1888,15 @@ class MonitorEngine:
             cooldown = max(value for _, value in eligible)
             self._calendar_signals(bid, [], [dict(event)], urgent or -1, cooldown, lambda: True)
 
+        quiet_until = self.world.habits.quiet_until(bid, now_local=now.astimezone(self.world.config.get_timezone()))
         for conflict in conflicts:
             if pair(conflict) in unchanged_pairs or pair(conflict) in selected_pairs:
                 continue
             if not any(same_pair(prev, conflict) for prev in old_pairs):
                 continue
             start = max(datetime.fromisoformat(conflict[k]["start"]) for k in ("event_a", "event_b"))
+            if quiet_until and start >= quiet_until + timedelta(hours=2):
+                continue
             eligible = [cooldown for end, _, _, cooldown in windows if start < end]
             if eligible:
                 self._calendar_signals(bid, [dict(conflict)], [], -1, max(eligible), lambda: True)
@@ -2081,7 +2101,7 @@ class MonitorEngine:
                 near = [conf for conf in next_conflicts if datetime.fromisoformat(conf["event_b"]["start"]) < quiet_until + timedelta(hours=2)]
                 next_conflicts, put_off = near, len(next_conflicts) - len(near)
             ahead = upcoming_meeting_prep(events, now_utc=now_dt, within_minutes=60 * hours_ahead)
-            before = timedelta(minutes=min(prep_mins, urgent_prep_mins, 60 * hours_ahead))
+            before = timedelta(minutes=_reminder_window(hours_ahead, prep_mins, urgent_prep_mins))
             moments = [datetime.fromisoformat(ev["start"]) - before for ev in ahead] if before > timedelta() else []
             upcoming = [ev for ev in ahead if prep_mins and ev["minutes_until"] <= prep_mins]
             configured_count = len(upcoming)

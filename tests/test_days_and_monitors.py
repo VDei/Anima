@@ -139,6 +139,103 @@ def test_a_calendar_check_that_breaks_down_is_repeated_soon(home):
     assert [(at - NOON) // timedelta(minutes=1) for at in looks] == [0, 1, 3, 7, 15]
 
 
+@pytest.mark.parametrize("prep, urgent, horizon, start, interval, expected", [
+    (5, 0, 36, 10, 15, "normal"), (5, 0, 36, 6, 15, "normal"),
+    (120, 120, 1, 75, 120, "urgent"), (120, 0, 1, 75, 120, "normal"),
+    (0, 5, 1, 10, 15, None),
+])
+def test_calendar_polling_cannot_skip_the_whole_reminder_window(home, prep, urgent, horizon, start, interval, expected):
+    calendar(home, event("Train", NOON))
+    home.monitors.add_monitor(kind="calendar", name="Calendar", interval_minutes=interval, config={
+        "meeting_prep_minutes": prep, "urgent_prep_minutes": urgent, "hours_ahead": horizon,
+    })
+    for minutes in range(start, 0, -1):
+        home.monitors.tick_due(now_utc=NOON - timedelta(minutes=minutes))
+    assert [row["severity"] for row in signals(home, "meeting_prep")] == ([expected] if expected else [])
+
+
+@pytest.mark.parametrize("offset, expected", [(-330, False), (1, True), (150, True), (151, False), (630, False)])
+def test_retrying_a_briefing_after_restart_observes_the_scheduled_window(home, offset, expected):
+    cfg = home.config
+    cfg.morning_briefing_enabled, cfg.morning_briefing_time = True, "08:30"
+    at = NOON.replace(hour=8, minute=30)
+    path = calendar(home)
+    path.unlink()
+    cfg.save()
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET state='{\"birth_done\": true}'")
+    assert not home.proactive.tick_due(now_local=at)["briefings"]
+    assert home.store.kv_get("briefing_put_off:primary")
+    calendar(home)
+    with closing(World(Config.load(cfg.home))) as again:
+        assert bool(again.proactive.tick_due(now_local=at + timedelta(minutes=offset))["briefings"]) == expected
+        if offset < 0:
+            assert again.proactive.tick_due(now_local=at + timedelta(minutes=1))["briefings"] == ["primary"]
+        if offset > 150:
+            assert again.proactive.trigger_briefing(manual=True, now_local=at + timedelta(minutes=offset))["signal"]["created"]
+
+
+def test_a_meeting_exactly_one_horizon_away_gets_a_reminder_before_it_starts(home):
+    calendar(home, event("Train", NOON))
+    home.monitors.add_monitor(kind="calendar", name="Calendar", interval_minutes=120, config={
+        "meeting_prep_minutes": 120, "urgent_prep_minutes": 120, "hours_ahead": 1,
+    })
+    home.monitors.tick_due(now_utc=NOON - timedelta(hours=1))
+    for minutes in range(59, 0, -1):
+        home.monitors.tick_due(now_utc=NOON - timedelta(minutes=minutes) + timedelta(seconds=1))
+    assert [s["severity"] for s in signals(home, "meeting_prep")] == ["urgent"]
+
+
+def test_a_conflict_moved_to_noon_waits_until_quiet_hours_end(home):
+    home.config.quiet_hours_start, home.config.quiet_hours_end = 23, 8
+    home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 0})
+    for seq, hour in enumerate((2, 12)):
+        calendar(home, event("Gym", NOON.replace(hour=hour), SEQUENCE=seq),
+                 event("Interview", NOON.replace(hour=hour, minute=10), SEQUENCE=seq))
+        home.monitors.tick_due(now_utc=NOON.replace(hour=1, minute=15 * seq))
+        assert bool(home.monitors.unconsumed_signals("primary")) == (seq == 0)
+    assert not home.get_being()["wake_requested_at"]
+    home.monitors.tick_due(now_utc=NOON.replace(hour=8))
+    assert home.monitors.unconsumed_signals("primary")
+
+
+def test_a_calendar_reenabled_before_the_meeting_replaces_the_withdrawn_reminder(home):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    calendar(home, event("Interview", now + timedelta(minutes=7)))
+    home.monitors.add_monitor(kind="calendar", name="Calendar")
+    home.monitors.tick_due(now_utc=now)
+    assert home.monitors.unconsumed_signals("primary")
+    home.config.connectors_enabled = False
+    home.monitors.dismiss_disabled_prompts()
+    assert not home.monitors.unconsumed_signals("primary")
+    home.config.connectors_enabled = True
+    home.monitors.dismiss_disabled_prompts()
+    home.monitors.tick_due(now_utc=now + timedelta(minutes=1))
+    meeting, = home.monitors.unconsumed_signals("primary")
+    assert meeting["severity"] == "urgent" and home.get_being()["wake_requested_at"]
+
+
+def test_an_overlap_only_monitor_looks_again_before_its_horizon(home):
+    calendar(home, event("Train", NOON + timedelta(minutes=70), 12), event("Call", NOON + timedelta(minutes=75), 12))
+    home.monitors.add_monitor(kind="calendar", name="Calendar", interval_minutes=120,
+                              config={"meeting_prep_minutes": 0, "hours_ahead": 1})
+    for minute in range(0, 70, 5):
+        home.monitors.tick_due(now_utc=NOON + timedelta(minutes=minute))
+    assert signals(home, "calendar_conflict") and not signals(home, "meeting_prep")
+
+
+@pytest.mark.parametrize("urgent", [0, 1, 2])
+def test_a_short_reminder_cannot_wait_for_three_failed_calendar_scans(home, urgent):
+    path = calendar(home, event("Interview", NOON))
+    home.monitors.add_monitor(kind="calendar", name="Calendar", config={"urgent_prep_minutes": urgent})
+    home.monitors.tick_due(now_utc=NOON - timedelta(minutes=4))
+    assert not home.get_being()["wake_requested_at"]
+    path.unlink()
+    for minute in (3, 2, 1):
+        home.monitors.tick_due(now_utc=NOON - timedelta(minutes=minute))
+    assert bool(home.get_being()["wake_requested_at"]) == bool(urgent)
+
+
 def test_an_interval_of_an_hour_does_not_miss_meetings(home):
     calendar(home, event("Interview", NOON))
     home.monitors.add_monitor(kind="calendar", name="Calendar", interval_minutes=60)

@@ -143,7 +143,10 @@ def complete_gemini(
     candidates = data.get("candidates") or []
     if not candidates:
         reason = (data.get("promptFeedback") or {}).get("blockReason")
-        raise ProviderError(f"Gemini returned no candidates ({reason or 'no reason given'})", status=400 if reason else None)
+        raise ProviderError(
+            f"Gemini returned no candidates ({reason or 'no reason given'})", status=400 if reason else None,
+            content_blocked=str(reason).upper() in {"SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY"},
+        )
     cand = candidates[0]
     parts = (cand.get("content") or {}).get("parts") or []
 

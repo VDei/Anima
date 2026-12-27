@@ -34,7 +34,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 from ..core.charter import _wake_time, written_earlier
 from ..core.habits import cut_short
@@ -1195,8 +1195,8 @@ class EmailChannel:
             store.kv_set("email_listed", listed)
         return listed
 
-    def _legacy_multipart_key(self, identity: tuple, attachments: list[dict], parts: list,
-                               alternatives: list, reencoded: list[int]) -> str:
+    def _legacy_multipart_keys(self, identity: tuple, attachments: list[dict], parts: list,
+                               alternatives: list, reencoded: list[int]) -> Iterator[str]:
         """Old receipts normalized each unencoded text part independently.
 
         An import can change the encoding of any subset of the eight files.
@@ -1213,8 +1213,7 @@ class EmailChannel:
             key = "email_seen:" + digest.hexdigest()[:24]
             changed = [i for i in reencoded if candidate[i] != parts[i]]
             if self._matches_legacy_text(key, attachments, changed):
-                return key
-        return ""
+                yield key
 
     def _matches_legacy_text(self, key: str, attachments: list[dict], indices: list[int]) -> bool:
         """Older importers recorded only LF hashes for 7bit/8bit text.
@@ -1289,8 +1288,9 @@ class EmailChannel:
         # Set the boundary in the same write transaction as the first
         # receipt. Fetching and preparing mail must not require a writer.
         def mark_format():
-            if not self.world.store.kv_get(current):
-                self.world.store.kv_set(current, True)
+            for version in (current, rendered_format):
+                if not self.world.store.kv_get(version):
+                    self.world.store.kv_set(version, True)
 
         def creator_delivery_current():
             if not (still_current() and cfg.email_channel_enabled and self.is_creator_address(sender_addr)):
@@ -1302,6 +1302,7 @@ class EmailChannel:
         # equivalent multipart alternatives need the later boundary.
         original = "email_rendered_receipts"
         current = "email_rendered_receipts_v2"
+        rendered_format = "email_rendered_receipts_v3"
         first = original if self.world.store.kv_get(original) else current
 
         def old_receipt(key):
@@ -1372,8 +1373,12 @@ class EmailChannel:
             # Stripped HTML loses the destination of a link. A short
             # plain part can also be just a pointer to the HTML letter.
             content = body_lf
-            if parsed["linked"] != parsed["read"] or parsed.get("used_alternative"):
-                rendered = tuple(parsed[field].replace("\r\n", "\n") for field in ("read", "linked"))
+            rendered = tuple(parsed[field].replace("\r\n", "\n") for field in ("read", "linked"))
+            linked = rendered[1] != rendered[0] or parsed.get("used_alternative")
+            # Strike-through, quoted text and column boundaries are visible
+            # to the reader even when stripping tags leaves the same words.
+            structured = not linked and rendered[0] != body_lf
+            if linked or structured:
                 content = repr((body_lf, hashlib.sha256(repr(rendered).encode("utf-8", "replace")).hexdigest()))
             seen_k = receipt(ids[0], content, parts)
             # A mail client can re-encode an identical decoded attachment
@@ -1398,20 +1403,29 @@ class EmailChannel:
                       if reading != readings[0] or box or mid != ids[0] or text != content or files != canonical
                       or len(parsed["attachments"]) > 8)
             enhanced = content != body_lf or len(parsed["attachments"]) > 8
-            boundary = current if parsed.get("links_from_alternative") or not enhanced else first
-            matched = seen_k if self.world.store.kv_get(seen_k) else next(
-                (k for k in legacy if self.world.store.kv_get(k) and (not enhanced or old_receipt(k))), "")
-            if not matched and alternatives != parts:
-                candidates = (self._legacy_multipart_key(identity(mid, body_lf, *box, reading=reading), parsed["attachments"],
-                                                         parts, alternatives, reencoded)
-                              for reading in readings for box in boxes for mid in set(ids))
-                matched = next((k for k in candidates if k and (not enhanced or old_receipt(k))), "")
-            # A pre-upgrade letter could have both LF and CRLF receipts.
-            # Resolve all aliases before the write lock. Once one matches,
-            # none of them may suppress a different link on the next poll.
-            aliases = set()
-            if matched and old_receipt(matched):
-                aliases = {matched, *(k for k in legacy if old_receipt(k))}
+            boundary = current if parsed.get("links_from_alternative") else first
+            if structured or not enhanced:
+                boundary = rendered_format
+
+            def matching_keys():
+                if self.world.store.kv_get(seen_k):
+                    yield seen_k
+                for key in legacy:
+                    if self.world.store.kv_get(key) and (not enhanced or old_receipt(key)):
+                        yield key
+                if alternatives != parts:
+                    for reading, box, mid, text in itertools.product(readings, boxes, set(ids), variants):
+                        fields = identity(mid, text, *box, reading=reading)
+                        for key in self._legacy_multipart_keys(fields, parsed["attachments"], parts, alternatives, reencoded):
+                            if not enhanced or old_receipt(key):
+                                yield key
+
+            # Pre-upgrade LF and CRLF receipts can coexist even when an
+            # importer has changed only some of the transfer encodings.
+            # Resolve all validated aliases before the write lock.
+            matches = matching_keys()
+            matched = next(matches, "")
+            aliases = {matched, *matches} if matched and old_receipt(matched) else set()
             # Earlier builds remembered only the Message-ID. Such a receipt stands for one letter.
             former = self._seen_key(msg_id)
             # What she has sent him herself comes back if the home watches his own mailbox. It is not his word.

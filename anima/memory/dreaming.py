@@ -284,7 +284,7 @@ def consolidate_sleep(
         )
     except ProviderError as exc:
         # One of the models objects to these wakings, and no other takes them. While they are only away, the wakings wait.
-        if stuck and {error.status for _, error in [*exc.failures, ("", exc)] if error} & {400, 403, 413, 422}:
+        if stuck and exc.rejected_input and all(error and error.rejected_input for _, error in exc.failures):
             give_up()
         raise
 
@@ -323,7 +323,7 @@ def consolidate_sleep(
     else:  # cut off, refused, or only thoughts. A memory is for ever, so none of this may become one, and the wakings wait.
         log.warning("The dream of %s could not be read, so her last wakings leave no memory yet: %s did not write the JSON that it was asked for. "
                     "If this happens again, choose another background model.", being_row["name"], used_model)
-        if stuck:
+        if stuck and not reply.alternative_unavailable:
             give_up()
         return {"consolidated": 0, "insights": [], "focus_threads": focus_threads, "mental_models": [],
                 "skipped": "unreadable_reply" if reply.text.strip() else "empty_reply"}
