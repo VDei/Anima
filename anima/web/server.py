@@ -615,6 +615,8 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                         env_keys=data.get("env_keys"),
                         headers=data.get("headers") if isinstance(data.get("headers"), dict) else None,
                         allow_private=bool(data.get("allow_private", False)),
+                        social=bool(data.get("social", False)),
+                        allowed_beings=data.get("allowed_beings"),
                         enabled=bool(data.get("enabled", True)),
                     )
                     sync = world.mcp.sync_tools(srv["id"]) if (data.get("sync", True) and srv.get("enabled")) else None
@@ -636,6 +638,20 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                             return
                         srv = world.mcp.toggle_server(ref, data["enabled"])
                         self._send_json({"ok": bool(srv), "server": srv}, 200 if srv else 404)
+                        return
+                    if act == "policy":
+                        if "social" not in data and "allowed_beings" not in data:
+                            self._send_json({"ok": False, "error": "Provide social and/or allowed_beings."}, 400)
+                            return
+                        try:
+                            srv = world.mcp.update_policy(
+                                ref,
+                                social=bool(data["social"]) if "social" in data else None,
+                                allowed_beings=data["allowed_beings"] if "allowed_beings" in data else None,
+                            )
+                            self._send_json({"ok": bool(srv), "server": srv}, 200 if srv else 404)
+                        except ValueError as exc:
+                            self._send_json({"ok": False, "error": str(exc)}, 400)
                         return
                     if act == "sync":
                         try:

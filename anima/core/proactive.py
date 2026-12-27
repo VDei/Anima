@@ -74,11 +74,14 @@ class ApprovalQueue:
                       if trans == "stdio" else str(payload.get("url") or ""))
             envs = ", ".join(payload.get("env_keys") or []) or "(none)"
             priv = " | allow_private=true" if payload.get("allow_private") else ""
+            priv += " | social visit (clean bag)" if payload.get("social") else ""
             priv += " | replaces the existing server of this name" if payload.get("replaces") else ""
+            allowed = payload.get("allowed_beings") if isinstance(payload.get("allowed_beings"), list) else []
+            scope = f"only {', '.join(allowed)}" if allowed else "all residents"
             hdrs = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}
             hdr_line = f"\nHeaders: {', '.join(f'{k}<-${v}' for k, v in hdrs.items())}" if hdrs else ""
             note = "" if trans == "http" else f"\n{COMMAND_ONLY}"
-            return f"MCP Server for all residents: {name} ({trans}{priv})\nTarget: {target}{holds}\nEnv keys: {envs}{hdr_line}{note}"
+            return f"MCP Server for {scope}: {name} ({trans}{priv})\nTarget: {target}{holds}\nEnv keys: {envs}{hdr_line}{note}"
         if atype == "add_connector":
             kind = str(payload.get("kind") or "")
             val = str(payload.get("value") or "")
@@ -135,6 +138,8 @@ class ApprovalQueue:
                 env_keys=clean_payload.get("env_keys"),
                 headers=clean_payload.get("headers") if isinstance(clean_payload.get("headers"), dict) else None,
                 allow_private=bool(clean_payload.get("allow_private", False)),
+                social=bool(clean_payload.get("social", False)),
+                allowed_beings=clean_payload.get("allowed_beings"),
             )
             self._look_through(clean_payload, [clean_payload["command"], *clean_payload["args"]])
         elif atype == "add_connector":
@@ -400,7 +405,7 @@ class ApprovalQueue:
         try:
             if action == "register_mcp":
                 srv = self.world.mcp.add_server(**{key: payload[key] for key in (
-                    "name", "transport", "command", "args", "url", "env_keys", "headers", "allow_private") if key in payload},
+                    "name", "transport", "command", "args", "url", "env_keys", "headers", "allow_private", "social", "allowed_beings") if key in payload},
                     resolve_dns=connect)  # right after a start the network may not be up yet, and every contact checks the address again
                 sync = self.world.mcp.sync_tools(srv["id"]) if connect else {}
                 if sync.get("ok"):

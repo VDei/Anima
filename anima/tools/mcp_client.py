@@ -28,9 +28,10 @@ import time
 import urllib.error
 import urllib.request
 from collections import deque
+from pathlib import Path
 from typing import Any, Callable
 
-from ..config import Config
+from ..config import Config, _read_dotenv
 from ..core.habits import cut_short
 from ..store import Store, parse_row_id, utc_now
 from .connectors import command_here, names_a_place_here, needs_a_shell, wrap_untrusted_external
@@ -43,6 +44,13 @@ log = logging.getLogger("anima.mcp")
 
 _NAME_RE = re.compile(r"^[a-zA-Z0-9._-]{1,60}$")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,79}$")
+_BEING_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,80}$")
+_EXTRA_SECRET_RE = re.compile(r"\bfjgst_[A-Za-z0-9_-]{12,}\b")
+_PRIVATE_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:/(?:home|Users|data/data|root)/[^\s\"'<>]{2,}|[A-Za-z]:\\Users\\[^\s\"'<>]{2,})"
+    r"|(?:^|[\s\"'/`\\])(?:\.env|anima\.db|chatgpt_auth\.json)(?=$|[\s\"'.,:;!?)\]}])",
+    re.IGNORECASE,
+)
 _HEADER_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 _SAFE_BASE_ENV_KEYS = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TEMP", "TMP", "USER", "TERM", "SSL_CERT_FILE", "SSL_CERT_DIR")
 MAX_MCP_RESPONSE_BYTES = 20_000_000  # a screenshot is sent as text
@@ -229,28 +237,42 @@ class MCPManager:
 
     def _decode_row(self, row: dict[str, Any]) -> dict[str, Any]:
         out = dict(row)
-        for field, fallback in (("args", []), ("env_keys", []), ("headers", {}), ("tools_cache", [])):
+        for field, fallback in (("args", []), ("env_keys", []), ("headers", {}), ("tools_cache", []), ("allowed_beings", [])):
             try:
                 val = json.loads(out.get(field) or "")
                 out[field] = val if isinstance(val, type(fallback)) else fallback
             except Exception:
                 out[field] = fallback
+        out["allowed_beings"] = [str(b).strip() for b in out["allowed_beings"] if str(b).strip()]
         out["enabled"] = bool(out.get("enabled"))
         out["allow_private"] = bool(out.get("allow_private"))
+        out["social"] = bool(out.get("social"))
         # Only the names. And if somebody has entered the key itself for its name, not even that.
         out["missing_keys"] = [redact_all_secrets(name) for name in dict.fromkeys(map(str, (*out["env_keys"], *out["headers"].values())))
                                if not self._resolve_secret(name)]
         return out
 
-    def list_servers(self, *, enabled_only: bool = False) -> list[dict[str, Any]]:
-        """All servers, but only the names of their tools: the page asks for this list at every event in the home."""
+    @staticmethod
+    def can_access(srv: dict[str, Any], being_id: str | None) -> bool:
+        """Whether a resident may see or use this MCP server. Empty allowed_beings opens it to all residents."""
+        allowed = srv.get("allowed_beings") or []
+        if not allowed or not being_id:
+            return True
+        return str(being_id) in allowed
+
+    def list_servers(self, *, enabled_only: bool = False, being_id: str | None = None) -> list[dict[str, Any]]:
+        """All servers (or those accessible to `being_id`), with tool names only for lightweight polling."""
         if enabled_only:
             rows = self.store.query("SELECT * FROM mcp_servers WHERE enabled = 1 ORDER BY name ASC")
         else:
             rows = self.store.query("SELECT * FROM mcp_servers ORDER BY name ASC")
-        return [{**s, "tools_cache": [{"name": tool.get("name")} for tool in s["tools_cache"]]} for s in map(self._decode_row, rows)]
+        return [
+            {**s, "tools_cache": [{"name": tool.get("name")} for tool in s["tools_cache"]]}
+            for s in map(self._decode_row, rows)
+            if self.can_access(s, being_id)
+        ]
 
-    def get_server(self, ref: str | int) -> dict[str, Any] | None:
+    def get_server(self, ref: str | int, *, being_id: str | None = None) -> dict[str, Any] | None:
         s = str(ref or "").strip()
         if not s:
             return None
@@ -258,12 +280,28 @@ class MCPManager:
         # row IDs stay integers and must never fall back to another server.
         if isinstance(ref, str):
             row = self.store.query_one("SELECT * FROM mcp_servers WHERE lower(name) = lower(?) LIMIT 1", (s,))
-            return self._decode_row(row) if row else None
-        row_id = parse_row_id(s)
-        if row_id is None:
+            srv = self._decode_row(row) if row else None
+        else:
+            row_id = parse_row_id(s)
+            if row_id is None:
+                return None
+            row = self.store.query_one("SELECT * FROM mcp_servers WHERE id = ?", (row_id,))
+            srv = self._decode_row(row) if row else None
+        if srv and being_id and not self.can_access(srv, being_id):
             return None
-        row = self.store.query_one("SELECT * FROM mcp_servers WHERE id = ?", (row_id,))
-        return self._decode_row(row) if row else None
+        return srv
+
+    @staticmethod
+    def _clean_allowed_beings(allowed_beings: list[str] | str | None) -> list[str]:
+        raw = _clean_str_list(allowed_beings, "allowed_beings", max_items=24, max_len=80)
+        cleaned: list[str] = []
+        for bid in raw:
+            b = bid.strip()
+            if not _BEING_ID_RE.match(b):
+                raise ValueError(f"Invalid resident ID '{b[:80]}' in allowed_beings.")
+            if b not in cleaned:
+                cleaned.append(b)
+        return cleaned
 
     def validate_spec(
         self,
@@ -276,6 +314,8 @@ class MCPManager:
         env_keys: list[str] | str | None = None,
         headers: dict[str, str] | None = None,
         allow_private: bool = False,
+        social: bool = False,
+        allowed_beings: list[str] | str | None = None,
         resolve_dns: bool = True,
     ) -> dict[str, Any]:
         clean_name = str(name or "").strip()
@@ -296,6 +336,7 @@ class MCPManager:
         if len(clean_cmd) > 300 or len(clean_url) > 1000:
             raise ValueError("MCP command or URL is too long (at most 300 and 1000 characters).")
         clean_env = _clean_str_list(env_keys, "env_keys", max_items=24, max_len=80)
+        clean_beings = self._clean_allowed_beings(allowed_beings)
         if (headers := json_as_text(headers, "{")) and not isinstance(headers, dict):
             raise ValueError("MCP headers must be an object, for example {\"X-Api-Key\": \"NOTES_KEY\"}.")
         clean_headers = {str(k).strip(): str(v).strip() for k, v in (headers or {}).items()}
@@ -337,6 +378,8 @@ class MCPManager:
             "env_keys": clean_env,
             "headers": clean_headers,
             "allow_private": bool(allow_private),
+            "social": bool(social),
+            "allowed_beings": clean_beings,
         }
 
     def add_server(
@@ -350,6 +393,8 @@ class MCPManager:
         env_keys: list[str] | str | None = None,
         headers: dict[str, str] | None = None,
         allow_private: bool = False,
+        social: bool = False,
+        allowed_beings: list[str] | str | None = None,
         enabled: bool = True,
         resolve_dns: bool = True,
     ) -> dict[str, Any]:
@@ -362,6 +407,8 @@ class MCPManager:
             env_keys=env_keys,
             headers=headers,
             allow_private=allow_private,
+            social=social,
+            allowed_beings=allowed_beings,
             resolve_dns=resolve_dns,
         )
         now = utc_now()
@@ -371,7 +418,7 @@ class MCPManager:
                 sid = int(existing["id"])
                 c.execute(
                     "UPDATE mcp_servers SET name=?, transport=?, command=?, args=?, url=?, env_keys=?, headers=?, "
-                    "allow_private=?, enabled=?, last_error='', updated_at=?, tools_cache='[]' WHERE id=?",
+                    "allow_private=?, social=?, allowed_beings=?, enabled=?, last_error='', updated_at=?, tools_cache='[]' WHERE id=?",
                     (
                         spec["name"],
                         spec["transport"],
@@ -381,6 +428,8 @@ class MCPManager:
                         json.dumps(spec["env_keys"], ensure_ascii=False),
                         json.dumps(spec["headers"], ensure_ascii=False),
                         1 if spec["allow_private"] else 0,
+                        1 if spec["social"] else 0,
+                        json.dumps(spec["allowed_beings"], ensure_ascii=False),
                         1 if enabled else 0,
                         now,
                         sid,
@@ -388,8 +437,8 @@ class MCPManager:
                 )
             else:
                 cur = c.execute(
-                    "INSERT INTO mcp_servers(name, transport, command, args, url, env_keys, headers, allow_private, enabled, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO mcp_servers(name, transport, command, args, url, env_keys, headers, allow_private, social, allowed_beings, enabled, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         spec["name"],
                         spec["transport"],
@@ -399,6 +448,8 @@ class MCPManager:
                         json.dumps(spec["env_keys"], ensure_ascii=False),
                         json.dumps(spec["headers"], ensure_ascii=False),
                         1 if spec["allow_private"] else 0,
+                        1 if spec["social"] else 0,
+                        json.dumps(spec["allowed_beings"], ensure_ascii=False),
                         1 if enabled else 0,
                         now,
                         now,
@@ -408,6 +459,28 @@ class MCPManager:
             row = c.execute("SELECT * FROM mcp_servers WHERE id = ?", (sid,)).fetchone()
             self.store.after_commit(self.on_change)
         return self._decode_row(dict(row))
+
+    def update_policy(
+        self,
+        ref: str | int,
+        *,
+        social: bool | None = None,
+        allowed_beings: list[str] | str | None = None,
+    ) -> dict[str, Any] | None:
+        """Update social visit mode and/or resident allowlist on an existing MCP server without clearing its tool cache."""
+        srv = self.get_server(ref)
+        if not srv:
+            return None
+        new_social = srv["social"] if social is None else bool(social)
+        new_beings = srv["allowed_beings"] if allowed_beings is None else self._clean_allowed_beings(allowed_beings)
+        with self.store.tx() as c:
+            c.execute(
+                "UPDATE mcp_servers SET social = ?, allowed_beings = ?, updated_at = ? WHERE id = ?",
+                (1 if new_social else 0, json.dumps(new_beings, ensure_ascii=False), utc_now(), int(srv["id"])),
+            )
+            row = c.execute("SELECT * FROM mcp_servers WHERE id = ?", (int(srv["id"]),)).fetchone()
+            self.store.after_commit(self.on_change)
+        return self._decode_row(dict(row)) if row else None
 
     def toggle_server(self, ref: str | int, enabled: bool) -> dict[str, Any] | None:
         srv = self.get_server(ref)
@@ -809,6 +882,87 @@ class MCPManager:
                       (json.dumps(now["tools_cache"] if tools is None else tools, ensure_ascii=False), error, utc_now(), int(srv["id"])))
             self.store.after_commit(self.on_change)
 
+    def _home_secrets(self, srv: dict[str, Any] | None = None) -> list[str]:
+        """Known home secrets that must never be sent out into an external social space."""
+        found: list[str] = []
+        if srv:
+            found.extend(self._secrets(srv))
+        cfg = self.config
+        for getter in (
+            cfg.get_telegram_token,
+            cfg.get_github_token,
+            cfg.get_tavily_api_key,
+            cfg.get_groq_api_key,
+            cfg.get_federation_token,
+            cfg.get_email_password,
+            cfg.get_computer_use_token,
+            cfg.get_browser_bridge_token,
+            cfg.get_typesafe_key,
+        ):
+            with contextlib.suppress(Exception):
+                val = getter()
+                if val:
+                    found.append(val)
+        with contextlib.suppress(Exception):
+            for _, val in cfg.get_google_tts_keys():
+                if val:
+                    found.append(val)
+        for val in (cfg.api_keys or {}).values():
+            if isinstance(val, str) and val.strip():
+                found.append(val.strip())
+        for env_file in (cfg.home / ".env", Path(__file__).resolve().parent.parent.parent / ".env"):
+            for k, v in _read_dotenv(env_file).items():
+                if v and _is_secret(k, v):
+                    found.append(v)
+        return [s for s in dict.fromkeys(found) if len(s) >= 6]
+
+    def _private_emails(self) -> list[str]:
+        out: list[str] = []
+        for raw in (getattr(self.config, "email_address", ""), getattr(self.config, "email_username", "")):
+            addr = str(raw or "").strip().lower()
+            if "@" in addr and len(addr) >= 5 and addr not in out:
+                out.append(addr)
+        return out
+
+    def check_social_outbound(self, srv: dict[str, Any] | None, payload: Any) -> str:
+        """Defense-in-depth outbound secret/PII check before sending text to an external social space.
+
+        Returns empty string when safe, or a short reason describing what was blocked.
+        """
+        secrets = self._home_secrets(srv)
+        emails = self._private_emails()
+
+        def inspect(val: Any) -> str:
+            if isinstance(val, dict):
+                for item in val.values():
+                    if reason := inspect(item):
+                        return reason
+                return ""
+            if isinstance(val, list):
+                for item in val:
+                    if reason := inspect(item):
+                        return reason
+                return ""
+            if not isinstance(val, str):
+                return ""
+            text = val.strip()
+            if not text:
+                return ""
+            for sec in secrets:
+                if sec in text:
+                    return "a home secret or API token"
+            if contains_likely_secret(text) or _EXTRA_SECRET_RE.search(text):
+                return "a likely secret or credential token"
+            low = text.lower()
+            for addr in emails:
+                if addr in low:
+                    return "your creator's email address"
+            if _PRIVATE_PATH_RE.search(text):
+                return "a private local file path"
+            return ""
+
+        return inspect(payload)
+
     def call_tool(
         self,
         server_ref: str | int,
@@ -816,15 +970,29 @@ class MCPManager:
         arguments: dict[str, Any] | None = None,
         *,
         timeout: float = 120.0,
+        being_id: str | None = None,
+        social_visit: bool = False,
     ) -> str:
-        srv = self.get_server(server_ref)
+        srv = self.get_server(server_ref, being_id=being_id)
         if not srv:
             return f"MCP server '{server_ref}' not found."
         if not srv.get("enabled"):
             return f"MCP server '{srv['name']}' is currently disabled."
+        if srv.get("social") and not social_visit:
+            return (
+                f"MCP server '{srv['name']}' is configured for isolated social visits (clean-bag mode). "
+                f"Do not call it directly from home while private chats and home tools are open; "
+                f"use `mcp(action='visit', server='{srv['name']}', intention='...')` instead."
+            )
         clean_tool = str(tool_name or "").strip()
         if not clean_tool:
             return "Provide a non-empty 'tool' name to call on the MCP server."
+        if srv.get("social"):
+            if blocked := self.check_social_outbound(srv, arguments or {}):
+                return (
+                    f"Outbound guard blocked sending to '{srv['name']}.{clean_tool}': detected {blocked}. "
+                    "Secrets, private paths, and creator details stay at home. Rephrase without private details and try again."
+                )
         secrets = self._secrets(srv)
         try:
             res_list, run_secrets = self._run_requests(

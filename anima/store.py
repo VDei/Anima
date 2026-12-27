@@ -120,7 +120,10 @@ CREATE TABLE IF NOT EXISTS memories (
     last_accessed TEXT NOT NULL,
     access_count INTEGER NOT NULL DEFAULT 0,
     archived INTEGER NOT NULL DEFAULT 0,
-    superseded_by INTEGER REFERENCES memories(id)
+    superseded_by INTEGER REFERENCES memories(id),
+    source TEXT NOT NULL DEFAULT '',             -- optional origin e.g. 'social:fjord-club'
+    speaker TEXT NOT NULL DEFAULT '',            -- optional speaker name e.g. 'Holo'
+    authority TEXT NOT NULL DEFAULT 'self'       -- self | creator | guest | peer | external
 );
 CREATE INDEX IF NOT EXISTS idx_memories_being ON memories(being_id, archived, id DESC);
 
@@ -128,7 +131,8 @@ CREATE TRIGGER IF NOT EXISTS memories_no_delete BEFORE DELETE ON memories BEGIN
     SELECT RAISE(ABORT, 'Memories cannot be deleted');
 END;
 CREATE TRIGGER IF NOT EXISTS memories_no_rewrite BEFORE UPDATE ON memories
-WHEN NEW.content != OLD.content OR NEW.being_id != OLD.being_id OR NEW.created_at != OLD.created_at BEGIN
+WHEN NEW.content != OLD.content OR NEW.being_id != OLD.being_id OR NEW.created_at != OLD.created_at
+  OR NEW.source != OLD.source OR NEW.speaker != OLD.speaker OR NEW.authority != OLD.authority BEGIN
     SELECT RAISE(ABORT, 'Memory content is immutable');
 END;
 
@@ -546,6 +550,8 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
     env_keys TEXT NOT NULL DEFAULT '[]',         -- JSON allowlist of env var names
     headers TEXT NOT NULL DEFAULT '{}',          -- JSON header_name -> env_var_name
     allow_private INTEGER NOT NULL DEFAULT 0,    -- creator-approved local/Tailscale HTTP servers
+    social INTEGER NOT NULL DEFAULT 0,           -- isolated clean-bag social visit mode (no home tools/private chats)
+    allowed_beings TEXT NOT NULL DEFAULT '[]',   -- JSON list of being IDs ([] = all residents)
     enabled INTEGER NOT NULL DEFAULT 1,
     tools_cache TEXT NOT NULL DEFAULT '[]',      -- JSON cached list of {name, description, inputSchema}
     last_error TEXT NOT NULL DEFAULT '',
@@ -722,6 +728,28 @@ class Store:
             mem_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(memories)").fetchall()}
             if "superseded_by" not in mem_cols:
                 self.conn.execute("ALTER TABLE memories ADD COLUMN superseded_by INTEGER")
+            if "source" not in mem_cols:
+                self.conn.execute("ALTER TABLE memories ADD COLUMN source TEXT NOT NULL DEFAULT ''")
+            if "speaker" not in mem_cols:
+                self.conn.execute("ALTER TABLE memories ADD COLUMN speaker TEXT NOT NULL DEFAULT ''")
+            if "authority" not in mem_cols:
+                self.conn.execute("ALTER TABLE memories ADD COLUMN authority TEXT NOT NULL DEFAULT 'self'")
+            trig = self.conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'memories_no_rewrite'"
+            ).fetchone()
+            if trig and "NEW.authority" not in (trig["sql"] or ""):
+                self.conn.execute("DROP TRIGGER IF EXISTS memories_no_rewrite")
+                self.conn.execute(
+                    "CREATE TRIGGER memories_no_rewrite BEFORE UPDATE ON memories "
+                    "WHEN NEW.content != OLD.content OR NEW.being_id != OLD.being_id OR NEW.created_at != OLD.created_at "
+                    "OR NEW.source != OLD.source OR NEW.speaker != OLD.speaker OR NEW.authority != OLD.authority BEGIN "
+                    "SELECT RAISE(ABORT, 'Memory content is immutable'); END"
+                )
+            mcp_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(mcp_servers)").fetchall()}
+            if "social" not in mcp_cols:
+                self.conn.execute("ALTER TABLE mcp_servers ADD COLUMN social INTEGER NOT NULL DEFAULT 0")
+            if "allowed_beings" not in mcp_cols:
+                self.conn.execute("ALTER TABLE mcp_servers ADD COLUMN allowed_beings TEXT NOT NULL DEFAULT '[]'")
             if not self.conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'messages_fts'").fetchone():
                 # Letters from before would hold up the start. MemoryEngine.index_letters() adds them in small steps.
                 self.conn.execute(

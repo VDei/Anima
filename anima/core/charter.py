@@ -648,18 +648,26 @@ def build_wake_message(
             )
 
     if associative_memories:
+        from ..memory.recall import format_memory_attribution
+
         parts.append("\n## Memories That Surfaced Naturally")
         for mem in associative_memories:
             more = "`read_note` shows all of it" if mem["source"] == "note" else "use `recall` for full text"
-            parts.append(f"- [{mem['source']}] ({day_of(mem, zone)}) {_fit_text(mem['text'], 500, more)}")
+            attr = format_memory_attribution(mem.get("origin", ""), mem.get("speaker", ""), mem.get("authority", "self")) if mem["source"] == "memory" else ""
+            label = f"{mem['source']} | {attr}" if attr else mem["source"]
+            parts.append(f"- [{label}] ({day_of(mem, zone)}) {_fit_text(mem['text'], 500, more)}")
 
     if recent_memories:
+        from ..memory.recall import format_memory_attribution
+
         seen = {m.get("id") for m in associative_memories if m.get("source") == "memory"}
         fresh = [r for r in recent_memories if r["id"] not in seen][:4]
         if fresh:
             parts.append("\n## Recent Memories")
             for r in fresh:
-                parts.append(f"- ({r['kind']}, {_wake_time(r['created_at'], zone)[:10]}) {_fit_text(r['content'], 500)}")
+                attr = format_memory_attribution(r.get("source", ""), r.get("speaker", ""), r.get("authority", "self"))
+                attr_bit = f", {attr}" if attr else ""
+                parts.append(f"- ({r['kind']}, {_wake_time(r['created_at'], zone)[:10]}{attr_bit}) {_fit_text(r['content'], 500)}")
 
     if animals_glimpse:
         parts.append("\n## Animals in the Home")

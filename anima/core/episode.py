@@ -992,6 +992,7 @@ def run_episode(
         approvals=approvals,
         subagents=subagents,
         federation=federation,
+        router=router,
         creator_sent_voice=creator_sent_voice,
         on_event=on_event,
         told_peers={tuple(one) for one in resume.get("told_peers", [])},

@@ -1486,7 +1486,7 @@ class World:
             "life_signals": self.monitors.recent_signals(bid, limit=20) if bid else [],
             "skills": skills_list,
             "peers": self.federation.list_peers(),
-            "mcp_servers": self.mcp.list_servers(),
+            "mcp_servers": self.mcp.list_servers(being_id=bid or None),
             "habits": habits_snap,
             "connectors": connectors,
             "proactive_config": {

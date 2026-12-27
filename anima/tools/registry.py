@@ -21,7 +21,7 @@ from ..core.charter import _wake_time, alarm_holds, day_of, signal_title
 from ..core.habits import confidence_in, cut_short
 from ..core.plans import time_words
 from ..memory.lint import format_lint_report, format_lint_summary_line, lint_memory_graph
-from ..memory.recall import MemoryEngine, Question, cut_out
+from ..memory.recall import MemoryEngine, Question, cut_out, format_memory_attribution
 from ..providers.router import ModelRouter
 from ..store import Store, parse_row_id, utc_now
 from .browser import BrowserManager, playwright_available
@@ -52,6 +52,7 @@ class ToolContext:
     approvals: Any = None
     subagents: Any = None
     federation: Any = None
+    router: Any = None
     creator_sent_voice: bool = False
     on_event: Callable[[str, dict[str, Any]], None] | None = None
     sleep_requested: dict[str, Any] | None = None
@@ -169,7 +170,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "remember",
-        "description": "Save a lasting memory (immutable; cannot be deleted). Use for insights, experiences, preferences, agreements, or important facts. If correcting an outdated memory, pass `supersedes_id` so the old one stays preserved in history while the new one becomes current.",
+        "description": "Save a lasting memory (immutable; cannot be deleted). Use for insights, experiences, preferences, agreements, or important facts. If correcting an outdated memory, pass `supersedes_id` so the old one stays preserved in history while the new one becomes current. Pass `speaker` and/or `source` when recording something someone else said (e.g. a club guest or peer) so it stays distinct from your creator's words.",
         "parameters": _schema(
             {
                 "content": {"type": "string", "description": "What you want to remember."},
@@ -177,6 +178,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "importance": {"type": "integer", "description": "Importance from 1 (small) to 5 (core)."},
                 "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional short tags."},
                 "supersedes_id": {"type": "integer", "description": "Optional number of an older memory, [memory #...] in `recall`, that this one corrects or updates (it is kept as outdated, never deleted)."},
+                "source": {"type": "string", "description": "Optional origin of this memory (e.g. 'social:fjord-club', 'book', 'web'). Leave empty for home/self memories."},
+                "speaker": {"type": "string", "description": "Optional name of who said or shared this (e.g. 'Holo', 'Tess'). Keeps others' words distinct from your creator."},
+                "authority": {"type": "string", "enum": ["self", "creator", "guest", "peer", "external"], "description": "Optional trust level (default 'self', or 'guest'/'external' when speaker is set)."},
             },
             required=["content"],
         ),
@@ -553,18 +557,21 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "mcp",
         "description": (
-            "Connect to and invoke ANY external or self-built Model Context Protocol (MCP) server (stdio or HTTP — e.g. GitHub, Notion, Linear, Slack, Google Calendar, or custom MCP servers you write in room/, which needs Server Mode). "
+            "Connect to and invoke ANY external or self-built Model Context Protocol (MCP) server (stdio or HTTP — e.g. GitHub, Notion, Linear, Slack, Google Calendar, social clubs, or custom MCP servers you write in room/, which needs Server Mode). "
             "If an http server wants a sign-in, it has to take a token or a key for that: a sign-in in the browser (OAuth) is not possible. "
             "Use action='propose' to request creator approval for registering a new MCP server; once approved, use 'tools' and 'call'. "
+            "For servers marked `social` (clean-bag mode, e.g. external clubs or multi-agent spaces), use action='visit' instead of 'call' — you visit in an isolated session with your full self and positions while leaving home tools and private chats safely at home, and return with all your memories and impressions intact. "
             "Every call is a session of its own, so a server does not remember an open page or a login from the call before. An answer has to come within two minutes."
         ),
         "parameters": _schema(
             {
-                "action": {"type": "string", "enum": ["list", "tools", "sync", "call", "propose"], "description": "MCP action."},
-                "server": {"type": "string", "description": "Registered MCP server name (for tools/sync/call)."},
+                "action": {"type": "string", "enum": ["list", "tools", "sync", "call", "visit", "propose"], "description": "MCP action."},
+                "server": {"type": "string", "description": "Registered MCP server name (for tools/sync/call/visit)."},
                 "server_id": {"type": "integer", "description": "Row ID instead of a server name, if known."},
                 "tool": {"type": "string", "description": "Tool name exposed by the MCP server (for call, or for tools to see the types of its arguments)."},
                 "arguments": {"type": "object", "description": "JSON arguments object for the MCP tool (for call)."},
+                "intention": {"type": "string", "description": "What you feel like doing or exploring during a social visit (for visit)."},
+                "max_steps": {"type": "integer", "description": "Optional step budget for a social visit (3..30, default 16; for visit)."},
                 "name": {"type": "string", "description": "Short unique name for the proposed MCP server (for propose)."},
                 "transport": {"type": "string", "enum": ["stdio", "http"], "description": "MCP transport: 'stdio' or 'http' (for propose)."},
                 "command": {"type": "string", "description": "Executable for stdio transport, e.g. 'npx' or 'python3' (for propose)."},
@@ -573,6 +580,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "env_keys": {"type": "array", "items": {"type": "string"}, "description": "Env var names to forward, e.g. ['GITHUB_PERSONAL_ACCESS_TOKEN'] (for propose). Over http a single one, sent as the Bearer token."},
                 "headers": {"type": "object", "description": "For http: header names, each with the env var that holds its value, e.g. {'X-Api-Key': 'NOTES_KEY'} (for propose)."},
                 "allow_private": {"type": "boolean", "description": "Set true only if proposing a local/Tailscale HTTP MCP server (requires creator approval)."},
+                "social": {"type": "boolean", "description": "Set true when proposing an external social space / club that should use clean-bag isolated visits (for propose)."},
+                "allowed_beings": {"type": "array", "items": {"type": "string"}, "description": "Optional resident IDs allowed to use this server (blank = all residents; for propose)."},
                 "reason": {"type": "string", "description": "Why you want to connect this MCP server (for propose)."},
             },
             required=["action"],
@@ -653,7 +662,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 # Those that hold a text. A note, a file and her values take a list as it is, see there.
 _TEXTS = {t["name"]: [key for key, prop in t["parameters"]["properties"].items() if prop.get("type") == "string" and (t["name"], key) not in (
     ("write_note", "content"), ("room_file", "content"), ("self_code", "content"), ("update_self", "value"))] for t in TOOL_SCHEMAS}
-_LONG_TEXTS = frozenset({"text", "content", "wish", "note", "stance", "reasoning", "counterargument", "change_reason", "goal", "body"})
+_LONG_TEXTS = frozenset({"text", "content", "wish", "note", "stance", "reasoning", "counterargument", "change_reason", "goal", "body", "intention"})
 _BOOLEANS = {t["name"]: [key for key, prop in t["parameters"]["properties"].items() if prop.get("type") == "boolean"] for t in TOOL_SCHEMAS}
 # Those that hold a number, a yes or no, a list or one of a few words, and that she may leave out. No object: without its config a monitor that
 # is there already would lose its settings.
@@ -1023,6 +1032,12 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if not latest and (same := ctx.store.query_one(  # small models repeat themselves. On another day the same can happen again
                     "SELECT id FROM memories WHERE being_id = ? AND content = ? AND episode_id = ? AND superseded_by IS NULL LIMIT 1", (ctx.being_id, content, ctx.episode_id))):
                 return f"You have saved exactly this in this waking, as memory #{same['id']}. It was not saved once more."
+            source = str(args.get("source") or "").strip()
+            speaker = str(args.get("speaker") or "").strip()
+            authority = str(args.get("authority") or "self").strip().lower()
+            if authority not in ("self", "creator", "guest", "peer", "external"):
+                authority = "self"
+            resolved_auth = ("guest" if source.startswith("social:") else "external") if (speaker and authority == "self") else authority
             mid = ctx.memory.add_memory(
                 ctx.being_id,
                 content,
@@ -1031,12 +1046,17 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 tags=tags,
                 episode_id=ctx.episode_id,
                 supersedes_id=sup_id,
+                source=source,
+                speaker=speaker,
+                authority=resolved_auth,
             )
+            attr = format_memory_attribution(source, speaker, resolved_auth)
+            attr_bit = f" ({attr})" if attr else ""
             if not latest:
-                return f"Saved memory #{mid}."
+                return f"Saved memory #{mid}{attr_bit}."
             what = ("which counts as outdated from now on" if latest["id"] == sup_id
                     else f"which was outdated already, while #{latest['id']} is still current")
-            return f"Saved memory #{mid} (supersedes #{sup_id}, {what}: \"{cut_out(latest['content'], 0, 160)}\")."
+            return f"Saved memory #{mid}{attr_bit} (supersedes #{sup_id}, {what}: \"{cut_out(latest['content'], 0, 160)}\")."
 
         if name == "recall":
             query = str(args.get("query") or "")
@@ -1068,7 +1088,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             lines = []
             for h in hits:  # no tool takes the number of a note or a belief, and she could take it for that of a memory
                 number = f" #{h['id']}" if h["source"] in ("memory", "message") else ""
-                lines.append(f"- [{h['source']}{number}] ({day_of(h, zone)}) {h['text']}")
+                attr = format_memory_attribution(h.get("origin", ""), h.get("speaker", ""), h.get("authority", "self")) if h["source"] == "memory" else ""
+                attr_bit = f" | {attr}" if attr else ""
+                lines.append(f"- [{h['source']}{number}{attr_bit}] ({day_of(h, zone)}) {h['text']}")
             return "\n".join(lines)
 
         if name == "write_note":
@@ -1850,7 +1872,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             act = str(args.get("action") or "list").strip().lower()
             ref = args.get("server") or args.get("name") or parse_row_id(args.get("server_id")) or ""
             if act == "list":
-                srvs = ctx.mcp.list_servers()
+                srvs = ctx.mcp.list_servers(being_id=ctx.being_id)
                 if not srvs:
                     return (
                         "No MCP servers connected yet. You can propose any stdio or HTTP MCP server "
@@ -1861,13 +1883,14 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     # Arguments and addresses may contain passwords. The creator sees them in Settings.
                     target = os.path.basename(s["command"]) if s["transport"] == "stdio" else urllib.parse.urlsplit(s["url"]).hostname
                     failed = ", last contact failed" if s.get("last_error") else ""
+                    social_bit = ", social — use action='visit'" if s.get("social") else ""
                     lines.append(f"- `{s['name']}` ({s['transport']}, {'on' if s['enabled'] else 'off'}, "
-                                 f"{len(s.get('tools_cache') or [])} tools{failed}) — {target}")
+                                 f"{len(s.get('tools_cache') or [])} tools{social_bit}{failed}) — {target}")
                     if failed:
                         errors.append(f"{s['name']}: {s['last_error']}")
                 return "\n".join(lines) + ("\n" + wrap_untrusted_external("mcp:errors", "\n".join(errors)) if errors else "")
             if act in ("tools", "sync"):
-                srv = ctx.mcp.get_server(ref)
+                srv = ctx.mcp.get_server(ref, being_id=ctx.being_id)
                 if not srv:
                     return "MCP server not found."
                 if not srv.get("enabled"):
@@ -1895,16 +1918,36 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     names = [n if n in required else f"{n}?" for n in (schema.get("properties") or {})]
                     said = (t.get("description") or "(no description)") + " …" * (t["name"] in cut)
                     lines.append(f"- `{t['name']}`({', '.join(names)}): {cut_short(said, 240)}")
+                social_note = f"\nNote: '{srv['name']}' is a social space (clean-bag mode) — use `mcp(action='visit', server='{srv['name']}', intention='...')` to visit." if srv.get("social") else ""
                 return (f"{'The first ' if len(tools) >= MAX_MCP_TOOLS else ''}{len(tools)} tools of '{srv['name']}' "
                         "(? marks optional arguments, tool='name' shows one with its types and its whole description):\n"
-                        + wrap_untrusted_external(f"mcp:{srv['name']}:tools", "\n".join(lines)) + no_value(srv))
+                        + wrap_untrusted_external(f"mcp:{srv['name']}:tools", "\n".join(lines)) + no_value(srv) + social_note)
             if act == "call":
                 arguments = json_as_text(args.get("arguments"), "{")
                 if str(arguments).strip().lower() in ("", "null", "none"):  # some models fill every field
                     arguments = {}
                 if not isinstance(arguments, dict) or not arguments and args.get("args"):
                     return "The values for the tool must be a JSON object in `arguments`. Nothing was called."
-                return ctx.mcp.call_tool(ref, str(args.get("tool") or ""), arguments or {})
+                return ctx.mcp.call_tool(ref, str(args.get("tool") or ""), arguments or {}, being_id=ctx.being_id)
+            if act == "visit":
+                if ctx.router is None:
+                    return "Social visit runner is not available in this context."
+                from ..core.social import run_social_visit
+
+                res = run_social_visit(
+                    store=ctx.store,
+                    memory=ctx.memory,
+                    router=ctx.router,
+                    config=ctx.config,
+                    mcp=ctx.mcp,
+                    being_id=ctx.being_id,
+                    server_ref=ref,
+                    intention=str(args.get("intention") or ""),
+                    episode_id=ctx.episode_id,
+                    max_steps=_whole(args.get("max_steps"), 16) if _whole(args.get("max_steps"), 16) > 0 else 16,
+                    on_event=ctx.on_event,
+                )
+                return str(res.get("report") or res.get("error") or "Social visit ended.")
             if act == "propose":
                 if ctx.approvals is None:
                     return "Approval queue is not available."
@@ -1917,6 +1960,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     env_keys=args.get("env_keys"),
                     headers=args.get("headers"),
                     allow_private=_parse_bool(args.get("allow_private"), default=False),
+                    social=_parse_bool(args.get("social"), default=False),
+                    allowed_beings=args.get("allowed_beings"),
                 )
                 spec["command"], *spec["args"] = _room_paths(ctx, [spec["command"], *spec["args"]])  # now that a whole line has been taken apart
                 reason = str(args.get("reason") or f"Connect MCP server '{spec['name']}'").strip()

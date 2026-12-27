@@ -426,6 +426,25 @@ def _pictures(letter: dict[str, Any], being_id: str) -> str:
     return f" [{number} picture(s) came with it: `view_message_image(message_id={letter['id']})`]" if number else ""
 
 
+_MEMORY_AUTHORITIES = frozenset({"self", "creator", "guest", "peer", "external"})
+
+
+def format_memory_attribution(origin: str = "", speaker: str = "", authority: str = "self") -> str:
+    """Compact human-readable attribution tag for non-default memory origin/speaker. Empty for plain self memories."""
+    clean_origin = str(origin or "").strip()
+    clean_speaker = str(speaker or "").strip()
+    clean_auth = str(authority or "self").strip().lower()
+    if not clean_origin and not clean_speaker and clean_auth in ("", "self"):
+        return ""
+    if clean_speaker:
+        role = clean_auth if clean_auth and clean_auth != "self" else "speaker"
+        base = f"{role} {clean_speaker}"
+        return f"{base} via {clean_origin}" if clean_origin else base
+    if clean_origin:
+        return f"from {clean_origin}" if clean_auth in ("", "self") else f"{clean_auth} via {clean_origin}"
+    return f"from {clean_auth}"
+
+
 class MemoryEngine:
     def __init__(self, store: Store, embeddings: EmbeddingClient | None = None) -> None:
         self.store = store
@@ -444,12 +463,22 @@ class MemoryEngine:
         episode_id: int | None = None,
         supersedes_id: int | None = None,
         created_at: str = "",
+        source: str = "",
+        speaker: str = "",
+        authority: str = "self",
     ) -> int:
         text = content.strip()
         if not text:
             raise ValueError("Memory content cannot be empty")
         imp = max(1, min(5, int(importance)))
         clean_tags = [str(t).strip() for t in (tags or []) if str(t).strip()][:10]
+        clean_source = " ".join(str(source or "").split())[:80]
+        clean_speaker = " ".join(str(speaker or "").split())[:80]
+        clean_auth = str(authority or "self").strip().lower()
+        if clean_auth not in _MEMORY_AUTHORITIES:
+            clean_auth = "self"
+        if clean_speaker and clean_auth == "self":
+            clean_auth = "guest" if clean_source.startswith("social:") else "external"
         now = created_at or utc_now()
         sup_target = int(supersedes_id) if supersedes_id else None
         with self.store.tx() as c:
@@ -467,9 +496,10 @@ class MemoryEngine:
                     c.execute("UPDATE memories SET superseded_by = ? WHERE id = ?", (newer["id"], sup_target))
                     return int(newer["id"])
             cur = c.execute(
-                "INSERT INTO memories(being_id, kind, content, importance, tags, episode_id, created_at, last_accessed) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (being_id, kind, text, imp, json.dumps(clean_tags, ensure_ascii=False), episode_id, now, now),
+                "INSERT INTO memories(being_id, kind, content, importance, tags, episode_id, created_at, last_accessed, source, speaker, authority) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (being_id, kind, text, imp, json.dumps(clean_tags, ensure_ascii=False), episode_id, now, now,
+                 clean_source, clean_speaker, clean_auth),
             )
             mid = int(cur.lastrowid)
             if sup_target is not None and sup_target != mid:
@@ -484,7 +514,7 @@ class MemoryEngine:
     def recent_memories(self, being_id: str, limit: int = 8, *, include_superseded: bool = False) -> list[dict[str, Any]]:
         where_sup = "" if include_superseded else "AND superseded_by IS NULL "
         rows = self.store.query(
-            f"SELECT id, kind, content, importance, tags, episode_id, created_at, last_accessed, access_count, superseded_by "
+            f"SELECT id, kind, content, importance, tags, episode_id, created_at, last_accessed, access_count, superseded_by, source, speaker, authority "
             f"FROM memories WHERE being_id = ? AND archived = 0 {where_sup}ORDER BY id DESC LIMIT ?",
             (being_id, limit),
         )
@@ -526,7 +556,7 @@ class MemoryEngine:
         while cur_id not in visited:
             visited.add(cur_id)
             row = self.store.query_one(
-                "SELECT id, kind, content, importance, tags, created_at, last_accessed, access_count, superseded_by "
+                "SELECT id, kind, content, importance, tags, created_at, last_accessed, access_count, superseded_by, source, speaker, authority "
                 "FROM memories WHERE id = ? AND being_id = ?",
                 (cur_id, being_id),
             )
@@ -643,7 +673,8 @@ class MemoryEngine:
         if not q:
             return [
                 {"source": "memory", "id": r["id"], "kind": r["kind"], "text": r["content"],
-                 "importance": r["importance"], "created_at": r["created_at"], "score": 1.0}
+                 "importance": r["importance"], "created_at": r["created_at"], "score": 1.0,
+                 "origin": r.get("source") or "", "speaker": r.get("speaker") or "", "authority": r.get("authority") or "self"}
                 for r in self.recent_memories(being_id, limit=limit)
             ]
 
@@ -677,18 +708,27 @@ class MemoryEngine:
         q_dense = self.embeddings.embed(q) if (self.embeddings and self.embeddings.enabled) else None
         near = self.embeddings.nearest(being_id, q_dense) if q_dense else []
 
-        # Pull candidate pool: recent 250 active memories + any FTS hits + those of a similar meaning
+        # Pull candidate pool: recent 250 active memories + attributed memories + any FTS hits + those of a similar meaning
         pool = self.store.query(
-            "SELECT id, kind, content, importance, tags, created_at, last_accessed, access_count, superseded_by "
+            "SELECT id, kind, content, importance, tags, created_at, last_accessed, access_count, superseded_by, source, speaker, authority "
             "FROM memories WHERE being_id = ? AND archived = 0 ORDER BY id DESC LIMIT 250",
             (being_id,),
         )
         seen_ids = {int(r["id"]) for r in pool}
+        for arow in self.store.query(
+            "SELECT id, kind, content, importance, tags, created_at, last_accessed, access_count, superseded_by, source, speaker, authority "
+            "FROM memories WHERE being_id = ? AND archived = 0 AND (speaker != '' OR source != '') ORDER BY id DESC LIMIT 250",
+            (being_id,),
+        ):
+            aid = int(arow["id"])
+            if aid not in seen_ids:
+                pool.append(arow)
+                seen_ids.add(aid)
         missing = [mid for mid in dict.fromkeys([*fts_hits, *near]) if mid not in seen_ids]
         if missing:
             placeholders = ",".join("?" for _ in missing)
             pool.extend(self.store.query(
-                f"SELECT id, kind, content, importance, tags, created_at, last_accessed, access_count, superseded_by "
+                f"SELECT id, kind, content, importance, tags, created_at, last_accessed, access_count, superseded_by, source, speaker, authority "
                 f"FROM memories WHERE being_id = ? AND id IN ({placeholders})",
                 (being_id, *missing),
             ))
@@ -704,11 +744,14 @@ class MemoryEngine:
 
         for row in pool:
             mid = int(row["id"])
-            words = row["content"] if row["kind"] == "dream" else f"{row['content']} {row['tags']}"
+            attr_text = " ".join(x for x in (row.get("speaker") or "", row.get("source") or "") if x)
+            base_words = row["content"] if row["kind"] == "dream" else f"{row['content']} {row['tags']}"
+            words = f"{base_words} {attr_text}".strip() if attr_text else base_words
             sim = _cosine(q_vec, _tokenize_hybrid(words))
             fts_score = fts_hits.get(mid, 0.0)
             sem_score = max(0.0, (likeness[mid] - usual) / (1.01 - usual)) if mid in likeness else 0.0
-            has_match = sim > 0.05 or fts_score > 0.0 or sem_score > 0.25
+            attr_hit = question.answer(attr_text)[0] if attr_text else 0.0
+            has_match = sim > 0.05 or fts_score > 0.0 or sem_score > 0.25 or attr_hit > 0.0
             imp_boost = 0.04 * int(row["importance"]) if has_match else 0.0
             acc_count = int(row.get("access_count") or 0)
             acc_boost = min(0.06, 0.015 * math.log1p(acc_count)) if has_match else 0.0
@@ -720,10 +763,15 @@ class MemoryEngine:
                 row.get("created_at"), row.get("last_accessed"), acc_count, int(row["importance"]), now_utc=now_utc
             )
             score = base_score * decay
-            if fts_score:  # the words of the question count in a text of any length and age
+            if fts_score or attr_hit:  # the words of the question count in a text of any length and age
                 score = max(score, WORDS_WEIGHT * question.answer(words)[0] + imp_boost * decay)
             if score > 0.06:
                 sup_by = row.get("superseded_by")
+                attr_fields = {
+                    "origin": row.get("source") or "",
+                    "speaker": row.get("speaker") or "",
+                    "authority": row.get("authority") or "self",
+                }
                 if sup_by:
                     superseded_hits.append((mid, int(sup_by), score))
                     entry = {
@@ -735,6 +783,7 @@ class MemoryEngine:
                         "created_at": row["created_at"],
                         "superseded_by": int(sup_by),
                         "score": round(score * 0.35, 4),
+                        **attr_fields,
                     }
                 else:
                     entry = {
@@ -745,6 +794,7 @@ class MemoryEngine:
                         "importance": row["importance"],
                         "created_at": row["created_at"],
                         "score": round(score, 4),
+                        **attr_fields,
                     }
                 results.append(entry)
                 mem_result_by_id[mid] = entry
@@ -773,6 +823,9 @@ class MemoryEngine:
                     "importance": latest["importance"],
                     "created_at": latest["created_at"],
                     "score": boosted,
+                    "origin": latest.get("source") or "",
+                    "speaker": latest.get("speaker") or "",
+                    "authority": latest.get("authority") or "self",
                 }
                 results.append(corr_entry)
                 mem_result_by_id[lid] = corr_entry

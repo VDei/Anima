@@ -54,6 +54,12 @@
       mcp_url: "Endpoint URL",
       mcp_private: "Allow localhost / Tailscale private network URL",
       mcp_env: "Allowed Env Var Keys (comma-separated, never leaks other secrets)",
+      mcp_allowed_beings: "Allowed Residents (IDs, comma-separated; blank = all)",
+      mcp_social: "Social visit mode (clean bag — no home tools or private chats)",
+      mcp_social_badge: "social · clean bag",
+      mcp_social_on: "Social: ON",
+      mcp_social_off: "Social: OFF",
+      mcp_only_beings: "only: #",
       fed_instance: "This Instance Name",
       fed_shared_token: "Shared Federation Token",
       fed_host: "Dedicated Listen Host (Tailscale IP)",
@@ -424,6 +430,12 @@
       mcp_url: "Адреса сервера (URL)",
       mcp_private: "Дозволити localhost і приватні адреси Tailscale",
       mcp_env: "Дозволені змінні середовища (через кому, інші секрети не передаються)",
+      mcp_allowed_beings: "Дозволені мешканці (ID через кому; порожньо = усі)",
+      mcp_social: "Соціальний режим («чиста сумочка» — без домашніх інструментів і приватних листів)",
+      mcp_social_badge: "соціальний · чиста сумочка",
+      mcp_social_on: "Соціальний: УВІМК",
+      mcp_social_off: "Соціальний: ВИМК",
+      mcp_only_beings: "тільки: #",
       fed_instance: "Назва цієї домівки",
       fed_shared_token: "Спільний токен федерації",
       fed_host: "Адреса, на якій слухати (Tailscale IP)",
@@ -2009,9 +2021,12 @@
       const shown = (part) => (/^[\w@%+=:,./~-]+$/.test(part) ? part : JSON.stringify(part));
       const tgt = p.transport === "http" ? String(p.url || "") : [p.command || "", ...(p.args || [])].map((x) => shown(String(x))).join(" ");
       const envs = (p.env_keys || []).join(", ") || "(none)";
-      const priv = (p.allow_private ? " | allow_private=true" : "") + (p.replaces ? " | replaces the existing server of this name" : "");
+      const priv = (p.allow_private ? " | allow_private=true" : "")
+        + (p.social ? " | social visit (clean bag)" : "")
+        + (p.replaces ? " | replaces the existing server of this name" : "");
+      const allowed = Array.isArray(p.allowed_beings) && p.allowed_beings.length ? `only ${p.allowed_beings.join(", ")}` : "all residents";
       const headers = Object.entries(p.headers || {}).map(([name, key]) => `${name}<-$${key}`).join(", ");
-      return `MCP for all residents: ${p.name || "?"} (${p.transport || "stdio"}${priv})\nTarget: ${tgt}${holds}\nEnv keys: ${envs}${headers ? `\nHeaders: ${headers}` : ""}${p.transport === "http" ? "" : `\n${t("approve_command")}`}`;
+      return `MCP for ${allowed}: ${p.name || "?"} (${p.transport || "stdio"}${priv})\nTarget: ${tgt}${holds}\nEnv keys: ${envs}${headers ? `\nHeaders: ${headers}` : ""}${p.transport === "http" ? "" : `\n${t("approve_command")}`}`;
     }
     if (item.action_type === "add_connector") {
       const note = p.kind === "calendar_cli_cmd" ? `\n${t("approve_command")}` : "";
@@ -2372,8 +2387,13 @@
         skCard.appendChild(el("div", { class: "act-item" }, el("strong", { text: `⇄ ${p.name}` }), el("span", { class: "muted", text: p.url })));
       }
       for (const s of mcps) {
-        const state = [s.transport, t("mcp_tools").replace("#", (s.tools_cache || []).length), s.enabled ? "" : t("fed_off").toLowerCase(),
-          s.last_error && `⚠ ${s.last_error.slice(0, 200)}`].filter(Boolean).join(" · ");
+        const state = [
+          s.transport,
+          t("mcp_tools").replace("#", (s.tools_cache || []).length),
+          s.social ? t("mcp_social_badge") : "",
+          s.enabled ? "" : t("fed_off").toLowerCase(),
+          s.last_error && `⚠ ${s.last_error.slice(0, 200)}`,
+        ].filter(Boolean).join(" · ");
         skCard.appendChild(el("div", { class: "act-item" }, el("strong", { text: `⬡ MCP: ${s.name}` }), el("span", { class: "muted", text: state })));
       }
     }
@@ -2687,6 +2707,15 @@
         for (const s of mcps) {
           const target = s.transport === "http" ? s.url : `${s.command} ${(s.args || []).join(" ")}`.trim();
           const toolCount = (s.tools_cache || []).length;
+          const residentList = hs?.beings || homeState?.beings || [];
+          const allowedList = (s.allowed_beings || []).map((id) => residentList.find((b) => b.id === id)?.name || id);
+          const scopeTag = allowedList.length ? t("mcp_only_beings").replace("#", allowedList.join(", ")) : "";
+          const metaHeader = [
+            s.transport,
+            t("mcp_tools").replace("#", toolCount),
+            s.social ? t("mcp_social_badge") : "",
+            scopeTag,
+          ].filter(Boolean).join(" · ");
           mcpBox.appendChild(
             el(
               "div",
@@ -2694,12 +2723,21 @@
               el(
                 "div",
                 { class: "resource-meta" },
-                el("strong", { text: `${s.name} (${s.transport} · ${t("mcp_tools").replace("#", toolCount)})` }),
+                el("strong", { text: `${s.name} (${metaHeader})` }),
                 el("span", { text: [target, s.last_error && `⚠ ${s.last_error}`, noValue(s)].filter(Boolean).join(" · ") }),
               ),
               el(
                 "div",
                 { class: "row" },
+                el("button", {
+                  type: "button",
+                  class: "btn small ghost",
+                  text: t(s.social ? "mcp_social_on" : "mcp_social_off"),
+                  onclick: (ev) => runButtonAction(ev, async () => {
+                    await api(`/api/mcp/${encodeURIComponent(s.id)}/policy`, { method: "POST", body: JSON.stringify({ social: !s.social }) });
+                    await loadState();
+                  }),
+                }),
                 el("button", {
                   type: "button",
                   class: "btn small ghost",
@@ -3325,6 +3363,8 @@
       $("mcp-url").value = p.url;
       $("mcp-env-keys").value = p.env_keys;
       $("mcp-allow-private").checked = Boolean(p.allow_private);
+      if ($("mcp-social")) $("mcp-social").checked = Boolean(p.social);
+      if ($("mcp-allowed-beings")) $("mcp-allowed-beings").value = p.allowed_beings || "";
       $("mcp-transport").dispatchEvent(new Event("change"));
     });
   });
@@ -3332,6 +3372,7 @@
   $("btn-add-mcp")?.addEventListener("click", (ev) => runButtonAction(ev, async () => {
     const transport = $("mcp-transport").value;
     const envList = $("mcp-env-keys").value.split(",").map((x) => x.trim()).filter(Boolean);
+    const allowedBeings = ($("mcp-allowed-beings")?.value || "").split(",").map((x) => x.trim()).filter(Boolean);
     const res = await addEntry("mcp", "/api/mcp", {
       name: $("mcp-name").value.trim(),
       transport,
@@ -3340,6 +3381,8 @@
       url: $("mcp-url").value.trim(),
       env_keys: envList,
       allow_private: $("mcp-allow-private").checked,
+      social: Boolean($("mcp-social")?.checked),
+      allowed_beings: allowedBeings,
       sync: true,
     });
     await loadState();

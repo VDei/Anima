@@ -608,6 +608,15 @@
                 <label class="field-label" for="mcp-env-keys" data-i18n="mcp_env">Allowed Env Var Keys (comma-separated, never leaks other secrets)</label>
                 <input id="mcp-env-keys" type="text" placeholder="GITHUB_PERSONAL_ACCESS_TOKEN">
               </div>
+              <div>
+                <label class="field-label" for="mcp-allowed-beings" data-i18n="mcp_allowed_beings">Allowed Residents (IDs, comma-separated; blank = all)</label>
+                <input id="mcp-allowed-beings" type="text" placeholder="primary">
+              </div>
+              <label class="switch-row compact mt-sm">
+                <input type="checkbox" class="switch-input" id="mcp-social">
+                <span class="switch-track" aria-hidden="true"></span>
+                <span class="switch-label" data-i18n="mcp_social">Social visit mode (clean bag — no home tools or private chats)</span>
+              </label>
               <div class="row">
                 <button type="button" class="btn primary small" id="btn-add-mcp" data-i18n="mcp_connect_btn">Add & Sync Tools</button>
               </div>
