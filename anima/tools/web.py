@@ -147,7 +147,10 @@ def guess_charset(raw: bytes) -> str:
         return "utf-8"
     # A Cyrillic word consists of such bytes, a German or French one only has one here and there.
     runs = re.findall(rb"[\x80-\xff]+", raw)
-    return "cp1251" if sum(map(len, runs)) > 2 * len(runs) else "cp1252"
+    if sum(map(len, runs)) > 2 * len(runs):
+        return "cp1251"
+    # ź ł ą ż of a Polish Windows. In cp1252 the same bytes are signs, which do not stand between two letters.
+    return "cp1250" if re.search(rb"[a-z\xe0-\xff][\x9f\xb3\xb9\xbf][a-z\xe0-\xff]", raw) else "cp1252"
 
 
 def page_text(raw: bytes, header: str | None) -> str:

@@ -76,7 +76,7 @@ _BRANDS = (r"(?<!shares of )(?<!shares in )(?<!stock of )(?:(?:visa|maestro)(?=[
 _PAYING = rf"(?:payment|card|charge|transaction|purchase|debit|transfer|auto-?pay|{_BRANDS})s?\b"
 _PAYING_UK = rf"(?:платіж|платеж|картк|оплат|транзакц|операці|переказ|списан|{_BRANDS})"
 # So do shares, but by 3%. Whoever declines to do something is a bank only if it is this.
-_DECLINED = (r"declined(?! to (?!(?:authori[sz]e|approve|process|honou?r|complete|clear|accept|confirm|fund|settle|protect|prevent|avoid)\b|(?-i:[A-Z])"
+_DECLINED = (r"declined(?! to (?!(?:authori[sz]e|approve|process|honou?r|complete|clear|accept|fund|settle|protect|prevent|avoid)\b|(?-i:[A-Z])"
              r"|(?:give|provide|grant|issue)\b[^.!?\n]{0,30}\b(?:approval|authori[sz]ation))| (?:by )?[\d.,]+ ?%)")
 _WITHIN = r"(?:[^.!?\n]|\.(?=\S))"  # the same sentence: the dots of Booking.com and 12.99 do not end it
 # Nor do those of `Example Inc. was` and `no. 1234`. And a program may have wrapped it, but where a line begins with an address, a list goes on.
@@ -85,6 +85,7 @@ _BILL_URGENT_RE = re.compile(
     r"\b("
     r"overdue|past\s+due|payment\s+failed|final\s+notice|due\s+today|due\s+tomorrow|suspended|"
     rf"{_PAYING}{_GOES_ON}\b{_DECLINED}|{_DECLINED} (?:(?!:){_WITHIN}){{0,30}}\b(?:{_PAYING}|bank\b)|"
+    rf"your\s+(?:\w+\s+){{0,2}}(?:bank|issuer)\s+(?:has\s+)?declined\s+to\s+\w+{_WITHIN}{{0,60}}\b{_PAYING}|"  # whatever it is that his own bank declines
     # Not `заборгован`: every bill names a debt, mostly one of nothing.
     r"прострочен|не\s+вдалося\s+списати|терміново\s+сплати|останнє\s+попередження|до\s+оплати\s+сьогодні|"
     rf"{_PAYING_UK}{_GOES_ON}\bвідхилен|відхилен\w* (?:(?!:){_WITHIN}){{0,30}}\b(?:{_PAYING_UK}|банк)"
@@ -156,17 +157,23 @@ def _read_here(line: str) -> Iterator[str]:
             shell, option = os.path.basename(word) if os.path.basename(word) in _SHELLS else shell, word
 
 
+_IN_QUOTES = re.compile(r"""\\(.)|'([^']*)'|"((?:\\.|[^"\\])*)\"""", re.DOTALL)
+
+
 def _changed_by_a_shell(command: str) -> Iterator[str]:
     """What a shell would put something else in place of, before it starts the program."""
     outside = re.sub(r"\\.|'[^']*'", "x", command)  # between double quotes it does so, too
     for word in _read_here(outside):
         if re.search(r"`|\$[({]", word):
             yield next(iter(re.findall(r"`[^`]*`|\$\([^)]*\)|\$\{[^}]*\}", outside)), word)
-        elif os.path.expandvars(word) != word:
-            yield next(name for name in re.findall(r"\$\w+", word) if name[1:] in os.environ)
-    for word in _read_here(re.sub(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*\"""", "x", command)):
-        if re.search(r"\{[^{}]*(?:,|\.\.)[^{}]*\}", word) or re.search(r"[*?[]", word) and next(glob.iglob(os.path.expanduser(word)), ""):
-            yield word
+        # A variable that only his own shell knows counts where a path can begin. In an address `?$top=5` is none.
+        yield from (name[0] for name in re.finditer(r"\$[A-Za-z_]\w*", word, re.ASCII)
+                    if name[0][1:] in os.environ or "://" not in word and word[:name.start()][-1:] in ("", " ", "=", "/"))
+    yield from (word for word in _read_here(_IN_QUOTES.sub("x", command)) if re.search(r"\{[^{}]*(?:,|\.\.)[^{}]*\}", word))
+    # The folder can have a blank in its name: `~/My\ Calendars/*.ics`. Behind an option, as in `find -name *.ics`, a star counts only if such files are here.
+    words = list(_read_here(_IN_QUOTES.sub(lambda part: shlex.quote(glob.escape(part[1] or part[2] or part[3] or "")), command)))
+    yield from (word for before, word in zip(["", *words], words) if re.search(r"[*?[]", word) and (
+        re.fullmatch(r"(?=.*(?<!\[)\*)(?:[^:]*/[^:]*|[^:]*\.ics)", word) and "-" not in (before[:1], word[:1]) or next(glob.iglob(os.path.expanduser(word)), "")))
 
 
 def needs_a_shell(command: str | list[str]) -> str:
@@ -177,7 +184,7 @@ def needs_a_shell(command: str | list[str]) -> str:
     if re.match(r"\w+=", first):
         sign, what = f"{first} ", "Begin the line with `env`."
     elif isinstance(command, str):
-        bare = re.sub(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*\"""", "x", command)
+        bare = _IN_QUOTES.sub("x", command)
         sign = next(iter(re.findall(r"\d?[<>]+|\|+|(?<!\S)&+|;(?!\S)", bare)), "")
         if not sign and (sign := next(_changed_by_a_shell(command), "")):
             what = "Write the whole path, or put the line into a script."
@@ -270,13 +277,13 @@ def _parts(word: str) -> list[str]:
 
 
 def names_a_place_here(cmd: list[str]) -> bool:
-    """Whether the command names something as seen from where the home was started: a path that leads to something there (`server.py`, `dist/index`), one
-    like `../list.json`, or a module (`python3 -m server`). A bare word like `docs` is mostly the name of something else, although the program has such a folder."""
+    """Whether the command names something as seen from where the home was started: a file or folder that is there (`server.py`, `dist/index`, `weather`), a
+    path like `../list.json`, or a module (`python3 -m server`). The program has folders of its own, but `docs` is mostly the name of something else."""
     words = _all_words(cmd)
-    paths = [part for word in words for part in _parts(word) if re.search(r"[./]", part) and not os.path.isabs(part)]
-    modules = [word.replace(".", "/") for option, word in zip(words, words[1:]) if option == "-m"]
-    return any(re.search(r"(?:\A|/)\.\.?(?:/|\Z)", path) for path in paths) or any(
-        os.path.exists(path + end) for path in paths + modules for end in ("", ".py", "/__main__.py", ".js", ".mjs", ".cjs", "/index.js"))
+    places = [part for word in words for part in _parts(word) if part and part.lower() not in ("anima", "docs", "tests", "build") and not os.path.isabs(part)]
+    places += [word.replace(".", "/") for option, word in zip(words, words[1:]) if option == "-m" and word.lower() not in ("docs", "tests", "build")]
+    return any(re.search(r"(?:\A|/)\.\.?(?:/|\Z)", path) or any(
+        os.path.exists(path + end) for end in ("", ".py", "/__main__.py", ".js", ".mjs", ".cjs", "/index.js")) for path in places)
 
 
 def holds_the_home(config: Config, cmd: list[str]) -> bool:
@@ -1817,7 +1824,8 @@ class ConnectorManager:
                     res = subprocess.run(argv, cwd=room, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
                     if res.returncode:
                         raise _Unreadable(f"It ended with the exit code {res.returncode}." + (
-                            " Its line holds something that only a shell understands, and the home starts commands without one." if needs_a_shell(cli_cmd) else ""))
+                            " The home starts commands without a shell, so signs like `*`, `$` and `;` do nothing in its line. A script can hold such a line."
+                            if re.search(r"[*?$`;&|<>#{]", _IN_QUOTES.sub("x", cli_cmd)) else ""))
                     if b"BEGIN:VCALENDAR" in res.stdout.upper():
                         add_ics(_joined(res.stdout), "cli", self._source_id("cli", cli_cmd))
                     else:

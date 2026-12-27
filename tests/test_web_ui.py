@@ -299,6 +299,7 @@ def test_telegram_groq_whisper_stt_and_redirect_protection(tmp_path: Path, monke
             raw = self.rfile.read(length)
             groq_calls.append({
                 "auth": self.headers.get("Authorization", ""),
+                "agent": self.headers.get("User-Agent", ""),
                 "body": raw,
             })
             resp = json.dumps({"text": "Привіт з Groq Whisper Turbo!"}).encode("utf-8")
@@ -342,7 +343,7 @@ def test_telegram_groq_whisper_stt_and_redirect_protection(tmp_path: Path, monke
         })
         assert tg.poll_once() == 1
         assert len(groq_calls) == 1
-        assert groq_calls[0]["auth"] == "Bearer GROQ_SECRET"
+        assert groq_calls[0]["auth"] == "Bearer GROQ_SECRET" and groq_calls[0]["agent"] == "Anima/1.0"  # Groq answers "Python-urllib" with 403
         assert b"whisper-large-v3-turbo" in groq_calls[0]["body"]
         assert b"OggS_FAKE_VOICE_BYTES" in groq_calls[0]["body"]
 

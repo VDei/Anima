@@ -808,6 +808,28 @@ def test_the_effort_reaches_each_service_in_its_own_words(tmp_path, service, mod
     assert {key: value for key, value in got.items() if key not in usual} == expected
 
 
+@pytest.mark.parametrize("said, name", [("recall", "recall"), ("recall<|channel|>commentary", "recall"), ("functions.recall", "recall"), ("recall:0", "recall"), ("re call.x", "re_call_x"),
+                                        ("x" * 80, "x" * 64), ("", "_"), (None, "None")])
+def test_a_name_that_a_small_model_has_garbled_is_the_name_of_the_tool(said, name):
+    """The home answered "Unknown tool", and Claude and OpenAI refused the whole conversation because of these signs, all night."""
+    assert ToolCall("1", said, {}).name == name
+
+
+def test_a_model_that_he_chooses_in_a_shell_is_asked_at_once(tmp_path, monkeypatch):
+    """It had reached its limit. He paid, typed `anima model ...`, and the running home asked the backup for half an hour more."""
+    monkeypatch.setattr(Config, "_lookup_env_or_dotenv", lambda *args: "")
+    with closing(World(Config(home=tmp_path, default_model="openai:main"))) as running, closing(World(Config(home=tmp_path, default_model="openai:main"))) as shell:
+        running.ensure_initialized(primary_name="Mica")
+        running.router.complete_with_failover = Mock(side_effect=lambda *a, **k: (Reply(tool_calls=[ToolCall("1", "sleep", {"summary": "Quiet."})]), "openai:main"))
+        running.wake_being("primary", "manual")
+        for chosen in (False, True):
+            running.router._cooldowns["openai:main"] = time.monotonic() + 1800, running.router.way_to("openai:main")
+            if chosen:
+                shell.set_model("openai:main")
+            running.wake_being("primary", "manual")
+            assert running.router._in_cooldown("openai:main") != chosen
+
+
 @pytest.mark.parametrize("line, key", [("sk-1", "sk-1"), ("sk-1  # the key of my work", "sk-1"), ('"sk-1" # work', "sk-1"), ("'sk #1'", "sk #1"), ("sk#1", "sk#1"), ('"sk-1', "sk-1"), ("", ""),
                                        ("  # put your key here", ""), ("#1", "#1"), (" sk-1 ", "sk-1")])
 @pytest.mark.parametrize("begins", ["# mine\nexport ", "\ufeff"], ids=["remark", "windows"])

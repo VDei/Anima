@@ -205,7 +205,23 @@ def test_a_name_that_stands_everywhere_does_not_hide_what_was_asked_for(home, fa
     found = tools_of(home)("recall", query=question).split("\n- ")
     assert all(next(line for line in found if kind in line).endswith(fact) for kind in ("[memory", "[message"))
     home.handle_creator_input(question, wake_async=False)
-    assert f"## Memories That Surfaced Naturally\n- [memory] {fact}" in home.router.complete_with_failover.call_args_list[0].kwargs["messages"][0]["text"]
+    assert re.search(rf"## Memories That Surfaced Naturally\n- \[memory\] \(20..-..-..\) {re.escape(fact)}", home.router.complete_with_failover.call_args_list[0].kwargs["messages"][0]["text"])
+
+
+def test_she_sees_how_old_it_is_what_she_remembers(home):  # noqa: F811
+    """`Andriy is ill this week`, saved in January, stood in December like news of today, and a passage of March in her diary under the day of its last entry."""
+    use, home.config.user_timezone = tools_of(home), "Europe/Kyiv"
+    use("write_note", title="diary", content="Andriy has his knee surgery tomorrow. " + "He is afraid. " * 40)
+    with home.store.tx() as c:
+        c.execute("INSERT INTO memories(being_id, content, created_at, last_accessed) VALUES ('primary', 'Andriy is ill this week and wants no letters until Monday.', ?, ?)",
+                  ("2026-01-20T22:30:00+00:00",) * 2)
+        c.execute("UPDATE notes SET created_at='2026-03-03T10:00:00+00:00', updated_at='2026-03-03T10:00:00+00:00'")
+    use("write_note", title="diary", content="A quiet day.", mode="append")
+    found = use("recall", query="Andriy surgery")
+    assert "(2026-01-21) Andriy is ill" in found and re.search(r"\[note\] \(last changed 20(?!26-03)..-..-..\) \[diary\] Andriy has his knee", found)
+    home.handle_creator_input("Do I have to write to Andriy about the surgery?", wake_async=False)
+    prompt = home.router.complete_with_failover.call_args_list[0].kwargs["messages"][0]["text"].partition("## Memories That Surfaced Naturally")[2]
+    assert "- [memory] (2026-01-21) Andriy is ill" in prompt and "- [note] (last changed 20" in prompt
 
 
 @pytest.mark.parametrize("where", ["note", "belief", "mental model"])
@@ -1133,12 +1149,12 @@ def test_what_fits_is_kept_whole(home):  # noqa: F811
 
 
 @pytest.mark.parametrize("intention, shown", [
-    ("Call Oksana. " * 40, r"(Call Oksana\. )+(Call )?…"), ("明天给奥克萨娜打电话。" * 50, r"(明天给奥克萨娜打电话。){36}明天 …"),
-    ("Open https://example.org/" + "x" * 500, r"Open https://example\.org/x{373} …"), ("Call Oksana. " + "\n" * 500 + "Now.", r"Call Oksana\. Now\."),
+    ("Call Oksana. " * 90, r"(Call Oksana\. )+(Call )?…"), ("明天给奥克萨娜打电话。" * 95, r"(明天给奥克萨娜打电话。){90}明天给奥克萨娜打 …"),
+    ("Open https://example.org/" + "x" * 1100, r"Open https://example\.org/x{973} …"), ("Call Oksana. " + "\n" * 1100 + "Now.", r"Call Oksana\. Now\."),
 ])
 def test_an_intention_that_is_too_long_shows_that_it_was_cut(home, intention, shown):  # noqa: F811
-    home.router.complete_with_failover.side_effect = [tool("sleep", summary="Quiet.", intention=intention), tool("sleep", summary="Quiet.")]
-    for _ in range(2):
+    for args in ({"intention": intention}, {}):
+        home.router.complete_with_failover.side_effect = lambda *a, args=args, **k: tool("sleep", summary="Quiet.", **args)
         home.wake_being("primary", "manual")
     prompt = home.router.complete_with_failover.call_args.kwargs["messages"][0]["text"]
     assert re.search(rf"Intention you left yourself: {shown}\n", prompt)
@@ -1437,12 +1453,81 @@ def test_the_dates_that_she_reads_are_those_of_her_creators_day(home):  # noqa: 
         c.execute("UPDATE messages SET created_at = '2026-12-25T15:44:00+00:00'")
         c.execute("UPDATE notes SET updated_at = '2026-12-25T15:44:00+00:00'")
     assert "(updated 2026-12-26 04:44 " in use("read_note", title="now") and "updated 2026-12-26 04:44 " in use("list_notes")
-    assert use("recall", query="trains").count("(2026-12-26)") == 3
+    assert use("recall", query="trains").count("2026-12-26)") == 3
     home.handle_creator_input("Hello", wake_async=False)
     assert "(note, 2026-12-26) A fact about trains." in home.router.complete_with_failover.call_args_list[0].kwargs["messages"][0]["text"]
     wakings(home)
     dream(home, DREAM)
     assert "2026-12-25 11:30 +13" in home.router.complete_with_failover.call_args.kwargs["messages"][0]["text"]
+
+
+KNOWN = ["runs on Tuesdays and Fridays", "calls his mother on Sundays", "works late on Wednesdays"]
+
+
+@pytest.mark.parametrize("said, after", [
+    (["waters the garden at seven"], ["waters the garden at seven", *KNOWN]), (["runs on Tuesdays, Fridays and Sundays"], ["runs on Tuesdays, Fridays and Sundays", *KNOWN[1:]]),
+    (["runs on Mondays and Fridays", "calls his mother every day"], ["runs on Mondays and Fridays", "calls his mother every day"]),  # most of it, so this is the new list
+    (["No new routines observed."], KNOWN), (["Nothing new this time."], KNOWN), ([], KNOWN), ("reads in bed", ["reads in bed", *KNOWN]),
+    (["the dog and his cat"], ["the dog and his cat", *KNOWN]),
+])
+def test_a_night_that_names_only_what_is_new_takes_nothing_away(home, said, after):  # noqa: F811
+    """He had said that he waters the garden at seven, and this was all that she knew of his week from then on."""
+    home.habits.update_dialectical_profile("primary", {"routines": KNOWN})
+    home.habits.update_dialectical_profile("primary", {"routines": said})
+    assert home.habits.get_snapshot("primary")["profile"]["routines"] == after
+
+
+def test_the_time_of_an_output_is_that_of_his_clock(home):  # noqa: F811
+    home.config.user_timezone = "Asia/Tokyo"
+    with home.store.tx() as c:
+        c.execute("INSERT INTO tool_outputs(being_id, tool_name, label, content, created_at) VALUES ('primary', 'read_page', 'Rain', 'x', '2026-01-01T16:30:00+00:00')")
+    assert "(2026-01-02 01:30 JST)" in tools_of(home)("inspect_output", action="list")
+
+
+def test_a_night_can_answer_in_several_objects(home):  # noqa: F811
+    wakings(home)
+    dream(home, '```json\n{"insights": ["a draft"]}\n```\n```json\n{"insights": ["His father is ill."]}\n```\n```json\n{"focus_threads": ["his father"]}\n```')
+    assert [row["content"] for row in home.store.query("SELECT content FROM memories WHERE kind='dream'")] == ["His father is ill."]
+    assert home.get_being()["state"]["focus_threads"] == ["his father"]
+
+
+def test_a_night_does_not_take_a_novel_for_a_friend(home):  # noqa: F811
+    for subject, summary in (("Роман", "Друг Андрія ще зі школи, лікар."), ("роман", "Моя книга про острів, є вже чотири розділи."), ("РОМАН", "Друг і лікар, поїхав до Львова.")):
+        wakings(home)
+        dream(home, json.dumps({"mental_models": [{"subject": subject, "summary": summary}]}))
+        with home.store.tx() as c:  # the novel is the newest one
+            c.execute("UPDATE mental_models SET updated_at='2027-01-01' WHERE subject='роман'")
+    known = {row["subject"]: row["summary"] for row in home.store.query("SELECT subject, summary FROM mental_models")}
+    assert known == {"Роман": "Друг і лікар, поїхав до Львова.", "роман": "Моя книга про острів, є вже чотири розділи."}
+
+
+def test_what_several_nights_have_added_unseen_is_shown_to_the_next_one(home):  # noqa: F811
+    """With sixteen others about Andriy, `Health` was never shown to a night, grew with each one, and had 40,000 characters after a year."""
+    with home.store.tx() as c:
+        for n in range(20):
+            c.execute("INSERT INTO mental_models(being_id, subject, summary, caveat, created_at, updated_at) VALUES ('primary', ?, 'Calm.', '', '2026-01-01', '2026-01-01')", (f"Anna {n}",))
+        c.execute("INSERT INTO mental_models(being_id, subject, summary, caveat, created_at, updated_at) VALUES ('primary', 'Health', ?, '', '2025-01-01', '2025-01-01')", ("His back hurts. " * 60,))
+    wakings(home)
+    dream(home, json.dumps({"mental_models": [{"subject": "Health", "summary": "His back is better."}]}))
+    assert home.store.query_one("SELECT summary FROM mental_models WHERE subject='Health'")["summary"] == "His back is better."
+
+
+def test_a_title_in_the_brackets_of_a_link_is_the_note(home):  # noqa: F811
+    use = tools_of(home)
+    use("write_note", title="Garden", content="Roses")
+    assert "Roses" in use("read_note", title="[[Garden]]") and "Updated note 'Garden'" in use("write_note", title="[[garden|my garden]]", content="Tulips", mode="append")
+    assert "Created note 'Ideas'" in use("write_note", title="[[Ideas]]", content="x") and home.store.query_one("SELECT COUNT(*) AS n FROM notes")["n"] == 2
+
+
+@pytest.mark.parametrize("args, content, tags", [
+    ({"content": "His sister is Vira.", "tags": "family, sister"}, "His sister is Vira.", ["family", "sister"]), ({"content": "Rex.", "tags": '["family"]'}, "Rex.", ["family"]),
+    ({"content": ["His dog is Rex.", "He is nine."]}, "His dog is Rex.\nHe is nine.", []), ({"content": {"fact": "His cat is Mur."}, "tags": ["pets"]}, "His cat is Mur.", ["pets"]),
+])
+def test_a_memory_is_saved_as_it_was_meant(home, args, content, tags):  # noqa: F811
+    assert "Saved memory" in tools_of(home)("remember", **args)
+    saved = home.store.query_one("SELECT content, tags FROM memories")
+    assert (saved["content"], json.loads(saved["tags"])) == (content, tags)
+    assert "confidence 85%" in tools_of(home)("record_position", topic="Rain", stance="It is good.", reasoning="For the garden.", confidence="85%")
 
 
 def test_animals_live_by_the_clock_of_the_creator(home):  # noqa: F811

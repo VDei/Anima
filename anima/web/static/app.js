@@ -24,6 +24,7 @@
       name_taken: "“#” exists already. Choose another name, or remove the old entry first.",
       email_password_missing: "Password missing: set ANIMA_EMAIL_PASSWORD in .env",
       email_problem_folder: "The mail folder cannot be opened: check its path",
+      email_problem_mbox: "The mail folder holds a file with many letters in one (mbox). It needs one file for each letter (Maildir)",
       email_problem_server: "The mail server cannot be reached: check the IMAP host and the network",
       email_problem_login: "The mail server refuses the address or the password. Gmail needs an app password",
       email_problem_inbox: "The mail server does not show the inbox",
@@ -384,6 +385,7 @@
       name_taken: "«#» уже є. Вибери іншу назву або спершу прибери старий запис.",
       email_password_missing: "Немає пароля: задай ANIMA_EMAIL_PASSWORD у .env",
       email_problem_folder: "Не вдається відкрити папку з поштою: перевір шлях",
+      email_problem_mbox: "У папці з поштою лежить файл, де всі листи разом (mbox). Потрібна папка, де кожен лист окремим файлом (Maildir)",
       email_problem_server: "Поштовий сервер недоступний: перевір сервер IMAP і мережу",
       email_problem_login: "Поштовий сервер не приймає адресу або пароль. Для Gmail потрібен пароль додатка",
       email_problem_inbox: "Поштовий сервер не показує вхідні листи",
@@ -885,9 +887,9 @@
         const a = el("a", { href: m[3], target: "_blank", rel: "noopener noreferrer", text: m[2] });
         parent.appendChild(a);
       } else if (tok.startsWith("http://") || tok.startsWith("https://")) {
-        const signs = /[.,;:!?"'»”“’…|]+$/;
+        const signs = /[.,;:!?"'»›”“’‘…|~。、，．；：！？]+$/;
         let cleanUrl = tok.replace(signs, "");
-        const open = () => ({ ")": "(", "]": "[" })[cleanUrl.slice(-1)];  // of the bracket at the end
+        const open = () => ({ ")": "(", "]": "[", "}": "{", "）": "（", "】": "【", "」": "「", "』": "『", "》": "《" })[cleanUrl.slice(-1)];  // of the bracket at the end
         while (open() && cleanUrl.split(cleanUrl.slice(-1)).length > cleanUrl.split(open()).length) cleanUrl = cleanUrl.slice(0, -1).replace(signs, "");
         const trailing = tok.slice(cleanUrl.length);
         parent.appendChild(el("a", { href: cleanUrl, target: "_blank", rel: "noopener noreferrer", text: cleanUrl }));

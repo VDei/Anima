@@ -10,6 +10,7 @@ Combines two zero-dependency layers:
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from textwrap import shorten
 from typing import Any
@@ -18,6 +19,7 @@ from ..config import Config
 from ..store import Store, utc_now
 
 
+_NOTHING_NEW_RE = re.compile(r"(?:no|nothing)\s+(?:new(?:\s+\w+){0,4}|(?:\w+\s+){0,2}(?:observed|noted|found|detected|learned)(?:\s+\w+){0,4})\W*", re.IGNORECASE)
 _NOTHING = {"", "-", "none", "null", "n/a", "nothing", "nothing new", "unchanged", "no change", "no changes"}
 
 
@@ -29,10 +31,16 @@ def texts_in(value: Any) -> list[str]:
     return [text for text in said if text]
 
 
+def _alike(one: str, other: str) -> bool:
+    """Whether two entries of the profile are about the same."""
+    a, b = (set(re.findall(r"\w{4,}", text.casefold())) for text in (one, other))
+    return 2 * len(a & b) >= min(len(a), len(b)) > 0
+
+
 def confidence_in(value: Any, usual: float) -> float:
     """From 0 to 1. Some models write 80 for 80 percent."""
     try:
-        number = float(value)
+        number = float(str(value).strip().rstrip("% "))
     except (TypeError, ValueError):
         return usual
     return max(0.0, min(1.0, number / 100 if number > 1 else number))
@@ -262,7 +270,11 @@ class HabitTracker:
             raw = updates.get(key)
             if raw is None:
                 return
-            cleaned = [cut_short(text, 200) for text in texts_in(raw)] + ([] if isinstance(raw, list) else prof.get(key, []))  # one text is no new list
+            cleaned, old = [cut_short(text, 200) for text in texts_in(raw) if not _NOTHING_NEW_RE.fullmatch(text)], prof.get(key, [])
+            # Many models name only what is new. A list takes the place of the old one if it repeats most of it.
+            missing = [text for text in old if not any(_alike(text, new) for new in cleaned)]
+            if cleaned and (not isinstance(raw, list) or 2 * len(missing) >= len(old)):
+                cleaned += missing
             if cleaned or allow_clear and raw == []:
                 prof[key] = list(dict.fromkeys(cleaned))[:cap]
 

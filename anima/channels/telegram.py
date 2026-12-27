@@ -34,6 +34,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from ..config import PROVIDER_PRESETS
 from ..core.being import BeingRoom, one_apostrophe, one_key
 from ..core.charter import written_earlier
 from ..core.world import HOME_COMMANDS, ApprovalBusy, World, is_creator_command
@@ -619,6 +620,7 @@ class TelegramBridge:
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": f"multipart/form-data; boundary={boundary}",
                 "Accept": "application/json",
+                "User-Agent": "Anima/1.0",  # Groq turns away the usual name of urllib with 403
             },
             method="POST",
         )
@@ -631,6 +633,12 @@ class TelegramBridge:
         if isinstance(exc, urllib.error.HTTPError):
             return "redirect_blocked" if exc.code in (301, 302, 303, 307, 308) else "rate_limited" if exc.code == 429 else "http_error"
         return "network_error" if isinstance(exc, OSError) else "bad_response"
+
+    def _key_of_the_service(self, provider: str) -> str:
+        """Under this name can stand a server of his own. Neither its key nor his voice is meant for the usual one."""
+        config = self.world.config
+        usual, his = (str(one["base_url"]).rstrip("/") for one in (PROVIDER_PRESETS[provider], config.provider_settings(provider)))
+        return config.get_api_key(provider) if usual == his else ""
 
     def _transcribe_voice(self, ogg_bytes: bytes) -> str:
         """Transcribe incoming Telegram OGG voice: mlx_whisper -> Groq Whisper v3 Turbo -> faster-whisper -> CLI -> Gemini -> OpenAI."""
@@ -683,7 +691,7 @@ class TelegramBridge:
                 self._last_stt_reason = "empty_transcript"
             except Exception as exc:
                 self._last_stt_reason = self._why_unheard(exc)
-                log.warning("Groq Whisper has failed: %s (%s)", self._last_stt_reason, type(exc).__name__)
+                log.warning("Groq Whisper has failed: %s (%s)", self._last_stt_reason, getattr(exc, "code", type(exc).__name__))
 
         # 3. In-process faster-whisper (fast local CPU STT for Linux VPS, free & private)
         try:
@@ -727,7 +735,7 @@ class TelegramBridge:
                     log.debug("Local %s transcription failed: %s", cli, exc)
 
         # 5. Gemini API native audio transcription (if GEMINI_API_KEY configured)
-        gkey = self.world.config.get_api_key("gemini")
+        gkey = self._key_of_the_service("gemini")
         if gkey:
             try:
                 payload = json.dumps({
@@ -756,7 +764,7 @@ class TelegramBridge:
                 log.debug("Gemini audio transcription failed: %s", exc)
 
         # 6. OpenAI (if OPENAI_API_KEY configured). Whisper goes away in February 2027.
-        okey = self.world.config.get_api_key("openai")
+        okey = self._key_of_the_service("openai")
         for model in ("gpt-transcribe", "whisper-1") if okey else ():
             try:
                 heard = self._transcribe_multipart_whisper(self.openai_stt_url, okey, model, ogg_bytes)

@@ -1241,10 +1241,11 @@ for line in sys.stdin:
 @pytest.mark.parametrize("line, runs_in", [("HERE/elsewhere/server.py", "mcp"), ("server.py", "program"), ("-m tools.server", "program"),
                                            ("-m server", "program"), ("-m tools", "program"), ("HERE/elsewhere/server.py --config=./tools", "program"), ("HERE/elsewhere/server.py tools/server", "program"),
                                            ("HERE/elsewhere/server.py ../one-that-is-missing.json", "program"), ("HERE/elsewhere/server.py --config=server.json x.server @tools/x", "mcp"),
-                                           ("HERE/elsewhere/server.py --project tools", "mcp")])  # a word that is also the name of a folder of the program
+                                           ("HERE/elsewhere/server.py --directory tools", "program"),  # a folder of his own, as the guide of MCP writes it
+                                           ("HERE/elsewhere/server.py --project docs --user=anima -m docs", "mcp")])  # words that are also the names of folders of the program
 def test_a_server_does_not_find_the_keys_of_the_home(world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line: str, runs_in: str) -> None:
     """`Env keys: (none)`, said the request. The server read the `.env` of the folder in which it ran, as many do, and had his token for GitHub."""
-    for folder in ("program/tools", "elsewhere"):
+    for folder in ("program/tools", "elsewhere", "program/docs", "program/anima"):
         (tmp_path / folder).mkdir(parents=True)
         for place in (folder, folder.partition("/")[0]):
             (tmp_path / place / "server.py").write_text(LOOKS_FOR_ENV, encoding="utf-8")

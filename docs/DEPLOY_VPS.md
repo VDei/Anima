@@ -112,7 +112,7 @@ anima service install --mode ui
 
 On a Mac this is a LaunchAgent, on Linux a systemd service of your user. It runs the page, Telegram and the background pulse. `--mode run` leaves out the page. Add `--dry-run` to see the generated file first. `anima service status` says whether the service runs, and `anima service uninstall` removes it. If you type the command once more, it writes the file anew. It keeps the variables that you have added to the environment there (`Environment=` and `EnvironmentFile=`, on a Mac `EnvironmentVariables`), and names them.
 
-The service does not see the variables of your shell. A key that you have only exported there belongs into `.env` (see section 3) or into the settings of the page. The command names such keys.
+The service does not see the variables of your shell. A key that you have only exported there belongs into `.env` (see section 3) or into the settings of the page. The command names such keys, except those that only an MCP server gets.
 
 The service is for the home of the shell that installs it, see `ANIMA_HOME` in section 2. Each user can have one such service. If it runs another home already, the command says so and changes nothing. If another user of this computer has such a service, too, the page of your home needs a port of its own: before you install the service, set `ui_port` in the `config.json` of your home (`anima init` makes it) to another number, for example 8421.
 
@@ -139,7 +139,7 @@ Create `/path/to/Anima/.env` (`chmod 600 .env`; ignored by git). What stands in 
 TELEGRAM_BOT_TOKEN=123456789:AAH...
 
 # --- Google Cloud TTS (Chirp 3 HD, 1M free chars/mo per account) ---
-# Anima enforces a 900,000 chars/month cap per key and rotates automatically ($0/mo).
+# Anima enforces a 900,000 chars/month cap per key and rotates automatically ($0/mo). Each home counts for itself, so two homes need two keys.
 GOOGLE_TTS_API_KEY=AIza...
 GOOGLE_TTS_API_KEY_2=AIza...
 

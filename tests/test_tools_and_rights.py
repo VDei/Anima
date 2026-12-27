@@ -227,6 +227,8 @@ def test_requests_of_a_page_to_inner_addresses_are_stopped():
     ("Привіт".encode(), "punycode", "Привіт"), ("Привіт".encode(), "idna", "Привіт"),
 ])
 def test_text_is_read_whatever_its_sender_calls_the_encoding(raw, charset, text):
+    for table, codec in (("2026-12-03;Żabka;45,20 zł;Małgorzata Gąska za książki", "cp1250"), ("30 m³ für Größe, cœur, ¿Qué?, 5 €", "cp1252"), ("Оплата за світло", "cp1251")):
+        assert web.guess_charset(table.encode(codec)) == codec
     assert decode_text(raw, charset) == text
 
 
@@ -916,6 +918,8 @@ def test_a_file_in_his_own_folder_is_found_as_in_the_terminal(home, tmp_path, mo
     ("cat work.ics|grep Team", "|"), ("cat $HOME/work.ics", "$HOME"), ("cat \"${HOME}/work.ics\"", "${HOME}"), ("cat ~/calendars/*.ics", "~/calendars/*.ics"),
     ("cat `ls /srv/cal`", "`ls /srv/cal`"), ("bash $HOME/bin/calendar.sh", "$HOME"), ("cat ~/calendars/work-$(date +%Y).ics", "$(date +%Y)"),
     ("cat -s ~/calendars/*.ics", "~/calendars/*.ics"), ("cat ~/calendars/{work,home}.ics", "~/calendars/{work,home}.ics"), ("bash -c \"cat $HOME/a\" $HOME", "$HOME"),
+    ("cat ~/calendars/My\\ Work/*.ics", "~/calendars/My Work/*.ics"), ("cat ~/calendars/'My Work'/a?.ics", "~/calendars/My Work/a?.ics"), ("cat calendars/*.ics", "calendars/*.ics"),
+    ("cat $HIS_OWN/work.ics", "$HIS_OWN"), ("python3 cal.py --filter '{\"a\": 1, \"b\": 2}'", ""),
     ("cat $(pwd)/work.ics", "$(pwd)"), ("LANG=C cat work.ics", "LANG=C"), ("env LANG=C cat work.ics", ""), ("curl -s 'https://example.org/a?key=$1*'", ""),
     ("sh -c \"cat $HOME/work.ics | grep -v Private\"", ""), ("ssh nas cat calendars/*.ics $HOME/work.ics", ""), ("find /srv/cal -name *.ics -exec cat {} +", ""),
     ("curl -su me:pa$word https://example.org/cal?$top=500", ""), ("gcalcli --calendar 'Work*' --calendar=Home* agenda", ""), ("cal2ics --files=*.ics", ""), ("sh -c 'cat $HOME/*.ics | grep -v Private'", ""), ("python3 cal.py --price \\$5", ""),
@@ -924,7 +928,9 @@ def test_a_line_that_only_a_shell_understands_is_not_asked_for(home, tmp_path, m
     """He approved a calendar command with `| grep -v Private`, as it works in his terminal. It "ended with the exit code 1", and the one from before was gone."""
     monkeypatch.setenv("HOME", str(tmp_path))
     (tmp_path / "calendars").mkdir()
-    (tmp_path / "calendars" / "work.ics").touch()  # a star that finds no file stays as it is, also in a shell
+    (tmp_path / "calendars" / "My Work").mkdir()
+    for file in ("work.ics", "My Work/ab.ics"):
+        (tmp_path / "calendars" / file).touch()
     home.config.server_mode = True
     use = tools_of(home)
     use("room_file", action="write", path="cal.py", content="print(1)")
@@ -932,7 +938,7 @@ def test_a_line_that_only_a_shell_understands_is_not_asked_for(home, tmp_path, m
     if f" {sign} " in line:  # for a server the words are clear
         said += [use("mcp", action="propose", name="cal", command=line), use("mcp", action="propose", name="cal", command="sh", args=line.split())]
     for one in said:
-        what = "Begin the line with `env`." if "=" in sign else "Write the whole path, or put the line into a script." if set(sign) & set("$*`{") else "A script can hold such a line."
+        what = "Begin the line with `env`." if "=" in sign else "Write the whole path, or put the line into a script." if set(sign) & set("$*?`{") else "A script can hold such a line."
         assert (f"starts commands without a shell, and only a shell understands '{sign}'. {what}" in one) == bool(sign)
     assert len(home.approvals.list(status="pending")) == (0 if sign else 1)
 
@@ -2903,6 +2909,16 @@ def test_an_empty_list_names_whose_it_is(home, telegram):
     assert [telegram(command) for command in ("/monitors", "@Nora /tasks", "/skills")] == [
         "Mica has no background monitors.", "Nora has no background tasks.", "Mica has saved no playbooks in room/skills/ yet."]
     assert "no key for Google TTS here, so nothing is spoken yet" in telegram("/voice always")
+
+
+def test_two_homes_at_one_bridge_have_a_browser_window_each(home, tmp_path):
+    """The first resident of every home is called `primary`. One read the page of a clinic that the other had open."""
+    windows = []
+    for folder in ("home", "other"):
+        config = Config(home=tmp_path / folder)
+        context = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, config, browser=Mock(execute=lambda window, *_: windows.append(window) or {"ok": True, "text": ""}))
+        execute_tool(context, "browser", {"action": "snapshot"})
+    assert len(set(windows)) == 2 and all(window.endswith(":primary") for window in windows)
 
 
 def test_two_residents_of_one_name_are_told_apart(home, telegram):

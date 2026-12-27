@@ -16,8 +16,8 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any, Callable
 
 from ..core.being import BeingRoom, create_being_record, one_key, recover_model_default, resolve_being, update_being_identity
-from ..core.charter import _wake_time, alarm_holds, signal_title
-from ..core.habits import confidence_in, cut_short
+from ..core.charter import _wake_time, alarm_holds, day_of, signal_title
+from ..core.habits import confidence_in, cut_short, texts_in
 from ..memory.lint import format_lint_report, format_lint_summary_line, lint_memory_graph
 from ..memory.recall import MemoryEngine, Question, cut_out
 from ..providers.router import ModelRouter
@@ -182,7 +182,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "write_note",
-        "description": "Create or update a personal note or diary entry. Previous versions are always preserved automatically. Reference other notes via `[[Note Title]]` to create automatic bidirectional links.",
+        "description": "Create or update a personal note or diary entry. Begin what you add to a diary with its date. Previous versions are always preserved automatically. Reference other notes via `[[Note Title]]` to create automatic bidirectional links.",
         "parameters": _schema(
             {
                 "title": {"type": "string", "description": "Note title, up to 120 characters (e.g. 'diary', 'ideas', 'reading-notes')."},
@@ -431,7 +431,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             {
                 "summary": {"type": "string", "description": "Brief summary of what happened or what you thought about."},
                 "mood": {"type": "string", "description": "How you feel right now, in your own words."},
-                "intention": {"type": "string", "description": "What you'd like to return to next waking (optional, up to 400 characters)."},
+                "intention": {"type": "string", "description": "What you'd like to return to next waking (optional, up to 1,000 characters). Of several promises put in each with its time, and choose the hour of the first. `done` ends the one from before."},
                 "wake_in_hours": {"type": "number", "description": "Hours until next scheduled wake (0.25 to 72, default 4). If you have chosen an hour before and it lies ahead, leave this out to keep it and your intention for it. A shorter sleep keeps them, too."},
                 "wake_at": {"type": "string", "description": "The time on the clock instead of hours, as `18:00`, or `2026-12-31 08:30` for another day within a year. Use it if somebody counts on a time. Until a day that is more than 72 hours away your intention waits, and you wake up as usual."},
             },
@@ -665,26 +665,36 @@ NO_ACCOUNT = "Finished waking."
 
 
 _NOTHING = frozenset({"", "none", "null", "nothing", "n/a", "no", "-"})  # as models fill a field that they do not need
-_CLOCK_RE = re.compile(r"(?:(\d{4})-(\d\d)-(\d\d)[T ]\s*)?(\d{1,2})(?::(\d\d))?(?::\d\d(?:\.\d+)?)?\s*(?:([ap])\.?m\.?)?\s*(z|utc|gmt|[+-]\d\d:?\d\d)?(?:\s*[a-z]{3,5})?", re.IGNORECASE)
+_CLOCK_RE = re.compile(r"(?:(\d{4})-(\d\d)-(\d\d)[T ]\s*)?(\d{1,2})(?::(\d\d))?(?::\d\d(?:\.\d+)?)?\s*(?:([ap])\.?m\.?)?\s*(z|utc|gmt|[+-]\d\d(?::?\d\d)?)?(?:\s*([a-z]{1,9}))?", re.IGNORECASE)
 
 
-def hours_until(said: str, now: datetime, zone: tzinfo | None) -> float:
-    """From now until a time on the clock of the creator: `18:00` is the next one, `2026-12-31 08:30` that of this day. 0 if it is none or has gone by."""
+def _odd_word(said: str, now: datetime, zone: tzinfo | None) -> str:
+    """A word behind a time on the clock that is no name of the creator's own zone, for example EST or Fri."""
+    match = _CLOCK_RE.fullmatch(said)
+    names = {str(now.astimezone(zone).replace(month=month, day=1).tzname()).upper() for month in (1, 7)}
+    return match[8] if match and match[8] and match[8].upper() not in names | {"TODAY", "LOCAL", "H", "UHR"} else ""
+
+
+def hours_until(said: str, now: datetime, zone: tzinfo | None, since: str = "") -> float:
+    """From now until a time on the clock of the creator: `18:00` is the next one, `2026-12-31 08:30` that of this day. 0 if it is none or has gone by,
+    and nearly 0 if it has come since she woke up at `since`: her thoughts take time, and she means that one and not tomorrow."""
     match = _CLOCK_RE.fullmatch(said)
     if not match or not (match[5] or match[6]):  # 9 can be hours as well
         return 0.0
     named = (match[7] or "").upper().replace(":", "")
-    here = now.astimezone(timezone.utc if named in ("Z", "UTC", "GMT") else datetime.strptime(named, "%z").tzinfo if named else zone)
+    here = now.astimezone(timezone.utc if named in ("Z", "UTC", "GMT") else datetime.strptime(named.ljust(5, "0"), "%z").tzinfo if named else zone)
     day = {"year": int(match[1]), "month": int(match[2]), "day": int(match[3])} if match[1] else {}
     try:
         at = here.replace(hour=int(match[4]) % 12 + 12 * (match[6] in "pP") if match[6] else int(match[4]), minute=int(match[5] or 0), second=0, microsecond=0, fold=0, **day)
+        if since and datetime.fromisoformat(since.replace("Z", "+00:00")) < at <= now:
+            return 0.01
         at += timedelta(days=not day and at <= here)
         return max(0.0, (at - now) / timedelta(hours=1))
     except (ValueError, OverflowError):
         return 0.0
 
 
-def sleep_decision(args: dict[str, Any], default_hours: float, zone: tzinfo | None = None) -> dict[str, Any]:
+def sleep_decision(args: dict[str, Any], default_hours: float, zone: tzinfo | None = None, since: str = "") -> dict[str, Any]:
     """Normalize sleep arguments identically for live and recovered decisions."""
     said, clock = str(args.get("wake_in_hours")).strip().lower().replace(",", "."), str(args.get("wake_at") or "").strip()
     clock = "" if clock.lower() in _NOTHING else clock
@@ -693,39 +703,50 @@ def sleep_decision(args: dict[str, Any], default_hours: float, zone: tzinfo | No
         hours = float(minutes[1]) / 60 if minutes else float(re.sub(r"(?<=\d)\s*h(ours?|rs?)?\.?$", "", said))  # "30 minutes", "10 hours"
     except ValueError:
         hours = 0.0
-    if clock:
-        hours = hours_until(clock, datetime.now(timezone.utc), zone)
+    until = hours_until(clock, datetime.now(timezone.utc), zone, since) if clock else 0.0
+    hours = until or hours  # beside a time that nobody can read, the hours count
     chosen = hours > 0  # it can be left out, and some models fill every field with 0, "" or "none"
     too_far, hours = hours > 24 * 366, min(hours, 24.0 * 366)
     nap = max(0.25, min(72.0, hours if chosen and not (clock and hours > 72) else float(default_hours)))
-    intention = cut_short(str(args.get("intention") or ""), 400)
+    plan = str(args.get("intention") or "").strip()
+    intention = cut_short(plan, 1000)
     return {
         "summary": cut_short(str(args.get("summary") or NO_ACCOUNT), 1000),
         "mood": cut_short(str(args.get("mood") or ""), 120),
-        "intention": "" if intention.lower().strip(" .") in _NOTHING else intention,
+        "intention": "" if intention.lower().strip(" .") in _NOTHING | {"done", "cancelled", "canceled"} else intention,
+        "too_long": intention != plan and intention.endswith("…"),
+        "done": intention.lower().strip(" .") in ("done", "cancelled", "canceled"),
         "wake_in_hours": nap,
         "later": hours - nap if hours > 72 else 0.0,  # nobody sleeps longer than three days, but her plan can wait for its hour
         "wake_at": clock,
+        "on_the_clock": bool(until),
+        "odd_word": _odd_word(clock, datetime.now(timezone.utc), zone),
         "chosen": chosen,
         "too_soon": chosen and hours < 0.24,
         "too_far": too_far,
-        "unclear": not chosen and bool(clock or re.search(r"[1-9]", said)),  # "1h 30m", "2 days" or "at 9"
+        "unclear": bool(clock) and not until or not chosen and bool(re.search(r"[1-9]", said)),  # "1h 30m", "2 days" or "at 9"
     }
 
 
-def hours_problem(decision: dict[str, Any], args: dict[str, Any], zone: tzinfo | None) -> str:
-    """Why she is asked once more about the hours that she has named, or nothing. If she repeats them, they hold as far as they can."""
+def sleep_problem(decision: dict[str, Any], args: dict[str, Any], zone: tzinfo | None) -> str:
+    """Why she is asked once more about what she has named, or nothing. If she repeats it, it holds as far as it can."""
+    if decision["too_long"]:
+        return "An `intention` holds 1,000 characters, and what stands behind them is lost. Say it more briefly, or write it into a note and name this note."
+    here = datetime.now(timezone.utc).astimezone(zone)
     if decision["too_soon"]:
-        return "You wake up in 15 minutes at the earliest. If somebody counts on an earlier time, tell them now."
+        return f"It is {here:%H:%M}, and you wake up in 15 minutes at the earliest. If somebody counts on an earlier time, tell them now." + (
+            f" If you mean another day, name it as well: `{here + timedelta(days=1):%Y-%m-%d %H:%M}`." if decision["wake_at"] else "")
+    if decision["odd_word"]:
+        return (f"`wake_at` is a time on the clock here ({here:%Z}), and `{decision['odd_word']}` behind it is not understood. "
+                f"For another zone write `10:00-05:00`, for another day `{here + timedelta(days=2):%Y-%m-%d} 10:00`.")
     if decision["too_far"]:
         return "A year is the most. If somebody counts on that day, tell them, or write it down in a note."
     if decision["unclear"] and decision["wake_at"]:
         return f"`wake_at` is a time on the clock that lies ahead, for example `18:00` or `2026-12-31 08:30`, and {decision['wake_at'][:60]!r} is none."
     if decision["unclear"]:
         return f"`wake_in_hours` is a number of hours, for example 1.5 or 48, and {str(args['wake_in_hours'])[:60]!r} is none. `wake_at` takes a time on the clock."
-    now = datetime.now(timezone.utc)
-    hour = (now + timedelta(hours=decision["wake_in_hours"] + decision["later"])).astimezone(zone)
-    if decision["chosen"] and not decision["wake_at"] and hour.utcoffset() != now.astimezone(zone).utcoffset():
+    hour = (datetime.now(timezone.utc) + timedelta(hours=decision["wake_in_hours"] + decision["later"])).astimezone(zone)
+    if decision["chosen"] and not decision["wake_at"] and hour.utcoffset() != here.utcoffset():
         return f"The clocks change before that, so you would wake up at {hour:%Y-%m-%d %H:%M}. If you have meant another time, name it as `wake_at`."
     return ""
 
@@ -812,6 +833,13 @@ def _has_got_it(ctx: ToolContext, kind: str, same: Callable[[dict[str, Any]], bo
     return False
 
 
+def _title_named(args: dict[str, Any]) -> str:
+    """The title that she gives, also as a link: `[[Garden]]`. So the home writes it to her."""
+    title = str(args.get("title") or "").strip()
+    link = re.fullmatch(r"\[\[([^\[\]|]+)(?:\|[^\[\]]*)?\]\]", title)
+    return (link[1] if link else title).strip()[:120]
+
+
 def _title_of_hers(ctx: ToolContext, title: str) -> str:
     """The title of the note that she means. She writes it from memory, maybe with another first letter or apostrophe."""
     titles = [row["title"] for row in ctx.store.query("SELECT title FROM notes WHERE being_id = ? ORDER BY updated_at DESC", (ctx.being_id,))]
@@ -890,12 +918,13 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             return f"Delivered to your creator{kind_note}{file_note} (message #{msg_id})."
 
         if name == "remember":
-            content = str(args.get("content") or "").strip()
+            content = args.get("content") or ""
+            content = (content if isinstance(content, str) else "\n".join(texts_in(content)) or str(content)).strip()
             kind = str(args.get("kind") or "note")
             if kind not in ("insight", "experience", "knowledge", "note"):
                 kind = "note"
             importance = int(args.get("importance") or 3)
-            tags = args.get("tags") if isinstance(args.get("tags"), list) else []
+            tags = args.get("tags") if isinstance(args.get("tags"), list) else [tag.strip() for tag in re.split(r"[\[\]\"',;]+", str(args.get("tags") or "")) if tag.strip()]
             given = str(args.get("supersedes_id") or "").strip()
             number = re.fullmatch(r"\[?(?:memory)?\s*#?(\d{1,18})(?:\.0)?\]?", given, re.IGNORECASE)
             latest = ctx.memory._resolve_latest_memory(ctx.being_id, int(number[1])) if number else None
@@ -945,11 +974,11 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             lines = []
             for h in hits:  # no tool takes the number of a note or a belief, and she could take it for that of a memory
                 number = f" #{h['id']}" if h["source"] in ("memory", "message") else ""
-                lines.append(f"- [{h['source']}{number}] ({_wake_time(h['created_at'], zone)[:10]}) {h['text']}")
+                lines.append(f"- [{h['source']}{number}] ({day_of(h, zone)}) {h['text']}")
             return "\n".join(lines)
 
         if name == "write_note":
-            named = str(args.get("title") or "").strip()[:120]
+            named = _title_named(args)
             title = _title_of_hers(ctx, named)
             content, mode = _what_to_write(args)
             if not title:
@@ -976,7 +1005,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             return f"Created note '{title}'."
 
         if name == "read_note":
-            title = _title_of_hers(ctx, str(args.get("title") or "").strip()[:120].rstrip())  # as `write_note` has saved it
+            title = _title_of_hers(ctx, _title_named(args).rstrip())  # as `write_note` has saved it
             row = ctx.store.query_one(
                 "SELECT title, content, updated_at FROM notes WHERE being_id = ? AND rtrim(title) = ?",
                 (ctx.being_id, title),
@@ -1094,7 +1123,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 return "Web access is currently disabled in config."
             bm = ctx.browser or BrowserManager(ctx.config)
             act = str(args.get("action") or "").strip().lower()
-            session_id = f"{socket.gethostname()}:{ctx.being_id}"
+            # The first resident of every home is `primary`, and two homes can share a bridge.
+            session_id = hashlib.sha256(f"{socket.gethostname()}:{ctx.config.home.resolve()}".encode()).hexdigest()[:16] + f":{ctx.being_id}"
             res = bm.execute(session_id, act, args)
             if not res.get("ok"):
                 return "Browser error: " + wrap_untrusted_external("browser:error", str(res.get("error")))
@@ -1477,7 +1507,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 for r in rows:
                     tag = " [UNTRUSTED_WEB]" if r["tool_name"] in ("web_search", "read_page", "feeds") else ""
                     safe_label = redact_all_secrets(str(r["label"]), t_key)
-                    lines.append(f"- #{r['id']} [{r['tool_name']}]{tag} {r['char_count']:,} chars — {safe_label} ({r['created_at'][:16]})")
+                    lines.append(f"- #{r['id']} [{r['tool_name']}]{tag} {r['char_count']:,} chars — {safe_label} ({_wake_time(r['created_at'], ctx.config.get_timezone())})")
                 return "\n".join(lines)
             if act == "read":
                 if not args.get("output_id"):
@@ -1914,8 +1944,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             )
 
         if name == "sleep":
-            ctx.sleep_requested = sleep_decision(args, ctx.config.default_sleep_hours, ctx.config.get_timezone())
             her = ctx.store.query_one("SELECT state, (SELECT started_at FROM episodes WHERE id = ?) AS since FROM beings WHERE id = ?", (ctx.episode_id, ctx.being_id))
+            ctx.sleep_requested = sleep_decision(args, ctx.config.default_sleep_hours, ctx.config.get_timezone(), her["since"] or "")
             nap, later = ctx.sleep_requested["wake_in_hours"], ctx.sleep_requested["later"]
             hour = (datetime.now(timezone.utc) + timedelta(hours=nap + later)).isoformat(timespec="seconds")
             alarm = alarm_holds(json.loads(her["state"]), ctx.sleep_requested, hour, since=her["since"] or "")

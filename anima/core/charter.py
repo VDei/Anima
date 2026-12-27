@@ -382,6 +382,11 @@ def _inbox_images(message: dict[str, Any]) -> str:
             "Inspect missing images by index before drawing conclusions.\n  " + "\n  ".join(hints))
 
 
+def day_of(found: dict[str, Any], zone: tzinfo | None) -> str:
+    """The day of something that she remembers. A note has only that of its last change, and she may have written the passage long before."""
+    return "last changed " * (found["source"] == "note") + _wake_time(found["created_at"], zone)[:10]
+
+
 def _wake_time(value: str, zone: tzinfo | None) -> str:
     if zone is not None and value:
         try:
@@ -438,9 +443,12 @@ def alarm_ahead(state: dict[str, Any], since: str = "") -> str:
 
 def alarm_holds(state: dict[str, Any], decision: dict[str, Any], hour: str, since: str = "") -> str:
     """The hour that she has chosen before, if it counts beside the `hour` that she has named now. A nap before it takes back nothing that she has
-    promised for it, nor does a longer sleep if it has come during this waking."""
-    alarm = alarm_ahead(state, since)
-    keeps_plan = bool(state.get("intention")) and not decision.get("intention") and (hour < alarm or alarm <= datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    promised for it, nor does a longer sleep if it has come during this waking. Many models say their plan again each time. Only with a time on the
+    clock they mean it for that time."""
+    alarm = "" if decision.get("done") else alarm_ahead(state, since)
+    plan, said = (str(one.get("intention") or "").strip(" .") for one in (state, decision))
+    keeps_plan = bool(plan) and (not said or said == plan and not decision.get("wake_at")) and (
+        hour[:16] <= alarm[:16] or alarm <= datetime.now(timezone.utc).isoformat(timespec="seconds"))
     return alarm if not decision.get("chosen") or keeps_plan else ""
 
 
@@ -518,11 +526,11 @@ def build_wake_message(
     elif state.get("intention"):
         parts.append(f"Intention you left yourself: {state['intention']}")
     if plan_due:
-        parts.append("The hour for it has come.")
+        parts.append("The hour for it has come. If a part of it is for later, name that part again with `sleep`.")
 
     if alarm := alarm_ahead(state):
         parts.append(f"You had chosen to wake up at {_wake_time(alarm, zone)}. " + (
-            "That and your intention still hold, unless you choose a later hour or name another intention with `sleep`. If you do, put into it what still matters." if state.get("intention") else
+            "That and your intention still hold, unless you choose a later hour or name another intention with `sleep`. If you do, put into it what still matters. If nothing of it does, name `done` as your `intention`." if state.get("intention") else
             "That still holds, unless you choose another hour with `sleep`."))
 
     if recent_conversation:
@@ -611,7 +619,7 @@ def build_wake_message(
         parts.append("\n## Memories That Surfaced Naturally")
         for mem in associative_memories:
             more = "`read_note` shows all of it" if mem["source"] == "note" else "use `recall` for full text"
-            parts.append(f"- [{mem['source']}] {_fit_text(mem['text'], 500, more)}")
+            parts.append(f"- [{mem['source']}] ({day_of(mem, zone)}) {_fit_text(mem['text'], 500, more)}")
 
     if recent_memories:
         seen = {m.get("id") for m in associative_memories if m.get("source") == "memory"}

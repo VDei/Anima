@@ -319,7 +319,7 @@ ExecStart=""", 1))
 @pytest.mark.parametrize("system", ["Darwin", "Linux"])
 def test_a_key_that_only_his_shell_knows_is_named_when_the_service_is_installed(tmp_path, services, monkeypatch, capsys, system):
     """`export OPENAI_API_KEY=...` stood in his shell, as OpenAI tells people. In the terminal she answered. The service had no key, and no letter got an answer any more."""
-    services(system)
+    file = services(system)
     (home := tmp_path / "a").mkdir()
     (home / ".env").write_text("ANTHROPIC_API_KEY=x\n")
     Config(home=home, telegram_bot_token="1:x").save()
@@ -329,6 +329,10 @@ def test_a_key_that_only_his_shell_knows_is_named_when_the_service_is_installed(
         assert cli.main(["--home", str(home), "service", "install", *more]) == 0
         said = capsys.readouterr().out
         assert "Only this shell knows GROQ_API_KEY, OPENAI_API_KEY, and the service does not." in said and "secret-value" not in said
+    if system == "Linux":  # his own file for the service holds it
+        (tmp_path / "my keys.env").write_text("OPENAI_API_KEY=x\n")
+        file.write_text(file.read_text().replace("ExecStart=", "EnvironmentFile=-%h/my keys.env\nExecStart=", 1))
+        assert cli.main(["--home", str(home), "service", "install"]) == 0 and "Only this shell knows GROQ_API_KEY, and" in capsys.readouterr().out
     for name in ("OPENAI_API_KEY", "GROQ_API_KEY"):
         monkeypatch.delenv(name)
     assert cli.main(["--home", str(home), "service", "install"]) == 0 and "Only this shell" not in capsys.readouterr().out

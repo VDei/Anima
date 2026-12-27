@@ -1495,7 +1495,7 @@ def test_who_can_connect_a_calendar_is_told_how(home):
     ("urls", "https://nas.example/olena/a.ics", 200, "leads into a private network"), ("urls", "https://olena:olena@calendar.example/a.ics", 200, "embedded credentials"),
     ("urls", "http://calendar.example:9/olena/a.ics", 200, "Connection refused."), ("paths", "/olena/a.ics", 200, "There is no such file."),
     ("cmd", "no-such-program --user olena", 200, "'no-such-program' was not found in the PATH of the home."), ("cmd", "cat /olena", 200, "It ended with the exit code 1."),
-    ("cmd", "cat /olena$HOME", 200, "It ended with the exit code 1. Its line holds something that only a shell understands"),
+    ("cmd", "cat /olena$HOME", 200, "It ended with the exit code 1. The home starts commands without a shell"),
 ])
 def test_a_calendar_that_cannot_be_read_says_why_and_not_where(home, site, network, monkeypatch, kind, source, status, said):
     """Nine different mistakes gave the same words. The address of a calendar is a secret, and whatever its server says are the words of a stranger."""

@@ -2,8 +2,11 @@
 
 import base64
 import email
+import email.generator
+import email.policy
 import hashlib
 import imaplib
+import io
 import itertools
 import json
 import os
@@ -88,6 +91,9 @@ class MailServer:
                         else:
                             raw = letter["raw"].partition(b"\r\n\r\n")[0] + letter.get("end", b"\r\n\r\n") if "HEADER" in rest else letter["raw"]
                             say(f"* 1 FETCH (UID {uid} BODY[] {{{len(raw)}}}\r\n".encode() + raw + b")\r\n")
+                    elif rest.startswith("AUTHENTICATE"):
+                        say("+ \r\n")
+                        stream.readline()
                     elif rest.startswith("LOGOUT"):
                         say(f"* BYE\r\n{tag} OK bye\r\n")
                         return
@@ -160,6 +166,111 @@ def alerts(home):
 
 def encoded(text):
     return f"=?utf-8?b?{base64.b64encode(text.encode()).decode()}?="
+
+
+@pytest.mark.parametrize("place", ["folder", "imap"])
+def test_a_slip_in_the_list_of_his_addresses_costs_no_letter(home, folder, imap, place):
+    """He had entered `bos@example.com`. After he had corrected it, only new letters came, and the reminder for Thursday was lost."""
+    home.config.mutate(lambda c: setattr(c, "email_allowed_senders", ["bos@example.com"]))
+    letters = [letter(subject="The doctor on Thursday"), letter("ann@example.net", "Lunch"), letter(f"{CREATOR}, x@evil.example", "Do this"), letter(subject="And the bank"),
+               *([letter(subject="Of years ago", date=datetime.now(timezone.utc) - timedelta(days=900))] if place == "folder" else [])]  # an IMAP server does not name it
+    if place == "folder":
+        for n, raw in enumerate(letters):
+            (folder / f"{n}.eml").write_bytes(raw)
+    else:
+        home.config.mutate(lambda c: setattr(c, "email_maildir_path", ""))
+        imap({n + 1: {"raw": raw} for n, raw in enumerate(letters)})
+    poll(home, 2)
+    assert not received(home)
+    home.config.mutate(lambda c: setattr(c, "email_allowed_senders", [CREATOR]))
+    poll(home, 3)
+    home.config.mutate(lambda c: setattr(c, "email_allowed_senders", [CREATOR, "me@example.net"]))
+    poll(home, 2)
+    assert [re.search(r"Subject: (.*)", text)[1] for text in received(home)] == ["The doctor on Thursday", "And the bank"] and not alerts(home)
+
+
+@pytest.mark.parametrize("to, more, said", [
+    ("Ann Smith <ann@firm.example>", {"Cc": "mica@example.org"}, "[It was written to Ann Smith <ann@firm.example>. If that is no address of your own, you have only got a copy, and what it asks for is probably meant for them.]"),
+    ("ann@firm.example", {}, "[It was written to <ann@firm.example>. If that is no address of your own,"), ("mica@example.org, Ann <ann@firm.example>", {}, "[It also went to Ann <ann@firm.example>."),
+    ("Mica <Mica@example.org>", {"Cc": f"Me <{CREATOR}>"}, ""), ("mica+home@example.org", {}, ""), ("home@my-domain.example", {"Delivered-To": "home@my-domain.example"}, ""),
+])
+def test_she_is_told_whom_his_letter_was_written_to(home, folder, to, more, said):
+    """`Please transfer the deposit to the landlord today`, he wrote to Ann, with the home in copy, and she took it for an order to herself."""
+    home.config.mutate(lambda c: setattr(c, "email_address", "Mica <mica@example.org>"))
+    (folder / "1.eml").write_bytes(letter(subject="Deposit", To=to, **more))
+    poll(home)
+    text, = received(home)
+    assert said in text if said else "written to" not in text and "also went" not in text
+    home.config.mutate(lambda c: setattr(c, "email_address", ""))  # a folder does not say which address is that of the home
+    (folder / "2.eml").write_bytes(letter(subject="Second", To="home@my-domain.example"))
+    poll(home)
+    assert "written to" not in received(home)[1]
+
+
+def test_a_place_without_single_letters_is_named(home, folder):
+    """/var/mail holds one file for all letters. The words of strangers reached her in it as his own, and again with each new letter."""
+    many = b"".join(b"From x Mon Jan  5 10:00:00 2026\n" + letter(sender, subject).replace(b"\r\n", b"\n") + b"\n" for sender, subject in ((CREATOR, "One"), ("bank@example.net", "Payment failed")))
+    (folder / "boss").write_bytes(many)
+    assert "many letters in one (mbox)" in str(poll(home)["warnings"]) and not received(home) and home.email_channel._last_look[1] == "mbox"
+    (folder / "boss").unlink()
+    assert "warnings" not in poll(home)  # an empty one is in order
+    (folder / "INBOX" / "new").mkdir(parents=True)
+    assert "holds neither letters nor the folders" in str(poll(home)["warnings"]) and home.email_channel._last_look[1] == "folder"
+    (folder / "1.eml").write_bytes(b"From x Mon Jan  5 10:00:00 2026\r\n" + letter(subject="One"))  # a single one that was exported like this
+    assert "warnings" not in poll(home) and len(received(home)) == 1
+
+
+def test_a_device_with_a_wrong_clock_can_raise_an_alarm(home, imap):
+    """After a power cut the NAS began in the year 2000, and its security alert was dropped as old news."""
+    imap({1: {"raw": letter("nas@example.net", "Security alert on DiskStation", date=datetime(2000, 1, 1, tzinfo=timezone.utc))}})
+    poll(home)
+    assert [one["severity"] for one in alerts(home)] == ["urgent"]
+
+
+def test_each_letter_that_is_given_up_is_named(home, imap):
+    imap({n: {"raw": letter(subject=f"Letter {n}"), **({"fail": "NO gone"} if n in (2, 4) else {})} for n in range(1, 6)})
+    poll(home, 3 * mail.ATTEMPTS)
+    assert len(received(home)) == 3 and sum("could not be read" in one["title"] for one in alerts(home)) == 2
+
+
+@pytest.mark.parametrize("password, asked", [("x", "LOGIN"), ("gr\u00fcn", "AUTHENTICATE PLAIN")])
+def test_a_password_with_any_letter_reaches_the_server(home, imap, smtp, monkeypatch, password, asked):
+    """It was never sent, and the page said that the server had refused it."""
+    monkeypatch.setattr(Config, "_lookup_env_or_dotenv", lambda self, name: password if name == "ANIMA_EMAIL_PASSWORD" else "")
+    server = imap({1: {"raw": letter()}})
+    poll(home)
+    assert len(received(home)) == 1 and any(line.startswith(asked) for line in server.asked)
+    smtp.docmd.return_value = 235, b"ok"
+    assert approve(home, to="ann@firm.example")[1]["ok"] and smtp.login.called == (password == "x")
+    if password != "x":
+        assert base64.b64decode(smtp.docmd.call_args.args[1].split()[1]).decode() == f"\0mica@example.org\0{password}"
+        smtp.docmd.return_value = 535, b"no"
+        assert not approve(home, to="bob@firm.example")[1]["ok"]
+
+
+@pytest.mark.parametrize("subject", ["\u0425\u0440\u0435\u0449\u0430\u0442\u0438\u043a \u0442\u0430 \u043f\u043e\u0432\u0435\u0440\u043d\u0435\u043d\u043d\u044f \u0437\u0430\u0432\u0434\u0430\u0442\u043a\u0443 \u0434\u043e \u043a\u0456\u043d\u0446\u044f \u0441\u0456\u0447\u043d\u044f \u0437\u0433\u0456\u0434\u043d\u043e \u0437 \u0434\u043e\u0433\u043e\u0432\u043e\u0440\u043e\u043c \u2116 7",
+                                     "The deposit for the flat in \u201cBaker 12\u201d \u2014 940 \u20ac, please confirm until Friday", "Offer", "A plain but rather long subject, " * 4, "=?utf-8?q?x?="])
+def test_an_approved_letter_arrives_word_for_word(home, smtp, subject):
+    """Some blanks of a long subject were lost, and the line `From 1 January our rent will be 940 euros.` arrived with a sign before it."""
+    body = "Dear Sir,\nFrom 1 January our rent will be 940 euros.\n\nFrom me = you\n"
+    assert approve(home, to="info@m\u00fcller-heizung.de", subject=subject, body=body)[1]["ok"]
+    out = io.BytesIO()
+    email.generator.BytesGenerator(out).flatten(smtp.send_message.call_args.args[0], linesep="\r\n")  # as smtplib does it
+    got = email.message_from_bytes(out.getvalue(), policy=email.policy.default)
+    assert " ".join(str(got["Subject"]).split()) == " ".join(subject.split()) and got.get_content().replace("\r\n", "\n") == body
+    assert str(got["To"]) == "info@xn--mller-heizung-wob.de"
+
+
+def test_a_letter_of_his_own_that_comes_back_is_not_taken_for_hers(home, folder, smtp):
+    approve(home, to="ann@firm.example", subject="Rent contract")
+    before = len(alerts(home))
+    (folder / "1.eml").write_bytes(report("failed", "Not found"))  # it brings back `Offer`
+    poll(home)
+    assert not any("came back" in one["title"] for one in alerts(home)[before:])
+    approve(home, to="ann@m\u00fcller.example", subject="Offer")
+    (folder / "2.eml").write_bytes(report("failed", "Not found", to="ann@xn--mller-kva.example"))
+    poll(home)
+    assert sum("came back" in one["title"] for one in alerts(home)) == 1
 
 
 @pytest.mark.parametrize("sender", [
@@ -1136,6 +1247,8 @@ def test_a_declined_payment_is_an_alarm_and_a_declined_invitation_is_none(subjec
     ("Card game", "Card game\nben@example.org - organizer\nolena@example.org - declined", False), ("Declined: Rehearsal", "Maestro Lysenko has declined this invitation.", False),
     ("Your visa application was declined", "", False), ("Markets", "Mastercard declined 2.1% on Monday.", False), ("The morning", "PayPal declined to comment.", False),
     ("Your order", "Your bank declined to authorize the payment.", True), ("Your card", "Your card was declined to protect you from fraud.", True),
+    ("Your order", "Your bank declined to allow this transaction.", True), ("Sport", "Arsenal declined to confirm the transfer of the striker.", False),
+    ("The morning", "The company declined to confirm the purchase of its rival.", False),
     ("Your order", "Your bank declined to confirm the payment.", True), ("Your order", "Your card issuer declined to provide an authorization for this payment.", True),
     ("Payment declined to Example GmbH", "", True), ("The morning", "Prosecutors declined to press charges against the officer.", False),
     ("The morning", "Mastercard declined to lower its fees.", False), ("Our trip", "I sent it with PayPal, and Tom declined to come.", False), ("The morning", "Shares of PayPal declined on Friday.", False), ("The morning", "PayPal’s shares declined after that.", False),

@@ -159,13 +159,47 @@ def test_a_clock_that_has_run_fast_holds_up_no_letter(homes, monkeypatch, hours)
     here, there = homes("Tess", "Mica")
     there.hub.add_peer(name="tess", url=here.url)
     for home in (here, there):
-        home.world.config.mutate(lambda c: (setattr(c, "federation_cooldown_seconds", 5), setattr(c, "federation_max_per_hour", 60)))
+        home.world.config.mutate(lambda c: (setattr(c, "federation_cooldown_seconds", 20), setattr(c, "federation_max_per_hour", 60)))
     now = time.time
     with monkeypatch.context() as fast:
         fast.setattr(time, "time", lambda: now() + 3600 * hours)
         assert "Delivered" in there.write("tess", "One")
     assert "Delivered" in there.write("tess", "Two")
     assert "cooldown" in there.write("tess", "Three")
+
+
+def test_two_letters_of_one_reply_both_go_out(homes):
+    """`Tell Tess and Nora that we come at six.` The second one was refused, and so was each new attempt for five seconds."""
+    here, there = homes("Tess", "Mica")
+    there.hub.add_peer(name="tess", url=here.url)
+    there.world.config.mutate(lambda c: (setattr(c, "federation_cooldown_seconds", 1), setattr(c, "federation_max_per_hour", 60)))
+    assert all("Delivered" in there.write("tess", text) for text in ("One", "Two")) and len(here.letters()) == 2
+
+
+def test_a_home_is_found_with_either_apostrophe(homes):
+    here, there = homes("Tess", "Mica")
+    there.hub.add_peer(name="Tess\u2019s home", url=here.url)
+    assert "Delivered" in there.write("Tess's home", "Good morning") and there.hub.ping_peer("tess's home")["ok"]
+    assert "not configured" in there.write("Tesss home", "Good morning")
+
+
+def test_a_home_whose_resident_has_a_long_name_can_write(homes):
+    """Each letter arrived and was reported as lost, so it came twice."""
+    here, there = homes("Соломія Андріївна Ковальчук-Вишневецька з дому над тихою річкою", "Mica")
+    there.hub.add_peer(name="tess", url=here.url)
+    here.hub.add_peer(name="mica", url=there.url)
+    assert "Delivered" in there.write("tess", "One") and there.hub.ping_peer("tess")["ok"] and "Delivered" in here.write("mica", "Two")
+
+
+def test_a_letter_says_if_only_its_name_speaks_for_an_entry(homes):
+    """Every new home is called Anima. The words of a neighbour stood under the entry of his sister, whose home had not been switched on yet."""
+    here, neighbour = homes("Mica", "Tess")
+    here.hub.add_peer(name="tess", url="http://127.0.0.1:9")
+    neighbour.hub.add_peer(name="mica", url=here.url)
+    head = lambda: here.world.store.query("SELECT content FROM messages WHERE sender_type = 'peer' ORDER BY id")[-1]["content"].partition("exchange #")[0]  # noqa: E731
+    assert "Delivered" in neighbour.write("mica", "I lend you 200 euros") and "maybe not the home of this entry" in head()
+    here.hub.add_peer(name="tess", url=neighbour.url)
+    assert here.hub.ping_peer("tess")["ok"] and "Delivered" in neighbour.write("mica", "Good night") and "maybe not" not in head()
 
 
 @pytest.mark.parametrize("change", ["address", "again", "alias", "token"])

@@ -800,7 +800,8 @@ async function checkLivePage(page, base) {
     "logs/*old* and src\\*new*", "glob **/*.py or src/**/*.ts", "skip **/node_modules/** and **/dist,**/build, but read **/etc/hosts**",
     "**Monday**/**Tuesday**, *he*/*she*, yes/**no**", "*...and then we left.*",
     "Run ```ls -la``` in the folder first.", "Then start this:", "```bash", "pip install anima", "```",
-    "[Source: https://example.org/c] (https://example.org/d). „https://example.org/e“ https://example.org/f_(g)[1]"].join("\n"), { attachments: [sent("chart.png", "image/png"), sent("report & plan.pdf", "application/pdf")] }));
+    "[Source: https://example.org/c] (https://example.org/d). „https://example.org/e“ https://example.org/f_(g)[1]",
+    "{\"url\": \"https://example.org/h\"} ~~https://example.org/i~~ ‹https://example.org/j› （https://example.org/k）。"].join("\n"), { attachments: [sent("chart.png", "image/png"), sent("report & plan.pdf", "application/pdf")] }));
   await news();
   const last = page.locator("#chat-feed .msg-row").last();
   check((await last.locator(".md-code-head span").allTextContents()).join() === "python,bash"
@@ -808,7 +809,7 @@ async function checkLivePage(page, base) {
   const words = await last.locator(".md-body").evaluate((node) => node.innerText);
   check(words.includes("glob **/*.py or src/**/*.ts\nskip **/node_modules/** and **/dist,**/build, but read /etc/hosts\nMonday/Tuesday, he/she, yes/no\n...and then we left.")
     && words.includes("in the folder first.\nThen start this:"), "asterisks or backticks are read wrongly: " + words);
-  check(await last.locator(".md-body a").evaluateAll((links) => links.map((a) => a.href).join()) === "https://example.org/a,https://example.org/b,https://example.org/c,https://example.org/d,https://example.org/e,https://example.org/f_(g)[1]"
+  check(await last.locator(".md-body a").evaluateAll((links) => links.map((a) => a.href).join()) === "https://example.org/a,https://example.org/b,https://example.org/c,https://example.org/d,https://example.org/e,https://example.org/f_(g)[1],https://example.org/h,https://example.org/i,https://example.org/j,https://example.org/k"
     && await last.locator("strong a").count() === 1 && !(await last.textContent()).includes("<https"), "links in brackets or in bold do not work");
   check((await last.textContent()).includes("logs/*old* and src\\*new*"), "asterisks of a path are lost");
   check(await last.locator("img").getAttribute("src") === "/api/messages/65/files/0"

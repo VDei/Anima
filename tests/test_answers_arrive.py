@@ -20,7 +20,7 @@ from anima.core.world import World
 from anima.providers.base import ProviderError, Reply, ToolCall, safe_json_loads
 from anima.providers.router import ModelRouter
 from anima.tools.connectors import wrap_untrusted_external
-from anima.tools.registry import ToolContext, execute_tool, hours_until, not_done
+from anima.tools.registry import ToolContext, execute_tool, hours_until, not_done, sleep_decision, sleep_problem
 from anima.tools.skills import SkillManager
 
 from homes import SILENT
@@ -1690,6 +1690,17 @@ def test_an_hour_in_five_days_holds(home):  # noqa: F811
     assert "The hour for it has come." in last()[0]["text"]
 
 
+def test_several_promises_fit_into_one_plan(home):  # noqa: F811
+    """He asked for seven reminders on one evening. After 400 characters the plan was cut off, and of the last two he never heard."""
+    plan = " ".join(f"At {hour}:30 remind him to call the school, the bank or his mother about the thing number {hour}." for hour in range(10, 17))
+    assert 400 < len(plan) < 1000 and goes_to_sleep(home, "Remind me of seven things.", summary="I will.", wake_in_hours=3, intention=plan)[1] == plan
+    rings(home)
+    prompt = home.router.complete_with_failover.call_args_list[-1].kwargs["messages"][0]["text"]
+    assert f"Intention you left yourself: {plan}\nThe hour for it has come. If a part of it is for later, name that part again with `sleep`." in prompt
+    _, kept = goes_to_sleep(home, "And of these!", summary="I will.", wake_in_hours=3, intention=plan * 2)
+    assert "An `intention` holds 1,000 characters, and what stands behind them is lost." in str(conversation(home)) and 900 < len(kept) <= 1000 and kept.endswith(" …")
+
+
 def test_an_earlier_hour_than_possible_is_told_to_him(home):  # noqa: F811
     """`The cake has to come out of the oven in five minutes. Remind me!` She slept a quarter of an hour, and he had not heard that it would be so."""
     said = [tool("message_creator", text="I will."), tool("sleep", summary="I will.", wake_in_hours="5 minutes", intention="The cake!"),
@@ -1712,6 +1723,27 @@ def test_the_home_counts_the_hours_until_a_time_on_the_clock(now, said, hours):
     assert hours_until(said, datetime.fromisoformat(now + "+00:00"), ZoneInfo("Europe/Kyiv")) == pytest.approx(hours, abs=1e-6)
 
 
+@pytest.mark.parametrize("said, hours", [("18:00", 0.01), ("2026-12-28 18:00", 0.01), ("17:57", 23.9), ("18:04", 1 / 60), ("2026-12-28 17:50", 0)])
+def test_a_time_that_has_come_while_she_was_awake_is_not_that_of_tomorrow(said, hours):
+    """`Remind me in two minutes`, he wrote at 17:57:42. She thought until 18:03, and the reminder came a day late."""
+    now, zone, since = datetime(2026, 12, 28, 16, 3, tzinfo=timezone.utc), ZoneInfo("Europe/Kyiv"), "2026-12-28T15:57:42+00:00"
+    assert hours_until(said, now, zone, since) == pytest.approx(hours, abs=1e-6)
+    assert hours_until("08:00", datetime(2026, 12, 28, 6, 0, 20, tzinfo=timezone.utc), zone, "2026-12-28T06:00:02+00:00") > 23.9  # each day at eight
+
+
+@pytest.mark.parametrize("args, chosen, asked", [
+    ({"wake_at": "10:00 EST"}, True, "`EST` behind it is not understood. For another zone write `10:00-05:00`"), ({"wake_at": "10:00 Fri"}, True, "`Fri` behind it"),
+    ({"wake_at": "10:00 EET"}, True, ""), ({"wake_at": "10:00 eest"}, True, ""), ({"wake_at": "10:00 +03"}, True, ""), ({"wake_at": "10:00 today"}, True, ""),
+    ({"wake_at": "tomorrow at 8", "wake_in_hours": 11}, True, "'tomorrow at 8' is none"), ({"wake_at": "tomorrow at 8"}, False, "'tomorrow at 8' is none"), ({"wake_in_hours": 11}, True, ""),
+])
+def test_what_cannot_be_read_is_asked_about_and_the_rest_counts(args, chosen, asked):
+    """`Remind me at 10:00 EST`, he wrote in Kyiv, and it came at ten in Kyiv. And with a time in words the hours beside it were thrown away."""
+    decision = sleep_decision(args, 4, zone := ZoneInfo("Europe/Kyiv"))
+    problem = sleep_problem(decision, args, zone)
+    assert decision["chosen"] == chosen and (asked in problem if asked else not problem or "The clocks change" in problem)
+    assert args != {"wake_at": "tomorrow at 8", "wake_in_hours": 11} or decision["wake_in_hours"] == 11
+
+
 @pytest.mark.parametrize("named, hours, wakes", [
     ({"wake_at": "CLOCK+7"}, 7, 7), ({"wake_at": "CLOCK+7", "wake_in_hours": 4}, 7, 7), ({"wake_at": "none", "wake_in_hours": 5}, 5, 5), ({"wake_at": "CLOCK+500"}, 500, 4),
     ({"wake_at": "CLOCK+1500"}, 1500, 4)])
@@ -1723,6 +1755,7 @@ def test_a_promise_for_a_time_on_the_clock_holds(home, named, hours, wakes):  # 
     alarm = home.get_being()["state"]["alarm"]
     assert in_hours(hours - 0.05) < alarm < in_hours(hours + 0.05) and in_hours(wakes - 0.05) < until < in_hours(wakes + 0.05)
     assert plan == "Remind him of the bank." and (wakes == 5 or alarm[17:19] == "00")  # to the minute
+    assert bool(home.get_being()["state"]["alarm_set_at"]) == (wakes == 5)  # only hours are counted from a clock that can be wrong
     assert goes_to_sleep(home, "How are you?")[1] == plan and home.get_being()["state"]["alarm"] == alarm
 
 
@@ -2006,7 +2039,7 @@ def test_a_nap_before_its_hour_takes_back_no_promise(home, nap, wakes, plan, hol
     assert in_hours(wakes - 0.1) < until < in_hours(wakes + 0.1) and now == plan and bool(state["plan_until"]) == bool(plan)
     assert not plan or in_hours(holds - 0.1) < state["plan_until"][plan] < in_hours(holds + 0.1) and state["alarm"] == state["plan_until"][plan]
     shown, *_, last = json.loads(home.store.query_one("SELECT messages FROM episodes ORDER BY id DESC LIMIT 1")["messages"])
-    assert "or name another intention with `sleep`. If you do, put into it what still matters." in shown["text"]
+    assert "If you do, put into it what still matters. If nothing of it does, name `done` as your `intention`." in shown["text"]
     assert f"waking in {wakes} hours" in last["content"] and ("still holds" in last["content"]) == (holds == 6)
 
 
@@ -2043,7 +2076,9 @@ def test_a_plan_is_dropped_with_its_hour(home):  # noqa: F811
     ({"wake_in_hours": 8}, {}, "Remind him of the bank.", 3), ({"wake_in_hours": 8}, {"wake_in_hours": 8}, "", 3), ({}, None, "Remind him of the bank.", 2),
     ({"intention": "Ask about his tea."}, {"intention": "Remind him of the bank. Ask about his tea."}, "Remind him of the bank. Ask about his tea.", 3),
     ({"wake_in_hours": 2, "intention": "Ask about his tea."}, {}, "Remind him of the bank.", 3), ({"wake_in_hours": 2}, None, "Remind him of the bank.", 2),
-    ({"wake_in_hours": 5, "intention": "Remind him of the bank, later."}, None, "Remind him of the bank, later.", 2),
+    ({"wake_in_hours": 5, "intention": "Remind him of the bank, later."}, {}, "Remind him of the bank.", 3),
+    ({"wake_in_hours": 2, "intention": "Remind him of the bank"}, {}, "Remind him of the bank", 2), ({"wake_in_hours": 5, "intention": "Remind him of the bank."}, {}, "Remind him of the bank.", 3),
+    ({"wake_in_hours": 3, "intention": "Remind him of the bank."}, {}, "Remind him of the bank.", 2), ({"wake_in_hours": 8, "intention": "Done."}, None, "", 2), ({"intention": "cancelled"}, None, "", 2),
 ])
 def test_a_promise_is_not_dropped_without_a_question(home, says, then, plan, requests):  # noqa: F811
     """`Remind me in three hours of the bank.` He wrote once more, she slept her usual four hours, and nobody said that her promise was gone with that."""
@@ -2054,7 +2089,36 @@ def test_a_promise_is_not_dropped_without_a_question(home, says, then, plan, req
     home.router.complete_with_failover.side_effect = lambda *a, messages, **k: (seen.append(str(messages[-1])), next(replies))[1]
     home.handle_creator_input("How are you?", wake_async=False)
     assert home.get_being()["state"]["intention"] == plan and len(seen) == requests
-    assert ('is gone: "Remind him of the bank."' in seen[-1]) == (requests == 3) and (then != {} or home.get_being()["next_wake_at"] == alarm)
+    assert bool(re.search('is (gone|moved to 20.*?): "Remind him of the bank."', seen[-1])) == (requests == 3)
+    assert then != {} or home.get_being()["state"]["alarm"][:16] == alarm[:16]
+
+
+@pytest.mark.parametrize("second, asked, wakes, plan", [
+    ({"wake_in_hours": 1, "intention": "Remind him of the cake."}, "put it into `intention` as well, each with its time, and name the first of these times.", 1, "Cake first, then the bank."),
+    ({"wake_in_hours": 5, "intention": "Remind him of the cake."}, "put it into `intention` as well, each with its time, and leave out `wake_in_hours` and `wake_at`.", 3, "Cake and bank."),
+    ({"intention": "Remind him of the cake."}, "put it into `intention` as well, each with its time. Then", 3, "Cake and bank."),
+    ({"wake_in_hours": 5}, "leave out `wake_in_hours` and `wake_at`. Then", 3, "Remind him of the bank."),
+])
+def test_whoever_follows_the_question_forgets_neither_promise(home, second, asked, wakes, plan):  # noqa: F811
+    """The bank at six, and an hour later: `And at four the cake!` She put both into her plan and left out the hours, as she was told, and the cake came at six."""
+    goes_to_sleep(home, "Remind me in three hours of the bank.", summary="I will.", wake_in_hours=3, intention="Remind him of the bank.")
+    replies = iter([tool("message_creator", text="Fine."), tool("sleep", summary="Yes.", **second),
+                    tool("sleep", summary="Yes.", **({} if plan.startswith("Remind") else {"intention": plan, **({"wake_in_hours": 1} if wakes == 1 else {})}))])
+    home.router.complete_with_failover.side_effect = lambda *a, messages, **k: next(replies)
+    home.handle_creator_input("And the cake!", wake_async=False)
+    assert asked in str(conversation(home)) and not list(replies)
+    assert in_hours(wakes - 0.1) < home.get_being()["next_wake_at"] < in_hours(wakes + 0.1) and home.get_being()["state"]["intention"] == plan
+
+
+@pytest.mark.parametrize("beside, wakes, plan", [({"wake_in_hours": 8}, 3, "Remind him of the bank."), ({"wake_in_hours": 1, "intention": "Ask about his tea."}, 1, "Remind him of the bank. Ask about his tea."),
+                                                 ({"wake_in_hours": 5, "intention": "Ask about his tea."}, 3, "Remind him of the bank. Ask about his tea.")])
+def test_a_promise_holds_if_nobody_could_ask_her_about_it(home, beside, wakes, plan):  # noqa: F811
+    """She named eight hours beside her answer in plain text. Asked about that, she wrote it properly and ended with a sentence, and the reminder was gone."""
+    goes_to_sleep(home, "Remind me in three hours of the bank.", summary="I will.", wake_in_hours=3, intention="Remind him of the bank.")
+    replies = iter([(Reply(text="Fine, thank you.", tool_calls=tool("sleep", summary="We talked.", **beside)[0].tool_calls), MAIN), tool("message_creator", text="Fine, thank you."), (Reply(text="I have answered."), MAIN)])
+    home.router.complete_with_failover.side_effect = lambda *a, **k: next(replies)
+    home.handle_creator_input("How are you?", wake_async=False)
+    assert in_hours(wakes - 0.1) < home.get_being()["next_wake_at"] < in_hours(wakes + 0.1) and home.get_being()["state"]["intention"] == plan and not list(replies)
 
 
 def test_a_promise_survives_two_questions_in_one_waking(home):  # noqa: F811
@@ -2430,8 +2494,21 @@ def test_letters_do_not_wait_longer_because_she_is_awake_for_something_else_mean
     assert letters_to_creator(home)[-1] == "ollama:small: the disk" and unread() == 3
     with home.store.tx() as c:
         c.execute("UPDATE episodes SET started_at=? WHERE status='failed'", (in_hours(-2.5),))
+        c.execute("INSERT INTO episodes(being_id, trigger, status, started_at, model, system_prompt, messages) VALUES ('primary', 'dream', 'done', ?, '', '', '[]')", (in_hours(-0.5),))
     ten_minutes_later(home)
     assert letters_to_creator(home)[-1] == "ollama:small: letters" and not unread()
+
+
+@pytest.mark.parametrize("hours, asked", [(500, False), (20, True)])
+def test_until_a_day_that_is_far_away_her_thoughts_are_her_own(home, hours, asked):  # noqa: F811
+    """After a promise for the seventh of January she was asked in each waking whether her thoughts were meant for him, six times a day."""
+    goes_to_sleep(home, "Remind me of the passport.", summary="I will.", wake_in_hours=hours, intention="Remind him of the passport.")
+    home.router.complete_with_failover.reset_mock()
+    home.router.complete_with_failover.side_effect = lambda *a, **k: (Reply(text="It is quiet.", tool_calls=tool("sleep", summary="Quiet.")[0].tool_calls), MAIN)
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET next_wake_at=?", (in_hours(-0.01),))
+    home.step_once()
+    assert ("What you write without `message_creator` is not sent." in str(conversation(home))) == asked and home.get_being()["state"]["intention"] == "Remind him of the passport."
 
 
 def test_a_silence_before_its_hour_takes_no_attempt_from_a_plan(home):  # noqa: F811
@@ -2656,6 +2733,25 @@ def test_a_computer_that_has_just_started_gets_time_to_connect(home, monkeypatch
     clock.ticks += 21
     home.pulse()
     assert steps.called
+
+
+@pytest.mark.parametrize("state, wakes", [({"alarm": 5, "alarm_set_at": ""}, 5), ({"alarm": 5, "alarm_set_at": -2}, 5), ({"alarm": 5, "alarm_set_at": 2.9}, 2), ({"alarm": 5}, 2)])
+@pytest.mark.parametrize("nap", [None, 4])
+def test_a_time_on_the_clock_stays_when_the_clock_is_set_right(home, monkeypatch, state, wakes, nap):  # noqa: F811
+    """She had named 18:00 while the clock was two hours fast. It was set right, and the reminder came at 16:00."""
+    clock = Clock(monkeypatch)
+    home._clock = clock.wall, clock.ticks
+    monkeypatch.setattr(home, "step_once", Mock(return_value=[]))
+    now = datetime.now(timezone.utc)
+    at = lambda hours: (now + timedelta(hours=hours)).isoformat(timespec="seconds")  # noqa: E731
+    state = {field: at(value) if value != "" else "" for field, value in state.items()}
+    with home.store.tx() as c:  # the clock is three hours ahead
+        c.execute("UPDATE beings SET last_wake_at=?, next_wake_at=?, state=json_patch(state, ?)", (at(2.9), at(nap or 5), json.dumps({**state, "intention": "The bank", "plan_until": {"The bank": at(5)}})))
+    clock.wall -= 3 * 3600 - 4
+    clock.ticks += 4
+    home.pulse()
+    after = home.get_being()
+    assert after["state"]["alarm"] == after["state"]["plan_until"]["The bank"] == at(wakes) and after["next_wake_at"] == at(nap - 3 if nap else wakes)
 
 
 def test_a_clock_that_was_ahead_does_not_let_her_oversleep(home, monkeypatch):  # noqa: F811

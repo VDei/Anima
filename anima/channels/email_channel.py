@@ -28,6 +28,7 @@ import smtplib
 import ssl
 import stat
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
@@ -73,10 +74,12 @@ ATTEMPTS = 5  # at a letter that cannot be read, before the later ones are read 
 OLD_NEWS = timedelta(days=14)  # how far back the first look into a mailbox goes
 _FAILED_CHECK_RE = re.compile(r"\bdmarc\s*=\s*fail\b", re.IGNORECASE)
 _NO_SERVER = "Inbox unavailable. The mail server could not be reached."
+_NO_LETTERS = "Mailbox folder unavailable. It holds neither letters nor the folders `new` and `cur` of a Maildir."
+_MANY_IN_ONE = "Partial inbox. The mail folder holds a file with many letters in one (mbox), which is not read. It needs one file for each letter (Maildir)."
 _NO_SIGN_IN = "Inbox unavailable. The mail server has refused the address or the password."
 _PROBLEMS = {  # of the mailbox itself, for the page. The other warnings are about single letters that have arrived
     "Mailbox folder unavailable.": "folder", "Partial inbox. A mailbox folder could not be checked.": "folder",
-    "Partial inbox. Some files could not be checked.": "folder", _NO_SERVER: "server", _NO_SIGN_IN: "login",
+    "Partial inbox. Some files could not be checked.": "folder", _MANY_IN_ONE: "mbox", _NO_LETTERS: "folder", _NO_SERVER: "server", _NO_SIGN_IN: "login",
     "Inbox unavailable. Could not select the mailbox.": "inbox", "Inbox unavailable. IMAP search failed.": "inbox",
     "Partial inbox. Some files could not be read.": "letters", "Partial inbox. Message size unavailable.": "letters",
     "Partial inbox. A message could not be retrieved.": "letters",
@@ -267,6 +270,20 @@ def _delivery_report(msg: Any) -> str | None:
     return None
 
 
+def _on_the_wire(address: str) -> str:
+    """An address with a name of its server that every mail server takes: `info@xn--mller-kva.de` for `info@müller.de`. Label by label, because the
+    codec `idna` takes the sharp s for two letters."""
+    name, _, domain = address.rpartition("@")
+    labels = unicodedata.normalize("NFC", domain).split(".")
+    return address if domain.isascii() else f"{name}@" + ".".join(one if one.isascii() else "xn--" + one.lower().encode("punycode").decode() for one in labels)
+
+
+def _people(msg: Any, header: str) -> list[tuple[str, str]]:
+    """The names and addresses in a line of recipients."""
+    lines = [_one_line(_decode_header_str(str(value)[:MAX_HEADER])) for key, value in msg.raw_items() if key.lower() == header.lower()]
+    return [(name, address) for name, address in email.utils.getaddresses(lines) if "@" in address][:50]
+
+
 def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
     msg = _take_apart(raw_bytes)
     msg_id = str(_first(msg, "Message-ID")).strip()
@@ -413,6 +430,9 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
         # Some servers write a line for each check. One that came with the letter can only make it less trusted.
         "failed_check": any(_FAILED_CHECK_RE.search(str(value)) for key, value in msg.raw_items() if key.lower() == "authentication-results"),
         "to_raw": to_raw,
+        "to": _people(msg, "To"),
+        "copies": _people(msg, "Cc"),
+        "delivered_to": _people(msg, "Delivered-To") + _people(msg, "X-Original-To"),
         "date_raw": date_raw[:100],
         "body": body.strip(),
         "shown": shown.strip(),
@@ -525,7 +545,7 @@ class EmailChannel:
         self.world.monitors.record_signal(
             being_id="primary", category="email", severity="normal", title=f"{what} in the mailbox could not be read",
             summary=f"{what} {why} and will be left out. Tell your creator, who can look into the mailbox with a mail program.",
-            dedup_key="email_unread",
+            dedup_key="",  # each one is given up only once
         )
 
     def _returned_letter(self, parsed: dict[str, Any]) -> dict[str, Any] | None:
@@ -538,6 +558,8 @@ class EmailChannel:
         elif not _POSTMASTER_RE.search(parsed["from_raw"]) or _ON_ITS_WAY_RE.search(parsed["subject"]):
             return None
         text = " ".join(" ".join(part[:50_000] for part in said).lower().split())  # a notice names the address near its beginning
+        back = {"".join(head["subject"].lower().split()) for file in parsed["attachments"] if (head := _parse_entry(file["bytes"]))
+                and head["subject"] != "(no subject)" and (head["from_raw"] or file["mime_type"].startswith("message/"))}
         found = []
         for row in self.world.store.query(
             "SELECT id, being_id, payload FROM pending_approvals WHERE action_type = 'send_email' "
@@ -546,7 +568,9 @@ class EmailChannel:
             sent = json.loads(row["payload"])
             letter = [str(sent.get(field) or "") for field in ("to", "subject", "body")]
             to, subject = email.utils.parseaddr(letter[0])[1].lower(), " ".join(letter[1].lower().split())
-            if to and re.search(rf"(?<![\w.+-]){re.escape(to)}(?![\w-]|\.\w)", text):
+            if back and "".join(subject.split()) not in back:
+                continue  # he has written that one himself
+            if to and re.search(rf"(?<![\w.+-])(?:{re.escape(to)}|{re.escape(_on_the_wire(to))})(?![\w-]|\.\w)", text):
                 named = subject and re.search(rf"(?<!\w){re.escape(subject)}(?!\w)", text)
                 found.append((0 if _letter_id(*letter) in text else 1 if named else 2, len(found), {**row, "to": to}))
         return min(found)[2] if found else None  # a notice mostly quotes the head of the letter. Otherwise it is taken for the newest one to this address
@@ -688,6 +712,8 @@ class EmailChannel:
             # Deliver corrections after the instructions they amend, across
             # batch boundaries too. Read-only previews show newest mail first.
             candidates.sort(key=lambda item: (item[0], item[1], str(item[2])), reverse=not incremental)
+            if not candidates and not maildir and any(not one.name.startswith(".") for one in root_files):  # mostly the folder above the Maildir
+                warn(_NO_LETTERS)
             def read_file(place: tuple[Path, str]) -> bytes | None:
                 rp, fkey = place
                 try:
@@ -698,6 +724,9 @@ class EmailChannel:
                             data = _too_large(stream.read(65536), size)
                     else:
                         data = rp.read_bytes()
+                    if data.startswith(b"From ") and re.search(rb"\n\r?\nFrom [^\r\n]* \d{4}\r?\n", data):  # the words of strangers would stand in a letter of his
+                        warn(_MANY_IN_ONE)
+                        return b""
                     if self._file_seen_key(rp, rp.stat()) == fkey:
                         return data
                     warn("Partial inbox. A message changed while it was being read.")
@@ -732,7 +761,10 @@ class EmailChannel:
         cursor_update: dict[str, Any] | None = None
         try:
             try:
-                conn.login(user, pwd)
+                if (user + pwd).isascii():
+                    conn.login(user, pwd)
+                else:  # imaplib takes only A to Z
+                    conn.authenticate("PLAIN", lambda _: f"\0{user}\0{pwd}".encode())
             except (imaplib.IMAP4.error, UnicodeError) as exc:
                 warn(_NO_SERVER if isinstance(exc, imaplib.IMAP4.abort) else _NO_SIGN_IN)
                 raise
@@ -1011,6 +1043,39 @@ class EmailChannel:
         allowed = addresses_in(" ".join(map(str, self.world.config.email_allowed_senders or [])))
         return bool(address) and address.encode("utf-8", "surrogatepass").lower() in {one.encode("utf-8", "surrogatepass").lower() for one in allowed}
 
+    def _who_else_has_it(self, letter: dict[str, Any]) -> str:
+        """A letter to somebody else, with the home in copy, would read like an order to her."""
+        cfg = self.world.config
+        own = {_only_address(str(address or "")).lower() for address in (cfg.email_address, cfg.email_username, *(one for _, one in letter["delivered_to"]))} - {""}
+
+        def others(people: list[tuple[str, str]]) -> list[str]:
+            found = [(name, address) for name, address in people if not self.is_creator_address(address) and re.sub(r"\+[^@]*", "", address.lower()) not in own | {
+                re.sub(r"\+[^@]*", "", one) for one in own}]
+            return [" ".join(f"{name} <{address}>".split()) for name, address in found]
+
+        to, copies = others(letter["to"]), others(letter["copies"])
+        if not own and len(to + copies) < 2:  # whoever stands there alone is probably the home itself
+            return ""
+        only = to and len(to) == len([one for one in letter["to"] if not self.is_creator_address(one[1])])  # and she does not stand there
+        names = cut_short(", ".join(to if only else to + copies), 300)
+        return "" if not names else (f"\n[It was written to {names}. If that is no address of your own, you have only got a copy, and what it asks for is probably meant for them.]"
+                                     if only else f"\n[It also went to {names}. What it asks for can be meant for them.]")
+
+    def _welcome_new_addresses(self) -> list[str]:
+        """He has corrected a slip in the list of his addresses, or has added one. What had come from there in the last two weeks was the mail of a
+        stranger, of which nobody was told. Now it comes as his own, but not what was old already at the first look."""
+        store, listed = self.world.store, sorted(map(str, self.world.config.email_allowed_senders or []))
+        if store.kv_get("email_listed", listed) == listed:
+            return listed
+        with store.tx() as c:
+            rows = c.execute("SELECT key, value FROM kv WHERE (key LIKE 'email_seen:%' OR key LIKE 'email_file_seen:%') AND value LIKE '\"%' AND updated_at > ?",
+                             ((datetime.now(timezone.utc) - OLD_NEWS).isoformat(timespec="seconds"),)).fetchall()
+            if his := [(row["key"],) for row in rows if self.is_creator_address(json.loads(row["value"]))]:
+                c.executemany("DELETE FROM kv WHERE key = ?", his)
+                c.execute("DELETE FROM kv WHERE key LIKE 'email_imap_cursor:%'")  # the others are known by their receipts
+            store.kv_set("email_listed", listed)
+        return listed
+
     def _legacy_multipart_seen(self, identity: tuple, attachments: list[dict], parts: list,
                                alternatives: list, reencoded: list[int]) -> bool:
         """Old receipts normalized each unencoded text part independently.
@@ -1081,6 +1146,7 @@ class EmailChannel:
         if not self.enabled:
             return {"skipped": "disabled", "creator_delivered": 0, "signals_created": 0, "urgent_wakes": 0}
 
+        listed = self._welcome_new_addresses()
         source = self.mailbox_key()
         channels = (cfg.email_channel_enabled, cfg.email_triage_enabled)
         self._more_waiting = False
@@ -1207,6 +1273,7 @@ class EmailChannel:
                     written = email.utils.parsedate_to_datetime(parsed["date_raw"])
                     earlier = written_earlier((written if written.tzinfo else written.replace(tzinfo=timezone.utc)).timestamp(), cfg.get_timezone())
                     header_line += f"\n{earlier}" if earlier else ""
+                header_line += self._who_else_has_it(parsed)
                 if parsed["omissions"]:
                     warnings.extend(parsed["receipt_omissions"])  # without the names of his files: a companion can read this at her monitor
                     header_line += "\n[Incomplete email. " + " ".join(parsed["omissions"]) + "]"
@@ -1267,7 +1334,7 @@ class EmailChannel:
                     urgent_wakes += bool(sig.get("woke_being"))
                 elif cfg.email_triage_enabled and not is_creator_sender:
                     triage = classify_email_triage(parsed["subject"], parsed["from_raw"], parsed["shown"])
-                    if triage["severity"] in ("urgent", "normal") and not self._is_old_news(parsed["date_raw"]):
+                    if triage["severity"] in ("urgent", "normal") and not (fkey and self._is_old_news(parsed["date_raw"])):  # an IMAP server has chosen by the day of arrival
                         raw_bits = [f"From: {parsed['from_raw']}", f"Date: {parsed['date_raw']}", f"Subject: {parsed['subject']}"]
                         if triage.get("amounts"):
                             raw_bits.append(f"Amounts: {', '.join(triage['amounts'])}")
@@ -1302,9 +1369,10 @@ class EmailChannel:
                             signals_created += 1
                         if sig.get("woke_being"):
                             urgent_wakes += 1
-                # Always mark processed mail seen (even when triage is disabled) so it is never re-parsed every tick.
+                # Always mark processed mail seen (even when triage is disabled) so it is never re-parsed every tick. With its sender: he may turn out to be the creator.
+                known = sender_addr if parsed.get("single_sender") and not self._is_old_news(parsed["date_raw"]) else ""
                 for key in keys:
-                    self.world.store.kv_set(key, True)
+                    self.world.store.kv_set(key, known or True)
 
         if cursor_update and not route_changed and still_current():
             with self.world.store.tx():
@@ -1322,6 +1390,8 @@ class EmailChannel:
                 if lost:
                     self._report_unread(f"{len(lost)} letters" if len(lost) > 1 else "A letter", f"could not be opened {ATTEMPTS} times")
         if not route_changed and still_current():
+            if self.world.store.kv_get("email_listed") is None:
+                self.world.store.kv_set("email_listed", listed)
             self._first_look()  # also if no letter has asked for it, because the next mailbox may be another one
         self._more_waiting = _is_full(entries) and not route_changed
 
@@ -1362,7 +1432,7 @@ class EmailChannel:
             raise RuntimeError("SMTP is not configured (set email_smtp_host, email_address, and ANIMA_EMAIL_PASSWORD).")
         if not to_addr or "@" not in to_addr or "\r" in to_addr or "\n" in to_addr:
             raise ValueError("Invalid recipient email address.")
-        _, clean_to = email.utils.parseaddr(to_addr.strip())
+        clean_to = _on_the_wire(email.utils.parseaddr(to_addr.strip())[1])
         if not clean_to or "@" not in clean_to or "\r" in clean_to or "\n" in clean_to:
             raise ValueError("Invalid recipient email address.")
         msg = EmailMessage()
@@ -1370,8 +1440,15 @@ class EmailChannel:
         msg["To"] = clean_to
         msg["Date"] = email.utils.format_datetime(datetime.now(timezone.utc))
         msg["Message-ID"] = email.utils.make_msgid(_letter_id(to_addr, subject, body), domain=email.utils.parseaddr(from_addr)[1].rpartition("@")[2] or "anima.local")
-        msg["Subject"] = str(subject or "(no subject)").replace("\r", "").replace("\n", " ")[:200]
+        subject = str(subject or "(no subject)").replace("\r", "").replace("\n", " ")[:200]
+        if subject.isascii() and "=?" not in subject:
+            msg["Subject"] = subject
+        else:  # where EmailMessage folds such a line, it loses or doubles some blanks
+            msg.set_raw("Subject", email.header.Header(subject, "utf-8", header_name="Subject").encode())
         msg.set_content(str(body or ""))
+        if re.search(r"(?m)^From ", msg.get_payload()):  # send_message() would write `>From `, as if it went into a file with many letters
+            msg.set_content(str(body or ""), cte="quoted-printable")
+            msg.set_payload(re.sub(r"(?m)^From ", "=46rom ", msg.get_payload()))
         tls_ctx = ssl.create_default_context()
         smtp = None
         sending = False
@@ -1382,7 +1459,13 @@ class EmailChannel:
                 smtp.starttls(context=tls_ctx)
             if self._smtp_settings() != settings:
                 raise RuntimeError("Sender account changed before login. Please request a new approval.")
-            smtp.login(user, pwd)
+            if (user + pwd).isascii():
+                smtp.login(user, pwd)
+            else:  # smtplib takes only A to Z
+                smtp.ehlo_or_helo_if_needed()
+                code, answer = smtp.docmd("AUTH", "PLAIN " + base64.b64encode(f"\0{user}\0{pwd}".encode()).decode())
+                if code != 235:
+                    raise smtplib.SMTPAuthenticationError(code, answer)
             if self._smtp_settings() != settings:
                 raise RuntimeError("Sender account changed before sending. Please request a new approval.")
             sending = True
@@ -1406,4 +1489,4 @@ class EmailChannel:
                         smtp.close()
                     except OSError:
                         pass
-        return {"ok": True, "to": to_addr.strip(), "subject": msg["Subject"]}
+        return {"ok": True, "to": to_addr.strip(), "subject": subject}

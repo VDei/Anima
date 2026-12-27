@@ -164,6 +164,7 @@ class World:
         self._sub_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._more_letters_until = 0.0
+        self._model_chosen: int | None = None
         self._clock = time.time(), time.monotonic()  # at the end of the last heartbeat
         self._opened = self._clock[1]
         self._network_from = 0.0  # monotonic time from which the network is probably there, see _look_at_the_clock()
@@ -365,6 +366,7 @@ class World:
                 else:
                     updated.extend(r["id"] for r in c.execute("SELECT id FROM beings ORDER BY rowid"))
                     c.execute(f"UPDATE beings SET {col} = ?", (full,))
+                self.store.kv_set("model_chosen", time.time_ns())  # for the running home, if this is `anima model` in a shell
                 if set_default:
                     setting = "default_model" if role == "primary" else col
                     save_model_default(self.store, self.config, setting, full)
@@ -978,6 +980,9 @@ class World:
                 being_now = self.get_being(being_id)
                 if not being_now or not being_now.get("wake_requested_at"):
                     return {"ok": True, "skipped": "automatic_prompt_disabled", "being_id": being_id}
+            if (chosen := self.store.kv_get("model_chosen")) != self._model_chosen:  # a model that rests is asked at once if he has chosen it anew
+                self._model_chosen = chosen
+                self.router.clear_cooldown()
             ways = self._ways(being_id)
             res = run_episode(
                 store=self.store,
@@ -1581,10 +1586,16 @@ class World:
                     "(SELECT 1 FROM episodes e WHERE e.being_id = beings.id AND e.ended_at > ?))", (utc_now(), utc_now()),
                 ):
                     state = json.loads(row["state"])
-                    state.update(alarm=earlier(state["alarm"]) if state.get("alarm") else "",
-                                 plan_until={plan: earlier(hour) for plan, hour in (state.get("plan_until") or {}).items()})
+                    alarm = state.get("alarm") or ""
+                    # A time on the clock was right from the start, and so was an hour that she had chosen before the clock ran fast.
+                    right = bool(alarm) and "alarm_set_at" in state and state["alarm_set_at"] <= utc_now()
+
+                    def moved(stamp: str, alarm: str = alarm, right: bool = right) -> str:
+                        return stamp if right and abs(datetime.fromisoformat(stamp) - datetime.fromisoformat(alarm)) <= timedelta(seconds=2) else earlier(stamp)
+
+                    state.update(alarm=alarm and moved(alarm), plan_until={plan: moved(hour) for plan, hour in (state.get("plan_until") or {}).items()})
                     c.execute("UPDATE beings SET next_wake_at = ?, state = ? WHERE id = ?",
-                              (earlier(row["next_wake_at"]), json.dumps(state, ensure_ascii=False), row["id"]))
+                              (moved(row["next_wake_at"]), json.dumps(state, ensure_ascii=False), row["id"]))
                     if retry := self.store.kv_get(f"signal_retry:{row['id']}"):
                         self.store.kv_set(f"signal_retry:{row['id']}", {key: stamp and earlier(stamp) for key, stamp in retry.items()})
         self._clock = wall, ticks

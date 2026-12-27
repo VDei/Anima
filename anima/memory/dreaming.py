@@ -50,7 +50,7 @@ def _extract_dream(text: str) -> dict[str, Any] | None:
                 found = None
             at += 1
             continue
-        found, at = (value, end) if value.keys() & _DREAM_KEYS else (found, at + 1)
+        found, at = ({**(found or {}), **value}, end) if value.keys() & _DREAM_KEYS else (found, at + 1)  # some write an object for each part
     return found
 
 
@@ -141,10 +141,11 @@ def consolidate_sleep(
         )
 
     digest = "\n\n".join(digest_parts)
-    existing_models = [] if stuck else sorted(store.query(  # first those of whom the wakings speak
+    # First those to which nights have added what they had not seen, so that they do not grow for ever. Then those of whom the wakings speak.
+    existing_models = [] if stuck else sorted(store.query(
         "SELECT subject, summary, caveat, confidence, evidence_count FROM mental_models WHERE being_id = ? ORDER BY updated_at DESC",
         (being_id,),
-    ), key=lambda m: Question(m["subject"]).answer(digest)[0], reverse=True)[:16]
+    ), key=lambda m: (len(m["summary"]) > 800, Question(m["subject"]).answer(digest)[0]), reverse=True)[:16]
     habit_row = store.query_one("SELECT profile FROM creator_habits WHERE being_id = ?", (being_id,))
     existing_habit_profile: dict[str, Any] = {}
     if life_partner_mode and habit_row:
@@ -193,7 +194,7 @@ def consolidate_sleep(
         else ""
     )
     habit_section = (
-        f"\nCurrent creator life & habit profile (dialectical — refine or omit if unchanged): "
+        f"\nCurrent creator life & habit profile (dialectical — refine, or omit if unchanged. A list that you write takes the place of the one here, so write all of it that still holds): "
         f"{json.dumps(existing_habit_profile, ensure_ascii=False)}"
         if existing_habit_profile
         else ""
@@ -329,7 +330,8 @@ def consolidate_sleep(
         )
         for mm in mental_models_in:
             known = c.execute("SELECT subject, summary, caveat FROM mental_models WHERE being_id = ? ORDER BY updated_at DESC", (being_id,)).fetchall()
-            old = next((m for m in known if m["subject"] == mm["subject"]), None) or next((m for m in known if one_key(m["subject"]) == one_key(mm["subject"])), None)
+            old = next((m for m in known if m["subject"] == mm["subject"]), None) or next(  # Роман is a man, and роман a novel
+                (m for m in known if one_key(m["subject"]) == one_key(mm["subject"]) and Question(m["summary"]).answer(mm["summary"])[0]), None)
             mm["subject"] = old["subject"] if old else mm["subject"]
             if old and mm["subject"] not in {m["subject"] for m in existing_models}:  # what the dream has not seen it cannot have refined
                 mm.update(summary=f"{old['summary']} {mm['summary']}", caveat=mm["caveat"] or old["caveat"])

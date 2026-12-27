@@ -1021,6 +1021,17 @@ def test_a_resident_is_addressed_by_her_whole_name(home, telegram, monkeypatch, 
         assert ("could not be received" in letter) == (way == "a file that cannot be had" and not words.startswith("/"))  # nothing is added to a command
 
 
+@pytest.mark.parametrize("base_url, sent", [("", True), ("https://api.openai.com/v1/", True), ("http://nas.local:8000/v1", False)])
+def test_his_voice_does_not_go_to_openai_if_a_server_of_his_own_has_this_name(home, telegram, monkeypatch, base_url, sent):
+    """He had entered his own server as `openai`, to keep everything at home. Its key and his recordings went to api.openai.com."""
+    for module in ("mlx_whisper", "faster_whisper"):
+        monkeypatch.setitem(sys.modules, module, None)
+    monkeypatch.setattr("anima.channels.telegram.shutil.which", lambda name: None)
+    monkeypatch.setattr(telegram, "_transcribe_multipart_whisper", heard := Mock(return_value="Good morning"))
+    home.config.mutate(lambda c: (c.api_keys.update(openai="sk-own"), base_url and c.providers.update(openai={"base_url": base_url})))
+    assert telegram._transcribe_voice(b"OggS") == ("Good morning" if sent else "") and heard.called == sent
+
+
 def test_a_message_that_holds_only_a_name_shows_her_what_he_answers(home, telegram):
     """Mica wrote that the dentist has moved. He answered with `@Nora`, as people do to show a message to somebody. Nora got nothing, and nobody said so."""
     connect(home)

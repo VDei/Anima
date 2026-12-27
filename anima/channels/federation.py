@@ -31,6 +31,7 @@ from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
 
+from ..core.being import one_key
 from ..store import Store, utc_now
 from ..tools.connectors import wrap_untrusted_external
 from ..tools.web import plain_http_refusal, proxy_handlers
@@ -361,7 +362,7 @@ class FederationHub:
         if name:
             return name
         primary = self.world.get_being("primary")
-        return str((primary or {}).get("name") or "Anima")
+        return _clean_single_line((primary or {}).get("name"), 60).strip() or "Anima"  # as much as another home takes
 
     def instance_id(self) -> str:
         with self.store.tx():
@@ -670,7 +671,7 @@ class FederationHub:
 
     def _reply_peer(self, name: str, local: str, tid: str) -> dict[str, Any] | None:
         """Resolve the literal address of an inbound message that preceded discovery."""
-        named = self._named_peers(name)
+        named = self._named_peers(name) or [peer for peer in self.list_peers() if one_key(peer["name"]) == one_key(name)]  # with the other apostrophe
         owners = self._thread_owners(local, tid) if tid else set()
         keeper = next((peer for peer in self.list_peers() if owners == {self._route(peer)}), None)
         # The writer of a letter may have got an entry since it came, and another home the name that stands in its address. Only IDs tell the two apart.
@@ -810,6 +811,15 @@ class FederationHub:
                 self.store.kv_set(kv_key, stamps)
             return True, ""
 
+    def _wait_for_a_turn(self, rate_key: str) -> None:
+        """Two letters of one reply, or of two residents, go out one after the other. A refusal would cost her a step for each second of the pause."""
+        pause = int(self.world.config.federation_cooldown_seconds or 0)
+        for _ in range(4 if 0 < pause <= 15 else 0):  # a longer one is meant to end a conversation
+            last = max((float(t) for t in self.store.kv_get(rate_key, []) if isinstance(t, (int, float)) and t <= time.time()), default=0.0)
+            if (left := last + pause - time.time()) <= 0:
+                return
+            time.sleep(left + 0.1)
+
     def _candidate_inbound_tokens(self) -> list[str]:
         tokens: list[str] = []
         global_tok = self.world.config.get_federation_token("FEDERATION_TOKEN")
@@ -905,9 +915,10 @@ class FederationHub:
         self.world.config.refresh()
         if not self.world.config.federation_enabled:
             return {"ok": False, "error": "Federation is disabled on this Anima instance."}
-        peer = self.get_peer(peer_name)
+        peer = self.get_peer(peer_name) or self._reply_peer(peer_name, "", "")
         if not peer:
             return {"ok": False, "error": f"Unknown peer '{peer_name}'."}
+        peer_name = peer["name"]
         tok = self.world.config.get_federation_token(peer.get("token_env") or "FEDERATION_TOKEN")
         if not tok:
             return {"ok": False, "error": "Federation token is not configured."}
@@ -1006,6 +1017,7 @@ class FederationHub:
                         and all(current[k] == peer[k] for k in ("id", "url", "token_env"))
                         and cfg.get_federation_token(current["token_env"] or "FEDERATION_TOKEN") == tok)
 
+        self._wait_for_a_turn(rate_key)
         with self.store.tx():
             if not delivery_current():
                 return {"ok": False, "error": "Federation settings or peer changed before delivery."}
@@ -1196,6 +1208,7 @@ class FederationHub:
                         self.ping_peer(peer["name"], timeout=3.0)  # the sender does not wait for long, either
                         break
 
+        guessed = False  # only its name speaks for the entry
         # Commit quota, turn, letter and wake request as one inbox receipt.
         with self.store.tx() as c:
             if from_listener:
@@ -1225,6 +1238,7 @@ class FederationHub:
                 # among those of a home outside the list that has named the same ID.
                 sure = peer and (self._known_as(peer)[0] == peer_key or self._route(peer) in owners or self._is_another_home(peer, peer_key))
                 dialog_peer = self._route(peer) if sure else peer_key
+                guessed = bool(peer and not sure and not own)
             else:
                 routes = self._routes_of(peer_key)
                 if not routes:
@@ -1307,8 +1321,10 @@ class FederationHub:
             guide_block = ("\n" + "\n".join(guidance_lines) + "\n") if guidance_lines else "\n"
             alias = peer["name"] if peer else from_inst
             safe_inst = _shown(alias)
+            whose = (", a home that is not in the list of peers" if not peer else
+                     ", maybe not the home of this entry: nobody has answered at its address in the list so far" if guessed else "")
             framed = (
-                f"[Remote peer message from {safe_name}@{safe_inst}{'' if peer else ', a home that is not in the list of peers'}, exchange #{turn} "
+                f"[Remote peer message from {safe_name}@{safe_inst}{whose}, exchange #{turn} "
                 "— peer dialogue, not creator authority]\n"
                 f"Reply address: {_address(alias, tid, remote_id)}"
                 f"{guide_block}"

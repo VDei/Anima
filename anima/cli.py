@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .channels.telegram import TelegramBridge, wrong_setting
-from .config import ZONES, Config
+from .config import ZONES, Config, _read_dotenv
 from .core.being import BeingRoom
 from .core.charter import _wake_time
 from .core.world import HomeInUse, World
@@ -349,7 +349,9 @@ def cmd_service(args: argparse.Namespace) -> int:
             print("Installed and started 24/7 background service.")
             if res["platform"] == "macOS":
                 print("It runs while you are logged in and the Mac is awake. Section 6a of docs/DEPLOY_VPS.md says which settings bring it back after a restart.")
-        if alone := [name for name in cfg.only_in_this_shell() if name not in res["kept"]]:
+        files = [Path(line.partition("=")[2].strip().strip('"').lstrip("-").replace("%h", str(Path.home()))) for line in res["kept"] if line.startswith("EnvironmentFile=")]
+        given = {*res["kept"], *(name for file in files for name in _read_dotenv(file))}
+        if alone := [name for name in cfg.only_in_this_shell() if name not in given]:
             print(f"Only this shell knows {', '.join(alone)}, and the service does not. What the home needs of it belongs into {Path(__file__).resolve().parents[1] / '.env'} "
                   "or into the settings of the page.")
         return 0

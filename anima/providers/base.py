@@ -68,7 +68,9 @@ class ToolCall:
     signature: str = ""  # Gemini's record of the thought behind the call, to be sent back with it
 
     def __post_init__(self) -> None:
-        self.name, self.arguments = _storable(self.name), _storable(self.arguments)
+        # Small models write `recall<|channel|>commentary`, `functions.recall` or `recall:0`. Another model would refuse the conversation with it.
+        name = re.sub(r"<\|.*|:\d+\Z", "", str(_storable(self.name)), flags=re.DOTALL).strip().removeprefix("functions.")
+        self.name, self.arguments = re.sub(r"[^\w-]", "_", name, flags=re.ASCII)[:64] or "_", _storable(self.arguments)
 
 
 @dataclass
@@ -249,7 +251,7 @@ def http_json(
 ) -> dict[str, Any]:
     """Perform a JSON HTTP/HTTPS request using pure stdlib."""
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-    req_headers = {"Accept": "application/json"}
+    req_headers = {"Accept": "application/json", "User-Agent": "Anima/1.0"}  # some services turn away the usual name of urllib
     if body is not None:
         req_headers["Content-Type"] = "application/json"
     if headers:
