@@ -19,23 +19,25 @@ from ..config import Config
 from ..store import Store, utc_now
 
 
-# Many models fill each field of a form, also if there is nothing new: `No new routines observed.` Such an entry begins with one of the first words and
-# holds no other than these. `No updates on weekends` and `No new routines, but he now swims on Saturdays` say something about him.
-_NO_WORDS = frozenset("no none nothing not same unchanged \u043d\u0435\u043c\u0430\u0454 \u043d\u0435\u043c\u0430 \u043d\u0456\u0447\u043e\u0433\u043e \u0431\u0435\u0437 \u043d\u0435 \u0436\u043e\u0434\u043d\u0438\u0445 \u0436\u043e\u0434\u043d\u043e\u0457".split())
-_WORDS_OF_THE_FORM = _NO_WORDS | frozenset(
-    "there any new other further additional significant major notable real clear specific particular concrete relevant enough yet so far as before at all still "
+# Many models fill each field of a form, also if there is nothing new: `No new routines observed.` Such an entry holds no other words than these, one of
+# them a `no`, and one that says what there is none of. `No updates on weekends`, `No daily updates` and `No new routines, but he now swims on Saturdays`
+# say something about him.
+_NO_WORDS = frozenset("no none nothing not same unchanged немає нема нічого без не жодних жодної жодного".split())
+_THINGS_OF_THE_FORM = frozenset(
     "routine routines preference preferences habit habits priority priorities hypothesis hypotheses observation observations insight insights information data evidence pattern patterns "
-    "entry entries item items detail details change changes changed update updates updated profile daily weekly life communication personal optional tentative "
-    "observed noted noticed detected identified found learned recorded mentioned emerged seen evident reported available applicable known discussed shared given to report add note identify "
+    "entry entries item items detail details change changes changed update updates updated nothing none unchanged same applicable observed noted noticed detected identified recorded "
+    "змін зміни звичок звички вподобань вподобання пріоритетів пріоритети інформації даних спостережень рутин рутини розпорядку нового нових помічено виявлено".split())
+_WORDS_OF_THE_FORM = _NO_WORDS | _THINGS_OF_THE_FORM | frozenset(
+    "there any new other further additional significant major notable noteworthy meaningful real clear specific particular concrete relevant enough yet so far as before at all still "
+    "profile optional tentative found learned mentioned emerged seen evident reported available known discussed shared given to report add note identify "
     "was were is are has have been be here today yesterday tonight now currently recently in his her their the this these that of for from about during since him he with and or "
     "creator creator's s episode episodes waking wakings conversation conversations period time "
-    "\u043d\u043e\u0432\u043e\u0433\u043e \u043d\u043e\u0432\u0438\u0445 \u0437\u043c\u0456\u043d \u0437\u0432\u0438\u0447\u043e\u043a \u0432\u043f\u043e\u0434\u043e\u0431\u0430\u043d\u044c \u043f\u0440\u0456\u043e\u0440\u0438\u0442\u0435\u0442\u0456\u0432 \u0456\u043d\u0444\u043e\u0440\u043c\u0430\u0446\u0456\u0457 \u0434\u0430\u043d\u0438\u0445 "
-    "\u0441\u043f\u043e\u0441\u0442\u0435\u0440\u0435\u0436\u0435\u043d\u044c \u043f\u043e\u043c\u0456\u0447\u0435\u043d\u043e \u0432\u0438\u044f\u0432\u043b\u0435\u043d\u043e \u0437\u0430\u0444\u0456\u043a\u0441\u043e\u0432\u0430\u043d\u043e \u0434\u043e\u0441\u0442\u0430\u0442\u043d\u044c\u043e \u043f\u043e\u043a\u0438 \u0449\u043e \u0441\u044c\u043e\u0433\u043e\u0434\u043d\u0456 \u0446\u044c\u043e\u0433\u043e \u0440\u0430\u0437\u0443".split())
+    "зафіксовано достатньо поки що сьогодні цього разу було були є у в й та і або новий нова нове нові інших інші суттєвих значних з'явилося з'явилось їх його її".split())
 
 
 def _says_nothing(text: str) -> bool:
-    words = re.findall(r"[\w']+", re.sub(r"\b(?:this|last|past)\s+(?:night|week|day|month)s?\b", " ", text.casefold().replace("\u2019", "'")))
-    return bool(words) and (words[0] in _NO_WORDS or words[0] == "there" and "no" in words[:3]) and _WORDS_OF_THE_FORM.issuperset(words)
+    words = set(re.findall(r"[\w']+", re.sub(r"\b(?:this|last|past)\s+(?:night|week|day|month)s?\b", " ", text.casefold().replace("\u2019", "'"))))
+    return bool(words & _NO_WORDS and words & _THINGS_OF_THE_FORM) and words <= _WORDS_OF_THE_FORM
 
 
 _NOTHING = {"", "-", "none", "null", "n/a", "nothing", "nothing new", "unchanged", "no change", "no changes"}

@@ -26,6 +26,9 @@ def test_parse_model_spec_and_think_tags() -> None:
     visible, thinking = split_think_tags("<think>internal plan</think>\nHello there!")
     assert visible == "Hello there!"
     assert thinking == "internal plan"
+    # The template of some models opens the tag itself, so that only its end stands in the reply.
+    assert split_think_tags("He asks for the train.\n</think>\n\n/message_creator At nine.") == ("/message_creator At nine.", "He asks for the train.")
+    assert split_think_tags("Plan A</think>Hello<think>and more") == ("Hello", "Plan A\n\nand more") and split_think_tags("5 < 7") == ("5 < 7", "")
 
 
 def test_openai_compat_unsloth_and_discovery(tmp_path: Path) -> None:

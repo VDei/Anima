@@ -10,7 +10,7 @@ import time
 import urllib.error
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -19,6 +19,7 @@ from anima.config import Config
 from anima.core.being import create_being_record
 from anima.core.world import World
 from anima.memory.lora import export_lora_dataset
+from anima.providers.base import ProviderError, Reply, ToolCall
 from anima.tools.registry import ToolContext, execute_tool
 
 
@@ -89,6 +90,31 @@ def test_an_answer_reaches_its_author_among_homes_of_one_name(homes, pinged, mom
     assert "Delivered" in mac.write(**address, text="The code is 4711.")
     assert [text for _, text in phone.letters()] == ["The code is 4711."] and not server.letters()
     assert "Delivered" in server.write("mac", "Hello") and "Delivered" in phone.write("mac", "Thanks")  # both can go on writing
+
+
+@pytest.mark.parametrize("empty", ["none", "null", "N/A", ""])
+def test_a_small_model_that_fills_every_field_can_write_to_two_homes(homes, empty):
+    """`Target being not found.` With `none` for a thread the first home got her letter, and no other one ever after."""
+    mac, phone, server = homes("Mac", "Phone", "Server")
+    for alias, home in (("phone", phone), ("server", server)):
+        mac.hub.add_peer(name=alias, url=home.url)
+        assert "Delivered" in mac.write(alias, "Hello", to_being=empty, thread_id=empty, topic=empty)
+        assert [text for _, text in home.letters()] == ["Hello"]
+
+
+def test_a_letter_to_another_home_is_sent_once_also_after_an_outage(homes):
+    """Her model fell asleep behind it. Ten minutes later it began with the same call, and the other home was woken twice."""
+    mac, phone = homes("Mac", "Phone")
+    mac.hub.add_peer(name="phone", url=phone.url)
+    call = lambda n: (Reply(tool_calls=[ToolCall(id=f"c{n}", name="message_peer", arguments={"peer": "phone", "text": "On Friday at ten."})]), "openai:main")  # noqa: E731
+    mac.world.set_paused(False)
+    mac.world.router.complete_with_failover = Mock(side_effect=[call(1), ProviderError("away", status=503)])
+    mac.world.wake_being("primary", "manual")
+    with mac.world.store.tx() as c:
+        c.execute("UPDATE beings SET next_wake_at='2026-01-01T00:00:00+00:00'")
+    mac.world.router.complete_with_failover = Mock(side_effect=[call(2), (Reply(tool_calls=[ToolCall(id="s", name="sleep", arguments={"summary": "Told."})]), "openai:main")])
+    mac.world.wake_being("primary", "schedule")
+    assert [text for _, text in phone.letters()] == ["On Friday at ten."]
 
 
 def test_nobody_is_told_to_send_an_answer_to_another_home_of_the_same_name(homes):

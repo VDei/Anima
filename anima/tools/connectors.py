@@ -1004,6 +1004,10 @@ def _expand_components(
                     ev["end"] = oe_dt.isoformat(timespec="seconds")
                     ev["_start_dt"] = os_dt
                     ev["_end_dt"] = oe_dt
+                    # Outlook writes a whole day from midnight to midnight, and so does Google when he is out of office.
+                    first, last = (dt.astimezone(default_tz if ev_tz is timezone.utc else ev_tz).strftime("%H:%M") for dt in (os_dt, oe_dt))
+                    if oe_dt - os_dt >= timedelta(hours=23) and first == "00:00" and last in ("00:00", "23:59"):
+                        ev["all_day"] = True
                     if cur.get("recurrence_id"):
                         ev["recurrence_id"] = cur["recurrence_id"].isoformat(timespec="seconds")
                         if cur.get("range_start"):
@@ -1081,7 +1085,7 @@ def _meetings(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def detect_calendar_conflicts(
     events: list[dict[str, Any]], *, now_utc: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Detect overlapping timed, non-cancelled events.
+    """Detect overlapping timed, non-cancelled events. What lasts a day or longer, like a week on call or a holiday, has room for the others.
 
     Where many go on at once, as at a conference, each is paired with the first ones of those that have begun before it.
     """
@@ -1091,7 +1095,7 @@ def detect_calendar_conflicts(
     for e in _meetings(events):
         start = e.get("_start_dt") or datetime.fromisoformat(e["start"])
         end = e.get("_end_dt") or datetime.fromisoformat(e["end"])
-        if end - start >= minute and (now_utc is None or end > now_utc):
+        if minute <= end - start < timedelta(hours=24) and (now_utc is None or end > now_utc):
             timed.append((e["start"], start, end, e.get("_source_id"), {k: e[k] for k in fields if k in e}))
     timed.sort(key=lambda entry: entry[0])
     conflicts = []

@@ -821,6 +821,51 @@ def test_a_calendar_that_numbers_its_entries_anew_at_each_export_tells_an_overla
     assert [category for _, category in told].count("calendar_conflict") <= 2 and min(at for at, category in told if category == "meeting_prep") <= 1
 
 
+def test_a_calendar_that_numbers_only_some_entries_anew_tells_an_overlap_once(home):
+    """Two calendars in one link: one of them gives new IDs at each export. She was woken every quarter of an hour for the same overlap."""
+    home.monitors.add_monitor(kind="calendar", name="Calendar")
+    for minutes in range(0, 24 * 60, 15):
+        calendar(home, event("steady", NOON + timedelta(days=3)), *(event(f"{name}{minutes}", NOON + timedelta(minutes=late), SUMMARY=name) for name, late in (("Interview", 0), ("Dentist", 30))))
+        home.monitors.tick_due(now_utc=NOON - timedelta(hours=24, minutes=-minutes))
+        an_hour_later(home)
+    assert len(signals(home, "calendar_conflict")) == 1
+
+
+def test_two_that_begin_together_are_told_in_a_full_calendar_too(home):
+    """`Tell me of my appointments a day before.` Ten later ones stood before them until they had begun."""
+    home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 1440})
+    calendar(home, *(event(f"Patient {n}", NOON + timedelta(minutes=40 * max(0, n - 1)), 30) for n in range(13)))
+    for minutes in range(12 * 60, -8 * 60, -15):
+        home.monitors.tick_due(now_utc=NOON - timedelta(minutes=minutes))
+        an_hour_later(home)
+    told = [row["summary"] for row in home.store.query("SELECT summary FROM life_signals WHERE category='meeting_prep'")]
+    assert all(any(f"Patient {n}\n" in f"{one}\n" or f"Patient {n} " in one for one in told) for n in range(13)), told
+
+
+def test_lessons_that_collide_each_week_wake_her_once_also_without_a_rule(home):
+    """The timetable of the university writes each date as an entry of its own."""
+    home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 0})
+    calendar(home, *(event(f"{name}-{week}", NOON + timedelta(weeks=week, minutes=late), 90, SUMMARY=name) for week in range(4) for name, late in (("Statistics", 0), ("Civil law", 45))))
+    for day in range(-1, 22):
+        home.monitors.tick_due(now_utc=NOON + timedelta(days=day))
+        an_hour_later(home)
+    assert [s["severity"] for s in signals(home, "calendar_conflict")] == ["urgent", "normal", "normal", "normal"]
+
+
+@pytest.mark.parametrize("begins, lasts, zone, told", [
+    (NOON.replace(hour=0), 7 * 24 * 60, "", 0), (NOON.replace(hour=0), 24 * 60, "", 0), (NOON.replace(hour=0), 24 * 60 - 1, "", 0), (NOON.replace(hour=5), 7 * 24 * 60, "", 0), (NOON.replace(hour=0), 24 * 60, "Europe/Kyiv", 0),
+    (NOON.replace(hour=1), 23 * 60, "", 1),
+])
+def test_a_holiday_that_is_written_with_times_overlaps_with_nothing(home, begins, lasts, zone, told):
+    """`Out of office` in Google always has times. She was woken for each dinner of his holiday, and at 23:35 of the night before."""
+    home.monitors.add_monitor(kind="calendar", name="Calendar")
+    calendar(home, event("Out of office", begins.replace(tzinfo=None) if zone else begins, lasts, zone=zone), event("Dentist", NOON))
+    home.monitors.tick_due(now_utc=NOON - timedelta(hours=24))
+    assert len(signals(home, "calendar_conflict")) == told
+    home.monitors.tick_due(now_utc=begins - timedelta(minutes=20))
+    assert any("Out of office" in row["summary"] for row in home.store.query("SELECT summary FROM life_signals WHERE category='meeting_prep'")) == (begins.hour > 0)
+
+
 def test_entries_that_differ_only_in_their_notes_stay_apart_too(home):
     """Two lessons at noon. From the second export on one of them was gone."""
     home.monitors.add_monitor(kind="calendar", name="Calendar")
@@ -1105,8 +1150,21 @@ def test_a_disk_that_stays_full_is_told_once_a_day_and_when_it_gets_worse(home, 
     assert count() == 3
 
 
+@pytest.mark.parametrize("disk", [100, 920])
+def test_a_memory_that_stays_full_is_told_once_a_day(home, monkeypatch, disk):
+    """The cache of ZFS counts as used. She was woken twenty times a day, eight of them at night."""
+    monkeypatch.setattr(monitors_module, "_read_linux_mem_pct", lambda: 94.0)
+    monkeypatch.setattr(monitors_module.shutil, "disk_usage", lambda path: SimpleNamespace(total=1000, used=disk, free=1000 - disk))
+    monitor = home.monitors.add_monitor(kind="system_metric", name="Server")
+    for hour in range(26):
+        home.monitors.run_monitor(monitor)
+        with home.store.tx() as c:  # an hour passes, and she has read it
+            c.execute("UPDATE life_signals SET created_at=strftime('%Y-%m-%dT%H:%M:%S+00:00', created_at, '-1 hour'), consumed_at=COALESCE(consumed_at, created_at)")
+    assert len(home.store.query("SELECT 1 FROM life_signals WHERE category='metric_alert'")) == 2
+
+
 def test_a_second_rise_of_the_load_on_one_day_is_told(home, monkeypatch):
-    """Only a full disk stays as it is for weeks."""
+    """It was over in between."""
     used = [95.0]
     monkeypatch.setattr(monitors_module, "_read_linux_mem_pct", lambda: used[0])
     monkeypatch.setattr(monitors_module.shutil, "disk_usage", lambda path: SimpleNamespace(total=1000, used=100, free=900))

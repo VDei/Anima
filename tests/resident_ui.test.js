@@ -1617,18 +1617,19 @@ test("in her browser she reads a page as it shows itself", () => withPage({}, as
   const form = await read(`<label>Name <input value="Ada"></label> <label for="to">Country</label> <select id="to"><option>Austria<option selected>Ukraine</select>
     <label><input type="checkbox" checked> News</label> <label><input type="checkbox"> Terms</label> <div role="checkbox" aria-checked="true">Insurance</div>
     <button role="switch" aria-checked="false" aria-label="Night mode"></button> <input type="password" value="a1B2" placeholder="Password"> <input type="submit" value="Send">
-    <label>Card <select><option>Visa<option>Master</select></label> <input name="q"> <textarea placeholder="Remarks">hello</textarea>`);
+    <label>Card <select><option>Visa<option label="Mastercard">Master</select></label> <input name="q"> <textarea placeholder="Remarks">hello</textarea>`);
   assert.deepEqual(form.elements.map(({ kind, label }) => `${kind}: ${label}`), ["input: Name = Ada", "select: Country = Ukraine (one of: Austria | Ukraine)", "input:checkbox: News (chosen)",
-    "input:checkbox: Terms (not chosen)", "checkbox: Insurance (chosen)", "switch: Night mode (not chosen)", "input:password: Password", "input:submit: Send", "select: Card = Visa (one of: Visa | Master)",
+    "input:checkbox: Terms (not chosen)", "checkbox: Insurance (chosen)", "switch: Night mode (not chosen)", "input:password: Password", "input:submit: Send", "select: Card = Visa (one of: Visa | Mastercard)",
     "input: q", "textarea: Remarks = hello"]);
   const page2 = await read(`<pre>web:\n  image: nginx\nall:\n\tgcc  -o x</pre><table><tr><td>a</td><td></td><td>c</td></tr></table>
     <iframe src="/ad" width="300" height="250"></iframe><iframe src="/pay?id=1" width="600" height="300"></iframe><iframe width="900" height="900"></iframe>`);
   assert.equal(page2.text, "web:\n  image: nginx\nall:\n\tgcc  -o x\na | | c");
   assert.deepEqual(page2.frames, ["http://shop.example/pay?id=1"]);
   // Elements that the site has made itself, one inside the other. What stands further up is read first.
-  const own = await read(`<h1>Shop</h1><x-foot></x-foot><x-card><b>In your basket: 1</b></x-card><script>
+  const own = await read(`<h1>Shop</h1><x-foot></x-foot><x-alert hidden></x-alert><div style="display: none"><x-alert></x-alert></div><x-card><b>In your basket: 1</b></x-card><script>
     const made = (name, html) => customElements.define(name, class extends HTMLElement { connectedCallback() { this.attachShadow({ mode: "open" }).innerHTML = html; } });
     made("x-price", "<style>b { color: red }</style><b>49 EUR</b>");
+    made("x-alert", "<style>:host([hidden]) { display: none }</style><p>Payment failed</p>");
     made("x-card", "<p>Teapot</p><x-price></x-price><p hidden>Sold out</p><slot></slot><button>Buy</button><table><tr><td>Tea</td><td></td><td>5</td></tr></table>");
     made("x-foot", "<a style='position: absolute; top: 700px' href='/help'>Help</a>");
   </script>`);

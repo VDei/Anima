@@ -78,7 +78,7 @@ _DOM_INSPECT_JS = r"""
     ).replace(/\s+/g, ' ').trim().slice(0, 80);
     const chosen = ['checkbox', 'radio'].includes(type) ? el.checked : el.getAttribute('aria-checked') && el.getAttribute('aria-checked') === 'true';
     if (typeof chosen === 'boolean') label += chosen ? ' (chosen)' : ' (not chosen)';
-    else if (tag === 'select') label += ` = ${[...el.selectedOptions].map((one) => one.text).join(', ')} (one of: ${[...el.options].map((one) => one.text).join(' | ').slice(0, 300)})`;
+    else if (tag === 'select') label += ` = ${[...el.selectedOptions].map((one) => one.label).join(', ')} (one of: ${[...el.options].map((one) => one.label).join(' | ').slice(0, 300)})`;
     else if (field && el.value && type !== 'password') label += ` = ${el.value.slice(0, 80)}`;
     let href = tag === 'a' ? String(el.href.baseVal ?? el.href) : '';  // within a picture (SVG) it is an object
     if (href.length > 2048) href = '(too long for open, so click it)';
@@ -86,7 +86,8 @@ _DOM_INSPECT_JS = r"""
     ref += 1;
   }
   // Between two cells of a table stands a tab, also behind an empty one. In a listing it is only an indent.
-  const own = roots.slice(1).map((root) => [root.host.getBoundingClientRect().top, [...root.children].filter((one) => window.getComputedStyle(one).display !== 'none')
+  const gone = (one) => one && (window.getComputedStyle(one).display === 'none' || gone(one.parentElement ?? one.getRootNode().host));
+  const own = roots.slice(1).filter((root) => !gone(root.host)).map((root) => [root.host.getBoundingClientRect().top, [...root.children].filter((one) => window.getComputedStyle(one).display !== 'none')
     .map((one) => one.innerText).join('\n')]).sort(([one], [other]) => one - other);
   let shown = [document.body ? document.body.innerText : '', ...own.map(([, text]) => text)].join('\n');
   for (const table of every('table')) {
@@ -362,7 +363,7 @@ class LocalPlaywrightController:
             page.on("response", lambda answer: answers.append(answer)
                     if answer.request.is_navigation_request() and answer.frame == page.main_frame else None)
             under_way, said = busy.setdefault(page, set()), questions.setdefault(page, [])
-            page.on("request", lambda asked: under_way.add(asked) if asked.resource_type in ("xhr", "fetch") else None)
+            page.on("request", lambda asked: under_way.add(asked) if asked.resource_type in ("xhr", "fetch", "script") else None)
             for end in ("requestfinished", "requestfailed"):
                 page.on(end, lambda asked: under_way.discard(asked))  # Playwright writes on the handler itself, which a method of a set does not allow
 
@@ -395,11 +396,10 @@ class LocalPlaywrightController:
         def _settle(page: Any, before: set[Any]) -> None:
             """A site that changes by its scripts asks its server first. Read before the answer, it looks as if nothing had happened.
             What was under way before does not count: a chat always waits for its next letter."""
-            until = time.monotonic() + 4.0
-            page.wait_for_timeout(100)
-            while busy[page] - before and time.monotonic() < until:
+            until, quiet = time.monotonic() + 4.0, 0
+            while quiet < 2 and time.monotonic() < until:  # one request can lead to the next: first the code of a view, then what it shows
                 page.wait_for_timeout(100)
-            page.wait_for_timeout(100)
+                quiet = 0 if busy[page] - before else quiet + 1
 
         def _inspect(page: Any) -> dict[str, Any]:
             try:
@@ -421,7 +421,7 @@ class LocalPlaywrightController:
                 "summary": "\n\n".join([*(questions[page].pop(0) for _ in questions[page][:]), _format_snapshot(snap)]),
             }
 
-        def _resolve_locator(page: Any, target: str) -> Any:
+        def _resolve_locator(page: Any, target: str, *, typing: bool = False) -> Any:
             raw = str(target or "").strip()
             if not raw:
                 raise ValueError("Missing target selector or '#N' element reference.")
@@ -429,7 +429,9 @@ class LocalPlaywrightController:
                 return page.locator(f'[data-anima-ref="{raw[1:]}"]').first
             if raw.isdigit():
                 return page.locator(f'[data-anima-ref="{raw}"]').first
-            ways = (lambda: page.get_by_text(raw, exact=True).locator("visible=true"), lambda: page.locator(raw),  # 'Details' is also the name of a tag
+            ways = (*((lambda: page.get_by_label(raw, exact=True), lambda: page.get_by_placeholder(raw, exact=True)) if typing else
+                      [lambda role=role: page.get_by_role(role, name=raw, exact=True) for role in ("button", "link")]),  # not the heading above it
+                    lambda: page.get_by_text(raw, exact=True).locator("visible=true"), lambda: page.locator(raw),  # 'Details' is also the name of a tag
                     lambda: page.get_by_text(raw, exact=False).locator("visible=true"))  # and 'Subscribe' not 'Unsubscribe'
             for way in ways:
                 with contextlib.suppress(Exception):  # what she names is no selector
@@ -527,7 +529,7 @@ class LocalPlaywrightController:
                         _settle(page, before)
                         reply_q.put(_inspect(page))
                     elif act == "type":
-                        loc = _resolve_locator(page, str(args.get("target") or args.get("selector") or ""))
+                        loc = _resolve_locator(page, str(args.get("target") or args.get("selector") or ""), typing=True)
                         text = str(args.get("text") or "")
                         if loc.evaluate("(one) => (one.closest('label')?.control ?? one).tagName", timeout=10_000) == "SELECT":
                             loc.select_option(label=text, timeout=10_000)

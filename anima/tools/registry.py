@@ -18,6 +18,7 @@ from typing import Any, Callable
 from ..core.being import BeingRoom, create_being_record, one_key, recover_model_default, resolve_being, update_being_identity
 from ..core.charter import _wake_time, alarm_holds, day_of, signal_title
 from ..core.habits import confidence_in, cut_short
+from ..core.plans import time_words
 from ..memory.lint import format_lint_report, format_lint_summary_line, lint_memory_graph
 from ..memory.recall import MemoryEngine, Question, cut_out
 from ..providers.router import ModelRouter
@@ -571,7 +572,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "config": {"type": "object", "description": "Settings of this kind (what holds without them). "
                            + " ".join(f"{kind}: {_monitor_settings(kind)}." for kind in MONITOR_SETTINGS)},
                 "interval_minutes": {"type": "integer", "description": "Check interval in minutes (default 15)."},
-                "cooldown_minutes": {"type": "integer", "description": "Alert dedup cooldown in minutes (default 60). A full disk is told once a day at most, or when it has got worse."},
+                "cooldown_minutes": {"type": "integer", "description": "Alert dedup cooldown in minutes (default 60). A disk or memory that stays full is told once a day at most, or when it has got worse."},
                 "monitor_id": {"type": "integer", "description": "Monitor ID (for remove/check_now)."},
                 "offset": {"type": "integer", "description": "Continue signals at the returned result offset."},
             },
@@ -720,7 +721,8 @@ def sleep_decision(args: dict[str, Any], default_hours: float, zone: tzinfo | No
         "too_long": intention != plan and intention.endswith("…"),
         "done": intention.lower().strip(" .") in ("done", "cancelled", "canceled"),
         "wake_in_hours": nap,
-        "later": hours - nap if hours > 72 else 0.0,  # nobody sleeps longer than three days, but her plan can wait for its hour
+        "later": (later := hours - nap if hours > 72 else 0.0),  # nobody sleeps longer than three days, but her plan can wait for its hour
+        "hour": (datetime.now(timezone.utc) + timedelta(hours=nap + later)).isoformat(timespec="seconds"),
         "wake_at": clock,
         "on_the_clock": bool(until),
         "odd_word": _odd_word(clock, datetime.now(timezone.utc), zone),
@@ -825,12 +827,14 @@ def _room_paths(ctx: ToolContext, args: Any) -> Any:
     return [absolute(arg) for arg in args]
 
 
-def _has_got_it(ctx: ToolContext, kind: str, same: Callable[[dict[str, Any]], bool]) -> bool:
-    """Small models repeat themselves. Whether she has sent this very letter in this waking, and nothing has come to her since that it could answer."""
+def _has_got_it(ctx: ToolContext, kind: str, same: Callable[[dict[str, Any]], bool], whom: str = "") -> bool:
+    """Small models repeat themselves. Whether she has sent this very letter in this waking, and has read nothing from them since that it could answer."""
     for letter in ctx.store.query("SELECT * FROM messages WHERE ? IN (sender_id, recipient_id) AND created_at >= (SELECT started_at FROM episodes WHERE id = ?) "
                                   "ORDER BY id DESC LIMIT 100", (ctx.being_id, ctx.episode_id)):
         if letter["sender_id"] != ctx.being_id:
-            return False
+            if letter["read_at"] and letter["sender_type"] == kind and whom in ("", letter["sender_id"]):
+                return False
+            continue
         if letter["recipient_type"] == kind and same(letter):
             return True
     return False
@@ -1347,7 +1351,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             expect_reply = _parse_bool(args.get("expect_reply"), default=True)
             text = _marked(text)
             stored_text = text if expect_reply else f"[FYI / closing note — no reply expected]\n{text}"
-            if _has_got_it(ctx, "being", lambda one: (one["recipient_id"], one["content"]) == (target["id"], stored_text)):
+            if _has_got_it(ctx, "being", lambda one: (one["recipient_id"], one["content"]) == (target["id"], stored_text), target["id"]):
                 return f"{target['name']} has got this very letter from you in this waking, so it was not sent once more."
             with ctx.store.tx() as c:
                 # Two who answer each other politely would never stop. Between homes the hourly limit ends that.
@@ -1437,6 +1441,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
 
         if name == "respond_relationship":
             from_id = str(args.get("from_being_id") or "").strip()
+            from_id = (resolve_being(ctx.store, from_id) or {}).get("id", from_id)
             decision = str(args.get("decision") or "").strip()
             note = str(args.get("note") or "").strip()
             if decision not in ("accepted", "declined"):
@@ -1582,6 +1587,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
         if name == "message_peer":
             if ctx.federation is None:
                 return "Federation hub is not available."
+            args = {key: "" if key in ("to_being", "thread_id", "topic") and str(value).strip().lower() in _NOTHING else value for key, value in args.items()}
             peer, words = str(args.get("peer") or "").strip(), str(args.get("text") or "").strip()
             letter = (one_key(peer), *(str(args.get(key) or "").strip() for key in ("to_being", "thread_id")), words)
             if letter in ctx.told_peers and _has_got_it(ctx, "peer", lambda one: one["content"].endswith(f"] {words}")):
@@ -1964,8 +1970,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             her = ctx.store.query_one("SELECT state, (SELECT started_at FROM episodes WHERE id = ?) AS since FROM beings WHERE id = ?", (ctx.episode_id, ctx.being_id))
             ctx.sleep_requested = sleep_decision(args, ctx.config.default_sleep_hours, ctx.config.get_timezone(), her["since"] or "")
             nap, later = ctx.sleep_requested["wake_in_hours"], ctx.sleep_requested["later"]
-            hour = (datetime.now(timezone.utc) + timedelta(hours=nap + later)).isoformat(timespec="seconds")
-            alarm = alarm_holds(json.loads(her["state"]), ctx.sleep_requested, hour, since=her["since"] or "")
+            state, hour = json.loads(her["state"]), ctx.sleep_requested["hour"]
+            alarm = alarm_holds(state, ctx.sleep_requested, hour, since=her["since"] or "",
+                                known=time_words(*(_wake_time(one, ctx.config.get_timezone()) for one in (state.get("alarm") or "", hour))))
             said = f"Next scheduled waking in {nap:.2g} hours." if ctx.sleep_requested["chosen"] or not alarm else ""
             if alarm:
                 said += f" The hour that you have chosen before still holds: {_wake_time(alarm, ctx.config.get_timezone())}."

@@ -43,7 +43,7 @@ def write_config(home: Path, **settings) -> None:
     ("email_allowed_senders", "me@example.org", "email_allowed_senders must be a JSON list"),
     ("providers", {"splash": "http://100.64.0.2:8000/v1"}, "providers.splash must be a JSON object"),  # the page stayed empty
     ("providers", "http://100.64.0.2:8000/v1", "providers must be a JSON object"),
-    ("tavily_api_key", False, 'tavily_api_key must be a text in quotes, or "" for none'), ("default_model", ["openai:x"], "default_model must be a text"),
+    ("tavily_api_key", True, 'tavily_api_key must be a text in quotes, or "" for none'), ("default_model", ["openai:x"], "default_model must be a text"),
 ])
 def test_a_slip_in_config_json_is_named_and_nothing_is_lost(tmp_path, name, value, said):
     write_config(tmp_path, server_mode=True)
@@ -135,6 +135,8 @@ def test_numbers_as_text_and_empty_values_are_understood(tmp_path):
     assert (cfg.quiet_hours_start, cfg.tts_speaking_rate) == (22, 1.1)  # and not their text
     write_config(tmp_path / "other", telegram_chat_id=4711, user_timezone=None)
     assert Config.load(tmp_path / "other").telegram_chat_id == "4711"  # and a text without its quotes
+    write_config(tmp_path / "other", fallback_model=False, telegram_bot_token=False, morning_briefing_time=False)  # as with the switches beside them
+    assert [getattr(Config.load(tmp_path / "other"), name) for name in ("fallback_model", "telegram_bot_token", "morning_briefing_time")] == [""] * 3
     saved = cfg.to_dict()
     assert (saved["quiet_hours_start"], saved["tts_speaking_rate"], saved["federation_listen_port"], saved["calendar_ics_paths"],
             saved["max_beings"]) == (22, 1.1, 8427, [], Config(home=tmp_path).max_beings)

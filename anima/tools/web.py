@@ -62,6 +62,7 @@ _CRED_KEY_NAMES = frozenset({
     "id_token", "auth", "auth_token", "password", "passwd", "pwd", "secret",
     "client_secret", "session", "session_id", "csrf", "csrf_token", "sig", "signature",
 })
+_ORDINARY_WORDS = frozenset({"key", "auth", "session", "sig", "signature"})  # `#auth` is a place on a page, and `?session=12` that of a parliament
 _BEARER_RE = re.compile(  # but no ordinary word, as in "bearer authentication"
     r"(?i)\bbearer\s+(?:(?=[A-Za-z._~+/-]*\d)[A-Za-z0-9._~+/-]{8,}|[A-Za-z0-9._~+/-]{24,})=*")
 _JWT_RE = re.compile(  # after a dash only up to the next one: from each `eyJ` to the end, a text full of them would take minutes
@@ -74,8 +75,11 @@ _KNOWN_KEY_RE = re.compile(
 _KV_SECRET_RE = re.compile(
     r"(?i)(\b(?:password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|"
     r"id[_-]?token|client[_-]?secret|auth[_-]?token|session[_-]?id|csrf[_-]?token|cookie|signature)\b"
-    r"['\"]?\s*[:=]\s*['\"]?)([^'\"\s&,;}\r\n]+)"
+    r"['\"]?\s*[:=]\s*['\"]?)((?=[^'\"\s&,;}]*\d)(?=[^'\"\s&,;}]*[A-Za-z])[^'\"\s&,;}\r\n]{8,})"  # no word, type or name of a variable
 )
+_ASSIGNED_RE = re.compile(  # `password=abc`, for what she sends out
+    r"(?i)\b(?:password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|auth[_-]?token|session[_-]?id"
+    r"|csrf[_-]?token|cookie|signature)=['\"]?[^'\"\s&,;}]")
 _OPAQUE_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]{40})(?=[a-z0-9_-]*[A-Z])(?=[A-Z0-9_-]*[a-z])(?=[A-Za-z_-]*\d)[A-Za-z0-9_-]+"
 )
@@ -232,10 +236,29 @@ def _raised(found: re.Match[str]) -> str:
 
 
 # What is crossed out, for example the old price beside the new one, and what somebody quotes.
-_STRUCK_RE = re.compile(r"<(s|strike|del)\b[^<>]*>((?:[^<]|<(?!/?(?:s|strike|del|p|div|tr|td|li|table)\b)[^<>]*>){1,300})</\1\s*>", re.IGNORECASE)
-_QUOTED_RE = re.compile(r"<blockquote\b[^<>]*>((?:[^<]|<(?!/?blockquote\b))*)</blockquote\s*>", re.IGNORECASE)
+_STRIKE_RE = re.compile(r"<(/?)(s|strike|del)\b[^<>]*>", re.IGNORECASE)
+_BLOCK_RE = re.compile(r"(</?(?:p|div|br|li|ul|ol|t[dhr]|table|tbody|h[1-6]|section|article|blockquote|pre)\b[^<>]*>)", re.IGNORECASE)
+_QUOTED_RE = re.compile(r"<blockquote\b[^<>]*>([^<]*(?:<(?!/?blockquote\b)[^<]*)*)</blockquote\s*>", re.IGNORECASE)  # in runs, or each character costs memory
 _LINE = r"(br|/?(?:p|div|li|tr|h[1-6]|ul|ol|table))\b"  # the tags at which a line begins or ends
 _LINE_BEGINS_RE = re.compile(rf"<{_LINE}[^<>]*>(?=(?:\s|<(?!{_LINE})[^<>]*>)*[^\s<])", re.IGNORECASE)
+
+
+def _with_strikes(markup: str) -> str:
+    """With `~~` around each piece that is crossed out, also if whole paragraphs are."""
+    begun: dict[str, tuple[int, int]] = {}
+    spans, parts, at = [], [], 0
+    for tag in _STRIKE_RE.finditer(markup):
+        if not tag[1]:
+            begun.setdefault(tag[2].lower(), tag.span())
+        elif first := begun.pop(tag[2].lower(), None):
+            spans.append((*first, *tag.span()))
+    for before, start, end, behind in sorted(spans):
+        if before >= at:  # and not within another one
+            parts.append(markup[at:before])
+            parts.extend(piece.replace(words, f"~~{words}~~") if n % 2 == 0 and (words := piece.strip()) and strip_tags(words).strip() else piece
+                         for n, piece in enumerate(_BLOCK_RE.split(_STRIKE_RE.sub("", markup[start:end]))))
+            at = behind
+    return "".join([*parts, markup[at:]])
 
 
 def _quoted(found: re.Match[str]) -> str:
@@ -249,7 +272,7 @@ def with_bars(markup: str) -> str:
     What is crossed out stands between `~~`, and what is quoted behind `>`.
     And a bar stands between the cells of each table that has an empty one. Without it, what stands behind that one moves into its column."""
     markup = _RAISED_RE.sub(_raised, markup)
-    markup = _STRUCK_RE.sub(lambda found: f"~~{found[2].strip()}~~" if strip_tags(found[2]).strip() else found[0], markup)
+    markup = _with_strikes(markup)
     for _ in range(5):  # one inside another
         markup, before = _QUOTED_RE.sub(_quoted, markup), markup
         if markup == before:
@@ -314,8 +337,8 @@ def _has_credential_params(parsed: urllib.parse.SplitResult | urllib.parse.Parse
     for part in (parsed.query, parsed.fragment):
         if not part:
             continue
-        for k, _ in urllib.parse.parse_qsl(part, keep_blank_values=True):
-            if k.strip().lower() in _CRED_KEY_NAMES:
+        for k, v in urllib.parse.parse_qsl(part, keep_blank_values=True):
+            if (name := k.strip().lower()) in _CRED_KEY_NAMES and v and (len(v) >= 8 or name not in _ORDINARY_WORDS):
                 return True
     return False
 
@@ -327,7 +350,7 @@ def contains_likely_secret(text: str, secret: str = "") -> bool:
         return False
     if secret and secret in s:
         return True
-    if _BEARER_RE.search(s) or _JWT_RE.search(s) or _KNOWN_KEY_RE.search(s) or _KV_SECRET_RE.search(s):
+    if _BEARER_RE.search(s) or _JWT_RE.search(s) or _KNOWN_KEY_RE.search(s) or _KV_SECRET_RE.search(s) or _ASSIGNED_RE.search(s):
         return True
     if _OPAQUE_TOKEN_RE.search(s):
         return True
@@ -698,6 +721,7 @@ def plain_http_refusal(url: str, what: str) -> str:
     return f"Plain http would show {what[0].lower()}{what[1:]} to anyone on the way. Use https://, or the Tailscale or local IP address."
 
 
+_NOT_SHOWN_RE = re.compile(r"<!--.*?(?:-->|\Z)|<noscript\b.*?(?:</noscript\s*>|\Z)", re.IGNORECASE | re.DOTALL)
 _LEADS_ON_RE = re.compile(
     r"""<meta\b(?=[^<>]*\bhttp-equiv\s*=\s*["']?refresh)[^<>]*\bcontent\s*=["'\s]*\d+\s*[;,]\s*(?:url\s*=\s*)?["']?([^"'<>\s]+)""", re.IGNORECASE)
 
@@ -846,9 +870,14 @@ def read_webpage(
             parser.feed(_ENDLESS_NUMBER_RE.sub("\ufffd", with_bars(decoded)) + "\n")  # after an & it would wait for more, and keep the last text to itself
             text = parser.get_text()
             title = re.sub(r"\s+", " ", parser.title).strip()
-            if hops and len(text) < 200 and (on := _LEADS_ON_RE.search(decoded)):  # a browser goes there by itself
-                there = urllib.parse.urljoin(resp.geturl(), unescape(on[1]))
-                return read_webpage(there, timeout=timeout, max_chars=max_chars, tavily_api_key=tavily_api_key, hops=hops - 1)
+            on = _LEADS_ON_RE.search(_NOT_SHOWN_RE.sub("", decoded)) if hops and len(text) < 200 else None
+            there = urllib.parse.urljoin(resp.geturl(), unescape(on[1])) if on else ""
+            here = urllib.parse.urlsplit(resp.geturl())
+            if there and urllib.parse.urlsplit(there)[:4] != (here.scheme, here.netloc, here.path or "/", here.query):  # a browser goes there by itself, and shows this one before
+                further = read_webpage(there, timeout=timeout, max_chars=max_chars, tavily_api_key=tavily_api_key, hops=hops - 1)
+                if not text:
+                    return further
+                text += f"\n[This page leads on to {further['url']}]\n{further['text'] if further['ok'] else further['error']}"
             bare = len(text) < 80 and re.search(r"<script\b", decoded, re.IGNORECASE)
         else:
             text = decoded.strip()

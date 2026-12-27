@@ -755,7 +755,9 @@ class Config:
                         continue
                     usual = getattr(cfg, key)
                     if isinstance(usual, str) and raw.get(key) is not None and not isinstance(raw[key], str):
-                        if isinstance(raw[key], bool) or not isinstance(raw[key], (int, float)):
+                        if raw[key] is False:  # as with the switches beside it
+                            raw[key] = ""
+                        elif isinstance(raw[key], bool) or not isinstance(raw[key], (int, float)):
                             raise ValueError(f'{key} must be a text in quotes, or "" for none')
                         raw[key] = str(raw[key])  # a number without quotes
                     if key in raw and isinstance(usual, bool) and not isinstance(raw[key], bool):

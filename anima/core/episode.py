@@ -45,7 +45,7 @@ from .charter import (
     signal_entries,
     signal_title,
 )
-from .plans import left_out, own_words, restates, with_hour
+from .plans import left_out, own_words, restates, says_more, time_words, with_hour
 
 log = logging.getLogger("anima.episode")
 
@@ -57,6 +57,7 @@ INBOX_HEADER = "(Home) New message(s) arrived while you are awake:"
 ALERTS_HEADER = "(Home) This has come up while you are awake:"
 _CUT_OFF = frozenset({"length", "max_tokens", "max_output_tokens", "incomplete", "model_context_window_exceeded"})  # why a reply ended, in the words of the services
 _SPOILED = frozenset({"malformed_function_call", "malformed_response", "unexpected_tool_call"})  # Gemini has got lost in a call of its own
+_CALL_AS_TEXT = re.compile(r"<tool_call>|<function=\w|\[TOOL_CALLS\]|\[TOOL_REQUEST\]|<\|channel\|>commentary to=|```tool_code")  # what a server hands on if it cannot read a call
 QUIET = "Quiet waking."
 REFUSED_WHOLE = "The model refused the whole request"
 LETTER_COMMAND = re.compile(r"[\s`*]*/message_creator[`*]*(?::[`*]*\s*|\s+)")  # small models set it as code, or with a colon
@@ -528,7 +529,7 @@ def _was_cut(reply: Any) -> bool:
 
 
 def _was_spoiled(reply: Any) -> bool:
-    return str(reply.stop_reason or "").strip().lower() in _SPOILED
+    return str(reply.stop_reason or "").strip().lower() in _SPOILED or not reply.tool_calls and bool(_CALL_AS_TEXT.search(reply.text))
 
 
 def _in_use(store: Store, model_spec: str, days: int = 2) -> bool:
@@ -993,6 +994,7 @@ def run_episode(
         federation=federation,
         creator_sent_voice=creator_sent_voice,
         on_event=on_event,
+        told_peers={tuple(one) for one in resume.get("told_peers", [])},
     )
 
     wrapup_notified = any(turn["role"] == "user" and "wrap-up steps left" in turn["text"] for turn in messages[1:])  # before an interruption
@@ -1208,8 +1210,8 @@ def run_episode(
         for asked in ("drop_asked", "nap_asked", "hours_asked"):  # what she decides now is something else
             resume.pop(asked, None)
         if before := resume.pop("asleep", None):  # her plan for the night did not know of it
-            if before.get("done") or plan_forgotten() or not (before.get("chosen") or before.get("asked")):
-                resume["asleep_before"] = before  # it counts only if she calls `sleep` again without another
+            if before.get("done") or plan_due or not (before.get("chosen") or before.get("asked")):
+                resume["asleep_before"] = before  # it counts only if she names no other. A plan that is due ends with this waking and not before
             else:
                 keep_promise(before)
 
@@ -1233,29 +1235,37 @@ def run_episode(
     def hour_of(decision: dict[str, Any]) -> str:
         """That she would wake up at with this decision, or that her plan would wait for. One that an earlier build has saved has fewer fields."""
         hours = float(decision.get("wake_in_hours") or config.default_sleep_hours) + float(decision.get("later") or 0)
-        return (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat(timespec="seconds")
+        return decision.get("hour") or (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat(timespec="seconds")
 
     def hours_in(decision: dict[str, Any]) -> dict[str, Any]:
-        """As she would name them. Nothing, if she has named none."""
-        return {"wake_in_hours": decision["wake_in_hours"] + decision.get("later", 0), "wake_at": decision.get("wake_at", "")} if decision.get("chosen") else {
-            "wake_in_hours": "", "wake_at": ""}
+        """As she would name them now: the model can have been away for an hour since she has decided. Nothing, if she has named none."""
+        if not decision.get("chosen"):
+            return {"wake_in_hours": "", "wake_at": ""}
+        left = datetime.fromisoformat(hour_of(decision)) - datetime.now(timezone.utc)
+        return {"wake_in_hours": max(0.01, left.total_seconds() / 3600), "wake_at": decision.get("wake_at", "")}
+
+    def beside_plan(decision: dict[str, Any]) -> tuple[str, str, frozenset[str], bool]:
+        """The hour of her plan and the one of this decision in words, how the first can stand in a sentence, and whether the decision only says the plan again."""
+        alarm, hour, said = alarm_ahead(state, since=began), hour_of(decision), decision.get("intention") or ""
+        at, named = (_wake_time(one, config.get_timezone()) for one in (alarm, hour))
+        its = time_words(at, day=bool(alarm) and (not decision.get("chosen") or _apart(alarm, hour) < 10))
+        return at, named, its, bool(said) and restates(state.get("intention", ""), said, its | time_words(named))
 
     def drops_plan(decision: dict[str, Any]) -> str:
         """What she is told before this decision drops or moves a plan whose hour lies ahead. Many models name some hours and some intention each time."""
         plan, alarm, said = state.get("intention", ""), alarm_ahead(state, since=began), decision.get("intention") or ""
         if not decision or decision.get("done") or not plan or not alarm or plan_unseen() or resume.get("drop_asked"):
             return ""
-        chosen, hour, same = decision.get("chosen", False), hour_of(decision), bool(said) and restates(plan, said)
+        chosen, hour, (at, named, its, same) = decision.get("chosen", False), hour_of(decision), beside_plan(decision)
         # `The meeting` can stand in `the meeting with Olena` and be another one. But only with a time on the clock she means something for certain.
         clock = decision.get("on_the_clock")
-        gone, first = "" if not said or same or not clock and not own_words(plan, said) else left_out(plan, said), chosen and hour[:16] < alarm[:16]
-        at, named = (_wake_time(one, config.get_timezone()) for one in (alarm, hour))
-        if not gone and hour[:16] == alarm[:16] or resume.get("nap_asked") and same and decision.get("on_the_clock"):  # that was her answer
+        gone, first = "" if not said or same or not clock and not own_words(plan, said, its) else left_out(plan, said, its), chosen and hour[:16] < alarm[:16]
+        if not gone and (hour[:16] == alarm[:16] or same and _apart(hour, alarm) < 10) or resume.get("nap_asked") and same and decision.get("on_the_clock"):  # that was her answer
             return ""
         if same and decision.get("on_the_clock"):
             return (f"\"{plan}\" is planned for {at} already. If it has moved to {named}, name this time once more. If it is meant for both, call `sleep` alone, "
                     "and both hold.")
-        if not gone and alarm_holds(state, decision, hour, since=began):  # `Not at six, please, already at four` looks like a nap. It can only come from him
+        if not gone and alarm_holds(state, decision, hour, since=began, known=its | time_words(named)):  # `Not at six, please, already at four` looks like a nap. It can only come from him
             return (f"With this call your plan stays at {at}, and you only wake up at {named} in between: \"{plan}\". If it is meant for {named} now, name that "
                     "time as `wake_at`. Then call `sleep` again." if same and first and trigger == "creator" and not resume.get("nap_asked") else "")
         if not gone and first and not same:
@@ -1268,16 +1278,16 @@ def run_episode(
                 + " Then call `sleep` again.")
 
     def keep_both(decision: dict[str, Any]) -> dict[str, Any]:
-        """What holds if she says no more about it: the plan and what is new, with the first of the two hours. The text names each time that she has
-        named on the clock, as the home has room for only one. Hours can be a habit."""
+        """What holds if she says no more about it: the plan and what is new, with the first of the two hours. The text names both, as the home has room
+        for only one. But hours can be a habit, and a promise that she only says at greater length must not come twice."""
         plan, said, alarm, hour = state["intention"], decision.get("intention") or "", alarm_ahead(state, since=began), hour_of(decision)
-        clock, same = decision.get("on_the_clock"), bool(said) and restates(plan, said)
-        kept = {**decision, "chosen": bool(decision.get("chosen")) and hour[:16] < alarm[:16], "asked": "hour" if said else "gone", "alone": {"intention": said, **hours_in(decision)}}
-        if not said or not (same and clock or not same and left_out(plan, said)):
+        clock, (at, named, its, same) = decision.get("on_the_clock"), beside_plan(decision)
+        kept = {**decision, "chosen": bool(decision.get("chosen")) and hour[:16] < alarm[:16], "asked": "hour" if said else "gone",
+                "alone": {"intention": said, "chosen": bool(decision.get("chosen"))}}
+        if not said or not (same and clock or not same and left_out(plan, said, its)):
             return kept
-        at, named = (_wake_time(one, config.get_timezone()) for one in (alarm, hour))
-        new = with_hour(said, named) if clock else said
-        return {**kept, "asked": "hour" if same else "new", "new": new, "intention": cut_short(f"{with_hour(plan, at)} {new}", 3000)}
+        whole, new = with_hour(plan, at), with_hour(said, named) if clock or decision.get("chosen") and not says_more(plan, said, its) else said
+        return {**kept, "asked": "hour" if same else "new", "new": new, "intention": cut_short(f"{whole} {new}" if left_out(new, whole) else whole, 3000)}  # nothing twice
 
     def completed(arguments: dict[str, Any]) -> dict[str, Any]:
         """What her `sleep` means behind one that was put off. Where she says nothing now, what she has said there still holds."""
@@ -1285,16 +1295,17 @@ def run_episode(
             return arguments
         # Was she asked about the hour of her plan, or about something new beside it? An earlier build has saved that in another form.
         said, asked, plan = decide(arguments), before.get("asked") if "alone" in before else "", state.get("intention", "")
-        silent = not said["intention"] and not said["done"]
+        silent, alone = not said["intention"] and not said["done"], before.get("alone") or {}
         if asked == "new" and said["done"] and resume.get("asleep"):  # her plan is. What is new holds
-            return {**arguments, **before["alone"]}
+            return {**arguments, "intention": alone["intention"], **hours_in({**before, "chosen": alone.get("chosen")})}
         both = before["intention"] if silent else ""
-        if asked == "new" and said["intention"] and (fresh := own_words(before["alone"]["intention"], plan)) and fresh <= own_words(before["alone"]["intention"], said["intention"]):
+        if asked == "new" and said["intention"] and (fresh := own_words(alone["intention"], plan)) and fresh <= own_words(alone["intention"], said["intention"]):
             at = _wake_time(alarm_ahead(state, since=began), config.get_timezone())  # she names only what was missing, maybe with its time
-            both = f"{with_hour(plan if restates(plan, said['intention']) else said['intention'], at) if not own_words(plan, said['intention']) else said['intention']} {before['new']}"
+            whole, its = said["intention"], time_words(at, day=True)
+            both = f"{whole if own_words(plan, whole, its) else with_hour(plan if restates(plan, whole, its) else whole, at)} {before['new']}"
         if asked in ("new", "hour") and both:
             if asked == "hour" and said["on_the_clock"]:  # her answer
-                return {**arguments, "intention": before["alone"]["intention"]}
+                return {**arguments, "intention": alone["intention"]}
             first = hour_of(before) if before.get("chosen") else alarm_ahead(state, since=began)
             if hour_of(said) > first if said["chosen"] else not said["unclear"]:  # both hold, with the first of the hours
                 arguments = {**arguments, **hours_in(before)}
@@ -1302,10 +1313,10 @@ def run_episode(
         if asked == "gone" and silent and said["on_the_clock"] and _apart(hour_of(said), hour_of(before)) > 10:
             return {**arguments, "intention": plan}  # she answers with the hour of her plan. Only if she says the same again, she drops it
         if asked == "hour" and said["intention"] and not said["chosen"] and not said["unclear"]:
-            for time in set(re.findall(r"\b(?:[01]?\d|2[0-3]):[0-5]\d\b", said["intention"])):  # `Remind him of the bank at 16:00.`
-                if _apart(hour_of(decide({"wake_at": time})), hour_of(decide(before["alone"]))) < 15:
-                    resume["drop_asked"] = True  # so there is nothing more to ask about it
-                    return {**arguments, "wake_at": time}
+            alarm, times = alarm_ahead(state, since=began), re.findall(r"\b(?:[01]?\d|2[0-3]):[0-5]\d\b", said["intention"])  # `Remind him of the bank at 16:00.`
+            near = lambda hour: next((time for time in times if _apart(decide({"wake_at": time})["hour"], hour) < 15), "")  # noqa: E731
+            if (there := near(hour_of(before))) and (not alarm or not near(alarm) or hour_of(before) < alarm):  # with both times in it, it begins with the first
+                return {**arguments, "wake_at": there}
         elif before.get("chosen") and not said["unclear"] and (
                 not said["chosen"] or silent and before.get("intention") and before.get("on_the_clock") and not said["on_the_clock"]):  # hours can be a habit
             arguments = {**arguments, **hours_in(before)}
@@ -1318,8 +1329,8 @@ def run_episode(
         a promise without a word."""
         if drops_plan(decision):  # she was asked about something else
             decision = keep_both(decision)
-        hour = hour_of(decision)
-        alarm = alarm_holds(state, decision, hour, since=began)
+        hour, (_, named, its, _) = hour_of(decision), beside_plan(decision)
+        alarm = alarm_holds(state, decision, hour, since=began, known=its | time_words(named))
         plan = decision.get("intention") or (state.get("intention", "") if alarm else "")
         if not alarm and decision.get("chosen"):
             alarm = hour
@@ -1328,6 +1339,14 @@ def run_episode(
         with store.tx() as c:
             c.execute("UPDATE beings SET state = json_set(state, '$.intention', ?, '$.alarm', ?, '$.alarm_set_at', ?, '$.plan_until', json(?)) WHERE id = ?",
                       (state["intention"], alarm, state.get("alarm_set_at", ""), json.dumps(state["plan_until"], ensure_ascii=False), being_id))
+
+    def together(first: dict[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:
+        """Two calls of `sleep` in one reply, as by a model that takes it for a tool that sets one reminder. Both hold, with the first of the hours."""
+        both = [first, said := decide(arguments)]
+        one, other = (with_hour(call["intention"], _wake_time(hour_of(call), config.get_timezone())) if call["chosen"] else call["intention"] for call in both)
+        if first["intention"] and said["intention"] and left_out(one, other):
+            return {**arguments, "intention": f"{one} {other}", **hours_in(min(both, key=lambda call: (not call["chosen"], hour_of(call))))}
+        return {**arguments, **({} if said["intention"] or said["done"] else {"intention": first["intention"]}), **({} if said["chosen"] else hours_in(first))}
 
     def ask_for_plan() -> str:
         nonlocal nudge_step, planned
@@ -1400,8 +1419,8 @@ def run_episode(
     ) -> None:
         nonlocal nudge_step
         said_done, again = name == "sleep" and decide(arguments)["done"], name == "sleep" and resume.get("put_off") == steps
-        if name == "sleep":
-            arguments = completed(arguments)
+        if name == "sleep" and not again:
+            arguments = together(ctx.sleep_requested, arguments) if ctx.sleep_requested else completed(arguments)
         # Only a local delivery holds the transaction across execution.
         with store.tx() if name == "message_creator" else nullcontext():
             # A room path can now point at an earlier draft or a later edit.
@@ -1409,8 +1428,9 @@ def run_episode(
             attachment = name == "message_creator" and str(arguments.get("file_path") or "").strip()
             if again:  # twice in one reply. She has not read yet why the first one was put off
                 result = "Sleep deferred: see the answer to your first call."
-                if left_out((said := decide(arguments))["intention"], (resume.get("asleep") or {}).get("intention") or ""):
-                    resume["asleep"] = keep_both(said) if state.get("intention") and alarm_ahead(state, since=began) else said
+                if not said_done:
+                    arguments, asleep = together(resume["first"], arguments), resume.get("asleep") or {}
+                    resume["asleep"] = {**(keep_both(decide(arguments)) if asleep.get("asked") else decide(arguments)), "summary": asleep.get("summary") or NO_ACCOUNT}
             elif attachment and recovering:
                 result = "File not sent. Verify the current file after restart before sending."
             elif name == "sleep" and resume.get("attachment_pending"):
@@ -1444,8 +1464,12 @@ def run_episode(
             elif name == "message_creator" and not attachment and not recovering and says_it_again(
                     str(arguments.get("text") or "").strip(), voice=_parse_bool(arguments.get("voice"), default=ctx.creator_sent_voice)):
                 result = "Delivered to your creator already: they have got this very letter in this waking, so it was not sent once more."
+            elif name == "mcp" and str(arguments.get("action") or "").strip().lower() == "call" and any(
+                    call["name"] == name and call["arguments"] == arguments for call in next(turn for turn in reversed(messages) if turn["role"] == "assistant")["tool_calls"][:index]):
+                result = "This very call stands twice in your reply, and it was carried out once: see above."
             else:
                 result = execute_tool(ctx, name, arguments)
+                resume["told_peers"] = sorted(ctx.told_peers)
             if (name == "message_creator" and not result.startswith("Delivered to your creator")
                     and resume.get("unsent", 0) < 3):  # a model that repeats its mistake may sleep in the end
                 if ctx.sleep_requested is not None:
@@ -1459,7 +1483,9 @@ def run_episode(
                 not_yet(ctx.sleep_requested)  # it came first in this reply, and she does not know yet that something else has failed
             resume["messaged"] = ctx.messaged_creator
             if name == "sleep" and result.startswith("Sleep deferred"):
-                resume["put_off"] = steps
+                resume.update(put_off=steps, first=decide(arguments), sleep=None)
+                resume.pop("wake_at", None)
+                ctx.sleep_requested = None  # an earlier call of this reply. What it said is in the one that was put off
             if name == "sleep" and ctx.sleep_requested is not None:
                 resume["sleep"] = ctx.sleep_requested
                 resume["wake_at"] = (datetime.now(timezone.utc) + timedelta(
@@ -1582,9 +1608,9 @@ def run_episode(
                 try:
                     reply, used_model = ask([*messages, {"role": "user", "text": hint}], max_tokens=room)
                 except ProviderError as exc:
-                    if not exc.refused:
+                    if not exc.refused and exc.status != 408:
                         raise
-                    break  # the server does not allow that many
+                    break  # the server does not allow that many, or it takes too long to write them
             tried_key, unanswered = f"tried:{being_id}", ""
             silent = not reply.tool_calls and not reply.text.strip()
             if silent and unanswered_yet():
@@ -1803,7 +1829,9 @@ def run_episode(
 
         # Finalize episode
         before = resume.get("asleep_before") or {}
-        sleep_info = dict(ctx.sleep_requested or resume.get("asleep") or (before if before.get("intention") else {}))
+        sleep_info = dict(ctx.sleep_requested or resume.get("asleep") or (before if before.get("intention") or before.get("chosen") else {}))
+        if not ctx.sleep_requested and sleep_info.get("chosen"):  # as many hours as are left of them
+            sleep_info.update({name: value for name, value in decide(hours_in(sleep_info)).items() if name in ("wake_in_hours", "later", "hour")})
         sent_texts = delivered_creator_messages(store, being_id, episode_id)
         # Journal text stays available for DREAM and the journal view only.
         fallback_text = " / ".join(sent_texts[-2:])[:280]
@@ -1824,7 +1852,8 @@ def run_episode(
         latest_state = json.loads(latest["state"]) if latest else state
         # The hour that she has chosen herself holds if another waking came before it, for example a letter. If it has come during this one, she
         # is woken at once.
-        alarm = alarm_holds(latest_state, sleep_info, hour, since=min(began, ended))  # the clock can have been set right meanwhile
+        known = time_words(*(_wake_time(one, config.get_timezone()) for one in (latest_state.get("alarm") or "", hour)))
+        alarm = alarm_holds(latest_state, sleep_info, hour, since=min(began, ended), known=known)  # the clock can have been set right meanwhile
         # Her plan holds until its hour, and then ends with the first waking in which she has done anything, whatever has woken her: a model can
         # return nothing or only words. It also ends whenever she goes to sleep without a new one, unless she could not see it.
         # If no model has a word for it, she tries again for half a day.

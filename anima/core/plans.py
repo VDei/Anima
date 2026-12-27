@@ -1,13 +1,33 @@
 """Comparing plans. A resident has one at a time, a text with one hour, and many models write it anew in each waking: in another order, in other words,
-with something new in the middle of it, or without what they have done meanwhile."""
+with its time in it, with something new in the middle of it, or without what they have done meanwhile."""
 
 from __future__ import annotations
 
 import re
 from collections import Counter
+from functools import lru_cache
 
 _HOUR = r"\(20\d\d-\d\d-\d\d \d\d:\d\d[^()]*\)"  # as with_hour() writes it
 _PARTS_RE = re.compile(rf"\S.*?(?:[.!?;](?=\s|\Z)(?:\s*{_HOUR})?|\n|\Z)", re.DOTALL)
+# What nearly every plan says, in English, Ukrainian and Russian: that she reminds somebody, and the small words around that. All others can make the
+# difference between two promises, as in `vitamin C` and `vitamin D`, `read` and `send`, `before` and `after`.
+_SAID_ANYWAY = frozenset("""
+a about am an and are at be by for has have i is it its me my of please s that the to
+а в для за з зі із й i і ласка мене мені мій мого моєму моя на о об про та треба потрібно у це що щоб я
+будет и из мне меня мой моего моему надо нужно с со что чтобы это
+""".split())
+_REMINDING = "remind reminder tell promise creator нагадати нагадування нагадаю сказати обіцяти творець напомнить напоминание сказать обещать создатель".split()
+_PEOPLE = {word: number for number, words in enumerate((
+    "he him his він його йому ним нього он его ему него", "her hers she вона її їй нею неї она ее ей ней", "their them they вони їх їм ними них они их им ними",
+)) for word in words.split()}
+_DAYS = frozenset("""
+afternoon evening midnight morning night noon today tomorrow tonight monday tuesday wednesday thursday friday saturday sunday
+ввечері вдень вечір вечора вночі вранці день зранку завтра ніч обід ранку ранок сьогодні увечері понеділок вівторок середу четвер пятницю суботу неділю
+вечером вечера днем завтра ночью сегодня утра утром
+""".split())
+_HOURS = [set(words.split()) for words in (
+    "twelve дванадцятій двенадцать", "one першій час", "two другій два", "three третій три", "four четвертій четыре", "five пятій пять", "six шостій шесть",
+    "seven сьомій семь", "eight восьмій восемь", "nine девятій девять", "ten десятій десять", "eleven одинадцятій одиннадцать")]
 
 
 def with_hour(part: str, hour: str) -> str:
@@ -15,31 +35,66 @@ def with_hour(part: str, hour: str) -> str:
     return part if re.search(rf"{_HOUR}\s*\Z", part) else f"{part} ({hour})"
 
 
+def time_words(*stamps: str, day: bool = False) -> frozenset[str]:
+    """How a time like `2026-12-28 18:00 EET` can stand in a sentence: `at 18:00`, `at 6 pm`, `о шостій`. Only beside an hour that is the same for both
+    plans the words for the day say nothing new, either."""
+    words = {"clock", "pm", "am", "година", "годині", "часов", "часа"} | (_DAYS if day else set())
+    for stamp in stamps:
+        if found := re.search(r"(\d\d):(\d\d)", stamp):
+            hour, minutes = int(found[1]), found[2]
+            for number in (found[1], str(hour), str(hour % 12 or 12)):
+                words |= {f"{number}:{minutes}", f"{number}.{minutes}"} | ({number, f"{number}{'pm' if hour > 11 else 'am'}"} if minutes == "00" else set())
+            words |= _HOURS[hour % 12] if minutes == "00" else set()
+    return frozenset(words)
+
+
 def _flat(text: str) -> str:
     return " ".join(re.sub(_HOUR, "", text).casefold().split()).strip(" .!?;")
 
 
-def left_out(plan: str, said: str) -> str:
-    """The parts of a plan that another text does not hold word for word. `The meeting` is not kept in `the meeting with Olena`, and what the home has
-    written down for two hours must stand there twice."""
-    there, times, missing = _flat(said), Counter(), []
-    for part in _PARTS_RE.findall(plan):
-        words = _flat(part)
-        times[words] += bool(re.search(_HOUR, part))
-        if words and len(re.findall(rf"(?<!\w){re.escape(words)}(?=\s*(?:[^\w\s]|\Z))", there)) < max(1, times[words]):
+@lru_cache(maxsize=256)
+def _words(text: str) -> frozenset[str]:
+    from ..memory.recall import _plain  # the memory uses charter.py, which uses this module
+
+    return frozenset(re.findall(r"\d+(?:[:.]\d+)+|[^\W_]+", re.sub(r"['\u2019\u02bc]", "", _plain(text))))  # 18:30 is one word, and not 18 and 30
+
+
+def own_words(text: str, other: str, known: frozenset[str] = frozenset()) -> set[str]:
+    """What a text is about and the other one is not, in whatever form the words stand there. The `known` ones do not count."""
+    from ..memory.recall import word_stems
+
+    text, other = (re.sub(_HOUR, " ", one) for one in (text, other))
+    there = {stem for word in (*_words(other), *_REMINDING) for stem in word_stems(word)}
+    people = {_PEOPLE[word] for word in _words(other) if word in _PEOPLE}  # `his mother` and `her mother`, but `him` can also be `the creator`
+    return {word for word in _words(text) - _SAID_ANYWAY - known if (
+        people and _PEOPLE[word] not in people if word in _PEOPLE else not there & word_stems(word))}
+
+
+def left_out(plan: str, said: str, known: frozenset[str] = frozenset()) -> str:
+    """The parts of a plan that another text does not hold for the same hour: in a sentence of its own, maybe in other words or with its time, or else word
+    for word. `The meeting` is not kept in `the meeting with Olena`, and what the home has written down for two hours must stand there twice."""
+    def parts(text: str) -> list[tuple[str, str]]:
+        return [(part, note[0] if (note := re.search(_HOUR, part)) else "") for part in _PARTS_RE.findall(text) if _flat(part)]
+
+    there, times, missing = parts(said), Counter(), []
+    rest = list(there)
+    for part, note in parts(plan):
+        words, its = _flat(part), time_words(note) if note else known
+        times[words] += bool(note)
+        fits = lambda one: not one[1] or one[1] == note or not note and (not known or one[1][12:17] in known)  # noqa: B023, E731
+        if same := next((one for one in rest if fits(one) and not own_words(part, one[0], its) and not own_words(one[0], part, its)), None):
+            rest.remove(same)
+        elif len(re.findall(rf"(?<!\w){re.escape(words)}(?=\s*(?:[^\w\s]|\Z))", _flat(" ".join(one[0] for one in there if fits(one))))) < max(1, times[words]):
             missing.append(part.strip())
     return " ".join(missing)
 
 
-def own_words(text: str, other: str) -> set[str]:
-    """What a text is about and the other one is not, in whatever form the words stand there."""
-    from ..memory.recall import Question  # the memory uses charter.py, which uses this module
-
-    text, other = (re.sub(_HOUR, "", one) for one in (text, other))
-    question, numbers = Question(text), (set(re.findall(r"\d+", one)) for one in (text, other))
-    return {word for *_, word in question.forms_in(text)} - {word for *_, word in question.forms_in(other)} - {"creator"} | next(numbers) - next(numbers)
+def says_more(plan: str, said: str, known: frozenset[str] = frozenset()) -> bool:
+    """Whether a text is about a part of the plan and says more of it: `Tell him that he has to go to the bank before it closes.`"""
+    return any(own_words(part, "", known) and not own_words(part, said, known) for part in _PARTS_RE.findall(plan))
 
 
-def restates(plan: str, said: str) -> bool:
+def restates(plan: str, said: str, known: frozenset[str] = frozenset()) -> bool:
     """Whether a text says the plan again, maybe in other words or in another order, and nothing else."""
-    return not left_out(plan, said) and not left_out(said, plan) or len(re.findall(_HOUR, plan)) < 2 and not own_words(plan, said) and not own_words(said, plan)
+    return not left_out(plan, said, known) and not left_out(said, plan, known) or (
+        len(re.findall(_HOUR, plan)) < 2 and not own_words(plan, said, known) and not own_words(said, plan, known))

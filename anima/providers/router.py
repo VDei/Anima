@@ -418,8 +418,8 @@ class ModelRouter:
         self._last_resolved_spec = (
             f"{spec.provider}:{model_id}@{spec.effort}" if spec.effort else f"{spec.provider}:{model_id}"
         )
-        timeout = timeout or float(settings.get("timeout") or 300.0)
-        tokens = int(max_tokens or settings.get("max_tokens") or 4096)
+        tokens, usual = int(max_tokens or settings.get("max_tokens") or 4096), int(settings.get("max_tokens") or 4096)
+        timeout = timeout or float(settings.get("timeout") or 300.0) * max(1.0, tokens / usual)  # twice as many take twice as long
         tool_list = tools or []
         messages = _numbered_calls(messages, self._last_resolved_spec)
 
@@ -505,7 +505,7 @@ class ModelRouter:
                 )
             except ProviderError as exc:
                 last_err = exc
-                if not exc.retryable or attempt >= retries:
+                if not exc.retryable or attempt >= retries or exc.status == 408:  # the same request would take as long again, and is paid for again
                     raise
                 time.sleep(min(2.0 * (attempt + 1), 6.0))
         assert last_err is not None

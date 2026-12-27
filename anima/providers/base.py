@@ -156,8 +156,11 @@ _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
 
 def split_think_tags(text: str) -> tuple[str, str]:
     """Extract <think>...</think> blocks into (visible_text, thinking_text)."""
-    if not text or "<think>" not in text.lower():
+    first = re.search(r"</?think>", text or "", re.IGNORECASE)
+    if not first:
         return text, ""
+    if first[0].startswith("</"):  # the template of the model has opened it already
+        text = f"<think>{text}"
     thoughts: list[str] = []
 
     def _collect(match: re.Match[str]) -> str:
