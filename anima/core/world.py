@@ -796,6 +796,11 @@ class World:
             self.config.refresh()
             if delivery_current and not delivery_current():
                 return {"ok": False, "skipped": "configuration_changed"}
+            # A suspended browser can retry even after the daily receipt
+            # sweep, or after a newer letter has arrived from another device.
+            web_id = next((k.split(":", 1)[1] for k in seen_keys if k.startswith("web_sent:")), None) if channel == "web" else None
+            if web_id is not None and c.execute("SELECT 1 FROM messages WHERE web_sent_id=?", (web_id,)).fetchone():
+                return {"ok": True, "duplicate": True, "being_id": bid}
             receipts = {key: self.store.kv_get(key) for key in seen_keys}
             if prior := next(filter(None, receipts.values()), None):
                 # An overlapping inbox reader may have classified the sender
@@ -819,8 +824,8 @@ class World:
                         duplicate_id = int(dup["id"])
             if duplicate_id is None:
                 cur = c.execute(
-                    "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at, attachments, telegram_update_id, habit_eligible) "
-                    "VALUES ('creator', 'creator', 'being', ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, channel, created_at, attachments, telegram_update_id, web_sent_id, habit_eligible) "
+                    "VALUES ('creator', 'creator', 'being', ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         bid,
                         cleaned,
@@ -828,6 +833,7 @@ class World:
                         now,
                         json.dumps(atts, ensure_ascii=False),
                         int(telegram_update_id) if telegram_update_id is not None else None,
+                        web_id,
                         int(habit_eligible and self.config.life_partner_mode),
                     ),
                 )

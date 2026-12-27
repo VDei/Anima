@@ -358,11 +358,13 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
     excess: list[str] = []
 
     nothing = "", False, "", "", "", ""
+    used_alternative = False
 
     # MIME walks descend into attached letters. Keep each forwarded message
     # intact, without treating its text or files as part of the cover letter.
     def read_part(part) -> tuple[str, bool, str, str, str, str]:
         """Its text, whether that is plain, its text for the receipts of SMTP, the text as it is shown, that for her, and the latter with the addresses of its links."""
+        nonlocal used_alternative
         disp = str(part.get_content_disposition() or "").lower()
         ctype = str(part.get_content_type() or "application/octet-stream").lower()
         fname = part.get_filename()
@@ -410,6 +412,7 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
                     # It only says that the letter is in the other part. What he writes himself is as long there, or shorter without its quote marks.
                     if best[1] and len(said) < 300 and len(there) > len(said) * (1 if "html" in said.lower() else 1.8):
                         best = (*best[:3], *other[3:])
+                        used_alternative = True
                     return best
                 # Historical receipts used LF *between* parts even in
                 # SMTP messages whose individual parts used CRLF.
@@ -491,6 +494,7 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
         "date_raw": date_raw[:100],
         "arrived": _arrival(msg, date_raw)[:100],
         "body": body.strip(),
+        "used_alternative": used_alternative,
         "shown": _without_padding(shown).strip(),
         "read": _without_padding(read).strip(),  # for her eyes. The triage would take what stands in two cells for one sentence
         "linked": _without_padding(linked).strip(),  # for her eyes. The triage looks at the beginning only, and would take the words of an address for those of the letter
@@ -1273,6 +1277,18 @@ class EmailChannel:
             return (self.enabled and source == self.mailbox_key()
                     and channels == (cfg.email_channel_enabled, cfg.email_triage_enabled))
 
+        # Mark the upgrade before writing the first new receipt. A new
+        # plain letter cannot be a legacy receipt for a later HTML link.
+        # kv_set updates existing rows in place, even on concurrent polls.
+        if entries and not self.world.store.kv_get("email_rendered_receipts"):
+            self.world.store.kv_set("email_rendered_receipts", True)
+
+        def old_receipt(key):
+            return self.world.store.query_one(
+                "SELECT 1 FROM kv WHERE key=? AND rowid < (SELECT rowid FROM kv WHERE key='email_rendered_receipts')",
+                (key,),
+            )
+
         route_changed = False
         for raw, fkey in entries:
             if not still_current():
@@ -1297,7 +1313,7 @@ class EmailChannel:
             # base64 payloads byte for byte.
             parts, originals, smtp_parts = [], [], []
             alternatives, reencoded = [], []
-            for index, attachment in enumerate(parsed["attachments"][:8]):
+            for index, attachment in enumerate(parsed["attachments"]):
                 data = attachment["bytes"]
                 lf_data = smtp_data = data
                 if attachment.get("transport_text"):
@@ -1331,15 +1347,25 @@ class EmailChannel:
             def receipt(mid: str, text: str, files: list, *box: str, reading: tuple = readings[0]) -> str:
                 return self._seen_key(repr((*identity(mid, text, *box, reading=reading), files)))
 
-            seen_k = receipt(ids[0], body_lf, parts)
+            # Stripped HTML loses the destination of a link. A short
+            # plain part can also be just a pointer to the HTML letter.
+            content = body_lf
+            if parsed["linked"] != parsed["read"] or parsed.get("used_alternative"):
+                rendered = tuple(parsed[field].replace("\r\n", "\n") for field in ("read", "linked"))
+                content = repr((body_lf, hashlib.sha256(repr(rendered).encode("utf-8", "replace")).hexdigest()))
+            seen_k = receipt(ids[0], content, parts)
             # A mail client can re-encode an identical decoded attachment
             # as base64. Save both its exact and transport-normalized receipt
             # atomically so concurrent readers agree in either order.
             keys = (seen_k,)
             if originals != parts:
-                keys += (receipt(ids[0], body_lf, originals),)
+                keys += (receipt(ids[0], content, originals),)
             if fkey:
                 keys += (fkey,)
+            # Only old receipts used the first eight parts irrespective of
+            # inline images. Bound the legacy comparison to those eight.
+            parts, originals, smtp_parts = parts[:8], originals[:8], smtp_parts[:8]
+            alternatives, reencoded = alternatives[:8], [n for n in reencoded if n < 8]
             variants = {body_lf, parsed["body"], parsed.get("smtp_body", body_lf), body_lf.replace("\n", "\r\n")}
             canonical = tuple(parts)
             file_variants = {canonical, tuple(originals), tuple(smtp_parts)}
@@ -1347,13 +1373,16 @@ class EmailChannel:
             boxes = ((source,), ())
             legacy = (receipt(mid, text, list(files), *box, reading=reading) for reading in readings for box in boxes for mid in set(ids)
                       for text in variants for files in file_variants
-                      if reading != readings[0] or box or mid != ids[0] or text != body_lf or files != canonical)
-            matched = seen_k if self.world.store.kv_get(seen_k) else next((k for k in legacy if self.world.store.kv_get(k)), "")
+                      if reading != readings[0] or box or mid != ids[0] or text != content or files != canonical
+                      or len(parsed["attachments"]) > 8)
+            enhanced = content != body_lf or len(parsed["attachments"]) > 8
+            matched = seen_k if self.world.store.kv_get(seen_k) else next(
+                (k for k in legacy if self.world.store.kv_get(k) and (not enhanced or old_receipt(k))), "")
             if not matched and alternatives != parts:
                 candidates = (self._legacy_multipart_key(identity(mid, body_lf, *box, reading=reading), parsed["attachments"],
                                                          parts, alternatives, reencoded)
                               for reading in readings for box in boxes for mid in set(ids))
-                matched = next(filter(None, candidates), "")
+                matched = next((k for k in candidates if k and (not enhanced or old_receipt(k))), "")
             # Earlier builds remembered only the Message-ID. Such a receipt stands for one letter.
             former = self._seen_key(msg_id)
             # What she has sent him herself comes back if the home watches his own mailbox. It is not his word.
@@ -1497,7 +1526,8 @@ class EmailChannel:
                         if sig.get("woke_being"):
                             urgent_wakes += 1
                 # Always mark processed mail seen (even when triage is disabled) so it is never re-parsed every tick. With its sender: he may turn out to be the creator.
-                known = sender_addr if parsed.get("single_sender") and not forged and not self._is_old_news(parsed["arrived"]) else ""
+                known = sender_addr if (parsed.get("single_sender") and not forged and not is_creator_sender
+                                        and not self._is_old_news(parsed["arrived"])) else ""
                 if self.world.store.kv_get("email_listed") is None:
                     self.world.store.kv_set("email_listed", listed)
                 for key in keys:

@@ -770,6 +770,32 @@ def test_what_telegram_has_taken_comes_once_although_it_cannot_be_saved(home, te
     assert home.computer.status()["active"]
 
 
+@pytest.mark.parametrize("overnight", [True, False])
+def test_a_rename_does_not_move_the_boundary_of_an_interrupted_telegram_letter(home, telegram, monkeypatch, overnight):
+    from anima.core.being import update_being_identity
+
+    connect(home)
+    resident = create_being_record(home.store, name="Eleanor West", kind="companion", parent_id="primary", model="openai:main")["id"]
+    text = "Rain " * 797 + "Buy train"
+    write(home, text, resident)
+    send = telegram.send_text
+
+    def stop_after_one(chat_id, part):
+        if telegram.sent:
+            raise urllib.error.URLError("connection reset")
+        send(chat_id, part)
+
+    with monkeypatch.context() as change:
+        change.setattr(telegram, "send_text", stop_after_one)
+        telegram.deliver_pending()
+    assert len(telegram.sent) == 1
+    update_being_identity(home.store, resident, section="name", value="El")
+    stamp = "[Written on 2026-03-17 12:00 UTC]" if overnight else ""
+    monkeypatch.setattr("anima.channels.telegram.written_earlier", lambda *_: stamp)
+    telegram.deliver_pending()
+    assert "".join(telegram.sent) == "[Eleanor West]\n" + text + ("\n\n" + stamp if overnight else "")
+
+
 @pytest.mark.parametrize("kind", ["text", "voice", "files"])
 def test_the_part_that_has_arrived_does_not_go_out_again_while_the_database_is_locked(home, telegram, monkeypatch, kind):
     """Telegram takes the first part, that cannot be saved, and then the connection breaks."""

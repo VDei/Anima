@@ -47,6 +47,8 @@ def test_a_letter_that_the_page_sends_again_arrives_once(tmp_path: Path) -> None
         world.router.complete_with_failover = lambda *args, **kwargs: (Reply(text="Quiet."), "openai:x")  # type: ignore[method-assign]
         world.step_once()
         assert not world.store.query("SELECT 1 FROM kv WHERE key LIKE 'web_sent:%'")
+        assert send("When does the train leave?", "17-0.5")["duplicate"]
+        assert len([m for m in world.conversation("primary") if m.get("web_sent_id") == "17-0.5"]) == 1
     finally:
         srv.shutdown()
         srv.server_close()

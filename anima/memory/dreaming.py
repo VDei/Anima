@@ -314,17 +314,16 @@ def consolidate_sleep(
         return {"consolidated": 0, "insights": [], "focus_threads": focus_threads, "mental_models": [],
                 "skipped": "unreadable_reply" if reply.text.strip() else "empty_reply"}
 
-    # Settings can change while the provider is consolidating a dream.
-    if cfg is not None:
-        cfg.refresh()
-    if life_partner_mode and creator_profile_in and cfg is not None and cfg.life_partner_mode:
-        try:
-            HabitTracker(store, cfg).update_dialectical_profile(being_id, creator_profile_in)
-        except Exception:
-            pass
-
     now = utc_now()
     with store.tx() as c:  # all or nothing: from wakings that count as consolidated she learns nothing more
+        # Settings can change while the provider is consolidating a dream.
+        if cfg is not None:
+            cfg.refresh()
+        if life_partner_mode and creator_profile_in and cfg is not None and cfg.life_partner_mode:
+            # A failed profile write may already have rolled back the
+            # transaction. Never mark the source episodes complete after it.
+            HabitTracker(store, cfg).update_dialectical_profile(being_id, creator_profile_in)
+
         store.kv_set(failed, int(stuck))
         ep_cur = c.execute(
             "INSERT INTO episodes(being_id, trigger, status, started_at, ended_at, model, system_prompt, messages, steps, summary, consolidated) "

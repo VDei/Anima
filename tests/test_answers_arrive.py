@@ -1837,6 +1837,12 @@ def test_a_time_that_has_come_while_she_was_awake_is_not_that_of_tomorrow(said, 
     assert hours_until("08:00", datetime(2026, 12, 28, 6, 0, 20, tzinfo=timezone.utc), zone, "2026-12-28T06:00:02+00:00") > 23.9  # each day at eight
 
 
+@pytest.mark.parametrize("said", ["03:45", "2026-10-25 03:45", "03:45+02:00"])
+def test_a_deadline_during_the_second_autumn_hour_is_due_now(said):
+    now = datetime(2026, 10, 25, 1, 50, tzinfo=timezone.utc)
+    assert hours_until(said, now, ZoneInfo("Europe/Kyiv"), "2026-10-25T01:40:00+00:00") == 0.01
+
+
 @pytest.mark.parametrize("wake_at, example", [("18:00", True), ("2026-12-28 18:00", False)])
 def test_the_example_for_another_day_has_the_time_that_she_has_named(wake_at, example):
     """`Every day at 18:00`, he wrote at 17:50. The example that she read ended in 17:50, and so did her next call."""

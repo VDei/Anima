@@ -9471,20 +9471,27 @@ def test_a_report_cannot_be_verified_by_a_missing_letter(home, steps):
     assert not result["ok"] and "Nothing was looked up" in result["result_summary"]
 
 
-def test_a_failed_web_dream_is_retryable_until_the_memory_commits(home):
+@pytest.mark.parametrize("fail", ["episode", "profile", "transaction"])
+def test_a_failed_web_dream_is_retryable_until_the_memory_commits(home, fail):
     with home.store.tx() as c:
         c.execute("INSERT INTO episodes(being_id,trigger,status,started_at,ended_at,model,system_prompt,summary) VALUES "
                   "('primary','schedule','done','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00','m','s','Talk')")
-        c.execute("CREATE TRIGGER stop_dream BEFORE INSERT ON episodes WHEN NEW.trigger='dream' "
-                  "BEGIN SELECT RAISE(ABORT, 'disk full'); END")
-    home.router.complete_with_failover = Mock(return_value=(Reply(text='{"insights":["Calm"]}'), "openai:bg"))
+        table = "episodes WHEN NEW.trigger='dream'" if fail == "episode" else "creator_habits"
+        action = "ROLLBACK" if fail == "transaction" else "ABORT"
+        c.execute(f"CREATE TRIGGER stop_dream BEFORE INSERT ON {table} "
+                  f"BEGIN SELECT RAISE({action}, 'disk full'); END")
+    home.router.complete_with_failover = Mock(return_value=(Reply(text='{"insights":["Calm"], "creator_profile":{"preferences":["Tea"]}}'), "openai:bg"))
     body = {"text": "/dream", "sent_id": "dream-1"}
     with pytest.raises(sqlite3.IntegrityError, match="disk full"):
         home.handle_creator_input("/dream", channel="web", seen_keys=("web_sent:dream-1",))
+    assert not home.habits.get_snapshot("primary")["profile"]
+    assert home.store.query("SELECT consolidated FROM episodes") == [{"consolidated": 0}]
+    assert not home.store.kv_get("web_sent:dream-1")
     with home.store.tx() as c:
         c.execute("DROP TRIGGER stop_dream")
     assert post_json(home, "/api/message", body)[1]["dream"]["consolidated"] == 1
     assert post_json(home, "/api/message", body)[1]["duplicate"]
+    assert home.habits.get_snapshot("primary")["profile"]["preferences"] == ["Tea"]
     assert home.router.complete_with_failover.call_count == 2
 
 
@@ -9504,6 +9511,19 @@ def test_a_lost_web_voice_commit_cannot_undo_a_later_choice(home):
         assert post_json(again, "/api/message", {"text": "/voice always", "sent_id": "another-device"})[0] == 200
         assert post_json(again, "/api/message", {"text": "/voice off", "sent_id": "lost-voice"})[1]["duplicate"]
         assert Config.load(home.config.home).tts_voice_mode == "always"
+
+
+def test_pre_upgrade_web_receipt_survives_daily_cleanup(home):
+    home.config.save()
+    with home.store.tx() as c:
+        c.execute("DROP INDEX idx_messages_web_sent")
+        c.execute("ALTER TABLE messages DROP COLUMN web_sent_id")
+        home.store.kv_set("web_sent:prior", True)
+        c.execute("UPDATE kv SET updated_at='2020-01-01T00:00:00+00:00' WHERE key='web_sent:prior'")
+    with closing(World(Config.load(home.config.home))) as again:
+        again.step_once(wake=False)
+        assert post_json(again, "/api/message", {"text": "Again", "sent_id": "prior"})[1]["duplicate"]
+        assert not again.store.query("SELECT id FROM messages WHERE content='Again'")
 
 
 def test_an_old_web_command_retry_does_not_reverse_a_resume(home):
@@ -9536,6 +9556,14 @@ def test_research_can_recover_from_a_missed_lookup_before_reporting(home):
         tool("read_note", title="Missing"), tool("list_notes"), (Reply(text="Checked the list."), "openai:bg")]
     result = home.subagents.start(being_id="primary", goal="Check the notes", run_async=False)
     assert result["ok"] and "Checked the list" in result["result_summary"]
+
+
+def test_nested_savepoint_cannot_commit_after_sqlite_aborts_the_transaction(home):
+    with pytest.raises(sqlite3.OperationalError, match="already been rolled back"):
+        with home.store.tx() as c:
+            c.execute("ROLLBACK")
+            home.store.kv_set("must_not_commit", True)
+    assert not home.store.kv_get("must_not_commit")
 
 
 def test_an_interrupted_model_upgrade_retries_all_roles(home):

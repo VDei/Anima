@@ -715,9 +715,16 @@ def hours_until(said: str, now: datetime, zone: tzinfo | None, since: str = "") 
         here = now.astimezone(zone)
         day = {"year": int(match[1]), "month": int(match[2]), "day": int(match[3])} if match[1] else {}
         at = here.replace(hour=int(match[4]) % 12 + 12 * (match[6] in "pP") if match[6] else int(match[4]), minute=int(match[5] or 0), second=0, microsecond=0, fold=0, **day)
-        if since and any(datetime.fromisoformat(since.replace("Z", "+00:00")) < one <= now for one in (at, *([] if day or now - at > timedelta(hours=-21) else [at - timedelta(days=1)]))):
-            return 0.01
         again = at.replace(fold=1).astimezone(timezone.utc)
+        if since:
+            started = datetime.fromisoformat(since.replace("Z", "+00:00"))
+            times = [at.astimezone(timezone.utc)]
+            if again > times[0]:  # the second occurrence, never an imaginary spring time
+                times.append(again)
+            if not day and at - now >= timedelta(hours=21):
+                times.append((at - timedelta(days=1)).astimezone(timezone.utc))
+            if any(started < one <= now for one in times):
+                return 0.01
         if again > now >= at.astimezone(timezone.utc):  # the hour that comes twice in autumn
             at = again
         else:

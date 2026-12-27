@@ -784,7 +784,7 @@
       else {
         sessionStorage.setItem(`anima_draft_sent_${id}`, after);
         // Attachments cannot be restored after a reload. Never save their bytes here.
-        if (request && !pendingImages.length) sessionStorage.setItem(key, JSON.stringify(request));
+        if (request) sessionStorage.setItem(key, JSON.stringify(pendingImages.length ? { id: request.id } : request));
       }
     } catch (_) {}
   }
@@ -792,15 +792,20 @@
   function unsentDraft(id, letters) {
     const names = sessionStorage.getItem(`anima_draft_pictures_${id}`);
     const after = sessionStorage.getItem(`anima_draft_sent_${id}`);
-    const last = letters?.filter((m) => m.sender_type === "creator").at(-1);
-    const sent = after !== null && last?.id > Number(after) && (keptDraft(id).trim() || "[Image attached]") === last.content;
-    const lost = !sent && names;
-    keepNames(id, []);
     let request;
-    if (!sent && !lost && after !== null) {
+    if (after !== null) {
       try { request = JSON.parse(sessionStorage.getItem(`anima_draft_request_${id}`)); } catch (_) {}
     }
-    if (request?.id && request.letter === JSON.stringify([keptDraft(id).trim(), []])) unanswered.set(id, request);
+    const last = letters?.filter((m) => m.sender_type === "creator").at(-1);
+    // Older drafts had no request ID. For new ones another device may
+    // have sent the same words, or a newer letter may have arrived.
+    const legacy = !request?.id || (last && last.web_sent_id == null && (!last.channel || last.channel === "web"));
+    const sent = legacy
+      ? after !== null && last?.id > Number(after) && (keptDraft(id).trim() || "[Image attached]") === last.content
+      : letters?.some((m) => m.web_sent_id === request.id);
+    const lost = !sent && names;
+    keepNames(id, []);
+    if (!sent && !lost && request?.id && request.letter === JSON.stringify([keptDraft(id).trim(), []])) unanswered.set(id, request);
     else keepSending(id, null);
     if (sent) keepDraft(id, "");
     if (lost) showToast(`${t("pictures_lost")} ${lost}`);

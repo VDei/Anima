@@ -1957,7 +1957,8 @@ class MonitorEngine:
         minute = Counter((*ev["_sources"], ev["start"]) for ev in upcoming)
         own, program = [], []
         for ev in sorted(upcoming, key=lambda ev: (ev["minutes_until"] > urgent, minute[(*ev["_sources"], ev["start"])])) if len(upcoming) > 10 else upcoming:
-            (program if ("".join(ev["_sources"]), ev["start"][:13]) in crowded else own).append(ev)
+            in_program = all((source, ev["start"][:13]) in crowded for source in ev["_sources"] or [""])
+            (program if in_program else own).append(ev)
         if not program:
             return own[:10]
         told = set()

@@ -610,6 +610,7 @@ def parse_ics_events(
 
 def _read_components(
     ics_text: str, source: str, default_tz: Any, warnings: list[str] | None, skipped: set[str] | None = None, his: frozenset[str] = frozenset(),
+    missing_uids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """`skipped` receives the UID of an entry left out only for its time zone, and "" for a damaged one. `his` are the addresses of its owner."""
     components = []
@@ -654,6 +655,8 @@ def _read_components(
                     components.append(cur)
             if cur and skipped is not None and len(components) == count:
                 skipped.add(cur.get("uid", "") if cur.get("foreign_zone") else "")
+                if missing_uids is not None:
+                    missing_uids.add(cur.get("uid") or "")
             cur = None
             continue
         if cur is None or in_valarm > 0 or ":" not in line:
@@ -790,35 +793,55 @@ def _latest_components(
     components: list[dict[str, Any]], default_tz: Any, cancellations: list[dict[str, Any]] | None,
 ) -> list[dict[str, Any]]:
     """Select a series master and its individual exceptions before applying the time window."""
-    revisions = {}
+    groups = {}
     anonymous = []
     for item in components:
         uid = item.get("uid")
         if not uid:
             anonymous.append(item)
             continue
-        key = (uid, item.get("recurrence_id"))
-        rank = _revision_rank(item)
-        if key not in revisions or rank > revisions[key][0]:
-            revisions[key] = (rank, item)
-        elif rank == revisions[key][0]:
-            kept = revisions[key][1]
-            if (not rank[-1] and item.get("_source_id") != kept.get("_source_id")
-                    and all(item.get(k) == kept.get(k) for k in ("summary", "start_dt", "end_dt", "duration", "all_day", "rrule"))):
-                if _mirror_priority(item) > _mirror_priority(kept):
-                    kept, item = item, kept
-                    revisions[key] = (rank, kept)
-                # The richer copy may belong to a whole conference. Count
-                # busy copies in their own calendars when classifying the hour.
-                if item.get("_source_id") and not item.get("transparent"):
-                    mirrors = [*kept.get("_mirrors", ()), item["_source_id"], *item.get("_mirrors", ())]
-                    kept["_mirrors"] = sorted(set(mirrors) - {kept.get("_source_id")})
-            if item.get("future"):
-                kept["future"] = True
-            # Mirrored feeds can omit some of the explicit dates.
-            for field in ("exdates", "rdates"):
-                if item.get(field):
-                    kept.setdefault(field, []).extend(item[field])
+        groups.setdefault((uid, item.get("recurrence_id")), []).append(item)
+
+    revisions = {}
+    for key, copies in groups.items():
+        if len(copies) == 1:
+            revisions[key] = (_revision_rank(copies[0]), copies[0])
+            continue
+        # Resolve the current revision before considering mirrors. Otherwise
+        # a free export can promote an obsolete time, title or cancellation.
+        newest = max(copies, key=_revision_rank)
+        rank = _revision_rank(newest)
+        by_source = {}
+        for item in copies:
+            source = item.get("_source_id")
+            if source not in by_source or _revision_rank(item) > _revision_rank(by_source[source]):
+                by_source[source] = item
+
+        same = [item for item in by_source.values()
+                if not _revision_rank(item)[-1] and all(item.get(k) == newest.get(k)
+                    for k in ("summary", "start_dt", "end_dt", "duration", "all_day", "rrule"))]
+        # A newer DTSTAMP is an edit when LAST-MODIFIED is absent.
+        # Only equivalent copies of the winning revision can enrich it.
+        eligible = [item for item in same if _revision_rank(item) == rank]
+        winner = max(eligible, default=newest, key=lambda e: (*_mirror_priority(e), e.get("_source_id") or ""))
+        kept = dict(winner)
+        if not rank[-1] and not kept.get("transparent"):
+            others = [item for item in same if item is not winner and item.get("_source_id") and not item.get("transparent")]
+            if others:
+                kept["_mirrors"] = sorted(item["_source_id"] for item in others)
+            for item in sorted(others, key=lambda e: e["_source_id"]):
+                if _revision_rank(item) == rank:
+                    for field in ("description", "location", "attendees"):
+                        if not kept.get(field) and item.get(field):
+                            kept[field] = item[field]
+                            kept.setdefault("_also", []).append(item["_source_id"])
+        # Explicit dates belong to the current revision.
+        current = [item for item in copies if _revision_rank(item) == rank]
+        if any(item.get("future") for item in current):
+            kept["future"] = True
+        for field in ("exdates", "rdates"):
+            kept[field] = [date for item in current for date in item.get(field, ())]
+        revisions[key] = (rank, kept)
     # Resolve exclusions in the master timezone. A stale detached copy
     # must not reinstate a slot explicitly removed by a newer revision.
     excluded = {}
@@ -959,6 +982,7 @@ def _expand_components(
                     "source": cur["source"],
                     "_source_id": cur.get("_source_id"),
                     **({"_mirrors": cur["_mirrors"]} if cur.get("_mirrors") else {}),
+                    **({"_also": cur["_also"]} if cur.get("_also") else {}),
                 }
                 ev_tz = cur.get("tz") or default_tz or timezone.utc
                 # DATE spans local days. Timed DTEND specifies an exact
@@ -1099,20 +1123,36 @@ def _meetings(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if (source, hour) in program:
             personal = next((s for s in event.get("_mirrors", ()) if (s, hour) not in program), None)
             if personal:
-                busy[i] = {**event, "_source_id": personal, "_also": source}
+                busy[i] = {**event, "_source_id": personal, "_also": [source, *event.get("_also", ())]}
     fields = ("location", "description", "attendees")
     best: dict[tuple[str, str, str], tuple[tuple[bool, int], Any]] = {}
-    fullest: dict[tuple[str, str, str], tuple[int, dict[str, Any]]] = {}
     for e in busy:
         key, own = (e["title"], e["start"], e["end"]), (e.get("_source_id") or "", e["start"][:13]) not in program
         length = sum(len(str(e.get(field) or "")) for field in fields)
         if key not in best or (own, length) > best[key][0]:
             best[key] = (own, length), e.get("_source_id")
-        if key not in fullest or length > fullest[key][0]:
-            fullest[key] = length, e
-    kept = [(e, fullest[key][1]) for e in busy if best[key := (e["title"], e["start"], e["end"])][1] == e.get("_source_id")]
-    borrowed = [(e, other, {field: other[field] for field in fields if other.get(field) and not e.get(field)}) for e, other in kept]
-    return [{**e, **more, "_also": other.get("_source_id")} if more else e for e, other, more in borrowed]
+    # Keep separate entries on the same calendar. A copy on a different
+    # calendar may have the only link, guest list or description. Select
+    # those independently without comparing every pair of events.
+    kept, details = [], {}
+    for e in busy:
+        key = (e["title"], e["start"], e["end"])
+        if best[key][1] == e.get("_source_id"):
+            kept.append((key, e))
+            continue
+        donors = details.setdefault(key, {})
+        for field in fields:
+            if e.get(field) and (field not in donors or len(e[field]) > len(donors[field][field])):
+                donors[field] = e
+    meetings = []
+    for key, e in kept:
+        more, sources = {}, []
+        for field, other in details.get(key, {}).items():
+            if not e.get(field):
+                more[field] = other[field]
+                sources.extend((other.get("_source_id"), *other.get("_also", ())))
+        meetings.append({**e, **more, "_also": [*e.get("_also", ()), *sources]} if more else e)
+    return meetings
 
 
 def detect_calendar_conflicts(
@@ -1186,7 +1226,7 @@ def upcoming_meeting_prep(
                 "extra_starts": e.get("extra_starts"),
                 "sequence": e.get("sequence", 0),
                 "revision_time": e.get("revision_time", ""),
-                "_sources": [source for source in (e.get("_source_id"), e.get("_also")) if source],
+                "_sources": list(dict.fromkeys(filter(None, (e.get("_source_id"), *e.get("_also", ()))))),
                 "location": e.get("location", ""),
                 "attendees": e.get("attendees") or [],
                 "description": e.get("description", ""),
@@ -1260,7 +1300,7 @@ class ConnectorManager:
         self.store = store
         self.email_channel = email_channel
         self.on_calendar_read: Callable[..., None] | None = None
-        self._answers: dict[str, dict[tuple[str, Any], bool]] = {}  # by calendar, see _join_answers()
+        self._answers: dict[str, dict[str, list[Any]]] = {}  # by calendar, see _join_answers()
 
     def status(self) -> dict[str, Any]:
         return {
@@ -1459,6 +1499,7 @@ class ConnectorManager:
     def _filter_stale_copies(
         self, components: list[dict[str, Any]], *, incomplete: bool, order: int, proof: dict[str, str],
         changes: list[dict[str, Any]], verified_sources: set[str],
+        attendance: dict[str, dict[str, list[Any]]], stable_ids: dict[str, dict[str, str]] | None,
         still_current: Callable[[], bool] | None, skipped: set[str] = frozenset(),
     ) -> list[dict[str, Any]] | None:
         """A missing source must not let an older mirror roll back a known revision."""
@@ -1706,6 +1747,7 @@ class ConnectorManager:
             # publication proof. Identical concurrent reads can still agree.
             current = {
                 "sources": sources, "ranks": {uid: slots for uid, slots in ranks.items() if slots},
+                "attendance": attendance,
                 "exclusions": exclusions,
                 "ranges": ranges, "shapes": shapes,
                 "floors": {uid: values for uid, values in masters.items() if values},
@@ -1720,11 +1762,13 @@ class ConnectorManager:
                 if not same_sources or not self.calendar_read_current(proof):
                     return None
             else:
+                if stable_ids is not None:
+                    self.store.kv_set("calendar_ids", stable_ids)
                 self.store.kv_set("calendar_revisions", dict(current, order=order))
                 self.store.kv_set("calendar_snapshot", proof["digest"])
         return components
 
-    def _steady_ids(self, components: list[dict[str, Any]]) -> None:
+    def _steady_ids(self, components: list[dict[str, Any]]) -> dict[str, dict[str, str]] | None:
         """Many libraries give every entry a new random ID at each export. In such a calendar its title, time and place tell from then on which one it is."""
         found: dict[str, dict[str, str]] = {}
         for item in components:
@@ -1745,29 +1789,85 @@ class ConnectorManager:
                 if "" not in ids:
                     passing = ids and not ids.keys() & now.keys() and set(ids.values()) & set(now.values())
                     known[source] = {"": "new at each export"} if passing else dict(sorted(now.items())[:50])
-            if known != before:
-                self.store.kv_set("calendar_ids", known)
         for item in components:
             if item.get("uid") and "" in known[item["_source_id"]]:
                 item["uid"] = found[item["_source_id"]][_revision_key(item["uid"])]
+        return known if known != before else None
 
-    def _join_answers(self, components: list[dict[str, Any]], read: set[str]) -> None:
+    def _join_answers(
+        self, components: list[dict[str, Any]], missing: dict[str, set[str]], default_tz: Any,
+    ) -> dict[str, dict[str, list[Any]]]:
         """"Declined" is what one address has answered, and a calendar knows only its own. Invited in two of them, he may come unless both have declined.
 
         What is said of a series holds for each of its days. A copy that names guests, but none that the home knows as him, may be a mirror of the
         first one and says nothing. Of a calendar that cannot be read now, the answers of its last look still count.
         """
-        declined = {item["uid"] for item in components if item.get("declined") and item.get("uid")}
-        said: dict[str, dict[tuple[str, Any], bool]] = {source: {} for source in read}
+        sources = set(self.calendar_source_ids())
+        previous = self._answers
+        if self.store is not None:
+            previous = self.store.kv_get("calendar_revisions", {}).get("attendance", {})
+        # Retain unavailable sources. A damaged entry with a known UID
+        # protects only that series, not unrelated meetings now removed.
+        def key(uid, occurrence=None):
+            return _revision_key((uid, occurrence))
+
+        # Keep the original slot keys across upgrades. Record the series
+        # on each new answer so an older export cannot drop its exceptions.
+        retain = {source: {key(uid) for uid in missing.get(source, ())} for source in sources}
+        answers = {source: dict(previous.get(source, {})) if source not in missing or "" in missing[source] else {}
+                   for source in sources}
+
+        # Exports can contain multiple revisions in any order. Keep
+        # only the winning answer of each source, before combining sources.
+        latest = {}
         for item in components:
-            if item.get("uid") in declined and ("declined" in item or not item["attendees"]):
-                said[item["_source_id"]][item["uid"], item.get("recurrence_id")] = not item.get("transparent") and item.get("status") != "CANCELLED"
-        self._answers = {source: said.get(source, self._answers.get(source, {})) for source in self.calendar_source_ids()}
+            if not item.get("uid") or item["_source_id"] not in answers:
+                continue
+            identity = item["_source_id"], item["uid"], item.get("recurrence_id")
+            prior = latest.get(identity)
+            if prior is None or _revision_rank(item) > _revision_rank(prior):
+                latest[identity] = item
+        for (source, uid, occurrence), item in latest.items():
+            slot = key(uid, occurrence)
+            saved = previous.get(source, {}).get(slot)
+            rank = _revision_rank(item)
+            if isinstance(saved, list) and tuple(saved[:3]) > rank:
+                answers[source][slot] = saved
+                if occurrence is None:
+                    retain[source].add(slot)
+                continue
+            series = key(uid) if occurrence is not None else slot
+            if "declined" in item or not item["attendees"]:
+                busy = not item.get("transparent") and item.get("status") != "CANCELLED"
+                answers[source][slot] = [*rank, series, busy]
+            else:
+                answers[source].pop(slot, None)
+            # A series acceptance is not a vote for an excluded day.
+            # A detached invitation can supply its own answer for that day.
+            if occurrence is None:
+                for raw, params in item.get("exdates", ()):
+                    day, _, _ = _parse_ics_dt(raw, params, default_tz=item.get("tz") or default_tz)
+                    if day is not None and (source, uid, day) not in latest:
+                        answers[source][key(uid, day)] = [*rank, series, False]
+
+        for source, unknown in retain.items():
+            if unknown:
+                for slot, value in previous.get(source, {}).items():
+                    series = value[3] if isinstance(value, list) and len(value) > 4 else slot
+                    if series in unknown:
+                        answers[source].setdefault(slot, value)
+
+        def attends(record):
+            return record[-1] if isinstance(record, list) else record
+
         for item in components:
             if item.get("declined") and item.get("uid"):
-                day, series = (item["uid"], item.get("recurrence_id")), (item["uid"], None)
-                if any(answers.get(day, answers.get(series)) for source, answers in self._answers.items() if source != item["_source_id"]):
+                day, series = key(item["uid"], item.get("recurrence_id")), key(item["uid"])
+                if any(attends(other.get(day, other.get(series))) for source, other in answers.items() if source != item["_source_id"]):
                     item["transparent"] = item["declined"] = False
+        if self.store is None:
+            self._answers = answers
+        return answers
 
     def fetch_calendar_events(
         self,
@@ -1806,6 +1906,7 @@ class ConnectorManager:
         # The feed body can change even if the publisher reuses SEQUENCE.
         fingerprints = []
         verified_sources: set[str] = set()
+        missing: dict[str, set[str]] = {}
         skipped: set[str] = set()
         explained = 0
         from ..channels.email_channel import addresses_in  # here, as it needs this module
@@ -1822,7 +1923,8 @@ class ConnectorManager:
                 raise _Unreadable(TOO_LARGE)
             fingerprints.append((source_id, _revision_key(raw)))
             before, unread = len(problems), set()
-            for component in _read_components(raw, source, default_tz, problems, unread, his):
+            missing[source_id] = set()
+            for component in _read_components(raw, source, default_tz, problems, unread, his, missing[source_id]):
                 component["_source_id"] = source_id
                 components.append(component)
             if "" not in unread:
@@ -1875,6 +1977,7 @@ class ConnectorManager:
                         loaded += 1
                         source_id = self._source_id("cli", cli_cmd)
                         verified_sources.add(source_id)
+                        missing[source_id] = set()
                         fingerprints.append((source_id, _revision_key(said)))
                         if said.strip():
                             for ln in said.splitlines():
@@ -1899,16 +2002,22 @@ class ConnectorManager:
         if self.calendar_sources() != sources:
             problems.append("Calendar unavailable. Settings changed during the scan.")
             return []
-        self._join_answers(components, {source for source, _ in fingerprints})
-        if self.store is not None:
-            self._steady_ids(components)
         proof = stamp if stamp is not None else {}
         proof["digest"] = _revision_key((sources, fingerprints, problems))
         changes = []
-        components = self._filter_stale_copies(
-            components, incomplete=len(problems) > explained or not loaded, order=order, proof=proof,
-            still_current=still_current, changes=changes, verified_sources=verified_sources, skipped=skipped,
-        )
+        # All external reads have finished. Resolve prior attendance and
+        # publish it together with the accepted revision, never a stale scan.
+        with self.store.tx() if self.store is not None else contextlib.nullcontext():
+            if self.calendar_sources() != sources:
+                problems.append("Calendar unavailable. Settings changed during the scan.")
+                return []
+            attendance = self._join_answers(components, missing, default_tz)
+            stable_ids = self._steady_ids(components) if self.store is not None else None
+            components = self._filter_stale_copies(
+                components, incomplete=len(problems) > explained or not loaded, order=order, proof=proof,
+                still_current=still_current, changes=changes, verified_sources=verified_sources, skipped=skipped,
+                attendance=attendance, stable_ids=stable_ids,
+            )
         if any("stale_uid" in change for change in changes):
             problems.append(STALE_REVISION)
         # Reconcile a full day of queued work from this one read. Keep the

@@ -1944,3 +1944,23 @@ test("a retried command keeps its id through a phone reload until edited or answ
   await send();
   assert.ok(ids[3] !== ids[2]);
 }));
+
+test("a later letter from another channel cannot hide or impersonate a web receipt", () => withPage({}, async (page, base) => {
+  const home = await smallHome(page, base);
+  const input = page.locator("#chat-input");
+  await page.route(base + "/api/message", async (route) => route.abort());
+  for (const arrived of [true, false]) {
+    const text = arrived ? "First" : "Unsent";
+    await input.fill(text);
+    const posted = page.waitForRequest(base + "/api/message");
+    await page.click("#btn-send");
+    const id = (await posted).postDataJSON().sent_id;
+    await page.waitForFunction(() => !document.getElementById("chat-input").disabled);
+    const letter = { sender_type: "creator", created_at: new Date().toISOString(), recipient_id: "primary" };
+    if (arrived) home.life.messages.push({ ...letter, id: 1, channel: "web", web_sent_id: id, content: text });
+    home.life.messages.push({ ...letter, id: arrived ? 2 : 3, channel: "telegram", content: arrived ? "Second" : text });
+    await page.reload();
+    await page.waitForFunction(() => !document.getElementById("chat-input").disabled);
+    assert.equal(await input.inputValue(), arrived ? "" : text);
+  }
+}));

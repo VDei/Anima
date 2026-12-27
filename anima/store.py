@@ -240,7 +240,8 @@ CREATE TABLE IF NOT EXISTS messages (
     delivered_telegram INTEGER NOT NULL DEFAULT 0,
     want_voice INTEGER NOT NULL DEFAULT 0,
     attachments TEXT NOT NULL DEFAULT '[]',      -- JSON list of {"path", "mime_type", "kind"}
-    telegram_update_id INTEGER
+    telegram_update_id INTEGER,
+    web_sent_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages(sender_id, recipient_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient_type, recipient_id, read_at);
@@ -683,6 +684,15 @@ class Store:
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_tg_uid "
                 "ON messages(telegram_update_id) WHERE telegram_update_id IS NOT NULL"
             )
+            if "web_sent_id" not in mcols:
+                self.conn.execute("ALTER TABLE messages ADD COLUMN web_sent_id TEXT")
+                # Earlier letters cannot be matched to their sent_id after
+                # the fact. Their original receipt is the only durable copy.
+                self.conn.execute("""UPDATE kv SET value='"legacy"' WHERE key GLOB 'web_sent:*' AND value='true'""")
+            self.conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_web_sent "
+                "ON messages(web_sent_id) WHERE web_sent_id IS NOT NULL"
+            )
             mmcols = {row["name"] for row in self.conn.execute("PRAGMA table_info(mental_models)").fetchall()}
             if "caveat" not in mmcols:
                 self.conn.execute("ALTER TABLE mental_models ADD COLUMN caveat TEXT NOT NULL DEFAULT ''")
@@ -756,6 +766,10 @@ class Store:
     def tx(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
             if self._tx_depth > 0:
+                # A savepoint outside the lost transaction would start a
+                # new one and commit part of the caller's work on RELEASE.
+                if not self.conn.in_transaction:
+                    raise sqlite3.OperationalError("Transaction has already been rolled back")
                 checkpoint = len(self._after_commit)
                 sp = f"sp_{self._tx_depth}"
                 self.conn.execute(f"SAVEPOINT {sp}")

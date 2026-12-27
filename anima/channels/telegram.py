@@ -800,13 +800,23 @@ class TelegramBridge:
 
         return ""
 
-    def _send_text_once(self, chat_id: str, text: str, key: str) -> None:
-        """Send a letter part by part. After an interruption it goes on with the first part that has not arrived."""
+    def _send_text_once(self, chat_id: str, text: str, key: str, *, prefix: str = "", late: str = "") -> None:
+        """Resume from the original split even if the resident was renamed."""
         sent = self._noted(key, 0)
-        parts = _message_parts(text) if sent is not True else []  # earlier builds saved only that all of it had gone out
+        if sent is True:  # earlier builds saved only that the whole letter arrived
+            return
+        if isinstance(sent, dict):
+            prefix = sent["prefix"]
+            if sent.get("complete"):
+                return  # only files or voice are still in the queue
+            # A delay can start midway through the letter. Appending a
+            # date cannot move a split before the last unsent part.
+            late, sent = sent["late"] or late, sent["count"]
+        whole = prefix + text
+        parts = _message_parts(f"{whole}\n\n{late}".rstrip() if late else whole)
         for number in range(int(sent), len(parts)):
             self.send_text(chat_id, parts[number])
-            self._note(key, number + 1)
+            self._note(key, {"count": number + 1, "prefix": prefix, "late": late, "complete": number + 1 == len(parts)})
 
     def _send_voice_parts(self, chat_id: str, synthesized: dict[str, Any], msg_id: int, words: str, sender: str = "") -> int:
         """Send OGG_OPUS parts sequentially, resuming after any previously confirmed parts."""
@@ -916,11 +926,10 @@ class TelegramBridge:
         for row in rows:
             mid = int(row["id"])
             prefix = f"[{row['sender_name'] or row['sender_id']}]\n" if row["sender_id"] != "primary" else ""
-            whole, late = prefix + row["content"], ""
+            late = ""
             if row["content"].strip():  # with the bot blocked for three days, `The plumber comes tomorrow` read like news of today
                 with contextlib.suppress(ValueError):
                     late = written_earlier(datetime.fromisoformat(row["created_at"].replace("Z", "+00:00")).timestamp(), self.world.config.get_timezone())
-                whole = f"{whole}\n\n{late}".rstrip() if late else whole  # at its end, so that a letter that has gone out in part goes on at the same place
             want_voice = bool(row.get("want_voice"))
             being_voice = None
             if row.get("sender_identity"):
@@ -944,7 +953,7 @@ class TelegramBridge:
                 speaks = has_tts and not re.fullmatch(r"\[Sent file: [^\n]*\]", row["content"])  # else there is nothing to be spoken
                 if mode == "auto" and want_voice and speaks and not self._noted(mute_key):
                     if leaves_something_out(row["content"]):
-                        self._send_text_once(chat_id, whole, text_key)
+                        self._send_text_once(chat_id, row["content"], text_key, prefix=prefix, late=late)
                     # Resume partial multi-part voice delivery without sending duplicate text after part 1 succeeded.
                     try:
                         synthesized = self.world.tts.synthesize(
@@ -962,12 +971,12 @@ class TelegramBridge:
                         if isinstance(vexc, TTSError):  # while Telegram takes no letters, each round would buy the first parts of it again
                             self._note(mute_key, True)
                         try:
-                            self._send_text_once(chat_id, whole, text_key)
+                            self._send_text_once(chat_id, row["content"], text_key, prefix=prefix, late=late)
                         finally:
                             if self._noted(text_key, 0):  # what he has begun to read comes in writing to its end
                                 self._note(mute_key, True)
                 elif mode == "always" and speaks:
-                    self._send_text_once(chat_id, whole, text_key)
+                    self._send_text_once(chat_id, row["content"], text_key, prefix=prefix, late=late)
                     try:
                         synthesized = self.world.tts.synthesize(
                             row["content"],
@@ -979,7 +988,7 @@ class TelegramBridge:
                     except Exception as vexc:
                         log.warning("Telegram voice attachment skipped for #%s: %s", mid, vexc)
                 else:
-                    self._send_text_once(chat_id, whole, text_key)
+                    self._send_text_once(chat_id, row["content"], text_key, prefix=prefix, late=late)
 
                 self._send_outgoing_attachments(chat_id, str(row["sender_id"]), row.get("attachments"), mid)
 

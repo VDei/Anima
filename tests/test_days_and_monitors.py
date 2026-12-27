@@ -328,14 +328,19 @@ def test_a_meeting_in_two_calendars_is_told_once_although_one_of_them_fails_now_
 
 
 @pytest.mark.parametrize("order", [1, -1], ids=["the plain one first", "the plain one last"])
-@pytest.mark.parametrize("mirror", ["different_id", "same_id", "same_id_free"])
+@pytest.mark.parametrize("mirror", ["different_id", "same_id", "same_id_free", "free_later_export"])
 def test_of_two_copies_of_a_meeting_the_one_with_the_link_is_told(home, order, mirror):
     """A program had copied only its title and time into the first calendar. The reminder had no link, and she said that there is none."""
     soon, link = datetime.now(timezone.utc) + timedelta(minutes=20), "https://meet.example/abc-defg-hij"
-    simple = {"TRANSP": "TRANSPARENT"} if mirror == "same_id_free" else {}
+    simple = {"TRANSP": "TRANSPARENT"} if mirror in ("same_id_free", "free_later_export") else {}
+    work = {}
+    if mirror == "free_later_export":
+        simple["LAST_MODIFIED"] = work["LAST_MODIFIED"] = "20251031T000000Z"
+        simple["DTSTAMP"] = "20251101T000001Z"
+        work["DTSTAMP"] = "20251101T000000Z"
     uid = "b" if mirror == "different_id" else "a"
     copies = [calendar(home, event("a", soon, SUMMARY="Budget", **simple), name="private.ics"),
-              calendar(home, event(uid, soon, SUMMARY="Budget", DESCRIPTION=f"Join: {link}", **{"ATTENDEE;CN=Olena": "mailto:olena@example.org"}), name="work.ics")]
+              calendar(home, event(uid, soon, SUMMARY="Budget", DESCRIPTION=f"Join: {link}", **work, **{"ATTENDEE;CN=Olena": "mailto:olena@example.org"}), name="work.ics")]
     home.config.calendar_ics_paths = list(map(str, copies[::order]))
     home.monitors.run_monitor(home.monitors.add_monitor(kind="calendar", name="Calendar"))
     reminder, = (row["summary"] for row in home.store.query("SELECT summary FROM life_signals"))
@@ -343,15 +348,81 @@ def test_of_two_copies_of_a_meeting_the_one_with_the_link_is_told(home, order, m
         assert link in said and "Attendees: Olena" in said
 
 
+@pytest.mark.parametrize("change", [{}, {"SEQUENCE": 2}, {"LAST_MODIFIED": "20251102T000000Z"}, {"STATUS": "CANCELLED"}])
+def test_an_actual_calendar_revision_can_clear_a_busy_slot(home, change):
+    soon = datetime.now(timezone.utc) + timedelta(minutes=20)
+    old = event("a", soon, DTSTAMP="20251101T000000Z", LOCATION="Hall")
+    new = event("a", soon, DTSTAMP="20251101T000001Z", TRANSP="TRANSPARENT", **change)
+    copies = [calendar(home, old, name="work.ics"), calendar(home, new, name="current.ics")]
+    home.config.calendar_ics_paths = list(map(str, copies))
+    home.monitors.run_monitor(home.monitors.add_monitor(kind="calendar", name="Calendar"))
+    assert not signals(home, "meeting_prep")
+
+
+@pytest.mark.parametrize("middle", [{"SUMMARY": "Old"}, {"STATUS": "CANCELLED"}])
+@pytest.mark.parametrize("shared_edit", [True, False])
+def test_export_priority_does_not_depend_on_the_order_of_three_calendars(middle, shared_edit):
+    from itertools import permutations
+    from anima.tools.connectors import _expand_components, _read_components
+
+    fields = [{"SUMMARY": "Talk"}, middle, {"SUMMARY": "Talk", "TRANSP": "TRANSPARENT"}]
+    if shared_edit:
+        fields[0]["LAST_MODIFIED"] = fields[2]["LAST_MODIFIED"] = "20251101T000002Z"
+    for order in permutations(range(3)):
+        entries = []
+        for n in order:
+            text = event("a", NOON, DTSTAMP=f"20251101T00000{n}Z", **fields[n])
+            entry, = _read_components(text, str(n), timezone.utc, [])
+            entries.append(dict(entry, _source_id=str(n)))
+        meeting, = _expand_components(entries, None, None, timezone.utc, [], [])
+        assert meeting["title"] == "Talk" and meeting["transparent"] == (not shared_edit), order
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_three_mirrors_keep_the_newest_busy_details(home, position):
+    soon = datetime.now(timezone.utc) + timedelta(minutes=20)
+    copies = [calendar(home, event("a", soon, LOCATION=place, DTSTAMP=f"20251101T00000{n}Z", LAST_MODIFIED=f"20251101T00000{n}Z"), name=f"{place}.ics")
+              for n, place in enumerate(["First", "Second"])]
+    copies.insert(position, calendar(home, event("a", soon, TRANSP="TRANSPARENT", DTSTAMP="20251101T000002Z", LAST_MODIFIED="20251101T000001Z"), name="free.ics"))
+    home.config.calendar_ics_paths = list(map(str, copies))
+    assert "Second" in tools_of(home)("connectors", action="meeting_prep")
+
+
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize("other_uid", ["a", "b"])
+def test_equal_meeting_copies_can_supply_complementary_details(home, order, other_uid):
+    soon = datetime.now(timezone.utc) + timedelta(minutes=20)
+    link, description = "https://meet.example/xyz", "A longer agenda that does not contain the meeting link."
+    copies = [calendar(home, event("a", soon, LOCATION=link), name="own.ics"),
+              calendar(home, event(other_uid, soon, SUMMARY="a", DESCRIPTION=description), name="work.ics")]
+    home.config.calendar_ics_paths = list(map(str, copies[::order]))
+    said = tools_of(home)("connectors", action="meeting_prep")
+    assert link in said and description in said
+
+
+def test_two_copies_of_a_whole_program_are_still_a_program(home):
+    soon = datetime.now(timezone.utc) + timedelta(minutes=20)
+    copies = [calendar(home, *(event(str(n), soon, **fields) for n in range(12)), name=name) for name, fields in (
+        ("rooms.ics", {"LOCATION": "Hall 2"}), ("classes.ics", {"DESCRIPTION": "Bring a towel"}))]
+    home.config.calendar_ics_paths = list(map(str, copies))
+    home.monitors.run_monitor(home.monitors.add_monitor(kind="calendar", name="Calendar"))
+    notices = home.store.query("SELECT detail FROM life_signals WHERE category='meeting_prep'")
+    assert len(notices) == 10 and all(json.loads(row["detail"]).get("program") for row in notices)
+
+
 @pytest.mark.parametrize("number", [7, 12])  # seven are a program also without the one that he has picked
 @pytest.mark.parametrize("order", [1, -1], ids=["his own first", "the program first"])
-@pytest.mark.parametrize("same_uid", [False, True])
+@pytest.mark.parametrize("same_uid", [False, True, "later export"])
 def test_what_he_has_picked_from_a_program_is_his_own(home, order, number, same_uid):
     """The gym publishes all its classes, with a hall and a text. He had entered `Yoga` himself, and was reminded of ten others that day."""
     soon = datetime.now(timezone.utc) + timedelta(minutes=20)
     classes = [event(str(n), soon, SUMMARY=f"Class {n}", LOCATION="Hall 2", DESCRIPTION="Bring a towel") for n in range(number)]
     selected = str(number - 1) if same_uid else "mine"
-    calendars = [calendar(home, event(selected, soon, SUMMARY=f"Class {number - 1}"), name="own.ics"), calendar(home, *classes, name="gym.ics")]
+    personal = event(selected, soon, SUMMARY=f"Class {number - 1}")
+    if same_uid == "later export":
+        classes[-1] = classes[-1].replace("END:VEVENT", "DTSTAMP:20251101T000001Z\nEND:VEVENT")
+        personal = personal.replace("END:VEVENT", "DTSTAMP:20251101T000000Z\nEND:VEVENT")
+    calendars = [calendar(home, personal, name="own.ics"), calendar(home, *classes, name="gym.ics")]
     home.config.calendar_ics_paths = list(map(str, calendars[::order]))
     home.monitors.run_monitor(home.monitors.add_monitor(kind="calendar", name="Calendar"))
     reminders = [json.loads(row["detail"]) for row in home.store.query("SELECT detail FROM life_signals WHERE category='meeting_prep'")]
@@ -734,7 +805,7 @@ def test_a_meeting_that_he_has_declined_takes_none_of_his_time(home, site, netwo
     assert f"13:30 UTC{' (declined)' * free}: Demo [with Olena, Ben (declined)" in shown and "14:30 UTC: Talk [with Olena (declined), Ben]" in shown
 
 
-@pytest.mark.parametrize("case, comes", [("she has declined", True), ("she has declined this day of the series", True), ("she has declined, and his calendar names nobody", True),
+@pytest.mark.parametrize("case, comes", [("she has declined", True), ("declines during outage", True), ("she has declined this day of the series", True), ("she has declined, and his calendar names nobody", True),
                                          ("he has declined, and the other calendar is a mirror of his", False)])
 def test_an_invitation_in_two_calendars_is_declined_only_if_both_say_so(home, site, network, case, comes):
     """His wife was invited as well, and has declined later than he had accepted. He got no reminder of his own appointment, and the overlap was not told."""
@@ -756,7 +827,13 @@ def test_an_invitation_in_two_calendars_is_declined_only_if_both_say_so(home, si
     home.config.calendar_ics_urls = [f"http://calendar.example:{site.port}{path}" for path in entries]
     home.monitors.add_monitor(kind="calendar", name="Calendar", config={"meeting_prep_minutes": 180, "urgent_prep_minutes": 60})
     told = []
+    if case == "declines during outage":
+        for path in (first, second):
+            entries[path][0] = talk("ACCEPTED", "ACCEPTED", 1)
     for hours in (4, 3, 2, 1):
+        if case == "declines during outage" and hours == 3:
+            entries[second][0] = talk("ACCEPTED", "DECLINED", 2)
+            away.add(first)
         away.update([first] if hours == 2 and comes else [])  # for a moment his calendar cannot be read, and that is no news
         home.monitors.tick_due(now_utc=NOON - timedelta(hours=hours))
         away.clear()
@@ -764,6 +841,122 @@ def test_an_invitation_in_two_calendars_is_declined_only_if_both_say_so(home, si
         an_hour_later(home)
     assert told == ["4 urgent", "3 normal", "1 urgent"] * comes  # the overlap, and two reminders
     assert ("(declined): Talk" in home.connectors.format_calendar_summary(now_utc=NOON)["untrusted_text"]) != comes
+
+
+@pytest.mark.parametrize("first", ["ACCEPTED", "DECLINED"])
+def test_a_rolled_back_source_does_not_rewrite_attendance(home, first):
+    home.config.email_allowed_senders = ["ben@example.com"]
+
+    def invitation(answer, version, name):
+        return calendar(home, event("Talk", NOON, SEQUENCE=version,
+                                    **{f"ATTENDEE;PARTSTAT={answer}": "mailto:ben@example.com"}), name=name)
+
+    a = invitation(first, 2, "one.ics")
+    b = invitation("DECLINED", 3, "two.ics")
+
+    def check():
+        home.config.calendar_ics_paths = [str(a), str(b)]
+        meeting, = home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(hours=1))
+        assert meeting["declined"] == (first == "DECLINED")
+
+    check()
+    invitation("ACCEPTED" if first == "DECLINED" else "DECLINED", 1, "one.ics")
+    check()
+    a.unlink()
+    check()
+
+
+@pytest.mark.parametrize("excluded", [True, False])
+def test_an_answer_for_the_series_does_not_count_on_an_excluded_day(home, excluded):
+    home.config.email_allowed_senders = ["ben@example.com"]
+    fields = {"EXDATE": dates(NOON, 1)} if excluded else {}
+    series = event("Talk", NOON - timedelta(days=1), RRULE="FREQ=DAILY;COUNT=3", SEQUENCE=1,
+                   **{"ATTENDEE;PARTSTAT=ACCEPTED": "mailto:ben@example.com"}, **fields)
+    instance = event("Talk", NOON, RECURRENCE_ID=dates(NOON, 1), SEQUENCE=2,
+                     **{"ATTENDEE;PARTSTAT=DECLINED": "mailto:ben@example.com"})
+    a, b = calendar(home, series, name="one.ics"), calendar(home, instance, name="two.ics")
+    home.config.calendar_ics_paths = [str(a), str(b)]
+    for look in range(3):
+        if look == 1:  # an old export has neither the edit nor its exclusion
+            calendar(home, event("Talk", NOON - timedelta(days=1), RRULE="FREQ=DAILY;COUNT=3",
+                                 **{"ATTENDEE;PARTSTAT=ACCEPTED": "mailto:ben@example.com"}), name="one.ics")
+            home.config.calendar_ics_paths = [str(a), str(b)]
+        if look == 2:
+            a.unlink()
+        meeting, = home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(hours=1), hours_ahead=3)
+        assert meeting["transparent"] == excluded
+
+
+@pytest.mark.parametrize("skipped", ["Talk", "Other"])
+@pytest.mark.parametrize("damage", ["unknown zone", "bad time"])
+def test_a_partial_calendar_only_keeps_the_answers_it_could_not_read(home, skipped, damage):
+    home.config.email_allowed_senders = ["ben@example.com"]
+    a = calendar(home, event("Talk", NOON, SEQUENCE=1, **{"ATTENDEE;PARTSTAT=ACCEPTED": "mailto:ben@example.com"}), name="one.ics")
+    b = calendar(home, event("Talk", NOON, SEQUENCE=2, **{"ATTENDEE;PARTSTAT=DECLINED": "mailto:ben@example.com"}), name="two.ics")
+
+    def read():
+        home.config.calendar_ics_paths = [str(a), str(b)]
+        meeting, = home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(hours=1))
+        return meeting["transparent"]
+
+    assert not read()
+    broken = event(skipped, NOON, zone="Unknown/Zone") if damage == "unknown zone" else event(skipped, NOON).replace("DTSTART:", "DTSTART:bad")
+    calendar(home, broken, name="one.ics")
+    assert read() == (skipped != "Talk")
+    a.unlink()
+    assert read() == (skipped != "Talk")
+
+
+@pytest.mark.parametrize("interruption", ["restart", "older scan", "out of order revisions", "damaged event"])
+def test_attendance_survives_a_restart_and_a_superseded_scan(home, site, network, monkeypatch, interruption):
+    from anima.tools import connectors
+
+    def invitation(answer, edit):
+        return event("Talk", NOON, LAST_MODIFIED=f"2026030{edit}T080000Z",
+                     **{f"ATTENDEE;PARTSTAT={answer}": "mailto:ben@example.com"})
+
+    def body(talk):
+        return ("BEGIN:VCALENDAR\n" + talk + "\nEND:VCALENDAR").encode()
+
+    urls = ["/one.ics", "/two.ics"]
+    contents = {path: body(invitation("ACCEPTED", 1)) for path in urls}
+    site.body = property(lambda page: contents[page.path])
+    home.config.email_allowed_senders = ["ben@example.com"]
+    home.config.calendar_ics_urls = [f"http://calendar.example:{site.port}{path}" for path in urls]
+    manager = home.connectors
+
+    def read(warnings):
+        return manager.fetch_calendar_events(now_utc=NOON - timedelta(hours=1), warnings=warnings)
+
+    if interruption == "damaged event":
+        assert read([])
+        contents[urls[0]] = body(invitation("ACCEPTED", 1).replace("DTSTART:", "DTSTART:broken"))
+        contents[urls[1]] = body(invitation("DECLINED", 3))
+        assert not read([])[0]["transparent"]
+    elif interruption == "restart":
+        assert read([])
+        manager = type(manager)(home.config, store=home.store)
+    elif interruption == "out of order revisions":
+        contents[urls[0]] = body(invitation("ACCEPTED", 2) + "\n" + invitation("DECLINED", 1))
+        assert read([])
+    else:
+        contents[urls[0]] = body(invitation("DECLINED", 1))
+        parse = connectors._read_components
+
+        def overlap(*args, **kwargs):
+            result = parse(*args, **kwargs)
+            monkeypatch.setattr(connectors, "_read_components", parse)
+            contents[urls[0]] = body(invitation("ACCEPTED", 1))
+            assert read([])
+            return result
+
+        monkeypatch.setattr(connectors, "_read_components", overlap)
+        warnings = []
+        assert not read(warnings) and any("superseded" in text for text in warnings)
+    contents[urls[0]] = b""
+    contents[urls[1]] = body(invitation("DECLINED", 3))
+    remaining = read([])
+    assert len(remaining) == 1 and not remaining[0]["transparent"]
 
 
 @pytest.mark.parametrize("field, minutes", [("DESCRIPTION", 20), ("DESCRIPTION", 600), ("LOCATION", 20)])

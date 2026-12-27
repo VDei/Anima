@@ -211,10 +211,14 @@ def test_a_change_of_the_list_brings_nothing_that_was_settled(home, imap):
     assert [re.search(r"Subject: (.*)", text)[1] for text in received(home)] == ["Hello"] and len(alerts(home)) == before
 
 
-def test_what_has_come_while_the_channel_was_off_does_not_come_with_a_change_of_the_list(home, folder):
+@pytest.mark.parametrize("remove_first", [False, True])
+def test_what_has_come_while_the_channel_was_off_does_not_come_with_a_change_of_the_list(home, folder, remove_first):
     home.config.mutate(lambda c: setattr(c, "email_channel_enabled", False))
     (folder / "1.eml").write_bytes(letter(subject="To myself"))
     poll(home)
+    if remove_first:
+        home.config.mutate(lambda c: setattr(c, "email_allowed_senders", ["me@work.example"]))
+        poll(home)
     home.config.mutate(lambda c: (setattr(c, "email_channel_enabled", True), setattr(c, "email_allowed_senders", [CREATOR, "me@work.example"])))
     poll(home)
     assert not received(home)
@@ -1135,6 +1139,39 @@ def with_files(pictures, files, **more):
     for n in range(files):
         parts += ["--b", "Content-Type: text/plain", f'Content-Disposition: attachment; filename="Ticket{n}.txt"', "", f"Seat {n}"]
     return letter(body="\r\n".join([*parts, "--b--"]), Content_Type='multipart/mixed; boundary="b"', **more)
+
+
+@pytest.mark.parametrize("plain_first", [False, True])
+def test_adding_a_destination_to_a_link_is_news_even_when_the_words_stay(home, folder, plain_first):
+    copies = [letter(body="Join meeting", Content_Type="text/plain" if plain_first else "text/html")]
+    copies.extend(letter(body=f'<a href="https://video.example/{room}">Join meeting</a>', Content_Type="text/html")
+                  for room in ("room1", "room2"))
+    for number, data in enumerate(copies * 2):
+        (folder / f"{number}.eml").write_bytes(re.sub(rb"(?im)^(Date|Message-ID):[^\n]*\n", b"", data))
+        poll(home)
+    first, second, third = received(home)
+    assert "https://" not in first and "room1" in second and "room2" in third
+
+
+@pytest.mark.parametrize("part", ["html", "ninth", "link"])
+def test_distinct_imported_letters_keep_all_the_content_that_is_read(home, folder, part):
+    if part == "html":
+        raw = letter(body="\r\n".join(["--a", "Content-Type: text/plain", "", "Please read HTML",
+                     "--a", "Content-Type: text/html", "", "<p>The new meeting time is scheduled for 15:00</p>", "--a--"]),
+                     Content_Type='multipart/alternative; boundary="a"')
+        before, after = b"15:00", b"16:00"
+    elif part == "link":
+        raw = letter(body='<a href="https://video.example/room1">Join meeting</a>', Content_Type="text/html")
+        before, after = b"room1", b"room2"
+    else:
+        raw = with_files(8, 1)
+        before, after = b"Seat 0", b"Seat 1"
+    raw = re.sub(rb"(?im)^(Date|Message-ID):[^\n]*\n", b"", raw)
+    for index, data in enumerate([raw, raw.replace(before, after), raw]):
+        (folder / f"{index}.eml").write_bytes(data)
+        poll(home)
+    assert len(received(home)) == 2
+    assert before.decode() in received(home)[0] and after.decode() in received(home)[1]
 
 
 @pytest.mark.parametrize("pictures, files, missing", [
