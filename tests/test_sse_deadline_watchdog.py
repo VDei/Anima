@@ -1,4 +1,4 @@
-"""Regression tests for SSE deadline watchdog and fragmented tool call progress."""
+"""Regression tests for SSE deadline watchdog, progress tracking, byte caps, and chunk invariance."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import http.client
 import io
 import json
 import pathlib
+import shutil
 import socket
 import ssl
 import subprocess
@@ -14,6 +15,7 @@ import threading
 import time
 import unittest
 
+from anima.providers.base import ProviderError
 from anima.providers.chatgpt import _read_sse_response
 
 
@@ -33,75 +35,194 @@ def _make_self_signed_cert(dirpath: pathlib.Path) -> tuple[pathlib.Path, pathlib
     return cert, key
 
 
+class _ChunkedBytesResp:
+    """Feed exact bytes in fixed chunk sizes while advancing a synthetic clock per chunk."""
+
+    def __init__(self, data: bytes, *, chunk_size: int, step_s: float = 0.0, clock_box: list[float] | None = None) -> None:
+        self._data = data
+        self._pos = 0
+        self._chunk_size = chunk_size
+        self._step_s = step_s
+        self._clock = clock_box
+
+    def read1(self, n: int = 16384) -> bytes:
+        if self._pos >= len(self._data):
+            return b""
+        if self._clock is not None and self._step_s:
+            self._clock[0] += self._step_s
+        take = min(n, self._chunk_size)
+        out = self._data[self._pos : self._pos + take]
+        self._pos += len(out)
+        return out
+
+
 class TestSSEDeadlineAndWatchdog(unittest.TestCase):
+    def _watchdog_threads(self) -> list[threading.Thread]:
+        return [t for t in threading.enumerate() if t.name == "anima-sse-watchdog" and t.is_alive()]
+
     def test_silent_stream_aborts_by_watchdog_and_cleans_thread(self) -> None:
         r_sock, w_sock = socket.socketpair()
+        fp = r_sock.makefile("rb", buffering=0)
         try:
             class FakeResp:
-                def __init__(self, s: socket.socket) -> None:
+                def __init__(self, s: socket.socket, f: io.BufferedIOBase) -> None:
                     self._sock = s
-                    self._fp = s.makefile("rb", buffering=0)
+                    self._fp = f
 
                 def read1(self, n: int = -1) -> bytes:
                     return self._fp.read(n if n > 0 else 4096)
 
-            before = threading.active_count()
             t0 = time.monotonic()
-            with self.assertRaises(Exception) as ctx:
-                _read_sse_response(FakeResp(r_sock), max_no_progress_s=0.35, max_total_s=1.0)
+            with self.assertRaises(ProviderError) as ctx:
+                _read_sse_response(FakeResp(r_sock, fp), max_no_progress_s=0.35, max_total_s=1.5)
             elapsed = time.monotonic() - t0
-            self.assertLess(elapsed, 2.5)
-            self.assertTrue("timeout" in str(ctx.exception).lower() or "no_progress" in str(ctx.exception).lower() or "runaway" in str(ctx.exception).lower() or isinstance(ctx.exception, (RuntimeError, TimeoutError, OSError)))
-            time.sleep(0.15)
-            self.assertLessEqual(threading.active_count(), before)
+            self.assertLess(elapsed, 1.2)
+            self.assertEqual(ctx.exception.status, 502)
+            self.assertFalse(ctx.exception.retryable)
+            self.assertIn("no_stream_progress", str(ctx.exception))
+            self.assertEqual(self._watchdog_threads(), [])
         finally:
+            fp.close()
             r_sock.close()
             w_sock.close()
 
     def test_partial_line_and_oversized_line_rejected(self) -> None:
         oversized = b"data: " + (b"x" * 2048) + b"\n\n"
-        with self.assertRaises(Exception) as ctx1:
+        with self.assertRaises(ProviderError) as ctx1:
             _read_sse_response(io.BytesIO(oversized), max_line_bytes=512, max_no_progress_s=2.0, max_total_s=5.0)
+        self.assertEqual(ctx1.exception.status, 502)
         self.assertIn("max_line_bytes", str(ctx1.exception))
 
-        partial = io.BytesIO(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi")
-        with self.assertRaises(Exception) as ctx2:
+        partial = io.BytesIO(b'data: {"type":"response.output_text.delta","delta":"hi')
+        with self.assertRaises(ProviderError) as ctx2:
             _read_sse_response(partial, max_no_progress_s=2.0, max_total_s=5.0)
         self.assertIn("response.completed", str(ctx2.exception))
 
-    def test_large_fragmented_function_call_arguments_counts_as_progress(self) -> None:
-        chunks = []
-        big_arg = "a" * 3000
-        pieces = [big_arg[i:i + 150] for i in range(0, len(big_arg), 150)]
-        chunks.append(
-            "event: response.output_item.added\n"
-            + "data: " + json.dumps({
-                "type": "response.output_item.added",
-                "output_index": 0,
-                "item": {"type": "function_call", "call_id": "call_1", "name": "remember", "arguments": ""},
-            }) + "\n\n"
-        )
-        for p in pieces:
-            chunks.append(
-                "event: response.function_call_arguments.delta\n"
-                + "data: " + json.dumps({"type": "response.function_call_arguments.delta", "output_index": 0, "delta": p}) + "\n\n"
-            )
-        final_args = json.dumps({"content": big_arg})
-        chunks.append(
-            "event: response.completed\n"
-            + "data: " + json.dumps({
+    def test_fragmented_function_call_and_output_item_done_reset_progress_timer(self) -> None:
+        # Synthetic clock advances 0.6s per frame; total duration > 3.0s > max_no_progress_s=1.0s.
+        # Succeeds ONLY because each function_call_arguments.delta and output_item.done (message) resets progress!
+        big_arg = "a" * 900
+        pieces = [big_arg[i : i + 180] for i in range(0, len(big_arg), 180)]
+        frames = [
+            "event: response.output_item.added\ndata: "
+            + json.dumps({"type": "response.output_item.added", "output_index": 0, "item": {"type": "function_call", "call_id": "c1", "name": "remember", "arguments": ""}})
+            + "\n\n",
+            *(
+                "event: response.function_call_arguments.delta\ndata: "
+                + json.dumps({"type": "response.function_call_arguments.delta", "output_index": 0, "delta": p})
+                + "\n\n"
+                for p in pieces
+            ),
+            # Completed text message item without preceding text deltas MUST also count as progress (#10)
+            "event: response.output_item.done\ndata: "
+            + json.dumps({
+                "type": "response.output_item.done",
+                "item": {"type": "message", "content": [{"type": "output_text", "text": "Done thinking."}]},
+            })
+            + "\n\n",
+            "event: response.completed\ndata: "
+            + json.dumps({
                 "type": "response.completed",
                 "response": {
                     "status": "completed",
-                    "output": [{"type": "function_call", "call_id": "call_1", "name": "remember", "arguments": final_args}],
+                    "output": [
+                        {"type": "message", "content": [{"type": "output_text", "text": "Done thinking."}]},
+                        {"type": "function_call", "call_id": "c1", "name": "remember", "arguments": json.dumps({"content": big_arg})},
+                    ],
                 },
-            }) + "\n\n"
+            })
+            + "\n\n",
+        ]
+
+        clock_box = [100.0]
+
+        class _FrameResp:
+            def __init__(self, items: list[str]) -> None:
+                self._items = [x.encode("utf-8") for x in items]
+                self._i = 0
+
+            def read1(self, n: int = 16384) -> bytes:
+                if self._i >= len(self._items):
+                    return b""
+                # output_item.added is metadata (0.3s); every subsequent content frame advances 0.6s
+                # (total ~4.5s >> max_no_progress_s=1.0s, passing ONLY if each delta & output_item.done resets progress!)
+                clock_box[0] += 0.3 if self._i == 0 else 0.6
+                out = self._items[self._i]
+                self._i += 1
+                return out
+
+        reply = _read_sse_response(
+            _FrameResp(frames),
+            max_no_progress_s=1.0,
+            max_total_s=10.0,
+            clock=lambda: clock_box[0],
         )
-        raw = "".join(chunks).encode("utf-8")
-        reply = _read_sse_response(io.BytesIO(raw), max_no_progress_s=1.0, max_total_s=5.0)
+        self.assertEqual(reply.text, "Done thinking.")
         self.assertEqual(len(reply.tool_calls), 1)
-        self.assertEqual(reply.tool_calls[0].name, "remember")
         self.assertEqual(reply.tool_calls[0].arguments["content"], big_arg)
+
+    def test_post_deadline_completion_never_returns_success(self) -> None:
+        # Even if the final chunk carries response.completed after max_total_s has expired (#11),
+        # _read_sse_response MUST raise ProviderError(status=502, max_stream_duration).
+        sse = (
+            "event: response.completed\n"
+            + "data: " + json.dumps({
+                "type": "response.completed",
+                "response": {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": "too late"}]}]},
+            }) + "\n\n"
+        ).encode("utf-8")
+        clock_box = [10.0]
+
+        class _LateResp:
+            def __init__(self) -> None:
+                self._sent = False
+
+            def read1(self, n: int = 16384) -> bytes:
+                if self._sent:
+                    return b""
+                self._sent = True
+                # Advance past max_total_s during the blocking read itself
+                clock_box[0] += 2.5
+                return sse
+
+        with self.assertRaises(ProviderError) as ctx:
+            _read_sse_response(_LateResp(), max_no_progress_s=5.0, max_total_s=1.0, clock=lambda: clock_box[0])
+        self.assertEqual(ctx.exception.status, 502)
+        self.assertIn("max_stream_duration", str(ctx.exception))
+
+    def test_max_stream_bytes_invariant_to_network_chunking(self) -> None:
+        # Exact same logical SSE stream + trailing keepalive bytes past response.completed (#12):
+        # Must produce the EXACT SAME outcome regardless of chunk size (1B, 17B, 16KiB).
+        completed_frame = (
+            "event: response.completed\n"
+            + "data: " + json.dumps({
+                "type": "response.completed",
+                "response": {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": "exact-fit"}]}]},
+            }) + "\n\n"
+        ).encode("utf-8")
+        exact_cap = len(completed_frame)
+        stream_with_tail = completed_frame + (b": keepalive\n" * 10)
+
+        for chunk_sz in (1, 17, 16384):
+            reply = _read_sse_response(
+                _ChunkedBytesResp(stream_with_tail, chunk_size=chunk_sz),
+                max_stream_bytes=exact_cap,
+                max_no_progress_s=5.0,
+                max_total_s=10.0,
+            )
+            self.assertEqual(reply.text, "exact-fit", f"Failed at chunk_sz={chunk_sz}")
+
+        # And 1 byte below the cap MUST fail consistently across all chunk sizes!
+        for chunk_sz in (1, 17, 16384):
+            with self.assertRaises(ProviderError) as ctx:
+                _read_sse_response(
+                    _ChunkedBytesResp(stream_with_tail, chunk_size=chunk_sz),
+                    max_stream_bytes=exact_cap - 1,
+                    max_no_progress_s=5.0,
+                    max_total_s=10.0,
+                )
+            self.assertEqual(ctx.exception.status, 502)
+            self.assertIn("max_stream_bytes", str(ctx.exception))
 
     def test_normal_streaming_response_succeeds(self) -> None:
         sse = (
@@ -121,6 +242,7 @@ class TestSSEDeadlineAndWatchdog(unittest.TestCase):
         reply = _read_sse_response(io.BytesIO(sse), max_no_progress_s=2.0, max_total_s=5.0)
         self.assertEqual(reply.text, "Hello world")
 
+    @unittest.skipUnless(shutil.which("openssl"), "openssl CLI required for loopback TLS test")
     def test_loopback_tls_slow_chunk_header_and_body_aborted_by_absolute_deadline(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cert, key = _make_self_signed_cert(pathlib.Path(td))
@@ -171,14 +293,18 @@ class TestSSEDeadlineAndWatchdog(unittest.TestCase):
                 try:
                     conn.request("GET", "/stream")
                     resp = conn.getresponse()
-                    before = threading.active_count()
                     t0 = time.monotonic()
-                    with self.assertRaises(Exception):
+                    with self.assertRaises(ProviderError) as ctx:
                         _read_sse_response(resp, max_no_progress_s=0.45, max_total_s=0.8)
                     elapsed = time.monotonic() - t0
-                    self.assertLess(elapsed, 2.5, f"mode={mode} exceeded deadline: {elapsed:.2f}s")
-                    time.sleep(0.15)
-                    self.assertLessEqual(threading.active_count(), before)
+                    self.assertLess(elapsed, 1.3, f"mode={mode} exceeded deadline: {elapsed:.2f}s")
+                    self.assertEqual(ctx.exception.status, 502)
+                    self.assertFalse(ctx.exception.retryable)
+                    self.assertTrue(
+                        "no_stream_progress" in str(ctx.exception) or "max_stream_duration" in str(ctx.exception),
+                        f"Unexpected error: {ctx.exception}",
+                    )
+                    self.assertEqual(self._watchdog_threads(), [])
                 finally:
                     stop_srv.set()
                     conn.close()

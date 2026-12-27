@@ -1098,12 +1098,19 @@ def complete_chatgpt(
             method="POST",
         )
         try:
+            req_started = time.monotonic()
             with opener.open(req, timeout=timeout) as resp:
+                rem_total = max(1.0, float(timeout) - (time.monotonic() - req_started))
+                no_prog = (
+                    min(rem_total, max(_SSE_MAX_NO_PROGRESS_S, 180.0))
+                    if str(reasoning_effort or "").strip().lower() in ("high", "xhigh")
+                    else _SSE_MAX_NO_PROGRESS_S
+                )
                 return _read_sse_response(
                     resp,
                     max_stream_bytes=_SSE_MAX_BYTES,
-                    max_no_progress_s=_SSE_MAX_NO_PROGRESS_S,
-                    max_total_s=max(1.0, float(timeout)),
+                    max_no_progress_s=no_prog,
+                    max_total_s=rem_total,
                 )
         except urllib.error.HTTPError as exc:
             if exc.code == 401 and attempt == 0:
@@ -1317,7 +1324,7 @@ def _read_sse_response(
             delta_text.append(evt["delta"])
             if evt["delta"]:
                 _set_progress()
-        elif etype == "response.reasoning_summary_text.delta" and isinstance(evt.get("delta"), str):
+        elif etype in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta") and isinstance(evt.get("delta"), str):
             delta_thinking.append(evt["delta"])
             if evt["delta"]:
                 _set_progress()
@@ -1330,7 +1337,8 @@ def _read_sse_response(
                 _set_progress()
         elif etype == "response.output_item.done" and isinstance(evt.get("item"), dict):
             item = evt["item"]
-            if item.get("type") == "function_call":
+            itype = item.get("type")
+            if itype == "function_call":
                 name = str(item.get("name") or "").strip()
                 if name:
                     done_tool_calls.append(ToolCall(
@@ -1338,6 +1346,11 @@ def _read_sse_response(
                         name=name,
                         arguments=safe_json_loads(item.get("arguments")),
                     ))
+                    _set_progress()
+            elif itype in ("message", "reasoning"):
+                # Completed text/refusal/reasoning blocks are real content progress even without deltas.
+                parts = item.get("content") or item.get("summary") or []
+                if (isinstance(parts, list) and any(isinstance(p, dict) and (p.get("text") or p.get("refusal")) for p in parts)) or item.get("text"):
                     _set_progress()
         elif etype == "response.completed":
             _set_progress()
@@ -1409,9 +1422,6 @@ def _read_sse_response(
                     break
                 if isinstance(chunk, str):
                     chunk = chunk.encode("utf-8", errors="replace")
-                bytes_read += len(chunk)
-                if max_stream_bytes > 0 and bytes_read > max_stream_bytes:
-                    _abort_runaway("max_stream_bytes", f"exceeded {max_stream_bytes} bytes")
                 _check_deadlines()
                 line_buf.extend(chunk)
                 while True:
@@ -1419,17 +1429,26 @@ def _read_sse_response(
                     if nl == -1:
                         if max_line_bytes > 0 and len(line_buf) > max_line_bytes:
                             _abort_runaway("max_line_bytes", f"single SSE line exceeded {max_line_bytes} bytes")
+                        if max_stream_bytes > 0 and (bytes_read + len(line_buf)) > max_stream_bytes:
+                            bytes_read += len(line_buf)
+                            _abort_runaway("max_stream_bytes", f"exceeded {max_stream_bytes} bytes")
                         break
                     raw_line = bytes(line_buf[: nl + 1])
                     del line_buf[: nl + 1]
                     if max_line_bytes > 0 and len(raw_line) > max_line_bytes:
                         _abort_runaway("max_line_bytes", f"single SSE line exceeded {max_line_bytes} bytes")
+                    bytes_read += len(raw_line)
+                    if max_stream_bytes > 0 and bytes_read > max_stream_bytes:
+                        _abort_runaway("max_stream_bytes", f"exceeded {max_stream_bytes} bytes")
                     if _process_line(raw_line):
                         done = True
                         break
             if not done and line_buf:
                 if max_line_bytes > 0 and len(line_buf) > max_line_bytes:
                     _abort_runaway("max_line_bytes", f"single SSE line exceeded {max_line_bytes} bytes")
+                bytes_read += len(line_buf)
+                if max_stream_bytes > 0 and bytes_read > max_stream_bytes:
+                    _abort_runaway("max_stream_bytes", f"exceeded {max_stream_bytes} bytes")
                 done = _process_line(bytes(line_buf))
                 line_buf.clear()
         else:
@@ -1452,6 +1471,11 @@ def _read_sse_response(
         wd_stop.set()
         if wd_thread is not None:
             wd_thread.join(timeout=1.0)
+
+    # Never return a successful reply if the watchdog fired or the absolute wall-clock deadline expired.
+    _check_watchdog_abort()
+    if max_total_s > 0 and (now_mono() - started_mono) > max_total_s:
+        _abort_runaway("max_stream_duration", f"exceeded {max_total_s:.0f}s wall-clock")
 
     if completed is None:
         if delta_text or delta_refusal or done_tool_calls:
