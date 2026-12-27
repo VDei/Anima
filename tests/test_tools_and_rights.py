@@ -107,7 +107,12 @@ def chromium(monkeypatch):
     context.new_page.return_value = page
     cdp = context.new_cdp_session.return_value
     cdp.send.side_effect = lambda method, details=None: {"frameTree": {"frame": {"id": "TOP"}}} if method == "Page.getFrameTree" else {}
-    cdp.on.side_effect = page.on.side_effect = heard.__setitem__
+
+    def on(event, handler):
+        setattr(handler, "_pw_impl_instance_", handler)  # so does the package, and refuses what does not let it
+        heard[event] = handler
+
+    cdp.on.side_effect = page.on.side_effect = on
 
     def go(url, **kw):
         page.url = url

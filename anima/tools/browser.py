@@ -364,7 +364,7 @@ class LocalPlaywrightController:
             under_way, said = busy.setdefault(page, set()), questions.setdefault(page, [])
             page.on("request", lambda asked: under_way.add(asked) if asked.resource_type in ("xhr", "fetch") else None)
             for end in ("requestfinished", "requestfailed"):
-                page.on(end, under_way.discard)
+                page.on(end, lambda asked: under_way.discard(asked))  # Playwright writes on the handler itself, which a method of a set does not allow
 
             def _answer(dialog: Any) -> None:
                 if dialog.type == "beforeunload":  # she has decided to leave it
