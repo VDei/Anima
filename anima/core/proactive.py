@@ -20,6 +20,7 @@ from ..tools.connectors import (
 )
 from ..tools.mcp_client import no_value
 from ..tools.web import _is_public_url, on_the_wire
+from .charter import _wake_time
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -626,7 +627,7 @@ class ProactiveLifeEngine:
         if recent_notes:
             sections.append(
                 "Recent Diary / Notes:\n"
-                + "\n".join(f"- {n['title']} (updated {str(n['updated_at'])[:10]})" for n in recent_notes)
+                + "\n".join(f"- {n['title']} (updated {_wake_time(str(n['updated_at']), now_l.tzinfo)[:10]})" for n in recent_notes)
             )
 
         # Keep a version without connector data so revocation need not

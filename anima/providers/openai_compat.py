@@ -132,7 +132,7 @@ def complete_openai_compat(
         said = error if isinstance(error, dict) else {"message": error}
         code = said["code"] if isinstance(said.get("code"), int) else None
         raise ProviderError(f"{url} reported an error{f' {code}' if code else ''}: {str(said.get('message') or error)[:500]}",
-                            status=code, retryable=code in (None, 408, 429, 500, 502, 503, 504, 529))
+                            status=code, retryable=code in (None, 408, 429, 500, 502, 503, 504, 529) or "failed_generation" in str(error))
     if not choices:
         raise ProviderError(f"Empty choices returned by {url}")
 

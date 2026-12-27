@@ -1167,12 +1167,14 @@ def _read_sse_response(resp: Any) -> Reply:
         code = str(err_obj.get("code") or "") if isinstance(err_obj, dict) else ""
         msg = str(err_obj.get("message") or err_obj or "no reason given") if isinstance(err_obj, dict) else str(err_obj)
         low = f"{code} {msg}".lower()
-        is_limit = code != "server_error" and bool(re.search(r"limit|\brate\b|quota", low))  # "failed to generate a response" is none
+        # "Failed to generate a response" is none, nor is "we've limited access to this content for safety reasons".
+        is_limit = code != "server_error" and bool(re.search(r"limit(?!ed\b)|\brate\b|quota", low))
         is_server = "server_error" in low or "overloaded" in low or "unavailable" in low or not err_obj  # it has failed without a word
+        status = 400 if code == "invalid_prompt" else 429 if is_limit else 503 if is_server else 400
         raise ProviderError(
-            f"ChatGPT stream error ({_redact_text(code, max_len=64) or 'error'}): {_redact_text(msg)}",
-            retryable=is_limit or is_server,
-            status=429 if is_limit else (503 if is_server else 400),
+            f"ChatGPT stream error {status} ({_redact_text(code, max_len=64) or 'error'}): {_redact_text(msg)}",  # turned_down_before() reads the number
+            retryable=status != 400,
+            status=status,
             retry_after=time_named(msg),
         )
 

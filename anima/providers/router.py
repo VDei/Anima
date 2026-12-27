@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import re
 import socket
 import threading
@@ -11,12 +12,15 @@ import urllib.parse
 from typing import Any
 
 from ..config import PROVIDER_PRESETS, Config
+from ..tools.web import redact_all_secrets
 from .anthropic import complete_anthropic
 from .base import ProviderError, Reply, parse_model_spec
 from .chatgpt import ApiKey, ChatGPTAuth, complete_chatgpt, needs_responses
 from .gemini import complete_gemini
 from .ollama import complete_ollama, list_ollama_models
 from .openai_compat import complete_openai_compat, list_openai_compat_models, with_load_state
+
+log = logging.getLogger("anima.router")
 
 _REFUSAL_FINISH_REASONS = {"content_filter", "refusal", "safety", "prohibited_content", "recitation", "blocklist", "spii", "escalation", "pup_limited_disabled"}
 _REFUSAL_PHRASES = (
@@ -113,6 +117,7 @@ class ModelRouter:
         self._resolved_for: dict[str, tuple[Any, ...]] = {}  # configured URLs the resolved one was picked from
         self._cooldowns: dict[str, tuple[float, Any]] = {}  # model_spec -> monotonic timestamp until retry, and the way_to() it that got there
         self._in_vain: dict[str, float] = {}     # the same for a model that was asked in its cooldown, and had not recovered
+        self._away: dict[str, tuple[float, float, str]] = {}  # models in whose place another one goes on: their first and last failure since they have answered, and its reason
 
     @property
     def _last_resolved_spec(self) -> str:
@@ -130,6 +135,23 @@ class ModelRouter:
             else:
                 self._cooldowns.pop(model_spec, None)
                 self._in_vain.pop(model_spec, None)
+
+    def away(self, model_spec: str = "", *, days: float = 0.0) -> dict[str, str]:
+        """The models that do not answer, and why. A key that was revoked would go unnoticed, and the backup can be the one that costs."""
+        with self._state_lock:
+            return {spec: said for spec, (first, last, said) in self._away.items() if model_spec in ("", spec) and last - first >= days * 86_400}
+
+    def _note_failure(self, model_spec: str, exc: ProviderError) -> None:
+        said, now = redact_all_secrets(" ".join(str(exc).split()))[:300], time.monotonic()
+        with self._state_lock:
+            first, _, before = self._away.get(model_spec, (now, now, ""))
+            self._away[model_spec] = first, now, said
+        if said[:60] != before[:60]:
+            log.warning("%s does not answer, so the next model is asked: %s", model_spec, said)
+
+    def _has_answered(self, model_spec: str) -> None:
+        with self._state_lock:
+            self._away.pop(model_spec, None)
 
     def _in_cooldown(self, model_spec: str) -> bool:
         with self._state_lock:
@@ -203,6 +225,7 @@ class ModelRouter:
                     return reply, used_spec
                 exc.failures = [(spec, exc)]
                 raise
+            self._has_answered(spec)
             return reply, (self._last_resolved_spec or spec)
 
         # Those in cooldown come last, but before the caller cuts a letter short for the others. If all are, the usual order holds.
@@ -230,12 +253,14 @@ class ModelRouter:
                 reply.without_tools = with_tools and not tools
                 used_spec = self._last_resolved_spec or spec
                 self.clear_cooldown(spec)
+                self._has_answered(spec)
                 if is_last and not mute or not is_model_refusal(reply):
                     return reply, used_spec
                 # Keep this healthy model out of cooldown, but try next (e.g. uncensored local) model for this turn
                 refused_fallback = refused_fallback or (reply, used_spec)
             except ProviderError as exc:
                 errors.append((spec, exc))
+                self._note_failure(spec, exc)
                 if exc.too_long and not may_cut and spec == ordered[0] and self._snapshot(parse_model_spec(spec).provider)[0].get("kind") == "ollama":
                     self.clear_cooldown(spec)
                     exc.failures = list(errors)

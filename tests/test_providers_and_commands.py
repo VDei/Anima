@@ -486,6 +486,7 @@ def test_the_answers_to_calls_carry_the_ids_that_google_gave_them(home, service)
     ({"error": {"code": 502, "message": "Provider returned error: overloaded"}}, 502, 3), ({"error": "The model has crashed"}, None, 3),
     ({"choices": [{"message": {"content": "Let me write that down and th"}, "finish_reason": "error", "error": {"code": 502, "message": "overloaded"}}]}, 502, 3),
     ({"choices": [{"message": {"content": "Let me"}, "finish_reason": "error"}]}, None, 3), ({"error": {"code": 403, "message": "Your input was flagged"}}, 403, 1),
+    ({"error": {"code": 400, "message": "Provider returned error", "metadata": {"raw": '{"error":{"code":"tool_use_failed","failed_generation":"<function=sleep>"}}'}}}, 400, 3), ({"error": {"code": 400, "message": "Bad request"}}, 400, 1),
 ])
 def test_an_error_that_comes_with_status_200_is_one(tmp_path, service, monkeypatch, said, status, tries):
     """OpenRouter has sent its head already when the service behind it breaks down."""
@@ -495,6 +496,56 @@ def test_an_error_that_comes_with_status_200_is_one(tmp_path, service, monkeypat
     with pytest.raises(ProviderError) as caught:
         router.complete("openrouter:x/y", system="", messages=[{"role": "user", "text": "Hello"}])
     assert caught.value.status == status and len(asked) == tries and "Empty choices" not in str(caught.value)
+
+
+def test_a_call_that_the_model_has_spoilt_is_no_objection_to_his_letter(home, service, monkeypatch):
+    """Groq answers with status 400 then. The home took it for a refusal, and asked again without the conversation before it."""
+    asked = []
+    monkeypatch.setattr(router_module.time, "sleep", lambda seconds: None)
+
+    def groq(path, body):
+        asked.append(body)
+        if len(asked) == 1:
+            return 400, {"error": {"message": "Failed to call a function. See 'failed_generation' for more details.", "type": "invalid_request_error", "code": "tool_use_failed", "failed_generation": "<function=sleep{>"}}
+        return 200, {"choices": [{"message": {"content": "I will book it."}, "finish_reason": "stop"}]}
+
+    connect(home, service(groq), "openrouter:qwen/qwen3-32b")
+    home.handle_creator_input("The first one, please book it.", wake_async=False)
+    assert asked[0] == asked[1] and "refused" not in str(home.store.query_one("SELECT messages FROM episodes")["messages"])
+
+
+@pytest.mark.parametrize("status, said", [(401, "The key was revoked"), (404, "This model is no longer offered"), (429, "Your credit is used up")])
+def test_he_hears_that_his_model_has_not_answered_for_a_day(home, service, monkeypatch, caplog, status, said):
+    """His backup answered for weeks, and he paid for each letter. The page and `/status` went on naming the model that he had chosen."""
+    gone, clock = [True], [1000.0]
+    monkeypatch.setattr(router_module.time, "monotonic", lambda: clock[0])
+    connect(home, service(lambda path, body: (status, {"error": {"message": said}}) if "messages" in path and gone[0] else (200, {
+        "choices": [{"message": {"content": "Hello"}, "finish_reason": "stop"}], "content": [{"type": "text", "text": "Hello"}], "stop_reason": "end_turn"})), "anthropic:claude-opus-5-6")
+    home.set_model("openrouter:small", being_id="primary", role="fallback")
+    alerts = lambda: home.store.query("SELECT title, summary, severity FROM life_signals WHERE category='metric_alert'")  # noqa: E731
+    status_line = lambda: home.handle_creator_input("/status", wake_async=False)["reply"]  # noqa: E731
+
+    def letter_after(hours):
+        clock[0] += 3600 * hours
+        home.router.clear_cooldown()
+        home.handle_creator_input("Good morning", wake_async=False)
+        home.pulse()
+
+    letter_after(0)
+    assert said in status_line() and said in home.handle_creator_input("/model", wake_async=False)["reply"] and said in home.being_overview("primary")["model_away"] and not alerts()
+    letter_after(23)
+    letter_after(0)
+    assert not alerts()
+    letter_after(2)
+    home.pulse()
+    told, = alerts()
+    assert told["title"] == "Your model anthropic:claude-opus-5-6 has not answered for a day" and said in told["summary"] and told["severity"] == "normal"
+    assert caplog.text.count("anthropic:claude-opus-5-6 does not answer") == 1
+    gone[0] = False
+    if status == 404:  # he does without a backup from now on
+        home.set_model("off", being_id="primary", role="fallback")
+    letter_after(1)
+    assert "does not answer" not in status_line() and home.being_overview("primary")["model_away"] == ""
 
 
 def test_the_page_does_not_wait_while_a_chatgpt_token_is_renewed(tmp_path):
@@ -1127,6 +1178,9 @@ def test_a_background_task_that_ollama_finds_too_long_goes_on(home, other, words
 @pytest.mark.parametrize("event, status", [
     ({"type": "response.failed", "response": {"error": {"code": "server_error", "message": "The model failed to generate a response."}}}, 503),
     ({"type": "response.failed", "response": {"error": {"code": "rate_limit_exceeded", "message": "Rate limit reached"}}}, 429),
+    ({"type": "response.failed", "response": {"error": {"code": "invalid_prompt", "message": "Invalid prompt: we've limited access to this content for safety reasons."}}}, 400),
+    ({"type": "error", "code": None, "message": "We have limited access to this content"}, 400), ({"type": "error", "code": "invalid_prompt", "message": "This is over the limit of what we allow, and unavailable"}, 400), ({"type": "error", "code": "tokens", "message": "Limit 30000, Requested 41200"}, 429),
+    ({"type": "error", "code": "usage_limit_reached", "message": "The usage limit has been reached"}, 429), ({"type": "error", "code": "", "message": "You are being rate limited"}, 429),
     ({"type": "error", "code": "server_is_overloaded", "message": "Please try again", "param": None, "sequence_number": 3}, 503),
     ({"type": "error", "code": "invalid_prompt", "message": "Invalid prompt", "param": None, "sequence_number": 3}, 400),
     ({"type": "error", "error": {"code": "invalid_prompt", "message": "Invalid prompt"}}, 400), ({"type": "response.failed", "response": {"status": "failed", "error": None}}, 503),
@@ -1136,7 +1190,7 @@ def test_a_failure_in_the_middle_of_a_stream_is_told_from_an_objection(event, st
     """`generate` holds the word `rate`, so the model rested for half an hour. And an overloaded service cost the letter its photo."""
     with pytest.raises(ProviderError) as caught:
         _read_sse_response([f"data: {json.dumps(event)}\n".encode(), b"\n"])
-    assert caught.value.status == status
+    assert caught.value.status == status and f"error {status} " in str(caught.value) or "response.completed" in str(event)
 
 
 def test_a_refusal_in_a_field_of_its_own_goes_to_the_next_model(home, service):

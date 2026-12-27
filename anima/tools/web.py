@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import bisect
 import codecs
 import contextlib
 import html
@@ -241,9 +242,11 @@ def _raised(found: re.Match[str]) -> str:
 # `e<s;e++)` in a script is no tag, nor is <s-text> this one.
 _STRIKE_RE = re.compile(r"<(?:!--(?!-?>).*?(?:--!?>|\Z)|(script|style)(?=[\s/>]).*?(?:</\1(?=[\s/>])|\Z)|(/?)(s|strike|del)(?=[\s/>])[^<>]*>)", re.IGNORECASE | re.DOTALL)
 _BLOCK_RE = re.compile(r"(</?(?:p|div|br|li|ul|ol|t[dhr]|table|tbody|h[1-6]|section|article|blockquote|pre)\b[^<>]*>)", re.IGNORECASE)
-_QUOTED_RE = re.compile(r"<blockquote\b[^<>]*>([^<]*(?:<(?!/?blockquote\b)[^<]*)*)</blockquote\s*>", re.IGNORECASE)  # in runs, or each character costs memory
-_LINE = r"(br|/?(?:p|div|li|tr|h[1-6]|ul|ol|table))\b"  # the tags at which a line begins or ends
-_LINE_BEGINS_RE = re.compile(rf"<{_LINE}[^<>]*>(?=(?:\s|<(?!{_LINE})[^<>]*>)*[^\s<])", re.IGNORECASE)
+_BETWEEN_WORDS_RE = re.compile(r"(?:\s+|</?(?:a|abbr|b|bdi|bdo|big|cite|code|em|font|i|img|ins|kbd|mark|nobr|q|s|small|span|strike|strong|sub|sup|del|time|tt|u|var|wbr|o:p)"
+                               r"(?=[\s/>])[^<>]*>)+", re.IGNORECASE)
+_QUOTATION_RE = re.compile(r"<(/?)blockquote\b[^<>]*>", re.IGNORECASE)
+_QUOTE_SIGNS = "\ue002", "\ue003"  # stand where a quotation begins and ends, until its lines are known
+_QUOTE_SIGNS_RE = re.compile(r"[\ue002\ue003]|&#(?:x0*e00[23]|0*5734[67])(?!\d);?", re.IGNORECASE)
 
 
 def _with_strikes(markup: str) -> str:
@@ -266,10 +269,23 @@ def _with_strikes(markup: str) -> str:
     return "".join([*parts, markup[at:]])
 
 
-def _quoted(found: re.Match[str]) -> str:
-    """With `>` before each line. The outer quotation of two is found when the inner one is a paragraph."""
-    lines = _LINE_BEGINS_RE.sub(lambda tag: f"{tag[0]}{'' if tag[1][0] in 'bB/' else '<br>'}&gt; ", f"<p>{found[1].strip()}")
-    return f"<div>{lines}</div>"
+def without_signs(markup: str) -> str:
+    """Without the two signs that with_bars() needs for itself. Some fonts for icons have pictures in their places."""
+    return _QUOTE_SIGNS_RE.sub("", markup)
+
+
+def _with_quotes(lines: list[str]) -> list[str]:
+    """With `>` before each line of a quotation, whatever has ended the line there. Without it the words of a stranger were his own."""
+    depth, marked = 0, []
+    for line in lines:
+        deepest = depth
+        for sign in line:
+            if sign in _QUOTE_SIGNS:
+                depth = max(0, depth + (1 if sign == _QUOTE_SIGNS[0] else -1))
+                deepest = max(deepest, depth)
+        said = _QUOTE_SIGNS_RE.sub("", line).strip()
+        marked.append(f"{'> ' * min(deepest, 5)}{said}" if said else "")
+    return marked
 
 
 def with_bars(markup: str) -> str:
@@ -278,10 +294,7 @@ def with_bars(markup: str) -> str:
     And a bar stands between the cells of each table that has an empty one. Without it, what stands behind that one moves into its column."""
     markup = _RAISED_RE.sub(_raised, markup)
     markup = _with_strikes(markup)
-    for _ in range(5):  # one inside another
-        markup, before = _QUOTED_RE.sub(_quoted, markup), markup
-        if markup == before:
-            break
+    markup = _QUOTATION_RE.sub(lambda tag: f"{_QUOTE_SIGNS[1]}</div>" if tag[1] else f"<div><br>{_QUOTE_SIGNS[0]}", without_signs(markup))
     parts = _TABLE_RE.split(markup) if len(markup) < 2_000_000 else [markup]  # a letter can be ten times as long, and nobody reads that
     for n in range(1, len(parts) - 2, 2):
         if (parts[n] + parts[n + 2]).lower() == "<table</table":  # one around another is only a layout
@@ -299,27 +312,54 @@ def with_bars(markup: str) -> str:
     return "".join(parts)
 
 
-def shown_markup(markup: str) -> str:
-    """Without style sheets, scripts and comments."""
-    out, at, hidden = [], 0, ""
-    for m in _HIDDEN_MARKUP_RE.finditer(markup):
-        token = m.group().lower().replace("!>", ">")
-        if hidden and token == hidden:
-            hidden, at = "", m.end() if token == "-->" else m.start()
-        elif not hidden and token in ("<!--", "<script", "<style"):
-            out.append(markup[at:m.start()])
-            hidden = "-->" if token == "<!--" else "</" + token[1:]
-    if not hidden:
-        out.append(markup[at:])
-    return " ".join(out)
+def shown_markup(markup: str, *, lone: bool = False) -> str:
+    """Without style sheets, scripts and comments. One without an end hides all the rest of a page. With `lone` it is a word, as in the title of a feed:
+    `Why the <script> tag still blocks your page`."""
+    out, at, behind = [], 0, 0
+    found = [(m.group().lower().replace("!>", ">"), m) for m in _HIDDEN_MARKUP_RE.finditer(markup)]
+    ends = {end: [n for n, (token, _) in enumerate(found) if token == end] for end in ("-->", "</script", "</style")}
+    for n, (token, begin) in enumerate(found):
+        if n < behind or token not in ("<!--", "<script", "<style"):
+            continue
+        end = "-->" if token == "<!--" else "</" + token[1:]
+        place = bisect.bisect_right(ends[end], n)
+        if place == len(ends[end]):
+            if lone:
+                continue
+            return " ".join([*out, markup[at:begin.start()]])
+        out.append(markup[at:begin.start()])
+        behind = ends[end][place] + 1
+        at = found[behind - 1][1].end() if end == "-->" else found[behind - 1][1].start()
+    return " ".join([*out, markup[at:]])
 
 
-def visible_text(markup: str, *, links: bool = False) -> str:
-    """The lines that a reader of the page sees."""
-    text = _with_addresses(shown_markup(markup)) if links else shown_markup(markup)
+# Where a line ends without a tag that says so: `Hello<div>Please pay</div>`, as Gmail writes it.
+_LINE_ENDS_BEFORE_RE = re.compile(r"(?<=[^\s>])(?=\s*<(?:p|div|ul|ol|li|table|blockquote|pre|h[1-6]|hr)(?=[\s/>]))|(?<=</pre>)(?=[^\s<])", re.IGNORECASE)
+
+
+def _joined(found: re.Match[str]) -> str:
+    text, start, end = found.string, *found.span()
+    return re.sub(r"[\r\n]+", " ", found[0]) if 0 < start and text[start - 1] != ">" and end < len(text) and text[end] != "<" else found[0]
+
+
+def _without_wraps(markup: str) -> str:
+    """Programs wrap the source of a letter in the middle of a sentence. A reader sees a blank there, except in what is set as it was typed."""
+    markup = _LINE_ENDS_BEFORE_RE.sub("\n", markup)
+    if re.search(r"<[^<>]*\bwhite-space\s*:\s*(?:pre|break-spaces)", markup, re.IGNORECASE):
+        return markup
+    parts = re.split(r"(<pre\b[^<>]*>|</pre\s*>)", markup, flags=re.IGNORECASE)
+    return "".join(part if n % 2 or n and parts[n - 1][:4].lower() == "<pre" else _BETWEEN_WORDS_RE.sub(_joined, part) for n, part in enumerate(parts))
+
+
+def visible_text(markup: str, *, links: bool = False, wrapped: bool = False) -> str:
+    """The lines that a reader sees. `wrapped` is for letters and files, which can come from with_bars(): a line end within a sentence is one of the source.
+    For a watched page the text has to stay as it was, or each of them would count as changed."""
+    text = _without_wraps(shown_markup(markup)) if wrapped else shown_markup(markup)
+    text = _with_addresses(text) if links else text
     text = re.sub(r"<(?![a-zA-Z/!?])", "&lt;", _LINE_END_RE.sub("\n<", text))  # "5 < 7" is no tag
     text = unescape(strip_tags(text))
-    return "\n".join(line for line in (" ".join(part.split()) for part in text.splitlines()) if line)
+    lines = [" ".join(part.split()) for part in text.splitlines()]
+    return "\n".join(line for line in (_with_quotes(lines) if wrapped else lines) if line)
 
 
 def redact_all_secrets(text: str, secret: str = "") -> str:
@@ -783,7 +823,7 @@ class _HTMLTextExtractor(HTMLParser):
 
     def get_text(self) -> str:
         raw = "".join(self._chunks)
-        lines = [re.sub(r"[ \t]+", " ", line).strip() for line in raw.splitlines()]
+        lines = _with_quotes([re.sub(r"[ \t]+", " ", line).strip() for line in raw.splitlines()])
         compact: list[str] = []
         blank_run = 0
         for line in lines:

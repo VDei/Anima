@@ -11,7 +11,7 @@ import threading
 import time
 import urllib.error
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -1416,6 +1416,23 @@ def test_he_is_told_that_his_messages_of_a_weekend_are_gone(home, telegram, hour
     telegram.poll_once()
     telegram.poll_once()
     assert len(telegram.sent) == told and all("what you wrote here before" in text and "Please send it again" in text for text in telegram.sent)
+
+
+@pytest.mark.parametrize("hours, put_aside, told", [(30, 1, "gone back to its copy"), (3, 1, "gone back to its copy"), (30, 40, "no connection to Telegram"), (3, 40, "")])
+def test_he_is_told_that_all_since_the_daily_copy_is_lost(home, telegram, hours, put_aside, told):
+    """The bot said that the home had had no connection, and that what he had written in the last 24 hours has arrived. It was lost with the damaged database."""
+    connect(home)
+    telegram.poll_once()
+    home.store.kv_set("telegram_last_look:1", time.time() - hours * 3600)
+    (home.config.home / f"damaged-{datetime.now() - timedelta(hours=put_aside):%Y%m%d-%H%M%S}").mkdir()
+    (home.config.home / "damaged-chairs.txt").touch()  # his own
+    for n in range(4):
+        telegram.poll_once()
+        if n:
+            arrive(telegram, {"text": f"Hello {n}"})
+        if n == 2 and put_aside == 1:  # in autumn the clocks go back, and for an hour the folder seems to come from later than the last look
+            home.store.kv_set("telegram_last_look:1", time.time() - 3600 * put_aside - 1200)
+    assert len(telegram.sent) == bool(told) and all(told in text and "Please send it again" in text for text in telegram.sent)
 
 
 @pytest.mark.parametrize("trouble", ["the notice does not go out", "the disk is full"])

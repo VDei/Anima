@@ -44,6 +44,7 @@ from ..tools.documents import (
     MAX_DOC_BYTES,
     extract_document_text,
     find_pdf_visual_pages,
+    fitting_charset,
     pages_not_shown,
     render_pdf_pages,
     sanitize_filename,
@@ -55,7 +56,7 @@ from ..tools.documents import (
     with_ending,
     wrap_untrusted_document,
 )
-from ..tools.web import decode_text, guess_charset, larger_charset, on_the_wire as _on_the_wire, page_text, strip_tags, unescape, visible_text, with_bars
+from ..tools.web import decode_text, guess_charset, larger_charset, on_the_wire as _on_the_wire, page_text, strip_tags, unescape, visible_text, with_bars, without_signs
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -433,7 +434,7 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
                     "filename": next((sanitize_filename(str(name)) for name in named if name), known_as),
                     "receipt_name": sanitize_filename(_decode_header_str(fname) or "attachment", composed=False),  # as earlier builds have read it
                     "mime_type": ctype,
-                    "charset": part.get_content_charset() if ctype.startswith("text/") else None,
+                    "charset": fitting_charset(payload, part.get_content_charset()) if ctype.startswith("text/") else None,
                     "inside": inside,
                     "bytes": payload,
                     "transport_text": (ctype.startswith("text/") and
@@ -449,9 +450,9 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
         shown = read = linked = page_text(payload, charset or (None if ctype == "text/html" else guess_charset(payload)))
         if ctype == "text/html":
             text = re.sub(r"[ \t]{2,}", " ", unescape(strip_tags(text)))
-            page, barred = shown, with_bars(shown)
-            shown, linked = visible_text(page) or text, visible_text(barred, links=True) or text
-            read = shown if barred == page else visible_text(barred) or text
+            page, barred = without_signs(shown), with_bars(shown)
+            shown, linked = visible_text(page, wrapped=True) or text, visible_text(barred, links=True, wrapped=True) or text
+            read = shown if barred == page else visible_text(barred, wrapped=True) or text
         encoding = str(part.get("Content-Transfer-Encoding") or "").strip().lower()
         smtp_text = text if encoding == "base64" else text.replace("\r\n", "\n").replace("\n", "\r\n")
         return text, ctype == "text/plain", smtp_text, shown, read, linked
@@ -1038,7 +1039,7 @@ class EmailChannel:
                     doc_notes.append(f"[Email image '{fname}' rejected by security policy: {reason}]")
                     continue
                 out_path = save_download(media_dir, f"email_{uid_hash}_{idx}{canon_ext}", raw_bytes, pending=pending)
-                (within if att.get("inside") else saved_atts).append({
+                (within if att.get("inside") and len(raw_bytes) < 40_000 else saved_atts).append({  # a photo that he has dragged into his text is no logo
                     "kind": "image",
                     "mime_type": canon_mime,
                     "path": str(out_path),

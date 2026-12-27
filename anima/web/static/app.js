@@ -313,6 +313,7 @@
       copy: "Copy",
       copied: "Copied",
       no_connection: "No connection to the home",
+      model_away: "does not answer",
       rejected: "rejected",
       cmd_briefing: "Morning briefing now",
       cmd_model: "Switch the model, e.g. /model splash:auto",
@@ -682,6 +683,7 @@
       copy: "Копіювати",
       copied: "Скопійовано",
       no_connection: "Немає зв'язку з домом",
+      model_away: "не відповідає",
       rejected: "відхилено",
       cmd_briefing: "Ранковий брифінг зараз",
       cmd_model: "Змінити модель, наприклад /model splash:auto",
@@ -1266,7 +1268,8 @@
     const statusLabel = t("status_" + status) || status;
     $("being-name").textContent = name;
     if ($("being-avatar")) $("being-avatar").textContent = initialOf(name);
-    $("active-model-label").textContent = b.model || homeState?.default_model || "—";
+    $("active-model-label").textContent = `${b.model || homeState?.default_model || "—"}${overview?.model_away ? ` (${t("model_away")})` : ""}`;
+    $("active-model-label").title = overview?.model_away || "";
     const mood = b.state?.mood ? ` · ${b.state.mood}` : "";
     const next = homeState?.paused ? ` · ${t("status_paused")}` : b.next_wake_at ? ` · ${t("next_wake")} ${localTime(b.next_wake_at)}` : "";
     $("being-meta").textContent = `${kind}${statusLabel}${mood}${next}`;
@@ -2430,7 +2433,7 @@
 
   function renderCircuitSummary() {
     const b = overview?.being;
-    const primary = b?.model || homeState?.default_model || "—";
+    const primary = `${b?.model || homeState?.default_model || "—"}${overview?.model_away ? ` (${t("model_away")}: ${overview.model_away})` : ""}`;
     const bg = b?.background_model || t("role_same");
     const fb = b?.fallback_model || t("role_none");
     $("model-circuit-summary").textContent = `${t("role_primary")}: ${primary}\n${t("role_background")}: ${bg}\n${t("role_fallback")}: ${fb}`;
@@ -2976,7 +2979,7 @@
     // A sender may exit after claiming the letter with no further DB write.
     setInterval(() => {
       // If the computer of the home goes to sleep, nobody closes the connection. The home says something every five seconds.
-      if (!document.hidden && es?.readyState === EventSource.OPEN && Date.now() - heard > 20000) {
+      if (!document.hidden && es && es.readyState !== EventSource.CLOSED && Date.now() - heard > 20000) {
         es.close();
         showLive("no_connection", "");
         silence.abort();

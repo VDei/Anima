@@ -22,25 +22,42 @@ from ..store import Store, utc_now
 # Many models fill each field of a form, also if there is nothing new: `No new routines observed.` Such an entry holds no other words than these, one of
 # them a `no`, and one that says what there is none of. `No updates on weekends`, `No daily updates` and `No new routines, but he now swims on Saturdays`
 # say something about him.
-_NO_WORDS = frozenset("no none nothing not same unchanged немає нема нічого без не жодних жодної жодного".split())
+_NO_WORDS = frozenset(
+    "no none nothing not same unchanged insufficient немає нема нічого без не жодних жодної жодного недостатньо нет ничего никаких никакой недостаточно bez brak żadnych nic nie "
+    "keine kein keinen nichts unverändert sin ningún ninguna nada aucun aucune rien pas nessun nessuna niente non".split())
 _THINGS_OF_THE_FORM = frozenset(
     "routine routines preference preferences habit habits priority priorities hypothesis hypotheses observation observations insight insights information data evidence pattern patterns "
     "entry entries item items detail details change changes changed update updates updated nothing none unchanged same applicable observed noted noticed detected identified recorded "
-    "змін зміни звичок звички вподобань вподобання пріоритетів пріоритети інформації даних спостережень рутин рутини розпорядку нового нових помічено виявлено".split())
+    "thread threads topic topics "
+    "змін зміни звичок звички вподобань вподобання уподобань пріоритетів пріоритети інформації даних спостережень рутин рутини розпорядку нового нових помічено виявлено тем теми "
+    "изменений изменения привычек привычки предпочтений информации данных тем нового новых замечено выявлено zmian nawyków tematów informacji nowych nowego "
+    "änderungen änderung veränderungen routinen gewohnheiten vorlieben themen erkenntnisse neues neuen informationen cambios cambio rutinas hábitos temas nuevas nuevos novedades información "
+    "nouveau nouvelles nouvelle changement changements habitudes sujets informations cambiamenti cambiamento abitudini temi nuove nuovi novità informazioni".split())
 _WORDS_OF_THE_FORM = _NO_WORDS | _THINGS_OF_THE_FORM | frozenset(
     "there any new other further additional significant major notable noteworthy meaningful real clear specific particular concrete relevant enough yet so far as before at all still "
+    "remain remains remained stay stays existing current previous expressed needed provided active moment happened gained learnt arose determine "
+    "залишаються залишилися залишається спостерігалося спостерігалось дізналася дізналась нової все усе "
+    "обнаружено наблюдалось появилось пока сегодня было были есть него нем о за эту ночь остаются zaobserwowano zauważono pojawiło się ma są dziś tej nocy "
+    "es gibt gab wurden wurde beobachtet festgestellt heute dieser nacht bisher die den zu hay hubo se observaron observado ha han detectado por ahora hoy en de la los las "
+    "il y a n été observé observée aujourd'hui pour le cette nuit d ci sono è stato osservato osservate oggi per ora di "
     "profile optional tentative found learned mentioned emerged seen evident reported available known discussed shared given to report add note identify "
     "was were is are has have been be here today yesterday tonight now currently recently in his her their the this these that of for from about during since him he with and or "
     "creator creator's s episode episodes waking wakings conversation conversations period time "
     "зафіксовано достатньо поки що сьогодні цього разу було були є у в й та і або новий нова нове нові інших інші суттєвих значних з'явилося з'явилось їх його її".split())
 
 
-def _says_nothing(text: str) -> bool:
-    words = set(re.findall(r"[\w']+", re.sub(r"\b(?:this|last|past)\s+(?:night|week|day|month)s?\b", " ", text.casefold().replace("\u2019", "'"))))
-    return bool(words & _NO_WORDS and words & _THINGS_OF_THE_FORM) and words <= _WORDS_OF_THE_FORM
+_NEWS = frozenset("information data update updates change changes changed detail details insight insights observation observations нового інформації даних змін зміни "
+                  "информации данных изменений изменения".split())
 
 
-_NOTHING = {"", "-", "none", "null", "n/a", "nothing", "nothing new", "unchanged", "no change", "no changes"}
+def _says_nothing(text: str, known: str = "") -> bool:
+    """`No new information about his wife Olena.` says nothing either, if the `known` text speaks of her. But `He has no routine` does, if he had one."""
+    words, there = (set(re.findall(r"[\w']+", re.sub(r"\b(?:this|last|past)\s+(?:night|week|day|month)s?\b|'s\b", " ", one.casefold().replace("\u2019", "'")))) for one in (text, known))
+    things = _THINGS_OF_THE_FORM if words <= _WORDS_OF_THE_FORM else _NEWS
+    return bool(words & _NO_WORDS and words & things) and words <= _WORDS_OF_THE_FORM | there
+
+
+_NOTHING = {"", "-", "none", "null", "n/a", "nothing", "nothing new", "unchanged", "no change", "no changes", "as before", "unknown", "tbd", "як раніше", "як і раніше", "усе як раніше", "все як раніше"}
 
 
 def texts_in(value: Any) -> list[str]:
@@ -298,7 +315,7 @@ class HabitTracker:
             cleaned, old = [cut_short(text, 200) for text in texts_in(raw) if not _says_nothing(text) and text not in over.get(key, ())], prof.get(key, [])
             # Many models name only what is new. A list takes the place of the old one if it repeats most of it, or if there is nothing new in it.
             missing = [text for text in old if not any(_alike(text, new) for new in cleaned)]
-            if cleaned and (not isinstance(raw, list) or 2 * len(missing) >= len(old) and not set(cleaned) <= set(old)):
+            if cleaned and (not isinstance(raw, list) or 2 * len(missing) >= len(old) and (len(cleaned) == 1 or not set(cleaned) <= set(old))):  # a single one ends nothing: `no_longer` is there for that
                 cleaned += missing
             if cleaned or allow_clear and raw == []:
                 # The newest stand first, wherever the night has written them, so that there is always room for them and the oldest go.

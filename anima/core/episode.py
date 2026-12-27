@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config import Config
-from ..memory.recall import MemoryEngine, said_in
+from ..memory.recall import MemoryEngine, cut_out, said_in
 from ..providers.base import ProviderError
 from ..providers.router import ModelRouter
 from ..store import Store, utc_now
@@ -37,6 +37,7 @@ from .charter import (
     _wake_time,
     alarm_ahead,
     alarm_holds,
+    long_over,
     nearly,
     plan_is_due,
     build_system_prompt,
@@ -604,7 +605,7 @@ def _how_it_ended(store: Store, being_id: str, episode: dict[str, Any], further:
         with suppress(ValueError, TypeError, KeyError):  # damaged
             thoughts = [turn["text"] for turn in json.loads(episode["messages"]) if turn["role"] == "assistant" and str(turn.get("text") or "").strip()]
             if thoughts:
-                return f"{'it ended without `sleep`.' if account == QUIET else account} Your last thought was: {cut_short(thoughts[-1], 600)}"
+                return f"{'it ended without `sleep`.' if account == QUIET else account} Your last thought was: {cut_out(thoughts[-1], 0, 600)}"
     return account
 
 
@@ -1371,7 +1372,7 @@ def run_episode(
         nonlocal nudge_step, planned
         planned, ctx.messaged_creator, nudge_step = True, False, None  # from now on this waking is for her plan, too
         resume.update(plan_asked=True, messaged=False, settled=False, offer_step=None, since=len(messages), plan_since=len(messages))
-        return f"The hour of your plan has come: \"{state['intention']}\". If it still matters and is not done yet, do it now. If a part of it is for later, name that part again with `sleep`, and its time as `wake_at`."
+        return f"The hour of your plan has come: \"{state['intention']}\".{long_over(state, config.get_timezone())} If it still matters and is not done yet, do it now. If a part of it is for later, name that part again with `sleep`, and its time as `wake_at`."
 
     def carried_out() -> bool:
         """She has done something since she was asked for her plan, and not only looked something up. An empty reply behind that is the end of it.

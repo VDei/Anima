@@ -437,6 +437,16 @@ def _lies_ahead(hour: str, since: str = "") -> bool:
     return (since or now.isoformat(timespec="seconds")) < hour < (now + timedelta(days=370)).isoformat(timespec="seconds")
 
 
+def long_over(state: dict[str, Any], zone: tzinfo | None) -> str:
+    """When the hour of her plan was, if that is a while ago: the lid was closed, or no model was there. `The bank closes in an hour` was told on the day after."""
+    hour = (state.get("plan_until") or {}).get(state.get("intention")) or ""
+    try:
+        late = datetime.now(timezone.utc) - datetime.fromisoformat(hour) > timedelta(minutes=30)
+    except (TypeError, ValueError):
+        return ""
+    return f" It was {_wake_time(hour, zone)}, {_format_elapsed(hour)} ago." if late else ""
+
+
 def alarm_ahead(state: dict[str, Any], since: str = "") -> str:
     """The hour that she has chosen herself, while it lies ahead, or if it did at the time `since`."""
     alarm = str(state.get("alarm") or "")
@@ -541,7 +551,7 @@ def build_wake_message(
     elif state.get("intention"):
         parts.append(f"Intention you left yourself: {state['intention']}")
     if plan_due:
-        parts.append("The hour for it has come. If a part of it is for later, name that part again with `sleep`, and its time as `wake_at`.")
+        parts.append(f"The hour for it has come.{long_over(state, zone)} If a part of it is for later, name that part again with `sleep`, and its time as `wake_at`.")
 
     if alarm := alarm_ahead(state):
         parts.append(f"You had chosen to wake up at {_wake_time(alarm, zone)}. " + (

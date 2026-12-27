@@ -21,24 +21,35 @@ this those time to too wanted wants when will
 время должен еще ещё идти как когда позже пойти попросил попросила потом просил просила просит сейчас снова также теперь тоже хотел хотела хочет эта эти этого этот эту
 al au aux da das de del dem den der des di die du el en et il im la las le les lo los mi na os que su um un una und une
 """.split())
-_NOT_FORGET_RE = re.compile(r"\b(?:do not|don['\u2019]?t|не)\s+(?:forget|забу\w+|забы\w+)\b", re.IGNORECASE)
+_NOT_FORGET_RE = re.compile(r"\b(?:do not|don['\u2019]?t|never|не)\s+(?:forget|забу\w+|забы\w+)\b", re.IGNORECASE)
 _REMINDING = "remind reminder tell promise creator нагадати нагадування нагадаю сказати обіцяти творець напомнить напоминание сказать обещать создатель".split()
 _PEOPLE = {word: number for number, words in enumerate((
     "he him his він його йому ним нього он его ему него", "her hers she вона її їй нею неї она ее ей ней", "their them they вони їх їм ними них они их им ними",
 )) for word in words.split()}
 _DAYS = frozenset("""
-afternoon evening midnight morning night noon today tomorrow tonight monday tuesday wednesday thursday friday saturday sunday
+afternoon evening midday midnight morning night noon today tomorrow tonight monday tuesday wednesday thursday friday saturday sunday
 ввечері вдень вечір вечора вночі вранці день зранку завтра ніч обід ранку ранок сьогодні увечері понеділок вівторок середу четвер пятницю суботу неділю
 вечером вечера днем завтра ночью сегодня утра утром
 """.split())
-# Small words for `recall`, but in a plan they can be all that differs: `read and send the contract`, `before and after dinner`, `do not call`.
+# What she says of herself around a plan: `Wake up before that and remind him`, `Make sure to`, `nothing else`.
+_AROUND = frozenset("""
+asleep back certainly definitely else fail nap rest sleep sure wake waking woke
+встати іншого іншим назад обовязково поспати прокидаюся прокидаюсь прокинутися прокинутись сон спати точно
+встать другого другим никогда ничего обратно обязательно написать поспать проснуться спать
+""".split())
+_AND = frozenset("and also then plus again а и і й та також потім ще ещё еще потом также y e et und dann luego puis poi".split())
+_BESIDE_A_TIME = frozenset("at about by on in the of o about um am a at à a las la le um den на о об в у до for als as well".split())
+# Small words for `recall`, but in a sentence of its own they can make another promise: `Read the contract. Send the contract.`
 _SAYS_SOMETHING = frozenset("""
 after another answer answered answers away before come find get give goes got keep look made make never no not nothing off put read reads say see send sending sends sent take tell
 until write writes written wrote
 відповідь відповім відповіси відповісти дай надіслав надіслала надіслати надішли надішлю написав написал написала написати напиши не нема нет ні ніколи нічого ответ ответить ответь
 отправь перед подивись после почекай прислал прислала прочитав прочитай прочитала прочитати після скажи сказав сказала
 """.split())
-_NEAR_DAYS = {0: "today tonight сьогодні сегодня hoy heute aujourdhui oggi hoje", 1: "tomorrow завтра manana mañana morgen demain domani amanhã amanha"}
+_PARTS_OF_THE_DAY = (  # the hours of the night go on after midnight
+    (4, 12, "morning вранці зранку ранок ранку утром утра"), (11, 15, "noon midday обід обіду"), (12, 18, "afternoon вдень день днем"),
+    (17, 24, "evening tonight ввечері увечері вечір вечора вечером вечера"), (21, 28, "night midnight tonight вночі ніч ночью"))
+_NEAR_DAYS = {0: "today сьогодні сегодня hoy heute aujourdhui oggi hoje", 1: "tomorrow завтра manana mañana morgen demain domani amanhã amanha"}
 _WEEKDAYS = ("monday понеділок понедельник", "tuesday вівторок вторник", "wednesday середу среду", "thursday четвер четверг", "friday пятницю пятницу", "saturday суботу субботу", "sunday неділю воскресенье")
 _HOURS = [set(words.split()) for words in (
     "twelve дванадцятій двенадцать", "one першій час", "two другій два", "three третій три", "four четвертій четыре", "five пятій пять", "six шостій шесть",
@@ -65,26 +76,49 @@ def time_words(*stamps: str, day: bool = False) -> frozenset[str]:
 
 
 def names_both(plan: str, said: str, at: str, named: str, now: str) -> bool:
-    """`Remind him of the pill today at 15:00 and tomorrow at 18:00`: a text with the hour of the plan and the new one in it is no repetition of the plan.
-    The three times are written like `2026-12-28 18:00 EET`."""
+    """`Remind him of the pill today at 15:00 and tomorrow at 18:00`: a text that promises it for the hour of the plan and for the new one is no repetition of
+    the plan. But in `He asked me today: remind him of the pill tomorrow at 18:00` the day only stands beside it. The three times are written like
+    `2026-12-28 18:00 EET`."""
     try:
         today, *days = (date.fromisoformat(one[:10]) for one in (now, at, named))
     except ValueError:
         return False
-    its, new = (time_words(one) | set(_NEAR_DAYS.get((day - today).days, "").split()) | set(_WEEKDAYS[day.weekday()].split()) for one, day in zip((at, named), days))
-    here = _words(said)
-    return bool(here & (its - new) and (here - _words(plan)) & (new - its))
+    if len(set(re.findall(_HOUR, said))) > 1:  # so the home has put them together
+        return True
+    said = re.sub(_HOUR, " ", said)
+    its, new = (time_words(one) | set(_NEAR_DAYS.get((day - today).days, "").split()) | set(_WEEKDAYS[day.weekday()].split()) | {
+        word for start, end, words in _PARTS_OF_THE_DAY for word in words.split() if start <= int(one[11:13]) < end or int(one[11:13]) + 24 < end} for one, day in zip((at, named), days))
+    old, fresh, times = its - new, new - its - _words(plan), its | new | _DAYS
+    if not _words(said) & old:
+        return False
+    for sentence in re.split(r"[.!?;:](?=\s|\Z)|\n", said):
+        marks = "".join("n" if word in fresh else "o" if word in old else "+" if word in _AND else "" if word in _BESIDE_A_TIME or word in times else "x" for word in _in_order(sentence))
+        if re.search(r"n\++o|o\++n", marks):  # `today and tomorrow`
+            return True
+        if any(_words(part) & fresh and not _words(part) & old and not own_words(plan, part, frozenset(times)) for part in re.split(r",(?!\d)|\s[-\u2013\u2014]\s", sentence)):
+            return True  # `the pill today, and the pill tomorrow`
+    return False
+
+
+def _another_promise(plan: str, said: str, small: frozenset[str]) -> bool:
+    """`Read the contract. Send the contract.`: whether a sentence speaks of the same and wants something else."""
+    return any(_words(part) & _SAYS_SOMETHING - _words(plan) and own_words(part, "", small) and all(own_words(one, part) for one in _PARTS_RE.findall(plan))
+               for part in _PARTS_RE.findall(said))
 
 
 def _flat(text: str) -> str:
     return " ".join(re.sub(_HOUR, "", text).casefold().split()).strip(" .!?;")
 
 
-@lru_cache(maxsize=256)
-def _words(text: str) -> frozenset[str]:
+def _in_order(text: str) -> list[str]:
     from ..memory.recall import _plain  # the memory uses charter.py, which uses this module
 
-    return frozenset(re.findall(r"\d+(?:[:.]\d+)+|[^\W_]+", re.sub(r"['\u2019\u02bc]", "", _plain(text))))  # 18:30 is one word, and not 18 and 30
+    return re.findall(r"\d+(?:[:.]\d+)+|[^\W_]+", re.sub(r"['\u2019\u02bc]", "", _plain(text)))  # 18:30 is one word, and not 18 and 30
+
+
+@lru_cache(maxsize=256)
+def _words(text: str) -> frozenset[str]:
+    return frozenset(_in_order(text))
 
 
 def own_words(text: str, other: str, known: frozenset[str] = frozenset()) -> set[str]:
@@ -128,9 +162,9 @@ def says_again(plan: str, said: str, known: frozenset[str] = frozenset(), times:
     `times` are those that names_both() wants to know."""
     from ..memory.recall import FILLERS
 
-    if times and names_both(plan, said, *times):
+    small = known | FILLERS | _DAYS | _AROUND | (time_words(times[2]) if times else set())  # `It is 13:00 now.`
+    if times and names_both(plan, said, *times) or _another_promise(plan, said, small):
         return False
-    small = known | FILLERS - _SAYS_SOMETHING | _DAYS
     return restates(plan, said, known) or len(re.findall(_HOUR, plan)) < 2 and not own_words(plan, said, known) and not own_words(said, plan, small)
 
 

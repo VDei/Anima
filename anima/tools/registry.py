@@ -586,7 +586,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "config": {"type": "object", "description": "Settings of this kind (what holds without them). "
                            + " ".join(f"{kind}: {_monitor_settings(kind)}." for kind in MONITOR_SETTINGS)},
                 "interval_minutes": {"type": "integer", "description": "Check interval in minutes (default 15)."},
-                "cooldown_minutes": {"type": "integer", "description": "Alert dedup cooldown in minutes (default 60). What stays full or busy is told once a day at most, or when it has got worse."},
+                "cooldown_minutes": {"type": "integer", "description": "Alert dedup cooldown in minutes (default 60). A page that changes once more within it wakes you when it is over. What stays full or busy is told once a day at most, or when it has got worse."},
                 "monitor_id": {"type": "integer", "description": "Monitor ID (for remove/check_now)."},
                 "offset": {"type": "integer", "description": "Continue signals at the returned result offset."},
             },
@@ -710,7 +710,11 @@ def hours_until(said: str, now: datetime, zone: tzinfo | None, since: str = "") 
         at = here.replace(hour=int(match[4]) % 12 + 12 * (match[6] in "pP") if match[6] else int(match[4]), minute=int(match[5] or 0), second=0, microsecond=0, fold=0, **day)
         if since and any(datetime.fromisoformat(since.replace("Z", "+00:00")) < one <= now for one in (at, *([] if day or now - at > timedelta(hours=-21) else [at - timedelta(days=1)]))):
             return 0.01
-        at += timedelta(days=not day and at <= here)
+        again = at.replace(fold=1).astimezone(timezone.utc)
+        if again > now >= at.astimezone(timezone.utc):  # the hour that comes twice in autumn
+            at = again
+        else:
+            at += timedelta(days=not day and at <= here)
         return max(0.0, (at - now) / timedelta(hours=1))
     except (ValueError, OverflowError):
         return 0.0
@@ -733,7 +737,7 @@ def sleep_decision(args: dict[str, Any], default_hours: float, zone: tzinfo | No
     plan = _in_words(args.get("intention") or "", " ").strip()
     intention = cut_short(plan, 1000)
     return {
-        "summary": cut_short(str(_as_text("summary", args.get("summary")) or NO_ACCOUNT), 1000),
+        "summary": cut_out(str(_as_text("summary", args.get("summary")) or NO_ACCOUNT).strip(), 0, 1000),
         "mood": cut_short(str(_as_text("mood", args.get("mood")) or ""), 120),
         "intention": "" if intention.lower().strip(" .") in _NOTHING | {"done", "cancelled", "canceled"} else intention,
         "too_long": intention != plan and intention.endswith("…"),
@@ -1102,11 +1106,12 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if not topic or not stance or not reasoning:
                 return "Error: topic, stance, and reasoning are required."
             change_reason = str(args.get("change_reason") or "").strip()
+            change_reason = "" if change_reason.lower().strip(" .") in _NOTHING else change_reason
             now = utc_now()
-            held = ctx.store.query("SELECT id, topic, confidence, counterargument FROM positions WHERE being_id = ? ORDER BY updated_at DESC", (ctx.being_id,))
+            held = ctx.store.query("SELECT id, topic, stance, confidence, counterargument FROM positions WHERE being_id = ? ORDER BY updated_at DESC", (ctx.being_id,))
             existing = next((one for one in held if one["topic"] == topic), None) or next((one for one in held if one_key(one["topic"]) == one_key(topic)), None)
             topic = existing["topic"] if existing else topic
-            same_view = existing and not change_reason  # the best reason against her old view speaks for the new one
+            same_view = existing and (not change_reason or existing["stance"] == stance)  # the best reason against her old view speaks for the new one
             confidence = confidence_in(args.get("confidence"), existing["confidence"] if same_view else 0.65)
             counter = str(args["counterargument"]).strip() if args.get("counterargument") is not None else existing["counterargument"] if same_view else ""
             with ctx.store.tx() as c:

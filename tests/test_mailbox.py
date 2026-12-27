@@ -1211,6 +1211,17 @@ def test_a_text_file_is_read_as_the_letter_says(home, folder, charset, text):
     assert text in execute_tool(ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config), "room_file", {"action": "read", "path": path[1]})
 
 
+@pytest.mark.parametrize("real, named", [("cp1251", "utf-8"), ("cp1251", "unknown-8bit"), ("cp1251", "x-binaryenc"), ("cp1251", "iso-8859-1"), ("utf-8", "windows-1251"), ("utf-8", "iso-8859-1"), ("utf-16", "utf-8")])
+def test_a_wrong_name_for_the_encoding_of_a_file_does_no_harm(home, folder, real, named):
+    """Nobody notices it, as every mail program saves the file as it is. She read signs in place of the bill, where the guess had been right."""
+    text = "Добрий день! Рахунок за січень: 950 грн."
+    raw = b"".join(b"=%02X" % byte for byte in text.encode(real))
+    head = f"Content-Type: text/plain; charset={named}\r\nContent-Transfer-Encoding: quoted-printable\r\nContent-Disposition".encode()
+    (folder / "1.eml").write_bytes(with_files(0, 1).replace(b"Content-Type: text/plain\r\nContent-Disposition", head).replace(b"Seat 0", raw))
+    poll(home)
+    assert text in received(home)[0] and ".utf8.txt" not in received(home)[0]
+
+
 def test_a_bill_under_any_name_can_be_read_to_its_end(home, folder):
     """`Rechnung 4711`, sent as application/pdf. `Read the saved file for more`, she was told, and there it was no text file."""
     for n, kind in enumerate((b"application/pdf", b"application/octet-stream")):
@@ -1227,6 +1238,17 @@ def test_the_logos_of_a_signature_come_behind_his_photo(home, folder):
     poll(home)
     shown = json.loads(home.store.query_one("SELECT attachments FROM messages WHERE sender_type='creator'")["attachments"])
     assert [one["filename"] for one in shown] == ["receipt.png", *(f"icon{n}.png" for n in range(5))]
+
+
+def test_a_photo_that_he_has_dragged_into_his_text_is_no_logo(home, folder):
+    """Of two photos and a scan of four pages she saw the pages, and no photo."""
+    photo = base64.encodebytes(b"\x89PNG\r\n\x1a\n" + b"9" * 50_000).replace(b"\n", b"\r\n")
+    whole = with_files(3, 0)
+    icon = re.search(rb'name="icon1.png".*?\r\n\r\n([^-]+)', whole, re.DOTALL)
+    (folder / "1.eml").write_bytes(whole[:icon.start(1)] + photo + whole[icon.end(1):])
+    poll(home)
+    shown = json.loads(home.store.query_one("SELECT attachments FROM messages WHERE sender_type='creator'")["attachments"])
+    assert [one["filename"] for one in shown] == ["icon1.png", "icon0.png", "icon2.png"]
 
 
 COVER, SCANS = "--- Page 1 ---\nDear Mr. Koval, please find the lease on the following pages.", [*range(2, 13)]
@@ -1411,6 +1433,30 @@ def test_a_sign_in_in_two_words_is_an_alarm_unless_it_is_what_he_is_asked_to_do(
     """Dropbox writes it with a blank. The home dropped this notice and did not mention it at all."""
     found = connectors.classify_email_triage(subject, "info@example.org", text)
     assert (found["severity"] == "urgent") == urgent and (found["category"] == "account_update") == urgent
+
+
+@pytest.mark.parametrize("sentence", [
+    "We are sorry, but your payment to\n        Booking.com was declined.", "Your payment with the card ending in\r\n   4242 was declined.", "Your payment to\n <b>Apple Services</b>\n was declined.",
+    "Somebody has signed in to your\nExample account from a new device.", "We noticed a new\nsign in to your account.", "Your payment to <a\n href='https://a.example'>Rozetka</a>\nwas declined.",
+    "Пароль до вашого облікового запису\nExample щойно було змінено.",
+])
+def test_an_alarm_whose_source_is_wrapped_is_an_alarm(home, folder, sentence):
+    """Banks and shops send HTML from templates with short lines. The home took one sentence for two, and he heard nothing at all."""
+    home.config.email_triage_enabled = True
+    (folder / "1.eml").write_bytes(f"From: Shop <info@shop.example>\r\nTo: he@example.org\r\nMessage-ID: <1@shop.example>\r\nDate: {format_datetime(datetime.now(timezone.utc))}\r\nSubject: Hello\r\n"
+                                   f"MIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body><h1>Hello</h1>\r\n<p>{sentence}</p>\r\n<p>Bye</p></body></html>".encode())
+    poll(home)
+    assert [one["severity"] for one in home.store.query("SELECT severity FROM life_signals")] == ["urgent"]
+
+
+@pytest.mark.parametrize("html, read", [
+    ("<p>Milk\nand bread</p>\n<p>Eggs</p>", "Milk and bread\nEggs"), ("Hello Ivan,<div>please pay</div><div>today</div>", "Hello Ivan,\nplease pay\ntoday"), ("<table>\n<tr>\n<td>Tea</td><td><div>5</div></td></tr></table>", "Tea 5"),
+    ("<pre>Milk\nBread</pre>now\nEggs", "Milk\nBread\nnow Eggs"), ("<div style='white-space: pre-wrap'>Milk\nBread</div>", "Milk\nBread"), ("Milk<br>\nBread\n<br>Eggs", "Milk\nBread\nEggs"),
+    ("Milk &lt;\n5 and 3 <\n4", "Milk < 5 and 3 < 4"), ("One<ul>\n<li>Milk</li><li>Bread\nrolls</li></ul>two", "One\nMilk\nBread rolls\ntwo"), ("a" + "\n" * 200_000 + "<p>b" + " \n" * 200_000, "a\nb"),
+])
+def test_a_line_end_in_the_source_of_a_letter_is_a_blank(html, read):
+    before = time.monotonic()
+    assert web.visible_text(html, wrapped=True) == read and time.monotonic() - before < 3
 
 
 @pytest.mark.parametrize("subject, text, urgent", [

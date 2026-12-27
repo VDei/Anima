@@ -12,7 +12,7 @@ from typing import Any
 from ..config import Config
 from ..core.being import one_key
 from ..core.charter import _wake_time, delivered_creator_messages
-from ..core.habits import HabitTracker, confidence_in, cut_short, texts_in
+from ..core.habits import HabitTracker, _says_nothing, confidence_in, cut_short, texts_in
 from ..providers.base import ProviderError
 from ..providers.router import ModelRouter
 from ..store import Store, utc_now
@@ -284,9 +284,9 @@ def consolidate_sleep(
     voice_anchor = ""
 
     if parsed:
-        insights = texts_in(parsed.get("insights"))[:3]
+        insights = [text for text in texts_in(parsed.get("insights")) if not _says_nothing(text)][:3]
         raw_threads = parsed.get("focus_threads")
-        if (told := texts_in(raw_threads)) or raw_threads == []:
+        if (told := [text for text in texts_in(raw_threads) if not _says_nothing(text)]) or raw_threads == []:
             unseen = focus_threads if stuck else []  # three of them stay. If only such dreams work, there must be room for something new
             told += [] if isinstance(raw_threads, list) else focus_threads  # one text is no new list
             focus_threads = [*dict.fromkeys([*unseen[:3], *told, *unseen[3:]])][:5]
@@ -295,7 +295,8 @@ def consolidate_sleep(
                 subj = str(item.get("subject") or "").strip()[:80]
                 summ = cut_short(" ".join(texts_in(item.get("summary"))), 800)
                 caveat = cut_short(" ".join(texts_in(item["caveat"])), 240) if item.get("caveat") is not None else None  # not mentioned, and so not answered either
-                if subj and summ:
+                known = next((f"{m['subject']} {m['summary']}" for m in existing_models if one_key(m["subject"]) == one_key(subj)), "")
+                if subj and summ and not _says_nothing(summ, known):
                     mental_models_in.append({"subject": subj, "summary": summ, "caveat": caveat, "confidence": confidence_in(item.get("confidence"), -1)})
         profile = parsed.get("creator_profile")
         for part in profile if isinstance(profile, list) else [profile]:
@@ -369,8 +370,10 @@ def consolidate_sleep(
             old = next((m for m in known if m["subject"] == mm["subject"]), None) or next(
                 (m for m in known if one_key(m["subject"]) == one_key(mm["subject"]) and _of_the_same(m["summary"], mm["summary"])), None)
             mm["subject"] = old["subject"] if old else mm["subject"]
-            if old and mm["subject"] not in {m["subject"] for m in existing_models}:  # what the dream has not seen it cannot have refined
-                mm.update(summary=f"{old['summary']} {mm['summary']}", caveat=mm["caveat"] or old["caveat"])
+            # What the dream has not seen it cannot have refined. And a short sentence without a word of what stood there says in many languages that nothing is new.
+            if old and (mm["subject"] not in {m["subject"] for m in existing_models} or len(old["summary"]) > 2 * len(mm["summary"])
+                        and not Question(old["summary"].replace(mm["summary"], " ")).forms_in(mm["summary"])):
+                mm.update(summary=old["summary"] if mm["summary"] in old["summary"] else f"{old['summary']} {mm['summary']}", caveat=mm["caveat"] or old["caveat"])
             if mm["caveat"] is None:  # not mentioned, and so it stays
                 mm["caveat"] = old["caveat"] if old else ""
             if mm["confidence"] < 0:

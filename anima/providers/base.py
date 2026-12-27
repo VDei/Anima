@@ -279,7 +279,8 @@ def http_json(
             err_body = exc.read(4096).decode("utf-8", errors="replace").strip()
         except Exception:
             pass
-        retryable = exc.code in {408, 409, 425, 429, 500, 502, 503, 504, 529}
+        # Groq answers so if the model has spoilt a call of its own. The same request works the next time.
+        retryable = exc.code in {408, 409, 425, 429, 500, 502, 503, 504, 529} or exc.code == 400 and "failed_generation" in err_body
         after = str((exc.headers or {}).get("Retry-After") or "").strip()
         raise ProviderError(
             f"HTTP {exc.code} from {url}: {err_body or exc.reason}",

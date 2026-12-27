@@ -1431,14 +1431,21 @@ class TelegramBridge:
         if saved and abs(now - last) < 600 and not news:  # the last look is saved now and then, but what has arrived must not count as lost
             return
         chat = str(self.world.config.telegram_chat_id or "").strip()
-        if chat and now - last > 86_400:
+        # Who goes back to a daily copy puts the damaged database aside, see section 9a of DEPLOY_VPS.md. All letters since then had been fetched already.
+        aside = max((one.name for one in self.world.config.home.glob("damaged-*") if re.fullmatch(r"damaged-\d{8}-\d{6}", one.name)), default="")
+        went_back = aside > f"damaged-{datetime.fromtimestamp(last):%Y%m%d-%H%M%S}" and aside != self._noted("telegram_damage_told")
+        if chat and (went_back or now - last > 86_400):
             off, gone = (f"{datetime.fromtimestamp(at, self.world.config.get_timezone()):%Y-%m-%d %H:%M}" for at in (last, now - 86_400))
             try:
-                self._send_notice(chat, f"This home has had no connection to Telegram since {off}. Telegram keeps messages for 24 hours only, so what you wrote "
+                self._send_notice(chat, f"This home has gone back to its copy of {off}. What you have written here since then is lost. Please send it again "
+                                        "if it still matters." if went_back else
+                                        f"This home has had no connection to Telegram since {off}. Telegram keeps messages for 24 hours only, so what you wrote "
                                         f"here before {gone} has not arrived. Please send it again if it still matters.")
             except Exception as exc:  # it is tried again with the next look, and what has arrived is not held up by it
                 log.debug("Could not tell the creator of the break: %s", exc)
                 return
+        if went_back:
+            self._note("telegram_damage_told", aside)
         self._note(key, now)  # only now, or he would never be told
 
     def _handle_edit(self, uid: int, msg: dict[str, Any]) -> bool:

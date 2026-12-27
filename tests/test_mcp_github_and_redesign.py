@@ -1345,6 +1345,7 @@ GITLAB = {"code": -32602, "message": "Invalid params", "data": "Unsupported prot
 
 @pytest.mark.parametrize("speaks, code, spoken", [
     (("2025-06-18", "2025-03-26"), 400, "2025-06-18"), (("2025-03-26",), 400, "2025-03-26"), (("2024-11-05",), 200, "2024-11-05"), (("2025-06-18",), 200, "2025-06-18"), ((), 200, "2025-11-25"),
+    (("2024-11-05",), 422, "2024-11-05"),
 ])
 def test_a_server_and_the_home_agree_on_a_version(world: World, speaks: tuple[str, ...], code: int, spoken: str) -> None:
     """The home offered only the first version of the protocol. GitLab no longer takes it, and he read `MCP HTTP 400: Invalid params`."""
@@ -1381,6 +1382,36 @@ def test_a_server_and_the_home_agree_on_a_version(world: World, speaks: tuple[st
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+SIGN_IN, VERSION = "MCP error (initialize): Sign-in failed: the token has expired", "MCP error (initialize): Unsupported protocol version"
+
+
+@pytest.mark.parametrize("answers, takes, asked, said", [
+    ([RuntimeError(SIGN_IN), ConnectionError("exited early")], 0, 2, "the token has expired"), ([RuntimeError(SIGN_IN), BrokenPipeError()], 0, 2, "the token has expired"), ([RuntimeError(SIGN_IN)], 10, 1, "the token has expired"), ([RuntimeError(SIGN_IN)] * 2, 8, 2, "the token has expired"),
+    ([RuntimeError("MCP error (initialize): Invalid params"), {}], 8, 2, ""),
+    ([RuntimeError("MCP HTTP 400: Unknown workspace"), RuntimeError("MCP HTTP 429: Too Many Requests")], 0, 2, "Unknown workspace"), ([RuntimeError("MCP HTTP 401: no key")], 0, 1, "no key"),
+    ([RuntimeError(VERSION)] * 3, 8, 3, "Unsupported"), ([RuntimeError(VERSION), RuntimeError(VERSION), {}], 8, 3, ""), ([ConnectionError("exited early")], 0, 1, "exited early"), ([{}], 0, 1, ""),
+])
+def test_the_first_reason_of_a_server_for_its_no_is_told(monkeypatch, answers, takes, asked, said) -> None:
+    """`Sign-in failed: the token has expired`, it said, and ended. He read only that it had exited early."""
+    clock, answers, seen = [100.0], iter(answers), []
+    monkeypatch.setattr(mcp_client.time, "monotonic", lambda: clock[0])
+
+    def send(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        seen.append(params["protocolVersion"])
+        clock[0] += takes
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    if said:
+        with pytest.raises(Exception, match=said):
+            mcp_client._shake_hands(send)
+    else:
+        assert mcp_client._shake_hands(send) == seen[-1]
+    assert len(seen) == asked
 
 
 def test_a_local_server_that_knows_only_the_first_version_is_understood(world: World, tmp_path: Path) -> None:

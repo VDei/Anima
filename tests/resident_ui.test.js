@@ -1367,7 +1367,7 @@ async function smallHome(page, base, { state, life, others = {} } = {}) {
     window.EventSource = class extends EventTarget {
       static OPEN = 1;
       static CLOSED = 2;
-      readyState = 1;
+      readyState = window.asleep ? 0 : 1;  // nobody answers
       constructor() { super(); window.news = (name = "life_signal") => this.dispatchEvent(new MessageEvent(name, { data: "{}" })); }
       close() { this.readyState = 2; }
     };
@@ -1413,17 +1413,36 @@ test("a home that has fallen silent is no longer alive", () => withPage({}, asyn
   home.pressed = () => new Promise(() => {});
   await page.fill("#chat-input", "Are you there?");
   await page.click("#btn-send");
-  await page.waitForFunction(() => document.getElementById("chat-input").disabled);
-  await later(25);
-  await page.waitForFunction(() => !document.getElementById("chat-input").disabled, null, { timeout: 8000 });
-  assert.equal(await page.inputValue("#chat-input"), "Are you there?");
-  assert.match(await page.textContent("#toast"), /No connection/);
+  await page.evaluate(() => { window.asleep = true; });
+  for (const again of [false, true]) {  // the stream that the page has opened anew stays silent as well
+    if (again) await page.click("#btn-send");
+    await page.waitForFunction(() => document.getElementById("chat-input").disabled);
+    await later(25);
+    await page.waitForFunction(() => !document.getElementById("chat-input").disabled, null, { timeout: 8000 });
+    assert.equal(await page.inputValue("#chat-input"), "Are you there?");
+    assert.match(await page.textContent("#toast"), /No connection/);
+  }
   // And what the home says about it stays as long as it takes to read it.
   await page.evaluate(() => { const real = window.setTimeout; window.waits = []; window.setTimeout = (what, ms, ...more) => { window.waits.push(ms); return real(what, ms, ...more); }; });
   await page.route(base + "/api/message", (route) => route.fulfill({ status: 400, json: { error: "word ".repeat(60) } }));
   await page.click("#btn-send");
   await page.waitForFunction(() => document.getElementById("toast").textContent.startsWith("word"));
   assert.ok(Math.max(...await page.evaluate(() => window.waits)) > 15000, "a long message is gone before he has read it");
+}));
+
+// The key of his model was revoked. The backup answered for weeks, and the page went on naming the model that he had chosen.
+test("the page says that his model does not answer", () => withPage({}, async (page, base) => {
+  const home = await smallHome(page, base, { life: { model_away: "HTTP 401: <b>the key</b> was revoked" } });
+  const label = () => page.textContent("#active-model-label");
+  await page.waitForFunction(() => document.getElementById("active-model-label").textContent === "openai:0 (does not answer)");
+  assert.match(await page.getAttribute("#active-model-label", "title"), /was revoked/);
+  await page.click("#open-model-modal");
+  await page.waitForFunction(() => document.getElementById("model-circuit-summary").textContent);
+  assert.match(await page.textContent("#model-circuit-summary"), /openai:0 \(does not answer: HTTP 401: <b>the key<\/b> was revoked\)/);
+  home.life.model_away = "";
+  await page.keyboard.press("Escape");
+  await home.news();
+  assert.equal(await label(), "openai:1");
 }));
 
 // Once this has arrived, a press before it has, too.

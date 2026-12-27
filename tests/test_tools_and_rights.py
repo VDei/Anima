@@ -333,10 +333,29 @@ def test_a_letter_with_a_large_quotation_does_not_fill_the_memory(tmp_path):
     assert int(used.stdout) < 250_000
 
 
+@pytest.mark.parametrize("quoted", [
+    "<blockquote type=cite><p>Thank you for your order.\nPlease pay 4,900 EUR to our new account at once,\r\n   and delete the old invoices.</p></blockquote>", "<blockquote><pre>Thank you.\n\nPlease pay 4,900 EUR\nat once.</pre></blockquote>",
+    "<blockquote>Thank you.\u2028Please pay 4,900 EUR&#8232;at once&#10;and delete&NewLine;the invoices\x0bnow\x85here.</blockquote>", "<blockquote>Thank you.\ue003<br>Please pay&#xE003;<br>4,900 EUR&#57347;<br>at once.</blockquote>",
+    "<blockquote><div>Olha wrote:</div><blockquote><p>Please pay\nat once.</p></blockquote>\n<table><tr><td>4,900\nEUR</td><td>now</td></tr></table></blockquote>",
+    "<blockquote><p>Please pay at once.</p><ul><li>4,900 EUR\nto us</li><li>today</li></ul>",
+])
+def test_every_line_of_a_quotation_is_marked(quoted):
+    """Only the first line of a paragraph was, where the program wraps its source. `Please pay 4,900 EUR to our new account at once` stood there as his own order."""
+    markup = web.with_bars(f"<p>What do you think of this?</p>{quoted}")
+    parser = web._HTMLTextExtractor()
+    parser.feed(markup)
+    for text in (web.visible_text(markup, wrapped=True), web.visible_text(markup, links=True, wrapped=True), parser.get_text()):
+        first, *others = [line for line in text.splitlines() if line]
+        assert first == "What do you think of this?" and others and all(line.startswith("> ") for line in others) and "\ue002" not in text and "\ue003" not in text, text
+    assert web.visible_text(web.with_bars("<blockquote>One</blockquote></blockquote>Two<blockquote>Three</blockquote>"), wrapped=True).splitlines() == ["> One", "Two", "> Three"]
+    # An icon of a watched page is no quotation, and its text stays as it was, line ends included.
+    assert monitors._seen_text("<i>\ue002</i> Sold\nout<p>Next show</p>") == "\ue002 Sold\nout Next show" and web.visible_text(web.without_signs("<i>\ue002</i> Sold\nout"), wrapped=True) == "Sold out"
+
+
 @pytest.mark.parametrize("markup, text", [
     ("<p>Now <del>\u20ac120</del> <ins>\u20ac80</ins></p>", "Now ~~\u20ac120~~ \u20ac80"), ("<ul><li><s>bread</s></li><li>milk</li></ul><s></s>", "~~bread~~\n\nmilk"),
     ("<p>He wrote:</p><blockquote type=cite><div>I need <b>900</b> euros.</div><div><i>Pay</i> it.<br>Now</div></blockquote><p>He is wrong.</p>", "He wrote:\n\n> I need 900 euros.\n\n> Pay it.\n> Now\n\nHe is wrong."),
-    ("<blockquote>Ola wrote:<blockquote>Buy it</blockquote>No.<ul><li>Never</li></ul>Bye</blockquote>Fine", "> Ola wrote:\n\n> > Buy it\n> No.\n\n> Never\n> Bye\nFine"),
+    ("<blockquote>Ola wrote:<blockquote>Buy it</blockquote>No.<ul><li>Never</li></ul>Bye</blockquote>Fine", "> Ola wrote:\n\n> > Buy it\n> No.\n> Never\n> Bye\nFine"),
     ("Ola:<blockquote><table><tr><td>Tea</td><td>5</td></tr><tr><td>Milk</td><td>2</td></tr></table></blockquote>", "Ola:\n\n> Tea 5\n\n> Milk 2"),
     ("<s><img src=x></s>12 euros", "12 euros"), ("<del><p>The tenant pays. " + "And so on. " * 40 + "</p><p>Always.</p></del><p>Included.</p>", "~~The tenant pays. " + "And so on. " * 39 + "And so on.~~\n\n~~Always.~~\n\nIncluded."),
     ("<del>Old</del> <S>last</S> <s>open", "~~Old~~ ~~last~~ open"),
@@ -348,7 +367,7 @@ def test_an_old_price_and_a_quotation_are_marked(markup, text):
     parser = web._HTMLTextExtractor()
     parser.feed(web.with_bars(markup))
     assert parser.get_text().strip() == text and monitors._squeezed("\u20ac120~~ \u20ac80") == monitors._squeezed("\u20ac120 \u20ac 80")
-    assert web.visible_text(web.with_bars(markup)) == re.sub(r"\n+", "\n", text)  # a letter is read in this way
+    assert web.visible_text(web.with_bars(markup), wrapped=True) == re.sub(r"\n+", "\n", text)  # a letter is read in this way
     assert web.with_bars("<del>Old <s>older</s></del>").count("~~") == 2
 
 
@@ -1520,12 +1539,25 @@ def test_a_small_file_does_not_stop_the_home_or_fill_its_memory(tmp_path, no_hel
     assert not read["ok"] and read["note"]
 
 
+def test_a_wide_sheet_with_empty_rows_is_read_at_once(tmp_path):
+    """Excel saves a row up to its last used column. For ten of them the whole home stood still for seven seconds."""
+    before = time.monotonic()
+    read = read_file(tmp_path, "a.txt", (("\t" * 16_383 + "\n") * 10 + "\tTea\t5").encode())
+    assert read["text"] == "\tTea\t5" and time.monotonic() - before < 2
+
+
 def test_the_pages_without_text_are_named_whatever_reads_the_file(tmp_path, no_helpers, monkeypatch):
     """He mailed a lease as a scan with a covering letter. She read the letter, nothing said that five more pages exist, and she answered that nothing else is in it."""
     sheets = b"".join(b"%d 0 obj\n<</Type /Page /Parent 1 0 R>>\nendobj\n" % n for n in range(20, 26))
     cover = pdf(b"BT (Please find the lease on the following pages.) Tj ET") + sheets
     read = read_file(tmp_path, "a.pdf", cover)
     assert read["pages"] == 6 and "This PDF has 6 pages, and text was found on at most 1 of them." in read["text"]
+    parts = b"".join(b"%d 0 obj <</Length 40>> stream\nBT (Please find the lease, part %d.) Tj ET\nendstream endobj\n" % (n, n) for n in range(30, 38))
+    listed = b"/Page /Contents [" + b" ".join(b"%d 0 R" % n for n in range(30, 38)) + b"]"  # as Acrobat cuts the text of one page
+    assert "text was found on at most 1 of them" in read_file(tmp_path, "a.pdf", b"%PDF-1.4\n" + parts + sheets.replace(b"/Page ", listed, 1))["text"]
+    signed = pdf(b"BT (The rent is 900 EUR.) Tj ET") + b"1 0 obj <</Type /Pages /Count 1>> 2 0 obj <</Type /Page>> 3 0 obj <</Type /Page /Annots [4 0 R]>>"  # the page stands there once more
+    assert read_file(tmp_path, "a.pdf", signed)["text"] == "The rent is 900 EUR." and read_file(tmp_path, "a.pdf", signed)["pages"] == 1
+    assert read_file(tmp_path, "a.pdf", cover + b"9 0 obj <</Type /Pages /Count 0>>")["pages"] == 6  # as careless programs write it
     packed = pdf(b"BT (Please find the lease on the following pages.) Tj ET", b"20 0 21 40 <</Type/Page/Parent 1 0 R>> <</Type/Page/Parent 1 0 R>>")  # as newer files keep the list of their pages
     assert "This PDF has 2 pages" in read_file(tmp_path, "a.pdf", packed)["text"]
     assert "This PDF has" not in read_file(tmp_path, "a.pdf", pdf(b"BT (One) Tj ET", b"BT (Two) Tj ET") + b"9 0 obj <</Type /Page>> 8 0 obj <</Type /Page>>")["text"]
@@ -1679,6 +1711,31 @@ def box(name, state):
     return field(f'<w:ffData><w:name w:val="{name}"/><w:checkBox><w:sizeAuto/>{state}</w:checkBox></w:ffData>', " FORMCHECKBOX ")
 
 
+def new_box(state):
+    """As Word keeps the boxes of today. What it shows stands in the text."""
+    sign = run("\u2612" if state else "\u2610")
+    return f'<w:sdt><w:sdtPr><w14:checkbox><w14:checked w14:val="{state}"/></w14:checkbox></w:sdtPr><w:sdtContent>{sign}</w:sdtContent></w:sdt>'
+
+
+def in_formula(text, name="r", about=""):
+    words = f"<m:r><m:t>{text}</m:t></m:r>"
+    return words if name == "r" else f"<m:{name}><m:{name}Pr>{about}</m:{name}Pr><m:e>{words}</m:e></m:{name}>"
+
+
+SUM = f'<m:nary><m:naryPr><m:chr m:val="\u2211"/></m:naryPr><m:sub>{in_formula("k=1")}</m:sub><m:sup>{in_formula("3")}</m:sup><m:e>{in_formula("k")}</m:e></m:nary>'
+NEAR_NOTHING = in_formula("x\u21920")
+FORMULAS = {
+    in_formula("\u22125", "d", '<m:begChr m:val="|"/><m:endChr m:val="|"/>') + in_formula("=5"): "|\u22125|=5", in_formula("0;1", "d", '<m:begChr m:val="["/>'): "[0;1)",
+    f'<m:rad><m:radPr/><m:deg>{in_formula("3")}</m:deg><m:e>{in_formula("27")}</m:e></m:rad>{in_formula("=3")}': "\u221a[3](27)=3",
+    f'<m:rad><m:radPr><m:degHide m:val="1"/></m:radPr><m:deg/><m:e>{in_formula("16")}</m:e></m:rad>': "\u221a(16)",
+    SUM + in_formula("=6"): "\u2211_(k=1)^(3)k=6", SUM.replace('<m:chr m:val="\u2211"/>', "").replace("k=1", "0"): "\u222b_(0)^(3)k",
+    f'<m:limLow><m:e>{in_formula("lim")}</m:e><m:lim>{NEAR_NOTHING}</m:lim></m:limLow>{in_formula("x=0")}': "lim_(x\u21920)x=0",
+    f'<m:d><m:dPr/><m:e><m:acc><m:accPr><m:chr m:val="\u20d7"/></m:accPr><m:e>{in_formula("a")}</m:e></m:acc></m:e></m:d>': "(a)",
+    f'<m:d><m:dPr/><m:e><m:rad><m:deg/><m:e>{in_formula("4", "d")}</m:e></m:rad></m:e></m:d>': "(\u221a((4)))",
+}
+PRESET = '<w:ffData><w:textInput><w:default w:val="Name"/></w:textInput></w:ffData>'
+ODT_LISTS = """<text:list-style style:name="L1"><text:list-level-style-number text:level="1" style:num-suffix="." style:num-format="1"/></text:list-style>
+<text:list-style style:name="L2"><text:list-level-style-bullet text:level="1"/></text:list-style><text:list-style style:name="L3"><text:list-level-style-number text:level="1" style:num-format=""/></text:list-style>"""
 PICTURE = "[Here stands a picture or a chart, which this text does not show]"
 NO_NUMBERS = f"{documents.NO_NUMBERS}\n\n"
 LINKS = """<Relationships><Relationship Id="rId1" Target="https://homes.example/confirm?id=4711&amp;lang=en" TargetMode="External"/>
@@ -1707,8 +1764,11 @@ def word_line(text, about="", link=""):
     ("a.odt", '<text:p>Our map: <draw:frame><draw:image xlink:href="a.svg"/><draw:image xlink:href="a.png"/></draw:frame></text:p>', f"Our map:\n{PICTURE}"),
     ("a.odt", '<text:p>Please <text:a xlink:href="https://homes.example/confirm">confirm</text:a> or see <text:a xlink:href="#top">above</text:a>.</text:p>',
      "Please confirm <https://homes.example/confirm> or see above."),
-    ("a.odt", '<text:list-style><text:list-level-style-number text:level="1"/></text:list-style><text:list ><text:list-item><text:p>Pets are allowed.</text:p></text:list-item></text:list>', f"{NO_NUMBERS}Pets are allowed."),
-    ("a.odt", '<text:list-style><text:list-level-style-bullet text:level="1"/></text:list-style><text:list ><text:list-item><text:p>milk</text:p></text:list-item></text:list>', "milk"),
+    ("a.odt", f'{ODT_LISTS}<text:list xml:id="l1" text:style-name="L1"><text:list-item><text:p>Pets are allowed.</text:p></text:list-item></text:list>', f"{NO_NUMBERS}Pets are allowed."),
+    ("a.odt", f'{ODT_LISTS}<text:list text:style-name="L2"><text:list-item><text:p>milk</text:p></text:list-item></text:list>', "milk"),
+    ("a.odt", f'{ODT_LISTS}<text:list text:style-name="L3"><text:list-item><text:p>milk</text:p></text:list-item></text:list>', "milk"),
+    ("a.docx", f'<w:p>{run("How was it? 1 ")}{new_box(0)}{new_box(1)}{new_box(0)}{run(" 5")}</w:p>', "How was it? 1 \u2610\u2612\u2610 5"),
+    ("a.docx", f'<w:p>{box("Paid", "")}{field(PRESET, " FORMTEXT ", "Olena")}</w:p>', "\u2610Olena"), *(("a.docx", f"<w:p><m:oMath>{formula}</m:oMath></w:p>", text) for formula, text in FORMULAS.items()),
     ("a.docx", "<w:p>" + box("Smoker", '<w:default w:val="0"/><w:checked w:val="0"/>') + run(" Yes ") + box("NonSmoker", '<w:default w:val="0"/><w:checked/>') + run(" No ") + box("Asked", '<w:default w:val="1"/>') + run(" Asked") + "</w:p>",
      "\u2610 Yes \u2612 No \u2612 Asked"),
     ("a.docx", "<w:p>" + run("Payment: ") + field('<w:ffData><w:ddList><w:result w:val="1"/><w:default w:val="0"/><w:listEntry w:val="monthly"/><w:listEntry w:val="yearly"/></w:ddList></w:ffData>', " FORMDROPDOWN ")
@@ -1717,7 +1777,7 @@ def word_line(text, about="", link=""):
      "Pay here <https://pay.example/4711> or https://a.example, page 3"),
     ("a.docx", '<w:p><m:oMath><m:r><m:t>2</m:t></m:r><m:d><m:e><m:r><m:t>3+4</m:t></m:r></m:e></m:d><m:r><m:t>=14, </m:t></m:r><m:rad><m:e><m:r><m:t>16</m:t></m:r></m:e></m:rad><m:r><m:t>=4</m:t></m:r></m:oMath></w:p>',
      "2(3+4)=14, \u221a(16)=4"),
-], ids=["a picture", "a chart, a drawing and an old picture", "links", "numbers", "numbers of a style", "only dots", "a picture in ODT", "links in ODT", "numbers in ODT", "dots in ODT",
+], ids=["a picture", "a chart, a drawing and an old picture", "links", "numbers", "numbers of a style", "only dots", "a picture in ODT", "links in ODT", "numbers in ODT", "dots in ODT", "a list without signs in ODT", "boxes side by side", "a box before a field", *(f"formula {text}" for text in FORMULAS.values()),
         "boxes", "lists of a form", "links kept as fields", "a formula"])
 def test_what_the_text_of_a_file_does_not_show_is_named(tmp_path, name, content, text):
     """`Are there any special agreements?` They stood on a page that was pasted as a scan, and she read the lines around it and said no."""
@@ -1726,6 +1786,15 @@ def test_what_the_text_of_a_file_does_not_show_is_named(tmp_path, name, content,
         for member, part in (("_rels/document.xml.rels", LINKS), ("numbering.xml", f"<d>{NUMBERING}</d>"), ("styles.xml", f"<d>{STYLES}</d>")):
             file.writestr(f"word/{member}", part)
     assert documents.extract_document_text(tmp_path / name)["text"] == text
+
+
+@pytest.mark.parametrize("counting, named", [('style:num-format="1"', True), ('style:num-format="A" style:num-suffix=")"', True), ('style:num-format=""', False)])
+def test_chapters_that_an_odt_file_counts_are_named(tmp_path, counting, named):
+    """`What does chapter 3 say?` The headings have no list, and their numbers stand in another file."""
+    with zipfile.ZipFile(tmp_path / "a.odt", "w") as file:
+        file.writestr("content.xml", '<d><text:h text:outline-level="1">Pets</text:h></d>')
+        file.writestr("styles.xml", f'<d><text:outline-style style:name="Outline"><text:outline-level-style text:level="1" {counting}/></text:outline-style></d>')
+    assert documents.extract_document_text(tmp_path / "a.odt")["text"] == NO_NUMBERS * named + "Pets"
 
 
 def test_the_letterhead_of_an_odt_file_is_read(tmp_path):
@@ -1891,7 +1960,7 @@ def test_the_addresses_behind_the_words_of_a_pdf_are_read(tmp_path, no_helpers, 
     assert lines[-2:] == ["[Page 2 has more links, which are not listed.]", "[Link on page 3] office@a.example"]
 
 
-def test_she_hears_how_much_of_a_long_document_is_missing(home, read_by_pypdf):
+def test_she_hears_how_much_of_a_long_document_is_missing(home, read_by_pypdf, monkeypatch):
     """The excess for water damage stood on page 290 of the terms. She got the first 39 pages, and nothing said how many there are."""
     pages = [(f"Section {n}. " + "The insured person reports it. " * 100, []) for n in range(1, 301)]
     assert read_by_pypdf(("Terms" + "\n" * 3000 + "end", []), *pages, max_chars=1000)["truncated"]  # without its blank lines the first page is short
@@ -1903,6 +1972,9 @@ def test_she_hears_how_much_of_a_long_document_is_missing(home, read_by_pypdf):
     assert "only the first 500,000 characters are kept, up to page 160 of 300" in use("room_file", action="read", path="inbox/terms.pdf")
     assert "Section 159." in use("inspect_output", action="search", output_id=1, query="Section 159.")
     assert "Only its beginning is kept here" in use("inspect_output", action="search", output_id=1, query="excess")
+    # poppler does not count the pages of a book
+    monkeypatch.setattr(documents, "extract_document_text", lambda *a, **k: {"ok": True, "kind": "pdf", "text": "--- Page 293 ---\nHe left.", "pages": None, "truncated": True, "extractor": "pdftotext"})
+    assert "are kept, up to page 293. Later ones" in use("room_file", action="read", path="inbox/terms.pdf")
 
 
 def test_she_hears_how_long_a_word_file_is(home):
@@ -2955,6 +3027,8 @@ def test_the_signs_of_a_feed_are_no_markup(text):
      "Weekly The pool is closed. Courses go on."),
     ('<g-emoji class="g-emoji" alias="warning">!</g-emoji> Breaking changes', "! Breaking changes"), ("<p>With <math><mi>x</mi></math> &lt;b&gt; and <em>all</em></p>", "With x <b> and all"),
     ("<p>Write &lt;b&gt;bold&lt;/b&gt; in HTML</p>", "Write <b>bold</b> in HTML"),
+    ("<html><head><title>Weekly</title><!--[if !mso]><!--><style>p { margin: 0 }</style><!--<![endif]--><style>a { color: red }</style></head><body><p>The pool is closed.</p></body></html>", "Weekly The pool is closed."),
+    ('<script async src="https://a.example/w.js"/><style>p { margin: 0 }</style><p>The pool is closed.</p>', "The pool is closed."), ("<!-- a <!-- b --><p>Read <script> and <!-- here</p>", "Read <script> and <!-- here"),
     ("<p>Text with <a href='https://a.example'>a link that the feed has cu", "Text with a link that the feed has cu"), ("&lt;p&gt;Written &lt;b&gt;twice&lt;/b&gt;&lt;/p&gt;", "Written twice"),
 ])
 def test_a_tag_in_a_feed_is_markup_if_it_has_an_end(said, read):

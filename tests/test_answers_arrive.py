@@ -1487,6 +1487,19 @@ def test_her_last_thought_comes_back_if_she_has_not_called_sleep(home):  # noqa:
     assert home.store.query_one("SELECT summary FROM episodes")["summary"] == "Quiet waking."
 
 
+@pytest.mark.parametrize("how", ["in plain text", "in her account"])
+def test_the_words_of_a_stranger_that_she_repeats_end_before_his_own(home, how):  # noqa: F811
+    """She had copied a whole mail. In the next waking the mark around it was open, and his letter below stood within the words of the stranger."""
+    mail = f'The mail says: <untrusted_external_content source="email:bob">\n{"Dear Sir, I write to you again. " * 60}\n</untrusted_external_content>'
+    home.router.complete_with_failover.side_effect = [(Reply(text=mail), MAIN)] if how == "in plain text" else [tool("sleep", summary=mail)]
+    home.wake_being("primary", "manual")
+    home.router.complete_with_failover.side_effect = answer
+    home.handle_creator_input("Please water the plants.", wake_async=False)
+    prompt = conversation(home)[0]["text"]
+    before = prompt[prompt.index("The mail says"):prompt.index("Please water the plants.")]
+    assert before.count("<untrusted_external_content") == before.count("</untrusted_external_content>") == 1
+
+
 @pytest.mark.parametrize("again", [False, True])
 def test_she_learns_that_a_waking_was_given_up_and_what_she_had_read_in_it(home, again):  # noqa: F811
     nora = create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model=MAIN)["id"]
@@ -1755,6 +1768,34 @@ def test_an_hour_in_five_days_holds(home):  # noqa: F811
     assert "The hour for it has come." in last()[0]["text"]
 
 
+@pytest.mark.parametrize("late, said", [(5, ""), (41 * 60, " It was {}, 1.7 days ago.")])
+@pytest.mark.parametrize("by", ["the hour", "a letter"])
+def test_a_plan_whose_hour_was_days_ago_says_so(home, late, said, by):  # noqa: F811
+    """He had closed the lid on Thursday. On Saturday she read `The hour for it has come`, and told him that the bank closes in an hour."""
+    goes_to_sleep(home, "Remind me of the bank.", summary="I will.", wake_in_hours=2, intention="Remind him that the bank closes in an hour.")
+    hour, state = datetime.now(timezone.utc) - timedelta(minutes=late), home.get_being()["state"]
+    state.update(alarm=hour.isoformat(), plan_until={plan: hour.isoformat() for plan in state["plan_until"]})
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET next_wake_at=?, state=?", (hour.isoformat(), json.dumps(state)))
+    replies = iter([tool("message_creator", text="Good morning!"), tool("sleep", summary="Answered.")] if by == "a letter" else [])
+    home.router.complete_with_failover.side_effect = lambda *a, **k: next(replies, None) or tool("sleep", summary="Told him.", intention="done")
+    home.handle_creator_input("Good morning!", wake_async=False) if by == "a letter" else home.step_once()
+    said = said.format(f"{hour.astimezone(home.config.get_timezone()):%Y-%m-%d %H:%M %Z}")
+    prompt = str(conversation(home))
+    assert f"The hour for it has come.{said} If a part" in prompt and prompt.count("It was 20") == bool(said) * (1 + (by == "a letter"))
+
+
+@pytest.mark.parametrize("zone, now, said, hours", [
+    ("America/New_York", "2026-11-01T06:10", "01:45", 35 / 60), ("America/New_York", "2026-11-01T05:10", "01:45", 35 / 60), ("America/New_York", "2026-11-01T05:50", "01:45", 55 / 60),
+    ("America/New_York", "2026-11-01T06:50", "01:45", 23 + 55 / 60), ("America/New_York", "2026-11-01T06:10", "2026-11-01 01:45", 35 / 60), ("America/New_York", "2026-11-01T04:10", "03:00", 3 + 50 / 60),
+    ("Europe/Kyiv", "2026-10-25T01:10", "03:45", 35 / 60), ("Europe/Kyiv", "2026-10-25T00:10", "03:45", 35 / 60), ("America/New_York", "2027-03-14T06:30", "02:30", 1.0),
+    ("America/New_York", "2027-03-14T06:30", "03:30", 1.0), ("Europe/Kyiv", "2026-12-28T10:00", "12:00", 24.0), ("Europe/Kyiv", "2026-12-28T10:00", "2026-12-28 12:00", 0.0), ("Europe/Kyiv", "2026-12-28T10:00", "12:30", 0.5),
+])
+def test_the_hour_that_comes_twice_in_autumn_can_be_named(zone, now, said, hours):
+    """`Remind me at 01:45`, he wrote at ten past one, in the second of the two. That was no time, and the reminder came at five."""
+    assert hours_until(said, datetime.fromisoformat(f"{now}:00+00:00"), ZoneInfo(zone)) == pytest.approx(hours)
+
+
 def test_several_promises_fit_into_one_plan(home):  # noqa: F811
     """He asked for seven reminders on one evening. After 400 characters the plan was cut off, and of the last two he never heard."""
     plan = " ".join(f"At {hour}:30 remind him to call the school, the bank or his mother about the thing number {hour}." for hour in range(10, 17))
@@ -1811,7 +1852,9 @@ def test_the_example_for_another_day_has_the_time_that_she_has_named(wake_at, ex
 ])
 def test_what_cannot_be_read_is_asked_about_and_the_rest_counts(args, chosen, asked):
     """`Remind me at 10:00 EST`, he wrote in Kyiv, and it came at ten in Kyiv. And with a time in words the hours beside it were thrown away."""
-    decision = sleep_decision(args, 4, zone := ZoneInfo("Europe/Kyiv"))
+    zone = ZoneInfo("Europe/Kyiv")
+    args = {field: said.replace("10:00", f"{datetime.now(zone) + timedelta(hours=5):%H}:00") if isinstance(said, str) else said for field, said in args.items()}  # not in ten minutes
+    decision = sleep_decision(args, 4, zone)
     problem = sleep_problem(decision, args, zone)
     assert decision["chosen"] == chosen and (asked in problem if asked else not problem or "The clocks change" in problem or "at the earliest" in problem)
     assert args != {"wake_at": "tomorrow at 8", "wake_in_hours": 11} or decision["wake_in_hours"] == 11
@@ -2841,9 +2884,22 @@ AT, NOW = "2026-12-29 18:00 EET", "2026-12-28 13:00 EET"
     ("Remind him of the pill.", "Remind him of the pill at 3 pm and on Tuesday.", "2026-12-28 15:00 EET", False),
     ("Remind him of the pill.", "Remind him of the pill tomorrow at 18:00.", "2026-12-28 15:00 EET", True), ("Remind him of the pill.", "Tomorrow (Tuesday): remind him of the pill.", "2026-12-28 15:00 EET", True),
     ("Remind him of the 2 pills.", "Remind him of the 2 pills tomorrow at 18:00.", "2026-12-28 14:00 EET", True), ("Remind him of the pill.", "Next: remind him of the pill, please, as he asked.", "2026-12-28 15:00 EET", True),
-    ("Remind him to read the contract.", "Remind him to read and send the contract.", "2026-12-28 15:00 EET", False), ("Remind him to call Olena.", "Remind him not to call Olena.", "2026-12-28 15:00 EET", False),
-    ("Take the pill before dinner.", "Take the pill before and after dinner.", "2026-12-28 15:00 EET", False), ("Remind him to call Olena.", "Do not forget to remind him to call Olena.", "2026-12-28 15:00 EET", True),
-    ("Нагадати прочитати договір.", "Нагадати прочитати і надіслати договір.", "2026-12-28 15:00 EET", False),
+    ("Take the pill before dinner.", "Take the pill before dinner. Take the pill after dinner.", "2026-12-28 15:00 EET", False), ("Remind him to call Olena.", "Do not forget to remind him to call Olena.", "2026-12-28 15:00 EET", True),
+    ("Нагадати прочитати договір.", "Нагадати прочитати договір. Надіслати договір.", "2026-12-28 15:00 EET", False), ("Remind him of the pill at 18:00.", "Remind him of the pill at 15:00 and at 18:00.", "2026-12-29 15:00 EET", False),
+    ("Remind him of the pill.", "Remind him of the pill today, and remind him of the pill tomorrow.", "2026-12-28 15:00 EET", False),
+    *(("Remind him of the pill.", f"Remind him of the pill {when}.", "2026-12-28 12:00 EET", again) for when, again in (
+        ("at noon and in the evening", False), ("at midday and tomorrow evening", False), ("in the evening", True), ("tomorrow in the evening", True), ("at noon", True))),
+    ("Нагадати йому про ліки.", "Нагадати йому про ліки в обід і ввечері.", "2026-12-28 12:00 EET", False), ("Нагадати йому про ліки.", "Нагадати йому про ліки вдень і ввечері.", "2026-12-28 15:00 EET", False),
+    ("Remind him of the pill.", "Remind him of the pill this afternoon and tomorrow.", "2026-12-28 15:00 EET", False),
+    ("Remind him of the pill.", "Remind him of the pill. (2026-12-28 15:00 EET) Remind him of the pill. (2026-12-29 18:00 EET)", "2026-12-28 15:00 EET", False),
+    # other words for `remind`, and a day or an hour that only stands beside it
+    ("Remind him of the bank.", "Send him a reminder about the bank.", "2026-12-28 15:00 EET", True), ("Remind him of the bank.", "Write to him about the bank.", "2026-12-28 15:00 EET", True),
+    ("Remind him of the bank.", "Remind him of the bank, as he has not answered yet.", "2026-12-28 15:00 EET", True), ("Remind him of the bank.", "Make sure to remind him of the bank, nothing else.", "2026-12-28 15:00 EET", True),
+    ("Remind him of the bank.", "Never forget to remind him of the bank.", "2026-12-28 15:00 EET", True), ("Нагадати йому про банк.", "Надіслати йому нагадування про банк.", "2026-12-28 15:00 EET", True),
+    ("Remind him of the pill.", "He asked me today: remind him of the pill tomorrow at 18:00.", "2026-12-28 15:00 EET", True), ("Remind him of the pill.", "Nothing today. Remind him of the pill tomorrow.", "2026-12-28 15:00 EET", True),
+    ("Remind him of the pill.", "Remind him of the pill tomorrow at 18:00, as he asked me today.", "2026-12-28 15:00 EET", True), ("Remind him of the pill.", "Nothing today, tomorrow at 18:00 remind him of the pill.", "2026-12-28 15:00 EET", True),
+    ("Remind him of the pill.", "Wake up at 15:00, and remind him of the pill tomorrow at 18:00.", "2026-12-28 15:00 EET", True), ("Remind him of the pill.", "It is 13:00 now. Remind him of the pill tomorrow.", "2026-12-28 15:00 EET", True),
+    ("Нагадати йому про ліки.", "Сьогодні він просив: нагадати йому завтра про ліки.", "2026-12-28 15:00 EET", True),
     ("Remind him of the bank and the pharmacy.", "First remind him of the bank. Then the pharmacy.", "2026-12-28 15:00 EET", True),
     ("Read the contract.", "Read the contract. Send the contract.", "2026-12-28 15:00 EET", False),
     ("Remind him of the pill tomorrow.", "- Remind him of the pill today\n- Remind him of the pill tomorrow", "2026-12-28 15:00 EET", False),

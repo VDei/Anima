@@ -10,6 +10,7 @@ Safely handles incoming files (e.g. Telegram documents or room files) with stric
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import errno
 import hashlib
@@ -33,7 +34,7 @@ from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 from typing import Any, Iterable
 
-from .web import guess_charset, page_text, unescape, visible_text, with_bars
+from .web import guess_charset, larger_charset, page_text, unescape, visible_text, with_bars
 
 MAX_DOC_BYTES = 20 * 1024 * 1024
 MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024
@@ -195,6 +196,19 @@ def sanitize_filename(raw_name: str | None, *, default_ext: str = "", composed: 
         ext = default_ext if default_ext.startswith(".") else f".{default_ext}"
         name = f"{name}{ext}"
     return name
+
+
+def fitting_charset(raw: bytes, named: str | None) -> str | None:
+    """The encoding that a letter names for a file, if the file can have it. Nobody sees a wrong name there, as other programs save the file as it is."""
+    guessed = guess_charset(raw)
+    if not named or not raw.isascii() and guessed.startswith("utf"):
+        return None
+    charset = larger_charset(named)
+    try:
+        codecs.getincrementaldecoder(charset)().decode(raw)
+    except (LookupError, ValueError):
+        return None
+    return None if charset == "cp1252" and guessed == "cp1251" else named
 
 
 def with_ending(name: str, mime: str, data: bytes) -> str:
@@ -544,10 +558,11 @@ _PDF_BT_RE = re.compile(rb"(?<![^\s\])>])BT(?=[\s/\[(<])")  # not two bytes with
 def _extract_pdf_stdlib(raw: bytes, *, max_chars: int) -> tuple[str, int | None, bool]:
     """Best-effort pure-stdlib PDF text extractor (supports uncompressed & FlateDecode streams). Says, too, if it gave up before the end."""
     streams: list[bytes] = []
+    numbers: list[bytes] = []  # of the objects that hold them
     collected: list[str] = []
     total_len = 0
 
-    end, left, cut, written = 0, MAX_PDF_UNPACKED_BYTES, False, 0
+    end, left, cut, written = 0, MAX_PDF_UNPACKED_BYTES, False, set()
     while left > 0 and (m := _PDF_STREAM_RE.search(raw, end)):
         start, stop = m.end(), raw.find(b"endstream", m.end())
         if stop < 0:
@@ -567,6 +582,7 @@ def _extract_pdf_stdlib(raw: bytes, *, max_chars: int) -> tuple[str, int | None,
                 cut = cut or bool(decomp.unconsumed_tail) and bool(_PDF_BT_RE.search(decomp.decompress(decomp.unconsumed_tail, MAX_PDF_STREAM_BYTES)))
         left -= len(stream_data)
         streams.append(stream_data)
+        numbers.append((re.findall(rb"(\d+)\s+\d+\s+obj\b", raw[max(0, m.start() - 340) : m.start()]) or [b""])[-1])
 
     # Which font a text belongs to is not followed, so one encoding has to do for all of them. Hardly any file names both.
     mac, windows = (any(name in part for part in (raw, *streams)) for name in (b"/MacRomanEncoding", b"/WinAnsiEncoding"))
@@ -574,16 +590,22 @@ def _extract_pdf_stdlib(raw: bytes, *, max_chars: int) -> tuple[str, int | None,
     if any(b"/afii100" in part for part in (raw, *streams)):  # a font names its Cyrillic letters, which stand at the places of windows-1251
         codec = "cp1251"
     # Newer files pack the list of their pages as well.
-    page_count = len(re.findall(rb"/Type\s*/Page\b(?!s)", b"\n".join((raw, *(part for part in streams if b"/Kids" in part or b"/Page" in part))))) or None
+    listed = b"\n".join((raw, *(part for part in streams if b"/Kids" in part or b"/Page" in part)))
+    page_count = len(re.findall(rb"/Type\s*/Page\b(?!s)", listed))
+    # A file that was signed or remarked holds the pages of its earlier versions as well. The root of the list says how many there are.
+    page_count = min(page_count, max(map(int, re.findall(rb"/Count\s+(\d{1,6})\b", listed)), default=0) or page_count) or None
+    # A page can stand in several streams. It is written if one of them is.
+    first = {part: parts[0] for one in re.findall(rb"/Contents\s*\[([^\]]*)\]", listed) if (parts := re.findall(rb"(\d+)\s+\d+\s+R", one)) for part in parts}
     signs, strange = _pdf_lists([part for part in streams if b"begincmap" in part], codec)
-    for stream_data in streams:
+    for number, stream_data in zip(numbers, streams):
         begun = len(collected)
         for piece in _extract_pdf_text_from_content_stream(stream_data, codec, signs):
             collected.append(piece)
             total_len += len(piece) + 1
             if total_len >= max_chars + 1000:
                 break
-        written += any(piece.strip() for piece in collected[begun:])
+        if any(piece.strip() for piece in collected[begun:]):
+            written.add(first.get(number, number))
         if total_len >= max_chars + 1000:
             break
 
@@ -593,8 +615,8 @@ def _extract_pdf_stdlib(raw: bytes, *, max_chars: int) -> tuple[str, int | None,
     if text and (sum(1 for ch in text if ch.isalnum()) < max(4, len(text) // 20) or text.count("\ufffd") > max(3, len(text) // 10)
                  or any(ch.isprintable() and ch not in " \ufffd" for ch in strange.intersection(text))):
         return "", page_count, partial
-    if text and written < (page_count or 0) and not partial:
-        text += f"\n\n[This PDF has {page_count} pages, and text was found on at most {written} of them. The others may be scans.]"
+    if text and len(written) < (page_count or 0) and not partial:
+        text += f"\n\n[This PDF has {page_count} pages, and text was found on at most {len(written)} of them. The others may be scans.]"
     return text, page_count, partial
 
 
@@ -808,7 +830,8 @@ def _extract_pdf(path: Path, *, max_chars: int) -> dict[str, Any]:
 
 
 # In Word and ODT files. Without what stands between two words, "5" and "10.00" would be read as 510.00.
-_FORMULA_PARTS = {"num": "(", "den": "/(", "sup": "^(", "sub": "_(", "d": "(", "rad": "\u221a("}  # one half is not 12
+_FORMULA_PARTS = {"num": "(", "den": "/(", "sup": "^(", "sub": "_(", "lim": "_("}  # one half is not 12
+_FORMULA_SIGNS = {"d": "(", "rad": "\u221a(", "nary": "\u222b"}  # a file names those that differ: `|`, `[` or a sum
 _BETWEEN_WORDS = {"tab": "\t", "ptab": "\t", "br": "\n", "cr": "\n", "line-break": "\n", "s": " ", "noBreakHyphen": "-", "sym": "\ufffd", **_FORMULA_PARTS}
 _NOT_SHOWN = {"del", "moveFrom", "tracked-changes", "Fallback"}  # what was deleted or moved away, and a second copy for old programs
 _BESIDE_THE_TEXT = {"frame", "note", "annotation"}  # their own paragraphs count, but not the number of a footnote or the name of a picture
@@ -844,11 +867,13 @@ def _read_paragraphs(data: bytes, kind: str, targets: dict[str, str], counted: s
     raised = -1  # where the words of a raised run begin in the paragraph
     choice: dict[str, Any] = {}  # of a list in a form: its entries, and the number of the chosen one
     fields: list[tuple[list[str], int]] = []  # the fields that have not ended: their code, and where their words begin in the paragraph
+    signs: list[tuple[int, str]] = []  # the signs in a formula that have not ended: where they stand in the paragraph, and what ends them
     is_text = kind == "odt"  # in a Word file only what stands in a `t`, and not where a picture is or how a field is counted
     coded = False
+    about = ""  # the box or the sign of a formula that is being described
 
     def begin(tag: str, attributes: dict[str, str]) -> None:
-        nonlocal depth, hidden, is_text, coded, more, raised
+        nonlocal depth, hidden, is_text, coded, about, more, raised
         depth += 1
         if depth > MAX_XML_DEPTH:
             raise ValueError("too many elements inside each other")
@@ -858,6 +883,17 @@ def _read_paragraphs(data: bytes, kind: str, targets: dict[str, str], counted: s
         elif name in ("p", "h") or name in _BESIDE_THE_TEXT:
             begun.append((len(lines), []))
             lines.append("")
+        elif begun and name in _FORMULA_SIGNS:
+            signs.append((len(begun[-1][1]), "" if name == "nary" else ")"))
+            begun[-1][1].append(_FORMULA_SIGNS[name])
+        elif name in ("checkBox", "dPr", "naryPr"):
+            about = name
+            if begun and name == "checkBox":
+                begun[-1][1].append("\u2610")
+        elif about and begun and begun[-1][1] and name in ("default", "checked", "begChr", "chr"):  # `checked` comes last, and holds
+            begun[-1][1][-1] = attributes.get("m:val", "") if about != "checkBox" else "\u2610" if attributes.get("w:val") in ("0", "false", "off") else "\u2612"
+        elif about and signs and name == "endChr":
+            signs[-1] = signs[-1][0], attributes.get("m:val", "")
         elif begun and name in _BETWEEN_WORDS:
             begun[-1][1].append(_BETWEEN_WORDS[name])
         elif begun and name == "vertAlign" and attributes.get("w:val") == "superscript":
@@ -884,10 +920,6 @@ def _read_paragraphs(data: bytes, kind: str, targets: dict[str, str], counted: s
             choice["entries"].append(attributes.get("w:val", ""))
         elif choice and name in ("default", "result"):
             choice[name] = int(said) if (said := attributes.get("w:val", "")).isdecimal() else 0
-        elif begun and name == "checkBox":
-            begun[-1][1].append("\u2610")
-        elif begun and begun[-1][1] and begun[-1][1][-1] in ("\u2610", "\u2612") and name in ("default", "checked"):  # `checked` comes last, and holds
-            begun[-1][1][-1] = "\u2610" if attributes.get("w:val") in ("0", "false", "off") else "\u2612"
         elif name in ("numId", "pStyle"):
             counted.add(f"{name} {attributes.get('w:val')}")
         elif name in _ROWS:
@@ -904,7 +936,7 @@ def _read_paragraphs(data: bytes, kind: str, targets: dict[str, str], counted: s
         coded = name == "instrText"
 
     def finish(tag: str) -> None:
-        nonlocal depth, hidden, is_text, more, raised
+        nonlocal depth, hidden, is_text, about, more, raised
         depth -= 1
         is_text = kind == "odt"
         name = tag.rpartition(":")[2]
@@ -914,11 +946,19 @@ def _read_paragraphs(data: bytes, kind: str, targets: dict[str, str], counted: s
             place, text = begun.pop()
             if name in ("p", "h"):
                 lines[place] = "".join(text).strip()
+        elif name == about:
+            about = ""
         elif name == "ddList":
             chosen = choice["entries"][choice.get("result", choice.get("default", 0)):][:1]
             if begun:
                 begun[-1][1].extend(chosen)
             choice.clear()
+        elif begun and signs and name == "deg":  # the 3 of a cube root
+            words, place = begun[-1][1], signs[-1][0]
+            degree = "".join(words[place + 1:]).strip()
+            words[place:] = [f"\u221a[{degree}](" if degree else "\u221a("]
+        elif begun and signs and name in _FORMULA_SIGNS:
+            begun[-1][1].append(signs.pop()[1])
         elif begun and name in _FORMULA_PARTS:
             begun[-1][1].append(")")
         elif begun and name == "r" and raised >= 0:
@@ -981,6 +1021,14 @@ def _has_numbers(zf: zipfile.ZipFile, counted: set[str]) -> bool:
     return not lists.isdisjoint(counted)
 
 
+def _odt_has_numbers(text: str, styles: str) -> bool:
+    """Whether a list in the text of an ODT file has numbers, or its chapters have, and not only dots."""
+    used = set(re.findall(r'<text:list\s[^<>]*?text:style-name="([^"]*)"', text))
+    counting = {name for one in (text + styles).split("<text:list-style ")[1:]
+                if re.search(r'<text:list-level-style-number\s[^<>]*?style:num-format="[^"]', one.partition("</text:list-style>")[0]) for name in re.findall(r'style:name="([^"]*)"', one)[:1]}
+    return not used.isdisjoint(counting) or "<text:h " in text and bool(re.search(r'<text:outline-level-style\s[^<>]*?style:num-format="[^"]', styles))
+
+
 def _extract_zip_xml_doc(path: Path, kind: str, member: str, *, max_chars: int) -> dict[str, Any]:
     try:
         with zipfile.ZipFile(str(path), "r") as zf:
@@ -1010,7 +1058,7 @@ def _extract_zip_xml_doc(path: Path, kind: str, member: str, *, max_chars: int) 
                 if beside:  # the first page often has a header of its own with the same words
                     lines += [f"\n[{title}]", *dict.fromkeys(beside)]
             whole = "" if kind == "docx" else _small_part(zf, member)
-            if lines and (_has_numbers(zf, counted) if kind == "docx" else "<text:list " in whole and "<text:list-level-style-number " in whole + _small_part(zf, "styles.xml")):
+            if lines and (_has_numbers(zf, counted) if kind == "docx" else _odt_has_numbers(whole, _small_part(zf, "styles.xml"))):
                 lines.insert(0, f"{NO_NUMBERS}\n")  # in front, or the first part of a long text would not say so
         full = _normalize_whitespace("\n".join(lines))
         if not full:
@@ -1062,10 +1110,11 @@ def extract_document_text(
             return {"ok": False, "kind": "binary", "text": "", "pages": None, "truncated": False, "extractor": "", "note": "File appears to be binary (contains null bytes)."}
         decoded = page_text(raw, charset)
         if suffix in (".html", ".htm") or "html" in mime:
-            decoded = visible_text(with_bars(decoded))
+            decoded = visible_text(with_bars(decoded), wrapped=True)
         full = _normalize_whitespace(decoded)
-        if full and (empty := re.match(r"\s*?(\t+)(?=\S)", decoded)):  # the first cell of a table can be empty
-            full = empty[1] + full
+        before = decoded[:len(decoded) - len(decoded.lstrip())].rpartition("\n")[2]
+        if full and before and not before.strip("\t"):  # the first cell of a table can be empty
+            full = before + full
         return {
             "ok": bool(full),
             "kind": "text",

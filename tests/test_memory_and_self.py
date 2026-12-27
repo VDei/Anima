@@ -1479,6 +1479,80 @@ def test_what_she_held_before_and_why_she_has_changed_her_mind_can_be_read(home)
     assert (shown["held_before"], shown["changed_by"], shown["confidence"]) == ("We should stay in Lviv.", "Olena will move in with his mother.", 0.65)
 
 
+def test_the_reason_for_a_view_is_its_own(home):  # noqa: F811
+    """`Why do you think so now?` She gave the reason for an earlier change, or `none`."""
+    use = tools_of(home)
+    shown = lambda: home.being_overview("primary")["positions"][0]  # noqa: E731
+    use("record_position", topic="Moving", stance="We stay.", reasoning="His friends.", counterargument="The salary there is double.", change_reason="none")
+    assert (shown()["held_before"], shown()["changed_by"]) == (None, None)
+    use("record_position", topic="Moving", stance="We stay.", reasoning="His friends.", confidence=0.9, change_reason="More certain now, his mother has fallen.")
+    assert shown()["counterargument"] == "The salary there is double." and shown()["changed_by"] is None  # the same view
+    use("record_position", topic="Moving", stance="He should go.", reasoning="A good offer.", change_reason="Olena will move in.")
+    assert shown()["changed_by"] == "Olena will move in."
+    use("record_position", topic="Moving", stance="He should wait.", reasoning="The flat is not ready.", change_reason="N/A")
+    assert shown()["held_before"] == "He should go." and not shown()["changed_by"] and "Olena" not in use("recall", query="Moving")
+
+
+@pytest.mark.parametrize("said", ["No new information.", "Same as before.", "Без змін.", "Без изменений.", "Keine Änderungen.", "Bez zmian.", "Todo sigue igual.", "Rien de nouveau.", "Es gibt nichts Neues.", "Новых привычек не замечено.",
+                                  "Nie zaobserwowano nowych nawyków.", "As before."])
+def test_a_night_without_news_takes_nothing_from_her(home, said):  # noqa: F811
+    """`Olena: She is allergic to nuts` became `Olena: No new information.`, and it was the only thread on her mind and a memory for ever."""
+    home.config.life_partner_mode = True
+    know(home, ("Olena", "His wife. She is allergic to nuts and works on night shifts.", "Does she like the sea?"))
+    HabitTracker(home.store, home.config).update_dialectical_profile("primary", {"routines": ["Runs on Tuesdays", "Calls his mother on Sundays"], "preferences": ["No jokes about money"]})
+    for _ in range(3):
+        wakings(home)
+        dream(home, json.dumps({"insights": [], "mental_models": [{"subject": "Olena", "summary": said, "caveat": ""}], "creator_profile": {"routines": [said], "preferences": [said]}}))
+    held = home.store.query_one("SELECT summary, caveat FROM mental_models")
+    profile = HabitTracker(home.store, home.config).get_snapshot("primary")["profile"]
+    assert "allergic to nuts" in held["summary"] and held["caveat"] == "Does she like the sea?" and held["summary"].count(said) <= 1
+    assert {"Runs on Tuesdays", "Calls his mother on Sundays"} <= set(profile["routines"]) and "No jokes about money" in profile["preferences"]
+
+
+@pytest.mark.parametrize("before, said, after", [
+    ("His wife. She is a nurse.", "She is a doctor now.", "She is a doctor now."), ("His wife. She is allergic to nuts.", "No new information about his wife Olena.", "His wife. She is allergic to nuts."),
+    ("Writes a book about the history of Lviv and sends it to his editor on Fridays.", "Renovates the kitchen.", "Writes a book about the history of Lviv and sends it to his editor on Fridays. Renovates the kitchen."),
+    ("Has a routine of running on Fridays.", "He has no routine of running.", "He has no routine of running."), ("Works in the team of Olha.", "Not the same team as Olha.", "Not the same team as Olha."),
+    ("Works for a bank in Lviv.", "No changes at the bank.", "Works for a bank in Lviv."), ("Calm.", "Nervous since May.", "Nervous since May."), ("His wife. She is allergic to nuts.", "Not allergic to nuts after all.", "Not allergic to nuts after all."),
+])
+def test_what_a_night_says_anew_of_somebody_counts(home, before, said, after):  # noqa: F811
+    know(home, ("Olena", before, ""))
+    wakings(home)
+    dream(home, json.dumps({"mental_models": [{"subject": "Olena", "summary": said}]}))
+    assert home.store.query_one("SELECT summary FROM mental_models")["summary"] == after
+
+
+@pytest.mark.parametrize("query, found", [("Will birthday", "Will"), ("birthday Will", "Will"), ("Long birthday", "Dr. Long"), ("Will", "Will"), ("Anna birthday", "Anna"), ("Will you remind me of the birthday", "")])
+def test_somebody_with_the_name_of_a_small_word_is_found(home, query, found):  # noqa: F811
+    """`When is Will's birthday?` She looked for `Will birthday`, and got those of everybody else."""
+    for name in ("Sofia", "Oleh", "Mia", "Anna", "Will", "Dr. Long", "Ben", "Eva"):
+        home.memory.add_memory("primary", f"{name}'s birthday is on the {len(name)}th of May.")
+    first = next(line for line in tools_of(home)("recall", query=query).splitlines() if "birthday is" in line)
+    assert f"{found}'s birthday" in first if found else "birthday is" in first
+
+
+@pytest.mark.parametrize("nothing", ["No new insights.", "No new threads.", "Нових тем немає.", "Nothing new.", "None at the moment.", "No active threads.", "No new insights were gained.", "Nothing new happened tonight.",
+                                     "Новых тем нет.", "Keine neuen Themen."])
+def test_nothing_new_is_no_memory_and_no_thread(home, nothing):  # noqa: F811
+    wakings(home)
+    dream(home, json.dumps({"insights": [nothing, "He sings."], "focus_threads": [nothing, "Spanish"]}))
+    assert [m["content"] for m in home.store.query("SELECT content FROM memories")] == ["He sings."] and home.get_being()["state"]["focus_threads"] == ["Spanish"]
+
+
+@pytest.mark.parametrize("others", [60, 300])
+def test_the_newest_of_many_texts_about_somebody_is_found(home, others):  # noqa: F811
+    """`recall('Olena')` showed `Olena wants tea`, and not his letter of yesterday that they are getting a divorce."""
+    home.memory.add_memory("primary", "Olena must never eat nuts, not even a trace of them, as the doctor has told both of them again and again in the spring.", importance=5)
+    for n in range(others):
+        home.memory.add_memory("primary", f"Olena wants tea {n}.")
+        letter(home, f"Olena wants coffee {n}.")
+    news = "I have to tell you something hard. We have talked for many weeks, and now it is decided. Olena has moved out on Sunday, and we are getting a divorce. Please do not speak of it to anybody."
+    home.memory.add_memory("primary", f"He told me: {news}", importance=5)
+    letter(home, news)
+    found = tools_of(home)("recall", query="Olena")
+    assert found.count("getting a divorce") == 2 and "never eat nuts" in found
+
+
 @pytest.mark.parametrize("taken, free", [("Nora", "Nora Lys"), ("nora", "Lesia"), (" NORA ", "Mica the second")])
 def test_nobody_takes_the_name_of_somebody_else(home, taken, free):  # noqa: F811
     """`From Being (Nora)`, she read twice, and answered the wrong one. For him `@Nora` stopped working for both."""
@@ -1806,14 +1880,14 @@ KNOWN = ["runs on Tuesdays and Fridays", "calls his mother on Sundays", "works l
 @pytest.mark.parametrize("said, after", [
     (["waters the garden at seven"], ["waters the garden at seven", *KNOWN]), (["runs on Tuesdays, Fridays and Sundays"], ["runs on Tuesdays, Fridays and Sundays", *KNOWN[1:]]),
     (["runs on Mondays and Fridays", "calls his mother every day"], ["runs on Mondays and Fridays", "calls his mother every day"]),  # most of it, so this is the new list
-    (["calls his mother on Sundays"], ["calls his mother on Sundays"]),  # nothing new in it, so the others are over
+    (["calls his mother on Sundays"], ["calls his mother on Sundays", KNOWN[0], *KNOWN[2:]]), (["calls his mother on Sundays", "runs on Tuesdays and Fridays"], ["calls his mother on Sundays", "runs on Tuesdays and Fridays"]),
     (["reads on Sundays"], ["reads on Sundays", *KNOWN]),
     (["No new routines observed."], KNOWN), (["Nothing new this time."], KNOWN), (["No significant changes."], KNOWN), (["Same as before."], KNOWN), (["Not enough data."], KNOWN), (["No new routines observed in this period."], KNOWN), (["No changes since last night."], KNOWN), (["Unchanged."], KNOWN), ([], KNOWN),
     *([[empty], KNOWN] for empty in ("No new routines today.", "No changes in his routines.", "Nothing new today.", "No additional routines.", "No new data available.", "No new routines mentioned this week.", "There were no new observations.",
                                      "No new information about his habits.", "Same routines as before.", "Nothing new since last night", "\u041d\u0456\u0447\u043e\u0433\u043e \u043d\u043e\u0432\u043e\u0433\u043e.", "\u0411\u0435\u0437 \u0437\u043c\u0456\u043d")),
     *([[empty], KNOWN] for empty in ("Змін немає.", "Нових звичок не виявлено.", "Нових рутин не помічено.", "Поки що нічого нового.", "Звички без змін.", "Змін у розпорядку не було.", "Нових вподобань не з'явилося.",
                                      "Routines unchanged.", "No meaningful changes.", "Nothing noteworthy.")),
-    *([[wish], [wish, *KNOWN]] for wish in ("No daily updates", "No weekly updates.", "No personal communication", "Not available today", "Без цукру", "Не дзвонити до десятої", "Нічого нового після восьмої вечора")),
+    *([[wish], [wish, *KNOWN]] for wish in ("No lessons this week", "No questions today", "No daily updates", "No weekly updates.", "No personal communication", "Not available today", "Без цукру", "Не дзвонити до десятої", "Нічого нового після восьмої вечора")),
     *([[more], [more, *KNOWN]] for more in ("No new routines observed, but he now swims on Saturdays.", "No major changes noted; he still avoids calls before ten.", "No updates during the night", "Not before nine")),
     *([[wish], [wish, *KNOWN]] for wish in ("No updates on weekends", "No changes without asking him first", "No information about politics", "Nothing new in the evening, please", "None of his friends may know", "No calls before noon")), ("reads in bed", ["reads in bed", *KNOWN]),
     (["the dog and his cat"], ["the dog and his cat", *KNOWN]),
@@ -1823,6 +1897,21 @@ def test_a_night_that_names_only_what_is_new_takes_nothing_away(home, said, afte
     home.habits.update_dialectical_profile("primary", {"routines": KNOWN})
     home.habits.update_dialectical_profile("primary", {"routines": said})
     assert home.habits.get_snapshot("primary")["profile"]["routines"] == after
+
+
+def test_the_profile_of_an_earlier_build_loses_its_oldest_entry_first(home):  # noqa: F811
+    """It had the newest one last. After the update `No letters before ten`, of last week, was the first to go."""
+    said = lambda *wishes: home.habits.update_dialectical_profile("primary", {"preferences": [*wishes]})["preferences"]  # noqa: E731
+    old = [f"Wish number {n}" for n in range(6)]
+    said("Tea")
+    with home.store.tx() as c:
+        c.execute("UPDATE creator_habits SET profile=?", (json.dumps({"preferences": old}),))
+        c.execute("DELETE FROM kv WHERE key='upgrade:newest_first'")
+    for _ in range(2):  # and only once
+        with closing(World(home.config)):
+            pass
+    known = home.habits.get_snapshot("primary")["profile"]["preferences"]  # so the next night reads them, and writes them in this order
+    assert known == old[::-1] and said(*known, "Call him Vlad") == ["Call him Vlad", *old[:0:-1]]
 
 
 def test_what_is_over_goes_from_the_profile(home):  # noqa: F811

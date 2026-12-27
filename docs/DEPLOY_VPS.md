@@ -493,7 +493,7 @@ Once a day the home copies its database to `backups/`, also while it is paused, 
    ```
 4. Run `anima doctor` again. It should say `[OK] Home database`. Then start the service.
 
-Letters and memories that are newer than the copy are lost. The rooms and the settings stay as they are. What you have decided since then is open again, so reject the requests that were carried out already: an approved mail would go out once more. Monitors, peers and MCP servers that were added since the copy have to be added again, also the monitor that the home makes with your first calendar.
+Letters and memories that are newer than the copy are lost, and the Telegram bot names the time of the copy, so that you can send again what still matters. The rooms and the settings stay as they are. What you have decided since then is open again, so reject the requests that were carried out already: an approved mail would go out once more. Monitors, peers and MCP servers that were added since the copy have to be added again, also the monitor that the home makes with your first calendar.
 
 ---
 

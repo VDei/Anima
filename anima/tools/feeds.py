@@ -33,9 +33,8 @@ def _strip_tags(text: str) -> str:
     text = text or ""
     for _ in range(2):
         ends = {name.lower() for name in re.findall(r"</([a-zA-Z][\w:.-]*)\s*>", text)}
-        whole = {name.lower() for name in re.findall(r"<(script|style)\b", text, re.IGNORECASE)} <= ends and text.count("<!--") <= text.count("-->")
-        bare = _ANY_TAG_RE.sub(lambda tag: " " if not tag[1] or tag[1].lower() in ends | _WITHOUT_END or "=" in tag[0] and _MARKUP_RE.fullmatch(tag[0]) else tag[0],  # noqa: B023
-                               shown_markup(text) if whole else text)
+        bare = _ANY_TAG_RE.sub(lambda tag: " " if not tag[1] or tag[1].lower() in ends | _WITHOUT_END or "=" in tag[0] and (  # noqa: B023
+            tag[0].endswith("/>") or _MARKUP_RE.fullmatch(tag[0])) else tag[0], shown_markup(text, lone=True))
         had, text = bare != text, unescape(bare)
         if had or not _ANY_TAG_RE.search(text):  # beside markup, `&lt;img&gt;` is meant to be read
             break

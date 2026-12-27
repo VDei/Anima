@@ -38,6 +38,12 @@ def one_apostrophe(name: str) -> str:
     return re.sub("[\u2019\u02bc\u2018`\u00b4]", "'", name)
 
 
+# What she held before, and with which reason her present view has begun.
+POSITION_HISTORY = """(SELECT h.stance FROM position_history h WHERE h.position_id = positions.id AND h.stance != positions.stance ORDER BY h.id DESC LIMIT 1) AS held_before,
+(SELECT h.change_reason FROM position_history h WHERE h.position_id = positions.id AND h.id > (
+    SELECT MAX(o.id) FROM position_history o WHERE o.position_id = positions.id AND o.stance != positions.stance) ORDER BY h.id LIMIT 1) AS changed_by"""
+
+
 def one_key(name: str) -> str:
     """The same for each way to write a name or a title: with another first letter, or with another apostrophe."""
     return one_apostrophe(str(name or "")).strip().casefold()  # SQLite's built-in lower() only handles ASCII
@@ -283,7 +289,8 @@ class BeingRoom:
                 if res.get("truncated"):
                     of_all = f" of {res['chars']:,}" if res.get("chars") else ""
                     pages = re.findall(r"^--- Page (\d+) ---$", res["text"], re.MULTILINE)
-                    end = f", up to page {pages[-1]} of {res['pages']}. Later ones can be seen with action='view_page'" if pages else ""
+                    of = f" of {res['pages']}" if res.get("pages") else ""
+                    end = f", up to page {pages[-1]}{of}. Later ones can be seen with action='view_page'" if pages else ""
                     trunc = f"\n\n...[truncated, only the first {len(res['text']):,}{of_all} characters are kept{end}]"
                 header = f"[Extracted {res['kind'].upper()} text from '{rel_path}'{meta} via {res['extractor']}]"
                 return f"{header}\n\n{wrap_untrusted_document(target.name, res['text'] + trunc)}"

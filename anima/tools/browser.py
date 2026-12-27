@@ -38,7 +38,8 @@ from .web import _LOCAL_SUFFIXES, _REBINDING_SUFFIXES, _is_public_ip, _is_public
 
 MAX_PICTURE_HEIGHT = 4000
 _TO_PRESS = ("button", "link", "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "switch", "treeitem")
-_MADE_TO_PRESS = "a, summary, [onclick], [tabindex]"  # also without a role
+# Also without a role, and with the words in a tag of their own. An anchor or a heading that can only get the focus is none of them.
+_MADE_TO_PRESS = ", ".join(f':is(a:not([name]), summary, [onclick], [tabindex="0"]){inner}' for inner in ("", " span", " b", " strong", " em", " i"))
 _FIELDS = "input, textarea, select, [contenteditable]"
 _NO_HEADING = ":not(:is(h1, h2, h3, h4, h5, h6), :is(h1, h2, h3, h4, h5, h6) *)"
 

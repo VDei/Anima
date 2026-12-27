@@ -126,14 +126,17 @@ _PROTOCOLS = "2025-06-18", "2025-03-26", "2024-11-05"  # GitLab and Basecamp no 
 
 def _shake_hands(send: Callable[[str, dict[str, Any]], dict[str, Any]]) -> str:
     """The version of the protocol that both sides speak. A server may name another one than it was asked for, or refuse what it does not know."""
-    refusal: RuntimeError | None = None
+    refusal: Exception | None = None  # the first one names the reason. Then a server can have ended, or have enough of being asked
+    began = time.monotonic()
     for version in _PROTOCOLS:
         try:
             answer = send("initialize", {"protocolVersion": version, "capabilities": {}, "clientInfo": {"name": "Anima", "version": "1.0"}})
             return str(answer.get("protocolVersion") or version)
-        except RuntimeError as exc:
-            if not str(exc).startswith(("MCP error", "MCP HTTP 400")):  # that is not about the version
-                raise
+        except Exception as exc:
+            # What comes in another way, or late, is not about the version. But the first answer has to wait until the server has started.
+            if not re.search(r"protocol.{0,3}version", str(exc), re.IGNORECASE) and (
+                    not str(exc).startswith(("MCP error", "MCP HTTP 400")) or time.monotonic() - began > (5 if refusal else 9)):
+                raise refusal or exc
             refusal = refusal or exc
     raise refusal or RuntimeError("no version")
 

@@ -1193,6 +1193,7 @@ def test_a_memory_just_below_its_limit_is_not_in_order_again(home, monkeypatch, 
     (100, [10, 10, 10, 10], [9, 9, 10, 9], 1), (100, [10, 10, 10, 10], [9, 9, 19, 19], 2), (920, [95, 95, 95, 95], [9, 9, 9, 9], 1),
     (100, [99, 95, 95, 91], [0, 0, 0, 0], 1), (100, [10, 10, 10, 10], [70, 40, 20, 9], 1), (920, [99, 91, 99, 91], [0, 0, 0, 0], 1),
     (100, [90, 89, 91, 88], [0, 0, 0, 0], 1), (100, [10, 10, 10, 10], [9, 7, 9, 7], 1), (100, [91, 86, 91, 86], [0, 0, 0, 0], 2), (100, [91, 89, 50, 91], [0, 0, 0, 0], 2),
+    (100, [99, 88, 99, 99], [0, 0, 0, 0], 2), (100, [99, 88, 91, 88], [0, 0, 0, 0], 1), (100, [10, 10, 10, 10], [20, 7, 20, 7], 2), (920, [99, 88, 99, 88], [0, 0, 0, 0], 2),
 ])
 def test_trouble_that_is_new_or_worse_is_told_beside_one_that_stays(home, monkeypatch, disk, memory, load, told):
     """She heard of a memory of 91%, and two hours later not of 99%. Nor of the load of the afternoon, on a server whose disk is full for weeks."""
@@ -1376,7 +1377,10 @@ BUTTONS = "<script>window.variantStrings = { addToCart: `Add to cart`, soldOut: 
 
 @pytest.mark.parametrize("text, pages, told", [
     ("Sold out", ["Sold out", "Sold out", "Add to cart"], [2]), ("Add to cart", ["Add to cart", "Sold out"], [1]), ("SOLD OUT", ["Sold out", "Sold out", "Add to cart"], [2]),
-    ("99 EUR", ["99 EUR", "199 EUR"], [1]), ("99 EUR", ["1 99 EUR", "Now only 99 EUR!", "990 EUR"], [2]), ("\u20ac120", ["\u20ac120", "\u20ac1205"], [1]), ("\u20ac120", ["\u20ac<b>120</b>", "\u20ac120.50"], []),
+    ("99 EUR", ["99 EUR", "199 EUR"], [1]), ("499 \u20ac", ["499 \u20ac", "1.499 \u20ac"], [1]), ("499 EUR", ["499 EUR", "1,499 EUR"], [1]), ("499 CHF", ["499 CHF", "1'499 CHF"], [1]),
+    ("99 EUR", ["From 1. 99 EUR", "Price:99 EUR"], []), ("99 EUR", ["1 99 EUR", "Now only 99 EUR!", "990 EUR"], [2]), ("\u20ac120", ["\u20ac120", "\u20ac1205"], [1]), ("\u20ac120", ["\u20ac<b>120</b>", "\u20ac120.50"], []),
+    ("OK", ["OK", "Broken: this site uses cookies", "not ok"], [1]), ("OK", ["Broken", "token expired"], [0]), ("UP", ["UP", "DOWN: upstream timed out"], [1]), ("AVAILABLE", ["AVAILABLE", "Temporarily unavailable"], [1]),
+    ("OPERATIONAL", ["OPERATIONAL", "Some systems are not operational"], [1]), ("SOLD OUT", ["Sold  out", "Unsold outfits"], [1]),
     ("В наявності", ["Немає в наявності"], [0]), ("window.variantStrings", ["Sold out", "Add to cart"], []),
 ])
 def test_a_text_counts_where_a_reader_sees_it(home, site, text, pages, told):
@@ -1387,6 +1391,33 @@ def test_a_text_counts_where_a_reader_sees_it(home, site, text, pages, told):
         site.body = f"<html>{BUTTONS}<body><h1>Boots</h1><p>{page}</p></body></html>".encode()
         heard += [look for s in home.monitors.run_monitor(shop)["signals"] if s["created"]]
     assert heard == told
+
+
+@pytest.mark.parametrize("zone, written, day", [("America/New_York", "2026-12-29T01:30:00+00:00", "2026-12-28"), ("Australia/Sydney", "2026-12-28T20:30:00+00:00", "2026-12-29"), ("Europe/Kyiv", "2026-12-28T12:00:00+00:00", "2026-12-28")])
+def test_the_briefing_dates_her_notes_by_his_clock(home, zone, written, day):
+    """In New York all that she had written after seven in the evening was `updated` tomorrow."""
+    home.config.user_timezone = zone
+    with home.store.tx() as c:
+        c.execute("INSERT INTO notes(being_id, title, content, created_at, updated_at) VALUES ('primary', 'Knee', 'It hurts.', ?, ?)", (written, written))
+    home.proactive.trigger_briefing(now_local=datetime(2026, 12, 29, 8, 30, tzinfo=ZoneInfo(zone)), manual=True)
+    assert f"- Knee (updated {day})" in home.store.query_one("SELECT summary FROM life_signals WHERE category='briefing'")["summary"]
+
+
+@pytest.mark.parametrize("urgent, reads_at, wakes", [(True, 9, [1, 5]), (True, 3, [1]), (False, 9, [])])
+def test_the_last_text_of_a_burst_wakes_her_after_the_cooldown(home, site, urgent, reads_at, wakes):
+    """At 12:00 `Sold out`, at 12:20 `Second evening: tickets available`, and so it stayed. She was woken for the first one, and read the second one hours later."""
+    tickets = home.monitors.add_monitor(kind="http", name="Tickets", config={"url": site.url, "allow_private": True, "track_change": True, "urgent_on_change": urgent})
+    woken = []
+    for look, page in enumerate(["Soon", "Sold out", *["Second evening: tickets available"] * 8]):  # a good quarter of an hour apart
+        site.body = f"<p>{page}</p>".encode()
+        home.monitors.run_monitor(tickets)
+        woken += [look] * bool(home.get_being()["wake_requested_at"])
+        with home.store.tx() as c:
+            c.execute("UPDATE life_signals SET created_at=strftime('%Y-%m-%dT%H:%M:%S+00:00', created_at, '-16 minutes')")
+            if home.get_being()["wake_requested_at"] or look == reads_at:
+                c.execute("UPDATE life_signals SET consumed_at=created_at")
+                c.execute("UPDATE beings SET wake_requested_at=NULL")
+    assert woken == wakes
 
 
 def test_a_page_with_a_running_number_wakes_her_once_in_each_cooldown(home, site):

@@ -271,10 +271,10 @@ def _squeezed(text: str) -> str:
 
 
 def _stands_in(words: str, text: str) -> bool:
-    """Whether a reader finds it there. `99 EUR` does not stand in `199 EUR`, but in `1 99 EUR` it may, where the first number is that of another cell."""
+    """Whether a reader finds it there. `99 EUR` does not stand in `199 EUR` or `1.99 EUR`, but in `1 99 EUR` it may, where the first number is that of another cell."""
     if (wanted := _squeezed(words)) not in _squeezed(text):
         return False
-    first, last = (r"(?<!\d)" if wanted[:1].isdigit() else ""), (r"(?!\d)" if wanted[-1:].isdigit() else "")
+    first, last = (r"(?<!\d)(?<!\d[.,'\u2019])" if wanted[:1].isdigit() else ""), (r"(?!\d)" if wanted[-1:].isdigit() else "")
     return not first and not last or bool(re.search(first + r"[\s~^()]*".join(map(re.escape, wanted)) + last, text))
 
 
@@ -760,6 +760,17 @@ class MonitorEngine:
                               [(utc_now(), row["id"]) for row in rows[3:]])
         return rows[:3]
 
+    def _wake_for(self, being_id: str, key: str) -> list[dict[str, Any]]:
+        """A change that has come within the cooldown of another one, and has stayed. If she has not read of it yet, it wakes her now."""
+        with self.store.tx() as c:
+            row = self.store.query_one("SELECT id FROM life_signals WHERE being_id=? AND dedup_key=? AND severity='normal' AND consumed_at IS NULL "
+                                       "AND episode_id IS NULL ORDER BY id DESC LIMIT 1", (being_id, key))
+            if not row:
+                return []
+            c.execute("UPDATE life_signals SET severity='urgent' WHERE id=?", (row["id"],))
+            c.execute("UPDATE beings SET wake_requested_at = COALESCE(wake_requested_at, ?) WHERE id = ?", (utc_now(), being_id))
+        return [{"created": False, "deduped": False, "id": int(row["id"]), "severity": "urgent", "woke_being": True}]
+
     def _is_over(self, being_id: str, kind: str) -> None:
         """The trouble has ended before she could read of it. Its alert says so, and the next trouble gets one of its own."""
         for row in self._unread_alerts(being_id, kind):
@@ -1189,7 +1200,7 @@ class MonitorEngine:
                 else:
                     new_state = {"skipped": "triage_disabled"}
             elif kind == "system_metric":
-                emitted, new_state = self._check_system_metric(bid, monitor["name"], cfg, cooldown, still_current, before=[*(prev_state.get("issues") or []), *(prev_state.get("still") or [])])
+                emitted, new_state = self._check_system_metric(bid, monitor["name"], cfg, cooldown, still_current, before=prev_state.get("issues") or [], still=prev_state.get("still") or [])
         except Exception as exc:
             log.warning("Monitor #%s (%s) check error: %s", mid, monitor["name"], exc)
             new_state["last_error"] = str(exc)[:240]
@@ -1369,12 +1380,14 @@ class MonitorEngine:
         if inspection_error:
             return [], {"status": status, "latency_ms": ms, "down": False, "error": inspection_error[:200], **kept}
         shown = _seen_text(body_text) if is_page else body_text  # the source of a page has form tokens and the like, which are new at every look
-        # The scripts of a page often hold all words that its buttons can have. So once a reader has seen the text, it counts only where he sees it. In capitals
-        # it counts as a style sheet can show it.
+        # The scripts of a page often hold all words that its buttons can have. So once a reader has seen the text, it counts only where he sees it.
         seen = shown if is_page else visible_text(body_text)
-        visible = bool(must_contain) and (_stands_in(must_contain, seen) or must_contain.isupper() and _stands_in(must_contain, seen.upper()))
-        kept["was_seen"] = must_contain if visible or kept["was_seen"] == must_contain else ""
-        missing = must_contain and not visible and (kept["was_seen"] or must_contain not in body_text)
+        if must_contain and _stands_in(must_contain, seen):
+            visible, kept["was_seen"] = True, must_contain
+        else:  # a style sheet can show `Sold out` in capitals. But where it has once stood as it was written, `OK` is not in `not ok`
+            words = r"\s+".join(map(re.escape, must_contain.split()))
+            visible = must_contain.isupper() and kept["was_seen"] != must_contain and bool(re.search(rf"(?<!\w){words}(?!\w)", seen.upper()))
+        missing = must_contain and not visible and (kept["was_seen"] == must_contain or must_contain not in body_text)
         is_down = bool((status != expected) or err_msg or missing)
         here = cfg.get("allow_private") and urllib.parse.urlsplit(url).hostname in ("localhost", "127.0.0.1", "::1")
         if is_down and not status and not told and not here:
@@ -1384,6 +1397,12 @@ class MonitorEngine:
                 return [], {"status": prev_state.get("status", 0), "latency_ms": ms, **kept,
                             "validated_baseline": prev_state.get("validated_baseline", False), "down": bool(prev_state.get("down")),
                             "error": err_msg[:200], "failed_reads": silent + 1}
+        def resting() -> bool:
+            """A page can show how many people look at it, or a clock. Within the cooldown one new text wakes her, and the others wait."""
+            return bool(self.store.query_one(
+                "SELECT 1 FROM life_signals WHERE being_id=? AND severity='urgent' AND substr(dedup_key, 1, ?)=? AND created_at > ? LIMIT 1",
+                (being_id, len(f"http_chg:{name}:"), f"http_chg:{name}:", (datetime.now(timezone.utc) - timedelta(minutes=cooldown)).isoformat(timespec="seconds"))))
+
         # A maintenance page may return 200. Only validated content is a
         # baseline for change detection after the site recovers.
         before = kept["content_hash"].removeprefix("seen:")  # one build has written it so
@@ -1425,11 +1444,7 @@ class MonitorEngine:
                 still_current=still_current,
                 being_id=being_id,
                 category="metric_alert",
-                # A page can show how many people look at it, or a clock. Within the cooldown one new text wakes her, and the others wait for her next waking.
-                severity="urgent" if urgent_on_change and not self.store.query_one(
-                    "SELECT 1 FROM life_signals WHERE being_id=? AND severity='urgent' AND substr(dedup_key, 1, ?)=? AND created_at > ? LIMIT 1",
-                    (being_id, len(f"http_chg:{name}:"), f"http_chg:{name}:",
-                     (datetime.now(timezone.utc) - timedelta(minutes=cooldown)).isoformat(timespec="seconds"))) else "normal",
+                severity="urgent" if urgent_on_change and not resting() else "normal",
                 title=f"Monitor '{name}' content changed",
                 summary=wrap_untrusted_external(f"monitor:{name}", f"URL: {url}\nContent hash changed ({before} -> {content_hash})."),
                 detail={"monitor": name, "url": url, "old_hash": before, "new_hash": content_hash},
@@ -1440,6 +1455,8 @@ class MonitorEngine:
             if sig["deduped"]:  # she has heard of this text a while ago, and of another one since. If it stays, the first look after the cooldown tells it
                 new_state.update(content_hash=before, hash_of=kept["hash_of"])
             emitted.append(sig)
+        elif urgent_on_change and content_hash and not resting():
+            emitted += self._wake_for(being_id, f"http_chg:{name}:{content_hash}")
         return emitted, new_state
 
     def _retire_calendar_alerts(
@@ -2221,6 +2238,7 @@ class MonitorEngine:
         cooldown: int,
         still_current: Callable[[], bool],
         before: list[str] | tuple[()] = (),
+        still: list[str] | tuple[()] = (),
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         disk_warn, mem_warn, load_warn = _metric_thresholds(cfg, saved=True)
         disk_path = str(cfg.get("path") or self.world.config.home)
@@ -2256,10 +2274,12 @@ class MonitorEngine:
                  "warnings": warnings}
         # At its limit a value goes up and down all day. It is over when it is clearly below: three points for the disk and the memory, a fifth for the load.
         near = {"Disk": disk_pct > disk_warn - 3, "RAM": mem_pct is not None and mem_pct > mem_warn - 3, "CPU": load_1m is not None and load_1m > 0.8 * load_warn > 0}
-        state["still"] = still = sorted(one for one in {str(one).split(" ")[0] for one in before} if near.get(one) and not any(issue.startswith(one) for issue in issues))
+        last, resting = {str(one).split(" ")[0] for one in before}, set(still)
+        state["still"] = sorted(one for one in last | resting if near.get(one) and not any(issue.startswith(one) for issue in issues))
         if issues:
-            nothing_new = {one.split()[0] for one in issues} <= {str(one).split(" ")[0] for one in before}
             state["steps"] = steps = {re.sub(r"-?\d+$", "", kind): int(re.search(r"-?\d+$", kind)[0]) for kind in kinds}
+            # What was a little below its limit until now is no news a little above it. But a memory that is full again after half a day is some.
+            nothing_new = steps.keys() <= last | {one for one in resting if steps.get(one, 0) <= (one == "CPU")}
             key, since = f"sys_metric:{name}:", (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat(timespec="seconds")
             told = [json.loads(row["detail"]).get("steps") or {} for row in self.store.query(
                 "SELECT detail FROM life_signals WHERE being_id=? AND substr(dedup_key, 1, ?)=? AND created_at > ?", (being_id, len(key), key, since))]
@@ -2279,6 +2299,6 @@ class MonitorEngine:
                 wake_if_urgent=True,
             )
             emitted.append(sig)
-        elif not still:
+        elif not state["still"]:
             self._is_over(being_id, f"sys_metric:{name}")
         return emitted, state

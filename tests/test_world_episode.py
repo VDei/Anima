@@ -14,7 +14,7 @@ from anima.providers.base import Reply, ToolCall
 
 
 def test_full_waking_tools_and_multi_being_consent(tmp_path: Path) -> None:
-    cfg = Config(home=tmp_path, default_model="unsloth:dspark-Inkling-2-Mini-Q8_0.gguf")
+    cfg = Config(home=tmp_path, user_timezone="UTC", default_model="unsloth:dspark-Inkling-2-Mini-Q8_0.gguf")
     world = World(cfg)
     try:
         primary = world.ensure_initialized(primary_name="Anima")
@@ -185,7 +185,7 @@ def test_time_sense_and_one_shot_release_note(tmp_path: Path) -> None:
 
 
 def test_wrapup_steps_buffer_on_soft_limit(tmp_path: Path) -> None:
-    cfg = Config(home=tmp_path, max_steps_per_wake=2, wrapup_steps_per_wake=2)
+    cfg = Config(home=tmp_path, user_timezone="UTC", max_steps_per_wake=2, wrapup_steps_per_wake=2)  # where no change of the clocks is asked about
     world = World(cfg)
     try:
         b = world.ensure_initialized()

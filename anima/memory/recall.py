@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any, Callable
 
-from ..core.being import one_key
+from ..core.being import POSITION_HISTORY, one_key
 from ..store import Store, utc_now
 from .embeddings import EmbeddingClient, dense_cosine
 
@@ -130,6 +130,7 @@ we well went were what when where whether which while who whose why will with wi
 старые старый так также там тебе тебя теперь тоже только тут хорошо хочу чего чем что чтобы эти это этого этой этом этот эту
 """.split())
 # Those of them that somebody may ask for in another form. The others only look like forms of something: not and notes, від and вода.
+_ALSO_NAMES = frozenset("little long will".split())  # `Will birthday`
 _NOUNS = frozenset("answer answers morning night thing things time way відповідь день ніч раз ранку час ответ".split())
 # From here on stand the scripts that the indexes do not cut into words, as Chinese, or cut into single letters, as Hindi. And the emoji that
 # are younger than the tables of SQLite, which takes them for letters.
@@ -232,7 +233,7 @@ class Question:
         self._before = {word[:40]: before for before, word in _APOSTROPHE_RE.findall(_plain(text))}
         self.words: list[str] = []
         self._word_of: dict[str, str] = {}
-        for word in sorted([w for w in words if w not in FILLERS][:100] or words[:40], key=len, reverse=True):
+        for word in sorted([w for w in words if w not in FILLERS or len(words) < 4 and w in _ALSO_NAMES][:100] or words[:40], key=len, reverse=True):
             if len(self.words) < 60 and not self.word_for(word):
                 self.words.append(word)
                 self._word_of.update(dict.fromkeys(word_stems(word), word))
@@ -602,6 +603,10 @@ class MemoryEngine:
             for n in range(len(words), 0, -1):
                 if len(rows) < most:
                     search(matches, " AND ".join(words[:n]), order="rank, ")
+            if words and len(rows) >= most:  # the shortest come first there, but what is new or important can be longer
+                search(matches, " AND ".join(words), limit=50)
+                if index == "memories":
+                    search(matches, " AND ".join(words), order="m.importance DESC, ", limit=50)
             if len(words) > 1:
                 search(matches, " OR ".join(words), order="rank, ", limit=min(most, 30))
             uncut = [word for word in question.words if word[0] >= _UNCUT]
@@ -650,10 +655,7 @@ class MemoryEngine:
             text="n.title || ' ' || n.content", most=40,
         )}
         positions = self.store.query(
-            "SELECT id, topic, stance, reasoning, confidence, counterargument, updated_at, "
-            "(SELECT h.stance FROM position_history h WHERE h.position_id = positions.id AND h.stance != positions.stance ORDER BY h.id DESC LIMIT 1) AS held_before, "
-            "(SELECT h.change_reason FROM position_history h WHERE h.position_id = positions.id AND h.change_reason != '' ORDER BY h.id DESC LIMIT 1) AS changed_by "
-            "FROM positions WHERE being_id = ?", (being_id,))
+            f"SELECT id, topic, stance, reasoning, confidence, counterargument, updated_at, {POSITION_HISTORY} FROM positions WHERE being_id = ?", (being_id,))
         models = self.store.query(
             "SELECT id, subject, summary, caveat, confidence, evidence_count, updated_at FROM mental_models WHERE being_id = ?", (being_id,))
         for row in positions:

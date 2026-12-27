@@ -27,13 +27,13 @@ from ..providers.router import ModelRouter
 from ..store import Store, parse_row_id, utc_now
 from ..tools.browser import BrowserManager
 from ..tools.computer import ComputerController
-from ..tools.connectors import ConnectorManager
+from ..tools.connectors import ConnectorManager, wrap_untrusted_external
 from ..tools.documents import delivery_transaction, publish_downloads, recover_downloads
 from ..tools.feeds import FeedManager
 from ..tools.mcp_client import MCPManager
 from ..tools.skills import SkillManager
 from ..tts import CHIRP3_VOICES, TTSEngine, clamp_speaking_rate, normalize_voice_name
-from .being import BeingRoom, create_being_record, recover_model_default, resolve_being, save_model_default
+from .being import POSITION_HISTORY, BeingRoom, create_being_record, recover_model_default, resolve_being, save_model_default
 from .episode import run_episode
 from .habits import HabitTracker
 from .monitors import MonitorEngine
@@ -182,6 +182,7 @@ class World:
         self._federation_retry = 0.0
         self.monitors.upgrade_calendar_subscriptions()
         self._keep_shared_models()
+        self._newest_habits_first()
         self._leave_letters_on_the_page()
         for folder in (config.exports_dir, config.home / "adapters"):  # earlier builds left them open
             only_for_the_owner(folder)
@@ -275,6 +276,17 @@ class World:
                 if last is None or last["model"]:
                     with self.store.tx() as c:
                         c.execute(f"UPDATE beings SET {role}_model=? WHERE id=? AND {role}_model=''", (shared, row["id"]))
+
+    def _newest_habits_first(self) -> None:
+        """Once after an upgrade. Earlier builds have kept the order of the model, which writes the newest last, and what stands last is the first to go."""
+        if self.store.kv_get("upgrade:newest_first"):
+            return
+        with self.store.tx() as c:
+            for row in self.store.query("SELECT being_id, profile FROM creator_habits"):
+                with contextlib.suppress(ValueError, AttributeError):  # damaged
+                    profile = {key: entries[::-1] if isinstance(entries, list) else entries for key, entries in json.loads(row["profile"] or "{}").items()}
+                    c.execute("UPDATE creator_habits SET profile = ? WHERE being_id = ?", (json.dumps(profile, ensure_ascii=False), row["being_id"]))
+            self.store.kv_set("upgrade:newest_first", True)
 
     def list_beings(self) -> list[dict[str, Any]]:
         rows = self.store.query("SELECT * FROM beings ORDER BY CASE WHEN id = 'primary' THEN 0 ELSE 1 END, created_at ASC")
@@ -442,6 +454,10 @@ class World:
                 return claim_telegram_command() if claim_telegram_command else ""
 
             check_source()
+
+            def away(spec: str) -> str:
+                return "".join(f" (does not answer: {said})" for said in self.router.away(spec).values())
+
             if cmd == "/model":
                 if not arg:
                     local = self.router.discover_local_models()
@@ -451,7 +467,7 @@ class World:
                         "command": "/model",
                         "reply": (
                             f"Models for {being['name']}:\n"
-                            f"- Primary (chat): `{being['model']}`\n"
+                            f"- Primary (chat): `{being['model']}`{away(being['model'])}\n"
                             f"- Background & Dream: `{being.get('background_model') or '(same as primary)'}`\n"
                             f"- Automatic failover: `{being.get('fallback_model') or '(none)'}`"
                             + ", so the background model steps in" * bool(being.get("background_model") and not being.get("fallback_model")) + "\n"
@@ -520,7 +536,7 @@ class World:
             if cmd == "/status":
                 beings = self.list_beings()
                 lines = [
-                    f"- {b['name']} (`{b['id']}`): {b['status']} | model `{b['model']}` | mood: {b['state'].get('mood', '-')}"
+                    f"- {b['name']} (`{b['id']}`): {b['status']} | model `{b['model']}`{away(b['model'])} | mood: {b['state'].get('mood', '-')}"
                     for b in beings
                 ]
                 if self.is_paused():
@@ -1207,9 +1223,7 @@ class World:
             note["whole"] = len(note["content"]) if len(note["content"]) > 1000 else None
             note["content"] = self._beginning(note["content"]) if note["whole"] else note["content"]
         positions = self.store.query(
-            "SELECT *, (SELECT h.stance FROM position_history h WHERE h.position_id = positions.id AND h.stance != positions.stance ORDER BY h.id DESC LIMIT 1) AS held_before, "
-            "(SELECT h.change_reason FROM position_history h WHERE h.position_id = positions.id AND h.change_reason != '' ORDER BY h.id DESC LIMIT 1) AS changed_by "
-            "FROM positions WHERE being_id = ? ORDER BY updated_at DESC",
+            f"SELECT *, {POSITION_HISTORY} FROM positions WHERE being_id = ? ORDER BY updated_at DESC",
             (bid,),
         )
         mental_models = self.store.query(
@@ -1251,6 +1265,7 @@ class World:
             "computer_use": self.computer.status(),
             "skills": SkillManager(self.config.rooms_dir, bid).list_skills(),
             "habits": self.habits.get_snapshot(bid),
+            "model_away": self.router.away(str(being["model"] or "")).get(str(being["model"] or ""), ""),
         }
 
     def activity_snapshot(self, being_id: str = "primary") -> dict[str, Any]:
@@ -1403,6 +1418,7 @@ class World:
                 log.warning("Daily proactive housekeeping failed: %s", exc)
 
         self._daily_copy()
+        self._tell_of_lost_models()
 
         # Daily automatic TTS cache retention sweep (preserves pending messages & active syntheses)
         tts_today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -1441,6 +1457,15 @@ class World:
             else:
                 threading.Thread(target=train, name="anima-lora", daemon=True).start()
         return results
+
+    def _tell_of_lost_models(self) -> None:
+        """With a backup everything goes on. That a key was revoked he noticed weeks later, by the bill or because she had become dull."""
+        for spec, said in self.router.away(days=1).items():
+            for being in self.store.query("SELECT id FROM beings WHERE model = ? ORDER BY id != 'primary', created_at LIMIT 1", (spec,)):  # one of them is enough
+                self.monitors.record_signal(
+                    being_id=being["id"], category="metric_alert", severity="normal", title=f"Your model {spec} has not answered for a day",
+                    summary=f"Another model goes on in its place. Tell your creator of it, and why:\n{wrap_untrusted_external('model', said)}",
+                    dedup_key=f"model_away:{spec}", cooldown_minutes=7 * 24 * 60)
 
     def _daily_copy(self) -> None:
         now = datetime.now(timezone.utc)
