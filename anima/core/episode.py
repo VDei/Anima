@@ -1834,6 +1834,12 @@ def run_episode(
         first_silence = (latest_state.get("silent_since") or {}).get(plan) or ended
         gave_up = bool(unanswered) and not carried_out() and first_silence > half_a_day
         still_open = gave_up or not sleep_info and (not plan_due or idle())
+        intention = sleep_info.get("intention") or ""
+        keep_unseen = bool(plan) and plan_unseen() and not sleep_info.get("done") and not intention
+        if keep_unseen:
+            # A nap chosen without seeing the existing reminder can end
+            # earlier, but must not silently move it past its promised time.
+            alarm = alarm_ahead(latest_state, since=min(began, ended))
         if alarm:  # until an hour that is more than three days away she wakes up as usual
             near = alarm < (datetime.now(timezone.utc) + timedelta(hours=72)).isoformat(timespec="seconds")
             next_wake = min(alarm, next_wake) if sleep_info.get("chosen") or not near else alarm
@@ -1841,7 +1847,6 @@ def run_episode(
         elif sleep_info.get("chosen"):
             alarm, still_open = hour, gave_up
             latest_state["alarm_set_at"] = "" if sleep_info.get("on_the_clock") else ended  # hours are counted from a clock that can be wrong
-        intention = sleep_info.get("intention") or ""
         kept = {}
         # An answer to a simultaneous request is not an explicit decision
         # about a timed plan. Carry it once, without bouncing sleep or changing
@@ -1854,7 +1859,7 @@ def run_episode(
             latest_state["review_due_plan"] = True
             if not sleep_info.get("chosen"):
                 next_wake = min(next_wake, (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(timespec="seconds"))
-        if not intention and (still_open or plan_unseen() or collision):
+        if not intention and (still_open or keep_unseen or collision):
             intention, kept = plan, latest_state.get("plan_until") or {}
         latest_state["mood"] = mood
         latest_state["intention"] = intention

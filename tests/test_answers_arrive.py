@@ -3049,3 +3049,41 @@ def test_a_rejected_plan_does_not_block_independent_letters_and_alerts(home, due
     assert any("What time is my train?" in prompt and "Disk full" in prompt for prompt in seen)
     assert home.get_being()["state"]["intention"] == plan
     assert not home.monitors.unconsumed_signals("primary")
+
+
+@pytest.mark.parametrize("decision", ["done", "cancelled", "later", "earlier", "replace"])
+def test_a_hidden_plan_keeps_its_hour_unless_cancelled_or_replaced(home, decision):
+    plan = "Check invoice-A in three hours"
+    due, _ = goes_to_sleep(home, "Check the bill later", summary="I will", wake_in_hours=3, intention=plan)
+    cancel = decision in ("done", "cancelled")
+
+    def model(*args, messages, **kwargs):
+        if "invoice-A" in json.dumps(messages):
+            raise FLAGGED
+        if cancel:
+            return tool("sleep", summary="Cancelled", intention=decision)
+        if decision == "replace":
+            return tool("sleep", summary="Replaced", intention="Read a book", wake_in_hours=6)
+        if len(messages) == 1:
+            return tool("message_creator", text="The train is at five.")
+        return tool("sleep", summary="Answered", wake_in_hours=8 if decision == "later" else 1)
+
+    home.router.complete_with_failover.side_effect = model
+    text = "Cancel my reminder." if cancel else "Replace it with reading." if decision == "replace" else "When is the train?"
+    assert home.handle_creator_input(text, wake_async=False)["episode"]["ok"]
+    being = home.get_being()
+    state = being["state"]
+    if cancel:
+        assert not state["alarm"] and not state["intention"] and not state["plan_until"]
+        with closing(World(home.config)) as restarted:
+            restarted.router.complete_with_failover = Mock(return_value=tool("sleep", summary="Rest"))
+            rings(restarted)
+            assert plan not in conversation(restarted)[0]["text"]
+    elif decision == "replace":
+        assert state["intention"] == "Read a book" and in_hours(5.9) < state["alarm"] < in_hours(6.1)
+    else:
+        assert state["intention"] == plan and state["plan_until"] == {plan: due} and state["alarm"] == due
+        if decision == "earlier":
+            assert in_hours(0.9) < being["next_wake_at"] < in_hours(1.1)
+        else:
+            assert being["next_wake_at"] == due
