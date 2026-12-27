@@ -34,7 +34,8 @@ from ..tools.mcp_client import MCPManager
 from ..tools.skills import SkillManager
 from ..tts import CHIRP3_VOICES, TTSEngine, clamp_speaking_rate, normalize_voice_name
 from .being import POSITION_HISTORY, BeingRoom, create_being_record, recover_model_default, resolve_being, save_model_default
-from .charter import _wake_time, alarm_ahead
+from .charter import _wake_time, alarm_ahead, progress
+from .cli_agents import CliAgentRunner
 from .episode import run_episode
 from .habits import HabitTracker
 from .monitors import MonitorEngine
@@ -185,6 +186,7 @@ class World:
         self.approvals = ApprovalQueue(self)
         self.proactive = ProactiveLifeEngine(self)
         self.subagents = SubagentRunner(self)
+        self.cli_agents = CliAgentRunner(self)
         self.federation = FederationHub(self)
         self._daemon_lock = _HomeLock(config.home / ".daemon.lock")
         self._daemon_started = False
@@ -214,8 +216,12 @@ class World:
             only_for_the_owner(folder)
 
     def close(self) -> None:
+        service = self._daemon_started
         self.stop_background()
         self.subagents.cancel_all(shutdown=True)
+        if service:  # a command that ends leaves them running
+            with contextlib.suppress(sqlite3.Error):
+                self.cli_agents.interrupt_all()
         with contextlib.suppress(Exception):
             self._persist_lost_models()
         self.computer.close()
@@ -813,7 +819,7 @@ class World:
                 tasks = self.subagents.list_tasks(bid, limit=15)
                 if not tasks:
                     return {"ok": True, "command": "/tasks", "reply": f"{being['name']} has no background tasks."}
-                lines = [f"- #{t['id']} [{t['status']}] ({t['steps']}/{t['max_steps']}): {t['goal'][:80]}" for t in tasks]
+                lines = [f"- #{t['id']} [{t['status']}] ({progress(t)}): {t['goal'][:80]}" for t in tasks]
                 return {"ok": True, "command": "/tasks", "reply": "The newest background tasks:\n" + "\n".join(lines)}
 
             if cmd == "/skills":
@@ -945,14 +951,14 @@ class World:
 
     # ---- Waking, Dreaming, LoRA Export ----
 
-    def reserve_task_slot(self, limit: int) -> _HomeLock | None:
+    def reserve_task_slot(self, limit: int, *, kind: str = "worker") -> _HomeLock | None:
         # Keep these stable files even after release. Unlinking could allow
         # two processes to lock different inodes for the same slot.
         # Serialize admission, including slots above a newly lowered limit.
         # Old slot files remain on disk even when no task owns them.
         with self.store.tx():
             occupied = 0
-            for path in self.config.home.glob(".worker-slot-*.lock"):
+            for path in self.config.home.glob(f".{kind}-slot-*.lock"):
                 probe = _HomeLock(path)
                 if probe.acquire():
                     probe.release()
@@ -961,7 +967,7 @@ class World:
                     if occupied >= limit:
                         return None
             for index in range(limit):
-                slot = _HomeLock(self.config.home / f".worker-slot-{index}.lock")
+                slot = _HomeLock(self.config.home / f".{kind}-slot-{index}.lock")
                 if slot.acquire():
                     return slot
         return None
@@ -1012,7 +1018,7 @@ class World:
                     active.append(f"task #{row['id']} ({row['status']})")
                     workers += 1
             # A cancelled task keeps its slot until the provider returns.
-            slots = sum(owned(_HomeLock(p)) for p in self.config.home.glob(".worker-slot-*.lock"))
+            slots = sum(owned(_HomeLock(p)) for kind in ("worker", "cli") for p in self.config.home.glob(f".{kind}-slot-*.lock"))
             if slots > workers:
                 active.append(f"background workers starting or stopping ({slots - workers})")
             if owned(_HomeLock(self.config.home / ".lora.lock")):
@@ -1087,6 +1093,11 @@ class World:
                 c.execute("UPDATE life_signals SET episode_id=NULL WHERE consumed_at IS NULL AND episode_id IN "
                           "(SELECT id FROM episodes WHERE being_id=? AND status='running' AND steps > 0)", (being_id,))
             queued = trigger == "pending"
+            # A short-lived command can finish before its CLI keeper.
+            # Both "say" (pending) and "wake" (manual) can run without a heartbeat.
+            if not self._daemon_started:
+                self.cli_agents.sweep()
+                self.subagents.deliver_pending_notices()
             if queued:
                 latest = time.monotonic() + 30
                 while time.monotonic() < min(latest, self._more_letters_until):
@@ -1515,6 +1526,9 @@ class World:
         ):
             with although_the_disk_is_full():
                 self.subagents.recover_orphaned_tasks()
+        if self._daemon_started:
+            with although_the_disk_is_full():
+                self.cli_agents.sweep()
         if self.is_paused():
             self._daily_copy()  # letters still come in
             return []
@@ -1830,6 +1844,7 @@ class World:
         try:
             with although_the_disk_is_full():
                 self.subagents.recover_orphaned_tasks()
+                self.cli_agents.sweep()
             self.subagents.deliver_pending_notices()
             self.approvals.recover_legacy_notices()
             self.approvals.deliver_pending_notices()

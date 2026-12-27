@@ -84,7 +84,7 @@ class SubagentRunner:
         The daemon runs this on startup and during heartbeats. CLI worlds do not.
         """
         with self.store.tx() as c:
-            rows = c.execute("SELECT id FROM background_tasks WHERE status IN ('queued','running')").fetchall()
+            rows = c.execute("SELECT id FROM background_tasks WHERE mode != 'cli' AND status IN ('queued','running')").fetchall()
             return sum(self._recover_if_orphaned(c, row["id"]) for row in rows)
 
     def _recover_if_orphaned(self, c, task_id: int) -> bool:
@@ -131,6 +131,11 @@ class SubagentRunner:
             ).fetchone()
             if not task:
                 return
+            # A stop or service shutdown can queue this notice before the CLI
+            # has drained its output. Finalization removes the job marker in
+            # the same transaction that saves the summary and report path.
+            if task["mode"] == "cli" and c.execute("SELECT 1 FROM kv WHERE key=?", (f"cli_agent:{task_id}",)).fetchone():
+                return
             stopped = task["status"] == "cancelled"
             notify = bool(task["notify_when_done"]) and not stopped
             done = task["status"] == "done"
@@ -140,6 +145,8 @@ class SubagentRunner:
                 "Your creator has stopped it, so there is no report." if stopped else
                 f"Task {outcome} without a report. Check background_task status for task #{task_id}."
             )
+            if task["mode"] == "cli" and task["result_summary"]:
+                summary = ("Your creator has stopped it.\n" if stopped else "") + task["result_summary"]
             self.world.monitors.record_signal(
                 being_id=task["being_id"],
                 category=category,

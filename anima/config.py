@@ -282,6 +282,12 @@ class Config:
     subagent_max_concurrent: int = 3
     subagent_max_steps: int = 25
     subagent_wrapup_steps: int = 5
+    # Agent CLIs that a resident may start as background tasks: claude | codex | agy | qwen | opencode. Empty = off. Needs Server Mode
+    cli_agents: list[str] = field(default_factory=list)
+    cli_agents_full_access: list[str] = field(default_factory=list)  # those that run without their own limits, as if she had typed them in a shell
+    cli_agents_env: list[str] = field(default_factory=list)          # names of variables that they get beside the usual ones, e.g. HTTPS_PROXY
+    cli_agents_minutes: int = 30                                     # the most that a task may take
+    cli_agents_max_concurrent: int = 1
     providers: dict[str, dict[str, Any]] = field(default_factory=dict)
     api_keys: dict[str, str] = field(default_factory=dict)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
@@ -569,6 +575,11 @@ class Config:
             "subagent_max_concurrent": int(self.subagent_max_concurrent or 3),
             "subagent_max_steps": int(self.subagent_max_steps or 25),
             "subagent_wrapup_steps": int(self.subagent_wrapup_steps) if self.subagent_wrapup_steps is not None else 5,
+            "cli_agents": list(self.cli_agents),
+            "cli_agents_full_access": list(self.cli_agents_full_access),
+            "cli_agents_env": list(self.cli_agents_env),
+            "cli_agents_minutes": int(self.cli_agents_minutes or 30),
+            "cli_agents_max_concurrent": int(self.cli_agents_max_concurrent or 1),
             "providers": self.providers,
             "api_keys": self.api_keys,
         }
@@ -750,6 +761,7 @@ class Config:
                     "federation_listen_host", "federation_listen_port",
                     "federation_max_per_hour", "federation_cooldown_seconds",
                     "subagent_max_concurrent", "subagent_max_steps", "subagent_wrapup_steps",
+                    "cli_agents", "cli_agents_full_access", "cli_agents_env", "cli_agents_minutes", "cli_agents_max_concurrent",
                 ):
                     # Existing partial configurations use a null server_mode
                     # to leave the running home's service setting unchanged.
