@@ -2180,14 +2180,34 @@ class MonitorEngine:
         """A calendar cannot be read. A reminder that waits for her next waking must not wait beyond its meeting."""
         with self.store.tx() as c:
             told, urgent_keys, promote = [], set(), []
+            promoted_meetings: set[tuple[Any, Any, Any]] = set()
             owner = self.world.connectors.calendar_owner_key()
+            rows = c.execute(
+                "SELECT id, severity, detail, consumed_at, episode_id FROM life_signals "
+                "WHERE being_id=? AND dedup_key LIKE 'cal_prep:%' "
+                "AND (consumed_at IS NULL OR episode_id IS NOT NULL) "
+                "ORDER BY severity DESC, consumed_at IS NOT NULL, id DESC",
+                (being_id,),
+            ).fetchall()
+            # Pre-collect richest known details (location/description/attendees) per meeting slot
+            # so promoting a sparse copy never loses location from an unavailable calendar.
+            richest: dict[tuple[Any, Any, Any], dict[str, Any]] = {}
+            for r in rows:
+                with contextlib.suppress(KeyError, TypeError, ValueError):
+                    d = json.loads(r["detail"])
+                    if r["severity"] == "normal":
+                        d = d.get("confirmed_as", d)
+                    slot_k = (d.get("title"), d["start"], d.get("end"))
+                    bucket = richest.setdefault(slot_k, {})
+                    for fld in ("location", "description", "attendees"):
+                        if d.get(fld) and len(str(d[fld])) > len(str(bucket.get(fld) or "")):
+                            bucket[fld] = d[fld]
             # A read receipt can point to the same revision as an unread
             # correction. Promote the waiting row before consulting history.
-            for row in c.execute("SELECT id, severity, detail, consumed_at, episode_id FROM life_signals WHERE being_id=? AND dedup_key LIKE 'cal_prep:%' "
-                                 "AND (consumed_at IS NULL OR episode_id IS NOT NULL) "
-                                 "ORDER BY severity DESC, consumed_at IS NOT NULL, id DESC", (being_id,)).fetchall():
+            for row in rows:
                 with contextlib.suppress(KeyError, TypeError, ValueError):  # a damaged record must not stop the calendar
-                    detail = json.loads(row["detail"])
+                    raw_detail = json.loads(row["detail"])
+                    detail = raw_detail
                     if row["severity"] == "normal":
                         if detail.get("prep_for", owner if row["consumed_at"] is None else None) != owner:
                             continue
@@ -2202,23 +2222,54 @@ class MonitorEngine:
                             and not self._calendar_revoked(detail)):
                         key = self._prep_key(detail, "urgent")
                         if key in urgent_keys or (row["episode_id"] is not None and row["consumed_at"] is None):
+                            if row["consumed_at"] is None and row["episode_id"] is None and (key in urgent_keys or meeting in promoted_meetings):
+                                c.execute("UPDATE life_signals SET consumed_at=?, dedup_key='' WHERE id=?", (utc_now(), row["id"]))
                             continue
                         if copy := next((one for one in told if one[0] == meeting and one[1] != sources), None):
                             told.remove(copy)  # his other calendar has it as well, and has just woken her
+                            if row["consumed_at"] is None and row["episode_id"] is None:
+                                c.execute("UPDATE life_signals SET consumed_at=?, dedup_key='' WHERE id=?", (utc_now(), row["id"]))
                             continue
+                        enriched = dict(detail)
+                        for fld, val in richest.get(meeting, {}).items():
+                            if not enriched.get(fld):
+                                enriched[fld] = val
+                        enriched["minutes_until"] = math.ceil(remaining.total_seconds() / 60)
                         urgent_keys.add(key)
+                        told += [(meeting, sources)] * bool(sources)
+                        promoted_meetings.add(meeting)
                         if row["consumed_at"] is not None:
                             # Preserve the read receipt and queue the same
                             # urgent signal a successful scan would create.
-                            promote.append(dict(detail, _sources=sources or [], minutes_until=math.ceil(remaining.total_seconds() / 60)))
+                            promote.append(dict(enriched, _sources=sources or []))
                             continue
-                        c.execute("UPDATE life_signals SET severity='urgent', dedup_key=? WHERE id=?", (key, row["id"]))
+                        merged_detail = dict(raw_detail)
+                        for fld in ("location", "description", "attendees", "minutes_until"):
+                            if enriched.get(fld):
+                                merged_detail[fld] = enriched[fld]
+                        c.execute(
+                            "UPDATE life_signals SET severity='urgent', dedup_key=?, summary=?, detail=? WHERE id=?",
+                            (key, self._meeting_summary(enriched), json.dumps(merged_detail, ensure_ascii=False), row["id"]),
+                        )
                         c.execute("UPDATE beings SET wake_requested_at=COALESCE(wake_requested_at, ?) WHERE id=?", (utc_now(), being_id))
             if promote:
                 # Each existing alarm has already matched at most one
                 # receipt above. Reusing it for every same-time meeting
                 # here would hide distinct entries from the missing feed.
                 self._calendar_signals(being_id, [], promote, urgent_minutes, 0, lambda: True, copies_matched=True)
+                # Ensure no duplicate unconsumed NORMAL copy stays alongside the newly promoted URGENT signal
+                for p_ev in promote:
+                    pm = (p_ev.get("title"), p_ev["start"], p_ev.get("end"))
+                    for stale_row in c.execute(
+                        "SELECT id, detail FROM life_signals WHERE being_id=? AND severity='normal' "
+                        "AND dedup_key LIKE 'cal_prep:%' AND consumed_at IS NULL AND episode_id IS NULL",
+                        (being_id,),
+                    ).fetchall():
+                        with contextlib.suppress(KeyError, TypeError, ValueError):
+                            sd = json.loads(stale_row["detail"])
+                            sd = sd.get("confirmed_as", sd)
+                            if (sd.get("title"), sd["start"], sd.get("end")) == pm:
+                                c.execute("UPDATE life_signals SET consumed_at=?, dedup_key='' WHERE id=?", (utc_now(), stale_row["id"]))
 
     def _request_calendar_scan(self, being_id: str, *, retry_incomplete: bool = False) -> None:
         """Invalidate an in-flight result as well as the saved interval."""

@@ -1257,27 +1257,49 @@ def _meetings(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         length = sum(len(str(e.get(field) or "")) for field in fields)
         if key not in best or (own, length) > best[key][0]:
             best[key] = (own, length), e.get("_source_id")
-    # Keep separate entries on the same calendar. A copy on a different
-    # calendar may have the only link, guest list or description. Select
-    # those independently without comparing every pair of events.
-    kept, details = [], {}
+    # Group events by (title, start, end) and source so a richer copy on another
+    # calendar never drops a second distinct simultaneous meeting on the same source.
+    by_key: dict[tuple[str, str, str], dict[Any, list[dict[str, Any]]]] = {}
     for e in busy:
         key = (e["title"], e["start"], e["end"])
-        if best[key][1] == e.get("_source_id"):
-            kept.append((key, e))
-            continue
-        donors = details.setdefault(key, {})
-        for field in fields:
-            if e.get(field) and (field not in donors or len(e[field]) > len(donors[field][field])):
-                donors[field] = e
-    meetings = []
-    for key, e in kept:
-        more, sources = {}, []
-        for field, other in details.get(key, {}).items():
-            if not e.get(field):
-                more[field] = other[field]
-                sources.extend((other.get("_source_id"), *other.get("_also", ())))
-        meetings.append({**e, **more, "_also": [*e.get("_also", ()), *sources]} if more else e)
+        by_key.setdefault(key, {}).setdefault(e.get("_source_id"), []).append(e)
+
+    def _pair_score(a: dict[str, Any], b: dict[str, Any]) -> tuple[int, int, int]:
+        same_uid = 1 if (a.get("uid") and a.get("uid") == b.get("uid")) else 0
+        shared_fields = sum(1 for f in fields if a.get(f) and b.get(f) and a.get(f) == b.get(f))
+        compat_fields = sum(1 for f in fields if not a.get(f) or not b.get(f) or a.get(f) == b.get(f))
+        return (same_uid, shared_fields, compat_fields)
+
+    meetings: list[dict[str, Any]] = []
+    for key, sources_map in by_key.items():
+        winner_src = best[key][1]
+        winner_evs = list(sources_map.get(winner_src) or [])
+        # Collect cross-calendar donor fields & preserve extra distinct meetings
+        # from any calendar that holds MORE simultaneous events at this key.
+        extras: list[dict[str, Any]] = []
+        donor_lists: list[list[dict[str, Any]]] = [[] for _ in winner_evs]
+        for src, evs in sources_map.items():
+            if src == winner_src:
+                continue
+            remaining = list(evs)
+            for idx, we in enumerate(winner_evs):
+                if not remaining:
+                    break
+                best_j = max(range(len(remaining)), key=lambda j: _pair_score(we, remaining[j]))
+                donor_lists[idx].append(remaining.pop(best_j))
+            # Any remaining events on `src` are distinct simultaneous meetings — keep them!
+            extras.extend(remaining)
+        for we, donors in zip(winner_evs, donor_lists):
+            more, srcs = {}, []
+            for field in fields:
+                if not we.get(field):
+                    cands = [d for d in donors if d.get(field)]
+                    if cands:
+                        chosen = max(cands, key=lambda d: len(str(d[field])))
+                        more[field] = chosen[field]
+                        srcs.extend((chosen.get("_source_id"), *chosen.get("_also", ())))
+            meetings.append({**we, **more, "_also": [*we.get("_also", ()), *srcs]} if more else we)
+        meetings.extend(extras)
     return meetings
 
 

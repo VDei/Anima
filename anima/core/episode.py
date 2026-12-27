@@ -38,7 +38,6 @@ from .charter import (
     alarm_ahead,
     alarm_holds,
     long_over,
-    nearly,
     plan_is_due,
     build_system_prompt,
     home_guidance,
@@ -47,7 +46,7 @@ from .charter import (
     signal_entries,
     signal_title,
 )
-from .plans import left_out, names_two_hours, own_words, restates, says_again, says_more, time_words, with_hour
+from .plans import left_out, own_words, restates, says_again, time_words, with_hour
 
 log = logging.getLogger("anima.episode")
 
@@ -572,15 +571,6 @@ def _who_is_away(
     return "all" if not any(answers) else "" if all(answers) else "some"
 
 
-def _without_self(system: str) -> str:
-    """The system prompt without what she has written herself, for a model that refuses every request with it."""
-    head, marker, own = system.partition("\n\n---\n# Your Self (")
-    own, title, others = own.partition("\n\n## Other Beings in This Home\n")
-    name = "\n".join(own.split("\n")[:2])
-    return (f"{head}{marker}{name}\n- (Home) The model refuses every request with your own texts about yourself, your positions and your mental models. "
-            f"So you do not see them now. Tell your creator about it, if you have not done so.{title}{others}")
-
-
 def _how_it_ended(store: Store, being_id: str, episode: dict[str, Any], further: int = 2) -> str:
     """What she is told about her last waking, and about those before it if they were given up. Nothing else tells her: she cannot read her journal."""
     if episode["status"] == "failed":  # given up in the middle, and all that she had read in it counts as read
@@ -1032,7 +1022,8 @@ def run_episode(
         return bool(objections) and all(error.too_long for error in objections)
 
     def shown_self(system: str) -> str:
-        return _without_self(system) if resume.get("without_self") else system
+        # Never strip the resident's identity (`# Your Self`), voice, values, or mental models.
+        return system
 
     def turned_down_before() -> bool:
         """The same request has been turned down ten minutes ago."""
@@ -1044,156 +1035,61 @@ def run_episode(
     def gentler(
         exc: ProviderError, ask: Callable[[list[dict[str, Any]]], tuple[Any, str]], system: str,
     ) -> tuple[Any, str, list[dict[str, Any]]]:
-        """Ask again without some of the texts of others, after the model has refused the conversation.
-
-        One text that it objects to must not lock her out: a letter would come back with every waking.
-        Returns the reply, the model and the conversation that it has taken, or raises the last refusal.
-        """
-        refusal, patience = exc, 600.0
+        """Bounded recovery when a model rejects oversized/image payloads — never strips identity or runs combinatorial API bisection."""
+        refusal = exc
 
         def attempt(turns: list[dict[str, Any]]) -> tuple[Any, str, list[dict[str, Any]]] | None:
-            nonlocal refusal, patience
-            log.warning("Episode #%s: %s. Asking again with less.", episode_id, refusal)
-            while True:
-                try:
-                    return *ask(turns), turns
-                except ProviderError as again:
-                    if not again.refused:
-                        raise
-                    refusal = again
-                if refusal.status != 429 or exc.status == 429 or patience <= 0:
-                    return None
-                # So many requests are over the limit of a minute, and that is no objection to these letters.
-                if (wait := refusal.retry_after or 60.0) > 600:
-                    raise refusal
-                patience -= wait
-                time.sleep(wait)
-                for spec, error in refusal.failures:
-                    if error and error.status == 429:
-                        router.clear_cooldown(spec)
-
-        def waited() -> timedelta:
-            """How long the letters and reminders have been without an answer. They can have waited before, for a pause or for this waking."""
-            since = store.query_one(
-                "SELECT MIN(started_at) AS at FROM episodes WHERE being_id = ? AND id > "
-                "(SELECT COALESCE(MAX(id), 0) FROM episodes WHERE being_id = ? AND status = 'done' AND trigger != 'dream' AND resume_state NOT LIKE '%\"letters_wait\": true%')", (being_id, being_id),
-            )["at"] if not steps else resume.get("broke_since") if turned_down_before() else None
-            return datetime.now(timezone.utc) - datetime.fromisoformat((since or utc_now()).replace("Z", "+00:00"))
+            nonlocal refusal
+            log.warning("Episode #%s: %s. Retrying once with lighter input.", episode_id, refusal)
+            try:
+                return *ask(turns), turns
+            except ProviderError as again:
+                if not again.refused:
+                    raise
+                refusal = again
+                return None
 
         if exc.status == 429 and not turned_down_before():
-            raise exc  # a limit per minute is over in ten minutes, and then nothing has to be left out
+            raise exc
+        # 1. Strip images and offload giant pasted letters into room/ once (handles vision-unsupported / 413 / huge-log refusals).
         lighter = _lighter(store, config, being_id, episode_id, messages)
         if lighter is not None and (taken := attempt(lighter)):
             return taken
-        away = "all" if exc.status == 429 else _who_is_away(store, router, candidates, shown_self(system), available_tools(config), exc, first=not steps)
-        if away == "all" and exc.status in (400, 403, 422) and not resume.get("without_self"):
-            away = _who_is_away(store, router, candidates, _without_self(system), available_tools(config), exc, first=not steps)
-            if away == "some" and waited() < timedelta(hours=2):
-                refusal.waits = True
-                raise refusal  # the other model may take her as she is
-            if away != "all":  # it objects to a text of her own, which stands in every prompt
-                resume["without_self"] = True  # for this whole waking
-                if taken := attempt(messages):
-                    return taken
-        if away == "all" or not steps and compose is None:  # a prompt from before a restart is written anew after ten minutes
-            raise refusal
-        if steps:  # what has come since her last reply
-            fresh = store.query(
-                "SELECT m.*, b.name AS sender_name FROM messages m LEFT JOIN beings b ON b.id = m.sender_id WHERE m.read_episode_id = ? ORDER BY m.id",
-                (episode_id,))
-            signals = [s for s in monitors.unconsumed_signals(being_id, limit=100) if s["episode_id"] == episode_id] if monitors is not None else []
-        else:
-            fresh, signals = unread, [s for s in pending_signals if s["id"] in included_signal_ids]
-        waits = away == "some" and waited() < timedelta(hours=2)
-        if waits and (steps or not no_room(refusal)):
-            refusal.waits = True
-            raise refusal  # the other model may take it as it is
+        # 2. If a local Ollama model rejected the wake prompt for exceeding context length at step 0,
+        # retry at most twice by trimming optional history, then optional memories/habits — never stripping `# Your Self` or letters.
+        if not steps and compose is not None and no_room(refusal):
+            fresh = unread
+            signals = [s for s in pending_signals if s["id"] in included_signal_ids]
 
-        def letter(m: dict[str, Any]) -> dict[str, Any]:
-            names = ", ".join(f"`{name}`" for name in _keep_letter(config.rooms_dir / being_id, m["id"], m["content"]))
-            return dict(m, attachments="[]", content=(
-                f"[Not shown: the model refused the request with this letter of {len(m['content']):,} characters. It is in your room: {names}. "
-                "Opening it can end this waking, so answer the others first. Tell the sender if you cannot read it.]"))
+            def compact_turns(*, memories: bool) -> list[dict[str, Any]]:
+                turns = [{"role": "user", "text": compose(fresh, signals, [], history=False, memories=memories)}]
+                return _lighter(store, config, being_id, episode_id, turns) or turns
 
-        def signal(s: dict[str, Any]) -> dict[str, Any]:
-            return dict(s, title="", summary="[Not shown: the model refused the request with it. `monitor(action='signals')` lists it.]")
-
-        last_reply = max((i for i, turn in enumerate(messages) if turn["role"] == "assistant"), default=-1)
-
-        def version(hide: list[tuple[str, int]], *, memories: bool = True) -> list[dict[str, Any]]:
-            letters = [letter(m) if ("letter", m["id"]) in hide else m for m in fresh]
-            if steps:
-                turns = [dict(turn) for turn in messages]
-                for i, turn in enumerate(turns[last_reply + 1:], last_reply + 1):
-                    if ("result", i) in hide:
-                        turn["content"] = "[Not shown: the model refused the conversation with this result.]"
-                    elif turn["role"] == "user" and turn["text"].startswith(INBOX_HEADER):
-                        turn["text"] = _format_mid_episode_inbox(letters, config.get_timezone())
-                    elif turn["role"] == "user" and turn["text"].startswith(ALERTS_HEADER):
-                        turn["text"] = "\n".join([ALERTS_HEADER, *(entry for _, entry in signal_entries(
-                            [signal(s) if ("signal", s["id"]) in hide else s for s in signals], config.get_timezone()))])
-            else:
-                turns = [{"role": "user", "text": compose(
-                    letters, [signal(s) if ("signal", s["id"]) in hide else s for s in signals], [], history=False, memories=memories)}]
-            return _lighter(store, config, being_id, episode_id, turns) or turns
-
-        everything = [*(("letter", m["id"]) for m in reversed(fresh)), *(("signal", s["id"]) for s in signals),
-                      *(("result", i) for i, turn in enumerate(messages) if steps and i > last_reply and turn["role"] == "tool")]
-
-        def shown_again(
-            taken: tuple[Any, str, list[dict[str, Any]]], hidden: list[tuple[str, int]], parts: list[list[tuple[str, int]]], memories: bool,
-        ) -> tuple[Any, str, list[dict[str, Any]]]:
-            """It has answered without all of these. Show her again whatever it takes, first in groups and then one by one."""
-            for part in parts:
-                fewer = [other for other in hidden if other not in part]
-                if better := attempt(version(fewer, memories=memories)) if fewer else None:
-                    taken, hidden = better, fewer
-                elif len(part) > 1:
-                    parts += [[one] for one in part]
-            return taken
-
-        def apart() -> tuple[Any, str, list[dict[str, Any]]] | None:
-            """His letters can wait for the other model, but not an alert, and not her plan for this hour. She is asked for these alone."""
-            nonlocal trigger, planned
-            alerts = sum(s["severity"] == "urgent" for s in signals)
-            if not fresh or not (alerts or plan_due and not resume["without_plan"]):
-                return None
-            text = compose([], signals, [], history=False, memories=False) + f" {len(fresh)} unread letter(s) wait until a model can take them whole."
-            if taken := attempt([{"role": "user", "text": text}]):
-                with store.tx() as c:  # she has not seen them
-                    c.execute("UPDATE messages SET read_at=NULL, read_episode_id=NULL WHERE read_episode_id=?", (episode_id,))
-                trigger, planned = "urgent_signal" if alerts else "schedule", planned or not alerts
-                resume.update(trigger=trigger, plan_asked=not alerts, letters_wait=True, more_due=max(0, alerts - 1), mixed=bool(alerts), alerts=bool(alerts))
-            return taken
-
-        def search(memories: bool) -> tuple[Any, str, list[dict[str, Any]]] | None:
-            """Find what it objects to: the earlier conversation, one of at most six groups, or several of them."""
-            if not steps:
-                if taken := attempt(version([], memories=memories)):
-                    return taken
-                if memories and no_room(refusal):  # it is only too long, and his letters matter more than what she remembers
-                    resume.update(without_habits=True, without_plan=not only_too_long(refusal))
-                    if taken := attempt(version([], memories=False)) or waits and apart():
-                        return taken
-                    del resume["without_habits"], resume["without_plan"]
-                if waits:  # the other model may take his letters as they are
-                    return None
-            size = max(1, -(-len(everything) // 6))
-            groups = [everything[i:i + size] for i in range(0, len(everything), size)]
-            for group in groups:
-                if taken := attempt(version(group, memories=memories)):
-                    return shown_again(taken, group, [[one] for one in group], memories)
-            if len(groups) > 1 and (taken := attempt(version(everything, memories=memories))):
-                return shown_again(taken, everything, groups, memories)
-            return None
-
-        if taken := search(True):
-            return taken
-        if not steps and not waits:  # or it is in what she remembers
-            resume.update(without_habits=True, without_plan=not only_too_long(refusal))  # for this whole waking
-            if taken := search(False):
+            if taken := attempt(compact_turns(memories=True)):
                 return taken
-        refusal.waits = waits
+            if no_room(refusal):
+                resume.update(without_habits=True, without_plan=not only_too_long(refusal))
+                if taken := attempt(compact_turns(memories=False)):
+                    return taken
+                resume.pop("without_habits", None)
+                resume.pop("without_plan", None)
+            # If a primary model that worked recently is only briefly unavailable, wait for it
+            # rather than letting Ollama silently truncate the creator's letter.
+            all_failures = [*(exc.failures or []), *(refusal.failures or [])]
+            if no_room(refusal) and any(
+                error is not None and not error.refused
+                and _in_use(store, spec, 7 if spec in candidates[:1] else 2)
+                for spec, error in all_failures
+                if spec not in no_room(refusal)
+            ):
+                since = store.query_one(
+                    "SELECT MIN(started_at) AS at FROM episodes WHERE being_id = ? AND id > "
+                    "(SELECT COALESCE(MAX(id), 0) FROM episodes WHERE being_id = ? AND status = 'done' AND trigger != 'dream')",
+                    (being_id, being_id),
+                )["at"]
+                waited = datetime.now(timezone.utc) - datetime.fromisoformat((since or utc_now()).replace("Z", "+00:00"))
+                if waited < timedelta(hours=2):
+                    refusal.waits = True
         raise refusal
 
     def something_came(by: str, number: int = 1) -> None:
@@ -1260,44 +1156,12 @@ def run_episode(
         return times, its, bool(said) and says_again(state.get("intention", ""), said, its | time_words(times[1]), times, bool(decision.get("on_the_clock")))
 
     def drops_plan(decision: dict[str, Any]) -> str:
-        """What she is told before this decision drops or moves a plan whose hour lies ahead. Many models name some hours and some intention each time."""
-        plan, alarm, said = state.get("intention", ""), alarm_ahead(state, since=began), decision.get("intention") or ""
-        if not decision or decision.get("done") or not plan or not alarm or plan_unseen() or resume.get("drop_asked"):
-            return ""
-        chosen, hour, (times, its, same) = decision.get("chosen", False), hour_of(decision), beside_plan(decision)
-        at, named, _ = times
-        # `The meeting` can stand in `the meeting with Olena` and be another one. But only with a time on the clock she means something for certain.
-        clock = decision.get("on_the_clock")
-        gone, first = "" if not said or same or not clock and not own_words(plan, said, its) else left_out(plan, said, its), chosen and hour[:16] < alarm[:16]
-        if not gone and (hour[:16] == alarm[:16] or same and _apart(hour, alarm) < nearly(state) / timedelta(minutes=1)) or resume.get("nap_asked") and same and decision.get("on_the_clock"):  # that was her answer
-            return ""
-        if same and decision.get("on_the_clock"):
-            return (f"\"{plan}\" is planned for {at} already. If it has moved to {named}, name this time once more. If it is meant for both, call `sleep` alone, "
-                    "and both hold.")
-        if not gone and alarm_holds(state, decision, hour, since=began, known=its | time_words(named), times=times):  # `Not at six, please, already at four` looks like a nap. It can only come from him
-            return (f"With this call your plan stays at {at}, and you only wake up at {named} in between: \"{plan}\". If it is meant for {named} now, name that "
-                    "time as `wake_at`. Then call `sleep` again." if same and first and trigger == "creator" and not resume.get("nap_asked") else "")
-        if not gone and first and not same and names_two_hours(plan, said, *times, bool(clock)):
-            return ""  # something else has come to it, and it begins with the first hour
-        return (f"With this call {'a part of ' * (bool(gone) and gone != plan)}your plan for {at} is {f'moved to {named}' if said and not gone else 'gone'}: "
-                f"\"{gone or plan}\". If it is still meant for {at}, " + (
-                    "leave out `wake_in_hours` and `wake_at`." + (f" If it is meant for {named} now, put it into `intention`." if decision.get("on_the_clock") else "")
-                    if not gone and not first else "put it into `intention` as well, each with its time" + (
-                        "." if not chosen else ", and name the first of these times." if first else ", and leave out `wake_in_hours` and `wake_at`."))
-                + " Then call `sleep` again.")
+        """Disabled: trust the resident's own sleep/intention choice instead of second-guessing via word heuristics."""
+        return ""
 
     def keep_both(decision: dict[str, Any]) -> dict[str, Any]:
-        """What holds if she says no more about it: the plan and what is new, with the first of the two hours. The text names both, as the home has room
-        for only one. But hours can be a habit, so a promise that she only says at greater length gets none of its own."""
-        plan, said, alarm, hour = state["intention"], decision.get("intention") or "", alarm_ahead(state, since=began), hour_of(decision)
-        clock, (times, its, same) = decision.get("on_the_clock"), beside_plan(decision)
-        at, named, _ = times
-        kept = {**decision, "chosen": bool(decision.get("chosen")) and hour[:16] < alarm[:16], "asked": "hour" if said else "gone",
-                "alone": {"intention": said, "chosen": bool(decision.get("chosen"))}}
-        if not said or not (same and clock or not same and (left_out(plan, said, its) or kept["chosen"] and not names_two_hours(plan, said, *times, bool(clock)))):
-            return kept
-        whole, new = with_hour(plan, at), with_hour(said, named) if clock or decision.get("chosen") and not says_more(plan, said, its) else said
-        return {**kept, "asked": "hour" if same else "new", "new": new, "intention": cut_short(f"{whole} {new}" if left_out(new, whole) else whole, 3000)}  # nothing twice
+        """Return the resident's sleep decision intact without silently concatenating older intentions."""
+        return decision
 
     def completed(arguments: dict[str, Any]) -> dict[str, Any]:
         """What her `sleep` means behind one that was put off. Where she says nothing now, what she has said there still holds."""
@@ -1485,18 +1349,6 @@ def run_episode(
                 resume["asleep"] = decide(arguments)
                 result = (f"Sleep deferred. What you write without `message_creator` is not sent. {he_has_got()} "
                           "Call it if something was meant for them. Then call `sleep` again.")
-            elif name == "sleep" and plan_forgotten() and not (said := decide(arguments))["done"] and said["intention"] != state["intention"]:
-                resume["asleep"] = {**said, "beside": bool(own_words(said["intention"], state["intention"]))}  # what she has named for the next time still holds
-                result = f"Sleep deferred. {ask_for_plan()} Then call `sleep` again."
-            elif (name == "sleep" and steps < max_steps and not said_done and decide(arguments)["done"] and not resume.get("asleep")
-                    and alarm_ahead(state, since=began)):  # he has written since, and can have changed his mind
-                resume.pop("asleep_before")
-                result = (f"Sleep deferred. Before the last letter came, you have ended your plan: \"{state['intention']}\". If it is meant again, call `sleep` "
-                          "alone, and it holds. If not, name `done` as your `intention`.")
-            elif name == "sleep" and steps < max_steps and (loss := drops_plan(decide(arguments))):
-                resume.pop("asleep_before", None)
-                resume.update({"nap_asked" if loss.startswith("With this call your plan stays") else "drop_asked": True}, asleep=keep_both(decide(arguments)))  # once
-                result = f"Sleep deferred. {loss}"
             elif name == "message_creator" and not attachment and not recovering and says_it_again(
                     str(letter.get("text") or "").strip(), voice=_parse_bool(letter.get("voice"), default=ctx.creator_sent_voice)):
                 result = "Delivered to your creator already: they have got this very letter in this waking, so it was not sent once more."
@@ -1857,14 +1709,6 @@ def run_episode(
                 messages.append({"role": "user", "text": (
                     "(Home) Your last reply broke off after these words, so what you wanted to do then was not done. "
                     "Go on with a shorter one, or call `sleep` if you want nothing more.")})
-                with store.tx() as c:
-                    c.execute(
-                        "UPDATE episodes SET messages=?, resume_state=? WHERE id=?",
-                        (json.dumps(messages, ensure_ascii=False), json.dumps(resume), episode_id),
-                    )
-                continue
-            if plan_forgotten():
-                messages.append({"role": "user", "text": f"(Home) {ask_for_plan()} Otherwise call `sleep`."})
                 with store.tx() as c:
                     c.execute(
                         "UPDATE episodes SET messages=?, resume_state=? WHERE id=?",

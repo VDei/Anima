@@ -1060,6 +1060,10 @@ def _search_searxng(query: str, base_url: str, limit: int = 7) -> list[dict[str,
         ranked.append((noisy, -score, idx, {"title": title, "url": link, "snippet": cut_short(snippet, 400)}))
     if data["results"] and not ranked:
         raise RuntimeError("Unreadable SearXNG search results.")
+    unresponsive = data.get("unresponsive_engines")
+    if not ranked and isinstance(unresponsive, list) and unresponsive:
+        names = ", ".join(str(e[0] if isinstance(e, (list, tuple)) and e else e) for e in unresponsive[:5])
+        raise RuntimeError(f"SearXNG engines unresponsive ({names}).")
     ranked.sort(key=lambda row: (row[0], row[1], row[2]))
     return [row[3] for row in ranked[:limit]]
 

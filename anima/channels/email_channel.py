@@ -415,25 +415,28 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
                         best = (*best[:3], *other[3:])
                         used_alternative = True
                     elif best[1] and other[0]:
+                        # Normalize space left by tag stripping before punctuation (e.g. `<a>here</a>.` -> `here .`).
+                        norm = lambda s: re.sub(r"\s+([.,;:!?)}\]])", r"\1", s).split()  # noqa: E731
                         # Some clients already write the quote, cell or
                         # strike marks in plain text, others omit them.
-                        marked = best[4].split() == other[4].split()
-                        matches = best[3].split() == other[3].split()
+                        marked = norm(best[4]) == norm(other[4])
+                        matches = norm(best[3]) == norm(other[3])
                         if not matches and ">" in other[4]:
                             unquoted = re.sub(r"(?m)^[ \t]*(?:>[ \t]*)+", "", best[3])
-                            matches = unquoted.split() == other[3].split()
+                            matches = norm(unquoted) == norm(other[3])
                         # The plain version can already contain the link
                         # destinations, with or without the strike marks.
-                        linked_words = best[3].split() in (other[5].split(), other[7].split())
+                        linked_words = norm(best[3]) in (norm(other[5]), norm(other[7]))
                         if matches or marked or linked_words:
                             if not marked and other[4] != other[3]:
                                 best = (*best[:4], *other[4:])
                             elif other[5] != other[4]:
                                 # Keep the plain letter's layout and indentation.
+                                cleaned_linked = re.sub(r"\s+([.,;:!?)}\]])", r"\1", other[5])
                                 rest = re.findall(r"\s*\S+", best[4])[::-1]
                                 placed = "".join(rest.pop() if rest and rest[-1].strip() == word else f" {word}"
-                                                 for word in other[5].split())
-                                best = (*best[:5], other[5] if rest else placed, *other[6:])
+                                                 for word in cleaned_linked.split())
+                                best = (*best[:5], cleaned_linked if rest else placed, *other[6:])
                             elif other[6] != other[3]:
                                 best = (*best[:5], *other[5:])
                             if other[5] != other[4]:
@@ -485,7 +488,8 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
             read = shown if barred == page else visible_text(barred, wrapped=True) or text
             # Keep column breaks for classification and never interpret a
             # literal pair of tildes as an HTML deletion.
-            triage = visible_text(with_strikes(page, omit=True), wrapped=True) if "~~" in read else shown
+            has_strike_tag = bool(re.search(r"<(?:s|strike|del)(?=[\s/>])", page, re.IGNORECASE))
+            triage = visible_text(with_strikes(page, omit=True), wrapped=True) if (has_strike_tag or "~~" in read) else shown
         encoding = str(part.get("Content-Transfer-Encoding") or "").strip().lower()
         smtp_text = text if encoding == "base64" else text.replace("\r\n", "\n").replace("\n", "\r\n")
         linked_words = (visible_text(page, links=True, wrapped=True)
@@ -1319,7 +1323,7 @@ class EmailChannel:
         # Set the boundary in the same write transaction as the first
         # receipt. Fetching and preparing mail must not require a writer.
         def mark_format():
-            for version in (current, rendered_format, marked_format):
+            for version in (current, rendered_format, marked_format, addr_format):
                 if not self.world.store.kv_get(version):
                     self.world.store.kv_set(version, True)
 
@@ -1335,6 +1339,7 @@ class EmailChannel:
         current = "email_rendered_receipts_v2"
         rendered_format = "email_rendered_receipts_v3"
         marked_format = "email_rendered_receipts_v4"
+        addr_format = "email_rendered_receipts_v5"
         first = original if self.world.store.kv_get(original) else current
 
         def old_receipt(key):
@@ -1410,8 +1415,12 @@ class EmailChannel:
             # Strike-through, quoted text and column boundaries are visible
             # to the reader even when stripping tags leaves the same words.
             structured = not linked and rendered[0] != body_lf
+            cc_reply = (tuple(parsed.get("copies") or ()), tuple(parsed.get("answers") or ()))
+            has_addr_heads = any(cc_reply)
             if linked or structured:
                 content = repr((body_lf, hashlib.sha256(repr(rendered).encode("utf-8", "replace")).hexdigest()))
+            if has_addr_heads:
+                content = repr((content, cc_reply))
             seen_k = receipt(ids[0], content, parts)
             # A mail client can re-encode an identical decoded attachment
             # as base64. Save both its exact and transport-normalized receipt
@@ -1426,9 +1435,11 @@ class EmailChannel:
             prior_links = parsed["prior_links"].replace("\r\n", "\n")
             if prior_links != rendered[1]:
                 digest = hashlib.sha256(repr((rendered[0], prior_links)).encode("utf-8", "replace")).hexdigest()
-                keys += tuple(receipt(ids[0], repr((body_lf, digest)), files) for files in (parts, originals))
+                prior_content = repr((repr((body_lf, digest)), cc_reply)) if has_addr_heads else repr((body_lf, digest))
+                keys += tuple(receipt(ids[0], prior_content, files) for files in (parts, originals))
             if parsed["pages"]:
-                keys += tuple(receipt(ids[0], repr((body_lf, parsed["pages"])), files) for files in (parts, originals))
+                pages_content = repr((repr((body_lf, parsed["pages"])), cc_reply)) if has_addr_heads else repr((body_lf, parsed["pages"]))
+                keys += tuple(receipt(ids[0], pages_content, files) for files in (parts, originals))
             if fkey:
                 keys += (fkey,)
             # Only old receipts used the first eight parts irrespective of
@@ -1436,6 +1447,8 @@ class EmailChannel:
             parts, originals, smtp_parts = parts[:8], originals[:8], smtp_parts[:8]
             alternatives, reencoded = alternatives[:8], [n for n in reencoded if n < 8]
             variants = {body_lf, parsed["body"], parsed.get("smtp_body", body_lf), body_lf.replace("\n", "\r\n")}
+            if has_addr_heads and (linked or structured):
+                variants.add(repr((body_lf, hashlib.sha256(repr(rendered).encode("utf-8", "replace")).hexdigest())))
             canonical = tuple(parts)
             file_variants = {canonical, tuple(originals), tuple(smtp_parts)}
             # Some earlier builds also saved from which mailbox a letter came. It would come again after a move.
@@ -1452,6 +1465,8 @@ class EmailChannel:
             # marked alternative. It covers its first destination once.
             if parsed.get("marked_link") or not enhanced:
                 boundary = marked_format
+            if has_addr_heads:
+                boundary = addr_format
 
             def matching_keys():
                 if self.world.store.kv_get(seen_k):

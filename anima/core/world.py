@@ -215,6 +215,8 @@ class World:
     def close(self) -> None:
         self.stop_background()
         self.subagents.cancel_all(shutdown=True)
+        with contextlib.suppress(Exception):
+            self._persist_lost_models()
         self.computer.close()
         self.browser.close()
         self.store.close()
@@ -1168,6 +1170,9 @@ class World:
             self._rest(being_id, retry_when_free=isinstance(exc, sqlite3.OperationalError))
             return {"ok": False, "being_id": being_id, "error": f"{type(exc).__name__}: {exc}"}
         finally:
+            if being_id not in self._unsettled and (self.router.lost or self.router._recovered_specs):
+                with contextlib.suppress(Exception):
+                    self._tell_of_lost_models(locked_being=being_id)
             lock.release()
 
     def _rest(self, being_id: str, *, retry_when_free: bool = False) -> None:
@@ -1637,27 +1642,78 @@ class World:
         if stale:
             self.monitors._dismiss_pending(stale, locked_being=locked_being)
 
-    def _tell_of_lost_models(self) -> None:
-        """With a backup everything goes on. That a key was revoked he noticed weeks later, by the bill or because she had become dull."""
+    def _persist_lost_models(self) -> dict[str, dict[str, str]] | None:
+        """Merge and persist router outage state so short-lived CLI runs remember failing primary models."""
         self._follow_his_choice()
-        beings, away = self.store.query("SELECT id, model, fallback_model, background_model FROM beings ORDER BY id != 'primary', created_at"), self.router.away()
+        away = self.router.away()
+        try:
+            with self.store.tx():
+                if self.store.kv_get("model_chosen") != self._model_chosen:
+                    return away  # a newer choice has already reset the persisted state
+                stored = self.store.kv_get("lost_models") or {}
+                merged = dict(away)
+                for spec, prev in stored.items():
+                    if not isinstance(prev, dict):
+                        continue
+                    if spec in merged and merged[spec].get("way") == prev.get("way"):
+                        merged[spec] = {
+                            **merged[spec],
+                            "since": min(str(prev.get("since") or merged[spec]["since"]), str(merged[spec]["since"])),
+                            "last": max(str(prev.get("last") or merged[spec]["last"]), str(merged[spec]["last"])),
+                        }
+                    elif spec not in merged and spec not in self.router.lost and prev.get("way") == self.router._mark_of(spec):
+                        # Only keep another process's record if this process did not clear it via a successful reply.
+                        if not self.router._recovered_specs.get(spec):
+                            merged[spec] = prev
+                if merged != stored:
+                    self.store.kv_set("lost_models", merged)
+                with self.router._state_lock:
+                    for spec, rec in merged.items():
+                        self.router.lost[spec] = dict(rec)
+                return merged
+        except sqlite3.Error:
+            return None
+
+    def _tell_of_lost_models(self, *, locked_being: str | None = None) -> None:
+        """With a backup everything goes on. That a key was revoked he noticed weeks later, by the bill or because she had become dull."""
+        away = self._persist_lost_models()
+        if away is None:
+            return
+        beings = self.store.query("SELECT id, model, fallback_model, background_model FROM beings ORDER BY id != 'primary', created_at")
         with contextlib.suppress(sqlite3.Error):  # on a full disk nothing can be noted, and what makes room there comes after this
-            if away != (self.store.kv_get("lost_models") or {}):
-                with self.store.tx():
-                    if self.store.kv_get("model_chosen") != self._model_chosen:
-                        return  # a newer choice has already reset the persisted state
-                    self.store.kv_set("lost_models", away)
-            self._dismiss_model_notices(away)
+            self._dismiss_model_notices(away, locked_being=locked_being)
             week_ago = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="seconds")
-            for spec, one in self.router.away(days=1).items():
-                if self.store.query_one("SELECT 1 FROM life_signals WHERE dedup_key = ? AND consumed_at BETWEEN ? AND ?", (f"model_away:{spec}", week_ago, utc_now())):
-                    continue  # he has heard of it, maybe from another one, whose backup is away just now
-                # One of them is enough, but she needs a model that answers. Without internet all are away, and none goes on in its place.
-                for being_id in [b["id"] for b in beings if b["model"] == spec and {b["fallback_model"], b["background_model"]} - {"", *away}][:1]:
+            eligible_by_spec: dict[str, list[str]] = {}
+            for b in beings:
+                if {b["fallback_model"], b["background_model"]} - {"", *away}:
+                    eligible_by_spec.setdefault(b["model"], []).append(b["id"])
+            with self.store.tx() as c:
+                for spec, one in self.router.away(days=1).items():
+                    dkey = f"model_away:{spec}"
+                    if c.execute(
+                        "SELECT 1 FROM life_signals WHERE dedup_key = ? AND consumed_at BETWEEN ? AND ?",
+                        (dkey, week_ago, utc_now()),
+                    ).fetchone():
+                        continue  # he has heard of it, maybe from another one
+                    eligible = eligible_by_spec.get(spec) or []
+                    if not eligible:
+                        continue
+                    active_rows = c.execute(
+                        "SELECT id, being_id, episode_id FROM life_signals WHERE dedup_key = ? AND consumed_at IS NULL",
+                        (dkey,),
+                    ).fetchall()
+                    # Never queue a second simultaneous alert while any resident already holds an active one.
+                    # Only hand over if the existing holder's backup is down and the signal is not reserved in an episode.
+                    if any(r["being_id"] in eligible or r["episode_id"] is not None for r in active_rows):
+                        continue
+                    for stale in active_rows:
+                        c.execute("DELETE FROM life_signals WHERE id=? AND consumed_at IS NULL AND episode_id IS NULL", (stale["id"],))
                     self.monitors.record_signal(
-                        being_id=being_id, category="metric_alert", severity="normal", title=f"Your model {spec} has not answered for a day",
+                        being_id=eligible[0], category="metric_alert", severity="normal",
+                        title=f"Your model {spec} has not answered for a day",
                         summary=f"Another model goes on in its place. Tell your creator of it, and why:\n{wrap_untrusted_external('model', one['said'])}",
-                        dedup_key=f"model_away:{spec}", cooldown_minutes=7 * 24 * 60)
+                        dedup_key=dkey, cooldown_minutes=7 * 24 * 60,
+                    )
 
     def _daily_copy(self) -> None:
         now = datetime.now(timezone.utc)

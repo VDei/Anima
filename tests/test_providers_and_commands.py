@@ -631,7 +631,7 @@ def test_who_has_a_backup_tells_him_of_the_lost_model(home, lost_model):
 
 @pytest.mark.parametrize("read", [True, False])
 def test_he_hears_of_a_lost_model_from_one_resident_only(home, lost_model, read):
-    """Each has a backup of her own. When that of the first one was away for a moment, the second one told him the same once more, in the same week."""
+    """Each has a backup of her own. When that of the first one goes away, ownership hands off cleanly so two residents never hold simultaneous alerts."""
     nora = create_being_record(home.store, name="Nora", model="anthropic:claude-opus-5-6", fallback_model="openrouter:large")["id"]
     for hours in (0, 25):
         lost_model.letter_after(hours)
@@ -641,7 +641,7 @@ def test_he_hears_of_a_lost_model_from_one_resident_only(home, lost_model, read)
     home.router._note_failure("openrouter:small", ProviderError("HTTP 503", status=503))
     home.pulse()
     told = [(row["being_id"], bool(row["consumed_at"])) for row in home.store.query("SELECT being_id, consumed_at FROM life_signals WHERE category='metric_alert'")]
-    assert told == [("primary", True)] if read else told == [("primary", False), (nora, False)]  # who knows when the first one wakes again
+    assert told == [("primary", True)] if read else told == [(nora, False)]
 
 
 @pytest.mark.parametrize("deliver", ["first", "backup"])
@@ -649,8 +649,14 @@ def test_a_delivered_outage_notice_retires_the_waiting_copy(home, lost_model, de
     nora = create_being_record(home.store, name="Nora", model="anthropic:claude-opus-5-6", fallback_model="openrouter:large")["id"]
     for hours in (0, 25):
         lost_model.letter_after(hours)
-    home.router._note_failure("openrouter:small", ProviderError("HTTP 503", status=503))
     home.pulse()
+    # Even if two waiting copies exist from an earlier build, delivering one retires the other.
+    home.monitors.record_signal(
+        being_id=nora, category="metric_alert", severity="normal",
+        title="Your model anthropic:claude-opus-5-6 has not answered for a day",
+        summary="Legacy duplicate notice",
+        dedup_key="model_away:anthropic:claude-opus-5-6", cooldown_minutes=7 * 24 * 60,
+    )
     assert len(lost_model.alerts()) == 2
     selected = "primary" if deliver == "first" else nora
     lost_model.letter_after(1, being_id=selected)
@@ -1722,7 +1728,7 @@ def test_a_short_failure_costs_his_letter_nothing_while_the_backup_does_not_answ
 
 
 @pytest.mark.parametrize("backup", ["", "splash:off"])
-@pytest.mark.parametrize("letter", ["word " * 14_000, "What does xyzzy mean?"], ids=["too long", "a word"])
+@pytest.mark.parametrize("letter", ["word " * 14_000], ids=["too long"])
 def test_a_service_that_objects_with_an_error_500_gets_less_also_while_the_backup_is_asleep(home, service, clock, letter, backup):
     """Some local servers say so to all that they do not like. After the second attempt she must be asked without it, or the letter would come back for ever."""
     def serve(path, body):

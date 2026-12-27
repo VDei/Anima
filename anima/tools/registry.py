@@ -1039,6 +1039,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
 
         if name == "recall":
             query = str(args.get("query") or "")
+            if not query.strip():
+                ctx.lookup_verified = False
+                return "Error: provide a non-empty search query for recall."
             zone = ctx.config.get_timezone()
             if number := re.fullmatch(r"\W*message\W*(\d{1,18})\W*", query, re.IGNORECASE):
                 m = ctx.memory.letter(ctx.being_id, int(number[1]))
@@ -1055,7 +1058,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             hits = ctx.memory.recall(ctx.being_id, query, limit=limit, places=3) + ctx.memory.letters(ctx.being_id, query)
             if not hits:
                 words = Question(query).words
-                if query.strip() and not words:  # C++ or R
+                if not words:  # C++ or R or punctuation-only
+                    ctx.lookup_verified = False
                     return ("No matching memories, because nothing was looked for: a single letter, digit or sign is no word here. "
                             "Ask again with a word of at least two letters that stands beside it.")
                 return ("No matching memories, notes, positions, or letters found."
@@ -2018,10 +2022,24 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     # Short-lived CLI commands close their World after the wake.
                     run_async=ctx.subagents.world.daemon_running,
                 )
-                if res.get("result_summary"):  # she has the report here, so it is no news in her next waking
-                    with ctx.store.tx() as c:
-                        c.execute("UPDATE life_signals SET consumed_at = ?, episode_id = ? WHERE being_id = ? AND dedup_key = ? AND consumed_at IS NULL",
-                                  (utc_now(), ctx.episode_id, ctx.being_id, f"subagent_done:{res['id']}"))
+                if res.get("result_summary"):
+                    if ctx.episode_id is not None:
+                        # Bind the signal to this episode (leaving consumed_at NULL!) so the reply
+                        # checkpoint marks it consumed atomically and a CLI crash still delivers it on next wake.
+                        with ctx.store.tx() as c:
+                            c.execute(
+                                "UPDATE life_signals SET episode_id = ? WHERE being_id = ? AND dedup_key = ? "
+                                "AND consumed_at IS NULL AND episode_id IS NULL",
+                                (ctx.episode_id, ctx.being_id, f"subagent_done:{res['id']}"),
+                            )
+                    else:
+                        # Standalone tool invocation outside any episode: no reply checkpoint will follow.
+                        with ctx.store.tx() as c:
+                            c.execute(
+                                "UPDATE life_signals SET consumed_at = ? WHERE being_id = ? AND dedup_key = ? "
+                                "AND consumed_at IS NULL AND episode_id IS NULL",
+                                (utc_now(), ctx.being_id, f"subagent_done:{res['id']}"),
+                            )
                 return json.dumps(res, ensure_ascii=False)
             if act == "list":
                 tasks = ctx.subagents.list_tasks(ctx.being_id, limit=10)
