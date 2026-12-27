@@ -1101,11 +1101,14 @@ def complete_chatgpt(
             req_started = time.monotonic()
             with opener.open(req, timeout=timeout) as resp:
                 rem_total = max(1.0, float(timeout) - (time.monotonic() - req_started))
-                no_prog = (
-                    min(rem_total, max(_SSE_MAX_NO_PROGRESS_S, 180.0))
-                    if str(reasoning_effort or "").strip().lower() in ("high", "xhigh")
-                    else _SSE_MAX_NO_PROGRESS_S
-                )
+                effort = str(reasoning_effort or "").strip().lower()
+                is_reasoning_model = bool(effort) or bool(re.match(r"^(?:gpt-5|o[1-9])", str(model or "").strip().lower()))
+                if effort in ("high", "xhigh"):
+                    no_prog = min(rem_total, max(_SSE_MAX_NO_PROGRESS_S, min(rem_total, 240.0)))
+                elif is_reasoning_model:
+                    no_prog = min(rem_total, max(_SSE_MAX_NO_PROGRESS_S, min(rem_total, 180.0)))
+                else:
+                    no_prog = min(rem_total, _SSE_MAX_NO_PROGRESS_S)
                 return _read_sse_response(
                     resp,
                     max_stream_bytes=_SSE_MAX_BYTES,
@@ -1179,6 +1182,15 @@ def _read_sse_response(
     event_name = ""
     data_lines: list[str] = []
     sock = _get_resp_socket(resp)
+    # Duplicate the underlying OS socket into a plain socket owned by the watchdog so shutdown()
+    # never mutates SSLSocket._sslobj across threads or races with resp.close().
+    wd_sock: socket.socket | None = None
+    if sock is not None and isinstance(sock, socket.socket):
+        try:
+            dup_fd = os.dup(sock.fileno())
+            wd_sock = socket.socket(family=sock.family, type=sock.type, proto=sock.proto, fileno=dup_fd)
+        except Exception:
+            wd_sock = None
     # Local per-stream watchdog enforcing an absolute monotonic deadline independent of socket.settimeout(),
     # so slow HTTP chunk headers/bodies cannot reset the read deadline indefinitely.
     wd_lock = threading.Lock()
@@ -1188,6 +1200,7 @@ def _read_sse_response(
     wd_abort_reason: str | None = None
     wd_abort_detail = ""
     wd_thread: threading.Thread | None = None
+    aborted = False
 
     def _shutdown_this_socket() -> None:
         nonlocal wd_shutdown_once
@@ -1195,14 +1208,20 @@ def _read_sse_response(
             if wd_shutdown_once:
                 return
             wd_shutdown_once = True
+        if wd_sock is not None:
+            try:
+                wd_sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            return
         if sock is not None:
-            shutdown_fn = getattr(sock, "shutdown", None)
-            if callable(shutdown_fn):
-                try:
-                    shutdown_fn(socket.SHUT_RDWR)
-                except Exception:
+            try:
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            except Exception:
+                shutdown_fn = getattr(sock, "shutdown", None)
+                if callable(shutdown_fn):
                     try:
-                        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+                        shutdown_fn(socket.SHUT_RDWR)
                     except Exception:
                         pass
 
@@ -1220,6 +1239,8 @@ def _read_sse_response(
             last_progress_mono = t_now
 
     def _abort_runaway(reason: str, detail: str) -> None:
+        nonlocal aborted
+        aborted = True
         elapsed_ms = int(max(0.0, (now_mono() - started_mono) * 1000.0))
         log.warning(
             "chatgpt_sse_aborted reason=%s bytes=%d elapsed_ms=%d",
@@ -1228,16 +1249,11 @@ def _read_sse_response(
             elapsed_ms,
         )
         _shutdown_this_socket()
-        close_fn = getattr(resp, "close", None)
-        if callable(close_fn):
-            try:
-                close_fn()
-            except Exception:
-                pass
+        status = 408 if reason in ("max_stream_duration", "no_stream_progress") else 502
         raise ProviderError(
             f"ChatGPT SSE stream aborted ({reason}: {detail}; bytes={bytes_read}, elapsed_ms={elapsed_ms})",
             retryable=False,
-            status=502,
+            status=status,
         )
 
     def _check_deadlines() -> float | None:
@@ -1347,10 +1363,18 @@ def _read_sse_response(
                         arguments=safe_json_loads(item.get("arguments")),
                     ))
                     _set_progress()
-            elif itype in ("message", "reasoning"):
-                # Completed text/refusal/reasoning blocks are real content progress even without deltas.
-                parts = item.get("content") or item.get("summary") or []
-                if (isinstance(parts, list) and any(isinstance(p, dict) and (p.get("text") or p.get("refusal")) for p in parts)) or item.get("text"):
+            elif itype == "reasoning":
+                # OpenAI Responses API with store=false emits completed reasoning items with empty
+                # summary or encrypted_content and no text deltas; treat them as real progress.
+                _set_progress()
+            elif itype == "message":
+                # Completed text/refusal blocks are real content progress even without deltas.
+                parts: list[Any] = []
+                for key in ("content", "summary"):
+                    val = item.get(key)
+                    if isinstance(val, list):
+                        parts.extend(val)
+                if any(isinstance(p, dict) and (p.get("text") or p.get("refusal")) for p in parts) or item.get("text"):
                     _set_progress()
         elif etype == "response.completed":
             _set_progress()
@@ -1418,11 +1442,11 @@ def _read_sse_response(
                     _check_watchdog_abort()
                     raise
                 _check_watchdog_abort()
+                _check_deadlines()
                 if not chunk:
                     break
                 if isinstance(chunk, str):
                     chunk = chunk.encode("utf-8", errors="replace")
-                _check_deadlines()
                 line_buf.extend(chunk)
                 while True:
                     nl = line_buf.find(b"\n")
@@ -1471,6 +1495,18 @@ def _read_sse_response(
         wd_stop.set()
         if wd_thread is not None:
             wd_thread.join(timeout=1.0)
+        if wd_sock is not None:
+            try:
+                wd_sock.close()
+            except Exception:
+                pass
+        if aborted:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
     # Never return a successful reply if the watchdog fired or the absolute wall-clock deadline expired.
     _check_watchdog_abort()

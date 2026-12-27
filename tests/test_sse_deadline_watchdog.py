@@ -77,7 +77,7 @@ class TestSSEDeadlineAndWatchdog(unittest.TestCase):
                 _read_sse_response(FakeResp(r_sock, fp), max_no_progress_s=0.35, max_total_s=1.5)
             elapsed = time.monotonic() - t0
             self.assertLess(elapsed, 1.2)
-            self.assertEqual(ctx.exception.status, 502)
+            self.assertEqual(ctx.exception.status, 408)
             self.assertFalse(ctx.exception.retryable)
             self.assertIn("no_stream_progress", str(ctx.exception))
             self.assertEqual(self._watchdog_threads(), [])
@@ -113,6 +113,13 @@ class TestSSEDeadlineAndWatchdog(unittest.TestCase):
                 + "\n\n"
                 for p in pieces
             ),
+            # Silent reasoning item (empty summary + encrypted_content, as OpenAI Responses returns with store=false)
+            "event: response.output_item.done\ndata: "
+            + json.dumps({
+                "type": "response.output_item.done",
+                "item": {"type": "reasoning", "summary": [], "encrypted_content": "gAAAA_opaque"},
+            })
+            + "\n\n",
             # Completed text message item without preceding text deltas MUST also count as progress (#10)
             "event: response.output_item.done\ndata: "
             + json.dumps({
@@ -187,7 +194,8 @@ class TestSSEDeadlineAndWatchdog(unittest.TestCase):
 
         with self.assertRaises(ProviderError) as ctx:
             _read_sse_response(_LateResp(), max_no_progress_s=5.0, max_total_s=1.0, clock=lambda: clock_box[0])
-        self.assertEqual(ctx.exception.status, 502)
+        self.assertEqual(ctx.exception.status, 408)
+        self.assertFalse(ctx.exception.retryable)
         self.assertIn("max_stream_duration", str(ctx.exception))
 
     def test_max_stream_bytes_invariant_to_network_chunking(self) -> None:
@@ -298,7 +306,7 @@ class TestSSEDeadlineAndWatchdog(unittest.TestCase):
                         _read_sse_response(resp, max_no_progress_s=0.45, max_total_s=0.8)
                     elapsed = time.monotonic() - t0
                     self.assertLess(elapsed, 1.3, f"mode={mode} exceeded deadline: {elapsed:.2f}s")
-                    self.assertEqual(ctx.exception.status, 502)
+                    self.assertEqual(ctx.exception.status, 408)
                     self.assertFalse(ctx.exception.retryable)
                     self.assertTrue(
                         "no_stream_progress" in str(ctx.exception) or "max_stream_duration" in str(ctx.exception),
