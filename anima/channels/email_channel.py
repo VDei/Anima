@@ -510,12 +510,15 @@ def _too_large(head: bytes, size: int) -> bytes:
     return "\r\n".join([*kept, "", note]).encode("utf-8", "surrogateescape")
 
 
-_PADDING_RE = re.compile(r"[\u00ad\u034f\u180e\u200b-\u200f\u2060-\u2064\ufeff]+(?!\S)")  # keeps the rest of a letter out of its preview
+_UNSEEN = r"[\u00ad\u034f\u180e\u200b-\u200f\u2060-\u2064\ufeff]"
+# They keep the rest of a letter out of its preview. Each row of them is tried only once, from its beginning: tried from each sign on, one letter
+# from anybody stopped the home for hours.
+_PADDING_RE = re.compile(rf"(?<![^\S\n])[^\S\n]*(?<!{_UNSEEN}){_UNSEEN}+(?!\S)")
 
 
 def _without_padding(text: str) -> str:
-    """Words of signs that nobody sees. Otherwise they would take the place of the text in a short extract."""
-    return re.sub(r"[^\S\n]{2,}", " ", _PADDING_RE.sub("", text)) if _PADDING_RE.search(text) else text
+    """Words of signs that nobody sees. Otherwise they would take the place of the text in a short extract. All other blanks stay: they can be code."""
+    return _PADDING_RE.sub("", text)
 
 
 def _is_full(entries: list[tuple[bytes, str]], batch: int = BATCH) -> bool:
