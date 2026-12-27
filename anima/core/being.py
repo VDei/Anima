@@ -192,6 +192,8 @@ def update_being_identity(
     elif section == "name":
         if not cleaned:
             raise ValueError("Name cannot be empty")
+        if any(one["id"] != being_id and one_key(one["name"]) == one_key(cleaned) for one in store.query("SELECT id, name FROM beings")):
+            raise ValueError(f"Somebody here is called '{cleaned}' already, and nobody could tell the two of you apart. Nothing was changed. Choose another name.")
         identity["name"] = cleaned
         new_name = cleaned
     elif section == "voice_anchor":

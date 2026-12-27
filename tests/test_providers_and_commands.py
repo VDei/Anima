@@ -29,7 +29,7 @@ import pytest
 
 from anima import cli
 from anima import store as store_module
-from anima.config import Config
+from anima.config import _read_dotenv, Config
 from anima.core.being import BeingRoom
 from anima.core.world import World
 from anima.providers import router as router_module
@@ -1060,6 +1060,20 @@ def test_a_window_that_has_become_too_small_does_not_hold_her_for_ever(home, ser
     assert letters(home) and not home.store.query("SELECT 1 FROM episodes WHERE status = 'running'")
 
 
+@pytest.mark.parametrize("spoiled", [
+    Reply(text="Let me look at the page.", stop_reason="MALFORMED_FUNCTION_CALL"), Reply(text='<tool_call>\n{"name": "read_page", "arguments": {"url": "https://example.org"}}'),
+    Reply(text='[TOOL_CALLS]read_page{"url": "https://example.org"}'),
+], ids=["Gemini", "a call as text", "Mistral"])
+@pytest.mark.parametrize("recovers", [True, False])
+def test_a_background_task_whose_call_was_spoiled_goes_on(home, monkeypatch, spoiled, recovers):
+    """It ended as `finished`, with the spoiled call as its report. She was woken for it."""
+    replies = iter([spoiled, Reply(text="It opens at eight.") if recovers else spoiled])
+    monkeypatch.setattr(home.router, "complete_with_failover", lambda *a, **k: (next(replies), "openai:main"))
+    done = home.subagents.start(being_id="primary", goal="When does the bakery open?", run_async=False)
+    task = home.store.query_one("SELECT status, result_summary AS summary FROM background_tasks WHERE id = ?", (done["id"],))
+    assert (task["status"], "It opens at eight." in (task["summary"] or "")) == (("done", True) if recovers else ("failed", False))
+
+
 def test_a_background_task_goes_on_when_it_has_become_too_long(home):
     """All that it had found was lost with the first refusal."""
     asked = []
@@ -1279,6 +1293,7 @@ def test_after_a_retry_by_hand_every_model_is_asked_at_once(tmp_path, clock):
 @pytest.mark.parametrize("refusal, sent", [
     ("The `reasoning_content` in the thinking mode must be passed back to the API.", ["I look it up.", "(not kept)"]), ("thinking is enabled but reasoning_content is missing in assistant tool call message at index 4", ["I look it up.", "(not kept)"]),
     ("property 'reasoning_content' is unsupported", [None, None]), ("the model does not exist", None),
+    ('{"loc": ["messages", 1, "reasoning_content"], "msg": "Extra inputs are not permitted", "input": "The bill is missing, so I look for it."}', [None, None]),
 ])
 def test_a_service_gets_the_thoughts_of_a_conversation_as_it_wants_them(refusal, sent):
     """DeepSeek turned a conversation down in which one turn had no thought, so it could not take over from Claude, and she did her last step twice."""
@@ -1911,6 +1926,15 @@ def small(tmp_path):
     return SimpleNamespace(repo=repo, file=repo / "anima/x.py", config=config, act=act, write=lambda: act("write"))
 
 
+def test_the_lines_of_a_program_are_no_list_of_python(home, small, monkeypatch):
+    """A small model sent them as a list, and `['V = 2', 'W = 3']` was checked as the program."""
+    asked = []
+    monkeypatch.setattr(registry, "self_code_action", lambda config, who, *, content, **more: asked.append(content) or {"ok": True})
+    tools_of(home)("self_code", action="write", path="anima/x.py", content=["V = 2", "W = 3"])
+    tools_of(home)("self_code", action="write", path="docs/x.json", content={"a": [1]})
+    assert asked == ["V = 2\nW = 3", '{\n  "a": [\n    1\n  ]\n}']
+
+
 def test_she_hears_that_the_running_home_does_not_know_her_edit_yet(small, monkeypatch):
     """She read `the home runs` and told him that it was mended. He saw the same fault again."""
     monkeypatch.setattr(server, "_run_self_checks", lambda *args: (True, "Syntax OK, the home runs."))
@@ -1931,6 +1955,15 @@ def test_a_folder_called_none_is_her_room(home, monkeypatch):
 def test_the_guard_reads_a_long_command_at_once(tmp_path, command):
     started = time.monotonic()
     assert server._looks_destructive_to_self(command, tmp_path, tmp_path) is None and time.monotonic() - started < 3
+
+
+@pytest.mark.parametrize("document", ["README.md", "docs/DEPLOY_VPS.md"])
+def test_whoever_copies_the_example_of_the_settings_file_gives_away_nothing(tmp_path, document):
+    """With `GITHUB_TOKEN=ghp_...` in it GitHub refused also the public repositories, and the bridge took a token that stands in the documents."""
+    text = (Path(__file__).parents[1] / document).read_text(encoding="utf-8")
+    example, = [block for block in re.findall(r"```bash\n(.*?)\n```", text, re.DOTALL) if "TELEGRAM_BOT_TOKEN=" in block and "COMPUTER_USE_TOKEN=" in block]
+    (tmp_path / ".env").write_text(example)
+    assert example.count("\n#") > 20 and not _read_dotenv(tmp_path / ".env")
 
 
 def test_an_edit_takes_back_nothing_that_others_have_changed_since_she_read_the_file(small, monkeypatch):

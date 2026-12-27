@@ -69,6 +69,11 @@ def _read_dream(said: str) -> dict[str, Any] | None:
     return dream
 
 
+# As earlier builds have written it. Some homes have these words in the profile.
+_EARLIER_FORM = ('"optional observed daily/weekly habits" "optional communication or life preferences" "optional ongoing life priorities/projects" '
+                 '"optional tentative hypotheses to verify gently"')
+
+
 def _without_the_form(value: Any, form: str) -> Any:
     """Small models leave the words of the form where they have nothing to say. `optional observed daily/weekly habits` stood in each prompt as a habit of his."""
     if isinstance(value, dict):
@@ -269,7 +274,7 @@ def consolidate_sleep(
 
     said = reply.text if reply.text.strip() else reply.thinking or ""
     dream = _read_dream(said)
-    parsed = _without_the_form(dream, system)
+    parsed = _without_the_form(dream, system + _EARLIER_FORM)
     if parsed != dream and not _has_words(parsed):  # nothing but the form. The wakings wait, as after an answer that nobody can read
         parsed = None
     insights: list[str] = []

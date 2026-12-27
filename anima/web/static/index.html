@@ -117,24 +117,25 @@
       <!-- Segmented Navigation Bar -->
       <div class="nav-strip">
         <nav class="tabs" id="tabs" role="tablist">
-          <button type="button" class="tab active" data-tab="letters" role="tab" data-i18n="tab_letters">Letters</button>
-          <button type="button" class="tab" data-tab="activity" role="tab">
+          <button type="button" id="tab-letters" class="tab active" data-tab="letters" role="tab" data-i18n="tab_letters">Letters</button>
+          <button type="button" id="tab-activity" class="tab" data-tab="activity" role="tab">
             <span data-i18n="tab_activity">Activity</span>
             <span class="tab-badge" id="activity-badge" hidden>0</span>
           </button>
-          <button type="button" class="tab" data-tab="mind" role="tab" data-i18n="tab_mind">Mind & Self</button>
-          <button type="button" class="tab" data-tab="notes" role="tab" data-i18n="tab_notes">Notes</button>
-          <button type="button" class="tab" data-tab="positions" role="tab" data-i18n="tab_positions">Beliefs & Memory</button>
-          <button type="button" class="tab" data-tab="journal" role="tab" data-i18n="tab_journal">Journal</button>
-          <button type="button" class="tab" data-tab="animals" role="tab" data-i18n="tab_animals">Animals</button>
-          <button type="button" class="tab" data-tab="room" role="tab" data-i18n="tab_room">Room</button>
+          <button type="button" id="tab-mind" class="tab" data-tab="mind" role="tab" data-i18n="tab_mind">Mind & Self</button>
+          <button type="button" id="tab-notes" class="tab" data-tab="notes" role="tab" data-i18n="tab_notes">Notes</button>
+          <button type="button" id="tab-positions" class="tab" data-tab="positions" role="tab" data-i18n="tab_positions">Beliefs & Memory</button>
+          <button type="button" id="tab-journal" class="tab" data-tab="journal" role="tab" data-i18n="tab_journal">Journal</button>
+          <button type="button" id="tab-animals" class="tab" data-tab="animals" role="tab" data-i18n="tab_animals">Animals</button>
+          <button type="button" id="tab-room" class="tab" data-tab="room" role="tab" data-i18n="tab_room">Room</button>
         </nav>
       </div>
 
       <main class="main">
         <!-- Redesigned Editorial Chat Panel -->
         <section id="panel-letters" class="panel panel-chat active">
-          <div id="chat-feed" class="chat-feed"></div>
+          <!-- Safari lets nobody scroll a box with the keyboard that cannot take the focus. -->
+          <div id="chat-feed" class="chat-feed" role="region" aria-labelledby="tab-letters" tabindex="0"></div>
 
           <div class="composer-dock">
             <div id="slash-menu" class="slash-menu" hidden></div>
@@ -158,13 +159,13 @@
           </div>
         </section>
 
-        <section id="panel-activity" class="panel"></section>
-        <section id="panel-mind" class="panel"></section>
-        <section id="panel-notes" class="panel"></section>
-        <section id="panel-positions" class="panel"></section>
-        <section id="panel-journal" class="panel"></section>
-        <section id="panel-animals" class="panel"></section>
-        <section id="panel-room" class="panel"></section>
+        <section id="panel-activity" class="panel" role="tabpanel" aria-labelledby="tab-activity" tabindex="0"></section>
+        <section id="panel-mind" class="panel" role="tabpanel" aria-labelledby="tab-mind" tabindex="0"></section>
+        <section id="panel-notes" class="panel" role="tabpanel" aria-labelledby="tab-notes" tabindex="0"></section>
+        <section id="panel-positions" class="panel" role="tabpanel" aria-labelledby="tab-positions" tabindex="0"></section>
+        <section id="panel-journal" class="panel" role="tabpanel" aria-labelledby="tab-journal" tabindex="0"></section>
+        <section id="panel-animals" class="panel" role="tabpanel" aria-labelledby="tab-animals" tabindex="0"></section>
+        <section id="panel-room" class="panel" role="tabpanel" aria-labelledby="tab-room" tabindex="0"></section>
       </main>
     </div>
   </div>

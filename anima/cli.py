@@ -25,6 +25,7 @@ from .core.world import HomeInUse, World
 from .providers.base import ProviderError, parse_model_spec
 from .store import age_of_copy, damage_in
 from .timezones import find_zone
+from .tools.web import plain_http_refusal
 from .web.server import run_ui
 
 
@@ -425,6 +426,8 @@ def cmd_computer(args: argparse.Namespace) -> int:
             w.config.computer_use_remote_url = val
             w.config.save()
             print(f"Remote Computer Use bridge set to `{val or '(disabled)'}` in {w.config.config_path}")
+            if refusal := val and plain_http_refusal(val if "://" in val else f"http://{val}", "The token, her text and the pictures of the screen"):
+                print(f"She cannot use it yet: {refusal}", file=sys.stderr)
             return 0
         return 1
     finally:

@@ -124,15 +124,18 @@ def _marked(text: str) -> str:
     return re.sub(rf"(?im)^(?={heads})", "> ", "\n".join(text.splitlines()))
 
 
-def _what_to_write(args: dict[str, Any]) -> tuple[str, str]:
+def _what_to_write(args: dict[str, Any], file: str = "") -> tuple[str, str]:
     """The text for a note or a file, and the mode. Without this check a text under a wrong name would empty what is there."""
     mode = str(args.get("mode") or "replace").strip().lower()
     if args.get("content") is None:
         raise ValueError("'content' is missing, so nothing was written.")
     if mode not in ("replace", "append"):
         raise ValueError(f"There is no mode '{mode}', only 'replace' and 'append'. Nothing was written.")
-    content = args["content"]  # for a JSON file some models give the object itself
-    return content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, indent=2), mode
+    content = args["content"]
+    if not isinstance(content, str):  # for a JSON file some models give the object itself, and for a text its lines
+        lines = isinstance(content, list) and all(isinstance(line, str) for line in content) and not re.search(r"json\w*$", file, re.IGNORECASE)
+        content = _in_words(content) if lines or not file else json.dumps(content, ensure_ascii=False, indent=2)
+    return content, mode
 
 
 def _ask_for_mode(args: dict[str, Any], there: str | None, content: str, what: str) -> None:
@@ -549,7 +552,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "mcp",
         "description": (
             "Connect to and invoke ANY external or self-built Model Context Protocol (MCP) server (stdio or HTTP — e.g. GitHub, Notion, Linear, Slack, Google Calendar, or custom MCP servers you write in room/, which needs Server Mode). "
-            "An http server has to take a token or a key: a sign-in in the browser (OAuth) is not possible. "
+            "If an http server wants a sign-in, it has to take a token or a key for that: a sign-in in the browser (OAuth) is not possible. "
             "Use action='propose' to request creator approval for registering a new MCP server; once approved, use 'tools' and 'call'. "
             "Every call is a session of its own, so a server does not remember an open page or a login from the call before. An answer has to come within two minutes."
         ),
@@ -644,6 +647,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
+# Those that hold a text. A note, a file and her values take a list as it is, see there.
+_TEXTS = {t["name"]: [key for key, prop in t["parameters"]["properties"].items() if prop.get("type") == "string" and (t["name"], key) not in (
+    ("write_note", "content"), ("room_file", "content"), ("self_code", "content"), ("update_self", "value"))] for t in TOOL_SCHEMAS}
+_LONG_TEXTS = frozenset({"text", "content", "wish", "note", "stance", "reasoning", "counterargument", "change_reason", "goal", "body"})
 _BOOLEANS = {t["name"]: [key for key, prop in t["parameters"]["properties"].items() if prop.get("type") == "boolean"] for t in TOOL_SCHEMAS}
 
 
@@ -711,7 +718,7 @@ def hours_until(said: str, now: datetime, zone: tzinfo | None, since: str = "") 
 
 def sleep_decision(args: dict[str, Any], default_hours: float, zone: tzinfo | None = None, since: str = "") -> dict[str, Any]:
     """Normalize sleep arguments identically for live and recovered decisions."""
-    said, clock = str(args.get("wake_in_hours")).strip().lower().replace(",", "."), str(args.get("wake_at") or "").strip()
+    said, clock = str(args.get("wake_in_hours")).strip().lower().replace(",", "."), str(_as_text("wake_at", args.get("wake_at")) or "").strip()
     clock = "" if clock.lower() in _NOTHING else clock
     try:
         minutes = re.fullmatch(r"([\d.]+)\s*m(?:in(?:ute)?s?)?\.?", said)
@@ -726,8 +733,8 @@ def sleep_decision(args: dict[str, Any], default_hours: float, zone: tzinfo | No
     plan = _in_words(args.get("intention") or "", " ").strip()
     intention = cut_short(plan, 1000)
     return {
-        "summary": cut_short(str(args.get("summary") or NO_ACCOUNT), 1000),
-        "mood": cut_short(str(args.get("mood") or ""), 120),
+        "summary": cut_short(str(_as_text("summary", args.get("summary")) or NO_ACCOUNT), 1000),
+        "mood": cut_short(str(_as_text("mood", args.get("mood")) or ""), 120),
         "intention": "" if intention.lower().strip(" .") in _NOTHING | {"done", "cancelled", "canceled"} else intention,
         "too_long": intention != plan and intention.endswith("…"),
         "done": intention.lower().strip(" .") in ("done", "cancelled", "canceled"),
@@ -750,8 +757,9 @@ def sleep_problem(decision: dict[str, Any], args: dict[str, Any], zone: tzinfo |
         return "An `intention` holds 1,000 characters, and what stands behind them is lost. Say it more briefly, or write it into a note and name this note."
     here = datetime.now(timezone.utc).astimezone(zone)
     if decision["too_soon"]:
+        ahead = hours_until(decision["wake_at"], here, zone)  # another day is the next one on which this time comes, and not the one that it is too soon for
         return f"It is {here:%H:%M}, and you wake up in 15 minutes at the earliest. If somebody counts on an earlier time, tell them now." + (
-            f" If you mean another day, name it as well: `{here + timedelta(hours=hours_until(decision['wake_at'], here, zone)):%Y-%m-%d} {decision['wake_at'][:20]}`." if re.match(r"\d{1,2}(?!\d)", decision["wake_at"]) else "")
+            f" If you mean another day, name it as well: `{here + timedelta(days=ahead < 0.25, hours=ahead):%Y-%m-%d} {decision['wake_at'][:20]}`." if re.match(r"\d{1,2}(?!\d)", decision["wake_at"]) else "")
     if decision["odd_word"]:
         return (f"`wake_at` is a time on the clock here ({here:%Z}), and `{decision['odd_word']}` behind it is not understood. "
                 f"For another zone write `10:00-05:00`, for another day `{here + timedelta(days=2):%Y-%m-%d} 10:00`.")
@@ -795,6 +803,7 @@ def execute_tool(ctx: ToolContext, name: str, args: dict[str, Any]) -> str:
     ctx.config.refresh()  # `anima server-mode off` must also reach a waking that is already under way
     # Some local models write "false", which would count as true.
     args = {**args, **{key: _parse_bool(args[key], default=args[key]) for key in _BOOLEANS.get(name, ()) if isinstance(args.get(key), str)}}
+    args.update({key: shlex.join(map(str, args[key])) if key == "command" and isinstance(args[key], list) else _as_text(key, args[key]) for key in _TEXTS.get(name, ()) if key in args})
     result = _execute_tool_inner(ctx, name, args)
     if isinstance(result, str):  # half an emoji, cut off by a server, can be neither saved nor sent
         result = result.encode("utf-8", "replace").decode("utf-8")
@@ -859,6 +868,11 @@ def _in_words(value: Any, between: str = "\n") -> str:
     return between.join(_in_words(one, " / ") for one in value) if isinstance(value, list) else str(value)
 
 
+def _as_text(field: str, value: Any) -> Any:
+    """`['Dear Mr Bondar,', 'the heating is cold.']` went to the landlord like this."""
+    return _in_words(value, "\n" if field in _LONG_TEXTS else " ") if isinstance(value, (list, dict)) else value
+
+
 def _title_named(ctx: ToolContext, args: dict[str, Any]) -> str:
     """The title that she gives, also as a link: `[[Garden]]`. So the home writes it to her. Earlier builds have saved a note under this name."""
     title = str(args.get("title") or "").strip()
@@ -887,7 +901,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
 
     try:
         if name == "message_creator":
-            text = _in_words(args.get("text") or "").strip()
+            text = str(args.get("text") or "").strip()
             spoken = bool(text)  # what the home writes about a file alone is nothing for a voice note
             file_rel = str(args.get("file_path") or "").strip()
             out_attachments: list[dict[str, Any]] = []
@@ -946,8 +960,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             return f"Delivered to your creator{kind_note}{file_note} (message #{msg_id})."
 
         if name == "remember":
-            content = args.get("content") or ""
-            content = _in_words(content).strip()
+            content = str(args.get("content") or "").strip()
             kind = str(args.get("kind") or "note")
             if kind not in ("insight", "experience", "knowledge", "note"):
                 kind = "note"
@@ -1084,17 +1097,18 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
 
         if name == "record_position":
             topic = str(args.get("topic") or "").strip()[:160]
-            stance = _in_words(args.get("stance") or "").strip()
-            reasoning = _in_words(args.get("reasoning") or "").strip()
+            stance = str(args.get("stance") or "").strip()
+            reasoning = str(args.get("reasoning") or "").strip()
             if not topic or not stance or not reasoning:
                 return "Error: topic, stance, and reasoning are required."
-            change_reason = _in_words(args.get("change_reason") or "").strip()
+            change_reason = str(args.get("change_reason") or "").strip()
             now = utc_now()
             held = ctx.store.query("SELECT id, topic, confidence, counterargument FROM positions WHERE being_id = ? ORDER BY updated_at DESC", (ctx.being_id,))
             existing = next((one for one in held if one["topic"] == topic), None) or next((one for one in held if one_key(one["topic"]) == one_key(topic)), None)
             topic = existing["topic"] if existing else topic
-            confidence = confidence_in(args.get("confidence"), existing["confidence"] if existing else 0.65)
-            counter = _in_words(args["counterargument"]).strip() if args.get("counterargument") is not None else existing["counterargument"] if existing else ""
+            same_view = existing and not change_reason  # the best reason against her old view speaks for the new one
+            confidence = confidence_in(args.get("confidence"), existing["confidence"] if same_view else 0.65)
+            counter = str(args["counterargument"]).strip() if args.get("counterargument") is not None else existing["counterargument"] if same_view else ""
             with ctx.store.tx() as c:
                 if existing:
                     c.execute(
@@ -1190,6 +1204,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
         if name == "computer_use":
             cu = ctx.computer or ComputerController(ctx.store, ctx.config)
             res = cu.execute(ctx.being_id, str(args.get("action") or ""), args)
+            if res.get("window"):  # mostly the title of a page or of a mail
+                res = {**res, "window": wrap_untrusted_external("computer:window", str(res["window"]))}
             if res.get("pending_approval") or res.get("needs_approval"):
                 if ctx.on_event:
                     ctx.on_event("computer_use_requested", cu.status())
@@ -1305,7 +1321,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 path = str(args.get("path") or "")
                 key = os.path.normpath(path.strip().lstrip("/"))
                 ctx.unconfirmed_writes.add(key)
-                content, mode = _what_to_write(args)
+                content, mode = _what_to_write(args, path)
                 _ask_for_mode(args, room.text_of(path), content, f"'{path}'")
                 saved = room.write_file(path, content, mode=mode)
                 ctx.unconfirmed_writes = {p for p in ctx.unconfirmed_writes if not _same_room_file(room, p, key)}
@@ -1352,7 +1368,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
 
         if name == "message_being":
             target_ref = str(args.get("to") or "").strip()
-            text = _in_words(args.get("text") or "").strip()
+            text = str(args.get("text") or "").strip()
             if not target_ref or not text:
                 return "Error: 'to' and 'text' are required."
             target = resolve_being(ctx.store, target_ref)
@@ -1388,6 +1404,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
 
         if name == "create_being":
             wanted = str(args.get("model") or "").strip()
+            wanted = "" if wanted.lower() in _NOTHING | {"auto", "default", "same"} else wanted  # so small models fill it. A mere `auto` would be Unsloth Studio
             if wanted and (problem := ModelRouter(ctx.config).problem_with(wanted, key_too=True)):  # with it a newcomer would never wake
                 raise ValueError(f"{problem} So nobody was created. Leave `model` out, and the newcomer gets the same one as you.")
             with ctx.store.tx() as c:
@@ -1509,7 +1526,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if not getattr(ctx.config, "server_mode", False):
                 return "Server Mode is disabled in config."
             if str(args.get("action") or "").strip().lower() == "write":
-                _what_to_write({"content": args.get("content")})
+                args = {**args, "content": _what_to_write({"content": args.get("content")}, str(args.get("path") or "code"))[0]}
             res = self_code_action(
                 ctx.config,
                 ctx.being_id,
@@ -1578,8 +1595,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 res = sm.save_skill(
                     str(args.get("slug") or ""),
                     name=str(args.get("name") or ""),
-                    content=_in_words(args.get("content") or ""),
-                    summary=_in_words(args.get("summary") or ""),
+                    content=str(args.get("content") or ""),
+                    summary=str(args.get("summary") or ""),
                     triggers=args.get("triggers"),
                     tags=args.get("tags"),
                 )
@@ -1601,7 +1618,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if ctx.federation is None:
                 return "Federation hub is not available."
             args = {key: "" if key in ("to_being", "thread_id", "topic") and str(value).strip().lower() in _NOTHING else value for key, value in args.items()}
-            peer, words = str(args.get("peer") or "").strip(), _in_words(args.get("text") or "").strip()
+            peer, words = str(args.get("peer") or "").strip(), str(args.get("text") or "").strip()
             letter = (one_key(peer), *(str(args.get(key) or "").strip() for key in ("to_being", "thread_id")), words)
             if letter in ctx.told_peers and _has_got_it(ctx, "peer", lambda one: one["content"].endswith(f"] {words}"), peer):
                 return f"'{peer}' has got this very letter from you in this waking, so it was not sent once more."
@@ -1968,6 +1985,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     pass
             if payload and not isinstance(payload, dict):
                 payload = {"details": payload}
+            if payload and kind == "send_email":
+                payload.update({key: _as_text(key, payload[key]) for key in ("subject", "body") if key in payload})
             item = ctx.approvals.create(
                 being_id=ctx.being_id,
                 action_type=kind,
@@ -1985,8 +2004,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             ctx.sleep_requested = sleep_decision(args, ctx.config.default_sleep_hours, ctx.config.get_timezone(), her["since"] or "")
             nap, later = ctx.sleep_requested["wake_in_hours"], ctx.sleep_requested["later"]
             state, hour = json.loads(her["state"]), ctx.sleep_requested["hour"]
-            alarm = alarm_holds(state, ctx.sleep_requested, hour, since=her["since"] or "",
-                                known=time_words(*(_wake_time(one, ctx.config.get_timezone()) for one in (state.get("alarm") or "", hour))))
+            times = tuple(_wake_time(one, ctx.config.get_timezone()) for one in (state.get("alarm") or "", hour, utc_now()))
+            alarm = alarm_holds(state, ctx.sleep_requested, hour, since=her["since"] or "", known=time_words(*times[:2]), times=times)
             said = f"Next scheduled waking in {nap:.2g} hours." if ctx.sleep_requested["chosen"] or not alarm else ""
             if alarm:
                 said += f" The hour that you have chosen before still holds: {_wake_time(alarm, ctx.config.get_timezone())}."

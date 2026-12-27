@@ -1393,7 +1393,7 @@ for line in sys.stdin:
         continue
     said = {"result": {"content": [{"type": "text", "text": "tea"}]}}
     if asked["method"] == "initialize":
-        said = {"result": {"protocolVersion": "2024-11-05"}} if asked["params"]["protocolVersion"] == "2024-11-05" else {"error": {"code": -32602, "message": "Unsupported protocol version"}}
+        said = {"result": {"protocolVersion": "2024-11-05"}} if asked["params"]["protocolVersion"] == "2024-11-05" else {"error": {"code": -32602, "message": "Expected 2024-11-05"}}
     elif asked["params"].get("name") == "fail":
         said = {"error": {"code": -32602, "message": "Invalid params", "data": {"missing": "project_id"}}}
     print(json.dumps({"jsonrpc": "2.0", "id": asked["id"], **said}), flush=True)
@@ -1656,14 +1656,14 @@ def test_the_page_gets_what_the_journal_shows_and_no_more(world: World, ask: Any
     turns = [{"role": "user", "text": "A prompt"},
              {"role": "assistant", "text": "First I look", "thinking": "Hm", "model": "m",
               "tool_calls": [{"id": "1", "name": "room_file", "arguments": {"path": "a" * 900}, "signature": "SIGNATURE"}]},
-             {"role": "tool", "tool_call_id": "1", "tool_name": "room_file", "content": "ї" * 5000}]
+             {"role": "tool", "tool_call_id": "1", "tool_name": "room_file", "content": "ї" * 25_000}]
     with world.store.tx() as c:
         c.execute("INSERT INTO episodes(being_id, trigger, started_at, model, system_prompt, messages) VALUES ('primary', 'manual', ?, 'm', '', ?)",
                   (utc_now(), json.dumps(turns)))
     waking = ask("/api/beings/primary")[1]["episodes"][0]
     assert "messages" not in waking and ask(f"/api/beings/primary/wakings/{waking['id']}")[1]["steps"] == [
         {"role": "assistant", "text": "First I look", "thinking": "Hm", "tool_calls": [{"name": "room_file", "arguments": {"path": "a" * 900}}]},
-        {"role": "tool", "tool_name": "room_file", "content": "ї" * 500},
+        {"role": "tool", "tool_name": "room_file", "content": "ї" * 20_000 + " … (20,000 / 25,000)"},  # and it says that something is missing
     ]
     assert ask(f"/api/beings/nora/wakings/{waking['id']}")[1]["steps"] == ask("/api/beings/primary/wakings/x")[1]["steps"] == []
     world.mcp.add_server(name="notes", command="x")

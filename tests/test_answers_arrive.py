@@ -16,7 +16,7 @@ from anima.config import Config
 from anima.core import world as world_module
 from anima.core.being import BeingRoom, create_being_record
 from anima.core.episode import _in_use, _keep_letter
-from anima.core.plans import left_out, own_words, restates, says_more, time_words
+from anima.core.plans import left_out, own_words, restates, says_again, says_more, time_words
 from anima.core.world import World
 from anima.providers.base import ProviderError, Reply, ToolCall, safe_json_loads
 from anima.providers import router as router_module
@@ -1813,7 +1813,7 @@ def test_what_cannot_be_read_is_asked_about_and_the_rest_counts(args, chosen, as
     """`Remind me at 10:00 EST`, he wrote in Kyiv, and it came at ten in Kyiv. And with a time in words the hours beside it were thrown away."""
     decision = sleep_decision(args, 4, zone := ZoneInfo("Europe/Kyiv"))
     problem = sleep_problem(decision, args, zone)
-    assert decision["chosen"] == chosen and (asked in problem if asked else not problem or "The clocks change" in problem)
+    assert decision["chosen"] == chosen and (asked in problem if asked else not problem or "The clocks change" in problem or "at the earliest" in problem)
     assert args != {"wake_at": "tomorrow at 8", "wake_in_hours": 11} or decision["wake_in_hours"] == 11
 
 
@@ -2817,9 +2817,48 @@ def test_a_time_shortly_before_midnight_is_not_that_of_tomorrow(said, now, since
     assert hours_until(said, datetime.fromisoformat(f"{now}+00:00"), timezone.utc, since and f"{since}+00:00") == pytest.approx(hours, abs=0.02)
 
 
-@pytest.mark.parametrize("now, woke, says, day", [("2026-12-29T00:01", "2026-12-28T23:50", "23:55", "2026-12-29"), ("2026-12-28T18:12", "2026-12-28T18:00", "18:10", "2026-12-29"), ("2026-12-28T18:12", "2026-12-28T18:00", "18:20", "2026-12-28")])
+def test_two_promises_in_one_sentence_begin_with_the_nearer_one(home):  # noqa: F811
+    """She was asked, or was told that only the hour of tomorrow holds, and in two hours nobody reminded him."""
+    day = home.config.get_timezone()
+    far = datetime.now(day) + timedelta(hours=26)
+    goes_to_sleep(home, "Remind me tomorrow of the pill.", summary="I will.", wake_at=f"{far:%Y-%m-%d %H:%M}", intention="Remind him of the pill.")
+    replies = iter([tool("message_creator", text="Fine."), tool("sleep", summary="Yes.", wake_in_hours=2, intention="Remind him of the pill today and tomorrow.")])
+    home.router.complete_with_failover.side_effect = lambda *a, **k: next(replies)
+    home.handle_creator_input("And today in two hours as well.", wake_async=False)
+    state = home.get_being()["state"]
+    assert not list(replies) and in_hours(1.9) < state["alarm"] < in_hours(2.1) and "tomorrow" in state["intention"]
+    said = json.loads(home.store.query_one("SELECT messages FROM episodes ORDER BY id DESC")["messages"])[-1]["content"]
+    assert "Going to sleep now." in said and "still holds" not in said and "Sleep deferred" not in str(conversation(home))
+
+
+AT, NOW = "2026-12-29 18:00 EET", "2026-12-28 13:00 EET"
+
+
+@pytest.mark.parametrize("plan, said, named, again", [
+    ("Remind him of the pill.", "Remind him of the pill today at 15:00 and tomorrow at 18:00.", "2026-12-28 15:00 EET", False),
+    ("Remind him of the pill tomorrow.", "Remind him of the pill today and tomorrow.", "2026-12-28 15:00 EET", False),
+    ("Нагадати йому про ліки завтра.", "Нагадати йому про ліки сьогодні і завтра.", "2026-12-28 15:00 EET", False),
+    ("Remind him of the pill.", "Remind him of the pill at 3 pm and on Tuesday.", "2026-12-28 15:00 EET", False),
+    ("Remind him of the pill.", "Remind him of the pill tomorrow at 18:00.", "2026-12-28 15:00 EET", True), ("Remind him of the pill.", "Tomorrow (Tuesday): remind him of the pill.", "2026-12-28 15:00 EET", True),
+    ("Remind him of the 2 pills.", "Remind him of the 2 pills tomorrow at 18:00.", "2026-12-28 14:00 EET", True), ("Remind him of the pill.", "Next: remind him of the pill, please, as he asked.", "2026-12-28 15:00 EET", True),
+    ("Remind him to read the contract.", "Remind him to read and send the contract.", "2026-12-28 15:00 EET", False), ("Remind him to call Olena.", "Remind him not to call Olena.", "2026-12-28 15:00 EET", False),
+    ("Take the pill before dinner.", "Take the pill before and after dinner.", "2026-12-28 15:00 EET", False), ("Remind him to call Olena.", "Do not forget to remind him to call Olena.", "2026-12-28 15:00 EET", True),
+    ("Нагадати прочитати договір.", "Нагадати прочитати і надіслати договір.", "2026-12-28 15:00 EET", False),
+    ("Remind him of the bank and the pharmacy.", "First remind him of the bank. Then the pharmacy.", "2026-12-28 15:00 EET", True),
+    ("Read the contract.", "Read the contract. Send the contract.", "2026-12-28 15:00 EET", False),
+    ("Remind him of the pill tomorrow.", "- Remind him of the pill today\n- Remind him of the pill tomorrow", "2026-12-28 15:00 EET", False),
+])
+def test_two_promises_in_one_sentence_are_no_repetition_of_the_first(plan, said, named, again):
+    """`Remind me tomorrow of the pill.` `And today in two hours as well.` She put both into one sentence, as the home asks, and today nothing came."""
+    known = time_words(AT, named)
+    assert says_again(plan, said, known, (AT, named, NOW)) == again
+
+
+@pytest.mark.parametrize("now, woke, says, day", [("2026-12-29T00:01", "2026-12-28T23:50", "23:55", "2026-12-29"), ("2026-12-28T18:12", "2026-12-28T18:00", "18:10", "2026-12-29"), ("2026-12-28T18:12", "2026-12-28T18:00", "18:20", "2026-12-29"),
+    ("2026-12-28T14:00", "2026-12-28T14:00", "14:10", "2026-12-29"), ("2026-12-28T23:55", "2026-12-28T23:55", "00:05", "2026-12-30")])
 def test_the_home_proposes_the_day_on_which_a_time_comes_next(monkeypatch, now, woke, says, day):
-    """`Remind me tomorrow at 23:55`, he wrote at 23:50, and she answered after midnight. The home proposed the day after that, and she took it."""
+    """`Remind me tomorrow at 23:55`, he wrote at 23:50, and she answered after midnight. The home proposed the day after that, and she took it.
+    For `tomorrow at 14:10`, said at 14:00, it proposed today."""
     monkeypatch.setattr("anima.tools.registry.datetime", type("Fixed", (datetime,), {"now": classmethod(lambda cls, tz=None: datetime.fromisoformat(f"{now}+00:00").astimezone(tz))}))
     decision = sleep_decision({"wake_at": says}, 4, timezone.utc, f"{woke}+00:00")
     assert decision["too_soon"] and f"name it as well: `{day} {says}`" in sleep_problem(decision, {"wake_at": says}, timezone.utc)

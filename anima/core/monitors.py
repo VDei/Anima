@@ -270,6 +270,14 @@ def _squeezed(text: str) -> str:
     return re.sub(r"\s+|~~", "", re.sub(r"\^\(([^()]*)\)", r"\1", text))
 
 
+def _stands_in(words: str, text: str) -> bool:
+    """Whether a reader finds it there. `99 EUR` does not stand in `199 EUR`, but in `1 99 EUR` it may, where the first number is that of another cell."""
+    if (wanted := _squeezed(words)) not in _squeezed(text):
+        return False
+    first, last = (r"(?<!\d)" if wanted[:1].isdigit() else ""), (r"(?!\d)" if wanted[-1:].isdigit() else "")
+    return not first and not last or bool(re.search(first + r"[\s~^()]*".join(map(re.escape, wanted)) + last, text))
+
+
 def _text_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
 
@@ -1181,7 +1189,7 @@ class MonitorEngine:
                 else:
                     new_state = {"skipped": "triage_disabled"}
             elif kind == "system_metric":
-                emitted, new_state = self._check_system_metric(bid, monitor["name"], cfg, cooldown, still_current, before=prev_state.get("issues") or [])
+                emitted, new_state = self._check_system_metric(bid, monitor["name"], cfg, cooldown, still_current, before=[*(prev_state.get("issues") or []), *(prev_state.get("still") or [])])
         except Exception as exc:
             log.warning("Monitor #%s (%s) check error: %s", mid, monitor["name"], exc)
             new_state["last_error"] = str(exc)[:240]
@@ -1274,7 +1282,7 @@ class MonitorEngine:
         if (must_contain and prev_state.get("down") and prev_state.get("status") == expected
                 and not prev_state.get("validated_baseline")):
             prev_state = dict(prev_state, content_hash="")
-        kept = {key: prev_state.get(key) or "" for key in ("content_hash", "hash_of")}
+        kept = {key: prev_state.get(key) or "" for key in ("content_hash", "hash_of", "was_seen")}
 
         # No answer at all is mostly the fault of the own network. So such a site is looked at again after one and after two
         # minutes before it is reported, and other servers are tried. That comes first, as the network may come back meanwhile.
@@ -1361,7 +1369,12 @@ class MonitorEngine:
         if inspection_error:
             return [], {"status": status, "latency_ms": ms, "down": False, "error": inspection_error[:200], **kept}
         shown = _seen_text(body_text) if is_page else body_text  # the source of a page has form tokens and the like, which are new at every look
-        missing = must_contain and must_contain not in body_text and _squeezed(must_contain) not in _squeezed(shown if is_page else visible_text(body_text))
+        # The scripts of a page often hold all words that its buttons can have. So once a reader has seen the text, it counts only where he sees it. In capitals
+        # it counts as a style sheet can show it.
+        seen = shown if is_page else visible_text(body_text)
+        visible = bool(must_contain) and (_stands_in(must_contain, seen) or must_contain.isupper() and _stands_in(must_contain, seen.upper()))
+        kept["was_seen"] = must_contain if visible or kept["was_seen"] == must_contain else ""
+        missing = must_contain and not visible and (kept["was_seen"] or must_contain not in body_text)
         is_down = bool((status != expected) or err_msg or missing)
         here = cfg.get("allow_private") and urllib.parse.urlsplit(url).hostname in ("localhost", "127.0.0.1", "::1")
         if is_down and not status and not told and not here:
@@ -1382,6 +1395,7 @@ class MonitorEngine:
             "latency_ms": ms,
             "content_hash": content_hash,
             "hash_of": hash_of,
+            "was_seen": kept["was_seen"],
             "validated_baseline": bool(content_hash),
             "down": is_down,
             "error": err_msg[:200],
@@ -1411,7 +1425,11 @@ class MonitorEngine:
                 still_current=still_current,
                 being_id=being_id,
                 category="metric_alert",
-                severity="urgent" if urgent_on_change else "normal",
+                # A page can show how many people look at it, or a clock. Within the cooldown one new text wakes her, and the others wait for her next waking.
+                severity="urgent" if urgent_on_change and not self.store.query_one(
+                    "SELECT 1 FROM life_signals WHERE being_id=? AND severity='urgent' AND substr(dedup_key, 1, ?)=? AND created_at > ? LIMIT 1",
+                    (being_id, len(f"http_chg:{name}:"), f"http_chg:{name}:",
+                     (datetime.now(timezone.utc) - timedelta(minutes=cooldown)).isoformat(timespec="seconds"))) else "normal",
                 title=f"Monitor '{name}' content changed",
                 summary=wrap_untrusted_external(f"monitor:{name}", f"URL: {url}\nContent hash changed ({before} -> {content_hash})."),
                 detail={"monitor": name, "url": url, "old_hash": before, "new_hash": content_hash},
@@ -2236,6 +2254,9 @@ class MonitorEngine:
         emitted: list[dict[str, Any]] = []
         state = {"disk_pct": disk_pct, "mem_pct": mem_pct, "load_1m": load_1m, "issues": issues,
                  "warnings": warnings}
+        # At its limit a value goes up and down all day. It is over when it is clearly below: three points for the disk and the memory, a fifth for the load.
+        near = {"Disk": disk_pct > disk_warn - 3, "RAM": mem_pct is not None and mem_pct > mem_warn - 3, "CPU": load_1m is not None and load_1m > 0.8 * load_warn > 0}
+        state["still"] = still = sorted(one for one in {str(one).split(" ")[0] for one in before} if near.get(one) and not any(issue.startswith(one) for issue in issues))
         if issues:
             nothing_new = {one.split()[0] for one in issues} <= {str(one).split(" ")[0] for one in before}
             state["steps"] = steps = {re.sub(r"-?\d+$", "", kind): int(re.search(r"-?\d+$", kind)[0]) for kind in kinds}
@@ -2258,6 +2279,6 @@ class MonitorEngine:
                 wake_if_urgent=True,
             )
             emitted.append(sig)
-        else:
+        elif not still:
             self._is_over(being_id, f"sys_metric:{name}")
         return emitted, state

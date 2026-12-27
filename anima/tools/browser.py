@@ -34,10 +34,11 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-from .web import _LOCAL_SUFFIXES, _REBINDING_SUFFIXES, _is_public_ip, _is_public_url, proxy_handlers
+from .web import _LOCAL_SUFFIXES, _REBINDING_SUFFIXES, _is_public_ip, _is_public_url, plain_http_refusal, proxy_handlers
 
 MAX_PICTURE_HEIGHT = 4000
 _TO_PRESS = ("button", "link", "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "switch", "treeitem")
+_MADE_TO_PRESS = "a, summary, [onclick], [tabindex]"  # also without a role
 _FIELDS = "input, textarea, select, [contenteditable]"
 _NO_HEADING = ":not(:is(h1, h2, h3, h4, h5, h6), :is(h1, h2, h3, h4, h5, h6) *)"
 
@@ -445,15 +446,16 @@ class LocalPlaywrightController:
                         lambda: page.get_by_placeholder(name, exact=exact).locator("visible=true")]
 
             def shows(what: re.Pattern[str]) -> list[Callable[[], Any]]:
-                return [lambda role=role: page.get_by_role(role).filter(has_text=what) for role in _TO_PRESS]
+                return [lambda role=role: page.get_by_role(role).filter(has_text=what).locator("visible=true") for role in _TO_PRESS]  # an entry of a closed list is not seen
 
             # What can be pressed and shows these words comes before a picture that only a screen reader calls so, and both before the label of a field or
             # a heading above them.
-            marked = re.compile(rf"^\s*{words}\s*(?:[*:]|\([^()]*\)|\s)*$", re.IGNORECASE)  # `City *`, `Phone (optional):`
+            marked = re.compile(rf"^[\s*]*{words}\s*(?:[*:]|\([^()]*\)|\s)*$", re.IGNORECASE)  # `City *`, `* City`, `Phone (optional):`
             # The list names a field without a label by its title or its name.
             by_name = [lambda: page.get_by_title(raw, exact=True).and_(page.locator(_FIELDS)).locator("visible=true"),
                        lambda: page.locator(f"[name={json.dumps(raw)}]").and_(page.locator(_FIELDS)).locator("visible=true")]
-            ways = [*([*named(raw, True), *named(marked, False), *by_name] if typing else [*shows(said), *(lambda role=role: page.get_by_role(role, name=said) for role in ("button", "link")),
+            ways = [*([*named(raw, True), *named(marked, False), *by_name] if typing else [*shows(said), lambda: page.get_by_text(raw, exact=True).and_(page.locator(_MADE_TO_PRESS)).locator("visible=true"),
+                                                  *(lambda role=role: page.get_by_role(role, name=said) for role in ("button", "link")),
                                                   lambda: page.get_by_text(raw, exact=True).and_(page.locator(_NO_HEADING)).locator("visible=true")]),
                     lambda: page.get_by_text(raw, exact=True).locator("visible=true"), lambda: page.get_by_text(said).locator("visible=true"),
                     lambda: page.locator(raw),  # 'Details' is also the name of a tag
@@ -618,6 +620,8 @@ class RemoteBrowserClient:
     def execute(self, session_id: str, action: str, args: dict[str, Any]) -> dict[str, Any]:
         if not self.base_url:
             return {"ok": False, "error": "Remote browser bridge URL is not configured."}
+        if refusal := plain_http_refusal(self.base_url, "The token, her text and the pictures of the pages"):
+            return {"ok": False, "error": refusal}
         if not _tcp_reachable(self.base_url, timeout=1.5):
             return {
                 "ok": False,

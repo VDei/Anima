@@ -185,12 +185,18 @@ def word_stems(word: str) -> frozenset[str]:
 
 # A price or a telephone number stands in groups in one place and as one in the other: 15 000, 1,250, 067 123-45-67. But 2026-12-27 is a day.
 _BETWEEN = " \u00a0\u202f.,'()-"
-_GROUPS_RE = re.compile(r"(?<![\w.,:/-])(?:\d{1,3}(?:[ \u00a0\u202f.,']\d{3})+|\+?\(?\d[\d()\u00a0\u202f .-]{7,18}\d)(?![\w:/-])")
+_GROUPS_RE = re.compile(r"(?<![\w.,:/-])(?:(?!(?:\d\d[ \u00a0\u202f.-])?\d{3}(?:[ \u00a0\u202f.-]\d{3})(?:[ \u00a0\u202f.-]\d\d){2}(?![.\d]))"  # not of 067 123 45 67
+                        r"\d{1,3}(?:[ \u00a0\u202f.,']\d{3})+|\+?\(?\d[\d()\u00a0\u202f .-]{7,18}\d)(?![\w:/-])")
+
+
+# 27.12.2026 18.00, 2026.12.27 and 2024 2025 2026, but not 06.12.34.56.78, which is how the French write a telephone number.
+_BEGINS_WITH_A_DAY_RE = re.compile(r"(?:0?[1-9]|[12]\d|3[01])([ .-])(?:0?[1-9]|1[0-2])\1(?:(?:19|20)\d\d(?!\d)|\d\d(?!\d|\1\d))"
+                                   r"|(?:19|20)\d\d[ .-](?:0?[1-9]|1[0-2])[ .-]\d\d?(?!\d)|(?:(?:19|20)\d\d[ .-]*)+\Z")
 
 
 def _as_one(found: re.Match[str]) -> str:
     digits = re.sub(r"\D", "", found[0])
-    if re.search(r"\b\d{1,2}\.\d{1,2}\.\d\d|(?<!\d)(?:19|20)\d\d(?!\d)", found[0]):  # days and years: 27.12.2026 18.00, 2024 2025 2026
+    if _BEGINS_WITH_A_DAY_RE.match(found[0]):
         return found[0]
     return digits if len(digits) > 8 or re.fullmatch(r"\d{1,3}(?:\D\d{3})+", found[0]) else found[0]
 
@@ -644,11 +650,14 @@ class MemoryEngine:
             text="n.title || ' ' || n.content", most=40,
         )}
         positions = self.store.query(
-            "SELECT id, topic, stance, reasoning, confidence, counterargument, updated_at FROM positions WHERE being_id = ?", (being_id,))
+            "SELECT id, topic, stance, reasoning, confidence, counterargument, updated_at, "
+            "(SELECT h.stance FROM position_history h WHERE h.position_id = positions.id AND h.stance != positions.stance ORDER BY h.id DESC LIMIT 1) AS held_before, "
+            "(SELECT h.change_reason FROM position_history h WHERE h.position_id = positions.id AND h.change_reason != '' ORDER BY h.id DESC LIMIT 1) AS changed_by "
+            "FROM positions WHERE being_id = ?", (being_id,))
         models = self.store.query(
             "SELECT id, subject, summary, caveat, confidence, evidence_count, updated_at FROM mental_models WHERE being_id = ?", (being_id,))
         for row in positions:
-            question.count(f"{row['topic']} {row['stance']} {row['reasoning']} {row['counterargument']}")
+            question.count(f"{row['topic']} {row['stance']} {row['reasoning']} {row['counterargument']} {row['held_before'] or ''} {row['changed_by'] or ''}")
         for row in models:
             question.count(f"{row['subject']} {row['summary']} {row['caveat']}")
         # Nothing can be weighed before it is known everywhere how rare each word is.
@@ -809,6 +818,10 @@ class MemoryEngine:
             body = f"{prow['stance']} — {prow['reasoning']}"
             if prow["counterargument"]:
                 body += f" | Strongest counterargument: {prow['counterargument']}"
+            if prow["held_before"]:
+                body += f" | Before that I held: {prow['held_before']}"
+            if prow["changed_by"]:
+                body += f" | What has changed it: {prow['changed_by']}"
             sim = _cosine(q_vec, _tokenize_hybrid(f"{prow['topic']} {body}"))
             pscore = max(sim * 0.9, self._by_words(question, prow["topic"], body)[0])
             if pscore > 0.07:

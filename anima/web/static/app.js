@@ -204,7 +204,7 @@
       tg_chat: "Telegram Chat ID",
       tg_first: "Whoever writes to the bot first is taken for you and gets the letters that wait. So write to it right after the setup, or enter your chat ID.",
       tg_refused: "⚠ Telegram hands out no messages to this bot. If it says 401 or 404, the token is wrong",
-      tg_stranger: "⚠ Somebody has written to the bot from chat {id}, which is not the one above. If that was you, enter {id} here.",
+      tg_stranger: "⚠ The bot gets messages from another chat than the one above: {id}. If you see your name there, enter the number before it here.",
       save: "Save Changes",
       status_sleeping: "sleeping",
       status_awake: "awake",
@@ -341,6 +341,8 @@
       habit_preferences: "Preferences",
       habit_hypotheses: "Guesses",
       counterargument: "Counterargument",
+      held_before: "Before that",
+      changed_by: "Reason for the change",
       open_check: "Open check",
       superseded: "superseded",
       animal_mood: "Mood",
@@ -571,7 +573,7 @@
       tg_chat: "ID чату в Telegram",
       tg_first: "Хто напише ботові першим, той вважатиметься тобою й отримає листи, що чекають. Тож напиши йому одразу після налаштування або введи ID свого чату.",
       tg_refused: "⚠ Telegram не віддає повідомлень цьому ботові. Якщо тут 401 або 404, токен неправильний",
-      tg_stranger: "⚠ Хтось написав ботові з чату {id}, а він не збігається з указаним вище. Якщо це ти, введи тут {id}.",
+      tg_stranger: "⚠ Ботові пишуть з іншого чату, ніж указано вище: {id}. Якщо бачиш там своє ім'я, введи сюди номер перед ним.",
       save: "Зберегти зміни",
       status_sleeping: "спить",
       status_awake: "не спить",
@@ -708,6 +710,8 @@
       habit_preferences: "Уподобання",
       habit_hypotheses: "Здогади",
       counterargument: "Контраргумент",
+      held_before: "Раніше",
+      changed_by: "Причина зміни",
       open_check: "Ще перевірити",
       superseded: "замінено",
       animal_mood: "Настрій",
@@ -767,12 +771,19 @@
   function keepNames(id, images) {
     try { sessionStorage.setItem(`anima_draft_pictures_${id}`, images.map((img) => img.name).join(", ")); } catch (_) {}
   }
+  // Behind which letter he has pressed "Send", as long as the home has not answered.
+  function keepSending(id, after) {
+    try { after === null ? sessionStorage.removeItem(`anima_draft_sent_${id}`) : sessionStorage.setItem(`anima_draft_sent_${id}`, after); } catch (_) {}
+  }
   // Or nothing if she has it already: the page was thrown away after "Send", before the home could answer.
   function unsentDraft(id, letters) {
     const names = sessionStorage.getItem(`anima_draft_pictures_${id}`);
-    const sent = (keptDraft(id).trim() || (names ? "[Image attached]" : "")) === letters?.filter((m) => m.sender_type === "creator").at(-1)?.content;
+    const after = sessionStorage.getItem(`anima_draft_sent_${id}`);
+    const last = letters?.filter((m) => m.sender_type === "creator").at(-1);
+    const sent = after !== null && last?.id > Number(after) && (keptDraft(id).trim() || "[Image attached]") === last.content;
     const lost = !sent && names;
     keepNames(id, []);
+    keepSending(id, null);
     if (sent) keepDraft(id, "");
     if (lost) showToast(`${t("pictures_lost")} ${lost}`);
     return keptDraft(id);
@@ -848,12 +859,14 @@
     node.textContent = String(msg || "");
     node.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { node.hidden = true; }, 3600);
+    toastTimer = setTimeout(() => { node.hidden = true; }, Math.max(3600, 70 * node.textContent.length));  // as long as it takes to read it
   }
 
+  let silence = new AbortController();  // ends what waits for a home that is silent, see connectEvents()
   async function api(path, opts = {}) {
     const res = await fetch(path, {
       headers: { "Content-Type": "application/json" },
+      signal: silence.signal,
       ...opts,
     }).catch(() => { throw new Error(t("no_connection")); });
     const data = await res.json().catch(() => { throw new Error(`${t("no_connection")} (HTTP ${res.status})`); });  // a proxy answers with a page of its own
@@ -924,7 +937,8 @@
   function renderMarkdown(rawText) {
     const root = el("div", { class: "md-body" });
     const src = String(rawText || "");
-    const fenceRe = /(?:^[ \t]*```([^\n`]*)|```([\w-]*))\n([\s\S]*?)```/gm;  // a title only where the fence begins its line
+    // A title only where the fence begins its line. A block with code in it has a longer fence than that code.
+    const fenceRe = /(?:^[ \t]*(?=`{3,}[^\n`]*\n)|(?=`{3,}[\w-]*\n))(`{3,})([^\n`]*)\n([\s\S]*?)\1/gm;
     const segments = [];
     let pos = 0;
     let fm;
@@ -934,7 +948,7 @@
       const code = fm[3].replace(/\n[ \t]*$/, "").split("\n");
       let indent = src.slice(src.lastIndexOf("\n", fm.index - 1) + 1, fm.index + fm[0].indexOf("`")).replace(/\S/g, " ");
       while (code.some((ln) => ln.trim() && !ln.startsWith(indent))) indent = indent.slice(0, -1);
-      segments.push({ type: "code", lang: (fm[1] ?? fm[2]).trim().split(/\s/)[0] || "text", content: code.map((ln) => ln.slice(indent.length)).join("\n") });
+      segments.push({ type: "code", lang: fm[2].trim().split(/\s/)[0] || "text", content: code.map((ln) => ln.slice(indent.length)).join("\n") });
       pos = fm.index + fm[0].length;
     }
     if (pos < src.length) segments.push({ type: "text", content: src.slice(pos) });
@@ -1233,6 +1247,7 @@
               if (slipped || sending.has(activeBeingId)) return;
               pendingImages.splice(idx, 1);
               keepNames(activeBeingId, pendingImages);
+              keepSending(activeBeingId, null);
               renderAttachPreview();
               updateResidentControls();
             },
@@ -1602,7 +1617,8 @@
     } else {
       for (const p of pos) {
         const pct = Math.round((p.confidence || 0) * 100);
-        const body = `${p.stance}\n\n${p.reasoning}${p.counterargument ? `\n\n${t("counterargument")}: ${p.counterargument}` : ""}`;
+        const body = [`${p.stance}\n\n${p.reasoning}`, ...[["counterargument", p.counterargument], ["held_before", p.held_before], ["changed_by", p.changed_by]]
+          .filter(([, said]) => said).map(([name, said]) => `${t(name)}: ${said}`)].join("\n\n");
         panel.appendChild(
           el("div", { class: "card", "data-key": `position${p.id}` }, el("h3", { text: `${p.topic} (${pct}%)` }), el("p", { class: "card-text", text: body })),
         );
@@ -2884,6 +2900,7 @@
   /* ---- SSE Live Event Bus (Debounced) ---- */
   function connectEvents() {
     let es = null;
+    let heard = 0;
     let refreshTimer = null;
     let refreshInFlight = false;
     let refreshPending = false;
@@ -2913,7 +2930,10 @@
     };
     const listen = () => {
       es = new EventSource("/api/events");
+      heard = Date.now();
+      es.addEventListener("ping", () => { heard = Date.now(); });
       es.addEventListener("open", () => {
+        heard = Date.now();
         showLive("connected", "");
         scheduleRefresh();
       });
@@ -2925,6 +2945,7 @@
         "life_signal", "approval_requested", "approval_sending", "approval_decided", "subagent_updated", "peer_message_received",
       ].forEach((evt) => {
         es.addEventListener(evt, (e) => {
+          heard = Date.now();
           try {
             const payload = JSON.parse(e.data);
             if (evt === "episode_started") showLive("waking_now", "");
@@ -2954,6 +2975,13 @@
     });
     // A sender may exit after claiming the letter with no further DB write.
     setInterval(() => {
+      // If the computer of the home goes to sleep, nobody closes the connection. The home says something every five seconds.
+      if (!document.hidden && es?.readyState === EventSource.OPEN && Date.now() - heard > 20000) {
+        es.close();
+        showLive("no_connection", "");
+        silence.abort();
+        silence = new AbortController();
+      }
       follow();
       if (!document.hidden && (!homeState || es.readyState !== EventSource.OPEN ||
           activityData?.recent_deliveries?.some((item) => item.status === "sending"))) scheduleRefresh();
@@ -3039,6 +3067,7 @@
       reader.readAsDataURL(file);
     }
     keepNames(activeBeingId, images);
+    keepSending(activeBeingId, null);  // it is another letter now
     renderAttachPreview();
     updateResidentControls();
   });
@@ -3088,6 +3117,7 @@
     const id = unanswered.get(recipient)?.letter === letter ? unanswered.get(recipient).id : `${Date.now()}-${Math.random()}`;
     unanswered.set(recipient, { letter, id });
     sending.add(recipient);
+    keepSending(recipient, after);
     updateResidentControls();
     try {
       const res = await api("/api/message", {
@@ -3097,6 +3127,7 @@
       unanswered.delete(recipient);
       keepDraft(recipient, "");
       keepNames(recipient, []);
+      keepSending(recipient, null);  // after an error the home may have the letter all the same
       if (recipient === activeBeingId) {
         input.value = "";
         autoSizeTextarea(input);

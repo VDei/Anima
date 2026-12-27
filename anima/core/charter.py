@@ -452,15 +452,17 @@ def nearly(state: dict[str, Any]) -> timedelta:
     return min(timedelta(minutes=10), whole / 10)
 
 
-def alarm_holds(state: dict[str, Any], decision: dict[str, Any], hour: str, since: str = "", known: frozenset[str] = frozenset()) -> str:
+def alarm_holds(
+    state: dict[str, Any], decision: dict[str, Any], hour: str, since: str = "", known: frozenset[str] = frozenset(), times: tuple[str, ...] = (),
+) -> str:
     """The hour that she has chosen before, if it counts beside the `hour` that she has named now. A nap before it takes back nothing that she has
     promised for it, nor does a longer sleep if it has come during this waking. Many models say their plan and its hours again each time, and with each
     letter `three hours` end some minutes later. Only with a time on the clock they mean it for that time. `known` are the words for these hours, which
-    can stand in it."""
+    can stand in it, and `times` the hours themselves, see says_again()."""
     if not (alarm := "" if decision.get("done") else alarm_ahead(state, since)):
         return ""
     plan, said = (str(one.get("intention") or "") for one in (state, decision))
-    keeps_plan = bool(plan) and (not said or not decision.get("wake_at") and says_again(plan, said, known)) and (
+    keeps_plan = bool(plan) and (not said or not decision.get("wake_at") and says_again(plan, said, known, times)) and (
         datetime.fromisoformat(hour) - datetime.fromisoformat(alarm) < nearly(state) or alarm <= datetime.now(timezone.utc).isoformat(timespec="seconds"))
     return alarm if not decision.get("chosen") or keeps_plan else ""
 

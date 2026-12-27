@@ -46,7 +46,7 @@ LONG_LETTER = (f"Good evening! {QUIET * 5}The key of the summer house is under t
 
 
 def tools_of(home, being_id="primary"):  # noqa: F811
-    context = ToolContext(home.store, home.memory, being_id, None, home.config.rooms_dir, home.config, animals=home.animals, monitors=home.monitors)
+    context = ToolContext(home.store, home.memory, being_id, None, home.config.rooms_dir, home.config, animals=home.animals, monitors=home.monitors, approvals=home.approvals)
     return lambda name, /, **args: execute_tool(context, name, args)
 
 
@@ -89,6 +89,16 @@ def test_of_a_diary_she_sees_three_places_and_hears_of_the_others(home):  # noqa
     assert days[3] in remembered["text"] and days[2] not in remembered["text"]
 
 
+@pytest.mark.parametrize("asked, written, found", [
+    ("06.12.34.56.78", "Le plombier: 0612345678", True), ("06.12.34.56.78", "Le plombier: +33 6 12 34 56 78", True), ("0612345678", "06.12.34.56.78", True), ("(212) 555-1987", "Call him: 2125551987", True),
+    ("030 2012 3456", "Zahnarzt 03020123456", True), ("4149 2012 1234 5678", "card 4149201212345678", True), ("27.12.2026 18.00", "Termin am 27.12.2026 um 18:00", True), ("27-12-26 18-00", "Termin 27-12-26, 18-00", True),
+    ("2023 2024 2025", "2023, 2024 and 2025", True), ("067 123 45 67", "0671234567", True), ("38 067 123 45 67", "0671234567", True), ("067 123 45 67", "067 123 45 68", False), ("06.12.34.56.78", "06.12.34.56.79", False),
+])
+def test_a_telephone_number_is_no_day(asked, written, found):
+    """`Whose number is 06.12.34.56.78?` Its beginning was taken for a day in December, and she had never heard of the plumber."""
+    assert (Question(asked).answer(written)[0] > 0.99) == found
+
+
 NUMBERS = ["Заплатив майстру 15 000 грн за ремонт балкона", "Сантехнік Петро: 067 123-45-67", "The new rent is 1,250 euros", "Заплатив 27000 грн за ноутбук", "Номер Олени 0509876543", "Перші 000 рядків порожні",
            "Номер замовлення 4500123", "His passport number is FA 123456", "Квартира за 15 000 000 грн", "We met on 2026-12-27 at 18:30", "From 15 to 20 December 2026 (15.12 to 20.12) he is away"]
 
@@ -96,6 +106,7 @@ NUMBERS = ["Заплатив майстру 15 000 грн за ремонт ба
 @pytest.mark.parametrize("asked, number", [
     ("15000", 0), ("15 000 грн", 0), ("15000 грн", 0), ("0671234567", 1), ("+380671234567", 1), ("067-123-45-67", 1), ("1250", 2), ("1 250", 2), ("27 000", 3), ("27 000 грн", 3), ("27.000", 3),
     ("050 987 65 43", 4), ("+38 (050) 987-65-43", 4), ("4500123", 6), ("2026-12-27", 9), ("15.12.2026 - 20.12.2026", 10),
+    ("067 123 45 67", 1), ("38 067 123 45 67", 1), ("067.123.45.67", 1), ("15 000 12 грн", 0),
 ])
 def test_a_number_is_found_in_whatever_groups_it_stands(home, asked, number):  # noqa: F811
     """`Whose number is this, +380671234567?` In his letter it was 067 123-45-67, and she had never heard of it."""
@@ -1057,15 +1068,14 @@ def test_what_is_new_finds_room_in_a_full_profile(home, behind):  # noqa: F811
     knew = ["Short letters", "No jokes about money", "Ukrainian on weekdays", "Metric units", "Links and not whole articles", "A summary on Fridays"]
     tracker = HabitTracker(home.store, home.config)
     tracker.update_dialectical_profile("primary", {"preferences": knew})
-    held = knew
-    for new in ("Nothing before ten in the morning", "Tea and no coffee"):
+    held, said = knew, ["Nothing before ten in the morning", "Tea and no coffee", "Call him Vlad", "Walks after dinner", "Jazz on Sundays", "No calls at work"]
+    for n, new in enumerate(said):  # the oldest go, and not the one of last night
         tracker.update_dialectical_profile("primary", {"preferences": [*held, new] if behind else [new, *held]})
-        now = tracker.get_snapshot("primary")["profile"]["preferences"]
-        assert len(now) == 6 and new in now and set(now) < {new, *held}
-        held = now
-    changed = held[-1].replace("coffee", "milk") if behind else held[-1] + ", please"
+        held = tracker.get_snapshot("primary")["profile"]["preferences"]
+        assert held == [*said[n::-1], *knew][:6]
+    changed = held[-1] + ", please"
     tracker.update_dialectical_profile("primary", {"preferences": [*held[:-1], changed, "A joke now and then"]})
-    assert {changed, "A joke now and then"} <= set(tracker.get_snapshot("primary")["profile"]["preferences"])  # nor is it the one of tonight that goes
+    assert tracker.get_snapshot("primary")["profile"]["preferences"][:2] == ["A joke now and then", changed]
 
 
 def test_a_night_that_names_no_confidence_leaves_it_as_it_was(home):  # noqa: F811
@@ -1097,6 +1107,15 @@ def test_the_words_of_the_form_are_nothing_that_a_night_has_learned(home):  # no
     shown = str(home.router.complete_with_failover.call_args.kwargs)
     assert "He sings on Mondays." in shown and "He sings in a choir." in shown and "optional " not in shown
     assert not home.store.query("SELECT 1 FROM memories WHERE content LIKE '%insights or lessons%'") and [m["subject"] for m in home.store.query("SELECT subject FROM mental_models ORDER BY id")] == ["Anna", "Choir"]
+
+
+def test_the_words_of_an_earlier_form_leave_the_profile(home):  # noqa: F811
+    """A small model had put them down as his habits with an earlier build. The night writes all of it that still holds, and so they stood in each of her prompts for good."""
+    home.config.life_partner_mode = True
+    wakings(home)
+    dream(home, json.dumps({"insights": [], "creator_profile": {"routines": ["optional observed daily/weekly habits", "He swims on Saturdays."], "preferences": ["optional communication or life preferences"]}}))
+    profile = HabitTracker(home.store, home.config).get_snapshot("primary")["profile"]
+    assert profile["routines"] == ["He swims on Saturdays."] and not profile.get("preferences")
 
 
 def test_a_night_that_gives_back_the_empty_form_uses_up_no_waking(home):  # noqa: F811
@@ -1412,7 +1431,29 @@ def test_a_list_in_place_of_a_text_reaches_nobody_as_code(home):  # noqa: F811
     assert home.store.query_one("SELECT content FROM messages WHERE sender_id='primary' AND recipient_type='being'")["content"] == "Привіт, Норо!\nБорщ готовий."
     assert said == ["Привіт!\nТаблиця готова."] and dict(held) == {"stance": "Green tea is better.", "reasoning": "It is calmer.\nHe sleeps better.", "counterargument": "Coffee is quicker."}
     assert home.get_being()["identity"]["narrative"] == "I am Mica.\nI like tea." and "['" not in use("skill", action="read", slug="borscht")
-    assert registry.sleep_decision({"intention": ["Remind him of the bank.", "And of the cake."]}, 4)["intention"] == "Remind him of the bank. And of the cake."
+    said = registry.sleep_decision({"intention": ["Remind him of the bank.", "And of the cake."], "summary": ["Talked with Nora.", "Fed the cat."], "mood": ["calm"], "wake_at": ["18:00"]}, 4)
+    assert (said["intention"], said["summary"], said["mood"], said["wake_at"]) == ("Remind him of the bank. And of the cake.", "Talked with Nora. Fed the cat.", "calm", "18:00")
+
+
+def test_no_tool_takes_a_list_for_a_text(home, monkeypatch):  # noqa: F811
+    """`['Dear Mr Bondar,', 'the heating is cold.']` stood in the mail that he had approved, and `['Welcome home!']` in the first prompt of a newcomer."""
+    use = tools_of(home)
+    use("request_approval", action_type="send_email", summary=["The heating", "is cold"], payload={"to": "bondar@example.org", "subject": ["Heating"], "body": ["Dear Mr Bondar,", "the heating is cold."]})
+    letter, = home.approvals.list()
+    assert letter["summary"] == "The heating is cold" and (letter["payload"]["subject"], letter["payload"]["body"]) == ("Heating", "Dear Mr Bondar,\nthe heating is cold.")
+    use("create_being", proposed_name=["Nora"], kind="partner", wish=["Welcome home!", "Let us read poems."])
+    nora = home.get_being("Nora")
+    assert "Welcome home!\nLet us read poems." in json.dumps(nora["identity"], ensure_ascii=False).replace("\\n", "\n") and "['" not in json.dumps(nora["identity"])
+    asked = []
+    monkeypatch.setattr(registry, "run_shell_command", lambda command, **how: asked.append(command) or {"ok": True, "returncode": 0, "stdout": "", "stderr": "", "cwd": ""})
+    home.config.server_mode = True
+    use("run_shell", command=["echo", "a b", "c"])
+    assert asked == ["echo 'a b' c"]
+    use("write_note", title="diary", content=["Monday: rain.", {"text": "Tuesday: sun."}])
+    use("room_file", action="write", path="list.md", content=["- milk", "- tea"])
+    use("room_file", action="write", path="list.json", content=["milk", "tea"])
+    assert "Monday: rain.\nTuesday: sun." in use("read_note", title="diary") and "- milk\n- tea" in use("room_file", action="read", path="list.md")
+    assert json.loads(use("room_file", action="read", path="list.json")) == ["milk", "tea"]
 
 
 def test_what_she_does_not_name_in_a_belief_stays(home):  # noqa: F811
@@ -1423,6 +1464,42 @@ def test_what_she_does_not_name_in_a_belief_stays(home):  # noqa: F811
     assert held() == {"stance": "Green tea is much better.", "confidence": 0.95, "counterargument": "Coffee keeps him awake."}
     use("record_position", topic="Tea", stance="Both are fine.", reasoning="He says so.", confidence=40, counterargument="")
     assert held() == {"stance": "Both are fine.", "confidence": 0.4, "counterargument": ""}
+
+
+def test_what_she_held_before_and_why_she_has_changed_her_mind_can_be_read(home):  # noqa: F811
+    """`What has changed your mind?` She had written it down, and nothing in the home could read it. And the best reason against her old view stood against the new one."""
+    use = tools_of(home)
+    use("record_position", topic="Moving to Kraków", stance="We should stay in Lviv.", reasoning="His friends are here.", confidence=0.8, counterargument="The salary there is double.")
+    assert "Before that" not in use("recall", query="Kraków")
+    use("record_position", topic="Moving to Kraków", stance="He should go.", reasoning="It is a good offer.", change_reason="Olena will move in with his mother.")
+    for asked in ("Kraków", "Olena", "stay in Lviv"):
+        said = use("recall", query=asked)
+        assert "He should go." in said and "Before that I held: We should stay in Lviv." in said and "Olena will move in with his mother." in said and "double" not in said
+    shown, = home.being_overview("primary")["positions"]
+    assert (shown["held_before"], shown["changed_by"], shown["confidence"]) == ("We should stay in Lviv.", "Olena will move in with his mother.", 0.65)
+
+
+@pytest.mark.parametrize("taken, free", [("Nora", "Nora Lys"), ("nora", "Lesia"), (" NORA ", "Mica the second")])
+def test_nobody_takes_the_name_of_somebody_else(home, taken, free):  # noqa: F811
+    """`From Being (Nora)`, she read twice, and answered the wrong one. For him `@Nora` stopped working for both."""
+    use = tools_of(home)
+    create_being_record(home.store, name="Nora", kind="partner", parent_id="primary", model="openai:main")
+    assert "is called" in use("update_self", section="name", value=taken) and home.get_being()["name"] == "Mica"
+    use("update_self", section="name", value="MICA")
+    assert home.get_being()["name"] == "MICA"  # her own in other letters
+    use("update_self", section="name", value=free)
+    assert home.get_being()["name"] == free
+    for name in ("Mur", "Bilka"):
+        use("pet", action="adopt", species="cat", name=name)
+    use("pet", action="adopt", species="rabbit", name="Puh")
+    assert "lives here already" in use("pet", action="rename", animal="Bilka", name="mur") and "Renamed" in use("pet", action="rename", animal="Bilka", name="Puh")
+
+
+@pytest.mark.parametrize("model", ["auto", "default", "same", "none", "Auto"])
+def test_a_word_in_place_of_a_model_means_her_own(home, model):  # noqa: F811
+    """`auto` stood for Unsloth Studio. In a home without it the newcomer never woke, and nobody was told."""
+    assert "Created new being" in tools_of(home)("create_being", proposed_name="Nora", kind="companion", model=model)
+    assert home.get_being("Nora")["model"] == home.get_being()["model"]
 
 
 def test_a_note_about_a_man_is_not_replaced_by_one_about_a_novel(home):  # noqa: F811

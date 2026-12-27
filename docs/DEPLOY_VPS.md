@@ -78,7 +78,7 @@ Install the one matching your host:
 - **Speaking rate & voice commands:** use `/voice rate <0.25..2.0>` (or Web UI **Settings → Speaking Rate**) and `/voice <VoiceName>` (e.g. `Leda`, `Aoede`, `Kore`). Installing `ffmpeg` also enables seamless single-file remuxing for extra-long `OGG_OPUS` voice notes (otherwise Anima delivers every part sequentially without truncation).
 
 ### Optional Browser for Pages with JavaScript
-`pip install playwright && playwright install chromium` (on a server `playwright install --with-deps chromium`, which asks for `sudo`). Install it in the `.venv` of the home and start the home again. Then she has the tool `browser`. If the browser is to run on another computer, install it there instead, start `anima browser-bridge` there, and enter its address and token as in section 3.
+`pip install playwright && playwright install chromium`, in the `.venv` of the home and as the user of the home. On a server Chromium also needs some packages of the system. Install them from your own account with `sudo /home/anima/Anima/.venv/bin/playwright install-deps chromium`. Then start the home again, and she has the tool `browser`. If the browser is to run on another computer, install it there instead and start `anima browser-bridge` there. It listens only on that computer itself, so open it inside your tailnet with `tailscale serve --bg --tcp 8426 tcp://127.0.0.1:8426`, and enter `http://<TAILSCALE_IP>:8426` and its token as in section 3.
 
 ### Optional Dev / PDF / Self-Test / LoRA / GUI Dependencies
 - **`pypdf`** (recommended for full PDF text extraction, filled-in forms, remarks, the addresses of links and visual page detection alongside `poppler-utils`; `pip install "pypdf[crypto]"` also reads encrypted PDFs that open without a password):
@@ -93,7 +93,7 @@ Install the one matching your host:
   ```bash
   pip install mlx-lm
   ```
-- **Computer Use (GUI screen & input control + DeskDive MCP + Remote Mac Bridge):**
+- **Computer Use (GUI screen & input control + DeskDive MCP + Remote Mac Bridge):** What she types on a Mac goes through its clipboard. Text that you have copied is there again afterwards, but a picture, a file or the format of a text is not.
   - **macOS (local or Remote Mac Bridge):** works with zero third-party packages out of the box (native `screencapture`, `sips`, CoreGraphics, AppleScript), **or automatically upgrades to [DeskDive](https://github.com/lymvista/DeskDive)** (`<6 ms` `ScreenCaptureKit` capture, click-through HUD, instant mouse-move pause, and destructive-click confirmation) if the `deskdive` binary is installed (`backend = auto`). Grant your Terminal / `deskdive` binary **Screen Recording** and **Accessibility** permissions once in *System Settings → Privacy & Security*.
   - **Remote Mac Control from a headless VPS / Android phone:** run `anima computer-bridge` on your Mac (`127.0.0.1:8425`), expose it strictly inside Tailscale (`tailscale serve --bg --tcp 8425 tcp://127.0.0.1:8425`), and set `COMPUTER_USE_TOKEN` + `anima computer remote http://<MAC_TAILSCALE_IP>:8425` + `anima computer mode ask` on the VPS/phone.
   - **Linux Desktop / X11 VM:** install `scrot` and `xdotool`:
@@ -117,7 +117,7 @@ anima service install --mode ui
 
 On a Mac this is a LaunchAgent, on Linux a systemd service of your user. It runs the page, Telegram and the background pulse. `--mode run` leaves out the page. Add `--dry-run` to see the generated file first. `anima service status` says whether the service runs, and `anima service uninstall` removes it. If you type the command once more, it writes the file anew. It keeps the variables that you have added to the environment there (`Environment=` and `EnvironmentFile=`, on a Mac `EnvironmentVariables`), and names them.
 
-The service does not see the variables of your shell. A key that you have only exported there belongs into `.env` (see section 3) or into the settings of the page. The command names such keys, except those that only an MCP server gets.
+The service does not see the variables of your shell. A key that you have only exported there belongs into `.env` (see section 3) or into the settings of the page. The command names such keys, except those that only an MCP server or a single peer gets.
 
 The service is for the home of the shell that installs it, see `ANIMA_HOME` in section 2. Each user can have one such service. If it runs another home already, the command says so and changes nothing. If another user of this computer has such a service, too, the page of your home needs a port of its own: before you install the service, set `ui_port` in the `config.json` of your home (`anima init` makes it) to another number, for example 8421.
 
@@ -137,49 +137,49 @@ Most servers run in UTC. The daily briefing, the quiet hours and the times that 
 
 ## 3. Environment Variables (`.env`)
 
-Create `/path/to/Anima/.env` (`chmod 600 .env`; ignored by git). What stands in the settings counts before `.env`. So enter a renewed key or token where the old one stands, or remove the old one from the `config.json` of the home and restart it. An example:
+Create `/path/to/Anima/.env` (`chmod 600 .env`; ignored by git). What stands in the settings counts before `.env`. So enter a renewed key or token where the old one stands, or remove the old one from the `config.json` of the home and restart it. An example, in which you take away the `#` in front of each line that you fill in:
 
 ```bash
 # --- Telegram Bot (from @BotFather) ---
-TELEGRAM_BOT_TOKEN=123456789:AAH...
+#TELEGRAM_BOT_TOKEN=123456789:AAH...
 
 # --- Google Cloud TTS (Chirp 3 HD, 1M free chars/mo per account) ---
 # Anima enforces a 900,000 chars/month cap per key and rotates automatically ($0/mo). Each home counts for itself, so two homes need two keys.
-GOOGLE_TTS_API_KEY=AIza...
-GOOGLE_TTS_API_KEY_2=AIza...
+#GOOGLE_TTS_API_KEY=AIza...
+#GOOGLE_TTS_API_KEY_2=AIza...
 
 # --- TypeSafe Jev API (Small home animals) ---
-TYPESAFE_API_KEY=ts_...
+#TYPESAFE_API_KEY=ts_...
 
 # --- Local Unsloth Studio (Mac / Tailscale) ---
 # Local Splash (optional; only if --api-key is enabled)
-SPLASH_API_KEY=...
-UNSLOTH_API_KEY=sk-unsloth-...
+#SPLASH_API_KEY=...
+#UNSLOTH_API_KEY=sk-unsloth-...
 
 # --- Optional Cloud LLM / STT Keys ---
-GROQ_API_KEY=gsk_...
-GEMINI_API_KEY=AIza...
-ANTHROPIC_API_KEY=sk-ant-...
-OPENAI_API_KEY=sk-...
-OPENROUTER_API_KEY=sk-or-...
+#GROQ_API_KEY=gsk_...
+#GEMINI_API_KEY=AIza...
+#ANTHROPIC_API_KEY=sk-ant-...
+#OPENAI_API_KEY=sk-...
+#OPENROUTER_API_KEY=sk-or-...
 
 # --- Optional: GitHub (private repositories and notifications) ---
-GITHUB_TOKEN=ghp_...
+#GITHUB_TOKEN=ghp_...
 
 # --- Optional: Password of the mailbox from Settings -> Integrations (for Gmail an app password) ---
-ANIMA_EMAIL_PASSWORD=...
+#ANIMA_EMAIL_PASSWORD=...
 
 # --- Optional: Web Search (Private SearXNG + Tavily AI Search/Extract) ---
-SEARXNG_URL=http://127.0.0.1:8880
-TAVILY_API_KEY=tvly-...
+#SEARXNG_URL=http://127.0.0.1:8880
+#TAVILY_API_KEY=tvly-...
 
 # --- Optional: Headless Playwright Browser Bridge ---
-BROWSER_BRIDGE_URL=http://127.0.0.1:8426
-BROWSER_BRIDGE_TOKEN=your-random-hex-token
+#BROWSER_BRIDGE_URL=http://127.0.0.1:8426
+#BROWSER_BRIDGE_TOKEN=your-random-hex-token
 
 # --- Optional: Remote Mac Computer Use Bridge Token ---
 # Shared Bearer token between `anima computer-bridge` (Mac) and VPS/Android Anima
-COMPUTER_USE_TOKEN=your-random-hex-token
+#COMPUTER_USE_TOKEN=your-random-hex-token
 ```
 
 **Behind a proxy:** set `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` in the environment of the process (in the service unit, see section 6, or in the file that `anima service install` has written, see section 6a). In `.env` they have no effect. Local, LAN and Tailscale addresses are always reached directly. If only the proxy can look up outside names, add `ANIMA_PROXY_DNS=1` next to them. An MCP server that the home starts gets only the variables that are named for it, so name `HTTPS_PROXY` and `NO_PROXY` there as well if it needs the proxy.

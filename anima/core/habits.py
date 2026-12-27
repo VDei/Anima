@@ -301,11 +301,9 @@ class HabitTracker:
             if cleaned and (not isinstance(raw, list) or 2 * len(missing) >= len(old) and not set(cleaned) <= set(old)):
                 cleaned += missing
             if cleaned or allow_clear and raw == []:
-                entries = list(dict.fromkeys(cleaned))
-                # What is new has room, wherever it stands. Otherwise it would be cut off again each night.
+                # The newest stand first, wherever the night has written them, so that there is always room for them and the oldest go.
                 news = lambda text: 0 if text in old else 1 if any(_alike(text, known) for known in old) else 2  # noqa: E731
-                over_cap = sorted(reversed(entries), key=news)[:max(0, len(entries) - cap)]
-                prof[key] = [text for text in entries if text not in over_cap]
+                prof[key] = sorted(dict.fromkeys(cleaned), key=news, reverse=True)[:cap]
 
         # Read and write under one lock, or the slower of two writers undoes the other.
         with self.store.tx():

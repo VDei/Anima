@@ -488,7 +488,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                                 revision = current
                                 self.wfile.write(b"event: home_status\ndata: {}\n\n")
                             else:
-                                self.wfile.write(b": ping\n\n")
+                                self.wfile.write(b"event: ping\ndata: {}\n\n")  # an event, so that the page hears it
                             self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass

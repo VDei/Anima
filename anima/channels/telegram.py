@@ -37,6 +37,7 @@ from typing import Any
 from ..config import PROVIDER_PRESETS
 from ..core.being import BeingRoom, one_apostrophe, one_key
 from ..core.charter import written_earlier
+from ..core.habits import cut_short
 from ..core.world import HOME_COMMANDS, ApprovalBusy, World, command_in, is_creator_command
 from ..tools.connectors import wrap_untrusted_external
 from ..tools.documents import (
@@ -51,6 +52,7 @@ from ..tools.documents import (
     validate_static_image_bytes,
     wrap_untrusted_document,
     same_download,
+    with_ending,
     save_download,
     inspect_download,
 )
@@ -202,7 +204,8 @@ class TelegramBridge:
         self._last_poll = "", ""  # with which token, and why Telegram has handed out no messages
         self._told_problems: set[tuple[str, str]] = set()
         self._refused_album = ""
-        self._strangers: list[str] = []
+        self._strangers: tuple[str, dict[str, str]] = "", {}  # who has written from another chat than this one
+        self._heard = ""  # the chat of the creator, once he has written from it
         self._unsaved: dict[tuple[str | None, str], Any] = {}  # what Telegram has taken, as long as the database cannot save that
         self._unsaved_context: dict[str, Any] = {}
 
@@ -218,10 +221,14 @@ class TelegramBridge:
 
     @property
     def stranger(self) -> str:
-        """The chat from which somebody has written to the bot, as long as nobody has from the one that is set. With a wrong digit there, the bot is silent to him."""
+        """The chats from which somebody has written to the bot, as long as nobody has from the one that is set. With a wrong digit there, the bot is silent
+        to him. Everybody can find a bot, so he must see which of them is his."""
         current = str(self.world.config.telegram_chat_id or "").strip()
-        others = [chat for chat in self._strangers if chat != current and not chat.startswith("-")]
-        return others[-1] if current and others and not self.world.store.query_one("SELECT 1 FROM messages WHERE sender_type = 'creator' AND channel = 'telegram' LIMIT 1") else ""
+        others = [f"{chat} ({name})" for chat, name in self._strangers[1].items() if not chat.startswith("-")]
+        if not others or current != self._strangers[0] or current == self._heard or self.world.store.query_one(
+                "SELECT 1 FROM messages WHERE sender_type = 'creator' AND channel LIKE 'telegram%' LIMIT 1"):
+            return ""
+        return ", ".join(others[-5:])
 
     def _current_token(self) -> str:
         # Recheck the pairing per request, including multipart uploads and
@@ -412,7 +419,10 @@ class TelegramBridge:
         if not isinstance(text, str) or not text.strip():
             return "(original message has no text or caption)"
         text = text.strip()
-        return json.dumps(text[:1600] + ("…" if len(text) > 1600 else ""), ensure_ascii=False)
+        text = text[:1600] + ("…" if len(text) > 1600 else "")
+        if "[Forwarded. Written by " in text[:200]:  # in quotation marks alone the words of a stranger became his own wherever his letter is cut
+            return wrap_untrusted_external("telegram:forwarded", text)
+        return json.dumps(text, ensure_ascii=False)
 
     def _reply_target(self, chat_id: str, message_id: int, *, include_creator: bool = False) -> tuple[str | None, str]:
         key = self._sent_key(chat_id, message_id)
@@ -533,7 +543,7 @@ class TelegramBridge:
         if not sender:
             return False
         his = self.world.store.telegram_letter("inbound", self._sent_key(chat_id, message_id))  # the number of Telegram would lead her to another letter
-        context = json.dumps(quoted, ensure_ascii=False) if quoted else None
+        context = self._quote(quoted) if quoted else None
         previous = self.world.store.kv_get("telegram_sent_context", {}).get(f"{chat_id}:{message_id}")
         legacy_quote = json.dumps(previous, ensure_ascii=False) if isinstance(previous, str) and previous else None
         res = self.world.handle_creator_input(
@@ -640,10 +650,10 @@ class TelegramBridge:
     @staticmethod
     def _why_unheard(exc: Exception) -> str:
         if isinstance(exc, urllib.error.HTTPError):
-            if exc.code in (400, 401, 403):  # Gemini says 400 to a wrong key, and says so in words
-                with contextlib.suppress(Exception):
-                    if exc.code != 400 or "API key" in exc.read(20_000).decode("utf-8", errors="replace"):
-                        return "key_refused"
+            with contextlib.suppress(Exception):  # Gemini says 400 to a wrong key, and says so in words. And 403 can also mean his country or his VPN
+                said = exc.read(20_000).decode("utf-8", errors="replace") if exc.code in (400, 403) else ""
+                if exc.code == 401 or exc.code == 400 and "API key" in said or exc.code == 403 and not re.search(r"country|region|territory|network", said, re.IGNORECASE):
+                    return "key_refused"
             return "redirect_blocked" if exc.code in (301, 302, 303, 307, 308) else "rate_limited" if exc.code == 429 else "http_error"
         return "network_error" if isinstance(exc, OSError) else "bad_response"
 
@@ -1515,12 +1525,18 @@ class TelegramBridge:
 
             allowed, newly_paired, chat_id = self._claim_or_check_chat(msg)
             if not allowed:
-                if chat_id and chat_id not in self._strangers and len(self._strangers) < 20:
-                    self._strangers.append(chat_id)
-                    log.warning("Somebody has written to the bot from chat %s, and it answers only to chat %s. If that was you, enter %s as your chat ID.",
-                                chat_id, self.world.config.telegram_chat_id, chat_id)
+                if chat_id:
+                    writer = msg.get("from") or {}
+                    name = cut_short(" ".join(" ".join(str(writer.get(part) or "") for part in ("first_name", "last_name")).split()), 40) or "no name"
+                    current = str(self.world.config.telegram_chat_id or "").strip()
+                    known = self._strangers[1] if self._strangers[0] == current else {}
+                    if chat_id not in known and len(known) < 20:
+                        log.warning("%r has written to the bot from chat %s, and it answers only to chat %s. If that was you, enter %s as your chat ID.", name, chat_id, current, chat_id)
+                    known = {chat: who for chat, who in known.items() if chat != chat_id}
+                    self._strangers = current, {**dict([*known.items()][-19:]), chat_id: name}  # who has written last stands last
                 self._advance_offset(uid + 1)
                 continue
+            self._heard = chat_id
             scope = self._destination.get()
             if scope is not None:
                 self._destination.set(f"{scope.partition(':')[0]}:{chat_id}")
@@ -1642,7 +1658,8 @@ class TelegramBridge:
                     text = "[Creator sent a voice message, but no speech-to-text backend (mlx_whisper / Groq / faster-whisper / Gemini / OpenAI key) is configured yet to transcribe it.]"
                 text = f"{before_voice}\n\n{text}".strip()
                 if heard and telegram_context:
-                    telegram_context = (telegram_context[0], f"{telegram_context[1]}\n\n[Voice message]: {heard}".strip())
+                    known = telegram_context[1] or f"[Forwarded. Written by {author}]" * bool(author)  # it says so also without a caption
+                    telegram_context = (telegram_context[0], f"{known}\n\n[Voice message]: {heard}".strip())
 
             if caption_command and (isinstance(replied, dict) or album):
                 # Global commands can reply to service notices. No resident
@@ -1748,6 +1765,7 @@ class TelegramBridge:
                     if self._legacy_media_replay(uid, being_id, raw_doc, caption, filename=safe_name):
                         self._advance_offset(uid + 1)
                         continue
+                    safe_name = with_ending(safe_name, mime, raw_doc)
                     media_name = storage_basename(f"{receipt}_{safe_name}")
                     retry = same_download(media_dir / media_name, raw_doc)
                     media_path = save_download(media_dir, media_name, raw_doc, pending=pending)
@@ -1774,10 +1792,11 @@ class TelegramBridge:
                     ]
                     if extracted.get("ok") and extracted_text:
                         pages_info = f", {extracted['pages']} pages" if extracted.get("pages") else ""
+                        unread = "\n\n...[truncated, the rest could not be read here]" if extracted.get("truncated") else ""
                         if len(extracted_text) <= 3200:
                             doc_lines.append(
                                 f"Extracted content ({len(extracted_text):,} chars{pages_info}):\n"
-                                f"{wrap_untrusted_document(safe_name, extracted_text)}"
+                                f"{wrap_untrusted_document(safe_name, extracted_text + unread)}"
                             )
                         else:
                             # Save full extracted UTF-8 text alongside so she can read/search the entire document
@@ -1857,6 +1876,7 @@ class TelegramBridge:
                         his = store.telegram_letter("inbound", self._sent_key(chat_id, replied.get("message_id", 0)))
                         quoted = f"[{'Your creator to ' * bool(his)}{name}]\n" + (
                             re.sub(r"^\[message #\d+\] ", "", quoted.removeprefix(f"[{name}]\n")) or "(a message without words)")  # a number that she cannot look up
+                        quoted = quoted.replace("saved in your room", f"saved in the room of {name}")
                     reply_context = self._quote(quoted) if replied.get("message_id") else legacy_quote
                     if replied.get("message_id") and not quoted and (replied.get("text") or replied.get("caption")):
                         reply_context = "(an older message, whose words are not at hand here)"

@@ -22,7 +22,7 @@ from ..store import Store, utc_now
 from ..tools.output_buffer import OutputBuffer
 from ..tools.registry import ToolContext, available_tools, execute_tool, not_done
 from .charter import _wake_time
-from .episode import _shorten, _was_cut
+from .episode import _shorten, _was_cut, _was_spoiled
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -43,7 +43,7 @@ SUBAGENT_ALLOWED_TOOLS = frozenset({
 })
 
 
-EMPTY_ANSWER = "(Subagent) Your last answer was empty. Go on, or write your complete final report now."
+EMPTY_ANSWER = "(Subagent) Your last answer was empty, or held a call that has not arrived. Go on, or write your complete final report now."
 
 
 def _found_nothing(result: str) -> bool:
@@ -492,11 +492,12 @@ class SubagentRunner:
                         })
                     continue
                 final_text = reply.text.strip()
-                if not final_text and steps < hard_limit and messages[-1].get("text") != EMPTY_ANSWER:
+                spoiled = _was_spoiled(reply)  # `Let me look at the page.`, and then a call that the server could not read
+                if (not final_text or spoiled) and steps < hard_limit and messages[-1].get("text") != EMPTY_ANSWER:
                     # Some models now and then spend everything on thinking, or spoil a call.
-                    messages += [{"role": "assistant", "text": "(empty)"}, {"role": "user", "text": EMPTY_ANSWER}]
+                    messages += [{"role": "assistant", "text": final_text or "(empty)"}, {"role": "user", "text": EMPTY_ANSWER}]
                     continue
-                if not final_text:
+                if not final_text or spoiled and len(final_text) < 450:  # a long report can speak of such a call
                     raise ValueError("No final report received from the model.")
                 if _was_cut(reply):
                     final_text += "\n\n(Home) The report breaks off here: the answer of the model had reached its greatest length."

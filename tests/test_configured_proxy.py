@@ -118,6 +118,17 @@ def test_bridges_and_the_own_search_never_send_their_token_to_the_proxy(proxy, h
     assert proxy.seen == ["http://peer.example.org/"]
 
 
+@pytest.mark.parametrize("host, refused", [("peer.example.org", True), ("93.184.216.34", True), ("home.example.org", False), ("mac.tail1.ts.net", False), ("172.20.0.5", False), ("127.0.0.1", False)])
+def test_a_bridge_gets_nothing_in_readable_text_over_the_internet(home, proxy, monkeypatch, host, refused):
+    """Its token, what she types and the pictures of the screen went out like that, where letters to another home are refused."""
+    monkeypatch.setattr("anima.tools.deskdive._tcp_reachable", lambda *a, **k: False)
+    monkeypatch.setattr("anima.tools.browser._tcp_reachable", lambda *a, **k: False)
+    for said in (RemoteComputerClient(f"http://{host}:8425", "secret").execute_action("type_text", {"text": "4711"}), RemoteBrowserClient(f"{host}:8426", "secret").execute("s", "open", {})):
+        assert not said["ok"] and ("Plain http would show" in said["error"]) == refused
+    if refused:
+        assert RemoteComputerClient(f"http://{host}:8425", "secret").health() == {} and not proxy.seen
+
+
 def test_a_model_on_a_computer_in_the_house_is_asked_directly(proxy):
     from anima.providers.base import ProviderError
     from anima.providers.openai_compat import complete_openai_compat

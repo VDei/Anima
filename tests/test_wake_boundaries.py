@@ -7169,7 +7169,7 @@ def test_event_stream_refreshes_after_a_change_of_another_process(home, change):
             request.do_GET()
     writes = [call.args[0] for call in request.wfile.write.call_args_list]
     assert len(writes) == 4
-    assert writes[1] == writes[3] == b": ping\n\n"
+    assert writes[1] == writes[3] == b"event: ping\ndata: {}\n\n"
     assert b"event: home_status\n" in writes[2]
     assert bool(home.activity_snapshot()["pending_approvals"]) == (change == "settings")
     assert (home.config.computer_use_mode == "off") == (change == "settings")

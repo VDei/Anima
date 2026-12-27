@@ -1254,7 +1254,7 @@ def run_episode(
         alarm, hour, said = alarm_ahead(state, since=began), hour_of(decision), decision.get("intention") or ""
         at, named = (_wake_time(one, config.get_timezone()) for one in (alarm, hour))
         its = time_words(at, day=bool(alarm) and (not decision.get("chosen") or _apart(alarm, hour) < 10))
-        return at, named, its, bool(said) and says_again(state.get("intention", ""), said, its | time_words(named))
+        return at, named, its, bool(said) and says_again(state.get("intention", ""), said, its | time_words(named), (at, named, _wake_time(utc_now(), config.get_timezone())))
 
     def drops_plan(decision: dict[str, Any]) -> str:
         """What she is told before this decision drops or moves a plan whose hour lies ahead. Many models name some hours and some intention each time."""
@@ -1339,8 +1339,8 @@ def run_episode(
         a promise without a word."""
         if drops_plan(decision):  # she was asked about something else
             decision = keep_both(decision)
-        hour, (_, named, its, _) = hour_of(decision), beside_plan(decision)
-        alarm = alarm_holds(state, decision, hour, since=began, known=its | time_words(named))
+        hour, (at, named, its, _) = hour_of(decision), beside_plan(decision)
+        alarm = alarm_holds(state, decision, hour, since=began, known=its | time_words(named), times=(at, named, _wake_time(utc_now(), config.get_timezone())))
         plan = decision.get("intention") or (state.get("intention", "") if alarm else "")
         if not alarm and decision.get("chosen"):
             alarm = hour
@@ -1874,8 +1874,8 @@ def run_episode(
         latest_state = json.loads(latest["state"]) if latest else state
         # The hour that she has chosen herself holds if another waking came before it, for example a letter. If it has come during this one, she
         # is woken at once.
-        known = time_words(*(_wake_time(one, config.get_timezone()) for one in (latest_state.get("alarm") or "", hour)))
-        alarm = alarm_holds(latest_state, sleep_info, hour, since=min(began, ended), known=known)  # the clock can have been set right meanwhile
+        times = tuple(_wake_time(one, config.get_timezone()) for one in (latest_state.get("alarm") or "", hour, utc_now()))
+        alarm = alarm_holds(latest_state, sleep_info, hour, since=min(began, ended), known=time_words(*times[:2]), times=times)  # the clock can have been set right meanwhile
         # Her plan holds until its hour, and then ends with the first waking in which she has done anything, whatever has woken her: a model can
         # return nothing or only words. It also ends whenever she goes to sleep without a new one, unless she could not see it.
         # If no model has a word for it, she tries again for half a day.

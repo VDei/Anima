@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from .web import proxy_handlers
+from .web import plain_http_refusal, proxy_handlers
 
 log = logging.getLogger("anima.deskdive")
 
@@ -302,10 +302,15 @@ class RemoteComputerClient:
             handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
         return urllib.request.build_opener(*handlers)
 
+    def _refusal(self) -> str:
+        return plain_http_refusal(self.base_url, "The token, her text and the pictures of the screen")
+
     def health(self) -> dict[str, Any]:
         """What the other computer is. Empty if it does not say so at once."""
         url = f"{self.base_url}/health"
         try:
+            if self._refusal():
+                return {}
             with self._opener(url).open(urllib.request.Request(url, headers={"Authorization": f"Bearer {self.token}"}), timeout=3.0) as resp:
                 said = json.loads(resp.read(10_000))
             return {key: said[key] for key in ("platform", "deskdive_installed")}
@@ -315,6 +320,8 @@ class RemoteComputerClient:
     def execute_action(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
         if not self.token:
             return {"ok": False, "error": "Remote Computer Use bridge requires COMPUTER_USE_TOKEN."}
+        if refusal := self._refusal():
+            return {"ok": False, "error": refusal}
         if not _tcp_reachable(self.base_url, timeout=1.5):
             return {
                 "ok": False,

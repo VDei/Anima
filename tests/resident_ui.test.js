@@ -1028,10 +1028,13 @@ async function checkLivePage(page, base) {
   }) === "Nora: Please call me today", "a letter hides a message that he is just reading");
   mica.newest_letter = 67;
   await news();
-  check(await marked() === "Mica,Nora,btn-toggle-sidebar,letters", "letters that he has not seen are not marked: " + await marked());
+  check(await marked() === "Mica,Nora,btn-toggle-sidebar,tab-letters", "letters that he has not seen are not marked: " + await marked());
   await tab("letters");
   await page.waitForFunction(() => !document.querySelector(".tab.unread"), null, { timeout: 3000 }).catch(() => {});
   check(await marked() === "Nora,btn-toggle-sidebar", "the mark does not go when the letters are opened: " + await marked());
+  // Safari scrolls a box with the keyboard only if it can take the focus.
+  const boxes = await page.$$eval("#chat-feed, .panel:not(.panel-chat)", (all) => all.map((one) => [one.tabIndex, document.getElementById(one.getAttribute("aria-labelledby"))?.textContent.trim()]));
+  check(boxes.length === 8 && boxes.every(([at, name]) => at === 0 && name), "nobody can read on with the keyboard: " + JSON.stringify(boxes));
 
   // A paused home says so, and who is awake finishes her waking.
   Object.assign(state, { paused: true });
@@ -1242,12 +1245,12 @@ async function checkLivePage(page, base) {
   await page.click("#btn-settings");
   await page.click('[data-section="integrations"]');
   check((await page.textContent("#tg-state")).includes("the token is wrong: HTTP 401: Unauthorized"), "the page hides that Telegram does not know the token");
-  Object.assign(state, { telegram_problem: "", telegram_stranger: "4711" });
+  Object.assign(state, { telegram_problem: "", telegram_stranger: "4711 (Olena), 4712 (Buy coins)" });
   await page.click("#close-settings-modal");
   await news();
   await page.click("#btn-settings");
   await page.click('[data-section="integrations"]');
-  check((await page.textContent("#tg-state")).includes("from chat 4711, which is not the one above. If that was you, enter 4711 here."), "the page hides that he writes from another chat");
+  check((await page.textContent("#tg-state")).includes("4711 (Olena), 4712 (Buy coins). If you see your name there, enter the number before it here."), "the page hides that he writes from another chat");
   await page.click("#close-settings-modal");
 
   // A phone loads the page again when he comes back to it. Each resident keeps her draft and her mark until then.
@@ -1275,17 +1278,23 @@ async function checkLivePage(page, base) {
   // They have got a letter, but the page was thrown away before the home could say so.
   noras.messages.push(letter(993, "creator", "Good night, nora"), letter(995, "being", "Good night!"));
   life.messages.push(letter(994, "creator", "Good night, primary"));
-  await page.evaluate(() => { for (const id of ["nora", "primary"]) sessionStorage.setItem(`anima_draft_${id}`, `Good night, ${id}\n`); });
+  await page.evaluate(() => { for (const id of ["nora", "primary"]) { sessionStorage.setItem(`anima_draft_${id}`, `Good night, ${id}\n`); sessionStorage.setItem(`anima_draft_sent_${id}`, "992"); } });
   await page.reload();
   await page.waitForFunction(() => !document.getElementById("chat-input").disabled);
   const again = [await page.inputValue("#chat-input")];
   await visit("Mica");
   check((await page.inputValue("#chat-input")) + again === "", "a letter that has arrived can be sent a second time");
   life.messages.push(letter(996, "creator", "[Image attached]"));  // a picture without words, of which the page has heard nothing, either
-  await page.evaluate(() => sessionStorage.setItem("anima_draft_pictures_primary", "only.png"));
-  await page.reload();
-  await page.waitForFunction(() => !document.getElementById("chat-input").disabled);
-  check(!(await page.textContent("#toast")).includes("only.png"), "a picture without words that she has got counts as lost");
+  for (const [after, name] of [["995", "only.png"], ["996", "next.png"], [null, "later.png"]]) {
+    await page.evaluate(([after, name]) => {
+      sessionStorage.setItem("anima_draft_pictures_primary", name);
+      if (after) sessionStorage.setItem("anima_draft_sent_primary", after);
+    }, [after, name]);
+    await page.reload();
+    await page.waitForFunction(() => !document.getElementById("chat-input").disabled);
+    // His last letter was a picture without words, too, and so the next one, which he had not sent, was taken for it.
+    check((await page.textContent("#toast")).includes(name) === (after !== "995"), `${name}: ${await page.textContent("#toast")}`);
+  }
   await page.fill("#chat-input", "A long letter to Mica");
   await page.setInputFiles("#chat-image-input", { name: "sent.png", mimeType: "image/png", buffer: Buffer.from("pixels") });
   await page.waitForFunction(() => !document.getElementById("btn-send").disabled);
@@ -1357,14 +1366,65 @@ async function smallHome(page, base, { state, life, others = {} } = {}) {
   await page.addInitScript(() => {
     window.EventSource = class extends EventTarget {
       static OPEN = 1;
+      static CLOSED = 2;
       readyState = 1;
-      constructor() { super(); window.news = () => this.dispatchEvent(new MessageEvent("life_signal", { data: "{}" })); }
+      constructor() { super(); window.news = (name = "life_signal") => this.dispatchEvent(new MessageEvent(name, { data: "{}" })); }
+      close() { this.readyState = 2; }
     };
   });
   await page.goto(base + "/");
   await page.waitForFunction(() => document.getElementById("being-name").textContent === "Mica" && !document.getElementById("chat-input").disabled);
   return home;
 }
+
+// He pressed "Send" and went to another app. The phone threw the page away, and the home had the letter. Only that one is no draft any more.
+test("a letter whose answer got lost is not there again as a draft", () => withPage({}, async (page, base) => {
+  const home = await smallHome(page, base, { life: { messages: [{ id: 1, sender_type: "creator", content: "Yes" }] } });
+  const again = async () => {
+    await page.reload();
+    await page.waitForFunction(() => document.getElementById("being-name").textContent === "Mica" && !document.getElementById("chat-input").disabled);
+    return page.inputValue("#chat-input");
+  };
+  await page.fill("#chat-input", "Yes");  // as his last letter, and not sent yet
+  assert.equal(await again(), "Yes");
+  home.pressed = () => new Promise(() => { home.life.messages = [...home.life.messages, { id: 2, sender_type: "creator", content: "Yes" }]; });
+  await page.click("#btn-send");
+  await page.waitForFunction(() => document.getElementById("chat-input").disabled);
+  assert.equal(await again(), "");
+  home.pressed = () => { home.life.messages = [...home.life.messages, { id: 3, sender_type: "creator", content: "Yes" }]; };
+  await page.fill("#chat-input", "Yes");
+  await page.click("#btn-send");
+  await page.waitForFunction(() => !document.getElementById("chat-input").value && !document.getElementById("chat-input").disabled);
+  await page.fill("#chat-input", "Yes");  // once more, and this one has not gone out
+  assert.equal(await again(), "Yes");
+}));
+
+// He closed the laptop with the home. Nobody ends the connections then: on his phone it said "Home alive", and his letter stood in a locked box for good.
+test("a home that has fallen silent is no longer alive", () => withPage({}, async (page, base) => {
+  const home = await smallHome(page, base);
+  const later = (seconds) => page.evaluate((ms) => { const now = Date.now; Date.now = () => now() + ms; }, 1000 * seconds);
+  const line = () => page.textContent("#live-status");
+  await page.evaluate(() => window.news("home_status"));
+  const alive = await line();
+  await later(25);
+  await page.evaluate(() => window.news("ping"));  // it says so every five seconds
+  await page.waitForTimeout(5500);
+  assert.equal(await line(), alive, "a home that answers counts as gone");
+  home.pressed = () => new Promise(() => {});
+  await page.fill("#chat-input", "Are you there?");
+  await page.click("#btn-send");
+  await page.waitForFunction(() => document.getElementById("chat-input").disabled);
+  await later(25);
+  await page.waitForFunction(() => !document.getElementById("chat-input").disabled, null, { timeout: 8000 });
+  assert.equal(await page.inputValue("#chat-input"), "Are you there?");
+  assert.match(await page.textContent("#toast"), /No connection/);
+  // And what the home says about it stays as long as it takes to read it.
+  await page.evaluate(() => { const real = window.setTimeout; window.waits = []; window.setTimeout = (what, ms, ...more) => { window.waits.push(ms); return real(what, ms, ...more); }; });
+  await page.route(base + "/api/message", (route) => route.fulfill({ status: 400, json: { error: "word ".repeat(60) } }));
+  await page.click("#btn-send");
+  await page.waitForFunction(() => document.getElementById("toast").textContent.startsWith("word"));
+  assert.ok(Math.max(...await page.evaluate(() => window.waits)) > 15000, "a long message is gone before he has read it");
+}));
 
 // Once this has arrived, a press before it has, too.
 const settled = (page) => page.evaluate(() => fetch("/api/state").then(() => {}));
@@ -1634,6 +1694,12 @@ test("a list that is cut says how many entries are older", () => withPage({}, as
   await home.news();
   assert.deepEqual((await said("positions")).slice(-2), ["Older ones that are not listed here: 28", "Older ones that are not listed here: 3164"]);
   assert.deepEqual(await said("journal"), ["Older ones that are not listed here: 2380"]);
+  // `What has changed your mind?` It stood nowhere on the page.
+  home.life.positions = [{ id: 1, topic: "Moving", stance: "He should go.", reasoning: "A good offer.", confidence: 0.7, counterargument: "", held_before: "We stay.", changed_by: "Olena told him." }];
+  await home.news();
+  await page.click('[data-tab="positions"]');
+  await page.waitForSelector('[data-key="position1"]');
+  assert.equal(await page.textContent('[data-key="position1"] .card-text'), "He should go.\n\nA good offer.\n\nBefore that: We stay.\n\nReason for the change: Olena told him.");
 }));
 
 // In a form she read "on" for every checkbox, whether it was checked or not, and a timetable or a YAML file had lost its columns and its levels.
@@ -1787,6 +1853,7 @@ test("Copy gives the code without the indentation of its list", () => withPage({
     ["1. Change this line:\n   ```python\n       return 1\n   ```", "    return 1"],
     ["1. Only the fence is indented:\n   ```yaml\na:\n  b: 1\n   ```", "a:\n  b: 1"],
     ["```\n  as\n it is\n```", "  as\n it is"],
+    ["Here it is:\n````markdown\n# Price watch\n\n```bash\npip install x\n```\n\nLicense: MIT\n````\nDone.", "# Price watch\n\n```bash\npip install x\n```\n\nLicense: MIT"],
   ];
   await smallHome(page, base, { life: { messages: blocks.map(([content], n) => ({ id: n + 1, sender_type: "being", content })) } });
   await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { value: { writeText: async (text) => { window.copied = text; } } }));

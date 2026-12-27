@@ -16,20 +16,30 @@ from .web import USER_AGENT, PublicHops, _is_public_url, _read_bounded, ascii_ur
 MAX_FEED_BYTES = 1_000_000
 
 
-# What stands in feeds as markup. Between the same signs she reads `Vec<T>`, `the new <dialog> element` and `p <0.05, in patients aged >65`.
+# What stands in feeds as markup, also without an end. Between the same signs she reads `Vec<T>`, `the new <dialog> element` and `p <0.05, in patients aged >65`.
 _MARKUP_RE = re.compile(
     r"</?(?:a|abbr|address|article|aside|audio|b|big|blockquote|br|button|caption|center|cite|code|col|colgroup|dd|del|details|div|dl|dt|em|embed|figcaption|figure|font|footer|form"
-    r"|h[1-6]|header|hr|i|iframe|img|input|ins|kbd|label|li|link|main|mark|meta|nav|noscript|object|ol|p|param|path|picture|pre|q|s|samp|script|section|small|source|span|strike|strong|style|sub"
+    r"|h[1-6]|header|hr|i|iframe|img|input|ins|kbd|label|li|link|main|mark|meta|nav|noscript|object|ol|p|param|path|picture|pre|q|s|samp|section|small|source|span|strike|strong|sub"
     r"|summary|sup|svg|table|tbody|td|tfoot|th|thead|time|tr|tt|u|ul|var|video|wbr)(?:\s[^<>]*|/)?>", re.IGNORECASE)
 
 
+_ANY_TAG_RE = re.compile(r"<!doctype\b[^<>]*>|<\?xml\b[^<>]*>|</?([a-z][\w:.-]*)(?:\s[^<>]*|/)?>", re.IGNORECASE)
+_WITHOUT_END = {"html", "head", "body", "p", "li", "br", "hr", "wbr", "td", "th", "tr", "dt", "dd", "thead", "tbody", "tfoot", "col"}  # as the standard allows
+
+
 def _strip_tags(text: str) -> str:
-    """The markup of the feed first, and then the signs that are written as `&lt;`. Some feeds write their markup so, too."""
+    """The markup of the feed first, and then the signs that are written as `&lt;`. Some feeds write their markup so, too. A tag that has no end is a word:
+    `Styling <audio> with CSS`, `Why the <script> tag still blocks your page`."""
+    text = text or ""
     for _ in range(2):
-        text = unescape(_MARKUP_RE.sub(" ", shown_markup(text or "")))
-        if not _MARKUP_RE.search(text):
+        ends = {name.lower() for name in re.findall(r"</([a-zA-Z][\w:.-]*)\s*>", text)}
+        whole = {name.lower() for name in re.findall(r"<(script|style)\b", text, re.IGNORECASE)} <= ends and text.count("<!--") <= text.count("-->")
+        bare = _ANY_TAG_RE.sub(lambda tag: " " if not tag[1] or tag[1].lower() in ends | _WITHOUT_END or "=" in tag[0] and _MARKUP_RE.fullmatch(tag[0]) else tag[0],  # noqa: B023
+                               shown_markup(text) if whole else text)
+        had, text = bare != text, unescape(bare)
+        if had or not _ANY_TAG_RE.search(text):  # beside markup, `&lt;img&gt;` is meant to be read
             break
-    return " ".join(_MARKUP_RE.sub(" ", text).split())
+    return " ".join(text.split())
 
 
 def _plain(node: ET.Element) -> str:

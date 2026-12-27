@@ -1176,10 +1176,23 @@ def test_a_second_rise_of_the_load_on_one_day_is_told(home, monkeypatch):
     assert len(home.store.query("SELECT 1 FROM life_signals WHERE category='metric_alert'")) == 2
 
 
+@pytest.mark.parametrize("then, over", [(89.0, False), (50.0, True)])
+def test_a_memory_just_below_its_limit_is_not_in_order_again(home, monkeypatch, then, over):
+    used = [91.0]
+    monkeypatch.setattr(monitors_module, "_read_linux_mem_pct", lambda: used[0])
+    monkeypatch.setattr(monitors_module.shutil, "disk_usage", lambda path: SimpleNamespace(total=1000, used=100, free=900))
+    monitor = home.monitors.add_monitor(kind="system_metric", name="Server", config={"mem_pct_warn": 90})
+    for used[0] in (91.0, then):
+        home.monitors.run_monitor(monitor)
+    told, = home.store.query("SELECT summary FROM life_signals")
+    assert ("it was in order again" in told["summary"]) == over
+
+
 @pytest.mark.parametrize("disk, memory, load, told", [
     (100, [91, 91, 99, 99], [0, 0, 0, 0], 2), (920, [10, 95, 10, 95], [0, 0, 0, 0], 3), (920, [10, 10, 10, 10], [0, 9, 0, 9], 3),
     (100, [10, 10, 10, 10], [9, 9, 10, 9], 1), (100, [10, 10, 10, 10], [9, 9, 19, 19], 2), (920, [95, 95, 95, 95], [9, 9, 9, 9], 1),
     (100, [99, 95, 95, 91], [0, 0, 0, 0], 1), (100, [10, 10, 10, 10], [70, 40, 20, 9], 1), (920, [99, 91, 99, 91], [0, 0, 0, 0], 1),
+    (100, [90, 89, 91, 88], [0, 0, 0, 0], 1), (100, [10, 10, 10, 10], [9, 7, 9, 7], 1), (100, [91, 86, 91, 86], [0, 0, 0, 0], 2), (100, [91, 89, 50, 91], [0, 0, 0, 0], 2),
 ])
 def test_trouble_that_is_new_or_worse_is_told_beside_one_that_stays(home, monkeypatch, disk, memory, load, told):
     """She heard of a memory of 91%, and two hours later not of 99%. Nor of the load of the afternoon, on a server whose disk is full for weeks."""
@@ -1356,6 +1369,36 @@ def test_a_page_that_changes_back_within_the_cooldown_is_told_when_that_is_over(
         with home.store.tx() as c:  # a good quarter of an hour goes by
             c.execute("UPDATE life_signals SET created_at=strftime('%Y-%m-%dT%H:%M:%S+00:00', created_at, '-16 minutes')")
     assert told == heard and bool(home.get_being()["wake_requested_at"]) == wakes
+
+
+BUTTONS = "<script>window.variantStrings = { addToCart: `Add to cart`, soldOut: `Sold out`, price: `99 EUR` }</script>"
+
+
+@pytest.mark.parametrize("text, pages, told", [
+    ("Sold out", ["Sold out", "Sold out", "Add to cart"], [2]), ("Add to cart", ["Add to cart", "Sold out"], [1]), ("SOLD OUT", ["Sold out", "Sold out", "Add to cart"], [2]),
+    ("99 EUR", ["99 EUR", "199 EUR"], [1]), ("99 EUR", ["1 99 EUR", "Now only 99 EUR!", "990 EUR"], [2]), ("\u20ac120", ["\u20ac120", "\u20ac1205"], [1]), ("\u20ac120", ["\u20ac<b>120</b>", "\u20ac120.50"], []),
+    ("В наявності", ["Немає в наявності"], [0]), ("window.variantStrings", ["Sold out", "Add to cart"], []),
+])
+def test_a_text_counts_where_a_reader_sees_it(home, site, text, pages, told):
+    """`Tell me when it no longer says Sold out.` Many shops hold all words of their buttons in a script of the page, so she never told him. And `99 EUR` was found in `199 EUR`."""
+    shop = home.monitors.add_monitor(kind="http", name="Boots", config={"url": site.url, "allow_private": True, "must_contain": text})
+    heard = []
+    for look, page in enumerate(pages):
+        site.body = f"<html>{BUTTONS}<body><h1>Boots</h1><p>{page}</p></body></html>".encode()
+        heard += [look for s in home.monitors.run_monitor(shop)["signals"] if s["created"]]
+    assert heard == told
+
+
+def test_a_page_with_a_running_number_wakes_her_once_in_each_cooldown(home, site):
+    """`Sold out`, and `37 people are looking at this`. She was woken 78 times in a day, with a cooldown of four hours."""
+    shop = home.monitors.add_monitor(kind="http", name="Tickets", cooldown_minutes=240, config={"url": site.url, "allow_private": True, "track_change": True, "urgent_on_change": True})
+    told = []
+    for look in range(33):  # eight hours
+        site.body = f"<p>Sold out</p><p>{look} people are looking at this</p>".encode()
+        told += [s["severity"] for s in home.monitors.run_monitor(shop)["signals"] if s["created"]]
+        with home.store.tx() as c:  # she has read it
+            c.execute("UPDATE life_signals SET created_at=strftime('%Y-%m-%dT%H:%M:%S+00:00', created_at, '-15 minutes'), consumed_at=COALESCE(consumed_at, created_at)")
+    assert told.count("urgent") == 2 and len(told) == 32
 
 
 @pytest.mark.parametrize("kind, page", [

@@ -1181,10 +1181,11 @@ class World:
 
     def waking_steps(self, being_id: str, episode_id: int) -> list[dict[str, Any]]:
         """What the journal shows of a waking when somebody opens it."""
+        shown = lambda said, most=20_000: said if len(said) <= most else f"{said[:most]} … ({most:,} / {len(said):,})"  # noqa: E731
         row = self.store.query_one("SELECT messages FROM episodes WHERE being_id = ? AND id = ?", (being_id, episode_id)) or {}
         try:
             return [
-                {"role": "tool", "tool_name": turn.get("tool_name"), "content": str(turn.get("content"))[:500]} if turn.get("role") == "tool"
+                {"role": "tool", "tool_name": turn.get("tool_name"), "content": shown(str(turn.get("content")))} if turn.get("role") == "tool"
                 else {"role": "assistant", "thinking": turn.get("thinking"), "text": turn.get("text"),
                       "tool_calls": [{"name": call.get("name"), "arguments": call.get("arguments")} for call in turn.get("tool_calls") or []]}
                 for turn in json.loads(row.get("messages") or "[]") if turn.get("role") in ("assistant", "tool")
@@ -1206,7 +1207,9 @@ class World:
             note["whole"] = len(note["content"]) if len(note["content"]) > 1000 else None
             note["content"] = self._beginning(note["content"]) if note["whole"] else note["content"]
         positions = self.store.query(
-            "SELECT * FROM positions WHERE being_id = ? ORDER BY updated_at DESC",
+            "SELECT *, (SELECT h.stance FROM position_history h WHERE h.position_id = positions.id AND h.stance != positions.stance ORDER BY h.id DESC LIMIT 1) AS held_before, "
+            "(SELECT h.change_reason FROM position_history h WHERE h.position_id = positions.id AND h.change_reason != '' ORDER BY h.id DESC LIMIT 1) AS changed_by "
+            "FROM positions WHERE being_id = ? ORDER BY updated_at DESC",
             (bid,),
         )
         mental_models = self.store.query(

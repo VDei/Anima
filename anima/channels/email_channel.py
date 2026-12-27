@@ -52,6 +52,7 @@ from ..tools.documents import (
     save_download,
     inspect_download,
     validate_static_image_bytes,
+    with_ending,
     wrap_untrusted_document,
 )
 from ..tools.web import decode_text, guess_charset, larger_charset, on_the_wire as _on_the_wire, page_text, strip_tags, unescape, visible_text, with_bars
@@ -432,6 +433,7 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
                     "filename": next((sanitize_filename(str(name)) for name in named if name), known_as),
                     "receipt_name": sanitize_filename(_decode_header_str(fname) or "attachment", composed=False),  # as earlier builds have read it
                     "mime_type": ctype,
+                    "charset": part.get_content_charset() if ctype.startswith("text/") else None,
                     "inside": inside,
                     "bytes": payload,
                     "transport_text": (ctype.startswith("text/") and
@@ -1018,9 +1020,10 @@ class EmailChannel:
         media_dir = self.world.config.home / "media"
         inbox_dir = self.world.config.rooms_dir / being_id / "inbox"
 
+        within: list[dict[str, Any]] = []  # logos do not take the places of photos among the four pictures that she sees at once
         waiting = list(raw_attachments)
         for idx, att in enumerate(waiting):  # it grows by the files of the letters among them
-            fname = sanitize_filename(att["filename"])
+            fname = with_ending(sanitize_filename(att["filename"]), str(att["mime_type"] or ""), att["bytes"])
             mime = str(att["mime_type"] or "application/octet-stream").lower()
             raw_bytes: bytes = att["bytes"]
             low_name = fname.lower()
@@ -1035,7 +1038,7 @@ class EmailChannel:
                     doc_notes.append(f"[Email image '{fname}' rejected by security policy: {reason}]")
                     continue
                 out_path = save_download(media_dir, f"email_{uid_hash}_{idx}{canon_ext}", raw_bytes, pending=pending)
-                saved_atts.append({
+                (within if att.get("inside") else saved_atts).append({
                     "kind": "image",
                     "mime_type": canon_mime,
                     "path": str(out_path),
@@ -1046,7 +1049,8 @@ class EmailChannel:
             # Safe document ingestion into room/inbox/
             doc_path = save_download(inbox_dir, f"email_{uid_hash}_{idx}_{fname}", raw_bytes, pending=pending)
             with inspect_download(doc_path, raw_bytes) as source:
-                extracted = extract_document_text(source, mime_type=mime)
+                extracted = extract_document_text(source, mime_type=mime, charset=att.get("charset"))
+                as_guessed = extract_document_text(source, mime_type=mime)["text"] if att.get("charset") else extracted["text"]
                 rendered, vis = [], None
                 if extracted.get("kind") == "pdf" or doc_path.suffix.lower() == ".pdf":
                     vis = find_pdf_visual_pages(source, max_pages=4)
@@ -1079,9 +1083,13 @@ class EmailChannel:
                     len(extracted["text"]) > 6000 or extracted.get("truncated")
                 ) else ""
                 wrapped = wrap_untrusted_document(fname, extracted["text"][:6000] + suffix)
-                doc_notes.append(f"Email attachment `{fname}` saved to `inbox/{doc_path.name}`:\n{wrapped}")
+                copy = ""
+                if as_guessed != extracted["text"]:  # `room_file` does not know what the letter has said of its encoding
+                    kept = save_download(inbox_dir, f"email_{uid_hash}_{idx}_{Path(fname).stem}.utf8.txt", page_text(raw_bytes, att["charset"]).encode("utf-8", "replace"), pending=pending)
+                    copy = f", with its text in UTF-8 in `inbox/{kept.name}`"
+                doc_notes.append(f"Email attachment `{fname}` saved to `inbox/{doc_path.name}`{copy}:\n{wrapped}")
             else:
-                why = f" {extracted['note']}" if extracted["kind"] in ("pdf", "docx", "odt") else ""
+                why = f" {extracted['note']}" if extracted["kind"] in ("pdf", "docx", "odt", "rtf") else ""
                 doc_notes.append(f"Email attachment `{fname}` saved to `inbox/{doc_path.name}` ({len(raw_bytes)} bytes).{why}")
             if vis and (missing := pages_not_shown(f"inbox/{doc_path.name}", extracted, vis, [int(rp["page"]) for rp in rendered])):
                 doc_notes[-1] += f"\n{missing}"
@@ -1098,7 +1106,7 @@ class EmailChannel:
                         "pdf_page": pno,
                     })
 
-        return saved_atts, doc_notes
+        return saved_atts + within, doc_notes
 
     def mailbox_key(self) -> str:
         cfg = self.world.config
@@ -1122,7 +1130,8 @@ class EmailChannel:
             ", ".join(" ".join(f"{name} <{address}>".split()) for name, address in letter["answers"]), 200)
 
     def _who_else_has_it(self, letter: dict[str, Any]) -> str:
-        """A letter to somebody else, with the home in copy, would read like an order to her."""
+        """A letter to somebody else, with the home in copy, would read like an order to her. Without the names: they are words of others, and this line is
+        the home's own."""
         cfg = self.world.config
 
         def bare(address: str) -> str:
@@ -1131,7 +1140,8 @@ class EmailChannel:
         own = {bare(_only_address(str(address or ""))) for address in (cfg.email_address, cfg.email_username, *(one for _, one in letter["delivered_to"]))} - {""}
 
         def others(people: list[tuple[str, str]]) -> dict[str, str]:
-            return {bare(address): " ".join(f"{name} <{address}>".split()) for name, address in people if not self.is_creator_address(address) and bare(address) not in own}
+            return {bare(address): re.sub(r"[^\w.@+-]", "", address) for _, address in people
+                    if address and not self.is_creator_address(address) and bare(address) not in own}
 
         everybody = others(letter["to"] + letter["copies"])
         to, copies = (cut_short(", ".join(others(people).values()), 300) for people in (letter["to"], letter["copies"]))

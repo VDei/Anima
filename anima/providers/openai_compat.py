@@ -121,7 +121,8 @@ def complete_openai_compat(
         # know no such field, and refuse a conversation that a thinking model has begun.
         if exc.status not in (400, 422) or "reasoning_content" not in str(exc) or not any(one["role"] == "assistant" for one in payload["messages"]):
             raise
-        wanted = re.search(r"must be passed back|missing", str(exc), re.IGNORECASE)
+        # Some quote what they refuse, and a thought can hold the word `missing`.
+        wanted = re.search(r"must be passed back|missing", str(exc), re.IGNORECASE) and not re.search(r"not permitted|unsupported|unknown|unrecognized|unexpected", str(exc), re.IGNORECASE)
         payload["messages"] = [one if one["role"] != "assistant" else {"reasoning_content": "(not kept)", **one} if wanted
                                else {key: value for key, value in one.items() if key != "reasoning_content"} for one in payload["messages"]]
         data = http_json(url, headers=headers, payload=payload, timeout=timeout, bypass_proxy=local)

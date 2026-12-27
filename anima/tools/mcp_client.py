@@ -118,7 +118,7 @@ def _reason(error: Any) -> str:
         return str(error)
     said, more = str(error.get("message") or ""), error.get("data")
     more = more if isinstance(more, str) else json.dumps(more, ensure_ascii=False) if more else ""
-    return f"{said} ({cut_short(more, 400)})" if more and more not in said else said
+    return f"{said} ({more})" if more and more not in said else said  # not cut here, or half a key would be left that nobody knows again
 
 
 _PROTOCOLS = "2025-06-18", "2025-03-26", "2024-11-05"  # GitLab and Basecamp no longer take the first one, and http came with the second
@@ -126,14 +126,16 @@ _PROTOCOLS = "2025-06-18", "2025-03-26", "2024-11-05"  # GitLab and Basecamp no 
 
 def _shake_hands(send: Callable[[str, dict[str, Any]], dict[str, Any]]) -> str:
     """The version of the protocol that both sides speak. A server may name another one than it was asked for, or refuse what it does not know."""
+    refusal: RuntimeError | None = None
     for version in _PROTOCOLS:
         try:
             answer = send("initialize", {"protocolVersion": version, "capabilities": {}, "clientInfo": {"name": "Anima", "version": "1.0"}})
             return str(answer.get("protocolVersion") or version)
         except RuntimeError as exc:
-            if version == _PROTOCOLS[-1] or not re.search(r"protocol.{0,3}version", str(exc), re.IGNORECASE):
+            if not str(exc).startswith(("MCP error", "MCP HTTP 400")):  # that is not about the version
                 raise
-    raise AssertionError  # the last one has returned or raised
+            refusal = refusal or exc
+    raise refusal or RuntimeError("no version")
 
 
 def _unsure(method: str) -> str:

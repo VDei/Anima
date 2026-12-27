@@ -1,7 +1,7 @@
 """Google Cloud Text-to-Speech (Chirp 3 HD) engine for Anima.
 
 Pure stdlib implementation supporting:
-- Multi-key automatic failover & rotation (`GOOGLE_TTS_API_KEY`, `GOOGLE_TTS_API_KEY_2`, ...)
+- Multi-key automatic failover & rotation (`GOOGLE_TTS_API_KEY`, `GOOGLE_TTS_API_KEY_2`, `GOOGLE_TTS_API_KEY_3`)
 - Hard monthly free-tier character cap per key (default 900,000 chars/key/month, safely under
   Google's 1,000,000 free Chirp 3 HD monthly allowance — guaranteed $0/month)
 - Improved script + stopword language matching (`uk-UA`, `ru-RU`, `en-US`, `es-ES`, `de-DE`,
@@ -676,7 +676,7 @@ class TTSEngine:
 
             keys = self.config.get_google_tts_keys()
             if not keys:
-                raise TTSError("No Google Cloud TTS key configured (set GOOGLE_TTS_API_KEY in .env or Settings).")
+                raise TTSError("No Google Cloud TTS key configured (set GOOGLE_TTS_API_KEY in .env).")
 
             total_chars = sum(len(c) for c, _ in chunk_plan)
             cap = int(self.config.tts_monthly_char_cap_per_key)

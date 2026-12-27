@@ -50,11 +50,11 @@ Most "AI agent" frameworks treat a model as a task runner wrapped in compliance 
 - **Jev-Powered Small Animals:** Only a being decides whether to adopt a small animal (any species and name via `pet`). Animals live by instinct, temperament, physical needs, bonds, and cozy house happenings — driven by **TypeSafe Jev System One API** (`jev-1.14.0`) with automatic local rule fallback.
 - **Server Mode with Test-Gated Self-Modification:** Enabled by default for dedicated servers / Mac mini deployments (`run_shell` + `self_code`), easily toggled off on personal workstations (`anima server-mode off`). Every self-code edit is backed up, validated by `py_compile`, a trial start of the home + `pytest`, and **automatically rolled back** if anything breaks.
 - **Proactive Life Partner, Universal MCP Client & All-On Connectivity:**
-  - **Universal MCP (`mcp`):** Pure-stdlib JSON-RPC 2.0 client supporting both `stdio` (local commands, `npx` or, with Server Mode on, self-built Python scripts in `room/`) and Streamable `http` (JSON + SSE) MCP servers. Beings can propose new MCP servers or connectors via Human-in-the-Loop approval (`/approve`), with strict secret-scoped environment allowlists (`env_keys`) and SSRF guards. An approved server is open to every resident of the home. One from `room/` runs in this room, as the same line does in her shell, so a relative file name means the same file in both. Any other runs in the folder `mcp` of the home, so that a server that reads the `.env` of its folder does not find your keys. Only if its command names a file as seen from the folder where the home was started, like `python3 tools/server.py`, it runs there. Each call is a session of its own, so a server does not remember an open page or a login from the call before. The values of the variables that are named for a server stand in `.env`. If the home does not have one, the server is started without it, and the page, the answer to your approval and a failed call name the variable. An `http` server has to take a token or a key, since a sign-in in the browser (OAuth) is not possible here, and some hosted servers know nothing else. A server that knows only the protocol of July 2026, without the older handshake, is not understood yet. Those made with the official libraries speak both. A call may take up to two minutes.
+  - **Universal MCP (`mcp`):** Pure-stdlib JSON-RPC 2.0 client supporting both `stdio` (local commands, `npx` or, with Server Mode on, self-built Python scripts in `room/`) and Streamable `http` (JSON + SSE) MCP servers. Beings can propose new MCP servers or connectors via Human-in-the-Loop approval (`/approve`), with strict secret-scoped environment allowlists (`env_keys`) and SSRF guards. An approved server is open to every resident of the home. One from `room/` runs in this room, as the same line does in her shell, so a relative file name means the same file in both. Any other runs in the folder `mcp` of the home, so that a server that reads the `.env` of its folder does not find your keys. Only if its command names a file as seen from the folder where the home was started, like `python3 tools/server.py`, it runs there. Each call is a session of its own, so a server does not remember an open page or a login from the call before. The values of the variables that are named for a server stand in `.env`. If the home does not have one, the server is started without it, and the page, the answer to your approval and a failed call name the variable. If an `http` server wants a sign-in, it has to take a token or a key for that, since a sign-in in the browser (OAuth) is not possible here, and some hosted servers know nothing else. A server that knows only the protocol of July 2026, without the older handshake, is not understood yet. Those made with the official libraries speak both. A call may take up to two minutes.
   - **Everyday Connectors & Sleep-Active Monitors:** Enabled by default for Calendar (`.ics` / CLI conflict & meeting-prep detection), Dedicated Email Channel (creator forwarding + bills/security triage), GitHub REST API (`repo`, `prs`, `issues`, `notifications`; what is private only with a token from the settings or `.env`, not with one from your shell), RSS/Atom feeds, Background Subagents (25+5 step budget), Morning Briefings, Diary Check-ins, and Cross-Instance Tailscale Federation (safe by default — dedicated port 8427 only binds once a shared token is set).
 - **Modern Editorial Web UI, Chirp 3 HD Voice & Telegram Bridge:**
   - **Warm Alabaster (Light) & Deep Obsidian (Dark)** design system with one-click theme switcher, safe DOM-only Markdown rendering with copyable code blocks, Raycast-style `/` slash command palette, live Activity View (focus threads, pending approvals, monitors, subagents, peers & MCP), and a **6-section Split-Pane Settings Modal** (`General & Partner`, `Models & Voice`, `Integrations`, `MCP Servers`, `Federation`, `Monitors`) — strict CSP, zero `innerHTML`, SSE real-time updates, and inline **▶ Listen** playback on every message.
-  - **Google Cloud Chirp 3 HD TTS** with multi-account key rotation (`GOOGLE_TTS_API_KEY`, `GOOGLE_TTS_API_KEY_2`, …) and a hard monthly free-tier safety cap (900k chars/key/month — \$0/month as long as no other home uses the same key, because each home counts for itself). Beings can pick their own voice among 30 Chirp 3 HD voices via `update_self(section="tts_voice")`.
+  - **Google Cloud Chirp 3 HD TTS** with multi-account key rotation (`GOOGLE_TTS_API_KEY`, `GOOGLE_TTS_API_KEY_2` and `GOOGLE_TTS_API_KEY_3`) and a hard monthly free-tier safety cap (900k chars/key/month — \$0/month as long as no other home uses the same key, because each home counts for itself). Beings can pick their own voice among 30 Chirp 3 HD voices via `update_self(section="tts_voice")`.
   - Two-way **Telegram Bot** bridge in smart `auto` voice mode (sends voice note only when she sets `voice=true` or replies to your voice note, and the text as well if it holds a link, an e-mail address or code), local STT (`mlx-whisper` on Mac / `faster-whisper` on Linux VPS) + Groq Whisper Large V3 Turbo, photo & visual PDF page vision, **outbound room file & photo sending** (`message_creator(file_path=...)`), reply-quote context, emoji reaction updates, and slash commands (`/model`, `/voice`, `/allow_computer`, `/revoke_computer`, `/status`, `/dream`, `/pause`).
 
 ---
@@ -115,7 +115,7 @@ Anima/
 │   └── web/
 │       ├── server.py          # ThreadingHTTPServer REST API (incl. MCP, peers, monitors) + SSE stream
 │       └── static/            # Editorial Light/Dark Web UI (split-pane settings, safe Markdown, zero innerHTML)
-└── tests/                     # Automated pytest suite (5820 tests)
+└── tests/                     # Automated pytest suite (5942 tests)
 ```
 
 ---
@@ -140,46 +140,46 @@ The command `anima` is known only in this Terminal window. In each new one type 
 
 ### 2. Configure Keys (Optional)
 
-Create a local `.env` file in the project root and keep it to yourself with `chmod 600 .env` (or enter most of them directly in **Web UI → Settings**). What stands in the settings counts before `.env`. So enter a renewed key or token where the old one stands, or remove the old one from the `config.json` of the home and restart it. An example:
+Create a local `.env` file in the project root and keep it to yourself with `chmod 600 .env` (or enter most of them directly in **Web UI → Settings**). What stands in the settings counts before `.env`. So enter a renewed key or token where the old one stands, or remove the old one from the `config.json` of the home and restart it. An example, in which you take away the `#` in front of each line that you fill in:
 
 ```bash
 # Local Splash (optional; only if --api-key is enabled)
-SPLASH_API_KEY=...
+#SPLASH_API_KEY=...
 
 # Local Unsloth Studio (only if Keyless API Access is disabled)
-UNSLOTH_API_KEY=sk-unsloth-...
+#UNSLOTH_API_KEY=sk-unsloth-...
 
 # Optional: Google Cloud TTS (Chirp 3 HD — 1M free chars/mo per account, auto-rotates within free cap)
-GOOGLE_TTS_API_KEY=AIza...
-GOOGLE_TTS_API_KEY_2=AIza...
+#GOOGLE_TTS_API_KEY=AIza...
+#GOOGLE_TTS_API_KEY_2=AIza...
 
 # Optional: Groq API (Whisper Large V3 Turbo STT for Telegram voice notes, zero VPS CPU load)
-GROQ_API_KEY=gsk_...
+#GROQ_API_KEY=gsk_...
 
 # Optional: Telegram Bot (from @BotFather)
-TELEGRAM_BOT_TOKEN=123456:ABC...
+#TELEGRAM_BOT_TOKEN=123456:ABC...
 
 # Optional: Password of the mailbox from Settings → Integrations (for Gmail an app password)
-ANIMA_EMAIL_PASSWORD=...
+#ANIMA_EMAIL_PASSWORD=...
 
 # Optional: Web Search (Self-hosted SearXNG over Tailscale + Tavily AI Search/Extract)
-SEARXNG_URL=http://127.0.0.1:8880
-TAVILY_API_KEY=tvly-...
+#SEARXNG_URL=http://127.0.0.1:8880
+#TAVILY_API_KEY=tvly-...
 
 # Optional: GitHub (private repositories and notifications)
-GITHUB_TOKEN=ghp_...
+#GITHUB_TOKEN=ghp_...
 
 # Optional: TypeSafe Jev API for home animals
-TYPESAFE_API_KEY=ts_...
+#TYPESAFE_API_KEY=ts_...
 
 # Optional: Shared Bearer token for Remote Mac Computer Use Bridge (`anima computer-bridge`)
-COMPUTER_USE_TOKEN=your-random-hex-token
+#COMPUTER_USE_TOKEN=your-random-hex-token
 
 # Optional: Cloud providers
-GEMINI_API_KEY=AIza...
-ANTHROPIC_API_KEY=sk-ant-...
-OPENAI_API_KEY=sk-...
-OPENROUTER_API_KEY=sk-or-...
+#GEMINI_API_KEY=AIza...
+#ANTHROPIC_API_KEY=sk-ant-...
+#OPENAI_API_KEY=sk-...
+#OPENROUTER_API_KEY=sk-or-...
 ```
 
 > Or connect your **ChatGPT / Codex Subscription** with one click inside the Web UI (**Model → Connect**), if your browser runs on the same computer as the home, or via `anima chatgpt connect` (on a server with `--no-browser`).
@@ -362,7 +362,7 @@ pip install -e ".[dev]"
 pytest -v
 ```
 
-The test suite (**5820 tests**) verifies SQLite immutability triggers (including `mental_model_history`), multilingual hybrid recall (including `superseded_by` contradiction chains, Ebbinghaus recency/reinforcement, `[[wikilinks]]` 1-hop graph expansion, and Living Mental Models) & semantic embeddings, read-only memory/wikilink graph linting (`anima lint`), sleep dreaming with Living Mental Models + protected `caveat` fields + preserved `message_creator` replies & LoRA export/validation, cross-episode `## Recent Conversation` budgeting & on-demand `view_message_image` security, mid-episode live creator message injection, SQLite FTS5 tool-output offload (`inspect_output`), multi-backend web search (`Tavily → SearXNG → Bing → DuckDuckGo`) & `Tavily Extract`, optional headless Playwright `browser` tool & authenticated `browser-bridge` with SSRF route guards, all 5 multimodal provider adapters (including inline `@effort` reasoning suffix, Splash & Unsloth auto-discovery, strict no-redirect API-key protection, and OpenAI SIWC OAuth PKCE with pure-stdlib RS256 JWKS ID-token verification, `chatgpt.tokens.use.direct` scope check, RFC 7009 revoke, refresh `invalid_grant` handling, and Responses SSE), Jev animals, dual-circuit failover, dynamic `<provider>:auto` local model resolution & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use + DeskDive MCP stdio protocol + authenticated Remote Mac Bridge, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS (improved multi-language detection, speaking rate, full-length OGG_OPUS remux/multi-part delivery, parameter-hashed cache), atomic concurrent Config locking, universal pure-stdlib MCP client (`stdio` scoped-env + `http` JSON/SSE + SSRF guard + HITL `/approve`), GitHub/Calendar/Email connectors, sleep-active monitors, morning briefings, diary check-ins, background subagents, authenticated Tailscale peer federation, redesigned Web UI endpoints & static CSP/DOM safety, and Telegram bridging (Groq Whisper Large V3 Turbo STT, PDF/DOCX/ODT document ingestion & visual PDF page previews, outbound `room_file` document/photo delivery with symlink/traversal guards, GIF/SVG/HTML attachment hardening, non-blocking outbound queue, transactional `update_id` deduplication, race-safe private-only auto-pairing, reply context, and emoji reactions).
+The test suite (**5942 tests**) verifies SQLite immutability triggers (including `mental_model_history`), multilingual hybrid recall (including `superseded_by` contradiction chains, Ebbinghaus recency/reinforcement, `[[wikilinks]]` 1-hop graph expansion, and Living Mental Models) & semantic embeddings, read-only memory/wikilink graph linting (`anima lint`), sleep dreaming with Living Mental Models + protected `caveat` fields + preserved `message_creator` replies & LoRA export/validation, cross-episode `## Recent Conversation` budgeting & on-demand `view_message_image` security, mid-episode live creator message injection, SQLite FTS5 tool-output offload (`inspect_output`), multi-backend web search (`Tavily → SearXNG → Bing → DuckDuckGo`) & `Tavily Extract`, optional headless Playwright `browser` tool & authenticated `browser-bridge` with SSRF route guards, all 5 multimodal provider adapters (including inline `@effort` reasoning suffix, Splash & Unsloth auto-discovery, strict no-redirect API-key protection, and OpenAI SIWC OAuth PKCE with pure-stdlib RS256 JWKS ID-token verification, `chatgpt.tokens.use.direct` scope check, RFC 7009 revoke, refresh `invalid_grant` handling, and Responses SSE), Jev animals, dual-circuit failover, dynamic `<provider>:auto` local model resolution & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use + DeskDive MCP stdio protocol + authenticated Remote Mac Bridge, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS (improved multi-language detection, speaking rate, full-length OGG_OPUS remux/multi-part delivery, parameter-hashed cache), atomic concurrent Config locking, universal pure-stdlib MCP client (`stdio` scoped-env + `http` JSON/SSE + SSRF guard + HITL `/approve`), GitHub/Calendar/Email connectors, sleep-active monitors, morning briefings, diary check-ins, background subagents, authenticated Tailscale peer federation, redesigned Web UI endpoints & static CSP/DOM safety, and Telegram bridging (Groq Whisper Large V3 Turbo STT, PDF/DOCX/ODT document ingestion & visual PDF page previews, outbound `room_file` document/photo delivery with symlink/traversal guards, GIF/SVG/HTML attachment hardening, non-blocking outbound queue, transactional `update_id` deduplication, race-safe private-only auto-pairing, reply context, and emoji reactions).
 
 ---
 

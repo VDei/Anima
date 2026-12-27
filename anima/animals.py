@@ -268,6 +268,8 @@ class AnimalHouse:
             cleaned = " ".join(new_name.split())[:48]
             if not cleaned:
                 return "Please provide a new name."
+            if any(one["id"] != aid and one["species"] == animal["species"] and one["name"].casefold() == cleaned.casefold() for one in self.store.query("SELECT id, species, name FROM animals")):
+                raise ValueError(f"A {animal['species']} called {cleaned} lives here already, so {nm} keeps this name. Choose another one.")
             with self.store.tx() as c:
                 c.execute("UPDATE animals SET name = ? WHERE id = ?", (cleaned, aid))
                 c.execute(

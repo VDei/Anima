@@ -175,9 +175,12 @@ class ComputerController:
         return asked
 
     def _answered_by_the_mode(self, mode: str) -> None:
-        """In place of `Allow` he can set the mode. Those who wait for his answer would sleep on until their usual hour."""
-        with self.store.tx():
-            for one in self._requests():
+        """In place of `Allow` he can set the mode. Those who wait for his answer would sleep on until their usual hour. And an earlier no is over."""
+        with self.store.tx() as c:
+            if mode == "always":
+                c.execute("DELETE FROM kv WHERE key LIKE ?", (KV_REFUSED + "%",))
+                c.execute("DELETE FROM life_signals WHERE dedup_key LIKE 'computer_refused:%' AND consumed_at IS NULL AND episode_id IS NULL")
+            for one in self._requests(hours=48):
                 self.tell(being_id=one["being_id"], category="approval_decision", severity="urgent" if mode == "always" else "normal",
                           title=f"Creator {'always allows Computer Use now' if mode == 'always' else 'has switched Computer Use off'}",
                           summary=f"Your request: {one['reason']}", dedup_key=f"computer_use:{one['requested_at']}")
@@ -185,7 +188,7 @@ class ComputerController:
 
     def status(self) -> dict[str, Any]:
         mode = str(self.config.computer_use_mode or "ask").lower()
-        if mode in ("always", "off") and self._requests():
+        if mode in ("always", "off") and self._requests(hours=48) or mode == "always" and self.store.query_one("SELECT 1 FROM kv WHERE key LIKE ? AND value != '\"\"' LIMIT 1", (KV_REFUSED + "%",)):
             self._answered_by_the_mode(mode)
         requests = self._requests() if mode == "ask" else []
         grants = self._grants()
@@ -295,7 +298,10 @@ class ComputerController:
             ended = [row["id"] for row in self.store.query("SELECT id FROM beings")] if "" in had else had
             self.store.kv_set(KV_GRANT, {})
             if not keep_requests:
-                ended = [*ended, *(r["being_id"] for r in self._requests())]
+                for one in self._requests():
+                    ended.append(one["being_id"])
+                    self.tell(being_id=one["being_id"], category="approval_decision", severity="normal", title="Creator has stopped Computer Use for everybody",
+                              summary=f"Your request: {one['reason']}", dedup_key=f"computer_refused:{one['requested_at']}")
                 self.store.kv_set(KV_PENDING, {})
             for being_id in ended:
                 self.store.kv_set(KV_REFUSED + being_id, "has stopped Computer Use for everybody")
