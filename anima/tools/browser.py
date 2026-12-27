@@ -231,7 +231,8 @@ class LocalPlaywrightController:
         self.idle_timeout = float(idle_timeout)
         self.viewport = {"width": int(viewport_w), "height": int(viewport_h)}
         self._q: queue.Queue[tuple[str, str, dict[str, Any], queue.Queue[dict[str, Any]], threading.Event] | None] = queue.Queue()
-        self._tag = f"--anima-browser={uuid.uuid4().hex}"  # Chromium does not know it, but its process can be found by it
+        self._tag = ""
+        self._retired: threading.Thread | None = None
         self._busy_since = 0.0
         self._thread: threading.Thread | None = None
         self._start_lock = threading.Lock()
@@ -243,8 +244,29 @@ class LocalPlaywrightController:
                 raise RuntimeError("Browser controller has been closed.")
             if self._thread is not None and self._thread.is_alive():
                 return
-            self._thread = threading.Thread(target=self._worker_loop, name="anima-playwright", daemon=True)
-            self._thread.start()
+            self._start_worker()
+
+    def _start_worker(self) -> None:
+        self._tag = f"--anima-browser={uuid.uuid4().hex}"
+        self._thread = threading.Thread(target=self._worker_loop, args=(self._tag,), name="anima-playwright", daemon=True)
+        self._thread.start()
+
+    def _recover_stalled_worker(self) -> None:
+        with self._start_lock:
+            if self._closed or not self._thread or not self._busy_since or time.monotonic() - self._busy_since <= self.limit:
+                return
+            # A hung renderer can hold Playwright indefinitely. Usually
+            # stopping this one tagged browser lets its worker continue.
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                if subprocess.run(["pkill", "-KILL", "-f", "--", self._tag], capture_output=True, timeout=5).returncode == 0:
+                    return
+            # Hosts without pkill still need to serve the other residents.
+            # Allow one replacement. The old worker releases its own browser
+            # when the call returns and can never take another queued action.
+            if self._retired is None or not self._retired.is_alive():
+                self._retired = self._thread
+                self._busy_since = 0.0
+                self._start_worker()
 
     def execute(self, session_id: str, action: str, args: dict[str, Any]) -> dict[str, Any]:
         if not playwright_available():
@@ -260,20 +282,18 @@ class LocalPlaywrightController:
             return reply_q.get(timeout=self.patience)
         except queue.Empty:
             gave_up.set()  # if it has not begun yet, it must not be carried out behind her back
-            if self._busy_since and time.monotonic() - self._busy_since > self.limit:
-                # Playwright waits without a limit for a page with an endless loop, and all residents with it. The next action starts a new browser.
-                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                    subprocess.run(["pkill", "-KILL", "-f", "--", self._tag], capture_output=True, timeout=5)
-            return {"ok": False, "error": "Browser action timed out after 70s. Look at the page with action='snapshot' before you repeat it."}
+            self._recover_stalled_worker()
+            return {"ok": False, "error": f"Browser action timed out after {self.patience:g}s. Look at the page with action='snapshot' before you repeat it."}
 
     def close(self) -> None:
-        self._closed = True
-        if self._thread is not None and self._thread.is_alive():
+        with self._start_lock:
+            self._closed = True
+            active = self._thread
+        if active is not None and active.is_alive():
             self._q.put(None)
-            self._thread.join(timeout=5.0)
-        self._thread = None
+            active.join(timeout=5.0)
 
-    def _worker_loop(self) -> None:
+    def _worker_loop(self, tag: str) -> None:
         pw_cm = None
         pw = None
         browser = None
@@ -322,7 +342,7 @@ class LocalPlaywrightController:
                 try:
                     browser = pw.chromium.launch(
                         headless=True,
-                        args=[self._tag, "--disable-dev-shm-usage", "--no-sandbox", "--block-new-web-contents",  # nobody would see a second window
+                        args=[tag, "--disable-dev-shm-usage", "--no-sandbox", "--block-new-web-contents",  # nobody would see a second window
                               f"--host-resolver-rules={_resolver_rules()}"],
                     )
                 except BaseException:  # it is not installed yet, for example. No second Playwright can begin on this thread before this one has ended
@@ -468,7 +488,7 @@ class LocalPlaywrightController:
             return page.get_by_text(raw, exact=False).first
 
         try:
-            while True:
+            while self._thread is threading.current_thread():
                 try:
                     item = self._q.get(timeout=30.0)
                 except queue.Empty:
@@ -598,7 +618,9 @@ class LocalPlaywrightController:
                         _teardown_session(sid)
                     reply_q.put({"ok": False, "error": f"Browser action '{act}' failed: {exc}"})
                 finally:
-                    self._busy_since = 0.0
+                    with self._start_lock:
+                        if self._thread is threading.current_thread():
+                            self._busy_since = 0.0
         finally:
             _teardown_all()
 

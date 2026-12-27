@@ -565,9 +565,26 @@ def _only_for_the_owner(path: Path) -> None:
                 pass
 
 
+# Restrict maintenance to the names written by backup(). A personal copy
+# such as anima-personal-backup.db also matches eight and six wildcards.
+_COPY_STAMP = "anima-" + "[0-9]" * 8 + "-" + "[0-9]" * 6
+
+
+def automatic_copies(folder: Path, kind: str | None = None) -> Iterator[Path]:
+    for suffix in (("", "-damaged") if kind is None else (kind,)):
+        for path in folder.glob(f"{_COPY_STAMP}{suffix}.db"):
+            if not path.is_symlink() and path.is_file():
+                yield path
+
+
 def _remove_unfinished(backups_dir: Path) -> None:
     """Delete what is left of copies that broke off. Earlier builds gave them the name of a finished one from the start."""
-    for path in sorted(backups_dir.glob("anima-????????-??????*")):  # a copy comes before its own journal
+    names = (".db", "-damaged.db", "-*.part")
+    paths = (path for suffix in names for journal in ("", "-journal")
+             for path in backups_dir.glob(f"{_COPY_STAMP}{suffix}{journal}"))
+    for path in sorted(paths):  # a copy comes before its own journal
+        if path.is_symlink() or not path.is_file():
+            continue
         try:
             if path.name.endswith("-journal"):
                 broken = not Path(str(path).removesuffix("-journal")).exists()
@@ -813,9 +830,9 @@ class Store:
         """
         backups_dir.mkdir(parents=True, exist_ok=True)
         _remove_unfinished(backups_dir)
-        for path in backups_dir.glob("anima-*.db"):  # earlier builds have left them readable for everybody
+        for path in automatic_copies(backups_dir):  # earlier builds have left them readable for everybody
             _only_for_the_owner(path)
-        copies = [copy for kind in ("-damaged", "") for copy in sorted(backups_dir.glob(f"anima-????????-??????{kind}.db"), key=age_of_copy)]
+        copies = [copy for kind in ("-damaged", "") for copy in sorted(automatic_copies(backups_dir, kind), key=age_of_copy)]
         while len(copies) > 2 and shutil.disk_usage(backups_dir).free < 1.2 * self.db_path.stat().st_size:
             copies.pop(0).unlink(missing_ok=True)  # there is no room, and a copy of today is worth more than the oldest one
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -835,7 +852,7 @@ class Store:
             for path in (part, f"{part}-journal"):
                 Path(path).unlink(missing_ok=True)
             raise
-        for old in sorted(backups_dir.glob(f"anima-????????-??????{kind}.db"), key=age_of_copy)[:-keep]:
+        for old in sorted(automatic_copies(backups_dir, kind), key=age_of_copy)[:-keep]:
             try:
                 old.unlink()
             except OSError:

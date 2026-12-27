@@ -294,8 +294,8 @@ class FederationHub:
         self._http_server: ThreadingHTTPServer | None = None
         self._http_thread: threading.Thread | None = None
         self.listen_error = ""
-        if not self.store.kv_get("upgrade:federation_guests"):
-            with self.store.tx():
+        with self.store.tx():
+            if not self.store.kv_get("upgrade:federation_guests"):
                 for row in self.store.query("SELECT key FROM kv WHERE key GLOB 'fed_reply:*' OR key GLOB 'fed_dialog:*'"):
                     owner = json.loads(row["key"].split(":", 1)[1])[0]
                     if owner[:1] == "\x1f":  # they wait for an entry, and earlier builds have not noted with which token they came

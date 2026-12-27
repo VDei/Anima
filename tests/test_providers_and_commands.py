@@ -264,6 +264,19 @@ def test_copies_from_a_clock_that_ran_fast_do_not_push_out_new_ones(home, day, c
     assert named[0] == new.name and len(named) == 3 and (folder / "anima-before-update.db").exists()
 
 
+def test_only_automatic_copies_are_counted_and_rotated(home):
+    folder = home.config.backups_dir
+    made = home.store.backup(folder)
+    personal = {"anima-personal-backup.db": made.read_bytes(), "anima-personal-export.db": b"private",
+                "anima-20260101-010101-notes.db": b"notes"}
+    for name, content in personal.items():
+        (folder / name).write_bytes(content)
+    assert cli._copies(home.config) == [made]
+    home.store.backup(folder, keep=1)
+    for name, content in personal.items():
+        assert (folder / name).read_bytes() == content
+
+
 def test_the_rest_of_a_stopped_backup_goes_but_one_in_progress_stays(home):
     folder = home.config.backups_dir
     folder.mkdir()
@@ -637,7 +650,7 @@ def test_what_the_cloud_refuses_goes_to_a_local_model_without_tools_too(home, se
     assert letters(home) == ["It was a dark night."]
 
 
-@pytest.mark.parametrize("looked_up", [False, True, "in vain", "found nothing", "there is none"])
+@pytest.mark.parametrize("looked_up", [False, True, "in vain", "found nothing", "there is none", "unavailable", "incomplete"])
 def test_a_model_without_tools_invents_no_report_of_a_task(home, service, looked_up):
     """The one that can look things up is away for a moment. What is known already may still be written down. A search that has failed is nothing."""
     asked = []
@@ -649,15 +662,22 @@ def test_a_model_without_tools_invents_no_report_of_a_task(home, service, looked
         asked.append(body)
         if len(asked) == 1 and looked_up:
             tool = {"name": "list_notes", "arguments": "{}"} if looked_up is True else {"name": "web_search" if looked_up == "in vain" else "recall", "arguments": '{"query": "museum"}'}
-            tool = {"name": "connectors", "arguments": '{"action": "email_bills"}'} if looked_up == "there is none" else tool
+            tool = {"name": "connectors", "arguments": '{"action": "email_bills"}'} if looked_up in ("there is none", "unavailable", "incomplete") else tool
             return 200, {"choices": [{"message": {"tool_calls": [{"id": "1", "function": tool}]}}]}
         return 503, {"error": "overloaded"}
 
     connect(home, service(serve), "openai:cloud")
     home.set_model("ollama:gemma3", being_id="primary", role="fallback")
     home.config.connectors_enabled = True
+    def inbox(*args, warnings, **kwargs):
+        if looked_up == "unavailable":
+            raise OSError("mailbox not responding")
+        if looked_up == "incomplete":
+            warnings.append("Inbox unavailable. IMAP settings are incomplete.")
+        return []
+
     with patch.object(registry, "web_search", return_value={"ok": False, "error": "All search backends returned nothing", "results": []}), \
-            patch.object(home.email_channel, "read_recent_summaries", return_value=[]):
+            patch.object(home.email_channel, "read_recent_summaries", side_effect=inbox):
         task = home.subagents.start(being_id="primary", goal="Is the museum open on Sundays?", run_async=False)
     known = looked_up in (True, "there is none")  # that there is no bill is an answer as well
     assert len(asked) > bool(looked_up)
@@ -1787,11 +1807,14 @@ def test_an_edit_that_prints_without_end_does_not_fill_the_memory(tmp_path, monk
 
 @pytest.mark.skipif(sys.platform == "win32", reason="sh")
 def test_a_command_that_times_out_is_stopped_and_what_it_has_left_behind_is_not(tmp_path):
-    beat = "while true; do echo x >> {}; sleep 0.05; done"
+    # Even if the timeout implementation breaks, leave no endless test jobs.
+    beat = "n=0; while [ $n -lt 900 ] && [ ! -e finished ]; do n=$((n+1)); echo x >> {}; sleep 0.05; done"
     (tmp_path / "own_group.py").write_text("""import os, signal, sys, time
 os.setpgid(0, 0)
 signal.signal(signal.SIGTERM, lambda *args: (open("saved", "w").close(), sys.exit()))
-while True:
+for n in range(900):
+    if os.path.exists("finished"):
+        break
     print("x", file=open("group", "a"))
     time.sleep(0.05)
 """)
@@ -1819,9 +1842,11 @@ while True:
         assert said["done"]["ok"] and said["done"]["stdout"] == "started\n" and "background" in said["done"]["note"]
         os.kill(int(said["quick"]["stdout"]), 0)  # it lives
     finally:
+        (tmp_path / "finished").touch()
         for pid in ((tmp_path / "pid").read_text(), said.get("quick", {}).get("stdout")):
             if pid:
-                os.kill(int(pid), 9)
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(int(pid), 9)
 
 
 # ---- her own code

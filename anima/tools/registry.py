@@ -60,6 +60,7 @@ class ToolContext:
     unconfirmed_writes: set[str] = field(default_factory=set)
     attachment_pending: bool = False
     told_peers: set[tuple[str, ...]] = field(default_factory=set)  # home, resident, thread and words of each letter to another home
+    lookup_verified: bool | None = None  # last lookup, including verified empty results
 
 
 def _same_room_file(room: BeingRoom, first: str, second: str) -> bool:
@@ -687,7 +688,7 @@ NO_ACCOUNT = "Finished waking."
 
 
 _NOTHING = frozenset({"", "none", "null", "nothing", "n/a", "no", "-"})  # as models fill a field that they do not need
-_CLOCK_RE = re.compile(r"(?:(\d{4})-(\d\d)-(\d\d)[T ]\s*)?(\d{1,2})(?::(\d\d))?(?::\d\d(?:\.\d+)?)?\s*(?:([ap])\.?m\.?)?\s*(z|utc|gmt|[+-]\d\d(?::?\d\d)?)?(?:\s*([a-z]{1,9}))?", re.IGNORECASE)
+_CLOCK_RE = re.compile(r"(?:(\d{4})-(\d\d)-(\d\d)[T ]\s*)?(\d{1,2})(?::(\d\d))?(?::[0-5]\d(?:\.\d+)?)?\s*(?:([ap])\.?m\.?)?\s*(z|utc|gmt|[+-]\d\d(?::?\d\d)?)?(?:\s*([a-z]{1,9}))?", re.IGNORECASE)
 
 
 def _odd_word(said: str, now: datetime, zone: tzinfo | None) -> str:
@@ -704,9 +705,15 @@ def hours_until(said: str, now: datetime, zone: tzinfo | None, since: str = "") 
     if not match or not (match[5] or match[6]):  # 9 can be hours as well
         return 0.0
     named = (match[7] or "").upper().replace(":", "")
-    here = now.astimezone(timezone.utc if named in ("Z", "UTC", "GMT") else datetime.strptime(named.ljust(5, "0"), "%z").tzinfo if named else zone)
-    day = {"year": int(match[1]), "month": int(match[2]), "day": int(match[3])} if match[1] else {}
+    if match[6] and not 1 <= int(match[4]) <= 12:
+        return 0.0
     try:
+        # A model may name a syntactically plausible but invalid offset.
+        # Treat that like any unreadable time, including on episode replay.
+        if named:
+            zone = timezone.utc if named in ("Z", "UTC", "GMT") else datetime.strptime(named.ljust(5, "0"), "%z").tzinfo
+        here = now.astimezone(zone)
+        day = {"year": int(match[1]), "month": int(match[2]), "day": int(match[3])} if match[1] else {}
         at = here.replace(hour=int(match[4]) % 12 + 12 * (match[6] in "pP") if match[6] else int(match[4]), minute=int(match[5] or 0), second=0, microsecond=0, fold=0, **day)
         if since and any(datetime.fromisoformat(since.replace("Z", "+00:00")) < one <= now for one in (at, *([] if day or now - at > timedelta(hours=-21) else [at - timedelta(days=1)]))):
             return 0.01
@@ -804,6 +811,7 @@ def not_done(result: str) -> bool:
 
 
 def execute_tool(ctx: ToolContext, name: str, args: dict[str, Any]) -> str:
+    ctx.lookup_verified = None
     ctx.config.refresh()  # `anima server-mode off` must also reach a waking that is already under way
     # Some local models write "false", which would count as true.
     args = {**args, **{key: _parse_bool(args[key], default=args[key]) for key in _BOOLEANS.get(name, ()) if isinstance(args.get(key), str)}}
@@ -1000,6 +1008,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if number := re.fullmatch(r"\W*message\W*(\d{1,18})\W*", query, re.IGNORECASE):
                 m = ctx.memory.letter(ctx.being_id, int(number[1]))
                 if not m:
+                    ctx.lookup_verified = False
                     return f"You have neither written nor read a message #{number[1]}."
                 size = len(m["content"])
                 start = max(0, min(size, int(args.get("offset") or 0)))
@@ -1057,6 +1066,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 (ctx.being_id, title),
             )
             if not row:
+                ctx.lookup_verified = False
                 return f"No note titled '{title}'."
             out = f"# {row['title']} (updated {_wake_time(row['updated_at'], ctx.config.get_timezone())})\n\n{row['content']}"
             links = ctx.memory.note_links(ctx.being_id, row["title"], row["content"])
@@ -1186,12 +1196,14 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             return wrap_untrusted_external(f"browser:{act}", str(res.get("summary") or "Done."))
 
         if name == "feeds":
+            ctx.lookup_verified = False
             if not ctx.config.web_enabled:
                 return "Web access is currently disabled in config."
             fm = ctx.feeds or FeedManager(ctx.store)
             act = str(args.get("action") or "").strip().lower()
             if act == "list":
                 rows = fm.list_feeds(ctx.being_id)
+                ctx.lookup_verified = True
                 if not rows:
                     return "No RSS/Atom feeds subscribed yet."
                 return wrap_untrusted_external("feeds:list", "\n".join(f"- [{r['id']}] {r['title']}: {r['url']}" for r in rows))
@@ -1203,7 +1215,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if act == "unsubscribe":
                 return fm.unsubscribe(ctx.being_id, str(args.get("url") or args.get("title") or ""))
             if act == "read":
-                return wrap_untrusted_external("feeds:read", fm.read_feeds(ctx.being_id, url=str(args.get("url") or ""), offset=max(0, int(args.get("offset") or 0))))
+                content, ctx.lookup_verified = fm.read_with_status(
+                    ctx.being_id, url=str(args.get("url") or ""), offset=max(0, int(args.get("offset") or 0)))
+                return wrap_untrusted_external("feeds:read", content)
             return f"Unknown feeds action '{act}'."
 
         if name == "computer_use":
@@ -1321,7 +1335,9 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     return "Your workspace room is currently empty."
                 return "\n".join(f"- {f['path']} ({f['size']} bytes)" for f in files)
             if action == "read":
-                return room.read_file(str(args.get("path") or ""), offset=_whole(args.get("offset"), 0))
+                content, ctx.lookup_verified = room.read_with_status(
+                    str(args.get("path") or ""), offset=_whole(args.get("offset"), 0))
+                return content
             if action == "write":
                 path = str(args.get("path") or "")
                 key = os.path.normpath(path.strip().lstrip("/"))
@@ -1418,7 +1434,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 count_row = ctx.store.query_one("SELECT COUNT(*) AS n FROM beings")
                 if count_row and int(count_row["n"]) >= int(ctx.config.max_beings):
                     return f"Home limit reached ({ctx.config.max_beings} beings)."
-                proposed_name = str(args.get("proposed_name") or "").strip()[:64] or "Newcomer"
+                proposed_name = " ".join(str(args.get("proposed_name") or "").split())[:64].rstrip() or "Newcomer"
                 if any(one_key(one["name"]) == one_key(proposed_name) for one in ctx.store.query("SELECT name FROM beings")):
                     raise ValueError(f"Somebody here is called '{proposed_name}' already, so nobody was created. Propose another name.")
                 kind = str(args.get("kind") or "companion")
@@ -1574,13 +1590,15 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 )
             if act == "search":
                 oid = int(args["output_id"]) if args.get("output_id") is not None else None
-                return buf.search(
+                matches = buf.search(
                     ctx.being_id,
                     str(args.get("query") or ""),
                     output_id=oid,
                     limit=int(args.get("limit") or 5),
                     secret=t_key,
                 )
+                ctx.lookup_verified = matches.startswith(("Matches for ", "Matches in output #"))
+                return matches
             return f"Unknown inspect_output action '{act}'."
 
         if name == "skill":
@@ -1612,6 +1630,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if act == "search":
                 hits = sm.find_relevant(str(args.get("query") or ""), limit=5, min_score=0.08)
                 if not hits:
+                    ctx.lookup_verified = False
                     return "No matching skills found."
                 return "\n".join(f"- `{s['slug']}` ({s['relevance']:.2f}) — **{s['name']}**: {s['summary']}" for s in hits)
             if act == "archive":
@@ -1644,13 +1663,16 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             return f"Delivered peer message to '{res['peer']}'{tag} (thread={res.get('thread_id')}, exchange #{res.get('turn')})."
 
         if name == "connectors":
+            ctx.lookup_verified = False
             if ctx.connectors is None:
                 return "Connectors are not initialized."
             if not ctx.config.connectors_enabled:
                 return "Connectors are currently disabled by your creator."
             act = str(args.get("action") or "status").strip().lower()
             if act == "status":
-                return json.dumps(ctx.connectors.status(), ensure_ascii=False, indent=2)
+                state = ctx.connectors.status()
+                ctx.lookup_verified = True
+                return json.dumps(state, ensure_ascii=False, indent=2)
             from .connectors import NO_CALENDAR, TEXT_ONLY_COMMAND, connector_page, needs_a_shell
             try:
                 offset = max(0, int(args.get("offset") or 0))
@@ -1668,6 +1690,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     preps = upcoming_meeting_prep(evs, within_minutes=w_mins)
                     if any(ev.get("only_text") for ev in evs):
                         warnings.append(TEXT_ONLY_COMMAND)
+                    ctx.lookup_verified = bool(preps[offset:]) or not warnings
                     if not preps and not warnings:
                         return f"No upcoming meetings within the next {w_mins} minutes."
                     lines = [
@@ -1685,6 +1708,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     hours_ahead=hours, hours_behind=0, today=act == "calendar_today", offset=offset,
                     conflicts_only=act == "calendar_conflicts",
                 )
+                found = cal["conflicts"] if act == "calendar_conflicts" else cal["events"]
+                ctx.lookup_verified = bool(found[offset:]) or not cal.get("warnings")
                 if act == "calendar_conflicts" and not cal["conflicts"] and not cal.get("warnings"):
                     return "No overlapping calendar conflicts detected."
                 advice = "\nYou can propose one with connectors(action='propose_source')." if NO_CALENDAR in cal["warnings"] else ""
@@ -1707,6 +1732,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 if len(items) >= 15:
                     warnings.append("Only the newest 15 messages are read here. Older ones stay in the mailbox.")
                 some = bool(items)
+                ctx.lookup_verified = some or not warnings
                 if act == "email_bills":
                     items = [x for x in items if (x.get("triage") or {}).get("category") in ("bill_invoice", "account_update")]
                 if not items:
@@ -1726,6 +1752,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     limit=int(args.get("limit") or 10),
                     offset=offset,
                 )
+                ctx.lookup_verified = True
                 page = connector_page(f"github:{gh['repo'] or 'notifications'}", gh["lines"], [], offset, limit=25,
                                       empty="Nothing found." if act == "github_notifications" else "None is open. Closed and merged ones are not listed here.")
                 if gh["more"] and "Repeat this connector action" not in page:
@@ -1925,13 +1952,16 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 return "Background subagent runner is not available."
             act = str(args.get("action") or "list").strip().lower()
             if act == "start":
+                notify = _parse_bool(args.get("notify_when_done"), default=False)
                 res = ctx.subagents.start(
                     being_id=ctx.being_id,
                     goal=str(args.get("goal") or ""),
                     mode=str(args.get("mode") or "research"),
                     parent_episode_id=ctx.episode_id,
                     # Without a daemon the report is the answer to this very call, and must not wake her again.
-                    notify_when_done=ctx.subagents.world.daemon_running and _parse_bool(args.get("notify_when_done"), default=False),
+                    notify_when_done=ctx.subagents.world.daemon_running and notify,
+                    # A matching job in another process returns no inline report.
+                    notify_existing=notify,
                     # Short-lived CLI commands close their World after the wake.
                     run_async=ctx.subagents.world.daemon_running,
                 )

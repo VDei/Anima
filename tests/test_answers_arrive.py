@@ -1822,7 +1822,7 @@ def test_an_earlier_hour_than_possible_is_told_to_him(home):  # noqa: F811
     ("2026-12-27T12:37", "2026-12-31T08:30:00Z", 91 + 53 / 60), ("2026-12-27T12:37", "2026-12-27 18:00 EET", 3 + 23 / 60), ("2026-12-27T12:37", "18:00 UTC", 5 + 23 / 60),
     ("2026-12-27T12:37", "18:00+05:30", 23 + 53 / 60), ("2026-12-27T12:37", "6 pm", 3 + 23 / 60), ("2026-12-27T12:37", "6:30 p.m.", 3 + 53 / 60), ("2026-12-27T12:37", "12 AM", 9 + 23 / 60),
     ("2026-03-28T19:00", "08:00", 10), ("2026-10-24T18:00", "08:00", 12),  # in these nights the clocks change
-    *(("2026-12-27T12:37", none, 0) for none in ("2026-12-26 08:00", "25:00", "9", "tomorrow at 9", "2026-02-30 10:00", "0000-01-01 10:00", "18:00 o'clock")),
+    *(("2026-12-27T12:37", none, 0) for none in ("2026-12-26 08:00", "25:00", "9", "tomorrow at 9", "2026-02-30 10:00", "0000-01-01 10:00", "18:00 o'clock", "10:00+24:00", "11:00-03:60", "13 pm", "00:45 am", "10:31:99")),
 ])
 def test_the_home_counts_the_hours_until_a_time_on_the_clock(now, said, hours):
     """`Remind me tomorrow at eight`, he wrote on the evening before summer time. She counted eleven hours, and he missed his train."""
@@ -3779,3 +3779,16 @@ def test_say_tells_that_the_letter_is_stored(home, capsys, paused):  # noqa: F81
             patch.object(home, "handle_creator_input", home.handle_creator_input if paused else Mock(return_value=skipped)):
         assert cli.main(["say", "Hello"]) == 0
     assert "Letter stored" in capsys.readouterr().out
+
+
+def test_a_bad_utc_offset_does_not_trap_a_saved_sleep_call(home):  # noqa: F811
+    home.router.complete_with_failover.side_effect = [
+        tool("message_creator", text="All right."),
+        tool("sleep", summary="Plan", wake_at="10:00+24:00"),
+        tool("sleep", summary="Corrected", wake_in_hours=3),
+    ]
+    home.handle_creator_input("Please remember the appointment.", wake_async=False)
+    assert "Sleep deferred" in str(conversation(home))
+    assert home.get_being()["status"] == "sleeping"
+    assert in_hours(2.9) < home.get_being()["next_wake_at"] < in_hours(3.1)
+    assert not home.store.query("SELECT id FROM episodes WHERE status='running'")

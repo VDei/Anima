@@ -175,49 +175,51 @@ def update_being_identity(
     value: Any,
     episode_id: int | None = None,
 ) -> dict[str, Any]:
-    row = store.query_one("SELECT * FROM beings WHERE id = ?", (being_id,))
-    if not row:
-        raise ValueError(f"Unknown being: {being_id}")
-    identity = json.loads(row["identity"])
-    new_name = row["name"]
-
-    valid_sections = {"name", "narrative", "voice", "tts_voice", "values", "rules", "languages", "voice_anchor"}
-    if section not in valid_sections:
-        raise ValueError(f"Unknown self section '{section}'. Allowed: {', '.join(sorted(valid_sections))}")
-
-    cleaned = " ".join(str(value).split()) if section == "name" else str(value).strip()
-    room = {"name": 64, "voice_anchor": 320}.get(section, 2000)
-    if section in ("values", "rules"):
-        items = value if isinstance(value, list) else [ln.strip(" -•\t") for ln in cleaned.splitlines()]
-        items = [str(x).strip() for x in items if str(x).strip()]
-        if len(items) > 12:
-            raise ValueError(f"These are {len(items)} {section}, and there is room for 12. Nothing was changed.")
-        identity[section] = items
-    elif len(cleaned) > room:
-        raise ValueError(f"Your text has {len(cleaned):,} characters, and '{section}' has room for {room:,}. Nothing was changed.")
-    elif section == "name":
-        if not cleaned:
-            raise ValueError("Name cannot be empty")
-        if any(one["id"] != being_id and one_key(one["name"]) == one_key(cleaned) for one in store.query("SELECT id, name FROM beings")):
-            raise ValueError(f"Somebody here is called '{cleaned}' already, and nobody could tell the two of you apart. Nothing was changed. Choose another name.")
-        identity["name"] = cleaned
-        new_name = cleaned
-    elif section == "voice_anchor":
-        if not cleaned:
-            raise ValueError("A voice anchor cannot be empty")
-        identity["voice_anchors"] = [*(identity.get("voice_anchors") or []), cleaned][-4:]
-    elif section == "tts_voice" and cleaned:  # empty: the voice of the home
-        from ..tts import CHIRP3_VOICES, normalize_voice_name
-
-        identity[section] = normalize_voice_name(cleaned, default="")
-        if not identity[section]:
-            raise ValueError(f"There is no voice '{cleaned}'. Nothing was changed. The voices are {', '.join(CHIRP3_VOICES)}.")
-    else:
-        identity[section] = cleaned
-
-    snap = json.dumps(identity, ensure_ascii=False)
-    now = utc_now()
+    # Read, validate and save the entire identity under one write lock.
+    # A simultaneous edit must neither claim the same name nor undo a rename.
     with store.tx() as c:
+        row = store.query_one("SELECT * FROM beings WHERE id = ?", (being_id,))
+        if not row:
+            raise ValueError(f"Unknown being: {being_id}")
+        identity = json.loads(row["identity"])
+        new_name = row["name"]
+
+        valid_sections = {"name", "narrative", "voice", "tts_voice", "values", "rules", "languages", "voice_anchor"}
+        if section not in valid_sections:
+            raise ValueError(f"Unknown self section '{section}'. Allowed: {', '.join(sorted(valid_sections))}")
+
+        cleaned = " ".join(str(value).split()) if section == "name" else str(value).strip()
+        room = {"name": 64, "voice_anchor": 320}.get(section, 2000)
+        if section in ("values", "rules"):
+            items = value if isinstance(value, list) else [ln.strip(" -•\t") for ln in cleaned.splitlines()]
+            items = [str(x).strip() for x in items if str(x).strip()]
+            if len(items) > 12:
+                raise ValueError(f"These are {len(items)} {section}, and there is room for 12. Nothing was changed.")
+            identity[section] = items
+        elif len(cleaned) > room:
+            raise ValueError(f"Your text has {len(cleaned):,} characters, and '{section}' has room for {room:,}. Nothing was changed.")
+        elif section == "name":
+            if not cleaned:
+                raise ValueError("Name cannot be empty")
+            if any(one["id"] != being_id and one_key(one["name"]) == one_key(cleaned) for one in store.query("SELECT id, name FROM beings")):
+                raise ValueError(f"Somebody here is called '{cleaned}' already, and nobody could tell the two of you apart. Nothing was changed. Choose another name.")
+            identity["name"] = cleaned
+            new_name = cleaned
+        elif section == "voice_anchor":
+            if not cleaned:
+                raise ValueError("A voice anchor cannot be empty")
+            identity["voice_anchors"] = [*(identity.get("voice_anchors") or []), cleaned][-4:]
+        elif section == "tts_voice" and cleaned:  # empty: the voice of the home
+            from ..tts import CHIRP3_VOICES, normalize_voice_name
+
+            identity[section] = normalize_voice_name(cleaned, default="")
+            if not identity[section]:
+                raise ValueError(f"There is no voice '{cleaned}'. Nothing was changed. The voices are {', '.join(CHIRP3_VOICES)}.")
+        else:
+            identity[section] = cleaned
+
+        snap = json.dumps(identity, ensure_ascii=False)
+        now = utc_now()
         c.execute("UPDATE beings SET name = ?, identity = ? WHERE id = ?", (new_name, snap, being_id))
         c.execute(
             "INSERT INTO identity_history(being_id, episode_id, section, identity_snapshot, created_at) "
@@ -275,6 +277,10 @@ class BeingRoom:
         return out
 
     def read_file(self, rel_path: str, *, offset: int = 0, part: int = 6000) -> str:
+        return self.read_with_status(rel_path, offset=offset, part=part)[0]
+
+    def read_with_status(self, rel_path: str, *, offset: int = 0, part: int = 6000) -> tuple[str, bool]:
+        """Keep a document extraction failure distinct from the words inside a file."""
         target = self._safe_path(rel_path)
         if not target.exists() or not target.is_file():
             raise FileNotFoundError(f"No file at '{rel_path}'")
@@ -293,8 +299,8 @@ class BeingRoom:
                     end = f", up to page {pages[-1]}{of}. Later ones can be seen with action='view_page'" if pages else ""
                     trunc = f"\n\n...[truncated, only the first {len(res['text']):,}{of_all} characters are kept{end}]"
                 header = f"[Extracted {res['kind'].upper()} text from '{rel_path}'{meta} via {res['extractor']}]"
-                return f"{header}\n\n{wrap_untrusted_document(target.name, res['text'] + trunc)}"
-            return f"Could not extract text from '{rel_path}': {res.get('note') or 'no readable text found.'}"
+                return f"{header}\n\n{wrap_untrusted_document(target.name, res['text'] + trunc)}", True
+            return f"Could not extract text from '{rel_path}': {res.get('note') or 'no readable text found.'}", False
         from ..tools.documents import MAX_DOC_BYTES, wrap_untrusted_document
         from ..tools.web import guess_charset, page_text
 
@@ -317,14 +323,14 @@ class BeingRoom:
             chunk = decoder.decode(data, final=offset + len(data) >= size)
             end = offset + len(data) - len(decoder.getstate()[0])
             more = f" Continue with room_file read offset={end}." if end < size else ""
-            return f"[Bytes {offset}..{end} of {size}.{more}]\n" + (wrap_untrusted_document(target.name, chunk) if inbox else chunk)
+            return f"[Bytes {offset}..{end} of {size}.{more}]\n" + (wrap_untrusted_document(target.name, chunk) if inbox else chunk), True
         if offset:
             raise ValueError("Offset is only available for large text files.")
         data = target.read_bytes()
         if b"\x00" in data[:4096] and not guess_charset(data).startswith("utf-16"):
             raise ValueError("This attachment is not a text file." if inbox else "This is not a text file.")
         text = page_text(data, None).replace("\r\n", "\n").replace("\r", "\n")  # a table of Excel is in the encoding of its Windows, in whatever folder it lies
-        return wrap_untrusted_document(target.name, text) if inbox else text
+        return wrap_untrusted_document(target.name, text) if inbox else text, True
 
     def text_of(self, rel_path: str) -> str | None:
         """What a text file holds that is to be written. None if that is more than can be written at once."""

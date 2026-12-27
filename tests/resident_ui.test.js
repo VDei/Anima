@@ -1909,3 +1909,38 @@ test("the dialogs have a name", () => withPage({}, async (page, base) => {
     await page.keyboard.press("Escape");
   }
 }));
+
+test("a retried command keeps its id through a phone reload until edited or answered", () => withPage({}, async (page, base) => {
+  await smallHome(page, base);
+  const input = page.locator("#chat-input");
+  const ids = [];
+  await page.route(base + "/api/message", async (route) => {
+    ids.push(route.request().postDataJSON().sent_id);
+    return ids.length % 2 ? route.abort() : route.fulfill({ json: { ok: true } });
+  });
+  const send = async () => {
+    const posted = page.waitForRequest(base + "/api/message");
+    await page.click("#btn-send");
+    await posted;
+    await page.waitForFunction(() => !document.getElementById("chat-input").disabled);
+  };
+  const reload = async () => {
+    await page.reload();
+    await page.waitForFunction(() => !document.getElementById("chat-input").disabled);
+    assert.equal(await input.inputValue(), "/briefing");
+  };
+  await input.fill("/briefing");
+  await send();
+  await reload();
+  await reload();
+  await send();
+  assert.ok(ids[0] && ids[0] === ids[1]);
+  await input.fill("/briefing");
+  await send();
+  assert.ok(ids[2] !== ids[0]);
+  await reload();
+  await input.fill("");
+  await input.fill("/briefing");
+  await send();
+  assert.ok(ids[3] !== ids[2]);
+}));

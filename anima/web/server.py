@@ -24,7 +24,7 @@ from ..channels.email_channel import addresses_in
 from ..channels.telegram import TelegramBridge, wrong_setting
 from ..config import ZONES, Config
 from ..core.being import BeingRoom
-from ..core.world import HomeInUse, World, is_creator_command
+from ..core.world import DuplicateCommand, HomeInUse, World, is_creator_command
 from ..store import parse_row_id
 from ..timezones import find_zone
 from ..tools.connectors import needs_a_shell
@@ -684,6 +684,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     return
                 wake_async = bool(data.get("async", True))
                 attachments: list[dict[str, Any]] = []
+                pending: dict[Path, bytes] = {}
                 raw_imgs = data.get("images")
                 if isinstance(raw_imgs, list) and raw_imgs:
                     if is_creator_command(text):
@@ -691,8 +692,6 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                                  else "Send the command and images separately.")
                         self._send_json({"ok": False, "error": error}, 400)
                         return
-                    from ..tools.documents import validate_static_image_bytes, write_private_bytes
-
                     media_dir = world.config.home / "media"
                     valid_images = []
                     for item in raw_imgs[:4]:
@@ -719,16 +718,20 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     for raw, canon_mime, canon_ext in valid_images:
                         fname = f"web_{uuid.uuid4().hex[:12]}{canon_ext}"
                         out_path = media_dir / fname
-                        write_private_bytes(out_path, raw)
+                        pending[out_path] = raw
                         attachments.append({"kind": "image", "mime_type": canon_mime, "path": str(out_path), "filename": fname})
-                res = world.handle_creator_input(
-                    text,
-                    being_id=being_id,
-                    channel="web",
-                    wake_async=wake_async,
-                    attachments=attachments or None,
-                    seen_keys=(f"web_sent:{str(data['sent_id'])[:80]}",) if data.get("sent_id") else (),
-                )
+                try:
+                    res = world.handle_creator_input(
+                        text,
+                        being_id=being_id,
+                        channel="web",
+                        wake_async=wake_async,
+                        attachments=attachments or None,
+                        pending_downloads=pending or None,
+                        seen_keys=(f"web_sent:{str(data['sent_id'])[:80]}",) if data.get("sent_id") else (),
+                    )
+                except DuplicateCommand:
+                    res = {"ok": True, "duplicate": True, "being_id": being_id}
                 self._send_json(res, 200 if res.get("ok") else 400)
                 return
 

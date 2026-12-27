@@ -774,8 +774,19 @@
     try { sessionStorage.setItem(`anima_draft_pictures_${id}`, images.map((img) => img.name).join(", ")); } catch (_) {}
   }
   // Behind which letter he has pressed "Send", as long as the home has not answered.
-  function keepSending(id, after) {
-    try { after === null ? sessionStorage.removeItem(`anima_draft_sent_${id}`) : sessionStorage.setItem(`anima_draft_sent_${id}`, after); } catch (_) {}
+  function keepSending(id, after, request = null) {
+    if (request) unanswered.set(id, request);
+    else unanswered.delete(id);
+    try {
+      const key = `anima_draft_request_${id}`;
+      sessionStorage.removeItem(key);
+      if (after === null) sessionStorage.removeItem(`anima_draft_sent_${id}`);
+      else {
+        sessionStorage.setItem(`anima_draft_sent_${id}`, after);
+        // Attachments cannot be restored after a reload. Never save their bytes here.
+        if (request && !pendingImages.length) sessionStorage.setItem(key, JSON.stringify(request));
+      }
+    } catch (_) {}
   }
   // Or nothing if she has it already: the page was thrown away after "Send", before the home could answer.
   function unsentDraft(id, letters) {
@@ -785,7 +796,12 @@
     const sent = after !== null && last?.id > Number(after) && (keptDraft(id).trim() || "[Image attached]") === last.content;
     const lost = !sent && names;
     keepNames(id, []);
-    keepSending(id, null);
+    let request;
+    if (!sent && !lost && after !== null) {
+      try { request = JSON.parse(sessionStorage.getItem(`anima_draft_request_${id}`)); } catch (_) {}
+    }
+    if (request?.id && request.letter === JSON.stringify([keptDraft(id).trim(), []])) unanswered.set(id, request);
+    else keepSending(id, null);
     if (sent) keepDraft(id, "");
     if (lost) showToast(`${t("pictures_lost")} ${lost}`);
     return keptDraft(id);
@@ -3000,9 +3016,12 @@
   });
   $("set-theme-select")?.addEventListener("change", (e) => applyTheme(e.target.value));
   $("btn-toggle-sidebar")?.addEventListener("click", () => $("sidebar")?.classList.toggle("open"));
-  document.querySelector(".workspace").addEventListener("click", (e) => {
+  // A tap on a scrolling feed may end without a synthesized click.
+  const dismissSidebar = (e) => {
     if (!e.target.closest("#btn-toggle-sidebar")) closeSidebar();
-  });
+  };
+  document.querySelector(".workspace").addEventListener("pointerup", dismissSidebar);
+  document.querySelector(".workspace").addEventListener("click", dismissSidebar);
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") closeSidebar();
@@ -3077,7 +3096,7 @@
 
   $("chat-input").addEventListener("input", (e) => {
     keepDraft(activeBeingId, e.target.value);
-    unanswered.delete(activeBeingId);  // what he types now is another letter, also if it gets the same words
+    keepSending(activeBeingId, null);  // what he types now is another letter, also if it gets the same words
     autoSizeTextarea(e.target);
     updateSlashMenu();
   });
@@ -3118,16 +3137,15 @@
     // The home may have the letter, and only its answer got lost. If he sends it again, it has the same number and arrives once.
     const letter = JSON.stringify([text, imgs]);
     const id = unanswered.get(recipient)?.letter === letter ? unanswered.get(recipient).id : `${Date.now()}-${Math.random()}`;
-    unanswered.set(recipient, { letter, id });
+    keepDraft(recipient, input.value);  // also commands selected from the menu
     sending.add(recipient);
-    keepSending(recipient, after);
+    keepSending(recipient, after, { letter, id });
     updateResidentControls();
     try {
       const res = await api("/api/message", {
         method: "POST",
         body: JSON.stringify({ text: text || "[Image attached]", being_id: recipient, async: true, images: imgs, require_all_images: true, sent_id: id }),
       });
-      unanswered.delete(recipient);
       keepDraft(recipient, "");
       keepNames(recipient, []);
       keepSending(recipient, null);  // after an error the home may have the letter all the same

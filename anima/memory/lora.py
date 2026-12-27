@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,15 @@ def only_for_the_owner(folder: Path) -> None:
         folder.chmod(0o700)
     except OSError:  # it does not exist, or belongs to somebody else
         pass
+
+
+def _new_folder(path: Path) -> Path:
+    """A second export during training must never replace files in use."""
+    try:
+        path.mkdir(mode=0o700, parents=True)
+        return path
+    except FileExistsError:
+        return Path(tempfile.mkdtemp(prefix=path.name + "-", dir=path.parent))
 
 
 def export_lora_dataset(store: Store, being_id: str, exports_dir: Path) -> dict[str, Any]:
@@ -113,8 +123,7 @@ def export_lora_dataset(store: Store, being_id: str, exports_dir: Path) -> dict[
         })
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    out_dir = exports_dir / f"lora-{being_id}-{stamp}"
-    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    out_dir = _new_folder(exports_dir / f"lora-{being_id}-{stamp}")
     only_for_the_owner(exports_dir)
 
     # Split 90/10 train/valid (keep at least 1 in train)
@@ -165,6 +174,8 @@ def run_lora_training(
     base_model: str,
     iters: int = 120,
     min_samples: int = 8,
+    training_lock_fd: int | None = None,
+    auto_month: str = "",
 ) -> dict[str, Any]:
     """Export dataset and train a personal mlx-lm LoRA adapter on Apple Silicon."""
     import subprocess
@@ -182,8 +193,7 @@ def run_lora_training(
         }
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    adapter_out = adapters_dir / being_id / stamp
-    adapter_out.mkdir(parents=True, exist_ok=True)
+    adapter_out = _new_folder(adapters_dir / being_id / stamp)
     only_for_the_owner(adapters_dir)
 
     cmd = [
@@ -196,7 +206,9 @@ def run_lora_training(
         "--adapter-path", str(adapter_out),
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+        # On POSIX the trainer keeps the same flock if its parent exits.
+        inherited = (training_lock_fd,) if training_lock_fd is not None else ()
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600, pass_fds=inherited)
     except FileNotFoundError:
         return {"ok": False, "error": "mlx-lm is not installed. Run: pip install mlx-lm", "export": exported}
     except subprocess.TimeoutExpired:
@@ -217,6 +229,9 @@ def run_lora_training(
         "samples": exported["total_samples"],
         "trained_at": now,
     }
-    store.kv_set(f"lora_last_run:{being_id}", record)
-    store.log_event("lora_trained", record, being_id=being_id)
+    with store.tx():
+        store.kv_set(f"lora_last_run:{being_id}", record)
+        store.log_event("lora_trained", record, being_id=being_id)
+        if auto_month:
+            store.kv_set("last_auto_lora_month", auto_month)
     return record

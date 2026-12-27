@@ -650,7 +650,7 @@ def run_episode(
     config: Config,
     being_id: str,
     trigger: str = "schedule",
-    respect_pause: bool = False,
+    pending_trigger: Callable[[str], str | None] | None = None,
     signal_id: int | None = None,
     animals: Any = None,
     feeds: Any = None,
@@ -721,7 +721,7 @@ def run_episode(
         creator_sent_voice = resume.get("voice", False)
         model_spec = being["model"]
         with store.tx() as c:
-            if respect_pause and store.kv_get("paused", False):
+            if pending_trigger is not None and store.kv_get("paused", False):
                 return {"ok": True, "skipped": "paused", "being_id": being_id}
             # Main used read_at alone. Restore only input still awaiting a
             # model response so a provider error can return it to the inbox.
@@ -920,7 +920,7 @@ def run_episode(
         with store.tx() as c:
             # Prompt assembly may take time. Commit ownership and the pause
             # check together, without interrupting an already active thought.
-            if respect_pause and store.kv_get("paused", False):
+            if pending_trigger is not None and store.kv_get("paused", False):
                 return {"ok": True, "skipped": "paused", "being_id": being_id}
             if included_signal_ids:
                 # A rescan or settings change may have withdrawn a signal
@@ -940,11 +940,12 @@ def run_episode(
             # before we even read the signal list. Recheck under the same
             # write lock as the new episode. Manual wakes and interrupted
             # episodes have their own reasons to proceed.
-            if respect_pause and not c.execute(
-                "SELECT 1 FROM beings WHERE id=? AND (wake_requested_at IS NOT NULL OR next_wake_at<=?)",
-                (being_id, utc_now()),
-            ).fetchone():
-                return {"ok": True, "skipped": "not_due", "being_id": being_id}
+            if pending_trigger is not None:
+                current_trigger = pending_trigger(being_id)
+                if current_trigger is None:
+                    return {"ok": True, "skipped": "not_due", "being_id": being_id}
+                if trigger != "birth" and current_trigger != trigger:
+                    return {"ok": True, "skipped": "trigger_changed", "being_id": being_id}
             cur = c.execute(
                 "INSERT INTO episodes(being_id, trigger, status, started_at, model, system_prompt, messages, steps, habit_eligible, resume_state) "
                 "VALUES (?, ?, 'running', ?, ?, ?, ?, 0, ?, ?)",

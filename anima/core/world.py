@@ -108,11 +108,20 @@ class _HomeLock:
                 return False
             raise
 
+    def fileno(self) -> int:
+        if self._file is None:
+            raise RuntimeError("Lock is not held.")
+        return self._file.fileno()
+
     def release(self) -> None:
         if self._file is not None:
             self._file.close()
             self._file = None
         self._local.release()
+
+
+class DuplicateCommand(RuntimeError):
+    """The same web submission already claimed its action."""
 
 
 class HomeInUse(RuntimeError):
@@ -251,6 +260,8 @@ class World:
         if self.store.kv_get("upgrade:telegram_letters") or not token and self.config.has_bot(service=service):
             return  # the service may know the token, and decides it when it starts
         with self.store.tx() as c:
+            if self.store.kv_get("upgrade:telegram_letters"):
+                return
             if not token:
                 c.execute("UPDATE messages SET delivered_telegram = -1 "
                           "WHERE sender_type = 'being' AND recipient_type = 'creator' AND delivered_telegram = 0")
@@ -261,27 +272,27 @@ class World:
 
         An empty role meant "as the home has it". Now it means "none", so keep only those that the creator has cleared.
         """
-        if self.store.kv_get("upgrade:shared_models"):
-            return
-        self.store.kv_set("upgrade:shared_models", True)
-        for role, shared in (("background", self.config.background_model), ("fallback", self.config.fallback_model)):
-            if not shared:
-                continue
-            for row in self.store.query(f"SELECT id FROM beings WHERE {role}_model=''"):
-                changes = self.store.query(
-                    "SELECT detail FROM events WHERE kind='model_changed' AND detail LIKE ? ORDER BY id DESC", (f"%{row['id']}%",),
-                )
-                last = next((d for d in (json.loads(c["detail"]) for c in changes)
-                             if d.get("role") == role and row["id"] in d.get("beings", [])), None)
-                if last is None or last["model"]:
-                    with self.store.tx() as c:
+        with self.store.tx() as c:
+            if self.store.kv_get("upgrade:shared_models"):
+                return
+            for role, shared in (("background", self.config.background_model), ("fallback", self.config.fallback_model)):
+                if not shared:
+                    continue
+                for row in self.store.query(f"SELECT id FROM beings WHERE {role}_model=''"):
+                    changes = self.store.query(
+                        "SELECT detail FROM events WHERE kind='model_changed' AND detail LIKE ? ORDER BY id DESC", (f"%{row['id']}%",),
+                    )
+                    last = next((d for d in (json.loads(event["detail"]) for event in changes)
+                                 if d.get("role") == role and row["id"] in d.get("beings", [])), None)
+                    if last is None or last["model"]:
                         c.execute(f"UPDATE beings SET {role}_model=? WHERE id=? AND {role}_model=''", (shared, row["id"]))
+            self.store.kv_set("upgrade:shared_models", True)
 
     def _newest_habits_first(self) -> None:
         """Once after an upgrade. Earlier builds have kept the order of the model, which writes the newest last, and what stands last is the first to go."""
-        if self.store.kv_get("upgrade:newest_first"):
-            return
         with self.store.tx() as c:
+            if self.store.kv_get("upgrade:newest_first"):
+                return
             for row in self.store.query("SELECT being_id, profile FROM creator_habits"):
                 with contextlib.suppress(ValueError, AttributeError):  # damaged
                     profile = {key: entries[::-1] if isinstance(entries, list) else entries for key, entries in json.loads(row["profile"] or "{}").items()}
@@ -447,10 +458,26 @@ class World:
                 if delivery_current and not delivery_current():
                     raise RuntimeError("Command source changed.")
 
-            def check_command() -> str:
-                # Called inside the transaction that changes state, before
-                # any external action or asynchronous wake can start.
+            # Approval IDs have their own durable terminal state. Replaying a
+            # failed or uncertain send must never turn it into a success.
+            web_keys = seen_keys if channel == "web" and cmd not in ("/approve", "/reject") else ()
+
+            def forget_failed_command() -> None:
+                if web_keys:
+                    with self.store.tx() as c:
+                        c.executemany("DELETE FROM kv WHERE key=?", [(key,) for key in web_keys])
+
+            def validate_command() -> None:
                 check_source()
+                if any(self.store.kv_get(key) for key in web_keys):
+                    raise DuplicateCommand
+
+            def check_command() -> str:
+                # A session can survive a day or more. Retain command
+                # receipts so an old retry cannot undo a later decision.
+                validate_command()
+                for key in web_keys:
+                    self.store.kv_set(key, "command")
                 return claim_telegram_command() if claim_telegram_command else ""
 
             check_source()
@@ -521,7 +548,10 @@ class World:
 
             if cmd == "/dream":
                 try:
-                    res = self.dream_being(bid, check_command=check_command)
+                    # The wake lock serializes attempts. For web requests
+                    # commit the receipt with the memories, after the model.
+                    res = self.dream_being(bid, check_command=validate_command if web_keys else check_command,
+                                           commit_command=check_command if web_keys else None)
                 except ProviderError as exc:
                     return {"ok": False, "command": "/dream", "error": str(exc), "reply": f"Dream failed: {exc}"}
                 return {
@@ -545,8 +575,19 @@ class World:
 
             if cmd == "/voice":
                 def save_voice(key: str, value: Any) -> dict[str, Any]:
+                    duplicate = False
+
                     def change(cfg: Config) -> None:
+                        nonlocal duplicate
                         check_source()
+                        if web_keys:
+                            # Keep only receipts whose SQLite transaction may
+                            # still be missing. Do not replay an old preference.
+                            duplicate = any(k in cfg.web_voice_receipts for k in web_keys)
+                            pending = [k for k in cfg.web_voice_receipts if not self.store.kv_get(k)]
+                            cfg.web_voice_receipts = [*pending, *web_keys]
+                            if duplicate:
+                                return
                         # A config replacement can outlive a failed SQLite
                         # commit. Save its receipt in the same JSON file.
                         if receipt and cfg.telegram_voice_receipt == receipt:
@@ -561,7 +602,10 @@ class World:
                         if not result.get("ok"):
                             # mutate rolls back and reports callback errors as data.
                             check_source()
-                        return result
+                            forget_failed_command()
+                    if duplicate and result.get("ok"):
+                        raise DuplicateCommand
+                    return result
 
                 sub = arg.strip().lower()
                 if sub in ("auto", "smart"):
@@ -651,6 +695,7 @@ class World:
                         else:
                             reply = self.revoke_computer()
                     except ValueError as exc:
+                        forget_failed_command()
                         return {"ok": False, "command": cmd, "reply": str(exc)}
                 state = self.computer.status()
                 if cmd == "/deny_computer" and state["active"] and state["mode"] == "ask":
@@ -751,9 +796,13 @@ class World:
             self.config.refresh()
             if delivery_current and not delivery_current():
                 return {"ok": False, "skipped": "configuration_changed"}
-            if any(self.store.kv_get(key, False) for key in seen_keys):
-                for key in seen_keys:
-                    self.store.kv_set(key, True)
+            receipts = {key: self.store.kv_get(key) for key in seen_keys}
+            if prior := next(filter(None, receipts.values()), None):
+                # An overlapping inbox reader may have classified the sender
+                # before an address correction. Keep that receipt recoverable.
+                for key, receipt in receipts.items():
+                    if not receipt:
+                        self.store.kv_set(key, prior)
                 return {"ok": True, "duplicate": True, "being_id": bid}
             if telegram_update_id is not None:
                 dup = c.execute(
@@ -900,9 +949,17 @@ class World:
                     active.append(f"approval #{row['id']} (connecting)")
             # The daemon recovers orphaned records. Only a live worker
             # owns the task lock from queue admission to completion.
+            workers = 0
             for row in c.execute("SELECT id, status FROM background_tasks WHERE status IN ('queued','running')"):
                 if owned(self.task_lock(row["id"])):
                     active.append(f"task #{row['id']} ({row['status']})")
+                    workers += 1
+            # A cancelled task keeps its slot until the provider returns.
+            slots = sum(owned(_HomeLock(p)) for p in self.config.home.glob(".worker-slot-*.lock"))
+            if slots > workers:
+                active.append(f"background workers starting or stopping ({slots - workers})")
+            if owned(_HomeLock(self.config.home / ".lora.lock")):
+                active.append("LoRA training")
         return active
 
     def _recover_abandoned_wake(self, being_id: str) -> None:
@@ -983,54 +1040,61 @@ class World:
             self.monitors.dismiss_disabled_prompts(locked_being=being_id, before_calendar_refresh=refresh_calendar)
             if refresh_calendar:
                 self.monitors.refresh_calendar_before_wake(being_id)
-            if queued:
-                if signal_id is not None:
-                    signal = self.store.query_one(
-                        "SELECT s.consumed_at, e.status FROM life_signals s LEFT JOIN episodes e ON e.id=s.episode_id "
-                        "WHERE s.id=? AND s.being_id=?", (signal_id, being_id),
-                    )
-                    if not signal or signal["consumed_at"]:
-                        if signal and signal["status"] == "done":
-                            return {"ok": True, "skipped": "already_handled", "being_id": being_id}
-                        status = (signal or {}).get("status") or "withdrawn"
-                        return {"ok": False, "error": f"Briefing episode {status}", "being_id": being_id}
-                pending = self._pending_trigger(being_id)
-                if pending is None:
-                    return {"ok": True, "skipped": "not_due", "being_id": being_id}
-                # Queue selection already retired disabled automatic prompts.
-                # A manual briefing can be due solely through retry backoff.
-                trigger = pending
-            elif trigger in ("briefing", "life_checkin") and not self.config.life_partner_mode:
-                being_now = self.get_being(being_id)
-                if not being_now or not being_now.get("wake_requested_at"):
-                    return {"ok": True, "skipped": "automatic_prompt_disabled", "being_id": being_id}
-            if (chosen := self.store.kv_get("model_chosen")) != self._model_chosen:  # a model that rests is asked at once if he has chosen it anew
-                self._model_chosen = chosen
-                self.router.clear_cooldown()
-            ways = self._ways(being_id)
-            res = run_episode(
-                store=self.store,
-                memory=self.memory,
-                router=self.router,
-                config=self.config,
-                being_id=being_id,
-                trigger=trigger,
-                respect_pause=queued,
-                signal_id=signal_id,
-                animals=self.animals,
-                feeds=self.feeds,
-                computer=self.computer,
-                browser=self.browser,
-                connectors=self.connectors,
-                mcp=self.mcp,
-                monitors=self.monitors,
-                approvals=self.approvals,
-                subagents=self.subagents,
-                federation=self.federation,
-                habits=self.habits,
-                on_event=self.publish,
-                more_letters_expected=lambda: time.monotonic() < self._more_letters_until,
-            )
+            # Rebuild a stale prompt once, outside the write transaction and
+            # before calling a model. Further changes wait for the next tick.
+            for _ in range(2):
+                if queued:
+                    if signal_id is not None:
+                        signal = self.store.query_one(
+                            "SELECT s.consumed_at, e.status FROM life_signals s LEFT JOIN episodes e ON e.id=s.episode_id "
+                            "WHERE s.id=? AND s.being_id=?", (signal_id, being_id),
+                        )
+                        if not signal or signal["consumed_at"]:
+                            if signal and signal["status"] == "done":
+                                return {"ok": True, "skipped": "already_handled", "being_id": being_id}
+                            status = (signal or {}).get("status") or "withdrawn"
+                            return {"ok": False, "error": f"Briefing episode {status}", "being_id": being_id}
+                    pending = self._pending_trigger(being_id)
+                    if pending is None:
+                        return {"ok": True, "skipped": "not_due", "being_id": being_id}
+                    # Queue selection already retired disabled automatic prompts.
+                    # A manual briefing can be due solely through retry backoff.
+                    trigger = pending
+                elif trigger in ("briefing", "life_checkin") and not self.config.life_partner_mode:
+                    being_now = self.get_being(being_id)
+                    if not being_now or not being_now.get("wake_requested_at"):
+                        return {"ok": True, "skipped": "automatic_prompt_disabled", "being_id": being_id}
+                if (chosen := self.store.kv_get("model_chosen")) != self._model_chosen:  # a model that rests is asked at once if he has chosen it anew
+                    self._model_chosen = chosen
+                    self.router.clear_cooldown()
+                ways = self._ways(being_id)
+                res = run_episode(
+                    store=self.store,
+                    memory=self.memory,
+                    router=self.router,
+                    config=self.config,
+                    being_id=being_id,
+                    trigger=trigger,
+                    pending_trigger=self._pending_trigger if queued else None,
+                    signal_id=signal_id,
+                    animals=self.animals,
+                    feeds=self.feeds,
+                    computer=self.computer,
+                    browser=self.browser,
+                    connectors=self.connectors,
+                    mcp=self.mcp,
+                    monitors=self.monitors,
+                    approvals=self.approvals,
+                    subagents=self.subagents,
+                    federation=self.federation,
+                    habits=self.habits,
+                    on_event=self.publish,
+                    more_letters_expected=lambda: time.monotonic() < self._more_letters_until,
+                )
+                if not queued or res.get("skipped") not in ("trigger_changed", "prompt_changed"):
+                    break
+            if res.get("skipped"):
+                return res
             with self.store.tx() as c:  # see _try_again_after_a_change()
                 if res.get("ok"):
                     c.execute("DELETE FROM kv WHERE key = ?", (f"failed_with:{being_id}",))
@@ -1096,6 +1160,7 @@ class World:
 
     def dream_being(
         self, being_id: str, *, acquire_lock: bool = True, check_command: Callable[[], None] | None = None,
+        commit_command: Callable[[], Any] | None = None,
     ) -> dict[str, Any]:
         lock = self._lock_for(being_id)
         if acquire_lock and not lock.acquire():
@@ -1114,7 +1179,8 @@ class World:
                 c.execute("UPDATE beings SET status = 'dreaming' WHERE id = ?", (being_id,))
             self.publish("dream_started", {"being_id": being_id})
             try:
-                res = consolidate_sleep(self.store, self.memory, self.router, row, life_partner_mode=self.config.life_partner_mode)
+                res = consolidate_sleep(self.store, self.memory, self.router, row, life_partner_mode=self.config.life_partner_mode,
+                                        on_consolidated=commit_command)
             finally:
                 with self.store.tx() as c:
                     c.execute("UPDATE beings SET status = 'sleeping' WHERE id = ?", (being_id,))
@@ -1132,24 +1198,53 @@ class World:
         self.store.log_event("lora_exported", res, being_id=being["id"])
         return res
 
-    def train_lora(self, being_id: str = "primary", *, base_model: str = "", iters: int = 120) -> dict[str, Any]:
+    def train_lora(
+        self, being_id: str = "primary", *, base_model: str = "", iters: int = 120, auto_month: str = "",
+    ) -> dict[str, Any]:
         being = self.get_being(being_id)
         if not being:
             raise ValueError(f"Being not found: {being_id}")
         lock = _HomeLock(self.config.home / ".lora.lock")
-        if not lock.acquire():
-            return {"ok": False, "error": "A training is running already."}
+        acquired = False
         try:
-            return run_lora_training(
-                self.store,
-                being_id=being["id"],
-                exports_dir=self.config.exports_dir,
-                adapters_dir=self.config.home / "adapters",
-                base_model=base_model or self.config.lora_base_model,
-                iters=iters,
-            )
+            # Serialize admission with pause and wait-sleep. Release SQLite
+            # before starting the trainer, which can run for an hour.
+            with self.store.tx():
+                if auto_month:
+                    self.config.refresh()
+                    if (self.is_paused() or not self.config.lora_auto_monthly or not self.config.lora_base_model
+                            or self.store.kv_get("last_auto_lora_month") == auto_month):
+                        return {"ok": True, "skipped": "not_due"}
+                acquired = lock.acquire()
+                if not acquired:
+                    if auto_month:
+                        return {"ok": True, "skipped": "training_busy"}
+                    return {"ok": False, "error": "A training is running already."}
+            try:
+                result = run_lora_training(
+                    self.store,
+                    being_id=being["id"],
+                    exports_dir=self.config.exports_dir,
+                    adapters_dir=self.config.home / "adapters",
+                    base_model=base_model or self.config.lora_base_model,
+                    iters=iters,
+                    training_lock_fd=lock.fileno() if os.name == "posix" else None,
+                    auto_month=auto_month,
+                )
+            except sqlite3.Error:
+                raise  # the result could not be committed
+            except Exception:
+                if auto_month:
+                    self.store.kv_set("last_auto_lora_month", auto_month)
+                raise
+            # A completed check (including too few samples) counts once.
+            # An interrupted process leaves training due after restart.
+            if auto_month and self.store.kv_get("last_auto_lora_month") != auto_month:
+                self.store.kv_set("last_auto_lora_month", auto_month)
+            return result
         finally:
-            lock.release()
+            if acquired:
+                lock.release()
 
     # ---- Queries for UI / CLI ----
 
@@ -1411,7 +1506,7 @@ class World:
                         "  SELECT id FROM pending_approvals WHERE status != 'pending'"
                         ")"
                     )
-                    c.execute("DELETE FROM kv WHERE key LIKE 'web_sent:%' AND updated_at < ?",
+                    c.execute("DELETE FROM kv WHERE key LIKE 'web_sent:%' AND value='true' AND updated_at < ?",
                               ((datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds"),))
                 self.store.kv_set("last_proactive_prune_day", today)
             except Exception as exc:
@@ -1444,11 +1539,9 @@ class World:
         # Optional monthly automated LoRA growth cycle (runs quietly once per month when configured)
         month = datetime.now(timezone.utc).strftime("%Y-%m")
         if self.config.lora_auto_monthly and self.config.lora_base_model and self.store.kv_get("last_auto_lora_month") != month:
-            self.store.kv_set("last_auto_lora_month", month)
-
             def train() -> None:
                 try:
-                    if not (res := self.train_lora("primary"))["ok"]:
+                    if not (res := self.train_lora("primary", auto_month=month))["ok"]:
                         log.warning("Monthly LoRA training failed: %s", res["error"])
                 except Exception as exc:
                     log.warning("Monthly auto LoRA training skipped: %s", exc)

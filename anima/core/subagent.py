@@ -85,18 +85,19 @@ class SubagentRunner:
         """
         with self.store.tx() as c:
             rows = c.execute("SELECT id FROM background_tasks WHERE status IN ('queued','running')").fetchall()
-            recovered = 0
-            for row in rows:
-                lock = self.world.task_lock(row["id"])
-                if not lock.acquire():
-                    continue  # Another process still owns this task.
-                try:
-                    self._interrupt(c, row["id"], "Interrupted by process restart")
-                    recovered += 1
-                finally:
-                    lock.release()
-                    lock.path.unlink(missing_ok=True)
-            return recovered
+            return sum(self._recover_if_orphaned(c, row["id"]) for row in rows)
+
+    def _recover_if_orphaned(self, c, task_id: int) -> bool:
+        """Check ownership while the queued/running row is write-locked."""
+        lock = self.world.task_lock(task_id)
+        if not lock.acquire():
+            return False
+        try:
+            self._interrupt(c, task_id, "Interrupted by process restart")
+            return True
+        finally:
+            lock.release()
+            lock.path.unlink(missing_ok=True)
 
     @staticmethod
     def _interrupt(c, task_id: int, reason: str) -> bool:
@@ -171,6 +172,7 @@ class SubagentRunner:
         parent_episode_id: int | None = None,
         max_steps: int | None = None,
         notify_when_done: bool = False,
+        notify_existing: bool = False,
         run_async: bool = True,
     ) -> dict[str, Any]:
         clean_goal = str(goal or "").strip()
@@ -183,24 +185,33 @@ class SubagentRunner:
         cap_conc = max(1, int(self.world.config.subagent_max_concurrent or 3))
         cfg_steps = int(self.world.config.subagent_max_steps or 25)
         step_limit = max(1, min(int(max_steps or cfg_steps), cfg_steps))
-        same = self.store.query_one("SELECT id FROM background_tasks WHERE being_id = ? AND goal = ? AND mode = ? AND status IN ('queued', 'running')", (being_id, clean_goal, clean_mode))
-        if same:  # small models repeat themselves. But she can have thought better of being woken
-            with self.store.tx() as c:
-                told = notify_when_done and c.execute("UPDATE background_tasks SET notify_when_done = 1 WHERE id = ? AND status IN ('queued', 'running') AND notify_when_done = 0", (same["id"],)).rowcount
-            return {"ok": True, "id": same["id"], "status": "running", "note": "This very task runs already, so it was not started once more." + " It wakes you when it is done." * bool(told)}
         cancel_ev = threading.Event()
-        slot = self.world.reserve_task_slot(cap_conc)
-        if slot is None:
-            return {
-                "ok": False,
-                "error": f"Maximum concurrent background tasks ({cap_conc}) already running in this home, maybe those of others. Try again later. "
-                         "A cancelled one makes room when its model has answered.",
-            }
-        lock = None
+        slot = lock = None
         try:
             with self._guard:
-                now = utc_now()
+                # Deduplication and reservation must see the same queue, even
+                # when a CLI process races the daemon or a worker finishes.
                 with self.store.tx() as c:
+                    matches = c.execute(
+                        "SELECT id FROM background_tasks WHERE being_id=? AND goal=? AND mode=? AND status IN ('queued','running')",
+                        (being_id, clean_goal, clean_mode),
+                    ).fetchall()
+                    for same in matches:
+                        if self._recover_if_orphaned(c, same["id"]):
+                            continue
+                        told = (notify_when_done or notify_existing) and c.execute(
+                            "UPDATE background_tasks SET notify_when_done=1 WHERE id=? AND notify_when_done=0", (same["id"],),
+                        ).rowcount
+                        return {"ok": True, "id": same["id"], "status": "running",
+                                "note": "This very task runs already, so it was not started once more." + " It wakes you when it is done." * bool(told)}
+                    slot = self.world.reserve_task_slot(cap_conc)
+                    if slot is None:
+                        return {
+                            "ok": False,
+                            "error": f"Maximum concurrent background tasks ({cap_conc}) already running in this home, maybe those of others. Try again later. "
+                                     "A cancelled one makes room when its model has answered.",
+                        }
+                    now = utc_now()
                     cur = c.execute(
                         "INSERT INTO background_tasks(being_id, parent_episode_id, goal, mode, status, max_steps, notify_when_done, started_at) "
                         "VALUES (?, ?, ?, ?, 'queued', ?, ?, ?)",
@@ -213,9 +224,9 @@ class SubagentRunner:
                         lock = None
                         raise RuntimeError(f"Background task #{task_id} is already owned.")
                 self._cancel_events[task_id] = cancel_ev
-
         except BaseException:
-            slot.release()
+            if slot is not None:
+                slot.release()
             if lock is not None:
                 lock.release()
             raise
@@ -229,7 +240,7 @@ class SubagentRunner:
             try:
                 return self._run_task(
                     task_id, being_id, clean_goal, clean_mode, step_limit,
-                    cancel_ev, parent_episode_id, notify_failure=run_async,
+                    cancel_ev, parent_episode_id, notify_failure=run_async, initial_notify=notify_when_done,
                 )
             except BaseException:
                 # A CLI interrupt must not leave a phantom running task in
@@ -346,6 +357,7 @@ class SubagentRunner:
         parent_episode_id: int | None = None,
         *,
         notify_failure: bool = False,
+        initial_notify: bool = False,
     ) -> dict[str, Any]:
         if cancel_ev.is_set():
             return {"ok": False, "id": task_id, "status": "cancelled", "steps": 0, "result_summary": "", "report_path": "", "error": ""}
@@ -387,6 +399,7 @@ class SubagentRunner:
         final_text = ""
         err_text = ""
         status = "done"
+        attempted_lookup = looked_up = False
 
         def cancelled() -> bool:
             # The daemon and a CLI worker share SQLite, not threading.Event.
@@ -450,9 +463,8 @@ class SubagentRunner:
                 steps += 1
                 if reply.tool_calls and is_final_forced_wrapup:
                     raise ValueError("No final report: the model requested tools on its last step.")
-                if reply.without_tools and not any(turn["role"] == "tool" and not _found_nothing(turn["content"]) for turn in messages):  # it would write its report from its own head
-                    raise ValueError(f"Nothing was looked up: {used_model} cannot call tools, and no other model has answered.")
                 if reply.tool_calls:
+                    attempted_lookup = True
                     messages.append({
                         "role": "assistant",
                         "text": reply.text,
@@ -465,6 +477,12 @@ class SubagentRunner:
                             break
                         allowed, deny_reason = _filter_subagent_tool_call(tc.name, tc.arguments)
                         result = execute_tool(ctx, tc.name, tc.arguments) if allowed else f"Blocked: {deny_reason}"
+                        # Keep the outcome before offloading or shortening the text.
+                        if allowed:
+                            verified = ctx.lookup_verified
+                            if verified is None:
+                                verified = not _found_nothing(result)
+                            looked_up = looked_up or verified
                         if len(result) > 8000:
                             result = OutputBuffer(self.store).maybe_offload(
                                 being_id=being_id, episode_id=safe_parent_ep, tool_name=tc.name,
@@ -499,6 +517,9 @@ class SubagentRunner:
                     continue
                 if not final_text or spoiled and len(final_text) < 450:  # a long report can speak of such a call
                     raise ValueError("No final report received from the model.")
+                if not looked_up and (attempted_lookup or reply.without_tools or is_final_forced_wrapup):
+                    final_text = ""
+                    raise ValueError(f"Nothing was looked up. No verified report is available from {used_model}.")
                 if _was_cut(reply):
                     final_text += "\n\n(Home) The report breaks off here: the answer of the model had reached its greatest length."
                 break
@@ -552,7 +573,12 @@ class SubagentRunner:
                     else:
                         summary = final_text or err_text[:400] or "(completed with no summary)"
                     c.execute("UPDATE background_tasks SET result_summary=? WHERE id=?", (summary, task_id))
-                    # A synchronous caller already receives the failure directly.
+                    # Another resident wake may have subscribed while a CLI
+                    # worker ran. It does not get the synchronous caller's reply.
+                    # The synchronous caller itself sees failures directly.
+                    # Only a later subscription changes its notification flag.
+                    if status == "failed" and not notify_failure and not initial_notify:
+                        notify_failure = bool(c.execute("SELECT notify_when_done FROM background_tasks WHERE id=?", (task_id,)).fetchone()[0])
                     if status == "done" or (status == "failed" and notify_failure):
                         c.execute("INSERT INTO pending_task_notices(task_id, report_path) VALUES (?, ?)",
                                   (task_id, report_rel))

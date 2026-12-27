@@ -7,7 +7,7 @@ import contextlib
 import json
 import logging
 import re
-from typing import Any
+from typing import Any, Callable
 
 from ..config import Config
 from ..core.being import one_key
@@ -113,6 +113,7 @@ def consolidate_sleep(
     *,
     max_episodes: int = 8,
     life_partner_mode: bool = True,
+    on_consolidated: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     """Run a quiet sleep-consolidation pass for a being.
 
@@ -134,6 +135,9 @@ def consolidate_sleep(
         (being_id, 3 if stuck else max_episodes),
     )
     if not episodes:
+        if on_consolidated:
+            with store.tx():
+                on_consolidated()
         return {"consolidated": 0, "insights": [], "focus_threads": []}
 
     # DREAM still consolidates autobiographical memories. Do not infer a
@@ -395,6 +399,9 @@ def consolidate_sleep(
                 continue  # she has learned it before
             memory.add_memory(being_id, ins, kind="dream", importance=4, tags=["dream", "consolidation"], episode_id=dream_ep_id,
                               created_at=episodes[-1]["ended_at"] or now)  # `tomorrow` was said then. The nights before can have failed for weeks
+
+        if on_consolidated:
+            on_consolidated()
 
     store.log_event(
         "dream_consolidated",

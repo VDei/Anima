@@ -248,6 +248,7 @@ class Config:
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     telegram_voice_receipt: str = ""
+    web_voice_receipts: list[str] = field(default_factory=list)
     # Proactive Life Partner, Connectors, Dedicated Email, Federation, MCP & Subagents
     life_partner_mode: bool = True
     user_timezone: str = ""                       # optional IANA timezone e.g. Europe/Kyiv (empty = system local)
@@ -535,6 +536,7 @@ class Config:
             "telegram_bot_token": self.telegram_bot_token,
             "telegram_chat_id": self.telegram_chat_id,
             "telegram_voice_receipt": self.telegram_voice_receipt,
+            "web_voice_receipts": self.web_voice_receipts,
             "life_partner_mode": bool(self.life_partner_mode),
             "user_timezone": str(self.user_timezone or ""),
             "morning_briefing_enabled": bool(self.morning_briefing_enabled),
@@ -737,7 +739,7 @@ class Config:
                     "searxng_url", "browser_bridge_url", "browser_bridge_token", "tavily_api_key", "tool_output_ttl_days", "typesafe_api_key",
                     "google_tts_api_key", "google_tts_api_key_2", "tts_voice", "tts_voice_mode",
                     "tts_speaking_rate", "tts_monthly_char_cap_per_key", "groq_api_key", "github_token",
-                    "telegram_bot_token", "telegram_chat_id", "telegram_voice_receipt",
+                    "telegram_bot_token", "telegram_chat_id", "telegram_voice_receipt", "web_voice_receipts",
                     "life_partner_mode", "user_timezone", "morning_briefing_enabled", "morning_briefing_time",
                     "quiet_hours_start", "quiet_hours_end", "life_checkin_enabled", "life_checkin_min_hours",
                     "connectors_enabled", "calendar_ics_paths", "calendar_ics_urls", "calendar_cli_cmd",

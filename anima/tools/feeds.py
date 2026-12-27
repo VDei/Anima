@@ -209,20 +209,27 @@ class FeedManager:
         return f"Unsubscribed from '{cleaned}'." if found else f"No subscription found matching '{cleaned}'."
 
     def read_feeds(self, being_id: str, *, url: str = "", offset: int = 0, limit_per_feed: int = 8) -> str:
+        return self.read_with_status(being_id, url=url, offset=offset, limit_per_feed=limit_per_feed)[0]
+
+    def read_with_status(self, being_id: str, *, url: str = "", offset: int = 0,
+                         limit_per_feed: int = 8) -> tuple[str, bool]:
+        """Report whether at least one source was fetched, even if it had no entries."""
         if url.strip():
             targets = [{"title": url.strip(), "url": url.strip()}]
         else:
             targets = self.list_feeds(being_id)
         if not targets:
-            return "You are not subscribed to any RSS/Atom feeds yet. Use feeds(action='subscribe', url=...) to add one."
+            return "You are not subscribed to any RSS/Atom feeds yet. Use feeds(action='subscribe', url=...) to add one.", False
 
         now = utc_now()
         sections: list[str] = []
+        fetched_any = False
         for f in targets[:8]:
             res = fetch_feed(f["url"], limit=25 if url.strip() else limit_per_feed, offset=offset if url.strip() else 0)
             if not res["ok"]:
                 sections.append(f"## {f['title']} — error: {res.get('error')}")
                 continue
+            fetched_any = True
             with self.store.tx() as c:
                 c.execute("UPDATE feeds SET last_checked_at = ? WHERE being_id = ? AND url = ?", (now, being_id, f["url"]))
             lines = [f"## {res['title']} ({f['url']})"]
@@ -234,4 +241,4 @@ class FeedManager:
             sections.append("\n".join(lines))
         if len(targets) > 8:
             sections.append("Not read this time. Read them one by one with url: " + ", ".join(f["url"] for f in targets[8:]))
-        return "\n\n".join(sections)
+        return "\n\n".join(sections), fetched_any

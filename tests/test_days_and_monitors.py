@@ -328,11 +328,14 @@ def test_a_meeting_in_two_calendars_is_told_once_although_one_of_them_fails_now_
 
 
 @pytest.mark.parametrize("order", [1, -1], ids=["the plain one first", "the plain one last"])
-def test_of_two_copies_of_a_meeting_the_one_with_the_link_is_told(home, order):
+@pytest.mark.parametrize("mirror", ["different_id", "same_id", "same_id_free"])
+def test_of_two_copies_of_a_meeting_the_one_with_the_link_is_told(home, order, mirror):
     """A program had copied only its title and time into the first calendar. The reminder had no link, and she said that there is none."""
     soon, link = datetime.now(timezone.utc) + timedelta(minutes=20), "https://meet.example/abc-defg-hij"
-    copies = [calendar(home, event("a", soon, SUMMARY="Budget"), name="private.ics"),
-              calendar(home, event("b", soon, SUMMARY="Budget", DESCRIPTION=f"Join: {link}", **{"ATTENDEE;CN=Olena": "mailto:olena@example.org"}), name="work.ics")]
+    simple = {"TRANSP": "TRANSPARENT"} if mirror == "same_id_free" else {}
+    uid = "b" if mirror == "different_id" else "a"
+    copies = [calendar(home, event("a", soon, SUMMARY="Budget", **simple), name="private.ics"),
+              calendar(home, event(uid, soon, SUMMARY="Budget", DESCRIPTION=f"Join: {link}", **{"ATTENDEE;CN=Olena": "mailto:olena@example.org"}), name="work.ics")]
     home.config.calendar_ics_paths = list(map(str, copies[::order]))
     home.monitors.run_monitor(home.monitors.add_monitor(kind="calendar", name="Calendar"))
     reminder, = (row["summary"] for row in home.store.query("SELECT summary FROM life_signals"))
@@ -342,11 +345,13 @@ def test_of_two_copies_of_a_meeting_the_one_with_the_link_is_told(home, order):
 
 @pytest.mark.parametrize("number", [7, 12])  # seven are a program also without the one that he has picked
 @pytest.mark.parametrize("order", [1, -1], ids=["his own first", "the program first"])
-def test_what_he_has_picked_from_a_program_is_his_own(home, order, number):
+@pytest.mark.parametrize("same_uid", [False, True])
+def test_what_he_has_picked_from_a_program_is_his_own(home, order, number, same_uid):
     """The gym publishes all its classes, with a hall and a text. He had entered `Yoga` himself, and was reminded of ten others that day."""
     soon = datetime.now(timezone.utc) + timedelta(minutes=20)
     classes = [event(str(n), soon, SUMMARY=f"Class {n}", LOCATION="Hall 2", DESCRIPTION="Bring a towel") for n in range(number)]
-    calendars = [calendar(home, event("mine", soon, SUMMARY=f"Class {number - 1}"), name="own.ics"), calendar(home, *classes, name="gym.ics")]
+    selected = str(number - 1) if same_uid else "mine"
+    calendars = [calendar(home, event(selected, soon, SUMMARY=f"Class {number - 1}"), name="own.ics"), calendar(home, *classes, name="gym.ics")]
     home.config.calendar_ics_paths = list(map(str, calendars[::order]))
     home.monitors.run_monitor(home.monitors.add_monitor(kind="calendar", name="Calendar"))
     reminders = [json.loads(row["detail"]) for row in home.store.query("SELECT detail FROM life_signals WHERE category='meeting_prep'")]
@@ -1838,3 +1843,80 @@ def test_the_first_calendar_is_watched_without_being_asked(home, way):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_change_cooldown_does_not_cross_monitor_names(home, site):
+    def watch(name, path):
+        return home.monitors.add_monitor(kind="http", name=name, config={
+            "url": site.url + path, "allow_private": True, "track_change": True, "urgent_on_change": True})
+
+    shows = [watch("Tickets: Matinee", "/day"), watch("Tickets", "/night")]
+    site.body = b"Sold out"
+    for show in shows:
+        home.monitors.run_monitor(show)
+    site.body = b"Seats available"
+    for show in shows:
+        assert home.monitors.run_monitor(show)["signals"][0]["severity"] == "urgent"
+
+
+def test_change_cooldown_begins_at_delayed_wake(home, site):
+    show = home.monitors.add_monitor(kind="http", name="Tickets", cooldown_minutes=60, config={
+        "url": site.url, "allow_private": True, "track_change": True, "urgent_on_change": True})
+    for body in (b"Friday", b"Saturday", b"Sunday"):
+        site.body = body
+        home.monitors.run_monitor(show)
+    with home.store.tx() as c:
+        c.execute("UPDATE life_signals SET created_at=strftime('%Y-%m-%dT%H:%M:%S+00:00', created_at, '-61 minutes')")
+        c.execute("UPDATE life_signals SET consumed_at=created_at WHERE severity='urgent'")
+        c.execute("UPDATE beings SET wake_requested_at=NULL")
+    assert home.monitors.run_monitor(show)["signals"][0]["woke_being"]
+    with home.store.tx() as c:
+        c.execute("UPDATE life_signals SET consumed_at=created_at")
+        c.execute("UPDATE beings SET wake_requested_at=NULL")
+    site.body = b"Monday"
+    assert home.monitors.run_monitor(show)["signals"][0]["severity"] == "normal"
+    assert home.get_being()["wake_requested_at"] is None
+
+
+def test_overlapping_outage_cannot_be_cleared_by_an_older_http_response(home, site, monkeypatch):
+    home.config.save()
+    show = home.monitors.add_monitor(kind="http", name="Tickets", config={
+        "url": site.url, "allow_private": True, "track_change": True})
+    site.body = b"Available"
+    original = monitors_module._text_hash
+
+    def newer_scan(text):
+        monkeypatch.setattr(monitors_module, "_text_hash", original)
+        site.status = 503
+        with closing(World(Config.load(home.config.home))) as w:
+            assert w.monitors.run_monitor(show)["state"]["down"]
+        return original(text)
+
+    monkeypatch.setattr(monitors_module, "_text_hash", newer_scan)
+    assert home.monitors.run_monitor(show)["state"]["skipped"] == "configuration_changed"
+    alert, = home.store.query("SELECT dedup_key, summary FROM life_signals")
+    assert alert["dedup_key"] == "http_down:Tickets:down"
+    assert "in order again" not in alert["summary"]
+
+
+@pytest.mark.parametrize("remove", [False, True])
+@pytest.mark.parametrize("promoted", [False, True])
+def test_new_http_target_starts_with_its_own_cooldown(home, site, remove, promoted):
+    def watch(path):
+        return home.monitors.add_monitor(kind="http", name="Tickets", config={
+            "url": site.url + path, "allow_private": True, "track_change": True, "urgent_on_change": True})
+
+    show = watch("/first")
+    for value in (b"Friday", b"Saturday", b"Sunday"):
+        site.body = value
+        home.monitors.run_monitor(show)
+    if promoted:
+        with home.store.tx() as c:
+            c.execute("UPDATE life_signals SET created_at='2025-01-01T00:00:00+00:00'")
+        assert home.monitors.run_monitor(show)["signals"][0]["woke_being"]
+    if remove:
+        home.monitors.remove_monitor(show["id"])
+    other = watch("/second")
+    home.monitors.run_monitor(other)
+    site.body = b"Monday"
+    assert home.monitors.run_monitor(other)["signals"][0]["woke_being"]

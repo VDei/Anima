@@ -1162,10 +1162,17 @@ class EmailChannel:
         """He has corrected a slip in the list of his addresses, or has added one. What had come from there in the last two weeks was the mail of a
         stranger, of which nobody was told. Now it comes as his own, but not what was old already at the first look."""
         store, listed = self.world.store, sorted(map(str, self.world.config.email_allowed_senders or []))
-        if (before := store.kv_get("email_listed", listed)) == listed:
+        # Reads must not take the writer before a mailbox fetch. In a new
+        # home the first triage receipt will save the initial list atomically.
+        previous = store.kv_get("email_listed")
+        if previous == listed or (previous is None and not store.query_one(
+                "SELECT 1 FROM kv WHERE key LIKE 'email_seen:%' AND value LIKE '\"%' LIMIT 1")):
             return listed
-        earlier = {address.lower() for address in addresses_in(" ".join(before))}
         with store.tx() as c:
+            before = store.kv_get("email_listed")
+            if before == listed:
+                return listed
+            earlier = {address.lower() for address in addresses_in(" ".join(before or []))}
             rows = c.execute("SELECT key, value FROM kv WHERE (key LIKE 'email_seen:%' OR key LIKE 'email_file_seen:%') AND value LIKE '\"%' AND updated_at > ?",
                              ((datetime.now(timezone.utc) - OLD_NEWS).isoformat(timespec="seconds"),)).fetchall()
             if his := [(row["key"],) for row in rows if self.is_creator_address(sender := json.loads(row["value"])) and sender.lower() not in earlier]:
@@ -1175,8 +1182,8 @@ class EmailChannel:
             store.kv_set("email_listed", listed)
         return listed
 
-    def _legacy_multipart_seen(self, identity: tuple, attachments: list[dict], parts: list,
-                               alternatives: list, reencoded: list[int]) -> bool:
+    def _legacy_multipart_key(self, identity: tuple, attachments: list[dict], parts: list,
+                               alternatives: list, reencoded: list[int]) -> str:
         """Old receipts normalized each unencoded text part independently.
 
         An import can change the encoding of any subset of the eight files.
@@ -1193,8 +1200,8 @@ class EmailChannel:
             key = "email_seen:" + digest.hexdigest()[:24]
             changed = [i for i in reencoded if candidate[i] != parts[i]]
             if self._matches_legacy_text(key, attachments, changed):
-                return True
-        return False
+                return key
+        return ""
 
     def _matches_legacy_text(self, key: str, attachments: list[dict], indices: list[int]) -> bool:
         """Older importers recorded only LF hashes for 7bit/8bit text.
@@ -1341,21 +1348,27 @@ class EmailChannel:
             legacy = (receipt(mid, text, list(files), *box, reading=reading) for reading in readings for box in boxes for mid in set(ids)
                       for text in variants for files in file_variants
                       if reading != readings[0] or box or mid != ids[0] or text != body_lf or files != canonical)
-            seen = self.world.store.kv_get(seen_k, False) or any(self.world.store.kv_get(k, False) for k in legacy)
-            if not seen and alternatives != parts:
-                seen = any(self._legacy_multipart_seen(identity(mid, body_lf, *box, reading=reading), parsed["attachments"], parts,
-                                                       alternatives, reencoded) for reading in readings for box in boxes for mid in set(ids))
+            matched = seen_k if self.world.store.kv_get(seen_k) else next((k for k in legacy if self.world.store.kv_get(k)), "")
+            if not matched and alternatives != parts:
+                candidates = (self._legacy_multipart_key(identity(mid, body_lf, *box, reading=reading), parsed["attachments"],
+                                                         parts, alternatives, reencoded)
+                              for reading in readings for box in boxes for mid in set(ids))
+                matched = next(filter(None, candidates), "")
             # Earlier builds remembered only the Message-ID. Such a receipt stands for one letter.
             former = self._seen_key(msg_id)
             # What she has sent him herself comes back if the home watches his own mailbox. It is not his word.
             own = re.search(r"\.anima[0-9a-f]{16}@", msg_id) and self.is_creator_address(parsed["sender_addr"])
-            if own or seen or self.world.store.kv_get(former, False):
+            if own or matched or self.world.store.kv_get(former):
                 with self.world.store.tx() as c:
-                    c.execute("DELETE FROM kv WHERE key=?", (former,))
-                    for key in keys:
-                        if not self.world.store.kv_get(key, False):  # with its sender, if that is known: a mail program gives a file another name
-                            self.world.store.kv_set(key, self.world.store.kv_get(seen_k) or True)
-                continue
+                    # Re-read the exact receipt that matched. A concurrent
+                    # address correction may have withdrawn it in the meantime.
+                    prior = (self.world.store.kv_get(matched) if matched else None) or self.world.store.kv_get(former)
+                    if own or prior:
+                        c.execute("DELETE FROM kv WHERE key=?", (former,))
+                        for key in keys:
+                            if not self.world.store.kv_get(key):
+                                self.world.store.kv_set(key, prior or True)
+                        continue
 
             uid_hash = seen_k.split(":", 1)[1][:12]
             sender_addr = parsed["sender_addr"]
@@ -1416,9 +1429,14 @@ class EmailChannel:
             # committed this message. Reserve the rate limit, signal and
             # mailbox checkpoints in a single transaction.
             with self.world.store.tx():
-                if any(self.world.store.kv_get(key, False) for key in keys):
-                    for key in keys:
-                        self.world.store.kv_set(key, True)
+                receipts = {key: self.world.store.kv_get(key) for key in keys}
+                if any(receipts.values()):
+                    # A concurrent reader may have classified this as a stranger's
+                    # letter. Keep its sender on any new aliases for later corrections.
+                    sender = next((v for v in receipts.values() if isinstance(v, str) and v), True)
+                    for key, value in receipts.items():
+                        if not value:
+                            self.world.store.kv_set(key, sender)
                     continue
                 if (not still_current() or (is_creator_sender or forged) != bool(
                         parsed.get("single_sender") and self.is_creator_address(sender_addr))
@@ -1480,6 +1498,8 @@ class EmailChannel:
                             urgent_wakes += 1
                 # Always mark processed mail seen (even when triage is disabled) so it is never re-parsed every tick. With its sender: he may turn out to be the creator.
                 known = sender_addr if parsed.get("single_sender") and not forged and not self._is_old_news(parsed["arrived"]) else ""
+                if self.world.store.kv_get("email_listed") is None:
+                    self.world.store.kv_set("email_listed", listed)
                 for key in keys:
                     self.world.store.kv_set(key, known or True)
 
@@ -1504,8 +1524,6 @@ class EmailChannel:
                 if lost:
                     self._report_unread(f"{len(lost)} letters" if len(lost) > 1 else "A letter", f"could not be opened {ATTEMPTS} times")
         if not route_changed and still_current():
-            if self.world.store.kv_get("email_listed") is None:
-                self.world.store.kv_set("email_listed", listed)
             self._first_look()  # also if no letter has asked for it, because the next mailbox may be another one
         self._more_waiting = _is_full(entries) and not route_changed
 

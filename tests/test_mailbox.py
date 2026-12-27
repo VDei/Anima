@@ -1868,3 +1868,45 @@ def test_an_approval_says_when_it_has_replaced_something_newer(home):
     assert "It replaced the calendar command" in said and "Garden-42" not in said
     first = home.approvals.create(being_id="primary", action_type="add_connector", summary="File", payload={"kind": "calendar_ics_path", "value": "/a.ics"})
     assert "replaced" not in home.approvals.decide(first["id"], approve=True)["result"]
+
+
+@pytest.mark.parametrize("during", ["other_reader", "corrected_during_poll", "interrupted"])
+def test_correcting_an_address_recovers_mail_after_overlapping_or_interrupted_poll(home, folder, monkeypatch, during):
+    home.config.mutate(lambda c: setattr(c, "email_allowed_senders", ["bos@example.com"]))
+    (folder / "1.eml").write_bytes(letter(subject="Meet on Thursday"))
+    if during != "interrupted":
+        creator = home.email_channel.is_creator_address
+        polled = False
+
+        def overlap(sender):
+            nonlocal polled
+            if not polled and sender == CREATOR:
+                polled = True
+                with closing(World(Config.load(home.config.home))) as other:
+                    poll(other)
+                if during == "corrected_during_poll":
+                    home.config.mutate(lambda c: setattr(c, "email_allowed_senders", [CREATOR]))
+            return creator(sender)
+
+        monkeypatch.setattr(home.email_channel, "is_creator_address", overlap)
+        poll(home)
+        assert polled
+    else:
+        write = home.store.kv_set
+
+        def interrupt():
+            raise OSError("poll interrupted after first receipt")
+
+        def save(key, value):
+            write(key, value)
+            if key.startswith("email_file_seen:") and value == CREATOR:
+                home.store.after_commit(interrupt)
+
+        with monkeypatch.context() as m:
+            m.setattr(home.store, "kv_set", save)
+            with pytest.raises(OSError, match="poll interrupted"):
+                poll(home)
+    assert not received(home)
+    home.config.mutate(lambda c: setattr(c, "email_allowed_senders", [CREATOR]))
+    poll(home, 3)
+    assert len(received(home)) == 1 and "Meet on Thursday" in received(home)[0]

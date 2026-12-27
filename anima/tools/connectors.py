@@ -14,6 +14,7 @@ import calendar
 import contextlib
 import glob
 import hashlib
+import heapq
 import http.client
 import json
 import math
@@ -29,8 +30,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from bisect import bisect_left, bisect_right
-from collections import Counter
+from collections import Counter, OrderedDict
 from datetime import date, datetime, timedelta, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
@@ -776,6 +778,14 @@ def _exclusion_rank(value: Any) -> tuple[int, str]:
     return (value, "") if isinstance(value, int) else (value[0], value[1])
 
 
+def _mirror_priority(item: dict[str, Any]) -> tuple[bool, bool, int]:
+    # _join_answers has already reconciled actual attendance choices.
+    # An unconfirmed mirror cannot undo a decline. Prefer the busy copy
+    # and keep its source with the details used to prepare the meeting.
+    detail = sum(len(str(item.get(field) or "")) for field in ("description", "location", "attendees"))
+    return bool(item.get("declined")), not item.get("transparent"), detail
+
+
 def _latest_components(
     components: list[dict[str, Any]], default_tz: Any, cancellations: list[dict[str, Any]] | None,
 ) -> list[dict[str, Any]]:
@@ -792,12 +802,23 @@ def _latest_components(
         if key not in revisions or rank > revisions[key][0]:
             revisions[key] = (rank, item)
         elif rank == revisions[key][0]:
+            kept = revisions[key][1]
+            if (not rank[-1] and item.get("_source_id") != kept.get("_source_id")
+                    and all(item.get(k) == kept.get(k) for k in ("summary", "start_dt", "end_dt", "duration", "all_day", "rrule"))):
+                if _mirror_priority(item) > _mirror_priority(kept):
+                    kept, item = item, kept
+                    revisions[key] = (rank, kept)
+                # The richer copy may belong to a whole conference. Count
+                # busy copies in their own calendars when classifying the hour.
+                if item.get("_source_id") and not item.get("transparent"):
+                    mirrors = [*kept.get("_mirrors", ()), item["_source_id"], *item.get("_mirrors", ())]
+                    kept["_mirrors"] = sorted(set(mirrors) - {kept.get("_source_id")})
             if item.get("future"):
-                revisions[key][1]["future"] = True
+                kept["future"] = True
             # Mirrored feeds can omit some of the explicit dates.
             for field in ("exdates", "rdates"):
                 if item.get(field):
-                    revisions[key][1].setdefault(field, []).extend(item[field])
+                    kept.setdefault(field, []).extend(item[field])
     # Resolve exclusions in the master timezone. A stale detached copy
     # must not reinstate a slot explicitly removed by a newer revision.
     excluded = {}
@@ -937,6 +958,7 @@ def _expand_components(
                     "all_day": bool(cur.get("all_day")),
                     "source": cur["source"],
                     "_source_id": cur.get("_source_id"),
+                    **({"_mirrors": cur["_mirrors"]} if cur.get("_mirrors") else {}),
                 }
                 ev_tz = cur.get("tz") or default_tz or timezone.utc
                 # DATE spans local days. Timed DTEND specifies an exact
@@ -1007,9 +1029,11 @@ def _expand_components(
                     ev["_start_dt"] = os_dt
                     ev["_end_dt"] = oe_dt
                     # Outlook writes a whole day from midnight to midnight, and so does Google when he is out of office.
-                    first, last = (dt.astimezone(default_tz if ev_tz is timezone.utc else ev_tz).strftime("%H:%M") for dt in (os_dt, oe_dt))
-                    if oe_dt - os_dt >= timedelta(hours=23) and first == "00:00" and last in ("00:00", "23:59"):
-                        ev["all_day"] = True
+                    if oe_dt - os_dt >= timedelta(hours=23):
+                        zone = default_tz if ev_tz is timezone.utc else ev_tz
+                        first, last = os_dt.astimezone(zone), oe_dt.astimezone(zone)
+                        if (first.hour, first.minute) == (0, 0) and (last.hour, last.minute) in ((0, 0), (23, 59)):
+                            ev["all_day"] = True
                     if cur.get("recurrence_id"):
                         ev["recurrence_id"] = cur["recurrence_id"].isoformat(timespec="seconds")
                         if cur.get("range_start"):
@@ -1058,7 +1082,8 @@ def _busy(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def program_hours(events: list[dict[str, Any]]) -> set[tuple[str, str]]:
     """Where more than six entries of a calendar begin within an hour, it is a program, as of a conference."""
-    begin = Counter((e.get("_source_id") or "", e["start"][:13]) for e in _busy(events))
+    begin = Counter((source, e["start"][:13]) for e in _busy(events)
+                    for source in (e.get("_source_id") or "", *e.get("_mirrors", ())))
     return {hour for hour, number in begin.items() if number > 6}
 
 
@@ -1069,6 +1094,12 @@ def _meetings(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     it, as the link to join and the guests may stand there alone. But what he has picked from a program is his own, with what the program says of it.
     """
     busy, program = _busy(events), program_hours(events)
+    for i, event in enumerate(busy):
+        source, hour = event.get("_source_id"), event["start"][:13]
+        if (source, hour) in program:
+            personal = next((s for s in event.get("_mirrors", ()) if (s, hour) not in program), None)
+            if personal:
+                busy[i] = {**event, "_source_id": personal, "_also": source}
     fields = ("location", "description", "attendees")
     best: dict[tuple[str, str, str], tuple[tuple[bool, int], Any]] = {}
     fullest: dict[tuple[str, str, str], tuple[int, dict[str, Any]]] = {}
@@ -1101,12 +1132,15 @@ def detect_calendar_conflicts(
             timed.append((e["start"], start, end, e.get("_source_id"), {k: e[k] for k in fields if k in e}))
     timed.sort(key=lambda entry: entry[0])
     conflicts = []
-    going_on: list[int] = []
+    # Expire by end time, but take the first overlaps in start order.
+    going_on: OrderedDict[int, None] = OrderedDict()
+    ends: list[tuple[datetime, int]] = []
     for n, (_, start, end, source, event) in enumerate(timed):
         if len(conflicts) > MAX_OVERLAPS:
             break
-        going_on = [m for m in going_on if timed[m][2] - start >= minute]
-        for m in going_on[:MAX_BESIDE]:
+        while ends and ends[0][0] - start < minute:
+            del going_on[heapq.heappop(ends)[1]]
+        for m in islice(going_on, MAX_BESIDE):
             _, _, earlier_end, other, earlier = timed[m]
             conflicts.append((m, n, {
                 "event_a": earlier,
@@ -1114,7 +1148,8 @@ def detect_calendar_conflicts(
                 "overlap_minutes": int((min(earlier_end, end) - start).total_seconds() // 60),
                 "_sources": sorted({one for one in (other, source) if one}),
             }))
-        going_on.append(n)
+        going_on[n] = None
+        heapq.heappush(ends, (end, n))
     return [conflict for _, _, conflict in sorted(conflicts, key=lambda found: found[:2])]
 
 

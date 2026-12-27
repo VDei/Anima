@@ -8335,6 +8335,12 @@ def test_mail_receipts_recognize_identical_decoded_attachments(home, creator, en
         msg.add_attachment(data, maintype="text", subtype="calendar", filename="event.ics", cte=encoding)
         file.write_bytes(msg.as_bytes(policy=policy.SMTP))
         assert home.email_channel.poll_once(defer_wake=True)[metric] == int(i != 1)
+        if not creator and i == 1:
+            # Even a receipt carried over from another encoding must retain the
+            # address in case the creator corrects the sender list later.
+            assert all(json.loads(row["value"]) == sender for row in home.store.query(
+                "SELECT value FROM kv WHERE key LIKE 'email_seen:%' OR key LIKE 'email_file_seen:%'"))
+
 
 
 @pytest.mark.parametrize("count", [16, 20, 33, 40, 100])
@@ -8964,6 +8970,11 @@ def test_wake_must_still_be_due_after_concurrent_monitor_change_during_recall(ho
     else:
         assert ("Travel meeting" in prompt(home)) == (change == "normal")
         assert ("Please check the map" in prompt(home)) == (other == "creator")
+        expected = "creator" if other == "creator" else "schedule"
+        assert f"(trigger: {expected})" in prompt(home)
+        assert home.store.query("SELECT trigger FROM episodes") == [{"trigger": expected}]
+        model = "openai:main" if expected == "creator" else "openai:bg"
+        assert home.router.complete_with_failover.call_args.args[0][0] == model
     assert not home.step_once()
 
 
@@ -9029,3 +9040,543 @@ def test_wait_sleep_observes_work_in_other_processes_until_finished(home, active
             else:
                 assert job.result()["ok"]
     assert cli.cmd_wait_sleep(args) == 0
+
+
+@pytest.mark.parametrize("notify", [True, False])
+def test_wait_sleep_blocks_during_cancelled_provider_cleanup(home, notify):
+    home.config.save()
+    started, release = threading.Event(), threading.Event()
+
+    def hold(*args, **kwargs):
+        started.set()
+        assert release.wait(10)
+        return Reply(text="Partial report"), "openai:bg"
+
+    home.router.complete_with_failover.side_effect = hold
+    args = argparse.Namespace(home=home.config.home, timeout=0)
+    with ThreadPoolExecutor(1) as pool:
+        job = pool.submit(home.subagents.start, being_id="primary", goal="Review notes",
+                          run_async=False, notify_when_done=notify)
+        try:
+            assert started.wait(5)
+            assert home.subagents.cancel(1)["ok"]
+            assert home.subagents.get_task(1)["status"] == "cancelled" and not job.done()
+            assert cli.cmd_wait_sleep(args) == 1
+        finally:
+            release.set()
+        job.result()
+    assert cli.cmd_wait_sleep(args) == 0
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_wait_sleep_blocks_during_training_even_after_pause(home, automatic):
+    home.config.lora_base_model = "fake"
+    home.config.lora_auto_monthly = automatic
+    home.config.save()
+    started, release = threading.Event(), threading.Event()
+
+    def train(*args, **kwargs):
+        started.set()
+        assert release.wait(10)
+        return {"ok": True}
+
+    args = argparse.Namespace(home=home.config.home, timeout=0)
+    with patch("anima.core.world.run_lora_training", side_effect=train) as call, ThreadPoolExecutor(1) as pool:
+        job = pool.submit(home.step_once if automatic else home.train_lora)
+        try:
+            assert started.wait(5)
+            home.set_paused(True)
+            assert cli.cmd_wait_sleep(args) == 1
+            assert not home.store.kv_get("last_auto_lora_month")
+            with closing(World(Config.load(home.config.home))) as w:
+                assert not w.train_lora()["ok"]
+        finally:
+            release.set()
+        job.result()
+        assert cli.cmd_wait_sleep(args) == 0
+        home.set_paused(False)
+        home.step_once()
+        assert call.call_count == 1
+        assert bool(home.store.kv_get("last_auto_lora_month")) == automatic
+
+
+def test_monthly_training_interrupted_before_result_can_resume(home):
+    home.config.lora_base_model = "fake"
+    home.config.lora_auto_monthly = True
+    home.config.save()
+    with patch("anima.core.world.run_lora_training", side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
+        home.step_once()
+    assert not home.store.kv_get("last_auto_lora_month")
+    with closing(World(Config.load(home.config.home))) as w, patch(
+        "anima.core.world.run_lora_training", return_value={"ok": True}
+    ) as call:
+        w.step_once()
+        w.step_once()
+        assert call.call_count == 1
+        assert w.store.kv_get("last_auto_lora_month")
+
+
+@pytest.mark.parametrize("error", ["exception", "result"])
+def test_failed_monthly_training_does_not_loop_on_every_tick(home, error):
+    home.config.lora_base_model = "fake"
+    home.config.lora_auto_monthly = True
+    home.config.save()
+    with patch("anima.core.world.run_lora_training", return_value={"ok": False, "error": "Too few samples"},
+               side_effect=OSError("Training unavailable") if error == "exception" else None) as train:
+        for i in range(3):
+            assert not home.step_once()
+        assert train.call_count == 1
+        assert not home.work_in_progress()
+
+
+@pytest.mark.parametrize("stage", ["recent_memories", "associate"])
+@pytest.mark.parametrize("arrival", ["letter", "urgent", "briefing"])
+def test_wake_route_and_saved_prompt_follow_arrivals_before_first_turn(home, stage, arrival):
+    home.config.save()
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET next_wake_at='2001-01-01T00:00:00+00:00'")
+    recall = getattr(home.memory, stage)
+    sent = False
+
+    def arriving(*args, **kwargs):
+        nonlocal sent
+        if not sent:
+            sent = True
+            with closing(World(Config.load(home.config.home))) as w:
+                if arrival == "letter":
+                    w.handle_creator_input("Please check the map", skip_wake=True)
+                elif arrival == "urgent":
+                    w.monitors.record_signal(being_id="primary", category="metric_alert", severity="urgent",
+                                             title="Check storage", summary="Storage full")
+                else:
+                    w.proactive.trigger_briefing(manual=True)
+        return recall(*args, **kwargs)
+
+    with patch.object(home.memory, stage, arriving):
+        assert home.step_once()[0]["ok"]
+    trigger, marker = {"letter": ("creator", "Please check the map"), "urgent": ("urgent_signal", "Storage full"),
+                       "briefing": ("briefing", "Morning Briefing Context")}[arrival]
+    assert home.store.query("SELECT trigger FROM episodes") == [{"trigger": trigger}]
+    assert f"(trigger: {trigger})" in prompt(home) and marker in prompt(home)
+    assert home.router.complete_with_failover.call_args.args[0][0] == "openai:main"
+    assert not home.step_once()
+    assert home.router.complete_with_failover.call_count == 1
+
+
+def test_wait_sleep_observes_training_child_after_parent_exits(home):
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+    import time
+    if os.name != "posix":
+        pytest.skip("mlx-lm on Apple Silicon uses POSIX file descriptors")
+    folder = home.config.home
+    home.config.lora_base_model = "offline"
+    home.config.lora_auto_monthly = True
+    home.config.save()
+    # Exercise the actual process boundary with a small local stand-in for
+    # the trainer. Let the child outlive only its temporary test parent.
+    trainer = folder / "offline_trainer.py"
+    trainer.write_text("""
+import time
+from pathlib import Path
+Path('ready').touch()
+for _ in range(1500):
+    if Path('release').exists():
+        break
+    time.sleep(.01)
+Path('finished').touch()
+""")
+    parent = """
+import sys, subprocess
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0,sys.argv[1])
+from anima.core.world import World
+from anima.config import Config
+Config._lookup_env_or_dotenv=lambda *a:''
+w=World(Config.load(Path.cwd()))
+launch=subprocess.run
+def stub(command, **kwargs):
+    assert command[1:4] == ['-m','mlx_lm','lora']
+    return launch([sys.executable,'offline_trainer.py'],**kwargs)
+with patch('anima.memory.lora.export_lora_dataset',return_value={'total_samples':8,'batch_size':1,'output_dir':'.'}), \
+     patch('subprocess.run',side_effect=stub):
+    w.step_once()
+"""
+    args = argparse.Namespace(home=folder, timeout=0)
+    process = subprocess.Popen([sys.executable, "-c", parent, str(Path(cli.__file__).resolve().parents[1])],
+                               cwd=folder)
+    try:
+        for _ in range(800):
+            if (folder / "ready").exists() or process.poll() is not None:
+                break
+            time.sleep(.01)
+        assert (folder / "ready").exists()
+        process.terminate()
+        process.wait(timeout=5)
+        assert cli.cmd_wait_sleep(args) == 1
+        with patch("anima.core.world.run_lora_training") as call:
+            assert not home.train_lora()["ok"]
+            home.step_once()
+            call.assert_not_called()
+        assert not home.store.kv_get("last_auto_lora_month")
+    finally:
+        (folder / "release").touch()
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+    for _ in range(500):
+        if (folder / "finished").exists() and not home.work_in_progress():
+            break
+        time.sleep(.01)
+    assert (folder / "finished").exists() and cli.cmd_wait_sleep(args) == 0
+    with patch("anima.core.world.run_lora_training", return_value={"ok": True}) as train:
+        home.step_once()
+        home.step_once()
+        assert train.call_count == 1
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_month_marker_and_completed_training_commit_together(home, interrupt):
+    from types import SimpleNamespace
+    home.config.lora_base_model = "offline"
+    home.config.lora_auto_monthly = True
+    home.config.save()
+    original = home.store.kv_set
+
+    def write(key, value):
+        if key == "last_auto_lora_month" and interrupt:
+            raise KeyboardInterrupt
+        return original(key, value)
+
+    with patch("anima.memory.lora.export_lora_dataset", return_value={"total_samples": 8, "batch_size": 1, "output_dir": "."}), \
+         patch("subprocess.run", return_value=SimpleNamespace(returncode=0)) as run:
+        with patch.object(home.store, "kv_set", write):
+            if interrupt:
+                with pytest.raises(KeyboardInterrupt):
+                    home.step_once()
+            else:
+                home.step_once()
+        with closing(World(Config.load(home.config.home))) as w:
+            assert bool(w.store.kv_get("lora_last_run:primary")) == bool(w.store.kv_get("last_auto_lora_month"))
+            assert len(w.store.query("SELECT id FROM events WHERE kind='lora_trained'")) == int(not interrupt)
+            w.step_once()
+            w.step_once()
+            assert run.call_count == 1 + int(interrupt)
+            assert len(w.store.query("SELECT id FROM events WHERE kind='lora_trained'")) == 1
+            assert w.store.kv_get("lora_last_run:primary")["ok"]
+            assert w.store.kv_get("last_auto_lora_month")
+
+
+def test_proposed_name_is_checked_as_it_will_be_saved(home):
+    from anima.core.being import update_being_identity
+
+    update_being_identity(home.store, "primary", section="name", value="Jane Doe")
+    ctx = ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config)
+    result = execute_tool(ctx, "create_being", {"proposed_name": "jane    DOE"})
+    assert "already" in result
+    assert len(home.list_beings()) == 1
+    assert home.get_being("Jane Doe")["id"] == "primary"
+
+
+def test_concurrent_name_changes_have_one_winner(home, monkeypatch):
+    from anima.core.being import update_being_identity
+
+    home.config.save()
+    other = companion(home)
+    together = threading.Barrier(2)
+
+    def rename(bid):
+        with closing(World(Config.load(home.config.home))) as w:
+            read = w.store.query
+
+            def check(*args, **kwargs):
+                rows = read(*args, **kwargs)
+                # Reproduce a race only if the validation runs outside the write transaction.
+                if "SELECT id, name FROM beings" in args[0] and not w.store.conn.in_transaction:
+                    together.wait(5)
+                return rows
+
+            monkeypatch.setattr(w.store, "query", check)
+            try:
+                update_being_identity(w.store, bid, section="name", value="Jackie")
+            except ValueError as exc:
+                assert "already" in str(exc)
+                return False
+            return True
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sum(pool.map(rename, ["primary", other])) == 1
+    assert home.get_being("Jackie")["id"] in {"primary", other}
+
+
+@pytest.mark.parametrize("status", ["queued", "running"])
+def test_retry_of_abandoned_task_runs_new_worker(home, status):
+    with home.store.tx() as c:
+        c.execute("INSERT INTO background_tasks (being_id, goal, mode, status, started_at) "
+                  "VALUES ('primary','Review notes','research',?,'2026-01-01T00:00:00+00:00')", (status,))
+    home.router.complete_with_failover.side_effect = lambda *a, **k: (Reply(text="Research report"), "openai:bg")
+    result = home.subagents.start(being_id="primary", goal="Review notes", run_async=False)
+    assert result["ok"] and result["id"] != 1
+    assert home.subagents.get_task(1)["status"] == "interrupted"
+    assert home.subagents.get_task(result["id"])["status"] == "done"
+    home.subagents.deliver_pending_notices()
+    assert len(home.store.query("SELECT id FROM life_signals WHERE category='subagent_interrupted'")) == 1
+    home.router.complete_with_failover.assert_called_once()
+
+
+@pytest.mark.parametrize("kind", ["briefing", "image", "pause"])
+def test_web_retry_does_not_repeat_an_action_or_write_another_image(home, kind):
+    import base64
+
+    home.set_paused(True)
+    body = {"sent_id": "request-1", "text": "/" + kind}
+    if kind == "image":
+        body.update(text="Look", images=[{"data_b64": base64.b64encode(b"\x89PNG\r\n\x1a\nabc").decode()}])
+    assert post_json(home, "/api/message", body)[0] == 200
+    if kind == "pause":
+        home.set_paused(False)
+    status, reply = post_json(home, "/api/message", body)
+    assert status == 200 and reply.get("duplicate")
+    if kind == "pause":
+        assert not home.is_paused()
+    if kind == "image":
+        assert len(list((home.config.home / "media").iterdir())) == 1
+        assert len(home.conversation("primary")) == 1
+    if kind == "briefing":
+        assert len(home.store.query("SELECT id FROM life_signals WHERE category='briefing'")) == 1
+        assert post_json(home, "/api/message", dict(body, sent_id="request-2"))[0] == 200
+        assert len(home.store.query("SELECT id FROM life_signals WHERE category='briefing'")) == 2
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_a_cli_wake_can_subscribe_to_an_existing_background_report(home, fail):
+    home.config.save()
+    started, release = threading.Event(), threading.Event()
+
+    def hold(*a, **k):
+        started.set()
+        assert release.wait(10)
+        if fail:
+            raise ProviderError("No service")
+        return Reply(text="Research report"), "openai:bg"
+
+    home.router.complete_with_failover.side_effect = hold
+    with ThreadPoolExecutor(1) as pool:
+        task = pool.submit(home.subagents.start, being_id="primary", goal="Review notes", run_async=False)
+        try:
+            assert started.wait(5)
+            with closing(World(Config.load(home.config.home))) as w:
+                ctx = ToolContext(w.store, w.memory, "primary", None, w.config.rooms_dir, w.config, subagents=w.subagents)
+                result = json.loads(execute_tool(ctx, "background_task", {"action": "start", "goal": "Review notes", "notify_when_done": True}))
+                assert result["status"] == "running" and "wakes you" in result["note"]
+        finally:
+            release.set()
+        assert task.result()["ok"] is not fail
+    assert home.get_being()["wake_requested_at"] and home.router.complete_with_failover.call_count == 1
+
+
+def test_safe_retry_of_a_web_command_that_could_not_be_saved(home):
+    home.config.save()
+    body = {"text": "/voice always", "sent_id": "request-voice"}
+    with patch.object(home.config, "mutate", return_value={"ok": False, "error": "disk full"}):
+        assert post_json(home, "/api/message", body)[0] == 400
+    assert Config.load(home.config.home).tts_voice_mode != "always"
+    assert post_json(home, "/api/message", body)[0] == 200
+    assert Config.load(home.config.home).tts_voice_mode == "always"
+    assert post_json(home, "/api/message", body)[1]["duplicate"]
+
+
+def test_a_repeat_cannot_turn_an_unconfirmed_delivery_into_success(home):
+    item = home.approvals.create(being_id="primary", action_type="send_email", summary="Mail",
+                                 payload={"to": "test@example.org", "subject": "Yes", "body": "Hello"})
+    home.email_channel.send_approved_email = Mock(side_effect=TimeoutError)
+    body = {"text": f"/approve {item['id']}", "sent_id": "mail-approval"}
+    for _ in range(2):
+        status, reply = post_json(home, "/api/message", body)
+        assert status == 400 and not reply["ok"] and "delivery" in reply["reply"].lower()
+    home.email_channel.send_approved_email.assert_called_once()
+
+
+@pytest.mark.parametrize("action", ["calendar_today", "calendar_conflicts", "calendar_upcoming", "meeting_prep"])
+@pytest.mark.parametrize("source", ["missing", "unset", "empty"])
+def test_a_calendar_fallback_needs_a_verified_lookup(home, action, source):
+    calendar = home.config.home / "events.ics"
+    if source == "empty":
+        calendar.write_text("BEGIN:VCALENDAR\nVERSION:2.0\nEND:VCALENDAR\n")
+    home.config.calendar_ics_paths = [] if source == "unset" else [str(calendar)]
+    home.config.connectors_enabled = True
+    home.config.save()
+    home.router.complete_with_failover.side_effect = [
+        tool("connectors", action=action), (Reply(text="No meetings today.", without_tools=True), "ollama:small")]
+    result = home.subagents.start(being_id="primary", goal="What is on my calendar?", run_async=False)
+    assert result["ok"] == (source == "empty")
+    if source != "empty":
+        assert "Nothing was looked up" in result["result_summary"]
+
+
+@pytest.mark.parametrize("source", ["missing", "timeout", "mixed", "empty"])
+def test_a_feed_fallback_needs_at_least_one_successful_fetch(home, monkeypatch, source):
+    def fetch(url, **kwargs):
+        if "offline" in url and offline:
+            return {"ok": False, "error": "Feed error: timed out"}
+        return {"ok": True, "title": "Museum", "items": []}
+
+    offline = False
+    monkeypatch.setattr("anima.tools.feeds.fetch_feed", fetch)
+    home.config.web_enabled = True
+    home.config.save()
+    if source == "mixed":
+        for name in ("offline", "museum"):
+            assert home.feeds.subscribe("primary", f"https://{name}.example/feed")["ok"]
+    offline = True
+    url = {"timeout": "https://offline.example/feed", "empty": "https://museum.example/feed"}.get(source, "")
+    home.router.complete_with_failover.side_effect = [
+        tool("feeds", action="read", url=url), (Reply(text="No new announcements.", without_tools=True), "ollama:small")]
+    result = home.subagents.start(being_id="primary", goal="Check the feeds for new announcements", run_async=False)
+    assert result["ok"] == (source in ("empty", "mixed"))
+    if not result["ok"]:
+        assert "Nothing was looked up" in result["result_summary"]
+
+
+@pytest.mark.parametrize("lookup", ["read_note", "web_search", "read_page", "skill", "inspect_output", "recall"])
+def test_a_failed_lookup_cannot_support_a_fallback_report(home, monkeypatch, lookup):
+    home.config.web_enabled = True
+    home.config.save()
+    error = {"ok": False, "error": "Service unavailable. " * 1200}
+    monkeypatch.setattr("anima.tools.registry.web_search", lambda *a, **kw: error)
+    monkeypatch.setattr("anima.tools.registry.read_webpage", lambda *a, **kw: error)
+    args = {"read_note": {"title": "Missing museum hours"}, "web_search": {"query": "Museum"},
+            "read_page": {"url": "https://museum.example/"},
+            "skill": {"action": "search", "query": "Museum"},
+            "inspect_output": {"action": "search", "query": "Museum"},
+            "recall": {"query": "message #439"}}[lookup]
+    home.router.complete_with_failover.side_effect = [
+        tool(lookup, **args), (Reply(text="It is open on Sunday.", without_tools=True), "ollama:small")]
+    result = home.subagents.start(being_id="primary", goal="Check the opening hours", run_async=False)
+    assert not result["ok"] and "Nothing was looked up" in result["result_summary"]
+
+
+@pytest.mark.parametrize("steps", [1, 2, 3, 25])
+def test_a_report_cannot_be_verified_by_a_missing_letter(home, steps):
+    home.config.subagent_wrapup_steps = 0
+    home.config.save()
+    home.router.complete_with_failover.side_effect = [
+        *([tool("recall", query="message #439")] if steps >= 2 else []),
+        (Reply(text="The train leaves at 10."), "ollama:small")]
+    result = home.subagents.start(being_id="primary", goal="Check the train time", max_steps=steps, run_async=False)
+    assert bool(home.router.complete_with_failover.call_args.kwargs["tools"]) == (steps > 2)
+    assert not result["ok"] and "Nothing was looked up" in result["result_summary"]
+
+
+def test_a_failed_web_dream_is_retryable_until_the_memory_commits(home):
+    with home.store.tx() as c:
+        c.execute("INSERT INTO episodes(being_id,trigger,status,started_at,ended_at,model,system_prompt,summary) VALUES "
+                  "('primary','schedule','done','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00','m','s','Talk')")
+        c.execute("CREATE TRIGGER stop_dream BEFORE INSERT ON episodes WHEN NEW.trigger='dream' "
+                  "BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+    home.router.complete_with_failover = Mock(return_value=(Reply(text='{"insights":["Calm"]}'), "openai:bg"))
+    body = {"text": "/dream", "sent_id": "dream-1"}
+    with pytest.raises(sqlite3.IntegrityError, match="disk full"):
+        home.handle_creator_input("/dream", channel="web", seen_keys=("web_sent:dream-1",))
+    with home.store.tx() as c:
+        c.execute("DROP TRIGGER stop_dream")
+    assert post_json(home, "/api/message", body)[1]["dream"]["consolidated"] == 1
+    assert post_json(home, "/api/message", body)[1]["duplicate"]
+    assert home.router.complete_with_failover.call_count == 2
+
+
+def test_a_lost_web_voice_commit_cannot_undo_a_later_choice(home):
+    home.config.save()
+    real = home.config.mutate
+
+    def stop_after_save(fn):
+        assert real(fn)["ok"]
+        raise sqlite3.OperationalError("lost commit")
+
+    with patch.object(home.config, "mutate", side_effect=stop_after_save):
+        with pytest.raises(sqlite3.OperationalError):
+            home.handle_creator_input("/voice off", channel="web", seen_keys=("web_sent:lost-voice",))
+    with closing(World(Config.load(home.config.home))) as again:
+        assert again.config.tts_voice_mode == "off"
+        assert post_json(again, "/api/message", {"text": "/voice always", "sent_id": "another-device"})[0] == 200
+        assert post_json(again, "/api/message", {"text": "/voice off", "sent_id": "lost-voice"})[1]["duplicate"]
+        assert Config.load(home.config.home).tts_voice_mode == "always"
+
+
+def test_an_old_web_command_retry_does_not_reverse_a_resume(home):
+    home.config.save()
+    body = {"text": "/pause", "sent_id": "day-one"}
+    assert post_json(home, "/api/message", body)[0] == 200 and home.is_paused()
+    home.set_paused(False)
+    with home.store.tx() as c:
+        c.execute("UPDATE kv SET updated_at='2020-01-01T00:00:00+00:00' WHERE key='web_sent:day-one'")
+    home.step_once(wake=False)
+    assert post_json(home, "/api/message", body)[1]["duplicate"]
+    assert not home.is_paused()
+
+
+@pytest.mark.parametrize("text", ["Error: file foo missing.", "No matching memories today.", "Unknown format."])
+def test_a_successful_room_lookup_keeps_the_contents_of_a_log(home, text):
+    from anima.core.being import BeingRoom
+
+    BeingRoom(home.config.rooms_dir, "primary").write_file("worker.log", text)
+    home.config.subagent_wrapup_steps = 0
+    home.config.save()
+    home.router.complete_with_failover.side_effect = [
+        tool("room_file", action="read", path="worker.log"), (Reply(text="Found " + text), "openai:bg")]
+    result = home.subagents.start(being_id="primary", goal="Read the log", max_steps=2, run_async=False)
+    assert result["ok"] and text in result["result_summary"]
+
+
+def test_research_can_recover_from_a_missed_lookup_before_reporting(home):
+    home.router.complete_with_failover.side_effect = [
+        tool("read_note", title="Missing"), tool("list_notes"), (Reply(text="Checked the list."), "openai:bg")]
+    result = home.subagents.start(being_id="primary", goal="Check the notes", run_async=False)
+    assert result["ok"] and "Checked the list" in result["result_summary"]
+
+
+def test_an_interrupted_model_upgrade_retries_all_roles(home):
+    other = companion(home)
+    home.config.background_model, home.config.fallback_model = "openai:shared", "unsloth:backup"
+    with home.store.tx() as c:
+        c.execute("DELETE FROM kv WHERE key='upgrade:shared_models'")
+        c.execute("CREATE TRIGGER stop_upgrade BEFORE UPDATE OF fallback_model ON beings "
+                  "BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="disk full"):
+        home._keep_shared_models()
+    with home.store.tx() as c:
+        c.execute("DROP TRIGGER stop_upgrade")
+    assert not home.store.kv_get("upgrade:shared_models")
+    assert home.get_being(other)["background_model"] == ""
+    home._keep_shared_models()
+    assert home.get_being(other)["background_model"] == "openai:shared"
+    assert home.get_being(other)["fallback_model"] == "unsloth:backup"
+
+
+def test_two_upgraders_cannot_reverse_the_same_profile_twice(home, monkeypatch):
+    home.config.save()
+    home.habits.update_dialectical_profile("primary", {"preferences": ["Tea"]})
+    with closing(World(Config.load(home.config.home))) as w:
+        with home.store.tx() as c:
+            c.execute("UPDATE creator_habits SET profile=?", (json.dumps({"preferences": ["Older", "Newer"]}),))
+            c.execute("DELETE FROM kv WHERE key='upgrade:newest_first'")
+        barrier = threading.Barrier(2)
+
+        def upgrade(world):
+            read = world.store.kv_get
+
+            def check(key, *args):
+                value = read(key, *args)
+                if key == "upgrade:newest_first" and not value and not world.store.conn.in_transaction:
+                    barrier.wait(5)
+                return value
+
+            monkeypatch.setattr(world.store, "kv_get", check)
+            world._newest_habits_first()
+
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(upgrade, [home, w]))
+    assert home.habits.get_snapshot("primary")["profile"]["preferences"] == ["Newer", "Older"]

@@ -2201,3 +2201,19 @@ def test_exports_are_closed_to_other_users(home):  # noqa: F811
     folder.chmod(0o755)  # as earlier builds have left it
     with closing(World(Config.load(home.config.home))):
         assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+
+
+def test_same_second_lora_exports_and_adapters_remain_independent(home):
+    with home.store.tx() as c:
+        c.executemany("INSERT INTO messages(sender_type, sender_id, recipient_type, recipient_id, content, created_at) "
+                      "VALUES ('being', 'primary', 'creator', 'creator', ?, '')", [(f"Letter {n}",) for n in range(20)])
+    with patch("anima.memory.lora.datetime") as clock, patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as run:
+        clock.now.return_value = datetime(2026, 12, 27, tzinfo=timezone.utc)
+        first = home.train_lora(base_model="model")
+        args = run.call_args.args[0]
+        training_set = Path(args[args.index("--data") + 1])
+        exported = home.export_lora()
+        second = home.train_lora(base_model="model")
+    assert first["ok"] and second["ok"]
+    assert training_set != Path(exported["output_dir"])
+    assert first["adapter_path"] != second["adapter_path"]

@@ -23,7 +23,7 @@ from .core.being import BeingRoom
 from .core.charter import _wake_time
 from .core.world import HomeInUse, World
 from .providers.base import ProviderError, parse_model_spec
-from .store import age_of_copy, damage_in
+from .store import age_of_copy, automatic_copies, damage_in
 from .timezones import find_zone
 from .tools.web import plain_http_refusal
 from .web.server import run_ui
@@ -45,7 +45,7 @@ class _HarmlessLog(logging.Formatter):
 
 def _copies(cfg: Config) -> list[Path]:
     """The daily copies of the database, the newest first. Earlier builds have left empty ones."""
-    return sorted((copy for copy in cfg.backups_dir.glob("anima-????????-??????*.db") if copy.stat().st_size), key=age_of_copy, reverse=True)
+    return sorted((copy for copy in automatic_copies(cfg.backups_dir) if copy.stat().st_size), key=age_of_copy, reverse=True)
 
 
 def _is_lost(cfg: Config) -> bool:
@@ -651,7 +651,7 @@ def cmd_pause(args: argparse.Namespace, paused: bool) -> int:
 
 
 def cmd_wait_sleep(args: argparse.Namespace) -> int:
-    """Wait for sleeping residents and for active jobs and deliveries to finish."""
+    """Wait for sleeping residents and for active jobs, deliveries and LoRA training to finish."""
     cfg = Config.load(args.home)
     _need_home(cfg, True)  # over SSH the usual variables are not always set
     w = _world(args)
@@ -660,7 +660,7 @@ def cmd_wait_sleep(args: argparse.Namespace) -> int:
         while True:
             active = w.work_in_progress()
             if not active:
-                print("All beings are sleeping. No active background tasks or email sends.")
+                print("All beings are sleeping. No active background tasks, email sends or LoRA training.")
                 return 0
             if not told and not w.runs_elsewhere():
                 told = True
@@ -1039,7 +1039,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_resume = sub.add_parser("resume", help="Resume wakings")
     s_resume.set_defaults(func=lambda a: cmd_pause(a, False))
 
-    s_ws = sub.add_parser("wait-sleep", help="Wait for sleep, background tasks and email sends before restarting")
+    s_ws = sub.add_parser("wait-sleep", help="Wait for sleep, background tasks, email sends and LoRA training before restarting")
     s_ws.add_argument("--timeout", type=int, default=300, help="Max seconds to wait (default: 300)")
     s_ws.set_defaults(func=cmd_wait_sleep)
 

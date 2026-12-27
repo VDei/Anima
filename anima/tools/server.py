@@ -116,10 +116,19 @@ def _signal(pid: int, sig: int) -> bool:
 def _family(pids: list[int]) -> list[int]:
     """These processes and all that they have started, parents first."""
     try:
-        listing = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid="], capture_output=True, text=True, timeout=10).stdout
+        listing = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid="], capture_output=True, text=True, timeout=10, check=True).stdout
         parents = [tuple(map(int, line.split())) for line in listing.splitlines()]
-    except (OSError, subprocess.SubprocessError, ValueError):  # a very small system
-        return pids
+    except (OSError, subprocess.SubprocessError, ValueError):
+        # On macOS ps can be unavailable even for our own children. Request
+        # only process and parent IDs for the current user, one row per cwd.
+        if sys.platform != "darwin":
+            return pids
+        try:
+            listing = subprocess.run(["lsof", "-a", "-u", str(os.geteuid()), "-d", "cwd", "-F", "pR"],
+                                     capture_output=True, text=True, timeout=3).stdout
+            parents = [(int(child), int(parent)) for child, parent in re.findall(r"^p(\d+)\nR(\d+)$", listing, re.M)]
+        except (OSError, subprocess.SubprocessError):
+            return pids
     family = list(pids)
     for member in family:  # grows meanwhile
         family += [pid for pid, parent in parents if parent == member and pid not in family]

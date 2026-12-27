@@ -1285,8 +1285,8 @@ PHOTO = {"photo": [{"file_id": "p"}], "caption": "Is this bill right?"}
     ({"text": "@Norra Please water the roses"}, {"text": "@Nora Please water the roses"}), ({"text": "@Norra Hello"}, {"text": "@Norah Hello"}),
     ({"text": "Please water the roses"}, {"text": "@Nora Please water the roses"}), ({"text": "@Nora Please water the roses"}, {"text": "@Mica Please water the tulips"}),
     ({"text": "/revoke_compter"}, {"text": "/revoke_computer"}), ({"text": "/allow_computer 5"}, {"text": "/allow_computer 50"}), ({"text": "/status"}, {"text": "How are you?"}),
-    (PHOTO, {**PHOTO, "photo": [{"file_id": "another"}]}), (None, {"text": "The train leaves at seven"}),
-], ids=["a wrong name", "and once more", "no name", "the other one", "a wrong command", "other minutes", "no command", "another picture", "never arrived"])
+    (PHOTO, {"photo": PHOTO["photo"]}), (PHOTO, {**PHOTO, "photo": [{"file_id": "another"}]}), (None, {"text": "The train leaves at seven"}),
+], ids=["a wrong name", "and once more", "no name", "the other one", "a wrong command", "other minutes", "no command", "removed caption", "another picture", "never arrived"])
 def test_he_is_told_if_a_change_reaches_nobody(home, telegram, monkeypatch, sent, changed):
     """He corrected `/revoke_compter` with Edit. His chat showed the right command, and the residents went on using his computer."""
     connect(home)

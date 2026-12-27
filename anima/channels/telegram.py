@@ -1460,7 +1460,8 @@ class TelegramBridge:
         named, text = (None, text) if author else self._addressed(text)
         elsewhere = named is not None and named != (before or {}).get("sender")
         shows = any(msg.get(kind) for kind in _ATTACHMENTS)  # with the same words it is another picture
-        if paired and not author and (elsewhere or is_creator_command(text) or (shows and before["text"] == text if before else text or shows)):
+        unsupported = shows and (not text or before["text"] == text) if before else text or shows
+        if paired and not author and (elsewhere or is_creator_command(text) or unsupported):
             self._advance_offset(uid + 1)
             self._send_notice(chat_id, "This change has not reached anybody. A changed message is not carried out as a command, does not go to another "
                                        "resident, and brings no new picture or file. Please send it as a new one.")

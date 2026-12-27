@@ -756,26 +756,39 @@ class MonitorEngine:
             "AND episode_id IS NULL ORDER BY id DESC", (being_id,)) if row["dedup_key"].rpartition(":")[0] == kind]
         if len(rows) > 3:
             with self.store.tx() as c:
-                c.executemany("UPDATE life_signals SET consumed_at=?, dedup_key='' WHERE id=? AND consumed_at IS NULL AND episode_id IS NULL",
-                              [(utc_now(), row["id"]) for row in rows[3:]])
+                # Retire the individual content hash, keeping the monitor's
+                # cooldown until it expires or the target is replaced.
+                c.executemany("UPDATE life_signals SET consumed_at=?, dedup_key=? WHERE id=? AND consumed_at IS NULL AND episode_id IS NULL",
+                              [(utc_now(), f"{kind}:trimmed-{row['id']}" if kind.startswith("http_chg:") else "", row["id"])
+                               for row in rows[3:]])
         return rows[:3]
 
-    def _wake_for(self, being_id: str, key: str) -> list[dict[str, Any]]:
+    def _wake_for(
+        self, being_id: str, key: str, still_current: Callable[[], bool] | None = None,
+    ) -> list[dict[str, Any]]:
         """A change that has come within the cooldown of another one, and has stayed. If she has not read of it yet, it wakes her now."""
         with self.store.tx() as c:
+            if still_current and not still_current():
+                return []
             row = self.store.query_one("SELECT id FROM life_signals WHERE being_id=? AND dedup_key=? AND severity='normal' AND consumed_at IS NULL "
                                        "AND episode_id IS NULL ORDER BY id DESC LIMIT 1", (being_id, key))
             if not row:
                 return []
             c.execute("UPDATE life_signals SET severity='urgent' WHERE id=?", (row["id"],))
-            c.execute("UPDATE beings SET wake_requested_at = COALESCE(wake_requested_at, ?) WHERE id = ?", (utc_now(), being_id))
+            now = utc_now()
+            # Preserve when the change was observed. Its cooldown starts
+            # when it actually requests a wake, potentially much later.
+            self.store.kv_set(f"promoted:{being_id}:{key.rpartition(':')[0]}", now)
+            c.execute("UPDATE beings SET wake_requested_at = COALESCE(wake_requested_at, ?) WHERE id = ?", (now, being_id))
         return [{"created": False, "deduped": False, "id": int(row["id"]), "severity": "urgent", "woke_being": True}]
 
-    def _is_over(self, being_id: str, kind: str) -> None:
-        """The trouble has ended before she could read of it. Its alert says so, and the next trouble gets one of its own."""
-        for row in self._unread_alerts(being_id, kind):
-            if row["dedup_key"] != (key := f"{kind}:over-{row['id']}"):
-                with self.store.tx() as c:
+    def _is_over(self, being_id: str, kind: str, still_current: Callable[[], bool] | None = None) -> None:
+        """Only the current scan can resolve an alert that she has not yet read."""
+        with self.store.tx() as c:
+            if still_current and not still_current():
+                return
+            for row in self._unread_alerts(being_id, kind):
+                if row["dedup_key"] != (key := f"{kind}:over-{row['id']}"):
                     c.execute("UPDATE life_signals SET dedup_key=?, summary=summary || ? WHERE id=? AND consumed_at IS NULL AND episode_id IS NULL",
                               (key, f"\nAt {self._event_time(utc_now())} it was in order again.", row["id"]))
 
@@ -928,6 +941,7 @@ class MonitorEngine:
                 matching.append(receipt)
         self._withdraw_alerts(row["being_id"], [r for r in matching if r["consumed_at"] is None])
         with self.store.tx() as c:
+            c.execute("DELETE FROM kv WHERE key=?", (f"promoted:{row['being_id']}:http_chg:{row['name']}",))
             c.executemany("UPDATE life_signals SET dedup_key='' WHERE id=?", [(r["id"],) for r in matching])
 
     def _calendar_monitor_windows(self, bid: str, now: datetime) -> list[tuple[datetime, int, int, int]]:
@@ -1399,9 +1413,16 @@ class MonitorEngine:
                             "error": err_msg[:200], "failed_reads": silent + 1}
         def resting() -> bool:
             """A page can show how many people look at it, or a clock. Within the cooldown one new text wakes her, and the others wait."""
-            return bool(self.store.query_one(
-                "SELECT 1 FROM life_signals WHERE being_id=? AND severity='urgent' AND substr(dedup_key, 1, ?)=? AND created_at > ? LIMIT 1",
-                (being_id, len(f"http_chg:{name}:"), f"http_chg:{name}:", (datetime.now(timezone.utc) - timedelta(minutes=cooldown)).isoformat(timespec="seconds"))))
+            now = datetime.now(timezone.utc)
+            cutoff = (now - timedelta(minutes=cooldown)).isoformat(timespec="seconds")
+            soon = (now + timedelta(minutes=2)).isoformat(timespec="seconds")
+            kind = f"http_chg:{name}"
+            if cutoff < self.store.kv_get(f"promoted:{being_id}:{kind}", "") <= soon:
+                return True
+            return any(row["dedup_key"].rpartition(":")[0] == kind for row in self.store.query(
+                "SELECT dedup_key FROM life_signals WHERE being_id=? AND category='metric_alert' "
+                "AND severity='urgent' AND created_at>? AND created_at<=?", (being_id, cutoff, soon),
+            ))
 
         # A maintenance page may return 200. Only validated content is a
         # baseline for change detection after the site recovers.
@@ -1420,7 +1441,7 @@ class MonitorEngine:
             "error": err_msg[:200],
         }
         if not is_down:
-            self._is_over(being_id, f"http_down:{name}")
+            self._is_over(being_id, f"http_down:{name}", still_current)
         if is_down:
             detail_msg = err_msg or (f"HTTP {status} (expected {expected})" if status != expected else f"Missing expected text '{must_contain}'")
             sig = self.record_signal(
@@ -1456,7 +1477,7 @@ class MonitorEngine:
                 new_state.update(content_hash=before, hash_of=kept["hash_of"])
             emitted.append(sig)
         elif urgent_on_change and content_hash and not resting():
-            emitted += self._wake_for(being_id, f"http_chg:{name}:{content_hash}")
+            emitted += self._wake_for(being_id, f"http_chg:{name}:{content_hash}", still_current)
         return emitted, new_state
 
     def _retire_calendar_alerts(
@@ -2300,5 +2321,5 @@ class MonitorEngine:
             )
             emitted.append(sig)
         elif not state["still"]:
-            self._is_over(being_id, f"sys_metric:{name}")
+            self._is_over(being_id, f"sys_metric:{name}", still_current)
         return emitted, state
