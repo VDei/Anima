@@ -316,6 +316,23 @@ ExecStart=""", 1))
     assert ("Kept from the earlier file: nothing, because it is damaged" in capsys.readouterr().out) == (system == "Darwin")
 
 
+@pytest.mark.parametrize("command", [["run", "--existing"], ["ui", "--no-browser", "--port", "0", "--existing"]])
+def test_a_service_begins_no_new_life_while_the_disk_with_the_home_is_missing(tmp_path, command):
+    """The disk was late. The service made a newborn resident in the empty folder, she took his bot over, and his letters never came home."""
+    (folder := tmp_path / "disk").mkdir()
+    with pytest.raises(SystemExit, match="this disk may be missing now"):
+        cli.main(["--home", str(folder), *command])
+    assert not list(folder.iterdir())
+
+
+@pytest.mark.parametrize("system", ["Darwin", "Linux"])
+def test_the_service_starts_only_a_home_that_exists(tmp_path, services, system):
+    file = services(system)
+    assert cli.main(["--home", str(tmp_path / "a"), "service", "install"]) == 0
+    assert "--existing" in file.read_text() and (tmp_path / "a" / "anima.db").exists()
+    assert cli.main(["--home", str(tmp_path / "b"), "service", "install", "--dry-run"]) == 0 and not (tmp_path / "b" / "anima.db").exists()
+
+
 @pytest.mark.parametrize("system", ["Darwin", "Linux"])
 def test_a_key_that_only_his_shell_knows_is_named_when_the_service_is_installed(tmp_path, services, monkeypatch, capsys, system):
     """`export OPENAI_API_KEY=...` stood in his shell, as OpenAI tells people. In the terminal she answered. The service had no key, and no letter got an answer any more."""

@@ -255,7 +255,7 @@ class BeingRoom:
     def list_files(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for p in sorted(self.root.rglob("*")):
-            if p.is_file() and ".versions" not in p.relative_to(self.root).parts:
+            if p.is_file() and ".versions" not in p.relative_to(self.root).parts and not p.name.startswith("._"):  # a Mac puts one beside each file on ExFAT
                 st = p.stat()
                 out.append({
                     "path": str(p.relative_to(self.root)),

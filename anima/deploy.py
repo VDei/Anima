@@ -104,9 +104,9 @@ def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False) 
         args.extend(["-m", "anima"])
     args.extend(["--home", str(config.home)])
     if mode == "ui":
-        args.extend(["ui", "--no-browser"])
+        args.extend(["ui", "--no-browser", "--existing"])
     else:
-        args.append("run")
+        args.extend(["run", "--existing"])
 
     # Programs such as npx for MCP servers are found as in the terminal that installs the service.
     path = os.environ.get("PATH") or os.defpath

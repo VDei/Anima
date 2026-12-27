@@ -1467,7 +1467,9 @@ KNOWN = ["runs on Tuesdays and Fridays", "calls his mother on Sundays", "works l
 @pytest.mark.parametrize("said, after", [
     (["waters the garden at seven"], ["waters the garden at seven", *KNOWN]), (["runs on Tuesdays, Fridays and Sundays"], ["runs on Tuesdays, Fridays and Sundays", *KNOWN[1:]]),
     (["runs on Mondays and Fridays", "calls his mother every day"], ["runs on Mondays and Fridays", "calls his mother every day"]),  # most of it, so this is the new list
-    (["No new routines observed."], KNOWN), (["Nothing new this time."], KNOWN), ([], KNOWN), ("reads in bed", ["reads in bed", *KNOWN]),
+    (["calls his mother on Sundays"], ["calls his mother on Sundays"]),  # nothing new in it, so the others are over
+    (["reads on Sundays"], ["reads on Sundays", *KNOWN]),
+    (["No new routines observed."], KNOWN), (["Nothing new this time."], KNOWN), (["No significant changes."], KNOWN), (["Same as before."], KNOWN), (["Not enough data."], KNOWN), ([], KNOWN), ("reads in bed", ["reads in bed", *KNOWN]),
     (["the dog and his cat"], ["the dog and his cat", *KNOWN]),
 ])
 def test_a_night_that_names_only_what_is_new_takes_nothing_away(home, said, after):  # noqa: F811
@@ -1477,6 +1479,13 @@ def test_a_night_that_names_only_what_is_new_takes_nothing_away(home, said, afte
     assert home.habits.get_snapshot("primary")["profile"]["routines"] == after
 
 
+def test_what_is_over_goes_from_the_profile(home):  # noqa: F811
+    """`Walks his dog Rex at seven` stood in every prompt after Rex had died."""
+    home.habits.update_dialectical_profile("primary", {"routines": ["works for a bank", "walks his dog Rex at seven"], "preferences": ["No new meetings on Fridays"], "open_hypotheses": ["Rex is old"]})
+    home.habits.update_dialectical_profile("primary", {"routines": ["retired since May"], "no_longer": ["Works for a bank.", "Walks his dog Rex at seven"], "open_hypotheses": []})
+    assert home.habits.get_snapshot("primary")["profile"] == {"routines": ["retired since May"], "preferences": ["No new meetings on Fridays"], "open_hypotheses": []}
+
+
 def test_the_time_of_an_output_is_that_of_his_clock(home):  # noqa: F811
     home.config.user_timezone = "Asia/Tokyo"
     with home.store.tx() as c:
@@ -1484,21 +1493,31 @@ def test_the_time_of_an_output_is_that_of_his_clock(home):  # noqa: F811
     assert "(2026-01-02 01:30 JST)" in tools_of(home)("inspect_output", action="list")
 
 
+def test_the_files_that_a_mac_adds_on_exfat_are_not_hers(home):  # noqa: F811
+    use = tools_of(home)
+    use("room_file", action="write", path="notes/day.md", content="Quiet")
+    (home.config.rooms_dir / "primary" / "notes" / "._day.md").write_bytes(b"Mac OS X")
+    assert "notes/day.md" in use("room_file", action="list") and "._day" not in use("room_file", action="list")
+
+
 def test_a_night_can_answer_in_several_objects(home):  # noqa: F811
     wakings(home)
     dream(home, '```json\n{"insights": ["a draft"]}\n```\n```json\n{"insights": ["His father is ill."]}\n```\n```json\n{"focus_threads": ["his father"]}\n```')
     assert [row["content"] for row in home.store.query("SELECT content FROM memories WHERE kind='dream'")] == ["His father is ill."]
     assert home.get_being()["state"]["focus_threads"] == ["his father"]
+    wakings(home)
+    dream(home, 'The form is {"insights": ["one to three"], "focus_threads": ["up to four"], "voice_anchor": "optional quote"}. Mine is {"insights": ["He sleeps better."]}')
+    assert "optional quote" not in json.dumps(home.get_being()) and home.get_being()["state"]["focus_threads"] == ["his father"]
 
 
 def test_a_night_does_not_take_a_novel_for_a_friend(home):  # noqa: F811
-    for subject, summary in (("Роман", "Друг Андрія ще зі школи, лікар."), ("роман", "Моя книга про острів, є вже чотири розділи."), ("РОМАН", "Друг і лікар, поїхав до Львова.")):
+    for subject, summary in (("Роман", "Друг Андрія ще зі школи, лікар."), ("роман", "Андрій пише книгу про острів, є вже чотири розділи."), ("РОМАН", "Друг і лікар, поїхав до Львова.")):
         wakings(home)
         dream(home, json.dumps({"mental_models": [{"subject": subject, "summary": summary}]}))
         with home.store.tx() as c:  # the novel is the newest one
             c.execute("UPDATE mental_models SET updated_at='2027-01-01' WHERE subject='роман'")
     known = {row["subject"]: row["summary"] for row in home.store.query("SELECT subject, summary FROM mental_models")}
-    assert known == {"Роман": "Друг і лікар, поїхав до Львова.", "роман": "Моя книга про острів, є вже чотири розділи."}
+    assert known == {"Роман": "Друг і лікар, поїхав до Львова.", "роман": "Андрій пише книгу про острів, є вже чотири розділи."}
 
 
 def test_what_several_nights_have_added_unseen_is_shown_to_the_next_one(home):  # noqa: F811
@@ -1516,12 +1535,17 @@ def test_a_title_in_the_brackets_of_a_link_is_the_note(home):  # noqa: F811
     use = tools_of(home)
     use("write_note", title="Garden", content="Roses")
     assert "Roses" in use("read_note", title="[[Garden]]") and "Updated note 'Garden'" in use("write_note", title="[[garden|my garden]]", content="Tulips", mode="append")
-    assert "Created note 'Ideas'" in use("write_note", title="[[Ideas]]", content="x") and home.store.query_one("SELECT COUNT(*) AS n FROM notes")["n"] == 2
+    with home.store.tx() as c:  # as earlier builds have saved it
+        c.execute("INSERT INTO notes(being_id, title, content, created_at, updated_at) VALUES ('primary', '[[Old]]', 'Oaks', '2026-01-01', '2026-01-01')")
+    assert "Oaks" in use("read_note", title="[[Old]]") and "Updated note" in use("write_note", title="[[Old]]", content="and elms", mode="append")
+    assert "Created note 'Ideas'" in use("write_note", title="[[Ideas]]", content="x") and home.store.query_one("SELECT COUNT(*) AS n FROM notes")["n"] == 3
 
 
 @pytest.mark.parametrize("args, content, tags", [
     ({"content": "His sister is Vira.", "tags": "family, sister"}, "His sister is Vira.", ["family", "sister"]), ({"content": "Rex.", "tags": '["family"]'}, "Rex.", ["family"]),
     ({"content": ["His dog is Rex.", "He is nine."]}, "His dog is Rex.\nHe is nine.", []), ({"content": {"fact": "His cat is Mur."}, "tags": ["pets"]}, "His cat is Mur.", ["pets"]),
+    ({"content": {"His sister": "Vira", "she is": 41}}, "His sister: Vira\nshe is: 41", []), ({"content": {"His sister": "Vira"}}, "His sister: Vira", []),
+    ({"content": {"person": "Olena", "facts": ["is allergic to nuts", "was born on 3 May"]}, "tags": "\u0441\u0456\u043c'\u044f, 'health'"}, "person: Olena\nfacts: is allergic to nuts / was born on 3 May", ["\u0441\u0456\u043c'\u044f", "health"]),
 ])
 def test_a_memory_is_saved_as_it_was_meant(home, args, content, tags):  # noqa: F811
     assert "Saved memory" in tools_of(home)("remember", **args)

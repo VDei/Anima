@@ -637,7 +637,7 @@ class TelegramBridge:
     def _key_of_the_service(self, provider: str) -> str:
         """Under this name can stand a server of his own. Neither its key nor his voice is meant for the usual one."""
         config = self.world.config
-        usual, his = (str(one["base_url"]).rstrip("/") for one in (PROVIDER_PRESETS[provider], config.provider_settings(provider)))
+        usual, his = (urllib.parse.urlsplit(str(one["base_url"])).hostname for one in (PROVIDER_PRESETS[provider], config.provider_settings(provider)))
         return config.get_api_key(provider) if usual == his else ""
 
     def _transcribe_voice(self, ogg_bytes: bytes) -> str:

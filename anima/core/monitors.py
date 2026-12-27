@@ -264,6 +264,11 @@ def _seen_text(markup: str) -> str:
     return visible_text("".join([*out, markup[at:]]))
 
 
+def _squeezed(text: str) -> str:
+    """Without the blanks, for a price or word in which a tag stands: `€<b>199</b>`. And without the marks that `with_bars` puts around a raised number."""
+    return re.sub(r"[\s^()]+", "", text)
+
+
 def _text_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
 
@@ -1355,7 +1360,7 @@ class MonitorEngine:
         if inspection_error:
             return [], {"status": status, "latency_ms": ms, "down": False, "error": inspection_error[:200], **kept}
         shown = _seen_text(body_text) if is_page else body_text  # the source of a page has form tokens and the like, which are new at every look
-        missing = must_contain and must_contain not in body_text and " ".join(must_contain.split()) not in (shown if is_page else visible_text(body_text)).replace("\n", " ")
+        missing = must_contain and must_contain not in body_text and _squeezed(must_contain) not in _squeezed(shown if is_page else visible_text(body_text))
         is_down = bool((status != expected) or err_msg or missing)
         here = cfg.get("allow_private") and urllib.parse.urlsplit(url).hostname in ("localhost", "127.0.0.1", "::1")
         if is_down and not status and not told and not here:
@@ -1392,7 +1397,7 @@ class MonitorEngine:
                 title=f"Monitor '{name}' alert ({status or 'offline'})",
                 summary=wrap_untrusted_external(f"monitor:{name}", f"URL: {url}\nIssue: {detail_msg}\nLatency: {ms}ms"),
                 detail={"monitor": name, "url": url, "status": status, "latency_ms": ms},
-                dedup_key=f"http_down:{name}:{status}",
+                dedup_key=f"http_down:{name}:down",  # in one outage a proxy answers with 502, 504 and 503 in turn
                 cooldown_minutes=cooldown,
                 wake_if_urgent=True,
             )
@@ -2114,10 +2119,12 @@ class MonitorEngine:
                     known.append((_meetings_in(detail), row["severity"], set(detail.get("calendar_sources") or ())))
                 told += [detail] * (row["category"] == "calendar_conflict" and row["episode_id"] is not None)
 
+        renamed = {source for source, ids in (self.store.kv_get("calendar_ids") or {}).items() if "" in ids}
+
         def is_copy(entry: dict[str, Any], severity: str) -> bool:
-            """She knows of it from another calendar, which cannot be read now. Or this one could not be read before."""
+            """She knows of it from another calendar, which cannot be read now. Or this one could not be read before, or gives new IDs at each export."""
             meetings, own = _meetings_in(entry), set(entry.get("_sources") or ())
-            return any(one == meetings and sources and sources != own and (how == "urgent" or severity == "normal") for one, how, sources in known)
+            return any(one == meetings and sources and (sources != own or own <= renamed) and (how == "urgent" or severity == "normal") for one, how, sources in known)
 
         for conf in conflicts:
             if is_copy(conf, "normal"):
@@ -2193,6 +2200,7 @@ class MonitorEngine:
                 load_1m = None
 
         issues: list[str] = []
+        kinds = []
         warnings = []
         if "mem_pct_warn" in cfg and mem_pct is None:
             warnings.append("RAM usage unavailable on this host.")
@@ -2200,10 +2208,13 @@ class MonitorEngine:
             warnings.append("CPU load unavailable on this host.")
         if disk_pct >= disk_warn:
             issues.append(f"Disk usage {disk_pct}% >= {disk_warn}% on {disk_path}")
+            kinds.append(f"Disk{int(disk_pct - disk_warn) // 4}")
         if mem_pct is not None and mem_pct >= mem_warn:
             issues.append(f"RAM usage {mem_pct}% >= {mem_warn}%")
+            kinds.append("RAM")
         if load_warn > 0 and load_1m is not None and load_1m >= load_warn:
             issues.append(f"CPU load {load_1m} >= {load_warn}")
+            kinds.append("CPU")
 
         emitted: list[dict[str, Any]] = []
         state = {"disk_pct": disk_pct, "mem_pct": mem_pct, "load_1m": load_1m, "issues": issues,
@@ -2217,8 +2228,9 @@ class MonitorEngine:
                 title=f"System health alert ({name})",
                 summary="; ".join(issues),
                 detail=state,
-                dedup_key=f"sys_metric:{name}:{'|'.join(i.split()[0] for i in issues)}",
-                cooldown_minutes=cooldown,
+                dedup_key=f"sys_metric:{name}:{'|'.join(kinds)}",
+                # A disk stays full for weeks. He hears of it once a day, or when it has got worse.
+                cooldown_minutes=max(cooldown, 24 * 60) if len(kinds) == 1 and kinds[0].startswith("Disk") else cooldown,
                 wake_if_urgent=True,
             )
             emitted.append(sig)

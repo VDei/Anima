@@ -526,7 +526,7 @@ def build_wake_message(
     elif state.get("intention"):
         parts.append(f"Intention you left yourself: {state['intention']}")
     if plan_due:
-        parts.append("The hour for it has come. If a part of it is for later, name that part again with `sleep`.")
+        parts.append("The hour for it has come. If a part of it is for later, name that part again with `sleep`, and its time as `wake_at`.")
 
     if alarm := alarm_ahead(state):
         parts.append(f"You had chosen to wake up at {_wake_time(alarm, zone)}. " + (

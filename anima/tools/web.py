@@ -15,6 +15,7 @@ import socket
 import ssl
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -149,8 +150,8 @@ def guess_charset(raw: bytes) -> str:
     runs = re.findall(rb"[\x80-\xff]+", raw)
     if sum(map(len, runs)) > 2 * len(runs):
         return "cp1251"
-    # ź ł ą ż of a Polish Windows. In cp1252 the same bytes are signs, which do not stand between two letters.
-    return "cp1250" if re.search(rb"[a-z\xe0-\xff][\x9f\xb3\xb9\xbf][a-z\xe0-\xff]", raw) else "cp1252"
+    # ź ł ą of a Polish Windows. In cp1252 the same bytes are signs, which do not stand between two letters.
+    return "cp1250" if re.search(rb"[a-z\xe0-\xff][\x9f\xb3\xb9][a-z\xe0-\xff]", raw) else "cp1252"
 
 
 def page_text(raw: bytes, header: str | None) -> str:
@@ -222,8 +223,18 @@ def _in_columns(cells: list[str], reach: dict[int, int]) -> list[str]:
     return out
 
 
+_RAISED_RE = re.compile(r"(?<=\d)((?:</?(?:span|b|i|em|strong|bdi|font|small|a)\b[^<>]*>){0,4})<sup\b[^<>]*>((?:[^<]|<(?!/?sup\b)[^<>]*>){1,300})</sup\s*>", re.IGNORECASE)
+
+
+def _raised(found: re.Match[str]) -> str:
+    said = "".join(unescape(strip_tags(found[2])).split())
+    return f"{found[1]}^({said})" if len(said) < 12 and re.search(r"\d", said) else found[0]
+
+
 def with_bars(markup: str) -> str:
-    """The markup with a bar between the cells of each table that has an empty one. Without it, what stands behind that one moves into its column."""
+    """The markup with signs for what a reader sees only by its place. Behind a digit a raised number gets `^( )`: 9,99 with a footnote 1 is not 9,991.
+    And a bar stands between the cells of each table that has an empty one. Without it, what stands behind that one moves into its column."""
+    markup = _RAISED_RE.sub(_raised, markup)
     parts = _TABLE_RE.split(markup) if len(markup) < 2_000_000 else [markup]  # a letter can be ten times as long, and nobody reads that
     for n in range(1, len(parts) - 2, 2):
         if (parts[n] + parts[n + 2]).lower() == "<table</table":  # one around another is only a layout
@@ -539,6 +550,14 @@ def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
             or ip.is_unspecified
         )
     )
+
+
+def on_the_wire(address: str) -> str:
+    """An address of mail with a name of its server that every mail server takes: `info@xn--mller-kva.de` for `info@müller.de`. Label by label, because
+    the codec `idna` takes the sharp s for two letters."""
+    name, _, domain = address.rpartition("@")
+    return address if domain.isascii() else f"{name}@" + ".".join(
+        one if one.isascii() else "xn--" + unicodedata.normalize("NFC", one).lower().encode("punycode").decode() for one in domain.split("."))
 
 
 def ascii_url(url: str) -> str:
@@ -969,6 +988,9 @@ def _search_tavily(query: str, api_key: str, limit: int = 5, *, search_depth: st
     return out[:limit]
 
 
+_NO_LIST = "answered with a page that is no list of results, perhaps a check for robots. This does not say that there is nothing about it on the web"
+
+
 def _search_duckduckgo(query: str, limit: int = 5) -> list[dict[str, str]]:
     encoded = urllib.parse.urlencode({"q": query})
     url = f"https://html.duckduckgo.com/html/?{encoded}"
@@ -980,10 +1002,10 @@ def _search_duckduckgo(query: str, limit: int = 5) -> list[dict[str, str]]:
         },
     )
     with _http_opener(url, block_redirects=True).open(req, timeout=20.0) as resp:
-        body = _read_bounded(resp, 500_000, 20.0).decode("utf-8", errors="replace")
-
-    # DDG answers bot challenges with HTTP 202 and an empty/challenge body
+        body, challenged = _read_bounded(resp, 500_000, 20.0).decode("utf-8", errors="replace"), resp.status == 202
     if "result__a" not in body:
+        if challenged or not re.search(r"no-results|no\s+results", body, re.IGNORECASE):
+            raise RuntimeError(_NO_LIST)
         return []
 
     results: list[dict[str, str]] = []
@@ -1032,6 +1054,8 @@ def _search_bing(query: str, limit: int = 5) -> list[dict[str, str]]:
     with _http_opener(url, block_redirects=True).open(req, timeout=20.0) as resp:
         body = _read_bounded(resp, MAX_SEARCH_BYTES, 20.0).decode("utf-8", errors="replace")
 
+    if "b_algo" not in body and not re.search(r'class="b_no|no\s+results', body, re.IGNORECASE):
+        raise RuntimeError(_NO_LIST)
     results: list[dict[str, str]] = []
     for block in re.findall(r'<li class="b_algo".*?</li>', body, re.DOTALL):
         m = re.search(r'<h2[^>]*><a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', block, re.DOTALL)

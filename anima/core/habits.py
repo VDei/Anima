@@ -19,8 +19,10 @@ from ..config import Config
 from ..store import Store, utc_now
 
 
-_NOTHING_NEW_RE = re.compile(r"(?:no|nothing)\s+(?:new(?:\s+\w+){0,4}|(?:\w+\s+){0,2}(?:observed|noted|found|detected|learned)(?:\s+\w+){0,4})\W*", re.IGNORECASE)
-_NOTHING = {"", "-", "none", "null", "n/a", "nothing", "nothing new", "unchanged", "no change", "no changes"}
+_NOTHING_NEW_RE = re.compile(  # `No new meetings on Fridays` is his wish
+    r"(?:(?:nothing|none)\s+(?:\w+\s+)?(?:new|changed|observed|noted|yet)|no\s+(?:(?:new|other|significant|major|notable)\s+)?(?:routines?|preferences?|habits?|priorit\w+|hypothes\w+|observations?|insights?|"
+    r"information|patterns?|entries|changes?|updates?)|no\s+(?:\w+\s+){1,2}(?:observed|noted|detected))(?:\s+\w+){0,4}\W*", re.IGNORECASE)
+_NOTHING = {"", "-", "none", "null", "n/a", "nothing", "nothing new", "unchanged", "no change", "no changes", "same as before", "not enough data"}
 
 
 def texts_in(value: Any) -> list[str]:
@@ -32,9 +34,9 @@ def texts_in(value: Any) -> list[str]:
 
 
 def _alike(one: str, other: str) -> bool:
-    """Whether two entries of the profile are about the same."""
+    """Whether two entries of the profile are about the same. `Runs in the morning` and `drinks coffee in the morning` are not."""
     a, b = (set(re.findall(r"\w{4,}", text.casefold())) for text in (one, other))
-    return 2 * len(a & b) >= min(len(a), len(b)) > 0
+    return 2 * len(a & b) > max(len(a), len(b)) or " ".join(one.casefold().split()).strip(" .") == " ".join(other.casefold().split()).strip(" .")
 
 
 def confidence_in(value: Any, usual: float) -> float:
@@ -263,6 +265,7 @@ class HabitTracker:
         if not self.config.life_partner_mode:
             return {}
         prof: dict[str, Any] = {}
+        over = texts_in(updates.get("no_longer"))
 
         def _merge_list(key: str, cap: int = 8, *, allow_clear: bool = False) -> None:
             if key not in updates:
@@ -271,10 +274,10 @@ class HabitTracker:
             if raw is None:
                 return
             cleaned, old = [cut_short(text, 200) for text in texts_in(raw) if not _NOTHING_NEW_RE.fullmatch(text)], prof.get(key, [])
-            # Many models name only what is new. A list takes the place of the old one if it repeats most of it.
+            # Many models name only what is new. A list takes the place of the old one if it repeats most of it, or if there is nothing new in it.
             missing = [text for text in old if not any(_alike(text, new) for new in cleaned)]
-            if cleaned and (not isinstance(raw, list) or 2 * len(missing) >= len(old)):
-                cleaned += missing
+            if cleaned and (not isinstance(raw, list) or 2 * len(missing) >= len(old) and not set(cleaned) <= set(old)):
+                cleaned += [text for text in missing if not any(_alike(text, ended) for ended in over)]
             if cleaned or allow_clear and raw == []:
                 prof[key] = list(dict.fromkeys(cleaned))[:cap]
 
@@ -285,6 +288,9 @@ class HabitTracker:
             _merge_list("preferences", 6)
             _merge_list("life_priorities", 6)
             _merge_list("open_hypotheses", 4, allow_clear=True)
+            for key in prof:
+                if isinstance(prof[key], list):
+                    prof[key] = [text for text in prof[key] if not any(_alike(text, ended) for ended in over)]
             self._save_part(being_id, profile=prof)
         return prof
 

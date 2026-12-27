@@ -227,7 +227,7 @@ def test_requests_of_a_page_to_inner_addresses_are_stopped():
     ("Привіт".encode(), "punycode", "Привіт"), ("Привіт".encode(), "idna", "Привіт"),
 ])
 def test_text_is_read_whatever_its_sender_calls_the_encoding(raw, charset, text):
-    for table, codec in (("2026-12-03;Żabka;45,20 zł;Małgorzata Gąska za książki", "cp1250"), ("30 m³ für Größe, cœur, ¿Qué?, 5 €", "cp1252"), ("Оплата за світло", "cp1251")):
+    for table, codec in (("2026-12-03;Żabka;45,20 zł;Małgorzata Gąska za książki", "cp1250"), ("30 m³ für Größe, cœur, ¿Qué?, 5 €", "cp1252"), ("Facture d¿électricité: très élevé, dû à la fenêtre", "cp1252"), ("Оплата за світло", "cp1251")):
         assert web.guess_charset(table.encode(codec)) == codec
     assert decode_text(raw, charset) == text
 
@@ -304,6 +304,27 @@ PLAN = """<table class="plan"><tr>
   <td>1<br>after the meal</td>
   <td></td>
   <td>1</td></tr></table>"""
+
+
+@pytest.mark.parametrize("markup, text", [
+    ("9,99<sup>1</sup> \u20ac", "9,99^(1) \u20ac"), ("<b>5 x 10</b><sup>6</sup> units", "5 x 10^(6) units"), ("19<sup class='c'><small>99</small></sup> \u20ac", "19^(99) \u20ac"),
+    ("250 mg<sup>2</sup>", "250 mg2"), ("the 1<sup>st</sup> of May", "the 1st of May"), ("Fig. 1<sup>a sentence that somebody has raised</sup>", "Fig. 1a sentence that somebody has raised"),
+])
+def test_a_raised_number_does_not_join_the_one_before_it(markup, text):
+    """Tariff M for 9,99 with a footnote 1 was 9,991 euros, and a dose of 250 mg twice a day would be 2502."""
+    parser = web._HTMLTextExtractor()
+    parser.feed(web.with_bars(f"<p>{markup}</p>"))
+    assert parser.get_text().strip() == text
+
+
+def test_a_raised_number_in_a_word_file_does_not_join_the_one_before_it(tmp_path):
+    run = lambda text, raised=False: "<w:r>" + '<w:rPr><w:vertAlign w:val="superscript"/></w:rPr>' * raised + f"<w:t>{text}</w:t></w:r>"  # noqa: E731
+    lines = [run("9,99") + run("1", True) + run(" euros"), run("the 1") + run("st", True) + run(" of May"), run("250 mg") + run("2", True)]
+    (tmp_path / "offer.docx").write_bytes(docx('<w:document xmlns:w="w"><w:body>' + "".join(f"<w:p>{line}</w:p>" for line in lines) + "</w:body></w:document>"))
+    assert documents.extract_document_text(tmp_path / "offer.docx")["text"].split("\n") == ["9,99^(1) euros", "the 1st of May", "250 mg2"]
+    (tmp_path / "long.docx").write_bytes(docx(f'<w:document xmlns:w="w"><w:body><w:p>{run("1", True) * 80_000}</w:p></w:body></w:document>'))
+    begun = time.monotonic()
+    assert documents.extract_document_text(tmp_path / "long.docx")["ok"] and time.monotonic() - begun < 5  # half a minute, as each looked at all before it
 
 
 @pytest.mark.parametrize("page, text", [
@@ -919,7 +940,7 @@ def test_a_file_in_his_own_folder_is_found_as_in_the_terminal(home, tmp_path, mo
     ("cat `ls /srv/cal`", "`ls /srv/cal`"), ("bash $HOME/bin/calendar.sh", "$HOME"), ("cat ~/calendars/work-$(date +%Y).ics", "$(date +%Y)"),
     ("cat -s ~/calendars/*.ics", "~/calendars/*.ics"), ("cat ~/calendars/{work,home}.ics", "~/calendars/{work,home}.ics"), ("bash -c \"cat $HOME/a\" $HOME", "$HOME"),
     ("cat ~/calendars/My\\ Work/*.ics", "~/calendars/My Work/*.ics"), ("cat ~/calendars/'My Work'/a?.ics", "~/calendars/My Work/a?.ics"), ("cat calendars/*.ics", "calendars/*.ics"),
-    ("cat $HIS_OWN/work.ics", "$HIS_OWN"), ("python3 cal.py --filter '{\"a\": 1, \"b\": 2}'", ""),
+    ("cat ~/calendars/'My Work [2026].ics'", ""), ("cat ~/calendars/My\\ Work\\ \\[2026\\].ics", ""), ("cat $HIS_OWN/work.ics", "$HIS_OWN"), ("python3 cal.py --filter '{\"a\": 1, \"b\": 2}'", ""),
     ("cat $(pwd)/work.ics", "$(pwd)"), ("LANG=C cat work.ics", "LANG=C"), ("env LANG=C cat work.ics", ""), ("curl -s 'https://example.org/a?key=$1*'", ""),
     ("sh -c \"cat $HOME/work.ics | grep -v Private\"", ""), ("ssh nas cat calendars/*.ics $HOME/work.ics", ""), ("find /srv/cal -name *.ics -exec cat {} +", ""),
     ("curl -su me:pa$word https://example.org/cal?$top=500", ""), ("gcalcli --calendar 'Work*' --calendar=Home* agenda", ""), ("cal2ics --files=*.ics", ""), ("sh -c 'cat $HOME/*.ics | grep -v Private'", ""), ("python3 cal.py --price \\$5", ""),
@@ -929,7 +950,7 @@ def test_a_line_that_only_a_shell_understands_is_not_asked_for(home, tmp_path, m
     monkeypatch.setenv("HOME", str(tmp_path))
     (tmp_path / "calendars").mkdir()
     (tmp_path / "calendars" / "My Work").mkdir()
-    for file in ("work.ics", "My Work/ab.ics"):
+    for file in ("work.ics", "My Work/ab.ics", "My Work [2026].ics"):
         (tmp_path / "calendars" / file).touch()
     home.config.server_mode = True
     use = tools_of(home)
@@ -1032,9 +1053,9 @@ def test_another_site_cannot_use_the_page_and_a_room_belongs_to_a_resident(home)
     base = f"http://127.0.0.1:{server.server_address[1]}"
     (home.config.home / "config.json").write_text('{"tavily_api_key": "tvly-private"}')
 
-    def status(path, site=None):
+    def status(path, site=None, **more):
         try:
-            return urllib.request.urlopen(urllib.request.Request(base + path, headers={"Sec-Fetch-Site": site} if site else {}), timeout=5).status
+            return urllib.request.urlopen(urllib.request.Request(base + path, headers={"Sec-Fetch-Site": site} if site else more), timeout=5).status
         except urllib.error.HTTPError as exc:
             return exc.code
 
@@ -1043,6 +1064,9 @@ def test_another_site_cannot_use_the_page_and_a_room_belongs_to_a_resident(home)
             home.handle_creator_input("Hello", skip_wake=True)
             assert [status("/api/tts/1", site) for site in ("cross-site", "same-site", "same-origin", "none", None)] == [403, 403, 200, 200, 200]
             assert speak.call_count == 3
+            # Under such a name no browser says from which site a request comes. A foreign page can also hide where it stands.
+            assert [status("/api/tts/1", Host=host, **more) for host, more in (
+                ("pi.local:8420", {}), ("192.168.1.5:8420", {"Referer": "http://203.0.113.5/"}), ("pi.local:8420", {"Referer": "http://pi.local:8420/"}), ("localhost:8420", {}))] == [403, 403, 200, 200]
         assert status("/api/state", "cross-site") == 403 and status("/", "cross-site") == 200  # a link to the home still works
         assert status("/api/beings/..%2F/room?path=config.json") == status("/api/beings/..%2Fother/room") == 404
         assert not (home.config.rooms_dir.parent / "other").exists()
@@ -2909,6 +2933,21 @@ def test_an_empty_list_names_whose_it_is(home, telegram):
     assert [telegram(command) for command in ("/monitors", "@Nora /tasks", "/skills")] == [
         "Mica has no background monitors.", "Nora has no background tasks.", "Mica has saved no playbooks in room/skills/ yet."]
     assert "no key for Google TTS here, so nothing is spoken yet" in telegram("/voice always")
+
+
+@pytest.mark.parametrize("make", [deskdive.create_bridge_server, browser.create_browser_bridge_server])
+def test_a_bridge_hangs_up_on_whoever_says_nothing(make, monkeypatch):
+    """Three hundred silent connections, and Computer Use and the browser were gone until the bridge was started anew."""
+    server = make(None, host="127.0.0.1", port=0, token="t" * 20)
+    assert 5 <= server.RequestHandlerClass.timeout <= 60
+    monkeypatch.setattr(server.RequestHandlerClass, "timeout", 0.3)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with socket.create_connection(("127.0.0.1", server.server_address[1]), timeout=5) as silent:
+            assert silent.recv(1) == b""
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_two_homes_at_one_bridge_have_a_browser_window_each(home, tmp_path):

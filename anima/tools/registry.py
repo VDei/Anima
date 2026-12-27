@@ -17,7 +17,7 @@ from typing import Any, Callable
 
 from ..core.being import BeingRoom, create_being_record, one_key, recover_model_default, resolve_being, update_being_identity
 from ..core.charter import _wake_time, alarm_holds, day_of, signal_title
-from ..core.habits import confidence_in, cut_short, texts_in
+from ..core.habits import confidence_in, cut_short
 from ..memory.lint import format_lint_report, format_lint_summary_line, lint_memory_graph
 from ..memory.recall import MemoryEngine, Question, cut_out
 from ..providers.router import ModelRouter
@@ -305,6 +305,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "action": {"type": "string", "enum": ["list", "subscribe", "unsubscribe", "read"], "description": "Action to perform."},
                 "url": {"type": "string", "description": "Feed URL (for subscribe, unsubscribe, or reading a single feed)."},
                 "title": {"type": "string", "description": "Optional custom title when subscribing."},
+                "offset": {"type": "integer", "description": "How many entries to skip when reading a single feed (default 0). `read` says how many more there are."},
             },
             required=["action"],
         ),
@@ -735,7 +736,7 @@ def sleep_problem(decision: dict[str, Any], args: dict[str, Any], zone: tzinfo |
     here = datetime.now(timezone.utc).astimezone(zone)
     if decision["too_soon"]:
         return f"It is {here:%H:%M}, and you wake up in 15 minutes at the earliest. If somebody counts on an earlier time, tell them now." + (
-            f" If you mean another day, name it as well: `{here + timedelta(days=1):%Y-%m-%d %H:%M}`." if decision["wake_at"] else "")
+            f" If you mean another day, name it as well: `{here + timedelta(days=1):%Y-%m-%d} {decision['wake_at'][:20]}`." if re.match(r"\d{1,2}(?!\d)", decision["wake_at"]) else "")
     if decision["odd_word"]:
         return (f"`wake_at` is a time on the clock here ({here:%Z}), and `{decision['odd_word']}` behind it is not understood. "
                 f"For another zone write `10:00-05:00`, for another day `{here + timedelta(days=2):%Y-%m-%d} 10:00`.")
@@ -833,10 +834,20 @@ def _has_got_it(ctx: ToolContext, kind: str, same: Callable[[dict[str, Any]], bo
     return False
 
 
-def _title_named(args: dict[str, Any]) -> str:
-    """The title that she gives, also as a link: `[[Garden]]`. So the home writes it to her."""
+def _in_words(value: Any, between: str = "\n") -> str:
+    """What a small model has sent in place of a text: `{"fact": "His cat is Mur."}`, a list of facts, or `{"person": "Olena", "facts": ["is allergic to nuts"]}`."""
+    if isinstance(value, dict):
+        return between.join(_in_words(one, " / ") if str(name).lower() in ("fact", "text", "content", "memory", "note", "value", "insight") else
+                            f"{name}: {_in_words(one, ' / ')}" for name, one in value.items())
+    return between.join(_in_words(one, " / ") for one in value) if isinstance(value, list) else str(value)
+
+
+def _title_named(ctx: ToolContext, args: dict[str, Any]) -> str:
+    """The title that she gives, also as a link: `[[Garden]]`. So the home writes it to her. Earlier builds have saved a note under this name."""
     title = str(args.get("title") or "").strip()
     link = re.fullmatch(r"\[\[([^\[\]|]+)(?:\|[^\[\]]*)?\]\]", title)
+    if link and ctx.store.query_one("SELECT 1 FROM notes WHERE being_id = ? AND rtrim(title) = ?", (ctx.being_id, title[:120].rstrip())):
+        link = None
     return (link[1] if link else title).strip()[:120]
 
 
@@ -919,12 +930,12 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
 
         if name == "remember":
             content = args.get("content") or ""
-            content = (content if isinstance(content, str) else "\n".join(texts_in(content)) or str(content)).strip()
+            content = _in_words(content).strip()
             kind = str(args.get("kind") or "note")
             if kind not in ("insight", "experience", "knowledge", "note"):
                 kind = "note"
             importance = int(args.get("importance") or 3)
-            tags = args.get("tags") if isinstance(args.get("tags"), list) else [tag.strip() for tag in re.split(r"[\[\]\"',;]+", str(args.get("tags") or "")) if tag.strip()]
+            tags = args.get("tags") if isinstance(args.get("tags"), list) else [tag.strip(" '") for tag in re.split(r'[\[\]",;]+', str(args.get("tags") or "")) if tag.strip(" '")]
             given = str(args.get("supersedes_id") or "").strip()
             number = re.fullmatch(r"\[?(?:memory)?\s*#?(\d{1,18})(?:\.0)?\]?", given, re.IGNORECASE)
             latest = ctx.memory._resolve_latest_memory(ctx.being_id, int(number[1])) if number else None
@@ -978,7 +989,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             return "\n".join(lines)
 
         if name == "write_note":
-            named = _title_named(args)
+            named = _title_named(ctx, args)
             title = _title_of_hers(ctx, named)
             content, mode = _what_to_write(args)
             if not title:
@@ -1005,7 +1016,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             return f"Created note '{title}'."
 
         if name == "read_note":
-            title = _title_of_hers(ctx, _title_named(args).rstrip())  # as `write_note` has saved it
+            title = _title_of_hers(ctx, _title_named(ctx, args).rstrip())  # as `write_note` has saved it
             row = ctx.store.query_one(
                 "SELECT title, content, updated_at FROM notes WHERE being_id = ? AND rtrim(title) = ?",
                 (ctx.being_id, title),
@@ -1155,7 +1166,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if act == "unsubscribe":
                 return fm.unsubscribe(ctx.being_id, str(args.get("url") or args.get("title") or ""))
             if act == "read":
-                return wrap_untrusted_external("feeds:read", fm.read_feeds(ctx.being_id, url=str(args.get("url") or "")))
+                return wrap_untrusted_external("feeds:read", fm.read_feeds(ctx.being_id, url=str(args.get("url") or ""), offset=max(0, int(args.get("offset") or 0))))
             return f"Unknown feeds action '{act}'."
 
         if name == "computer_use":

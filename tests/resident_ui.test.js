@@ -171,6 +171,9 @@ async function checkUI(page, base) {
   for (const part of ["http://127.0.0.1:9/mcp", "allow_private=true", "Env keys: NOTES_KEY", "X-Key<-$NOTES_KEY"]) {
     check((await banner.textContent()).includes(part), "approval hides " + part);
   }
+  approvals = [{ ...mail, id: 47, payload: { ...mail.payload, to: "support@\u0430\u0440\u0440\u04cf\u0435.com" } }];
+  await refreshBanner();
+  check((await banner.textContent()).includes("server xn--80ak6aa92e.com, whose name can look like another one"), "he is not told that the address only looks like another one");
   approvals = [{ id: 48, being_id: "nora", action_type: "register_mcp", summary: "Notes", payload: { name: "notes", transport: "stdio", command: "sh", args: ["a"], holds_home: true } }];
   await refreshBanner();
   check((await banner.textContent()).includes("The files that it starts can be changed later"), "an approval seems to cover more than the command");
@@ -801,7 +804,7 @@ async function checkLivePage(page, base) {
     "**Monday**/**Tuesday**, *he*/*she*, yes/**no**", "*...and then we left.*",
     "Run ```ls -la``` in the folder first.", "Then start this:", "```bash", "pip install anima", "```",
     "[Source: https://example.org/c] (https://example.org/d). „https://example.org/e“ https://example.org/f_(g)[1]",
-    "{\"url\": \"https://example.org/h\"} ~~https://example.org/i~~ ‹https://example.org/j› （https://example.org/k）。"].join("\n"), { attachments: [sent("chart.png", "image/png"), sent("report & plan.pdf", "application/pdf")] }));
+    "{\"url\": \"https://example.org/h\"} ~~https://example.org/i~~ ‹https://example.org/j› （https://example.org/k）。https://example.org/l。次"].join("\n"), { attachments: [sent("chart.png", "image/png"), sent("report & plan.pdf", "application/pdf")] }));
   await news();
   const last = page.locator("#chat-feed .msg-row").last();
   check((await last.locator(".md-code-head span").allTextContents()).join() === "python,bash"
@@ -809,7 +812,7 @@ async function checkLivePage(page, base) {
   const words = await last.locator(".md-body").evaluate((node) => node.innerText);
   check(words.includes("glob **/*.py or src/**/*.ts\nskip **/node_modules/** and **/dist,**/build, but read /etc/hosts\nMonday/Tuesday, he/she, yes/no\n...and then we left.")
     && words.includes("in the folder first.\nThen start this:"), "asterisks or backticks are read wrongly: " + words);
-  check(await last.locator(".md-body a").evaluateAll((links) => links.map((a) => a.href).join()) === "https://example.org/a,https://example.org/b,https://example.org/c,https://example.org/d,https://example.org/e,https://example.org/f_(g)[1],https://example.org/h,https://example.org/i,https://example.org/j,https://example.org/k"
+  check(await last.locator(".md-body a").evaluateAll((links) => links.map((a) => a.href).join()) === "https://example.org/a,https://example.org/b,https://example.org/c,https://example.org/d,https://example.org/e,https://example.org/f_(g)[1],https://example.org/h,https://example.org/i,https://example.org/j,https://example.org/k,https://example.org/l"
     && await last.locator("strong a").count() === 1 && !(await last.textContent()).includes("<https"), "links in brackets or in bold do not work");
   check((await last.textContent()).includes("logs/*old* and src\\*new*"), "asterisks of a path are lost");
   check(await last.locator("img").getAttribute("src") === "/api/messages/65/files/0"

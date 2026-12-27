@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 import urllib.request
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 from ..core.habits import cut_short
@@ -45,7 +47,25 @@ class _Builder(ET.TreeBuilder):
         super().data(data)
 
 
-def parse_feed_xml(raw_xml: str | bytes, *, limit: int = 8) -> dict[str, Any]:
+def _when(said: str) -> float:
+    try:
+        date = parsedate_to_datetime(said) if re.match(r"\s*(?:[A-Za-z]{3,9},\s*)?\d{1,2}\s+[A-Za-z]", said) else datetime.fromisoformat(said.strip().replace("Z", "+00:00"))
+        return (date if date.tzinfo else date.replace(tzinfo=timezone.utc)).timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def parse_feed_xml(raw_xml: str | bytes, *, limit: int = 8, offset: int = 0) -> dict[str, Any]:
+    """The title of a feed and some of its entries. If all of them have a date, the newest come first, whatever their order is."""
+    parsed = _parse_feed(raw_xml)
+    items = parsed["items"]
+    dates = [_when(it["published"]) for it in items]
+    if items and all(dates):
+        items = [it for _, _, it in sorted(((-date, n, it) for n, (date, it) in enumerate(zip(dates, items))), key=lambda one: one[:2])]
+    return {**parsed, "items": items[offset:offset + limit], "more": max(0, len(items) - offset - limit)}
+
+
+def _parse_feed(raw_xml: str | bytes, *, limit: int = 1000) -> dict[str, Any]:
     root = ET.fromstring(raw_xml, parser=ET.XMLParser(target=_Builder()))
     kind = _local(root.tag)
     title = ""
@@ -104,7 +124,7 @@ def parse_feed_xml(raw_xml: str | bytes, *, limit: int = 8) -> dict[str, Any]:
     return {"title": title or "Untitled Feed", "items": items}
 
 
-def fetch_feed(url: str, *, limit: int = 8, timeout: float = 15.0) -> dict[str, Any]:
+def fetch_feed(url: str, *, limit: int = 8, offset: int = 0, timeout: float = 15.0) -> dict[str, Any]:
     ok, err = _is_public_url(url)
     if not ok:
         return {"ok": False, "url": url, "error": err, "items": []}
@@ -116,9 +136,9 @@ def fetch_feed(url: str, *, limit: int = 8, timeout: float = 15.0) -> dict[str, 
         with urllib.request.build_opener(PublicHops(), *deadline_handlers(2 * timeout, public_only=True)).open(req, timeout=timeout) as resp:
             raw, charset = unpacked(_read_bounded(resp, MAX_FEED_BYTES, 2 * timeout), resp, MAX_FEED_BYTES), resp.headers.get_content_charset()
         try:  # without a charset in the header, the one in the first line of the XML counts
-            parsed = parse_feed_xml(raw if b"\0" in raw[:4] else page_text(raw, charset).lstrip(), limit=limit)  # the parser knows UTF-16 itself
+            parsed = parse_feed_xml(raw if b"\0" in raw[:4] else page_text(raw, charset).lstrip(), limit=limit, offset=offset)  # the parser knows UTF-16 itself
         except ET.ParseError:  # the header may be wrong
-            parsed = parse_feed_xml(page_text(raw, None).lstrip(), limit=limit)
+            parsed = parse_feed_xml(page_text(raw, None).lstrip(), limit=limit, offset=offset)
         return {"ok": True, "url": url, **parsed}
     except Exception as exc:
         return {"ok": False, "url": url, "error": f"Feed error: {exc}", "items": []}
@@ -164,7 +184,7 @@ class FeedManager:
             c.executemany("DELETE FROM feeds WHERE id = ?", [(one,) for one in found])
         return f"Unsubscribed from '{cleaned}'." if found else f"No subscription found matching '{cleaned}'."
 
-    def read_feeds(self, being_id: str, *, url: str = "", limit_per_feed: int = 5) -> str:
+    def read_feeds(self, being_id: str, *, url: str = "", offset: int = 0, limit_per_feed: int = 8) -> str:
         if url.strip():
             targets = [{"title": url.strip(), "url": url.strip()}]
         else:
@@ -175,7 +195,7 @@ class FeedManager:
         now = utc_now()
         sections: list[str] = []
         for f in targets[:8]:
-            res = fetch_feed(f["url"], limit=limit_per_feed)
+            res = fetch_feed(f["url"], limit=25 if url.strip() else limit_per_feed, offset=offset if url.strip() else 0)
             if not res["ok"]:
                 sections.append(f"## {f['title']} — error: {res.get('error')}")
                 continue
@@ -185,6 +205,8 @@ class FeedManager:
             for it in res["items"]:
                 pub = f" [{it['published']}]" if it.get("published") else ""
                 lines.append(f"- **{it['title']}**{pub}\n  {it['link']}\n  {it['summary']}")
+            if res.get("more"):
+                lines.append(f"({res['more']} more entries. The next ones: feeds(action='read', url='{f['url']}', offset={(offset if url.strip() else 0) + len(res['items'])}))")
             sections.append("\n".join(lines))
         if len(targets) > 8:
             sections.append("Not read this time. Read them one by one with url: " + ", ".join(f["url"] for f in targets[8:]))

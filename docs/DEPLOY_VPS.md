@@ -295,6 +295,8 @@ Let a 24/7 VPS or Android Anima politely request temporary GUI access to your Ma
 
 ## 6. Running 24/7 as a System Service
 
+With `--existing` a service starts only a home that is there, so that it does not begin a new one while the disk of the home is missing. If you have not used any `anima` command yet, make the home first: `anima init`.
+
 ### Linux (`systemd`)
 Create `/etc/systemd/system/anima.service` for the user of section 2. Use this or the service of section 6a, but not both:
 
@@ -312,7 +314,7 @@ Environment=ANIMA_HOME=/home/anima/anima-home
 Environment=HF_HUB_DISABLE_XET=1
 # Where MCP servers (npx, uvx), ffmpeg and pdftotext are found: the output of `echo $PATH` in a shell of this user
 Environment=PATH=/home/anima/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/home/anima/Anima/.venv/bin/anima run
+ExecStart=/home/anima/Anima/.venv/bin/anima run --existing
 Restart=always
 RestartSec=5
 
@@ -327,7 +329,7 @@ sudo systemctl enable --now anima
 sudo journalctl -u anima -f
 ```
 
-> To open the Web UI safely from your laptop without exposing port `8420` to the public internet, use SSH forwarding (`ssh -L 8420:127.0.0.1:8420 anima@vps`) and run `anima ui --no-browser` instead of `anima run` in `ExecStart`, or reach `127.0.0.1:8420` through Tailscale. `anima ui` does everything that `anima run` does. The two cannot run beside each other in one home. The page has no password, so every program and every user of this server can open it on `127.0.0.1:8420`. Keep `anima run` if others work on the server too.
+> To open the Web UI safely from your laptop without exposing port `8420` to the public internet, use SSH forwarding (`ssh -L 8420:127.0.0.1:8420 anima@vps`) and run `anima ui --no-browser --existing` instead of `anima run --existing` in `ExecStart`, or reach `127.0.0.1:8420` through Tailscale. `anima ui` does everything that `anima run` does. The two cannot run beside each other in one home. The page has no password, so every program and every user of this server can open it on `127.0.0.1:8420`. Keep `anima run` if others work on the server too.
 
 ### macOS (`LaunchAgent` for Mac mini)
 Like the service of section 6a, this one runs only while you are logged in and the Mac is awake. Section 6a names the settings for a Mac that should come back by itself.
@@ -345,6 +347,7 @@ Save `~/Library/LaunchAgents/com.anima.home.plist`:
     <string>/Users/YOUR_USER/Anima/.venv/bin/anima</string>
     <string>ui</string>
     <string>--no-browser</string>
+    <string>--existing</string>
   </array>
   <key>WorkingDirectory</key><string>/Users/YOUR_USER/Anima</string>
   <key>EnvironmentVariables</key>
@@ -473,7 +476,7 @@ Each waking defaults to **`max_steps_per_wake = 50`** plus **`wrapup_steps_per_w
 
 ## 9a. Going Back to a Daily Copy
 
-Once a day the home copies its database to `backups/`, also while it is paused, and looks whether the copy is sound. It keeps the newest 14 copies. A resident with twenty wakings a day adds about half a gigabyte to the database in a year, and each copy is as large as the database, so leave room for fifteen times that. If there is none for one more copy, the oldest make way, down to two, and if there has been no copy for two days, the primary resident is told. If the database is damaged, the name of the copy ends in `-damaged.db`, the log says so, the primary resident gets an urgent alert, and the bot tells you in Telegram. `anima doctor` then names the newest sound copy. If it is too damaged to be opened, the home does not start, and the page and the bot are silent. Then the log of the service and every command name the database and `anima doctor`. If the database is gone altogether, the home does not start either, because a new life would push out the old copies one day after the other. Go back to a copy as the user that runs Anima:
+Once a day the home copies its database to `backups/`, also while it is paused, and looks whether the copy is sound. It keeps the newest 14 copies. A resident with twenty wakings a day adds about half a gigabyte to the database in a year, and each copy is as large as the database, so leave room for fifteen times that. If there is none for one more copy, the oldest make way, down to two, and if there has been no copy for two days, the primary resident is told. If the database is damaged, the name of the copy ends in `-damaged.db`, the log says so, the primary resident gets an urgent alert, and the bot tells you in Telegram. `anima doctor` then names the newest sound copy. If it is too damaged to be opened, the home does not start, and the page and the bot are silent. Then the log of the service and every command name the database and `anima doctor`. If the database is gone altogether, the home does not start either, because a new life would push out the old copies one day after the other. With `--existing`, which stands in the service files, it also does not begin a new life if the whole folder is empty, for example because the disk with the home is missing. The service then tries again every few seconds until the disk is there. A service from an earlier version gets this option if you type `anima service install` once more. Go back to a copy as the user that runs Anima:
 
 1. Run `anima doctor`. It names the home and the copy.
 2. Stop the service with the command from the table in section 9. `anima service status` or `sudo systemctl status anima` must say that it does not run any more: a home that still runs goes on writing into the old database, and these letters are lost.

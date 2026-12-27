@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, Any
 from ..core.being import one_key
 from ..store import Store, utc_now
 from ..tools.connectors import wrap_untrusted_external
-from ..tools.web import plain_http_refusal, proxy_handlers
+from ..tools.web import deadline_handlers, plain_http_refusal, proxy_handlers
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -107,7 +107,7 @@ def _looks_like_closing(text: str) -> bool:
 
 
 def _valid_peer_id(value: Any) -> bool:
-    return isinstance(value, str) and len(value.strip()) <= 60 and not re.search(r"[\x00-\x1f]", value.strip())
+    return isinstance(value, str) and len(value.strip()) <= 60 and not re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", value.strip())
 
 
 def _message_limit_error(text: Any, topic: Any, thread_id: Any, to_being: Any) -> str:
@@ -143,7 +143,7 @@ def _address(peer: str, tid: str, to_being: str) -> str:
 
 
 def _clean_single_line(val: Any, limit: int = 120) -> str:
-    return re.sub(r"[\r\n\t\x00-\x1f]+", " ", str(val or "")).strip()[:limit]
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+", " ", str(val or "")).strip()[:limit]
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -288,6 +288,7 @@ class FederationHub:
         self.store: Store = world.store
         self._replay_lock = threading.Lock()
         self._seen_sigs: dict[str, float] = {}
+        self._turns: dict[str, threading.RLock] = {}  # for each home that is written to
         self._asked: dict[str, tuple[float, bool]] = {}  # when a peer was last asked who it is and whether it has answered, see _meet()
         self._srv_lock = threading.Lock()
         self._http_server: ThreadingHTTPServer | None = None
@@ -906,7 +907,7 @@ class FederationHub:
         opener = urllib.request.build_opener(
             *proxy,
             _NoRedirectHandler(),
-            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+            *deadline_handlers(timeout),  # a timeout of the socket begins anew with each byte, and a waking would wait for ever
         )
         with opener.open(req, timeout=timeout) as resp:
             return json.loads(resp.read(200_000).decode("utf-8", errors="replace"))
@@ -958,7 +959,12 @@ class FederationHub:
         except Exception as exc:
             return {"ok": False, "peer": peer["name"], "error": str(exc)}
 
-    def send_to_peer(
+    def send_to_peer(self, *, peer_name: str, **letter: Any) -> dict[str, Any]:
+        """One letter after the other goes to a home, also if two residents write at the same moment."""
+        with self._turns.setdefault(one_key(peer_name), threading.RLock()):
+            return self._send_to_peer(peer_name=peer_name, **letter)
+
+    def _send_to_peer(
         self,
         *,
         from_being_id: str,
@@ -1094,6 +1100,9 @@ class FederationHub:
             resp = self._signed_request(f"{peer['url']}/api/federation/inbox", tok, payload=payload, method="POST")
             if not isinstance(resp, dict) or not isinstance(resp.get("ok"), bool):
                 return unconfirmed()
+            if resp["ok"] and stamp is not None:  # the other home counts the pause from the moment in which the letter has come
+                with self.store.tx():
+                    self.store.kv_set(rate_key, [time.time() if at == stamp else at for at in self.store.kv_get(rate_key, [])])
             if resp["ok"] and not all(_valid_peer_id(resp.get(key, "")) for key in ("instance", "to_being")):
                 return unconfirmed()
             if resp["ok"] is False:

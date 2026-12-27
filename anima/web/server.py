@@ -252,6 +252,12 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
             if str(self.headers.get("Sec-Fetch-Site") or "").strip().lower() in ("cross-site", "same-site"):
                 self._send_json({"error": "Requests from other sites are blocked."}, 403)
                 return
+            # Under http://pi.local no browser sends that header, but the page itself names where it stands.
+            host = self._host_of(self.headers.get("Host"))
+            if (path.startswith("/api/tts/") and not self.headers.get("Sec-Fetch-Site") and host not in ("localhost", "127.0.0.1", "::1")
+                    and self._host_of(self.headers.get("Referer")) != host):
+                self._send_json({"error": "Requests from other sites are blocked."}, 403)
+                return
 
             if path == "/api/state":
                 world.config.refresh()

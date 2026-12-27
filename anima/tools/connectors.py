@@ -172,7 +172,7 @@ def _changed_by_a_shell(command: str) -> Iterator[str]:
     yield from (word for word in _read_here(_IN_QUOTES.sub("x", command)) if re.search(r"\{[^{}]*(?:,|\.\.)[^{}]*\}", word))
     # The folder can have a blank in its name: `~/My\ Calendars/*.ics`. Behind an option, as in `find -name *.ics`, a star counts only if such files are here.
     words = list(_read_here(_IN_QUOTES.sub(lambda part: shlex.quote(glob.escape(part[1] or part[2] or part[3] or "")), command)))
-    yield from (word for before, word in zip(["", *words], words) if re.search(r"[*?[]", word) and (
+    yield from (re.sub(r"\[([*?[])\]", r"\1", word) for before, word in zip(["", *words], words) if re.search(r"[*?[]", re.sub(r"\[[*?[]\]", "", word)) and (
         re.fullmatch(r"(?=.*(?<!\[)\*)(?:[^:]*/[^:]*|[^:]*\.ics)", word) and "-" not in (before[:1], word[:1]) or next(glob.iglob(os.path.expanduser(word)), "")))
 
 
@@ -707,9 +707,10 @@ def _read_components(
             cur["rrule"] = val.strip() if len(val) <= MAX_RULE else "TOO LONG"
         elif prop == "ATTENDEE":
             addr = re.sub(r"^mailto:", "", val.strip(), flags=re.IGNORECASE)
-            label = _parameter(params, "CN") or addr
+            mail = _parameter(params, "EMAIL")  # iCloud names its guests by a path
+            label = _parameter(params, "CN") or mail or addr
             answer = _parameter(params, "PARTSTAT").upper()
-            if addr.lower() in his:  # invited twice, he may come unless he has declined both times
+            if his.intersection((addr.lower(), mail.lower())):  # invited twice, he may come unless he has declined both times
                 cur["declined"] = cur.get("declined", True) and answer == "DECLINED"
             if label:
                 cur["attendees"].append(label[:80] + DECLINED * (answer == "DECLINED"))
@@ -1825,7 +1826,7 @@ class ConnectorManager:
                     if res.returncode:
                         raise _Unreadable(f"It ended with the exit code {res.returncode}." + (
                             " The home starts commands without a shell, so signs like `*`, `$` and `;` do nothing in its line. A script can hold such a line."
-                            if re.search(r"[*?$`;&|<>#{]", _IN_QUOTES.sub("x", cli_cmd)) else ""))
+                            if any(re.search(r"[*?$`;&|<>#{]", word) for word in _read_here(_IN_QUOTES.sub("x", cli_cmd)) if "://" not in word) else ""))
                     if b"BEGIN:VCALENDAR" in res.stdout.upper():
                         add_ics(_joined(res.stdout), "cli", self._source_id("cli", cli_cmd))
                     else:

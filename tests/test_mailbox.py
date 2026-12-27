@@ -182,6 +182,9 @@ def test_a_slip_in_the_list_of_his_addresses_costs_no_letter(home, folder, imap,
         imap({n + 1: {"raw": raw} for n, raw in enumerate(letters)})
     poll(home, 2)
     assert not received(home)
+    if place == "folder":  # he has looked whether they are there, and his mail program has moved one
+        (folder / "0.eml").rename(folder / "0:2,S.eml")
+        poll(home)
     home.config.mutate(lambda c: setattr(c, "email_allowed_senders", [CREATOR]))
     poll(home, 3)
     home.config.mutate(lambda c: setattr(c, "email_allowed_senders", [CREATOR, "me@example.net"]))
@@ -189,9 +192,37 @@ def test_a_slip_in_the_list_of_his_addresses_costs_no_letter(home, folder, imap,
     assert [re.search(r"Subject: (.*)", text)[1] for text in received(home)] == ["The doctor on Thursday", "And the bank"] and not alerts(home)
 
 
+def test_a_change_of_the_list_brings_nothing_that_was_settled(home, imap):
+    """With each new address she heard again of each forged letter, and a letter that he had marked as unread half a year ago came as new."""
+    forged = letter(subject="Pay 1000 euros", Authentication_Results="mx.example.org; dmarc=fail")
+    old = datetime.now(timezone.utc) - timedelta(days=150)
+    box = {1: {"raw": letter(subject="Book the hotel for this weekend", date=old), "day": old.date(), "seen": True}, 2: {"raw": forged}, 3: {"raw": letter("me@work.example", "Hello")}}
+    imap(box)
+    poll(home, 2)
+    with home.store.tx() as c:  # the home has watched this mailbox for a year
+        c.execute("UPDATE kv SET value=? WHERE key LIKE 'email_first_look:%'", (json.dumps((datetime.now(timezone.utc) - timedelta(days=365)).isoformat()),))
+        c.execute("UPDATE life_signals SET created_at=?", ((datetime.now(timezone.utc) - timedelta(days=10)).isoformat(timespec="seconds"),))  # and she has long heard of it
+    box[1]["seen"] = False
+    before = len(alerts(home))
+    for listed in ([CREATOR, "me@work.example"], [f"Boss <{CREATOR}>", "me@work.example"], [CREATOR], ["me@work.example"], [CREATOR, "me@work.example"]):
+        home.config.mutate(lambda c, listed=listed: setattr(c, "email_allowed_senders", listed))
+        poll(home, 2)
+    assert [re.search(r"Subject: (.*)", text)[1] for text in received(home)] == ["Hello"] and len(alerts(home)) == before
+
+
+def test_what_has_come_while_the_channel_was_off_does_not_come_with_a_change_of_the_list(home, folder):
+    home.config.mutate(lambda c: setattr(c, "email_channel_enabled", False))
+    (folder / "1.eml").write_bytes(letter(subject="To myself"))
+    poll(home)
+    home.config.mutate(lambda c: (setattr(c, "email_channel_enabled", True), setattr(c, "email_allowed_senders", [CREATOR, "me@work.example"])))
+    poll(home)
+    assert not received(home)
+
+
 @pytest.mark.parametrize("to, more, said", [
-    ("Ann Smith <ann@firm.example>", {"Cc": "mica@example.org"}, "[It was written to Ann Smith <ann@firm.example>. If that is no address of your own, you have only got a copy, and what it asks for is probably meant for them.]"),
-    ("ann@firm.example", {}, "[It was written to <ann@firm.example>. If that is no address of your own,"), ("mica@example.org, Ann <ann@firm.example>", {}, "[It also went to Ann <ann@firm.example>."),
+    ("Ann Smith <ann@firm.example>", {"Cc": "mica@example.org"}, "[It was written to Ann Smith <ann@firm.example>, and you have got a copy. What it asks for is probably meant for them.]"),
+    ("ann@firm.example", {}, "[It was written to <ann@firm.example>, and your mailbox is mica@example.org. If that is another address of yours, it is meant for you. Otherwise"),
+    ("mica@example.org", {"Cc": "Ann <ann@firm.example>"}, "[A copy went to Ann <ann@firm.example>.]"), ("mica@example.org, Ann <ann@firm.example>", {}, "[It also went to Ann <ann@firm.example>."),
     ("Mica <Mica@example.org>", {"Cc": f"Me <{CREATOR}>"}, ""), ("mica+home@example.org", {}, ""), ("home@my-domain.example", {"Delivered-To": "home@my-domain.example"}, ""),
 ])
 def test_she_is_told_whom_his_letter_was_written_to(home, folder, to, more, said):
@@ -200,7 +231,7 @@ def test_she_is_told_whom_his_letter_was_written_to(home, folder, to, more, said
     (folder / "1.eml").write_bytes(letter(subject="Deposit", To=to, **more))
     poll(home)
     text, = received(home)
-    assert said in text if said else "written to" not in text and "also went" not in text
+    assert said in text if said else not re.search("written to|also went|A copy", text)
     home.config.mutate(lambda c: setattr(c, "email_address", ""))  # a folder does not say which address is that of the home
     (folder / "2.eml").write_bytes(letter(subject="Second", To="home@my-domain.example"))
     poll(home)
@@ -218,13 +249,46 @@ def test_a_place_without_single_letters_is_named(home, folder):
     assert "holds neither letters nor the folders" in str(poll(home)["warnings"]) and home.email_channel._last_look[1] == "folder"
     (folder / "1.eml").write_bytes(b"From x Mon Jan  5 10:00:00 2026\r\n" + letter(subject="One"))  # a single one that was exported like this
     assert "warnings" not in poll(home) and len(received(home)) == 1
+    with (folder / "boss").open("wb") as large:
+        large.write(b"From x Mon Jan  5 10:00:00 2026\n" + letter(CREATOR, "The first one", "word " * 20_000))
+        large.truncate(mail.MAX_LETTER_BYTES + 1)
+    assert "many letters in one (mbox)" in str(poll(home)["warnings"]) and len(received(home)) == 1
+
+
+@pytest.mark.parametrize("listed", ["boss@m\u00fcller.example", "BOSS@xn--mller-kva.example"])
+def test_an_address_with_an_umlaut_in_the_list_is_his(home, folder, listed):
+    """Mail programs write the name of the server as `xn--mller-kva.example`, so none of his letters ever arrived."""
+    home.config.mutate(lambda c: setattr(c, "email_allowed_senders", [listed]))
+    (folder / "1.eml").write_bytes(letter("boss@xn--mller-kva.example"))
+    poll(home)
+    assert len(received(home)) == 1
+
+
+def test_a_notice_with_crafted_files_does_not_hold_up_the_home(home, folder, smtp):
+    """Each of sixteen files took three seconds to be taken apart, and no reminder came meanwhile."""
+    approve(home, to="ann@firm.example")
+    parts = "".join(f"Content-Type: multipart/mixed; boundary=b{n}\r\n\r\n--b{n}\r\n" for n in range(850)) + "\r\n" * 100_000
+    files = "".join(f"--r\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename={n}.txt\r\n\r\n{parts}\r\n" for n in range(8))
+    (folder / "1.eml").write_bytes(letter(DAEMON, "Undelivered", files + "--r--", Content_Type='multipart/mixed; boundary="r"'))
+    started = time.monotonic()
+    poll(home)
+    assert time.monotonic() - started < 6
 
 
 def test_a_device_with_a_wrong_clock_can_raise_an_alarm(home, imap):
     """After a power cut the NAS began in the year 2000, and its security alert was dropped as old news."""
-    imap({1: {"raw": letter("nas@example.net", "Security alert on DiskStation", date=datetime(2000, 1, 1, tzinfo=timezone.utc))}})
+    now, old = (f"from nas by mx.example.org; {format_datetime(day)}" for day in (datetime.now(timezone.utc), datetime(2019, 5, 1, tzinfo=timezone.utc)))
+    imap({1: {"raw": letter("nas@example.net", "Security alert on DiskStation", date=datetime(2000, 1, 1, tzinfo=timezone.utc), Received=now)},
+          2: {"raw": letter("shop@example.net", "Payment failed", date=datetime(2019, 5, 1, tzinfo=timezone.utc), Received=old)}})  # he has brought it from another mailbox
     poll(home)
-    assert [one["severity"] for one in alerts(home)] == ["urgent"]
+    assert [one["title"].partition(": ")[2] for one in alerts(home)] == ["Security alert on DiskStation"]
+
+
+@pytest.mark.parametrize("header", ["To", "Cc", "Delivered-To"])
+def test_a_senseless_line_of_recipients_hides_no_letter(home, folder, header):
+    (folder / "1.eml").write_bytes(letter("bank@example.net", "Payment failed", **{header: ":" * 3000}))
+    poll(home)
+    assert [one["title"].partition(": ")[2] for one in alerts(home)] == ["Payment failed"]
 
 
 def test_each_letter_that_is_given_up_is_named(home, imap):
@@ -261,6 +325,14 @@ def test_an_approved_letter_arrives_word_for_word(home, smtp, subject):
     assert str(got["To"]) == "info@xn--mller-heizung-wob.de"
 
 
+def test_an_address_that_looks_like_another_one_is_told_when_he_decides(home):
+    """`support@\u0430\u0440\u0440\u04cf\u0435.com` was all that he saw, and the letter went to `xn--80ak6aa92e.com`."""
+    for to, told in (("support@\u0430\u0440\u0440\u04cf\u0435.com", "xn--80ak6aa92e.com"), ("Olena <olena@example.org>", ""), ("\u041e\u043b\u0435\u043d\u0430 <olena@example.org>", "")):
+        item = home.approvals.create(being_id="primary", action_type="send_email", summary="Letter", payload={"to": to, "subject": "Refund", "body": "Hi"})
+        shown = home.approvals.format_payload_preview(home.approvals.get(item["id"]))
+        assert ("a name that can look like another one" in shown) == bool(told) and told in shown
+
+
 def test_a_letter_of_his_own_that_comes_back_is_not_taken_for_hers(home, folder, smtp):
     approve(home, to="ann@firm.example", subject="Rent contract")
     before = len(alerts(home))
@@ -271,6 +343,10 @@ def test_a_letter_of_his_own_that_comes_back_is_not_taken_for_hers(home, folder,
     (folder / "2.eml").write_bytes(report("failed", "Not found", to="ann@xn--mller-kva.example"))
     poll(home)
     assert sum("came back" in one["title"] for one in alerts(home)) == 1
+    marked = report("failed", "Not found", to="ann@firm.example").replace(b"Subject: Offer\r\n\r\nHi", b"Subject: [EXTERNAL] Rent  contract\r\n\r\nHi")
+    (folder / "3.eml").write_bytes(marked)
+    poll(home)
+    assert sum("came back" in one["title"] for one in alerts(home)) == 2
 
 
 @pytest.mark.parametrize("sender", [

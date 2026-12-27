@@ -1021,7 +1021,7 @@ def test_a_resident_is_addressed_by_her_whole_name(home, telegram, monkeypatch, 
         assert ("could not be received" in letter) == (way == "a file that cannot be had" and not words.startswith("/"))  # nothing is added to a command
 
 
-@pytest.mark.parametrize("base_url, sent", [("", True), ("https://api.openai.com/v1/", True), ("http://nas.local:8000/v1", False)])
+@pytest.mark.parametrize("base_url, sent", [("", True), ("https://api.openai.com/v1/audio", True), ("http://nas.local:8000/v1", False)])
 def test_his_voice_does_not_go_to_openai_if_a_server_of_his_own_has_this_name(home, telegram, monkeypatch, base_url, sent):
     """He had entered his own server as `openai`, to keep everything at home. Its key and his recordings went to api.openai.com."""
     for module in ("mlx_whisper", "faster_whisper"):

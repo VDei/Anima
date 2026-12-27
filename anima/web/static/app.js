@@ -260,6 +260,7 @@
       letter_known: "This letter had arrived already, so it was not sent once more.",
       dream_unreadable: "Nothing was consolidated: the model's answer was not a readable dream.",
       approve: "Approve",
+      approve_lookalike: "the letter goes to the server {server}, whose name can look like another one",
       approve_command: "The approval covers this command. The files that it starts can be changed later.",
       approve_holds_home: "This folder holds the home itself. Whoever can write there can change every switch.",
       reject: "Reject",
@@ -621,6 +622,7 @@
       letter_known: "Цей лист уже дійшов раніше, тож удруге його не надіслано.",
       dream_unreadable: "Нічого не осмислено: відповідь моделі не вдалося прочитати як сон.",
       approve: "Схвалити",
+      approve_lookalike: "лист піде на сервер {server}, а його назва може бути схожа на іншу",
       approve_command: "Дозвіл стосується лише цієї команди. Файли, які вона запускає, можна змінити й потім.",
       approve_holds_home: "У цій папці лежить сам дім. Хто може в ній писати, може змінити будь-який перемикач.",
       reject: "Відхилити",
@@ -862,7 +864,7 @@
   /* ---- Safe DOM-only Markdown renderer (pure DOM nodes) ---- */
   function appendInlineMarkdown(parent, text) {
     // Asterisks before a space, a slash or an ending such as .py are multiplication or file patterns, not emphasis.
-    const tokenRe = /(`[^`]+`|\*\*(?!\s)[^*]*[^*\s]\*\*|\*(?!\s|\.\w|[/\\])[^*\n]*[^*\s]\*|\[([^\]]+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)|<https?:\/\/[^\s<>]+>|https?:\/\/[^\s<>]+)/g;
+    const tokenRe = /(`[^`]+`|\*\*(?!\s)[^*]*[^*\s]\*\*|\*(?!\s|\.\w|[/\\])[^*\n]*[^*\s]\*|\[([^\]]+)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)|<https?:\/\/[^\s<>]+>|https?:\/\/[^\s<>\u3000-\u3002\u3008-\u3011\uff01\uff08\uff09\uff0c\uff1b\uff1f]+)/g;  // nobody puts a blank behind a Chinese or Japanese full stop
     const inWord = (ch) => /[\p{L}\p{N}]/u.test(ch || "");
     const isSlash = (ch) => ch === "/" || ch === "\\";
     let last = 0;
@@ -1832,9 +1834,14 @@
     if (!p || typeof p !== "object" || !Object.keys(p).length) return "";
     if (item.action_type === "send_email") {
       const sender = String(p.from || "(unverified)");
-      const to = String(p.to || "(missing)");
+      let to = String(p.to || "(missing)");
       const subj = String(p.subject || "(no subject)");
       const body = String(p.body || "");
+      let server = to.split("@").pop().split(">")[0].trim();
+      if (/[^\x00-\x7f]/.test(server)) {  // support@apple.com with a Cyrillic letter in it
+        try { server = new URL(`http://${server}`).hostname; } catch (_) { /* then as it stands */ }
+        to += ` (${t("approve_lookalike").replace("{server}", server)})`;
+      }
       return `From: ${sender} | To: ${to} | Subject: ${subj}\n${body}`;
     }
     const holds = p.holds_home ? `\n${t("approve_holds_home")}` : "";

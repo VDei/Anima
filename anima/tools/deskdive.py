@@ -369,6 +369,7 @@ def create_bridge_server(
 
     class BridgeHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 15  # whoever connects and says nothing must not use up all connections
 
         def log_message(self, format: str, *args: Any) -> None:
             return

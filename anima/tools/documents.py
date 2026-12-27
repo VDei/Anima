@@ -822,10 +822,11 @@ def _read_paragraphs(data: bytes, kind: str, targets: dict[str, str], counted: s
     rows: list[list[int]] = []  # the rows that have not ended: where each of their cells begins in `lines`
     links: list[tuple[str, int]] = []  # the links that have not ended: their address, and where their words begin in the paragraph
     depth = hidden = more = 0
+    raised = -1  # where the words of a raised run begin in the paragraph
     is_text = kind == "odt"  # in a Word file only what stands in a `t`, and not where a picture is or how a field is counted
 
     def begin(tag: str, attributes: dict[str, str]) -> None:
-        nonlocal depth, hidden, is_text, more
+        nonlocal depth, hidden, is_text, more, raised
         depth += 1
         if depth > MAX_XML_DEPTH:
             raise ValueError("too many elements inside each other")
@@ -837,6 +838,8 @@ def _read_paragraphs(data: bytes, kind: str, targets: dict[str, str], counted: s
             lines.append("")
         elif begun and name in _BETWEEN_WORDS:
             begun[-1][1].append(_BETWEEN_WORDS[name])
+        elif begun and name == "vertAlign" and attributes.get("w:val") == "superscript":
+            raised = len(begun[-1][1])
         elif name in _PICTURES and lines[-1:] != [_PICTURE]:  # ODT files hold some of them in two forms
             lines.append(_PICTURE)
         elif name in ("hyperlink", "a"):
@@ -857,7 +860,7 @@ def _read_paragraphs(data: bytes, kind: str, targets: dict[str, str], counted: s
         is_text = kind == "odt" or name == "t"
 
     def finish(tag: str) -> None:
-        nonlocal depth, hidden, is_text, more
+        nonlocal depth, hidden, is_text, more, raised
         depth -= 1
         is_text = kind == "odt"
         name = tag.rpartition(":")[2]
@@ -869,6 +872,11 @@ def _read_paragraphs(data: bytes, kind: str, targets: dict[str, str], counted: s
                 lines[place] = "".join(text).strip()
         elif begun and name in _FORMULA_PARTS:
             begun[-1][1].append(")")
+        elif begun and name == "r" and raised >= 0:
+            said, before = "".join(begun[-1][1][raised:]).strip(), "".join(begun[-1][1][max(0, raised - 5):raised])[-1:]
+            if before.isdigit() and len(said) < 12 and re.search(r"\d", said):  # 9,99 with a footnote 1 is not 9,991
+                begun[-1][1][raised:] = [f"^({said})"]
+            raised = -1
         elif name in ("hyperlink", "a"):
             address, start = links.pop()
             if begun and address and address not in "".join(begun[-1][1][start:]):

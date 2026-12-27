@@ -50,7 +50,10 @@ def _extract_dream(text: str) -> dict[str, Any] | None:
                 found = None
             at += 1
             continue
-        found, at = ({**(found or {}), **value}, end) if value.keys() & _DREAM_KEYS else (found, at + 1)  # some write an object for each part
+        if parts := value.keys() & _DREAM_KEYS:  # some write an object for each part. One that begins anew was a draft, or the form
+            found, at = value if parts & (found or value).keys() else {**found, **value}, end
+        else:
+            at += 1
     return found
 
 
@@ -61,6 +64,12 @@ def _read_dream(said: str) -> dict[str, Any] | None:
         with contextlib.suppress(ValueError, SyntaxError, MemoryError, RecursionError):
             dream = ast.literal_eval(said[start[-1]:said.rindex("}") + 1])
     return dream
+
+
+def _of_the_same(before: str, now: str) -> bool:
+    """Whether two summaries speak of the same. Роман is a man, and роман a novel, and one word that both have can be the name of the creator."""
+    about = Question(before)
+    return len({word for *_, word in about.forms_in(now)}) >= min(2, len(about.words))
 
 
 def _models_in(value: Any) -> list[Any]:
@@ -175,7 +184,7 @@ def consolidate_sleep(
         '{"insights": ["1 to 3 concise autobiographical insights or lessons"], '
         '"focus_threads": ["up to 4 active questions, curiosities, or ongoing projects"], '
         '"mental_models": [{"subject": "one of up to 8 persons, projects, or concepts (2-40 chars)", "summary": "concise evolving synthesis of what you have learned (1-3 sentences)", "caveat": "optional short open check, uncertainty, or boundary condition (empty string if none)", "confidence": 0.8}], '
-        + ('"creator_profile": {"routines": ["optional observed daily/weekly habits"], "preferences": ["optional communication or life preferences"], "life_priorities": ["optional ongoing life priorities/projects"], "open_hypotheses": ["optional tentative hypotheses to verify gently"]}, ' if life_partner_mode else '')
+        + ('"creator_profile": {"routines": ["optional observed daily/weekly habits"], "preferences": ["optional communication or life preferences"], "life_priorities": ["optional ongoing life priorities/projects"], "open_hypotheses": ["optional tentative hypotheses to verify gently"], "no_longer": ["optional entries of the present profile that are over"]}, ' if life_partner_mode else '')
         + '"voice_anchor": "optional 1-2 sentence quote from your own perspective that feels unmistakably like you"}'
     )
     mm_lines = (
@@ -330,8 +339,8 @@ def consolidate_sleep(
         )
         for mm in mental_models_in:
             known = c.execute("SELECT subject, summary, caveat FROM mental_models WHERE being_id = ? ORDER BY updated_at DESC", (being_id,)).fetchall()
-            old = next((m for m in known if m["subject"] == mm["subject"]), None) or next(  # Роман is a man, and роман a novel
-                (m for m in known if one_key(m["subject"]) == one_key(mm["subject"]) and Question(m["summary"]).answer(mm["summary"])[0]), None)
+            old = next((m for m in known if m["subject"] == mm["subject"]), None) or next(
+                (m for m in known if one_key(m["subject"]) == one_key(mm["subject"]) and _of_the_same(m["summary"], mm["summary"])), None)
             mm["subject"] = old["subject"] if old else mm["subject"]
             if old and mm["subject"] not in {m["subject"] for m in existing_models}:  # what the dream has not seen it cannot have refined
                 mm.update(summary=f"{old['summary']} {mm['summary']}", caveat=mm["caveat"] or old["caveat"])

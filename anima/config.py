@@ -125,9 +125,9 @@ PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
 
 def _read_dotenv(path: Path) -> dict[str, str]:
     out: dict[str, str] = {}
-    if not path.exists() or not path.is_file():
-        return out
     try:
+        if not path.is_file():
+            return out
         for raw in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
             line = raw.strip()
             if not line or line.startswith("#") or "=" not in line:

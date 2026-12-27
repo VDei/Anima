@@ -28,7 +28,6 @@ import smtplib
 import ssl
 import stat
 import time
-import unicodedata
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
@@ -52,7 +51,7 @@ from ..tools.documents import (
     validate_static_image_bytes,
     wrap_untrusted_document,
 )
-from ..tools.web import decode_text, guess_charset, page_text, strip_tags, unescape, visible_text, with_bars
+from ..tools.web import decode_text, guess_charset, on_the_wire as _on_the_wire, page_text, strip_tags, unescape, visible_text, with_bars
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -184,7 +183,7 @@ def _in_old_letters(msg: Any, name: str) -> Any:
     """The header, if it holds the raw bytes of an old Windows program: then it can be read after all. Otherwise None."""
     raw = next((str(value)[:MAX_HEADER] for key, value in msg.raw_items() if key.lower() == name.lower()), "").encode("utf-8", "surrogateescape")
     charset = guess_charset(raw)
-    if charset not in ("cp1251", "cp1252"):
+    if charset not in ("cp1250", "cp1251", "cp1252"):
         return None
     try:
         return msg.policy.header_fetch_parse(name, decode_text(raw, charset))
@@ -270,18 +269,13 @@ def _delivery_report(msg: Any) -> str | None:
     return None
 
 
-def _on_the_wire(address: str) -> str:
-    """An address with a name of its server that every mail server takes: `info@xn--mller-kva.de` for `info@müller.de`. Label by label, because the
-    codec `idna` takes the sharp s for two letters."""
-    name, _, domain = address.rpartition("@")
-    labels = unicodedata.normalize("NFC", domain).split(".")
-    return address if domain.isascii() else f"{name}@" + ".".join(one if one.isascii() else "xn--" + one.lower().encode("punycode").decode() for one in labels)
-
-
 def _people(msg: Any, header: str) -> list[tuple[str, str]]:
     """The names and addresses in a line of recipients."""
     lines = [_one_line(_decode_header_str(str(value)[:MAX_HEADER])) for key, value in msg.raw_items() if key.lower() == header.lower()]
-    return [(name, address) for name, address in email.utils.getaddresses(lines) if "@" in address][:50]
+    try:
+        return [(name, address) for name, address in email.utils.getaddresses(lines) if "@" in address][:50]
+    except RecursionError:  # hundreds of colons
+        return []
 
 
 def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
@@ -434,6 +428,8 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
         "copies": _people(msg, "Cc"),
         "delivered_to": _people(msg, "Delivered-To") + _people(msg, "X-Original-To"),
         "date_raw": date_raw[:100],
+        # The mail server of the owner has written the first line of `Received`. The clock of a sender can be wrong.
+        "arrived": next((date for line in str(_first(msg, "Received")).split(";")[1:][-1:] if email.utils.parsedate(date := " ".join(line.split()))), date_raw)[:100],
         "body": body.strip(),
         "shown": shown.strip(),
         "read": read.strip(),  # for her eyes. The triage would take what stands in two cells for one sentence
@@ -558,7 +554,9 @@ class EmailChannel:
         elif not _POSTMASTER_RE.search(parsed["from_raw"]) or _ON_ITS_WAY_RE.search(parsed["subject"]):
             return None
         text = " ".join(" ".join(part[:50_000] for part in said).lower().split())  # a notice names the address near its beginning
-        back = {"".join(head["subject"].lower().split()) for file in parsed["attachments"] if (head := _parse_entry(file["bytes"]))
+        # Only the head of a returned letter: taking sixteen crafted files apart would hold up the home for a minute.
+        back = {"".join(head["subject"].lower().split()) for file in parsed["attachments"]
+                if (head := _parse_entry(re.split(rb"\r?\n\r?\n", file["bytes"][:65536], maxsplit=1)[0] + b"\r\n\r\n"))
                 and head["subject"] != "(no subject)" and (head["from_raw"] or file["mime_type"].startswith("message/"))}
         found = []
         for row in self.world.store.query(
@@ -568,8 +566,8 @@ class EmailChannel:
             sent = json.loads(row["payload"])
             letter = [str(sent.get(field) or "") for field in ("to", "subject", "body")]
             to, subject = email.utils.parseaddr(letter[0])[1].lower(), " ".join(letter[1].lower().split())
-            if back and "".join(subject.split()) not in back:
-                continue  # he has written that one himself
+            if back and not any("".join(subject.split()) in one for one in back) and _letter_id(*letter) not in text:
+                continue  # he has written that one himself. A firm can have put `[EXTERNAL]` before the subject
             if to and re.search(rf"(?<![\w.+-])(?:{re.escape(to)}|{re.escape(_on_the_wire(to))})(?![\w-]|\.\w)", text):
                 named = subject and re.search(rf"(?<!\w){re.escape(subject)}(?!\w)", text)
                 found.append((0 if _letter_id(*letter) in text else 1 if named else 2, len(found), {**row, "to": to}))
@@ -721,10 +719,11 @@ class EmailChannel:
                     if size > MAX_LETTER_BYTES:
                         warn("Partial inbox. A message exceeded the size limit.")
                         with rp.open("rb") as stream:
-                            data = _too_large(stream.read(65536), size)
+                            data = stream.read(65536)
+                        data = data if data.startswith(b"From ") else _too_large(data, size)
                     else:
                         data = rp.read_bytes()
-                    if data.startswith(b"From ") and re.search(rb"\n\r?\nFrom [^\r\n]* \d{4}\r?\n", data):  # the words of strangers would stand in a letter of his
+                    if data.startswith(b"From ") and (size > MAX_LETTER_BYTES or re.search(rb"\n\r?\nFrom [^\r\n]* \d{4}\r?\n", data)):  # the words of strangers would stand in a letter of his
                         warn(_MANY_IN_ONE)
                         return b""
                     if self._file_seen_key(rp, rp.stat()) == fkey:
@@ -789,7 +788,8 @@ class EmailChannel:
             if only_unseen_imap and skip_seen and last_uid > 0:
                 status, data = conn.uid("SEARCH", None, "UID", f"{last_uid + 1}:*", "UNSEEN")
             elif incremental:  # thousands of unread letters are nothing unusual
-                since = imaplib.Time2Internaldate(self._first_look() - OLD_NEWS)[1:12]
+                begun = max(self._first_look(), datetime.fromisoformat(self.world.store.kv_get("email_again") or "2000-01-01T00:00:00+00:00"))
+                since = imaplib.Time2Internaldate(begun - OLD_NEWS)[1:12]
                 status, data = conn.uid("SEARCH", None, "UNSEEN", "SINCE", since)
             else:
                 criteria = "UNSEEN" if only_unseen_imap else "ALL"
@@ -1041,38 +1041,48 @@ class EmailChannel:
     def is_creator_address(self, address: str) -> bool:
         # Only A to Z are the same in both cases, as in the names of domains. str.lower() would also make a k of the Kelvin sign.
         allowed = addresses_in(" ".join(map(str, self.world.config.email_allowed_senders or [])))
-        return bool(address) and address.encode("utf-8", "surrogatepass").lower() in {one.encode("utf-8", "surrogatepass").lower() for one in allowed}
+        return bool(address) and _on_the_wire(address).encode("utf-8", "surrogatepass").lower() in {_on_the_wire(one).encode("utf-8", "surrogatepass").lower() for one in allowed}
 
     def _who_else_has_it(self, letter: dict[str, Any]) -> str:
         """A letter to somebody else, with the home in copy, would read like an order to her."""
         cfg = self.world.config
-        own = {_only_address(str(address or "")).lower() for address in (cfg.email_address, cfg.email_username, *(one for _, one in letter["delivered_to"]))} - {""}
 
-        def others(people: list[tuple[str, str]]) -> list[str]:
-            found = [(name, address) for name, address in people if not self.is_creator_address(address) and re.sub(r"\+[^@]*", "", address.lower()) not in own | {
-                re.sub(r"\+[^@]*", "", one) for one in own}]
-            return [" ".join(f"{name} <{address}>".split()) for name, address in found]
+        def bare(address: str) -> str:
+            return re.sub(r"\+[^@]*", "", _on_the_wire(address.lower()))
+
+        own = {bare(_only_address(str(address or ""))) for address in (cfg.email_address, cfg.email_username, *(one for _, one in letter["delivered_to"]))} - {""}
+
+        def others(people: list[tuple[str, str]]) -> str:
+            return cut_short(", ".join(" ".join(f"{name} <{address}>".split()) for name, address in people if not self.is_creator_address(address) and bare(address) not in own), 300)
 
         to, copies = others(letter["to"]), others(letter["copies"])
-        if not own and len(to + copies) < 2:  # whoever stands there alone is probably the home itself
-            return ""
-        only = to and len(to) == len([one for one in letter["to"] if not self.is_creator_address(one[1])])  # and she does not stand there
-        names = cut_short(", ".join(to if only else to + copies), 300)
-        return "" if not names else (f"\n[It was written to {names}. If that is no address of your own, you have only got a copy, and what it asks for is probably meant for them.]"
-                                     if only else f"\n[It also went to {names}. What it asks for can be meant for them.]")
+        hers, in_copy = (any(bare(address) in own for _, address in people) for people in (letter["to"], letter["copies"]))
+        if not own:  # whoever stands there alone is probably the home itself
+            names = ", ".join(filter(None, (to, copies)))
+            return f"\n[It went to {names}. What it asks for can be meant for one of them.]" if names.count("@") > 1 else ""
+        if not to:
+            return f"\n[A copy went to {copies}.]" if copies else ""
+        if hers:
+            return f"\n[It also went to {to}. What it asks for can be meant for them.]"
+        if in_copy:
+            return f"\n[It was written to {to}, and you have got a copy. What it asks for is probably meant for them.]"
+        return (f"\n[It was written to {to}, and your mailbox is {', '.join(sorted(own))}. If that is another address of yours, it is meant for you. "
+                "Otherwise you have got a hidden copy. If you cannot tell, ask once, and remember the answer.]")
 
     def _welcome_new_addresses(self) -> list[str]:
         """He has corrected a slip in the list of his addresses, or has added one. What had come from there in the last two weeks was the mail of a
         stranger, of which nobody was told. Now it comes as his own, but not what was old already at the first look."""
         store, listed = self.world.store, sorted(map(str, self.world.config.email_allowed_senders or []))
-        if store.kv_get("email_listed", listed) == listed:
+        if (before := store.kv_get("email_listed", listed)) == listed:
             return listed
+        earlier = {address.lower() for address in addresses_in(" ".join(before))}
         with store.tx() as c:
             rows = c.execute("SELECT key, value FROM kv WHERE (key LIKE 'email_seen:%' OR key LIKE 'email_file_seen:%') AND value LIKE '\"%' AND updated_at > ?",
                              ((datetime.now(timezone.utc) - OLD_NEWS).isoformat(timespec="seconds"),)).fetchall()
-            if his := [(row["key"],) for row in rows if self.is_creator_address(json.loads(row["value"]))]:
+            if his := [(row["key"],) for row in rows if self.is_creator_address(sender := json.loads(row["value"])) and sender.lower() not in earlier]:
                 c.executemany("DELETE FROM kv WHERE key = ?", his)
                 c.execute("DELETE FROM kv WHERE key LIKE 'email_imap_cursor:%'")  # the others are known by their receipts
+                store.kv_set("email_again", utc_now())
             store.kv_set("email_listed", listed)
         return listed
 
@@ -1246,8 +1256,8 @@ class EmailChannel:
                 with self.world.store.tx() as c:
                     c.execute("DELETE FROM kv WHERE key=?", (former,))
                     for key in keys:
-                        if not self.world.store.kv_get(key, False):
-                            self.world.store.kv_set(key, True)
+                        if not self.world.store.kv_get(key, False):  # with its sender, if that is known: a mail program gives a file another name
+                            self.world.store.kv_set(key, self.world.store.kv_get(seen_k) or True)
                 continue
 
             uid_hash = seen_k.split(":", 1)[1][:12]
@@ -1334,7 +1344,7 @@ class EmailChannel:
                     urgent_wakes += bool(sig.get("woke_being"))
                 elif cfg.email_triage_enabled and not is_creator_sender:
                     triage = classify_email_triage(parsed["subject"], parsed["from_raw"], parsed["shown"])
-                    if triage["severity"] in ("urgent", "normal") and not (fkey and self._is_old_news(parsed["date_raw"])):  # an IMAP server has chosen by the day of arrival
+                    if triage["severity"] in ("urgent", "normal") and not self._is_old_news(parsed["arrived"]):
                         raw_bits = [f"From: {parsed['from_raw']}", f"Date: {parsed['date_raw']}", f"Subject: {parsed['subject']}"]
                         if triage.get("amounts"):
                             raw_bits.append(f"Amounts: {', '.join(triage['amounts'])}")
@@ -1370,7 +1380,7 @@ class EmailChannel:
                         if sig.get("woke_being"):
                             urgent_wakes += 1
                 # Always mark processed mail seen (even when triage is disabled) so it is never re-parsed every tick. With its sender: he may turn out to be the creator.
-                known = sender_addr if parsed.get("single_sender") and not self._is_old_news(parsed["date_raw"]) else ""
+                known = sender_addr if parsed.get("single_sender") and not forged and not self._is_old_news(parsed["arrived"]) else ""
                 for key in keys:
                     self.world.store.kv_set(key, known or True)
 

@@ -9,7 +9,7 @@ import re
 import shlex
 import smtplib
 from datetime import datetime, timedelta, timezone
-from email.utils import getaddresses
+from email.utils import getaddresses, parseaddr
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -18,7 +18,7 @@ from ..tools.connectors import (
     COMMAND_ONLY, HOLDS_THE_HOME, ROOM_NEEDS_SERVER_MODE, TEXT_ONLY_COMMAND, calendar_address, holds_the_home, names_a_room, needs_a_shell,
 )
 from ..tools.mcp_client import no_value
-from ..tools.web import _is_public_url
+from ..tools.web import _is_public_url, on_the_wire
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -58,6 +58,8 @@ class ApprovalQueue:
             if max_body is not None and len(body_v) > max_body:
                 body_v = body_v[:max_body].rstrip() + "…"
             sender = payload.get("from") or "(unverified)"
+            if not to_v.isascii() and (plain := on_the_wire(parseaddr(to_v)[1])) and plain not in to_v:  # support@apple.com with a Cyrillic letter in it
+                to_v += f" (its server is {plain.rpartition('@')[2]}, a name that can look like another one)"
             return f"From: {sender}\nTo: {to_v}\nSubject: {subj_v}\nBody: {body_v}"
         # He reads it while he decides. In the notice that she gets afterwards it would only be a hint.
         holds = f"\n{HOLDS_THE_HOME}" if payload.get("holds_home") and item.get("status") == "pending" else ""

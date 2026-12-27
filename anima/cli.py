@@ -54,7 +54,7 @@ def _is_lost(cfg: Config) -> bool:
 def _world(args: argparse.Namespace, *, existing: bool = False) -> World:
     cfg = Config.load(args.home)
     if existing and not cfg.db_path.exists() and not _is_lost(cfg):  # what stops her must not be confirmed for a home that is not there
-        raise SystemExit(f"There is no home in {cfg.home}. Name the right one with --home or ANIMA_HOME.")
+        raise SystemExit(f"There is no home in {cfg.home}. Name the right one with --home or ANIMA_HOME. If it lies on a disk of its own, this disk may be missing now.")
     if _is_lost(cfg):
         raise SystemExit(f"The database {cfg.db_path} is missing or empty, but there are daily copies of it. `anima doctor` says how to go "
                          f"back to one. To begin a new life in this home, move the folder {cfg.backups_dir} away first.")
@@ -100,13 +100,13 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 
 def cmd_ui(args: argparse.Namespace) -> int:
-    w = _world(args)
+    w = _world(args, existing=getattr(args, "existing", False))
     run_ui(w, host=args.host, port=args.port, open_browser=not args.no_browser)
     return 0
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    w = _world(args)
+    w = _world(args, existing=getattr(args, "existing", False))
     w.ensure_initialized()
     tg = TelegramBridge(w)
     try:
@@ -335,6 +335,8 @@ def cmd_service(args: argparse.Namespace) -> int:
 
     cfg = Config.load(args.home)
     if args.action == "install":
+        if not args.dry_run and not cfg.db_path.exists():  # the service starts only a home that exists
+            _world(args).close()
         try:
             res = install_service(cfg, mode=args.mode, dry_run=args.dry_run)
         except (OSError, RuntimeError) as exc:
@@ -930,9 +932,11 @@ def build_parser() -> argparse.ArgumentParser:
     s_ui.add_argument("--host", help="Bind host (default 127.0.0.1). The page has no password: everybody who reaches another address can read and decide everything")
     s_ui.add_argument("--port", type=int, help="Bind port (default 8420)")
     s_ui.add_argument("--no-browser", action="store_true", help="Do not auto-open browser")
+    s_ui.add_argument("--existing", action="store_true", help=(existing := "Do not begin a new home if there is none, for example because its disk is missing. Services start so"))
     s_ui.set_defaults(func=cmd_ui)
 
     s_run = sub.add_parser("run", help="Run Anima headless (background pulse + Telegram)")
+    s_run.add_argument("--existing", action="store_true", help=existing)
     s_run.set_defaults(func=cmd_run)
 
     s_say = sub.add_parser("say", help="Send a letter (or /model command) to a being and print her reply")

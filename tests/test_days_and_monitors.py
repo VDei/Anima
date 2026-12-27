@@ -18,6 +18,7 @@ import zoneinfo
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
@@ -1069,6 +1070,79 @@ def test_what_strangers_have_written_does_not_command_the_terminal(home, capsys)
     assert not re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", said)
 
 
+@pytest.mark.parametrize("markup, text, there", [
+    ('<bdi><span class="currency">&euro;</span>199.00</bdi>', "\u20ac199.00", True), ("<b>S</b>old out", "Sold out", True), ("19<sup>99</sup> \u20ac", "19^(99) \u20ac", True),
+    ("<p>In stock</p>", "In  stock", True), ("<p>\u20ac 198.00</p>", "\u20ac199.00", False)])
+def test_a_text_that_she_has_read_on_the_page_is_found_there(home, site, markup, text, there):
+    """Shops put the sign before a price into a tag of its own. The price that she had read there was "missing", so the shop was down, and she was woken every hour."""
+    site.status, site.body = 200, f"<html><body><p>{markup}</p></body></html>".encode()
+    shop = home.monitors.add_monitor(kind="http", name="Shop", config={"url": site.url, "allow_private": True, "must_contain": text})
+    assert home.monitors.run_monitor(shop)["state"]["down"] != there
+
+
+def test_a_disk_that_stays_full_is_told_once_a_day_and_when_it_gets_worse(home, monkeypatch):
+    """She was woken twenty times a day with the same sentence, also at night."""
+    full, minutes = [92.0], [0]
+    monkeypatch.setattr(monitors_module.shutil, "disk_usage", lambda path: SimpleNamespace(total=1000, used=10 * full[0], free=1))
+    monitor = home.monitors.add_monitor(kind="system_metric", name="Disk")
+    count = lambda: len(home.store.query("SELECT 1 FROM life_signals WHERE category='metric_alert'"))  # noqa: E731
+    for hour in range(26):
+        home.monitors.run_monitor(monitor)
+        with home.store.tx() as c:  # an hour passes, and she has read it
+            c.execute("UPDATE life_signals SET created_at=strftime('%Y-%m-%dT%H:%M:%S+00:00', created_at, '-1 hour'), consumed_at=COALESCE(consumed_at, created_at)")
+        if hour == 12:
+            assert count() == 1
+    assert count() == 2
+    full[0] = 98.0
+    home.monitors.run_monitor(monitor)
+    assert count() == 3
+
+
+def test_a_second_rise_of_the_load_on_one_day_is_told(home, monkeypatch):
+    """Only a full disk stays as it is for weeks."""
+    used = [95.0]
+    monkeypatch.setattr(monitors_module, "_read_linux_mem_pct", lambda: used[0])
+    monkeypatch.setattr(monitors_module.shutil, "disk_usage", lambda path: SimpleNamespace(total=1000, used=100, free=900))
+    monitor = home.monitors.add_monitor(kind="system_metric", name="Server", config={"mem_pct_warn": 90})
+    for used[0] in (95.0, 50.0, 95.0):
+        home.monitors.run_monitor(monitor)
+        with home.store.tx() as c:  # two hours pass, and she has read it
+            c.execute("UPDATE life_signals SET created_at=strftime('%Y-%m-%dT%H:%M:%S+00:00', created_at, '-2 hours'), consumed_at=COALESCE(consumed_at, created_at)")
+    assert len(home.store.query("SELECT 1 FROM life_signals WHERE category='metric_alert'")) == 2
+
+
+def test_a_calendar_with_new_ids_at_each_export_wakes_her_once(home):
+    """Only the second look shows that the IDs are new each time. On the first day each overlap and each meeting was told twice."""
+    home.monitors.add_monitor(kind="calendar", name="Calendar")
+    for look in range(3):
+        calendar(home, *(event(f"{look}-{n}", NOON + timedelta(minutes=10 * n), SUMMARY=title) for n, title in enumerate(("Training", "Parents"))))
+        home.monitors.tick_due(now_utc=NOON - timedelta(minutes=45 - 16 * look))
+        with home.store.tx() as c:  # she has read it
+            c.execute("INSERT OR IGNORE INTO episodes(id, being_id, trigger, status, started_at, model, system_prompt, messages) VALUES (1, 'primary', 'schedule', 'done', '2026-01-01', '', '', '[]')")
+            c.execute("UPDATE life_signals SET episode_id=1, consumed_at=COALESCE(consumed_at, created_at)")
+    told = [row["category"] for row in home.store.query("SELECT category FROM life_signals WHERE severity='urgent' ORDER BY id")]
+    assert sorted(told) == ["calendar_conflict", "meeting_prep", "meeting_prep"]
+
+
+@pytest.mark.parametrize("guest", ["mailto:boss@example.com", "/aMTg5/principal/"])
+def test_an_invitation_that_he_has_declined_in_icloud_does_not_count(home, guest):
+    """iCloud names a guest by a path, and his address beside it."""
+    home.config.email_allowed_senders = ["boss@example.com"]
+    more = {} if guest.startswith("mailto") else {"EMAIL": "boss@example.com"}
+    calendar(home, event("Review", NOON, **{f"ATTENDEE;PARTSTAT=DECLINED{''.join(f';{key}=' + chr(34) + value + chr(34) for key, value in more.items())}": guest}))
+    home.monitors.add_monitor(kind="calendar", name="Calendar")
+    home.monitors.tick_due(now_utc=NOON - timedelta(minutes=20))
+    assert not signals(home)
+
+
+def test_one_outage_with_several_error_numbers_is_told_once(home, site):
+    """A proxy answers with 502, 504 and 503 in turn. Each number was a new alert, and she was woken every quarter of an hour."""
+    shop = home.monitors.add_monitor(kind="http", name="Shop", config={"url": site.url, "allow_private": True})
+    for site.status in (502, 504, 503, 500):
+        home.monitors.run_monitor(shop)
+    assert len(home.store.query("SELECT 1 FROM life_signals WHERE category='metric_alert'")) == 1
+
+
 def test_after_a_clock_that_ran_fast_an_outage_is_told_and_the_cat_wakes_up(home):
     home.animals.adopt("primary", species="cat", name="Barsik")
     ahead = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat(timespec="seconds")
@@ -1495,7 +1569,7 @@ def test_who_can_connect_a_calendar_is_told_how(home):
     ("urls", "https://nas.example/olena/a.ics", 200, "leads into a private network"), ("urls", "https://olena:olena@calendar.example/a.ics", 200, "embedded credentials"),
     ("urls", "http://calendar.example:9/olena/a.ics", 200, "Connection refused."), ("paths", "/olena/a.ics", 200, "There is no such file."),
     ("cmd", "no-such-program --user olena", 200, "'no-such-program' was not found in the PATH of the home."), ("cmd", "cat /olena", 200, "It ended with the exit code 1."),
-    ("cmd", "cat /olena$HOME", 200, "It ended with the exit code 1. The home starts commands without a shell"),
+    ("cmd", "sh -c 'exit 6' https://calendar.example/ical?key=abc#x", 200, "It ended with the exit code 6."), ("cmd", "cat /olena$HOME", 200, "It ended with the exit code 1. The home starts commands without a shell"),
 ])
 def test_a_calendar_that_cannot_be_read_says_why_and_not_where(home, site, network, monkeypatch, kind, source, status, said):
     """Nine different mistakes gave the same words. The address of a calendar is a secret, and whatever its server says are the words of a stranger."""
@@ -1509,7 +1583,7 @@ def test_a_calendar_that_cannot_be_read_says_why_and_not_where(home, site, netwo
     setattr(home.config, "calendar_cli_cmd" if kind == "cmd" else f"calendar_ics_{kind}", source if kind == "cmd" else [source])
     home.monitors.run_monitor(home.monitors.add_monitor(kind="calendar", name="Calendar"))
     problem = home.monitors.list_monitors()[0]["problem"]
-    assert said in problem and not re.search(r"olena|example|10\.0|door|Errno", problem)
+    assert said in problem and ("without a shell" in problem) == ("without a shell" in said) and not re.search(r"olena|example|10\.0|door|Errno", problem)
 
 
 def test_the_last_of_several_reasons_is_shown_too(home):
