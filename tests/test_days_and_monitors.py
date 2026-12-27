@@ -94,7 +94,7 @@ def test_a_newer_stamp_replaces_a_meeting_before_its_urgent_wake(home, cancelled
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("kind", ["next", "summer", "weekly", "extra"])
+@pytest.mark.parametrize("kind", ["next", "summer", "weekly", "extra", "weekly date", "weekly midnight"])
 def test_a_shared_timetable_cancels_the_right_series_after_the_first_day(home, reverse, kind):
     start = NOON
     slot = NOON + timedelta(days=1)
@@ -102,14 +102,15 @@ def test_a_shared_timetable_cancels_the_right_series_after_the_first_day(home, r
         start = datetime(2026, 3, 28, 12, tzinfo=timezone.utc)
         slot = start + timedelta(days=1, hours=-2)  # noon in Madrid, now on summer time
         entries = [event("Lunch", start + timedelta(hours=offset), zone="Europe/Madrid", RRULE="FREQ=DAILY") for offset in (0, 1)]
-    elif kind == "weekly":
+    elif kind.startswith("weekly"):
         slot = start + timedelta(days=7)
         entries = [event("Lunch", start + timedelta(days=offset), RRULE="FREQ=WEEKLY") for offset in (0, 1)]
     elif kind == "extra":
         entries = [event("Lunch", start + timedelta(hours=offset), RDATE="20260318T1%d0000Z" % (2 + offset)) for offset in (0, 2)]
     else:
         entries = [event("Lunch", start + timedelta(hours=offset), RRULE="FREQ=DAILY") for offset in (0, 2)]
-    cancel = event("Lunch", slot, RECURRENCE_ID=slot.strftime("%Y%m%dT%H%M%SZ"), STATUS="CANCELLED")
+    original = {"weekly date": {"RECURRENCE-ID;VALUE=DATE": "20260324"}, "weekly midnight": {"RECURRENCE_ID": "20260324T000000"}}
+    cancel = event("Lunch", slot, STATUS="CANCELLED", **original.get(kind, {"RECURRENCE_ID": slot.strftime("%Y%m%dT%H%M%SZ")}))
     calendar(home, *(reversed(entries) if reverse else entries), cancel)
     home.monitors.add_monitor(kind="calendar", name="Agenda")
     now = slot - timedelta(minutes=10)
@@ -117,7 +118,7 @@ def test_a_shared_timetable_cancels_the_right_series_after_the_first_day(home, r
     assert not home.get_being()["wake_requested_at"]
     seen = home.connectors.fetch_calendar_events(now_utc=now, hours_behind=0, hours_ahead=4)
     other = slot + timedelta(hours=1 if kind == "summer" else 2)
-    assert [entry["start"] for entry in seen] == ([] if kind == "weekly" else [other.isoformat()])
+    assert [entry["start"] for entry in seen] == ([] if kind.startswith("weekly") else [other.isoformat()])
 
 
 @pytest.mark.parametrize("revision", ["same", "cancelled", "moved", "gone", "unread", "healthy", "owner", "unread owner"])
@@ -150,6 +151,71 @@ def test_a_read_reminder_escalates_once_even_if_the_source_goes_away(home, revis
                 c.execute("UPDATE beings SET wake_requested_at=NULL")
     assert len([row for row in signals(home, "meeting_prep") if row["severity"] == "urgent"]) == int(due)
     assert not home.get_being()["wake_requested_at"]
+
+
+@pytest.mark.parametrize("offline", [True, False])
+@pytest.mark.parametrize("read", [True, False])
+def test_only_the_latest_confirmed_room_is_queued_once_at_alarm_time(home, offline, read):
+    path = calendar(home, event("Interview", NOON, LOCATION="Old"))
+    home.monitors.add_monitor(kind="calendar", name="Calendar")
+    for minute in range(60, 10, -1):
+        if minute == 50:
+            an_hour_later(home)
+            calendar(home, event("Interview", NOON, LOCATION="New", SEQUENCE=1))
+        if minute == 35 and read:
+            an_hour_later(home)
+        if minute == 30 and offline:
+            path.unlink()
+        home.monitors.tick_due(now_utc=NOON - timedelta(minutes=minute))
+    alerts = home.monitors.unconsumed_signals("primary")
+    assert [(row["severity"], row["detail"]["location"]) for row in alerts] == [("urgent", "New")]
+
+
+@pytest.mark.parametrize("offline", [True, False])
+@pytest.mark.parametrize("read", [True, False])
+def test_a_newly_confirmed_mirror_updates_the_pending_alarm(home, offline, read):
+    paths = [calendar(home, event("a", NOON, SUMMARY="Interview")), calendar(home, name="b.ics")]
+    home.config.calendar_ics_paths = list(map(str, paths))
+    home.monitors.add_monitor(kind="calendar", name="Calendar")
+    for minute in range(60, 10, -1):
+        if minute == 50:
+            if read:
+                an_hour_later(home)
+            calendar(home, event("b", NOON, SUMMARY="Interview", LOCATION="Conference Room"), name="b.ics")
+            home.config.calendar_ics_paths = list(map(str, paths))
+        if minute == 30 and offline:
+            for path in paths:
+                path.unlink()
+        home.monitors.tick_due(now_utc=NOON - timedelta(minutes=minute))
+    alerts = home.monitors.unconsumed_signals("primary")
+    assert [(row["severity"], row["detail"]["uid"], row["detail"]["location"]) for row in alerts] == [
+        ("urgent", "b", "Conference Room")]
+
+
+@pytest.mark.parametrize("replacement", ["new id", "other calendar", "cancelled copy"])
+def test_a_confirmed_copy_keeps_its_alarm_if_the_source_then_fails(home, replacement):
+    path = calendar(home, event("Original", NOON, SUMMARY="Interview"))
+    home.monitors.add_monitor(kind="calendar", name="Calendar")
+    for minute in range(60, 0, -1):
+        if minute == 50:
+            an_hour_later(home)
+            path = calendar(home, event("Copy", NOON, SUMMARY="Interview"),
+                            name="b.ics" if replacement == "other calendar" else "a.ics")
+        if minute == 44:
+            # Publishers that rotate all IDs get stable internal keys.
+            confirmed, = home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(minutes=minute))
+        if minute == 40 and replacement == "cancelled copy":
+            calendar(home, event("Copy", NOON, SUMMARY="Interview", STATUS="CANCELLED", SEQUENCE=1))
+            home.monitors.run_monitor(home.monitors.list_monitors()[0], now_utc=NOON - timedelta(minutes=minute))
+        if minute == 30:
+            path.unlink()
+        home.monitors.tick_due(now_utc=NOON - timedelta(minutes=minute))
+    due = replacement != "cancelled copy"
+    assert bool(home.get_being()["wake_requested_at"]) is due
+    urgent = [row for row in home.monitors.unconsumed_signals("primary") if row["severity"] == "urgent"]
+    assert [row["detail"]["uid"] for row in urgent] == ([confirmed["uid"]] if due else [])
+    if due:
+        assert urgent[0]["detail"]["calendar_sources"] == home.connectors.calendar_source_ids()
 
 
 @pytest.mark.parametrize("problem", ["stale", "invalid zone", "offline"])
@@ -556,10 +622,11 @@ def test_a_calendar_that_is_back_wakes_her_again_only_with_something_new(home, a
     assert heard == told
 
 
+@pytest.mark.parametrize("read", [True, False])
 @pytest.mark.parametrize("back", [20, 0], ids=["for some minutes", "for good"])
 @pytest.mark.parametrize("first, second, woken", [("Planning", ("Planning", 0), 1), ("Planning, Planning", ("Planning", 0), 2), ("Planning", ("Review", 0), 2), ("Planning", ("Planning", 5), 2)],
                          ids=["a copy", "a copy of one of two", "another meeting", "another time"])
-def test_a_meeting_of_a_calendar_that_is_away_wakes_her_once_if_the_other_one_has_it_too(home, first, second, woken, back):
+def test_a_meeting_of_a_calendar_that_is_away_wakes_her_once_if_the_other_one_has_it_too(home, first, second, woken, back, read):
     """Half an hour before the meeting the calendar from which she knew of it could not be read. She was woken for the meeting, and in the same minute for its copy."""
     private = calendar(home, event("b", NOON + timedelta(minutes=second[1]), SUMMARY=second[0]), name="b.ics")
     office = calendar(home, *(event(f"a{n}", NOON, SUMMARY=title, LOCATION=f"Room {n}") for n, title in enumerate(first.split(", "))))
@@ -567,6 +634,8 @@ def test_a_meeting_of_a_calendar_that_is_away_wakes_her_once_if_the_other_one_ha
     home.monitors.add_monitor(kind="calendar", name="Calendar")
     text = office.read_text()
     for minutes in range(60, 5, -1):
+        if read and minutes == 45:
+            an_hour_later(home)
         office.write_text(text[:40] if back <= minutes < 33 else text)
         home.monitors.tick_due(now_utc=NOON - timedelta(minutes=minutes))
     assert [s["severity"] for s in signals(home, "meeting_prep") if not s["consumed_at"]].count("urgent") == woken
@@ -1669,6 +1738,47 @@ def test_an_exception_that_names_only_the_day_is_one(home, zone, exception):
     calendar(home, *lines)
     starts = [datetime.fromisoformat(e["start"]).astimezone(ZoneInfo(zone)) for e in home.connectors.fetch_calendar_events(now_utc=NOON - timedelta(days=2), hours_ahead=24 * 9)]
     assert [f"{at:%d %H}" for at in starts] == ["16 10", "17 10", *(["18 15"] if "RECURRENCE" in exception else []), "19 10", "20 10"]
+
+
+@pytest.mark.parametrize("exception", ["EXDATE", "RECURRENCE-ID"])
+@pytest.mark.parametrize("month, day, hour, zone", [
+    (3, 28, 12, "Europe/Madrid"), (10, 24, 12, "Europe/Kyiv"),
+    (3, 28, 23, "Europe/Madrid"), (3, 7, 2, "America/New_York"),
+])
+def test_local_day_exceptions_follow_the_utc_series_through_a_clock_change(home, exception, month, day, hour, zone):
+    home.config.user_timezone = zone
+    first = datetime(2026, month, day, hour, tzinfo=timezone.utc)
+    last = first + timedelta(days=2)
+    stamp = last.astimezone(ZoneInfo(zone)).strftime("%Y%m%d")
+    rule = {"RRULE": "FREQ=DAILY;COUNT=3"}
+    extra = []
+    if exception == "EXDATE":
+        rule["EXDATE;VALUE=DATE"] = stamp
+    else:
+        extra = [event("Team", last, STATUS="CANCELLED", **{"RECURRENCE-ID;VALUE=DATE": stamp})]
+    calendar(home, event("Team", first, **rule), *extra)
+    meetings = home.connectors.fetch_calendar_events(now_utc=first - timedelta(hours=1), hours_ahead=96)
+    assert [row["start"] for row in meetings] == [first.isoformat(), (first + timedelta(days=1)).isoformat()]
+
+
+@pytest.mark.parametrize("exception", ["EXDATE", "RECURRENCE-ID"])
+@pytest.mark.parametrize("day", [17, 18])
+@pytest.mark.parametrize("series", ["weekly", "extra"])
+def test_a_long_local_day_uses_the_occurrence_that_actually_exists(home, exception, day, series):
+    # The 24th and 25th at 22:30 UTC are both on the 25th in Madrid.
+    home.config.user_timezone = "Europe/Madrid"
+    first = datetime(2026, 10, day, 22, 30, tzinfo=timezone.utc)
+    last = first + timedelta(days=14)
+    rule = ({"RRULE": "FREQ=WEEKLY;COUNT=3"} if series == "weekly" else
+            {"RDATE": f"{first + timedelta(days=7):%Y%m%dT%H%M%SZ},{last:%Y%m%dT%H%M%SZ}"})
+    extra = []
+    if exception == "EXDATE":
+        rule["EXDATE;VALUE=DATE"] = "20261025"
+    else:
+        extra = [event("Team", first + timedelta(days=7), STATUS="CANCELLED", **{"RECURRENCE-ID;VALUE=DATE": "20261025"})]
+    calendar(home, event("Team", first, **rule), *extra)
+    meetings = home.connectors.fetch_calendar_events(now_utc=first - timedelta(hours=1), hours_ahead=24 * 16)
+    assert [row["start"] for row in meetings] == [first.isoformat(), last.isoformat()]
 
 
 @pytest.mark.parametrize("line", ["EXDATE;VALUE=DATE:99991231", "RECURRENCE-ID;VALUE=DATE:99991231", "DTSTART:99991231T235900Z"])

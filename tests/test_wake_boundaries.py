@@ -383,6 +383,34 @@ def add_calendar(home, *events, scan=None):
     home.monitors.run_monitor(monitor, now_utc=now + timedelta(minutes=scan or 0))
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_a_move_observed_during_a_live_prompt_survives_an_outage(home, changed):
+    add_calendar(home, ("a", "Travel meeting", 55, 75))
+    home.config.save()
+    original, = home.monitors.list_monitors()
+    cal = home.config.home / "test.ics"
+    start = datetime.fromisoformat(home.monitors.unconsumed_signals("primary")[0]["detail"]["start"])
+
+    def model(*args, **kwargs):
+        assert "Travel meeting" in kwargs["messages"][0]["text"]
+        with closing(World(Config.load(home.config.home))) as w:
+            if changed:
+                moved = start + timedelta(hours=1)
+                cal.write_text(f"BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nSEQUENCE:1\nSUMMARY:Travel meeting\n"
+                               f"DTSTART:{moved:%Y%m%dT%H%M%SZ}\nDURATION:PT20M\nEND:VEVENT\nEND:VCALENDAR\n")
+            w.monitors.run_monitor_by_id(original["id"])
+            cal.unlink()
+        return sleep()
+
+    home.router.complete_with_failover.side_effect = model
+    home.handle_creator_input("What is next?", wake_async=False)
+    assert home.router.complete_with_failover.called
+    for minutes in range(50, 0, -1):
+        home.monitors.tick_due(now_utc=start - timedelta(minutes=minutes))
+    assert bool(home.get_being()["wake_requested_at"]) is not changed
+    assert len(home.monitors.unconsumed_signals("primary")) == int(not changed)
+
+
 def test_calendar_conflicts_with_identical_titles_are_distinct(home):
     add_calendar(home, ("a", "Focus", 20, 120), ("b", "Busy", 30, 45), ("c", "Busy", 50, 60))
     home.monitors.run_monitor_by_id(home.monitors.list_monitors()[0]["id"])
@@ -6071,6 +6099,45 @@ def test_single_resident_album_default_is_not_inherited_by_other_telegram_pairin
     assert len(home.conversation("primary")) == 1
 
 
+@pytest.mark.parametrize("previous", [False, True])
+@pytest.mark.parametrize("until", [60, 240, 241])
+def test_an_upcoming_briefing_keeps_its_checkin_gap_across_midnight(home, until, previous):
+    now = datetime(2026, 3, 17, 0, 30, tzinfo=timezone.utc) - timedelta(minutes=until)
+    cfg = home.config
+    cfg.life_checkin_enabled = cfg.morning_briefing_enabled = True
+    cfg.morning_briefing_time = "00:30"
+    with home.store.tx() as c:
+        c.execute("INSERT INTO messages(sender_type,sender_id,recipient_type,recipient_id,content,channel,created_at) "
+                  "VALUES ('being','primary','creator','creator','Hello','web',?)", ((now - timedelta(hours=48)).isoformat(),))
+    if previous:
+        before = now.replace(hour=0, minute=30)
+        assert home.proactive.tick_due(now_local=before)["briefings"] == ["primary"]
+        with home.store.tx() as c:
+            c.execute("UPDATE life_signals SET consumed_at=?, episode_id=1", (before.isoformat(),))
+    assert home.proactive.tick_due(now_local=now)["checkins"] == (["primary"] if until > 240 else [])
+    assert home.proactive.tick_due(now_local=now + timedelta(minutes=until))["briefings"] == ["primary"]
+
+
+@pytest.mark.parametrize("until", [0, 5, 240, 242])
+def test_waiting_checkin_observes_new_briefing_time_before_delivery(home, until):
+    now = datetime.now(timezone.utc)
+    cfg = home.config
+    cfg.life_checkin_enabled = True
+    cfg.morning_briefing_enabled = False
+    with home.store.tx() as c:
+        c.execute("INSERT INTO messages(sender_type,sender_id,recipient_type,recipient_id,content,channel,created_at) "
+                  "VALUES ('being','primary','creator','creator','Hello','web',?)", ((now - timedelta(hours=48)).isoformat(),))
+    assert home.proactive.tick_due(now_local=now)["checkins"] == ["primary"]
+    cfg.morning_briefing_enabled = True
+    morning = now + timedelta(minutes=until)
+    cfg.morning_briefing_time = morning.strftime("%H:%M")
+    cfg.save()
+    home.wake_being("primary", "pending")
+    assert home.router.complete_with_failover.called is (until > 240)
+    assert not home.monitors.unconsumed_signals("primary")
+    assert home.proactive.tick_due(now_local=morning)["briefings"] == ["primary"]
+
+
 @pytest.mark.parametrize("stage", ["queued", "backoff", "reserved"])
 @pytest.mark.parametrize("manual", [True, False])
 def test_briefing_rechecks_cooldown_before_checkin_delivery(home, stage, manual):
@@ -9670,13 +9737,31 @@ def test_she_can_read_what_a_helper_says_after_a_search_in_vain(home, monkeypatc
     assert report in execute_tool(ctx, "background_task", {"action": "status", "task_id": task["id"]})
 
 
+@pytest.mark.parametrize("mode, verified", [("check", False), ("check", True), ("research", False)])
+def test_an_explicit_check_needs_a_lookup_even_when_the_model_answers_immediately(home, mode, verified):
+    report = "The change was announced in March."
+    turns = [tool("recall", query="birthday")] if verified else []
+    home.router.complete_with_failover.side_effect = [*turns, (Reply(text=report), "openai:bg")]
+    task = home.subagents.start(being_id="primary", mode=mode, goal="Check the notes", run_async=False)
+    assert task["ok"] is (verified or mode == "research")
+    assert report in task["result_summary"]
+    if not task["ok"]:
+        assert "without a source" in task["result_summary"]
+
+
 @pytest.mark.parametrize("lookup, query, ok", [
     ("recall", "birthday", True), ("web_search", "museum", True), ("recall", "C", False), ("web_search", "offline", False)])
 def test_a_report_can_say_that_a_search_has_found_nothing(home, monkeypatch, lookup, query, ok):
     """The task had failed because `nothing was looked up`, and she was not told that there is nothing."""
     home.config.web_enabled = True
     home.config.save()
-    monkeypatch.setattr("anima.tools.registry.web_search", lambda q, **kw: {"ok": q != "offline", "error": "Service unavailable", "results": []})
+    def search(q, **kwargs):
+        if q == "offline":
+            raise RuntimeError("Service unavailable")
+        return []
+
+    monkeypatch.setattr("anima.tools.web._search_bing", search)
+    monkeypatch.setattr("anima.tools.web._search_duckduckgo", search)
     home.router.complete_with_failover.side_effect = [tool(lookup, query=query), (Reply(text="There is nothing about it."), "openai:bg")]
     result = home.subagents.start(being_id="primary", goal="Look it up", run_async=False)
     assert result["ok"] == ok and "There is nothing about it." in result["result_summary"] and ("without a source" in result["result_summary"]) != ok

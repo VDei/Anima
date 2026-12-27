@@ -730,7 +730,7 @@ def _read_components(
         elif prop == "DURATION":
             cur["duration_raw"] = val.strip()
 
-    _split_shared_uids(components)
+    _split_shared_uids(components, default_tz)
 
     # Exchange and KOrganizer sometimes name only the day of an exception, as a date or as midnight.
     series = {}
@@ -742,21 +742,52 @@ def _read_components(
         whole = series.get(item.get("uid"))
         if not whole or whole.get("all_day") or not whole.get("start_dt"):
             continue
-        tz = default_tz if whole["tz"] is timezone.utc else whole["tz"]  # a day is one where he lives
-
-        def slot(day: str) -> datetime:
-            return datetime.combine(datetime.strptime(day[:8], "%Y%m%d"), at.timetz()).astimezone(timezone.utc)
-
         with contextlib.suppress(OverflowError):  # at the end of the calendar
-            at = whole["start_dt"].astimezone(tz)
-            if at.hour or at.minute:
-                if re.fullmatch(r"\d{8}(T000000)?", item.get("recurrence_day", "")):
-                    item["recurrence_id"] = slot(item["recurrence_day"])
-                item["exdates"] = [(f"{slot(raw):%Y%m%dT%H%M%SZ}", "") if re.fullmatch(r"\d{8}(T000000)?", raw) else (raw, params) for raw, params in item.get("exdates", ())]
+            if re.fullmatch(r"\d{8}(T000000)?", item.get("recurrence_day", "")):
+                item["recurrence_id"] = _day_slot(whole, item["recurrence_day"], default_tz)
+            item["exdates"] = [(f"{_day_slot(whole, raw, default_tz):%Y%m%dT%H%M%SZ}", "")
+                               if re.fullmatch(r"\d{8}(T000000)?", raw) else (raw, params) for raw, params in item.get("exdates", ())]
     return components
 
 
-def _split_shared_uids(components: list[dict[str, Any]]) -> None:
+def _day_slot(master: dict[str, Any], day: str, default_tz: Any) -> datetime:
+    """Apply a day-only exception to the master's local wall time."""
+    date = datetime.strptime(day[:8], "%Y%m%d").date()
+    zone = master["tz"] or timezone.utc
+    start = master["start_dt"]
+    if zone is timezone.utc and default_tz:
+        # The named day is local, but a UTC series keeps its UTC clock
+        # through a DST transition. It can fall on a neighbouring UTC date.
+        candidate = datetime.combine(date, start.timetz())
+        options = []
+        for offset in (0, -1, 1):
+            with contextlib.suppress(OverflowError):
+                instant = candidate + timedelta(days=offset)
+                if instant.astimezone(default_tz).date() == date:
+                    options.append(instant)
+        if len(options) == 1:
+            return options[0]
+        if options:
+            # A 25-hour day can contain two UTC slots. Prefer an actual
+            # occurrence, then the original local clock if both exist.
+            explicit = {start, *(_parse_ics_dt(raw, params, default_tz=zone)[0]
+                                 for raw, params in master.get("rdates", ()))}
+            clock = start.astimezone(default_tz).time()
+            for instant in sorted(options, key=lambda dt: dt.astimezone(default_tz).time() != clock):
+                if instant in explicit:
+                    return instant
+                with contextlib.suppress(ValueError, OverflowError):
+                    if master.get("rrule") and _recurring_starts(
+                            start, zone, master["rrule"].upper(), instant, instant, default_tz=default_tz):
+                        return instant
+            return options[0]
+        # No UTC slot lands on this short local day. A non-matching
+        # instant avoids excluding the previous or following occurrence.
+        zone = default_tz
+    return datetime.combine(date, start.astimezone(zone).timetz()).astimezone(timezone.utc)
+
+
+def _split_shared_uids(components: list[dict[str, Any]], default_tz: Any) -> None:
     """Distinguish timetable entries sharing an ID from edits of one meeting."""
     starts, rows = {}, {}
     shared = set()
@@ -804,22 +835,31 @@ def _split_shared_uids(components: list[dict[str, Any]]) -> None:
 
     counted = [0, 0]
 
-    def original_start(uid, original, title):
+    def original_start(uid, original, title, raw):
         series = masters[uid]
-        if original in series:
+        date_only = re.fullmatch(r"\d{8}(T000000)?", raw)
+        if original in series and not date_only:
             return original
         # A later slot may be on the other side of a clock change, or
-        # share its wall time with a class on another weekday.
+        # share its wall time with a class on another weekday. Day-only
+        # exceptions must be interpreted in each candidate's own zone.
         matches = set(slots.get((uid, original), ()))
-        for tz, times in clocks.get(uid, {}).items():
-            for begin in times.get(original.astimezone(tz).time(), ()):
-                counted[0] += 1
-                if counted[0] > MAX_COUNTED:
-                    break
-                master = series[begin]
-                with contextlib.suppress(ValueError, OverflowError):
-                    if _recurring_starts(begin, tz, master["rrule"].upper(), original, original, bool(master.get("all_day")), counted):
-                        matches.add(begin)
+        possible = series if date_only else (
+            start for tz, times in clocks.get(uid, {}).items() for start in times.get(original.astimezone(tz).time(), ())
+        )
+        for begin in possible:
+            counted[0] += 1
+            if counted[0] > MAX_COUNTED:
+                break
+            master = series[begin]
+            with contextlib.suppress(ValueError, OverflowError):
+                slot = _day_slot(master, raw, default_tz) if date_only and not master.get("all_day") else original
+                if begin == slot or begin in slots.get((uid, slot), ()):
+                    matches.add(begin)
+                elif master.get("rrule") and _recurring_starts(
+                        begin, master.get("tz") or timezone.utc, master["rrule"].upper(), slot, slot,
+                        bool(master.get("all_day")), counted, default_tz):
+                    matches.add(begin)
         named = names.get((uid, title), set()) if title else set()
         candidates = matches & named or matches or named or series
         return max(candidates, key=lambda dt: (_revision_rank(series[dt]), dt))
@@ -830,7 +870,7 @@ def _split_shared_uids(components: list[dict[str, Any]]) -> None:
             continue
         start = item.get("start_dt")
         if original := item.get("recurrence_id"):
-            start = original_start(uid, original, item.get("summary"))
+            start = original_start(uid, original, item.get("summary"), item.get("recurrence_day", ""))
         if start:
             item["uid"] = _name(f"{uid} {start.isoformat()}")
 

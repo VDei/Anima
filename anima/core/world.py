@@ -34,7 +34,7 @@ from ..tools.mcp_client import MCPManager
 from ..tools.skills import SkillManager
 from ..tts import CHIRP3_VOICES, TTSEngine, clamp_speaking_rate, normalize_voice_name
 from .being import POSITION_HISTORY, BeingRoom, create_being_record, recover_model_default, resolve_being, save_model_default
-from .charter import _wake_time
+from .charter import _wake_time, alarm_ahead
 from .episode import run_episode
 from .habits import HabitTracker
 from .monitors import MonitorEngine
@@ -200,7 +200,9 @@ class World:
         self._bg_thread: threading.Thread | None = None
         self._waker: threading.Thread | None = None  # wakes those who are due, beside the heartbeat
         self._unsettled: dict[str, tuple[str, str]] = {}  # being_id -> (failed at, wake again at), see _rest()
-        self._resting: dict[str, float] = {}  # being_id -> monotonic time until which the heartbeat lets her be
+        # A monotonic timer can pause during laptop sleep, while wall
+        # time can jump backwards. Neither should extend an error backoff.
+        self._resting: dict[str, tuple[float, str]] = {}
         self._federation_settings: tuple[Any, ...] = ()  # what the listener was started with
         self._federation_retry = 0.0
         self.monitors.upgrade_calendar_subscriptions()
@@ -1095,6 +1097,8 @@ class World:
             # Rebuild a stale prompt once, outside the write transaction and
             # before calling a model. Further changes wait for the next tick.
             for _ in range(2):
+                self._follow_his_choice()
+                self._dismiss_model_notices(self.router.away(), locked_being=being_id)
                 if queued:
                     if signal_id is not None:
                         signal = self.store.query_one(
@@ -1116,8 +1120,6 @@ class World:
                     being_now = self.get_being(being_id)
                     if not being_now or not being_now.get("wake_requested_at"):
                         return {"ok": True, "skipped": "automatic_prompt_disabled", "being_id": being_id}
-                self._follow_his_choice()
-                self._dismiss_model_notices(self.router.away())
                 ways = self._ways(being_id)
                 res = run_episode(
                     store=self.store,
@@ -1163,16 +1165,16 @@ class World:
             # run_episode ends a failed waking itself, unless it broke down before the start, could not save that, or
             # the conversation is to be resumed.
             log.exception("Waking %s failed", being_id)
-            if not isinstance(exc, sqlite3.OperationalError):  # a locked database is worth another try once it is free
-                self._resting[being_id] = time.monotonic() + 600
-            self._rest(being_id)
+            self._rest(being_id, retry_when_free=isinstance(exc, sqlite3.OperationalError))
             return {"ok": False, "being_id": being_id, "error": f"{type(exc).__name__}: {exc}"}
         finally:
             lock.release()
 
-    def _rest(self, being_id: str) -> None:
+    def _rest(self, being_id: str, *, retry_when_free: bool = False) -> None:
         """Put a being who broke down in a waking to sleep for 10 minutes, as soon as the database allows."""
         in_ten_minutes = datetime.fromtimestamp(time.time() + 600, timezone.utc).isoformat(timespec="seconds")
+        if not retry_when_free:
+            self._resting[being_id] = (time.monotonic() + 600, in_ten_minutes)
         self._unsettled[being_id] = (utc_now(), in_ten_minutes)
         self._settle(owned=being_id)
 
@@ -1189,14 +1191,24 @@ class World:
             try:
                 if self._unsettled.get(being_id) != (since, until):
                     continue
+                deadline, delay = until, 600.0
                 with self.store.tx() as c:
+                    # An interrupted tool turn keeps the first prompt. The
+                    # recovery timer still yields to her own earlier alarm.
+                    row = c.execute("SELECT state FROM beings WHERE id=?", (being_id,)).fetchone()
+                    if row:
+                        with contextlib.suppress(ValueError, TypeError, AttributeError, OverflowError):
+                            alarm = alarm_ahead(json.loads(row["state"]), since=since)
+                            if alarm and alarm < until:
+                                delay = max(0.0, datetime.fromisoformat(alarm).timestamp() - time.time())
+                                deadline = alarm
                     settled = c.execute(  # unless another process has woken her again since
                         "UPDATE beings SET status = 'sleeping', next_wake_at = ? "
                         "WHERE id = ? AND status != 'sleeping' AND COALESCE(last_wake_at, '') <= ?",
-                        (until, being_id, since),
+                        (deadline, being_id, since),
                     ).rowcount
-                if settled:  # a waiting letter must not start the same waking over at every heartbeat
-                    self._resting[being_id] = time.monotonic() + 600
+                if settled or (deadline != until and being_id in self._resting):
+                    self._resting[being_id] = (time.monotonic() + delay, deadline)
             except sqlite3.Error as exc:
                 log.warning("Could not put %s to sleep yet: %s", being_id, exc)
                 if owned is None and "locked" not in str(exc):
@@ -1608,14 +1620,22 @@ class World:
                 threading.Thread(target=train, name="anima-lora", daemon=True).start()
         return results
 
-    def _dismiss_model_notices(self, away: dict) -> None:
-        """A letter can wake a resident before the next housekeeping pass."""
-        for row in self.store.query("SELECT s.id, s.dedup_key, b.model FROM life_signals s JOIN beings b ON b.id=s.being_id "
-                                    "WHERE s.dedup_key LIKE 'model_away:%' AND s.consumed_at IS NULL AND s.episode_id IS NULL"):
-            if row["model"] not in away or row["dedup_key"] != f"model_away:{row['model']}":
-                with self.store.tx() as c:
-                    c.execute("UPDATE life_signals SET consumed_at=?, dedup_key='' WHERE id=? AND consumed_at IS NULL AND episode_id IS NULL",
-                              (utc_now(), row["id"]))
+    def _dismiss_model_notices(self, away: dict, *, locked_being: str | None = None) -> None:
+        """Only the wake lock holder can rebuild a reserved first prompt."""
+        # Two residents may be waiting if the first one's backup went
+        # away. Once either delivered the notice, the other copy expires.
+        week_ago = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="seconds")
+        rows = self.store.query(
+            "SELECT s.id, s.being_id, s.episode_id, s.dedup_key, b.model, "
+            "EXISTS (SELECT 1 FROM life_signals t WHERE t.dedup_key=s.dedup_key AND t.consumed_at BETWEEN ? AND ?) AS delivered "
+            "FROM life_signals s JOIN beings b ON b.id=s.being_id "
+            "WHERE s.dedup_key LIKE 'model_away:%' AND s.consumed_at IS NULL AND (s.episode_id IS NULL OR s.being_id=?)",
+            (week_ago, utc_now(), locked_being),
+        )
+        stale = [row for row in rows
+                 if row["delivered"] or row["model"] not in away or row["dedup_key"] != f"model_away:{row['model']}"]
+        if stale:
+            self.monitors._dismiss_pending(stale, locked_being=locked_being)
 
     def _tell_of_lost_models(self) -> None:
         """With a backup everything goes on. That a key was revoked he noticed weeks later, by the bill or because she had become dull."""
@@ -1696,13 +1716,15 @@ class World:
     def _due(self) -> list[str]:
         """Everybody whose waking is due, first those who were asked for."""
         self._try_again_after_a_change()
+        now, ticks = utc_now(), time.monotonic()
         rows = self.store.query(
             "SELECT id FROM beings "
             "WHERE status IN ('awake','dreaming') OR (status = 'sleeping' AND (wake_requested_at IS NOT NULL OR next_wake_at <= ?)) "
             "ORDER BY CASE WHEN wake_requested_at IS NOT NULL THEN 0 ELSE 1 END, next_wake_at ASC",
-            (utc_now(),),
+            (now,),
         )
-        return [row["id"] for row in rows if self._resting.get(row["id"], 0) <= time.monotonic()]
+        return [row["id"] for row in rows
+                if not (rest := self._resting.get(row["id"])) or rest[0] <= ticks or rest[1] <= now]
 
     def _wake_due(self, results: list[dict[str, Any]]) -> bool:
         """Wake everybody who is due, one after the other. False if the database refuses to save the outcome."""
@@ -1809,7 +1831,7 @@ class World:
                     c.execute("UPDATE beings SET next_wake_at = ?, state = ? WHERE id = ?",
                               (moved(row["next_wake_at"]), json.dumps(state, ensure_ascii=False), row["id"]))
                     if retry := self.store.kv_get(f"signal_retry:{row['id']}"):
-                        self.store.kv_set(f"signal_retry:{row['id']}", {key: stamp and earlier(stamp) for key, stamp in retry.items()})
+                        self.store.kv_set(f"signal_retry:{row['id']}", {key: stamp and moved(stamp) for key, stamp in retry.items()})
         self._clock = wall, ticks
         # Nobody sleeps longer than three days. So the clock was wrong when the home was closed, and has been set right since.
         # Or it is wrong now: a computer whose clock battery is empty starts years ago, until it has asked a time server.

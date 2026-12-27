@@ -251,8 +251,8 @@ _QUOTE_SIGNS = "\ue002", "\ue003"  # stand where a quotation begins and ends, un
 _QUOTE_SIGNS_RE = re.compile(r"[\ue002\ue003]|&#(?:x0*e00[23]|0*5734[67])(?!\d);?", re.IGNORECASE)
 
 
-def _with_strikes(markup: str) -> str:
-    """With `~~` around each piece that is crossed out, also if whole paragraphs are."""
+def with_strikes(markup: str, *, omit: bool = False) -> str:
+    """Mark crossed-out words for the reader, or omit them for classification."""
     begun: dict[str, list[tuple[int, int]]] = {"s": [], "strike": [], "del": []}
     spans, parts, at = [], [], 0
     for tag in _STRIKE_RE.finditer(markup):
@@ -265,6 +265,10 @@ def _with_strikes(markup: str) -> str:
     for before, start, end, behind in sorted(spans):
         if before >= at:  # and not within another one
             parts.append(markup[at:before])
+            if omit:
+                parts.append(" ")
+                at = behind
+                continue
             parts.extend(piece.replace(words, f"~~{words}~~") if n % 2 == 0 and (words := piece.strip()) and strip_tags(words).strip() else piece
                          for n, piece in enumerate(_BLOCK_RE.split(_STRIKE_RE.sub("", markup[start:end]))))
             at = behind
@@ -295,7 +299,7 @@ def with_bars(markup: str) -> str:
     What is crossed out stands between `~~`, and what is quoted behind `>`.
     And a bar stands between the cells of each table that has an empty one. Without it, what stands behind that one moves into its column."""
     markup = _RAISED_RE.sub(_raised, markup)
-    markup = _with_strikes(markup)
+    markup = with_strikes(markup)
     # In the description of a picture nobody sees it, and it ends no quotation.
     markup = _VALUE_WITH_A_TAG_RE.sub(lambda value: value[0].replace("<", "&lt;") if "</blockquote" in value[0].lower() else value[0], markup)
     markup = _QUOTATION_RE.sub(lambda tag: f"{_QUOTE_SIGNS[1]}</div>" if tag[1] else f"<div><br>{_QUOTE_SIGNS[0]}", without_signs(markup))
@@ -1035,6 +1039,8 @@ def _search_searxng(query: str, base_url: str, limit: int = 7) -> list[dict[str,
     )
     with _http_opener(url).open(req, timeout=15.0) as resp:
         data = json.loads(resp.read(1_000_000).decode("utf-8", errors="replace"))
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        raise RuntimeError("Missing SearXNG search results.")
     ranked: list[tuple[int, float, int, dict[str, str]]] = []
     seen: set[str] = set()
     for idx, item in enumerate(data.get("results") or []):
@@ -1052,6 +1058,8 @@ def _search_searxng(query: str, base_url: str, limit: int = 7) -> list[dict[str,
             score = 0.0
         noisy = 1 if _is_noisy_host(link, query) else 0
         ranked.append((noisy, -score, idx, {"title": title, "url": link, "snippet": cut_short(snippet, 400)}))
+    if data["results"] and not ranked:
+        raise RuntimeError("Unreadable SearXNG search results.")
     ranked.sort(key=lambda row: (row[0], row[1], row[2]))
     return [row[3] for row in ranked[:limit]]
 
@@ -1084,8 +1092,8 @@ def _search_tavily(query: str, api_key: str, limit: int = 5, *, search_depth: st
             ) from None
         raise RuntimeError(f"Tavily Search HTTP {exc.code}") from None
     data = json.loads(raw.decode("utf-8", errors="replace"))
-    if not isinstance(data, dict):
-        return []
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        raise RuntimeError("Missing Tavily search results.")
     out: list[dict[str, str]] = []
     for item in data.get("results") or []:
         if not isinstance(item, dict):
@@ -1099,6 +1107,8 @@ def _search_tavily(query: str, api_key: str, limit: int = 5, *, search_depth: st
             "url": scrub_url_credentials(link, api_key),
             "snippet": redact_all_secrets(str(item.get("content") or "").strip(), api_key)[:MAX_SNIPPET_CHARS],
         })
+    if data["results"] and not out:
+        raise RuntimeError("Unreadable Tavily search results.")
     return out[:limit]
 
 
@@ -1137,6 +1147,8 @@ def _search_duckduckgo(query: str, limit: int = 5) -> list[dict[str, str]]:
         snippet = re.sub(r"<[^>]+>", "", unescape(described[1])).strip() if described else ""
         if title and _is_valid_http_url(link):
             results.append({"title": title, "url": link, "snippet": cut_short(snippet, 350)})
+    if not results:
+        raise RuntimeError(_NO_LIST)
     return results
 
 
@@ -1167,8 +1179,10 @@ def _search_bing(query: str, limit: int = 5) -> list[dict[str, str]]:
     with _http_opener(url, block_redirects=True).open(req, timeout=20.0) as resp:
         body = _read_bounded(resp, MAX_SEARCH_BYTES, 20.0).decode("utf-8", errors="replace")
 
-    if "b_algo" not in body and not re.search(r'class="b_no|no\s+results', body, re.IGNORECASE):
-        raise RuntimeError(_NO_LIST)
+    if "b_algo" not in body:
+        if not re.search(r'class="b_no|no\s+results', body, re.IGNORECASE):
+            raise RuntimeError(_NO_LIST)
+        return []
     results: list[dict[str, str]] = []
     for block in re.findall(r'<li class="b_algo".*?</li>', body, re.DOTALL):
         m = re.search(r'<h2[^>]*><a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', block, re.DOTALL)
@@ -1182,6 +1196,8 @@ def _search_bing(query: str, limit: int = 5) -> list[dict[str, str]]:
             results.append({"title": title, "url": link, "snippet": cut_short(snippet, 350)})
         if len(results) >= limit:
             break
+    if not results:
+        raise RuntimeError(_NO_LIST)
     return results
 
 
@@ -1224,6 +1240,7 @@ def web_search(
 
     attempts = [(name, available[name]) for name in dict.fromkeys(order) if name in available]
     errors: list[str] = []
+    empty_backends = []
     for name, fn in attempts:
         try:
             results = fn()
@@ -1232,11 +1249,13 @@ def web_search(
             continue
         if results:
             return {"ok": True, "query": q, "results": results, "backend": name}
+        empty_backends.append(name)
         errors.append(f"{name}: no results")
 
     return {
         "ok": False,
         "query": q,
+        "empty_backends": empty_backends,
         "error": "All search backends returned nothing: " + "; ".join(errors),
         "results": [],
     }

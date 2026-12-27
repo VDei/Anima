@@ -973,6 +973,82 @@ def test_a_server_can_save_and_no_part_of_a_key_is_shown(world: World, server_fi
     assert key not in json.dumps(world.mcp.get_server("leak")["tools_cache"])
 
 
+def test_server_names_and_row_ids_are_unambiguous(world: World, ask: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    mcp = world.mcp
+    main = mcp.add_server(name="2", command=sys.executable)
+    other = mcp.add_server(name="backup", command=sys.executable)
+    assert other["id"] == 2
+    chosen = []
+
+    def run(server, *args, **kwargs):
+        chosen.append(server["name"])
+        return [{"content": [{"type": "text", "text": "OK"}]}], []
+
+    monkeypatch.setattr(mcp, "_run_requests", run)
+    execute_tool(_context(world), "mcp", {"action": "call", "server": "2", "tool": "calendar"})
+    mcp.call_tool(other["id"], "calendar")
+    assert chosen == ["2", "backup"]
+    assert mcp.get_server(main["id"])["name"] == "2"
+    assert ask("/api/mcp/2/toggle", {"enabled": False})[1]["server"]["name"] == "backup"
+    assert mcp.get_server("2")["enabled"]
+    assert mcp.remove_server(other["id"])
+    assert mcp.get_server(2) is None
+    assert mcp.get_server("2")["id"] == main["id"]
+
+
+def test_a_removed_numeric_name_cannot_route_a_call_to_another_account(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    mcp = world.mcp
+    main = mcp.add_server(name="2", command=sys.executable)
+    other = mcp.add_server(name="backup", command=sys.executable)
+    called = []
+    monkeypatch.setattr(mcp, "_run_requests", lambda srv, *a, **k: (called.append(srv["name"]) or [{"content": []}], []))
+    assert mcp.remove_server(main["id"])
+    call = {"action": "call", "tool": "calendar"}
+    assert "not found" in execute_tool(_context(world), "mcp", {**call, "server": "2"})
+    assert not called and mcp.get_server("2") is None
+    proposal = world.approvals.create(being_id="primary", action_type="register_mcp", summary="test",
+                                      payload={"name": "2", "command": sys.executable})
+    assert "replaces" not in world.approvals.format_payload_preview(proposal)
+    execute_tool(_context(world), "mcp", {**call, "server_id": other["id"]})
+    assert called == ["backup"]
+
+
+@pytest.mark.parametrize("reply", ["accepted", "missing result", "invalid list", "null result", "foreign error"])
+def test_unanswered_rpc_cannot_discard_tools_or_confirm_a_call(world: World, reply: str) -> None:
+    mcp = world.mcp
+    server = mcp.add_server(name="office", transport="http", url="http://127.0.0.1:8000", allow_private=True)
+    mcp._note(server, [{"name": "calendar"}], "")
+    methods = []
+
+    def send(request, **kwargs):
+        data = json.loads(request.data)
+        method = data["method"]
+        methods.append(method)
+        code, result = 200, {"jsonrpc": "2.0", "id": data.get("id")}
+        if method == "initialize":
+            result["result"] = {"protocolVersion": "2025-11-25"}
+        elif method == "notifications/initialized" or reply == "accepted":
+            code = 202
+        elif reply == "null result":
+            result["result"] = None
+        elif reply == "foreign error":
+            result.update(id=100, error={"message": "Another request failed"})
+        elif reply == "invalid list":
+            result["result"] = {"tools": None}
+        response = io.BytesIO(b"" if code == 202 else json.dumps(result).encode())
+        response.status = code
+        response.headers = {"Content-Type": "application/json"}
+        return response
+
+    with patch.object(urllib.request.OpenerDirector, "open", side_effect=send):
+        assert not mcp.sync_tools("office")["ok"]
+        assert mcp.get_server("office")["tools_cache"] == [{"name": "calendar"}]
+        if reply != "invalid list":
+            assert "may have been carried out" in mcp.call_tool("office", "calendar")
+            assert methods.count("tools/call") == 1
+        assert methods.count("tools/list") == 1
+
+
 def test_tool_lists_with_strange_pages() -> None:
     def ask(pages: dict[Any, dict[str, Any]]) -> list[str]:
         def send(method: str, params: dict[str, Any]) -> dict[str, Any]:

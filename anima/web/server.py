@@ -627,7 +627,8 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
             if path.startswith("/api/mcp/"):
                 parts = [p for p in path.split("/") if p]
                 if len(parts) == 4:
-                    ref = urllib.parse.unquote(parts[2])
+                    key = urllib.parse.unquote(parts[2])
+                    ref = parse_row_id(key) or key
                     act = parts[3]
                     if act == "toggle":
                         if "enabled" not in data:

@@ -56,7 +56,7 @@ from ..tools.documents import (
     with_ending,
     wrap_untrusted_document,
 )
-from ..tools.web import decode_text, guess_charset, larger_charset, on_the_wire as _on_the_wire, page_text, strip_tags, unescape, visible_text, with_bars, without_signs
+from ..tools.web import decode_text, guess_charset, larger_charset, on_the_wire as _on_the_wire, page_text, strip_tags, unescape, visible_text, with_bars, with_strikes, without_signs
 
 if TYPE_CHECKING:
     from ..core.world import World
@@ -357,15 +357,15 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
     oversized: list[str] = []  # the files that are left out. The first eight are named
     excess: list[str] = []
 
-    nothing = "", False, "", "", "", ""
-    used_alternative = links_from_alternative = False
+    nothing = "", False, "", "", "", "", "", "", ""
+    used_alternative = links_from_alternative = marked_link = False
     pages: list[str] = []  # what stands in HTML, for the receipts
 
     # MIME walks descend into attached letters. Keep each forwarded message
     # intact, without treating its text or files as part of the cover letter.
-    def read_part(part) -> tuple[str, bool, str, str, str, str]:
-        """Its text, whether that is plain, its text for the receipts of SMTP, the text as it is shown, that for her, and the latter with the addresses of its links."""
-        nonlocal used_alternative, links_from_alternative
+    def read_part(part) -> tuple[str, bool, str, str, str, str, str, str, str]:
+        """Legacy text, plain flag, SMTP text, comparable words, marked text, linked text, triage text, linked words, and pre-indentation links."""
+        nonlocal used_alternative, links_from_alternative, marked_link
         disp = str(part.get_content_disposition() or "").lower()
         ctype = str(part.get_content_type() or "application/octet-stream").lower()
         fname = part.get_filename()
@@ -414,23 +414,36 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
                     if best[1] and len(said) < 300 and len(there) > len(said) * (1 if "html" in said.lower() else 1.8):
                         best = (*best[:3], *other[3:])
                         used_alternative = True
-                    elif best[1] and (best[3].split() == other[3].split()
-                                      or (">" in other[4] and re.sub(r"(?m)^[ \t]*(?:>[ \t]*)+", "", best[3]).split() == other[3].split())):
-                        # Compare the words before adding quote and strike
-                        # marks. Keep the plain layout unless structure matters.
-                        if other[4] != other[3] and best[4].split() != other[4].split():
-                            best = (*best[:4], *other[4:])
-                        elif other[5] != other[4]:
-                            rest = re.findall(r"\s*\S+", best[4])[::-1]
-                            placed = "".join(rest.pop() if rest and rest[-1].strip() == word else f" {word}" for word in other[5].split())
-                            best = (*best[:5], other[5] if rest else placed)
-                        if other[5] != other[4]:
-                            links_from_alternative = True
+                    elif best[1] and other[0]:
+                        # Some clients already write the quote, cell or
+                        # strike marks in plain text, others omit them.
+                        marked = best[4].split() == other[4].split()
+                        matches = best[3].split() == other[3].split()
+                        if not matches and ">" in other[4]:
+                            unquoted = re.sub(r"(?m)^[ \t]*(?:>[ \t]*)+", "", best[3])
+                            matches = unquoted.split() == other[3].split()
+                        # The plain version can already contain the link
+                        # destinations, with or without the strike marks.
+                        linked_words = best[3].split() in (other[5].split(), other[7].split())
+                        if matches or marked or linked_words:
+                            if not marked and other[4] != other[3]:
+                                best = (*best[:4], *other[4:])
+                            elif other[5] != other[4]:
+                                # Keep the plain letter's layout and indentation.
+                                rest = re.findall(r"\s*\S+", best[4])[::-1]
+                                placed = "".join(rest.pop() if rest and rest[-1].strip() == word else f" {word}"
+                                                 for word in other[5].split())
+                                best = (*best[:5], other[5] if rest else placed, *other[6:])
+                            elif other[6] != other[3]:
+                                best = (*best[:5], *other[5:])
+                            if other[5] != other[4]:
+                                links_from_alternative = True
+                                marked_link |= not matches
                     return best
                 # Historical receipts used LF *between* parts even in
                 # SMTP messages whose individual parts used CRLF.
                 return ("\n".join(entry[0] for entry in bodies), any(entry[1] for entry in bodies),
-                        *("\n".join(entry[n] for entry in bodies) for n in (2, 3, 4, 5)))
+                        *("\n".join(entry[n] for entry in bodies) for n in (2, 3, 4, 5, 6, 7, 8)))
         else:
             payload = part.get_payload(decode=True)
             if payload is None:
@@ -463,18 +476,23 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
             return nothing
         # Receipts keep the text as earlier builds saw it, so that no letter comes a second time.
         text = decode_text(payload, charset)
-        shown = read = linked = page_text(payload, charset or (None if ctype == "text/html" else guess_charset(payload)))
+        shown = read = linked = triage = page_text(payload, charset or (None if ctype == "text/html" else guess_charset(payload)))
         if ctype == "text/html":
             pages.append(hashlib.sha256(text.replace("\r\n", "\n").strip().encode("utf-8", "replace")).hexdigest())
             text = re.sub(r"[ \t]{2,}", " ", unescape(strip_tags(text)))
             page, barred = without_signs(shown), with_bars(shown)
             shown, linked = visible_text(page, wrapped=True) or text, visible_text(barred, links=True, wrapped=True) or text
             read = shown if barred == page else visible_text(barred, wrapped=True) or text
+            # Keep column breaks for classification and never interpret a
+            # literal pair of tildes as an HTML deletion.
+            triage = visible_text(with_strikes(page, omit=True), wrapped=True) if "~~" in read else shown
         encoding = str(part.get("Content-Transfer-Encoding") or "").strip().lower()
         smtp_text = text if encoding == "base64" else text.replace("\r\n", "\n").replace("\n", "\r\n")
-        return text, ctype == "text/plain", smtp_text, shown, read, linked
+        linked_words = (visible_text(page, links=True, wrapped=True)
+                        if ctype == "text/html" and read != shown and linked != read else linked)
+        return text, ctype == "text/plain", smtp_text, shown, read, linked, triage, linked_words, linked
 
-    body, _, smtp_body, shown, read, linked = read_part(msg)
+    body, _, smtp_body, shown, read, linked, triage, _, prior_links = read_part(msg)
     if len(body) > MAX_RECEIPT_TEXT:  # they serve only the receipts, and there can be hundreds of these, each made from the whole text
         body = smtp_body = hashlib.sha256(body.strip().replace("\r\n", "\n").encode("utf-8", "replace")).hexdigest()
 
@@ -510,8 +528,11 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
         "body": body.strip(),
         "used_alternative": used_alternative,
         "links_from_alternative": links_from_alternative,
+        "marked_link": marked_link,
+        "prior_links": _without_padding(prior_links).strip(),
         "pages": pages,
         "shown": _without_padding(shown).strip(),
+        "triage_text": _without_padding(triage).strip(),
         "read": _without_padding(read).strip(),  # for her eyes. The triage would take what stands in two cells for one sentence
         "linked": _without_padding(linked).strip(),  # for her eyes. The triage looks at the beginning only, and would take the words of an address for those of the letter
         "smtp_body": smtp_body.strip(),
@@ -991,7 +1012,7 @@ class EmailChannel:
                 continue
             if warnings is not None:
                 warnings.extend(parsed["omissions"])
-            triage = classify_email_triage(parsed["subject"], parsed["from_raw"], parsed["shown"])
+            triage = classify_email_triage(parsed["subject"], parsed["from_raw"], parsed["triage_text"])
             date = parsed["date_raw"]
             with contextlib.suppress(TypeError, ValueError, OverflowError):  # what cannot be read is shown as it stands
                 date = _wake_time(email.utils.parsedate_to_datetime(date).isoformat(), cfg.get_timezone())
@@ -1001,7 +1022,7 @@ class EmailChannel:
                 "from": parsed["from_raw"],
                 "answers_to": self._answers_to(parsed),
                 "date": date,
-                "snippet": cut_short(parsed["shown"], 350),
+                "snippet": cut_short(parsed["read"], 350),
                 "attachment_names": [a["filename"] for a in parsed["attachments"]],
                 "triage": triage,
             })
@@ -1298,7 +1319,7 @@ class EmailChannel:
         # Set the boundary in the same write transaction as the first
         # receipt. Fetching and preparing mail must not require a writer.
         def mark_format():
-            for version in (current, rendered_format):
+            for version in (current, rendered_format, marked_format):
                 if not self.world.store.kv_get(version):
                     self.world.store.kv_set(version, True)
 
@@ -1313,6 +1334,7 @@ class EmailChannel:
         original = "email_rendered_receipts"
         current = "email_rendered_receipts_v2"
         rendered_format = "email_rendered_receipts_v3"
+        marked_format = "email_rendered_receipts_v4"
         first = original if self.world.store.kv_get(original) else current
 
         def old_receipt(key):
@@ -1399,6 +1421,12 @@ class EmailChannel:
                 keys += (receipt(ids[0], content, originals),)
             # How a letter in HTML is shown can change with a build, and with it
             # the receipt above. By these, which rest on what was sent, it stays known.
+            # Before the source receipt existed, link destinations
+            # followed HTML whitespace even in an indented plain letter.
+            prior_links = parsed["prior_links"].replace("\r\n", "\n")
+            if prior_links != rendered[1]:
+                digest = hashlib.sha256(repr((rendered[0], prior_links)).encode("utf-8", "replace")).hexdigest()
+                keys += tuple(receipt(ids[0], repr((body_lf, digest)), files) for files in (parts, originals))
             if parsed["pages"]:
                 keys += tuple(receipt(ids[0], repr((body_lf, parsed["pages"])), files) for files in (parts, originals))
             if fkey:
@@ -1418,8 +1446,12 @@ class EmailChannel:
                       or len(parsed["attachments"]) > 8)
             enhanced = content != body_lf or len(parsed["attachments"]) > 8
             boundary = current if parsed.get("links_from_alternative") else first
-            if structured or not enhanced:
+            if structured:
                 boundary = rendered_format
+            # A v3 plain receipt can also be the only record of a
+            # marked alternative. It covers its first destination once.
+            if parsed.get("marked_link") or not enhanced:
+                boundary = marked_format
 
             def matching_keys():
                 if self.world.store.kv_get(seen_k):
@@ -1562,14 +1594,14 @@ class EmailChannel:
                     signals_created += bool(sig.get("created"))
                     urgent_wakes += bool(sig.get("woke_being"))
                 elif cfg.email_triage_enabled and not is_creator_sender:
-                    triage = classify_email_triage(parsed["subject"], parsed["from_raw"], parsed["shown"])
+                    triage = classify_email_triage(parsed["subject"], parsed["from_raw"], parsed["triage_text"])
                     if triage["severity"] in ("urgent", "normal") and not self._is_old_news(parsed["arrived"]):
                         raw_bits = [f"From: {parsed['from_raw']}", *(f"Reply-To: {other}" for other in [self._answers_to(parsed)] if other), f"Date: {parsed['date_raw']}", f"Subject: {parsed['subject']}"]
                         if triage.get("amounts"):
                             raw_bits.append(f"Amounts: {', '.join(triage['amounts'])}")
                         raw_bits.append(f"Triage: {triage['reason']}")
-                        if parsed["shown"]:
-                            raw_bits.append(cut_short(parsed["shown"], 280))
+                        if parsed["read"]:
+                            raw_bits.append(cut_short(parsed["read"], 280))
                         wrapped_summary = wrap_untrusted_external(
                             f"email_triage:{sender_addr or 'unknown'}",
                             "\n".join(raw_bits),

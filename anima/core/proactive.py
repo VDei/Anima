@@ -673,6 +673,31 @@ class ProactiveLifeEngine:
                                          check_command=check_command, may_wait=may_wait, _attempt=_attempt + 1)
         return {"ok": True, "being_id": bid, "day": today_str, "signal": sig, "calendar_events": cal_events_count, "calendar_conflicts": cal_conflicts_count}
 
+    def _morning_schedule(self, bid: str, now_l: datetime) -> tuple[float, bool]:
+        bh, bm = _parse_hhmm(self.world.config.morning_briefing_time)
+        target = now_l.replace(hour=bh, minute=bm, second=0, microsecond=0)
+        # Old builds wrote last_briefing_day on manual requests too.
+        # Only a queued or delivered automatic receipt owns the day.
+        pending = not self.store.query_one(
+            "SELECT 1 FROM life_signals WHERE being_id=? AND dedup_key=? LIMIT 1",
+            (bid, f"briefing:{now_l:%Y-%m-%d}"),
+        )
+        return (now_l - target).total_seconds() / 60.0, pending
+
+    @staticmethod
+    def _briefing_soon(delta_mins: float, pending: bool) -> bool:
+        # Tomorrow may be near even if today's briefing was delivered.
+        return delta_mins >= 24 * 60 - 240 or (pending and -240 <= delta_mins < 0)
+
+    def upcoming_briefing(self, bid: str, now: datetime) -> bool:
+        cfg = self.world.config
+        if not (cfg.life_partner_mode and cfg.morning_briefing_enabled):
+            return False
+        delta, pending = self._morning_schedule(bid, now.astimezone(cfg.get_timezone()))
+        # A check-in can reach the wake lock before the heartbeat or
+        # while the briefing waits for a calendar retry.
+        return self._briefing_soon(delta, pending) or (pending and 0 <= delta <= 150)
+
     def tick_due(self, *, now_local: datetime | None = None) -> dict[str, Any]:
         """Evaluate scheduled morning briefings and gentle life check-ins for all sleeping beings."""
         if not self.world.config.life_partner_mode:
@@ -689,18 +714,11 @@ class ProactiveLifeEngine:
                 continue  # her first waking is her own
             # 1. Morning Briefing
             if self.world.config.morning_briefing_enabled:
-                # Old builds also wrote last_briefing_day on manual requests.
-                # Only a queued or delivered automatic receipt owns the day.
-                if not self.store.query_one(
-                    "SELECT 1 FROM life_signals WHERE being_id=? AND dedup_key=? LIMIT 1",
-                    (bid, f"briefing:{today_str}"),
-                ):
-                    schedule = [self.world.config.morning_briefing_time, self.world.config.user_timezone]
-                    bh, bm = _parse_hhmm(schedule[0])
-                    target_dt = now_l.replace(hour=bh, minute=bm, second=0, microsecond=0)
-                    delta_mins = (now_l - target_dt).total_seconds() / 60.0
-                    if -240.0 <= delta_mins < 0.0:  # it will be here soon, a check-in now would be the second prompt
-                        continue
+                schedule = [self.world.config.morning_briefing_time, self.world.config.user_timezone]
+                delta_mins, pending = self._morning_schedule(bid, now_l)
+                if self._briefing_soon(delta_mins, pending):
+                    continue
+                if pending:
                     put_off = self.store.kv_get(f"briefing_put_off:{bid}", {})
                     if put_off.get("briefing") != [today_str, *schedule]:
                         put_off = {}

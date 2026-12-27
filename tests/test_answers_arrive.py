@@ -3751,6 +3751,46 @@ def test_an_outage_during_another_waking_does_not_postpone_an_alarm(home, minute
         assert in_hours(9 / 60) <= next_wake <= in_hours(11 / 60)
 
 
+@pytest.mark.parametrize("minutes", [2, -1, 25])
+def test_an_interrupted_tool_turn_does_not_sleep_through_her_own_alarm(home, minutes):  # noqa: F811
+    import time
+    from unittest.mock import patch
+
+    alarm = in_hours(minutes / 60)
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET next_wake_at=?, state=json_set(state, '$.alarm', ?, '$.intention', 'Catch the train')",
+                  (alarm, alarm))
+    home.router.complete_with_failover.side_effect = [tool("list_notes"), KeyError("choices")]
+    home.handle_creator_input("How are you?", wake_async=False)
+    next_wake = home.get_being()["next_wake_at"]
+    if minutes == 2:
+        assert next_wake == alarm
+    else:
+        assert in_hours(9 / 60) <= next_wake <= in_hours(11 / 60)
+    with patch("anima.core.world.utc_now", return_value=in_hours(3 / 60)), patch("anima.core.world.time.monotonic", return_value=time.monotonic() + 180):
+        assert ("primary" in home._due()) is (minutes == 2)
+
+
+def test_an_alarm_is_not_held_back_by_a_suspended_monotonic_clock(home, monkeypatch):  # noqa: F811
+    alarm = in_hours(8 / 60)
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET next_wake_at=?, state=json_set(state, '$.alarm', ?)", (alarm, alarm))
+    home.router.complete_with_failover.side_effect = [tool("list_notes"), KeyError("choices")]
+    home.handle_creator_input("Still there?", wake_async=False)
+    assert home.get_being()["next_wake_at"] == alarm
+    wall, ticks = home._clock
+    monkeypatch.setattr(world_module, "utc_now", lambda: in_hours(21 / 60))
+    monkeypatch.setattr(world_module.time, "monotonic", lambda: ticks + 10)
+    monkeypatch.setattr(world_module.time, "time", lambda: wall + 1200)
+    assert not home._look_at_the_clock()
+    wall, ticks = home._clock
+    monkeypatch.setattr(world_module.time, "monotonic", lambda: ticks + 60)
+    monkeypatch.setattr(world_module.time, "time", lambda: wall + 60)
+    assert home._look_at_the_clock()
+    assert home._pending_trigger("primary") == "schedule"
+    assert home._due() == ["primary"]
+
+
 def test_sleep_names_the_hour_that_holds(home):  # noqa: F811
     """She had chosen ten hours, he said good night, and the journal told him of a waking in four."""
     goes_to_sleep(home, "I will write tomorrow.", summary="Fine.", wake_in_hours=10)
@@ -3868,10 +3908,12 @@ def test_a_time_on_the_clock_stays_when_the_clock_is_set_right(home, monkeypatch
     state = {field: at(value) if value != "" else "" for field, value in state.items()}
     with home.store.tx() as c:  # the clock is three hours ahead
         c.execute("UPDATE beings SET last_wake_at=?, next_wake_at=?, state=json_patch(state, ?)", (at(2.9), at(nap or 5), json.dumps({**state, "intention": "The bank", "plan_until": {"The bank": at(5)}})))
+    home.store.kv_set("signal_retry:primary", {"scheduled": at(5), "retry_at": at(nap or 5)})
     clock.wall -= 3 * 3600 - 4
     clock.ticks += 4
     home.pulse()
     after = home.get_being()
+    assert home.store.kv_get("signal_retry:primary") == {"scheduled": at(wakes), "retry_at": after["next_wake_at"]}
     assert after["state"]["alarm"] == after["state"]["plan_until"]["The bank"] == at(wakes) and after["next_wake_at"] == at(nap - 3 if nap else wakes)
 
 

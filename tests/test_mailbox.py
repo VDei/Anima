@@ -1223,6 +1223,52 @@ def test_a_letter_imported_by_an_earlier_build_uses_all_its_old_receipts_once(ho
         assert len(received(home)) == min(2, n)
 
 
+@pytest.mark.parametrize("plain, markup", [
+    ("Meet at ~~10:00~~ or 15:00", 'Meet at <s>10:00</s> or <a href="https://example.org/room">15:00</a>'),
+    ("| N", '<table><tr><td></td><td><a href="https://example.org/room">N</a></td></tr></table>'),
+    ("> Yes", '<blockquote><a href="https://example.org/room">Yes</a></blockquote>'),
+])
+def test_already_marked_plain_alternatives_keep_their_html_destination(home, folder, plain, markup):
+    for n, value in enumerate(["first", "second", "first", "second"]):
+        data = letter(body="\r\n".join(["--a", "Content-Type: text/plain", "", plain, "--a",
+                                        "Content-Type: text/html", "", markup.replace("room", value), "--a--"]),
+                      Content_Type='multipart/alternative; boundary="a"')
+        (folder / f"{n}.eml").write_bytes(re.sub(rb"(?im)^(Date|Message-ID):[^\n]*\n", b"", data))
+        poll(home)
+        assert len(received(home)) == min(2, n + 1)
+    first, second = received(home)
+    assert plain in first and plain in second
+    assert "https://example.org/first" in first and "https://example.org/second" in second
+
+
+@pytest.mark.parametrize("alternative", [False, True, "url", "marked url"])
+@pytest.mark.parametrize("tag", ["s", "del", "strike"])
+@pytest.mark.parametrize("paid", [True, False])
+def test_triage_ignores_retracted_amounts_and_preserves_corrections_in_previews(home, folder, alternative, tag, paid):
+    old = "Your invoice is overdue. Pay 120.00 EUR."
+    current = "Payment received in full." if paid else "Your invoice is overdue. Pay 95.00 EUR."
+    body = f"<p><{tag}>{old}</{tag}></p><p>{current}</p>"
+    content_type = "text/html"
+    if alternative:
+        plain = f"{old} {current}"
+        if alternative in ("url", "marked url"):
+            if alternative == "marked url":
+                plain = f"~~{old}~~ {current}"
+            plain += " View receipt <https://example.org/room>"
+            body += '<a href="https://example.org/room">View receipt</a>'
+        body = "\r\n".join(["--a", "Content-Type: text/plain", "", plain, "--a", "Content-Type: text/html", "", body, "--a--"])
+        content_type = 'multipart/alternative; boundary="a"'
+    (folder / "1.eml").write_bytes(letter("power@example.org", "Invoice update", body, Content_Type=content_type))
+    poll(home)
+    note, = alerts(home)
+    recent, = home.email_channel.read_recent_summaries()
+    assert note["severity"] == recent["triage"]["severity"] == ("normal" if paid else "urgent")
+    assert recent["triage"]["amounts"] == ([] if paid else ["95.00 EUR"])
+    assert bool(home.get_being()["wake_requested_at"]) is not paid
+    for preview in (note["summary"], recent["snippet"]):
+        assert f"~~{old}~~" in preview and current in preview
+
+
 @pytest.mark.parametrize("quote", [False, True])
 def test_plain_alternative_does_not_hide_a_crossed_out_time_or_a_new_link(home, folder, quote):
     plain = "Meet at 10:00 or 15:00"
@@ -1255,6 +1301,46 @@ def test_a_visible_correction_survives_an_html_reimport(home, folder, original, 
         poll(home)
     assert len(received(home)) == 2
     assert sum(visible in text for text in received(home)) == 1
+
+
+def test_an_indented_link_rendered_before_source_receipts_is_not_a_new_letter(home, folder):
+    import hashlib
+
+    plain = "Please review\n    the report"
+    html = '<p>Please review</p> <a href="https://example.org/report">the report</a>'
+    raw = letter(body="\r\n".join(["--a", "Content-Type: text/plain", "", plain.replace("\n", "\r\n"),
+                                  "--a", "Content-Type: text/html", "", html, "--a--"]),
+                 Content_Type='multipart/alternative; boundary="a"')
+    parsed = mail._parse_mime_bytes(raw)
+    linked = "Please review\nthe report <https://example.org/report>"
+    rendered = repr((plain, hashlib.sha256(repr((plain, linked)).encode()).hexdigest()))
+    old = (parsed["message_id"], CREATOR, CREATOR, True, "mica@example.org", parsed["date_raw"], "Hello", rendered, [], [])
+    for version in (2, 3):
+        home.store.kv_set(f"email_rendered_receipts_v{version}", True)
+    home.store.kv_set(home.email_channel._seen_key(repr(old)), True)
+    for n, which in enumerate(["report", "update", "report", "update"]):
+        (folder / f"{n}.eml").write_bytes(raw.replace(b"org/report", f"org/{which}".encode()))
+        poll(home)
+        assert len(received(home)) == min(1, n)
+    assert "org/update" in received(home)[0]
+
+
+def test_a_marked_plain_v3_receipt_claims_the_first_destination_once(home, folder):
+    text = "Meet at ~~10:00~~ or 15:00"
+    html = 'Meet at <s>10:00</s> or <a href="https://example.org/room1">15:00</a>'
+    raw = letter(body="\r\n".join(["--a", "Content-Type: text/plain", "", text,
+                                  "--a", "Content-Type: text/html", "", html, "--a--"]),
+                 Content_Type='multipart/alternative; boundary="a"')
+    parsed = mail._parse_mime_bytes(raw)
+    old = (parsed["message_id"], CREATOR, CREATOR, True, "mica@example.org", parsed["date_raw"], "Hello", text, [], [])
+    for version in (2, 3):
+        home.store.kv_set(f"email_rendered_receipts_v{version}", True)
+    home.store.kv_set(home.email_channel._seen_key(repr(old)), True)
+    for n, which in enumerate([1, 2, 1, 2]):
+        (folder / f"{n}.eml").write_bytes(raw.replace(b"room1", f"room{which}".encode()))
+        poll(home)
+        assert len(received(home)) == min(1, n)
+    assert "room2" in received(home)[0]
 
 
 def test_a_reimported_plain_v2_receipt_cannot_hide_a_later_correction(home, folder):

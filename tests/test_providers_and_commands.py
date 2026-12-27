@@ -644,6 +644,21 @@ def test_he_hears_of_a_lost_model_from_one_resident_only(home, lost_model, read)
     assert told == [("primary", True)] if read else told == [("primary", False), (nora, False)]  # who knows when the first one wakes again
 
 
+@pytest.mark.parametrize("deliver", ["first", "backup"])
+def test_a_delivered_outage_notice_retires_the_waiting_copy(home, lost_model, deliver):
+    nora = create_being_record(home.store, name="Nora", model="anthropic:claude-opus-5-6", fallback_model="openrouter:large")["id"]
+    for hours in (0, 25):
+        lost_model.letter_after(hours)
+    home.router._note_failure("openrouter:small", ProviderError("HTTP 503", status=503))
+    home.pulse()
+    assert len(lost_model.alerts()) == 2
+    selected = "primary" if deliver == "first" else nora
+    lost_model.letter_after(1, being_id=selected)
+    assert not home.store.query("SELECT id FROM life_signals WHERE dedup_key LIKE 'model_away:%' AND consumed_at IS NULL")
+    assert [row["being_id"] for row in home.store.query(
+        "SELECT being_id FROM life_signals WHERE dedup_key LIKE 'model_away:%' AND consumed_at IS NOT NULL")] == [selected]
+
+
 @pytest.mark.parametrize("change", ["another key", "chosen anew", "chosen anew in a shell"])
 def test_what_he_has_put_right_is_not_named_any_more(home, lost_model, change):
     """He had paid, and chose the model again after a week with another one. She told him at once that it had not answered for a day."""
@@ -699,6 +714,23 @@ def test_a_direct_wake_cannot_consume_an_obsolete_model_alert(home, lost_model, 
         home.handle_creator_input("Hello again", wake_async=False)
         assert asked.called and "The key was revoked" not in str(asked.call_args_list)
     assert not home.store.query("SELECT id FROM life_signals WHERE dedup_key LIKE 'model_away:%' AND episode_id IS NOT NULL")
+
+
+@pytest.mark.parametrize("change", ["new model", "chosen anew", "no change"])
+def test_a_reserved_model_warning_is_rechecked_before_resuming_the_first_prompt(home, lost_model, change):
+    for hours in (0, 13, 13):
+        lost_model.letter_after(hours)
+    assert lost_model.alerts()
+    with patch.object(home.router, "complete_with_failover", side_effect=SystemExit), pytest.raises(SystemExit):
+        home.handle_creator_input("My train leaves at six", wake_async=False)
+    assert home.store.query_one("SELECT id FROM life_signals WHERE dedup_key LIKE 'model_away:%' AND episode_id IS NOT NULL")
+    with closing(World(Config.load(home.config.home))) as again:
+        if change != "no change":
+            again.set_model("openrouter:small" if change == "new model" else "anthropic:claude-opus-5-6", being_id="primary")
+        with patch.object(again.router, "complete_with_failover", wraps=again.router.complete_with_failover) as asked:
+            again.wake_being("primary", "pending")
+            assert asked.called and "My train leaves at six" in str(asked.call_args_list)
+            assert ("The key was revoked" in str(asked.call_args_list)) is (change == "no change")
 
 
 def test_two_choices_in_a_shell_do_not_restore_a_cleared_outage(home, lost_model):

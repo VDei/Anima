@@ -103,7 +103,9 @@ def _ask(send: Callable[[str, dict[str, Any]], dict[str, Any]], method: str, par
     tools: dict[str, Any] = {}
     page, seen = answer, set()
     while True:
-        tools.update((str(t["name"]), t) for t in page.get("tools") or [] if isinstance(t, dict) and t.get("name"))
+        if not isinstance(page.get("tools"), list):
+            raise RuntimeError("MCP server did not return a tool list.")
+        tools.update((str(t["name"]), t) for t in page["tools"] if isinstance(t, dict) and t.get("name"))
         cursor = page.get("nextCursor")
         if not cursor or str(cursor) in seen or len(tools) >= MAX_MCP_TOOLS:
             break
@@ -252,12 +254,15 @@ class MCPManager:
         s = str(ref or "").strip()
         if not s:
             return None
+        # Tool calls normally carry names, including numeric ones. Stored
+        # row IDs stay integers and must never fall back to another server.
+        if isinstance(ref, str):
+            row = self.store.query_one("SELECT * FROM mcp_servers WHERE lower(name) = lower(?) LIMIT 1", (s,))
+            return self._decode_row(row) if row else None
         row_id = parse_row_id(s)
-        if row_id is not None:
-            row = self.store.query_one("SELECT * FROM mcp_servers WHERE id = ?", (row_id,))
-            if row:
-                return self._decode_row(row)
-        row = self.store.query_one("SELECT * FROM mcp_servers WHERE lower(name) = lower(?) LIMIT 1", (s,))
+        if row_id is None:
+            return None
+        row = self.store.query_one("SELECT * FROM mcp_servers WHERE id = ?", (row_id,))
         return self._decode_row(row) if row else None
 
     def validate_spec(
@@ -558,7 +563,9 @@ class MCPManager:
                         elif isinstance(msg, dict) and msg.get("id") == req_id:
                             if msg.get("error") is not None:
                                 raise RuntimeError(f"MCP error ({method}): {_reason(msg['error'])}")
-                            res = msg.get("result")
+                            if msg.get("result") is None:
+                                raise RuntimeError(f"MCP stdio server gave no answer to {method}.{unsure}")
+                            res = msg["result"]
                             return res if isinstance(res, dict) else {"value": res}
 
                 _shake_hands(send_rpc)
@@ -684,7 +691,7 @@ class MCPManager:
                     sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
                     if sid:
                         session_id = sid.strip()
-                    if is_notification or resp.status == 202:
+                    if is_notification:
                         return {}
                     ctype = str(resp.headers.get("Content-Type") or "").lower()
                     if "text/event-stream" in ctype:
@@ -719,11 +726,14 @@ class MCPManager:
                     raise
                 raise RuntimeError(f"{str(exc).rstrip('.')}.{_unsure(method)}") from exc
 
-            if not isinstance(msg, dict) or (msg.get("id") != req_id and msg.get("error") is None):
+            if (not isinstance(msg, dict) or "method" in msg
+                    or (msg.get("id") != req_id and not (msg.get("id") is None and msg.get("error") is not None))):
                 raise RuntimeError(f"MCP HTTP server gave no answer to {method}.{_unsure(method)}")
             if msg.get("error") is not None:
                 raise RuntimeError(f"MCP error ({method}): {_reason(msg['error'])}")
-            res = msg.get("result")
+            if msg.get("result") is None:
+                raise RuntimeError(f"MCP HTTP server gave no answer to {method}.{_unsure(method)}")
+            res = msg["result"]
             return res if isinstance(res, dict) else {"value": res}
 
         try:

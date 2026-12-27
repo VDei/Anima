@@ -23,7 +23,7 @@ from ..core.plans import time_words
 from ..memory.lint import format_lint_report, format_lint_summary_line, lint_memory_graph
 from ..memory.recall import MemoryEngine, Question, cut_out
 from ..providers.router import ModelRouter
-from ..store import Store, utc_now
+from ..store import Store, parse_row_id, utc_now
 from .browser import BrowserManager, playwright_available
 from .computer import ComputerController
 from .connectors import wrap_untrusted_external
@@ -560,7 +560,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "parameters": _schema(
             {
                 "action": {"type": "string", "enum": ["list", "tools", "sync", "call", "propose"], "description": "MCP action."},
-                "server": {"type": "string", "description": "Registered MCP server name or ID (for tools/sync/call)."},
+                "server": {"type": "string", "description": "Registered MCP server name (for tools/sync/call)."},
+                "server_id": {"type": "integer", "description": "Row ID instead of a server name, if known."},
                 "tool": {"type": "string", "description": "Tool name exposed by the MCP server (for call, or for tools to see the types of its arguments)."},
                 "arguments": {"type": "object", "description": "JSON arguments object for the MCP tool (for call)."},
                 "name": {"type": "string", "description": "Short unique name for the proposed MCP server (for propose)."},
@@ -601,7 +602,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             {
                 "action": {"type": "string", "enum": ["start", "status", "list", "cancel"], "description": "Action to perform."},
                 "goal": {"type": "string", "description": "Clear read-only research or verification goal (for start, up to 1200 characters)."},
-                "mode": {"type": "string", "enum": ["research", "check"], "description": "Task mode (default 'research')."},
+                "mode": {"type": "string", "enum": ["research", "check"], "description": "Use 'check' for verification requiring a source lookup. Default is 'research'."},
                 "notify_when_done": {"type": "boolean", "description": "If true, wake you immediately when the subagent finishes."},
                 "task_id": {"type": "integer", "description": "Task ID (for status/cancel)."},
             },
@@ -1193,6 +1194,8 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             )
             if not res["ok"]:
                 ctx.lookup_verified = False
+                if res.get("empty_backends"):
+                    return "No web search results found via " + ", ".join(res["empty_backends"]) + "."
                 return wrap_untrusted_web("web_search", f"Search error: {res.get('error')}", secret=t_key)
             items = res["results"]
             if not items:
@@ -1840,7 +1843,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if not ctx.config.connectors_enabled:
                 return "Connectors are currently disabled by your creator, and MCP servers with them."
             act = str(args.get("action") or "list").strip().lower()
-            ref = str(args.get("server") or args.get("name") or "")
+            ref = args.get("server") or args.get("name") or parse_row_id(args.get("server_id")) or ""
             if act == "list":
                 srvs = ctx.mcp.list_servers()
                 if not srvs:
