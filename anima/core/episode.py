@@ -1047,7 +1047,7 @@ def run_episode(
 
         def attempt(turns: list[dict[str, Any]]) -> tuple[Any, str, list[dict[str, Any]]] | None:
             nonlocal refusal
-            log.warning("Episode #%s: %s. Retrying once with lighter input.", episode_id, refusal)
+            log.warning("Episode #%s: %s. Retrying with lighter input.", episode_id, refusal)
             try:
                 return *ask(turns), turns
             except ProviderError as again:
@@ -1088,33 +1088,54 @@ def run_episode(
             resume["voice"] = ctx.creator_sent_voice = any(m.get("channel") == "telegram_voice" for m in letters)
             return taken
 
-        # Only split before any tool has run. Keep urgent news independent
-        # of letters, and leave old conversation out of the retry. A bounded
-        # rotation avoids pinning the queue behind two rejected messages.
-        if (not steps and compose is not None and not no_room(refusal) and not refusal.wants_no_tools
-                and (refusal.rejected_input or refusal.status in (400, 422) and not refusal.retryable)
-                and (unread or included_signal_ids)):
-            urgent = [s for s in pending_signals if s["id"] in included_signal_ids and s["severity"] == "urgent"]
+        def rejected_batch() -> bool:
+            return (not no_room(refusal) and not refusal.wants_no_tools and
+                    (refusal.rejected_input or refusal.status in (400, 422) and not refusal.retryable))
+
+        # Only split before any tool has run. Try the linked requests in
+        # order first: a later letter may cancel an earlier one. Keep retries
+        # bounded independently of queue size and retain all rejected inputs.
+        if not steps and compose is not None and (unread or included_signal_ids or plan_due) and rejected_batch():
+            signals = [s for s in pending_signals if s["id"] in included_signal_ids]
+            urgent = [s for s in signals if s["severity"] == "urgent"]
             resume.update(without_habits=True, without_plan=False)
-            # A common case is a stuck oldest letter followed by a new
-            # question and an urgent alert. Let both through in one wake.
             batches = []
-            if urgent and len(unread) > 1:
-                batches.append((unread[1:], urgent))
+            if recent_conversation or last_ep or recent_mems or assoc_mems:
+                batches.append((unread, signals, False))  # the old conversation alone can be rejected
+            if state.get("intention") and (unread or signals):
+                # If only the saved plan was refused, keep all current inputs
+                # together. plan_unseen() preserves the plan for another wake.
+                batches.append((unread, signals, True))
+            if len(unread) > 1:
+                batches.append((unread[1:], urgent, False))
+                batches.append((unread[:-1], urgent, False))
+                if len(unread) > 2:
+                    # Try one interior omission, rotating it between wakes.
+                    skip = 1 + episode_id % (len(unread) - 2)
+                    batches.append((unread[:skip] + unread[skip + 1:], urgent, False))
             if urgent or plan_due:
-                batches.append(([], urgent))
-            if unread:
-                batches.append((unread[-1:], []))
-                if len(unread) > 1:
-                    batches.append(([unread[episode_id % (len(unread) - 1)]], []))
-            elif len(urgent) > 1:
-                batches.append(([], [urgent[episode_id % len(urgent)]]))
+                batches.append(([], urgent, False))
+            if signals and unread:
+                batches.append((unread, [], False))
+            if signals and (len(signals) > 1 or not urgent):
+                # Rotate on retries even when both queues have a blocked item.
+                others = urgent if len(urgent) > 1 else signals
+                batches.append(([], [others[episode_id % len(others)]], False))
+            if len(unread) > 1:
+                batches.append((unread[:1], [], False))
+                batches.append(([unread[episode_id % len(unread)]], [], False))
             if urgent and plan_due:
-                batches.append(([], []))
-            for letters, signals in batches:
-                if not refusal.rejected_input and refusal.status not in (400, 422):
+                batches.append(([], [], False))
+            tried = set()
+            for letters, entries, omit_plan in batches:
+                if not rejected_batch():
                     break
-                if taken := take_batch(letters, signals):
+                key = (tuple(m["id"] for m in letters), tuple(s["id"] for s in entries), omit_plan)
+                if key in tried:
+                    continue
+                tried.add(key)
+                resume["without_plan"] = omit_plan
+                if taken := take_batch(letters, entries):
                     return taken
             resume.pop("without_habits", None)
             resume.pop("without_plan", None)

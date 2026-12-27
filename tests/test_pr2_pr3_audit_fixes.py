@@ -546,7 +546,8 @@ def test_review_searxng_single_soft_captcha_allows_empty_while_timeout_still_rai
             web_mod._search_searxng("rare_identifier_xyz", "http://127.0.0.1:8888")
 
 
-@pytest.mark.parametrize("left,punctuation", [("", "…"), ("", "»"), ("", "。"), ("", "."), ("«", "»"), ("(", ")"), ("“", "”"), ("「", "」")])
+@pytest.mark.parametrize("left,punctuation", [("", "…"), ("", "»"), ("", "。"), ("", "."), ("«", "»"), ("(", ")"), ("“", "”"), ("「", "」"),
+                                                ('"', '".'), ("'", "'."), ("„", "“.")])
 def test_alternative_with_punctuation_preserves_link_and_omits_struck_text(left, punctuation):
     from email.message import EmailMessage
     from email.policy import SMTP
@@ -554,9 +555,10 @@ def test_alternative_with_punctuation_preserves_link_and_omits_struck_text(left,
     mail = EmailMessage(policy=SMTP)
     mail["Subject"] = "Invoice update"
     mail["From"] = "bill@example.com"
-    mail.set_content(f"Перегляньте {left}запрошення{punctuation} Status: overdue{punctuation} Now paid.", cte="quoted-printable")
+    end = "." if left else punctuation
+    mail.set_content(f"Перегляньте {left}запрошення{punctuation} Status: overdue{end} Now paid.", cte="quoted-printable")
     mail.add_alternative(f'Перегляньте {left}<a href="https://pay.example.com/1">запрошення</a>{punctuation} '
-                         f'Status: <s>overdue</s>{punctuation} Now paid.', subtype="html", cte="quoted-printable")
+                         f'Status: <s>overdue</s>{end} Now paid.', subtype="html", cte="quoted-printable")
     parsed = _parse_mime_bytes(mail.as_bytes())
     assert "https://pay.example.com/1" in parsed["linked"]
     assert "overdue" not in parsed["triage_text"].lower()

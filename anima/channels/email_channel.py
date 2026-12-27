@@ -340,13 +340,16 @@ def _people(msg: Any, header: str) -> list[tuple[str, str]]:
 # HTML tag boundaries can insert whitespace before a closing mark that
 # the corresponding plain part writes directly after the word.
 _BEFORE_PUNCTUATION = re.compile(r"\s+([.,;:!?)}\]…»›”’。，、；：！？）】」』])")
-
-
 _AFTER_OPENING = re.compile(r"([({\[«‹“‘（【「『])\s+")
 
 
 def _join_punctuation(text: str) -> str:
     return _AFTER_OPENING.sub(r"\1", _BEFORE_PUNCTUATION.sub(r"\1", text))
+
+
+def _alternative_words(text: str) -> list[str]:
+    """Compare ambiguous quote marks separately without changing spacing in the displayed text."""
+    return re.findall(r"""[^\s"'“”„‘’‚]+|["'“”„‘’‚]""", _join_punctuation(text))
 
 
 def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
@@ -428,7 +431,7 @@ def _parse_mime_bytes(raw_bytes: bytes) -> dict[str, Any]:
                         used_alternative = True
                     elif best[1] and other[0]:
                         # Normalize space left by tag stripping before punctuation (e.g. `<a>here</a>.` -> `here .`).
-                        norm = lambda s: _join_punctuation(s).split()  # noqa: E731
+                        norm = _alternative_words
                         # Some clients already write the quote, cell or
                         # strike marks in plain text, others omit them.
                         marked = norm(best[4]) == norm(other[4])

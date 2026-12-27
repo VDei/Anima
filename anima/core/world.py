@@ -1657,6 +1657,7 @@ class World:
                 stored = self.store.kv_get("lost_models") or {}
                 recovered = self.store.kv_get("model_recoveries") or {}
                 merged = {}
+                transitions = {}
                 for spec, prev in stored.items():
                     if not isinstance(prev, dict) or prev.get("way") != self.router._mark_of(spec):
                         continue
@@ -1664,9 +1665,10 @@ class World:
                     if answered and answered >= str(prev.get("last") or ""):
                         # Keep a timestamp only on an actual transition. An older
                         # pending failure may still arrive from another worker.
-                        recovered[spec] = answered
+                        transitions[spec] = answered
                     else:
                         merged[spec] = prev
+                recovered.update(transitions)
                 for spec, local in away.items():
                     if local == self._synced_losses.get(spec):
                         continue
@@ -1682,8 +1684,8 @@ class World:
                     merged[spec] = local
                 if merged != stored:
                     self.store.kv_set("lost_models", merged)
-                    if stored.keys() - merged.keys() and recovered:
-                        self.store.kv_set("model_recoveries", recovered)
+                if transitions:
+                    self.store.kv_set("model_recoveries", recovered)
                 self._synced_losses = merged
                 self.router.lost = {spec: dict(record) for spec, record in merged.items()}
                 self.router._recovered_specs.clear()

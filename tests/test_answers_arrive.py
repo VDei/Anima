@@ -2967,3 +2967,85 @@ def test_unseen_urgent_backlog_does_not_inherit_the_rejected_letter_backoff(home
     assert home.step_once()[0]["ok"]
     assert not home.monitors.unconsumed_signals("primary")
     assert not home.step_once()
+
+
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_rejected_unrelated_letter_does_not_reverse_a_request_and_its_cancellation(home, index):
+    items = ["Set an alarm for the bank", "Cancel my request"]
+    items.insert(index, "invoice-A")
+    for text in items:
+        home.handle_creator_input(text, skip_wake=True)
+    accepted = []
+
+    def model(*args, messages, **kwargs):
+        prompt = messages[0]["text"]
+        if "invoice-A" in prompt:
+            raise FLAGGED
+        accepted.append(prompt)
+        if "Cancel my request" in prompt:
+            return tool("sleep", summary="Cancelled", intention="done")
+        return tool("sleep", summary="Scheduled", intention=BANK, wake_in_hours=3)
+
+    home.router.complete_with_failover.side_effect = model
+    assert home.step_once()[0]["ok"]
+    ten_minutes_later(home)
+    assert len(accepted) == 1
+    assert accepted[0].index("Set an alarm") < accepted[0].index("Cancel my request")
+    assert not home.get_being()["state"]["intention"]
+
+
+@pytest.mark.parametrize("severity", ["urgent", "normal"])
+def test_a_rejected_signal_and_a_rejected_letter_leave_other_signals_reachable(home, severity):
+    home.handle_creator_input("invoice-A", skip_wake=True)
+    for text in ("invoice-A", "Disk full"):
+        home.monitors.record_signal(being_id="primary", category="metric_alert", severity=severity, title=text, summary=text)
+    seen = []
+    home.router.complete_with_failover.side_effect = objects_to("invoice-A", seen=seen)
+    for _ in range(3):
+        ten_minutes_later(home)
+    assert any("Disk full" in prompt for prompt in seen)
+    assert [s["summary"] for s in home.monitors.unconsumed_signals("primary")] == ["invoice-A"]
+
+
+def test_a_rejected_old_conversation_does_not_block_a_due_alarm(home):
+    goes_to_sleep(home, "Remind me about the bank. Reference invoice-A.", summary="I will", wake_in_hours=3, intention=BANK)
+    seen = []
+    home.router.complete_with_failover.side_effect = objects_to("invoice-A", seen=seen)
+    rings(home)
+    assert any(BANK in prompt for prompt in seen)
+
+
+def test_an_answer_and_a_new_failure_before_sync_start_a_fresh_outage(home):
+    del home.router.complete_with_failover
+    with home.store.tx() as c:
+        c.execute("UPDATE beings SET fallback_model='anthropic:backup'")
+    home.router._note_failure(MAIN, ProviderError("One failure", status=503))
+    past = in_hours(-48)
+    home.router.lost[MAIN].update(since=past, last=past)
+    home._persist_lost_models()
+
+    def model(spec, *, messages, **kwargs):
+        if spec == MAIN and len(messages) > 1:
+            raise ProviderError("New outage", status=503)
+        return answer(messages=messages)[0]
+
+    home.router.complete = model
+    assert home.handle_creator_input("Please say hello.", wake_async=False)["episode"]["ok"]
+    assert MAIN in home.router.away() and not home.router.away(days=1)
+    assert not home.store.query("SELECT id FROM life_signals WHERE dedup_key LIKE 'model_away:%'")
+
+
+@pytest.mark.parametrize("due", [True, False])
+def test_a_rejected_plan_does_not_block_independent_letters_and_alerts(home, due):
+    plan = "Check invoice-A in three hours"
+    goes_to_sleep(home, "Check the bill later", summary="I will", wake_in_hours=3, intention=plan)
+    if due:
+        rings(home, step=False)
+    home.handle_creator_input("What time is my train?", skip_wake=True)
+    home.monitors.record_signal(being_id="primary", category="metric_alert", severity="urgent", title="Server", summary="Disk full")
+    seen = []
+    home.router.complete_with_failover.side_effect = objects_to("invoice-A", seen=seen)
+    assert home.step_once()[0]["ok"]
+    assert any("What time is my train?" in prompt and "Disk full" in prompt for prompt in seen)
+    assert home.get_being()["state"]["intention"] == plan
+    assert not home.monitors.unconsumed_signals("primary")

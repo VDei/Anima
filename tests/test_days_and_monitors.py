@@ -2792,3 +2792,29 @@ def test_newer_revision_without_a_room_supersedes_the_offline_copy(home, stamp, 
     alert, = (s for s in home.monitors.unconsumed_signals("primary") if s["category"] == "meeting_prep")
     assert alert["severity"] == "urgent"
     assert not alert["detail"]["location"] and "Room A" not in alert["summary"]
+
+
+@pytest.mark.parametrize("stamp", ["DTSTAMP", "LAST_MODIFIED"])
+@pytest.mark.parametrize("mirror", [True, False])
+def test_a_stale_calendar_cannot_move_a_meeting_back_to_its_old_room(home, stamp, mirror):
+    def meeting(room, hour):
+        return event("a", NOON, SUMMARY="Interview", LOCATION=room, SEQUENCE=3,
+                     **{stamp: f"20260317T{hour:02d}0000Z"})
+
+    old = calendar(home, meeting("Room A", 9))
+    if mirror:
+        current = calendar(home, meeting("Room B", 11), name="current.ics")
+        home.config.calendar_ics_paths = [str(old), str(current)]
+    else:
+        calendar(home, meeting("Room B", 11))
+    home.monitors.add_monitor(kind="calendar", name="Calendar")
+    for minute in [50, 35, 15, 14, 12]:  # rechecks after the first stale export
+        if minute == 15:
+            if mirror:
+                current.unlink()
+            else:
+                calendar(home, meeting("Room A", 9))
+        home.monitors.tick_due(now_utc=NOON - timedelta(minutes=minute))
+        alert, = (s for s in home.monitors.unconsumed_signals("primary") if s["category"] == "meeting_prep")
+        assert alert["detail"]["location"] == "Room B"
+    assert alert["severity"] == "urgent"

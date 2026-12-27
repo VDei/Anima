@@ -168,7 +168,8 @@ class ModelRouter:
             before = self.lost.get(model_spec) or {}
             since = min(before["since"], now) if before.get("way") == way else now  # the clock can have been fast
             self.lost[model_spec] = {"since": since, "last": now, "said": said, "way": way}
-            self._recovered_specs.pop(model_spec, None)
+            # A successful earlier step still ends the previous outage.
+            # World reconciles both timestamps at the next checkpoint.
         if said[:60] != before.get("said", "")[:60]:
             log.warning("%s does not answer, so the next model is asked: %s", model_spec, said)
 

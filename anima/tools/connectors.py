@@ -1687,7 +1687,8 @@ class ConnectorManager:
         # revision. Adding or removing another calendar cannot revoke it.
         origins: dict[str, dict[str, set[str]]] = {}
         unseen = (-1, "", False)
-        shapes: dict[str, dict[str, str]] = {}  # what the winning copy says, whenever it was exported. The end stands for title, start and free or not
+        # Full event, shared fields and room. Older caches only have the first two digests.
+        shapes: dict[str, dict[str, str]] = {}
         showing: dict[tuple[str, str], set[str]] = {}  # all calendars that have this entry now
         for item in components:
             if not item.get("uid"):
@@ -1707,7 +1708,7 @@ class ConnectorManager:
                 series[slot] = observed
                 shapes.setdefault(uid, {})[slot] = digest([item.get(key) for key in (
                     "start_dt", "end_dt", "duration_raw", "rrule", "status", "summary", "transparent", "exdates", "rdates", "future")])[:16] + digest(
-                    [item.get("summary"), item.get("start_dt"), bool(item.get("transparent"))])[:8]
+                    [item.get("summary"), item.get("start_dt"), bool(item.get("transparent"))])[:8] + digest(item.get("location") or "")[:8]
             if observed == series[slot] and item.get("_source_id"):
                 witnesses.add(item["_source_id"])
 
@@ -1768,12 +1769,14 @@ class ConnectorManager:
                     for slot in older.keys() & series.keys():
                         value, now_said, was_said = _saved_rank(older[slot]), shapes[uid][slot], said.get(uid, {}).get(slot, "")
                         if series[slot] < value and series[slot][0] == value[0] and not value[2]:
+                            same_room = not was_said[24:] or was_said[24:] == now_said[24:]
                             if owners.get(slot) and not showing.get((uid, slot), set()).intersection(owners[slot]):
                                 # The times of two calendars cannot be compared: Outlook gives that of the export. But while a calendar cannot be
                                 # read, a copy with another title or time in the other one would look like a change.
-                                if authorized.intersection(owners[slot]) <= verified_sources or was_said[16:] in ("", now_said[16:]):
+                                if (authorized.intersection(owners[slot]) <= verified_sources
+                                        or same_room and was_said[16:24] in ("", now_said[16:24])):
                                     older[slot] = series[slot]
-                            elif now_said[:16] == was_said[:16]:
+                            elif same_room and now_said[:16] == was_said[:16]:
                                 series[slot] = value  # an older export that says the same
                     master = series.get("", unseen)
                     if not same_sources:
