@@ -21,6 +21,7 @@ import socket
 import ssl
 import struct
 import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.parse
@@ -358,6 +359,12 @@ class RemoteComputerClient:
             return {"ok": False, "error": f"Remote bridge error: {exc}{hint}"}
 
 
+class BridgeHTTPServer(ThreadingHTTPServer):
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if not isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)):  # a home that is stopped hangs up
+            super().handle_error(request, client_address)
+
+
 def create_bridge_server(
     executor: Any,
     *,
@@ -434,4 +441,4 @@ def create_bridge_server(
             res = executor.execute_local_action(action, args)
             self._send_json(res, 200 if res.get("ok") else 400)
 
-    return ThreadingHTTPServer((host, port), BridgeHandler)
+    return BridgeHTTPServer((host, port), BridgeHandler)

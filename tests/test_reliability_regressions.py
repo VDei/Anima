@@ -12,7 +12,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1474,6 +1474,67 @@ def test_full_disk_is_named_as_the_reason(home: World) -> None:
     with pytest.raises(sqlite3.OperationalError, match="full"):
         with home.store.tx() as c:
             c.execute("INSERT INTO kv(key, value, updated_at) VALUES ('big', ?, '')", ("x" * 5_000_000,))
+
+
+class FullDisk:
+    """A connection to a database on a full disk. What changes nothing can still be committed."""
+
+    def __init__(self, conn: Any) -> None:
+        self.conn, self.before = conn, 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.conn, name)
+
+    def execute(self, sql: str, *args: Any) -> Any:
+        if sql.startswith("BEGIN"):
+            self.before = self.conn.total_changes
+        elif sql == "COMMIT" and self.conn.total_changes != self.before:
+            self.conn.execute("ROLLBACK")  # SQLite does this by itself
+            raise sqlite3.OperationalError("database or disk is full")
+        return self.conn.execute(sql, *args)
+
+
+@pytest.mark.parametrize("cut_off", ["nothing", "a waking", "a task"])
+def test_a_home_starts_on_a_full_disk(home: World, cut_off: str) -> None:
+    """If the disk had filled up in the middle of a waking or a task, the service ended at each start, until he had made room himself."""
+    with closing(World(home.config)) as before:  # it is no new home, which has to note some things at its first start
+        before.start_daemon()
+    with home.store.tx() as c:
+        if cut_off == "a waking":
+            c.execute("UPDATE beings SET status = 'awake'")
+        elif cut_off == "a task":
+            c.execute("INSERT INTO background_tasks(being_id, goal, status, started_at) VALUES ('primary', 'Compare the offers', 'running', '')")
+    conn, home.store.conn = home.store.conn, FullDisk(home.store.conn)
+    home.start_daemon()
+    home.step_once(wake=False)
+    home.store.conn = conn
+    home.router.complete = lambda *a, **k: Reply(text="Where was I?")  # type: ignore[method-assign]
+    home.pulse()
+    assert home.get_being("primary")["status"] == "sleeping"  # type: ignore[index]
+    assert not home.store.query("SELECT 1 FROM background_tasks WHERE status = 'running'")
+
+
+def test_a_disk_that_fills_up_in_a_waking_does_not_keep_the_oldest_copies(home: World, monkeypatch) -> None:
+    """They make way for the copy of the next day. But as long as the end of the waking could not be saved, the heartbeat did nothing at all."""
+    conn, today = home.store.conn, f"{datetime.now(timezone.utc):%Y-%m-%d}"
+
+    def fills_up(*args: Any, **kwargs: Any) -> Reply:
+        home.store.conn = FullDisk(conn)
+        return Reply(text="I have loaded all the films.")
+
+    def makes_room(folder: Path) -> Path:
+        home.store.conn = conn
+        return folder / "anima-20261227-000010.db"
+
+    home.router.complete = fills_up  # type: ignore[method-assign]
+    monkeypatch.setattr(home.store, "backup", makes_room)
+    with suppress(sqlite3.OperationalError):
+        home.wake_being("primary")
+    assert home.get_being("primary")["status"] == "awake" and home.store.kv_get("last_backup_day") is None  # type: ignore[index]
+    home.router.complete = lambda *a, **k: Reply(text="Where was I?")  # type: ignore[method-assign]
+    for _ in range(2):
+        home.pulse()
+    assert home.get_being("primary")["status"] == "sleeping" and home.store.kv_get("last_backup_day") >= today  # type: ignore[index]
 
 
 def test_being_that_cannot_start_does_not_hold_back_the_others(home: World, monkeypatch, caplog) -> None:

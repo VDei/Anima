@@ -4759,6 +4759,7 @@ def test_delivery_rechecks_routing_after_waiting_for_sqlite(home, change):
         poll = bridge.poll_once
     else:
         mailbox(home, "creator@example.org", "Flight")
+        home.store.kv_set("email_rendered_receipts", True)  # as after its first letter. Before that it waits for SQLite already in front of the letter
         poll = lambda: home.email_channel.poll_once(defer_wake=True)
     home.config.save()
     attr, value = {
@@ -9755,13 +9756,17 @@ def test_an_interrupted_model_upgrade_retries_all_roles(home):
     assert home.get_being(other)["fallback_model"] == "unsloth:backup"
 
 
-def test_two_upgraders_cannot_reverse_the_same_profile_twice(home, monkeypatch):
+def test_two_upgraders_bring_the_same_profile_into_one_order(home, monkeypatch):
     home.config.save()
     home.habits.update_dialectical_profile("primary", {"preferences": ["Tea"]})
+    with home.store.tx() as c:  # two nights, and the second one has learnt something
+        for known in (["Older"], ["Older", "Newer"]):
+            c.execute("INSERT INTO episodes(being_id, trigger, status, started_at, model, system_prompt, messages) VALUES ('primary', 'dream', 'done', '2026-12-20T02:00:00+00:00', '', '', ?)",
+                      (json.dumps([{"role": "assistant", "text": json.dumps({"creator_profile": {"preferences": known}})}]),))
     with closing(World(Config.load(home.config.home))) as w:
         with home.store.tx() as c:
             c.execute("UPDATE creator_habits SET profile=?", (json.dumps({"preferences": ["Older", "Newer"]}),))
-            c.execute("DELETE FROM kv WHERE key='upgrade:newest_first'")
+            c.execute("DELETE FROM kv WHERE key='upgrade:habits_by_age'")
         barrier = threading.Barrier(2)
 
         def upgrade(world):
@@ -9769,7 +9774,7 @@ def test_two_upgraders_cannot_reverse_the_same_profile_twice(home, monkeypatch):
 
             def check(key, *args):
                 value = read(key, *args)
-                if key == "upgrade:newest_first" and not value and not world.store.conn.in_transaction:
+                if key == "upgrade:habits_by_age" and not value and not world.store.conn.in_transaction:
                     barrier.wait(5)
                 return value
 

@@ -3,6 +3,7 @@
 import http.client
 import json
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -406,6 +407,33 @@ def test_the_page_hangs_up_on_a_phone_that_is_gone(home, monkeypatch):
             heard = b""
             while b"still there" not in heard:
                 heard += news.recv(65536)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_closed_page_leaves_no_error_in_the_terminal(home, monkeypatch, capfd):
+    """Each tab that he closed or reloaded wrote 25 lines of a traceback under `Anima home is alive`."""
+    server = create_server(home, host="127.0.0.1", port=0)
+    ended = threading.Semaphore(0)
+    let_go = server.shutdown_request
+    monkeypatch.setattr(server, "shutdown_request", lambda request: (let_go(request), ended.release()))  # after an error was reported
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    try:
+        for path in ("/api/events", "/api/state"):
+            page = socket.create_connection(server.server_address, timeout=10)
+            page.sendall(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
+            assert page.recv(10)
+            page.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))  # as browsers do if something was not read yet
+            page.close()
+            home.publish("home_status", {})
+            assert ended.acquire(timeout=10)
+        assert not capfd.readouterr().err
+        for wrong in (ZeroDivisionError, ConnectionRefusedError):  # what goes wrong in the home is still told
+            monkeypatch.setattr(home, "activity_snapshot", Mock(side_effect=wrong))
+            with socket.create_connection(server.server_address, timeout=10) as page:
+                page.sendall(b"GET /api/activity HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                assert ended.acquire(timeout=10) and wrong.__name__ in capfd.readouterr().err
     finally:
         server.shutdown()
         server.server_close()

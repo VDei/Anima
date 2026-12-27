@@ -127,16 +127,13 @@ _PROTOCOLS = "2025-06-18", "2025-03-26", "2024-11-05"  # GitLab and Basecamp no 
 def _shake_hands(send: Callable[[str, dict[str, Any]], dict[str, Any]]) -> str:
     """The version of the protocol that both sides speak. A server may name another one than it was asked for, or refuse what it does not know."""
     refusal: Exception | None = None  # the first one names the reason. Then a server can have ended, or have enough of being asked
-    began = time.monotonic()
     for version in _PROTOCOLS:
         try:
             answer = send("initialize", {"protocolVersion": version, "capabilities": {}, "clientInfo": {"name": "Anima", "version": "1.0"}})
             return str(answer.get("protocolVersion") or version)
         except Exception as exc:
-            # What comes in another way, or late, is not about the version. But the first answer has to wait until the server has started.
-            if not re.search(r"protocol.{0,3}version", str(exc), re.IGNORECASE) and (
-                    not str(exc).startswith(("MCP error", "MCP HTTP 400")) or time.monotonic() - began > (5 if refusal else 9)):
-                raise refusal or exc
+            if not str(exc).startswith(("MCP error", "MCP HTTP 400")) and not re.search(r"protocol.{0,3}version", str(exc), re.IGNORECASE):
+                raise refusal or exc  # what comes in another way is not about the version
             refusal = refusal or exc
     raise refusal or RuntimeError("no version")
 
@@ -549,7 +546,7 @@ class MCPManager:
                         if not line:
                             raise ConnectionError("exited early")
                         if len(line) > MAX_MCP_RESPONSE_BYTES:
-                            raise ValueError(f"MCP stdio server '{srv['name']}' sent an answer that is too large.")
+                            raise ValueError(f"MCP stdio server '{srv['name']}' sent an answer that is too large.{unsure}")
                         try:
                             msg = json.loads(line)
                         except json.JSONDecodeError:
@@ -595,7 +592,7 @@ class MCPManager:
                     stream.close()
                 except (OSError, ValueError):
                     pass
-        if timed_out:
+        if timed_out and not str(*err_holder).startswith("MCP error (initialize)"):  # it has said no, and then nothing more. Its no names the reason
             raise TimeoutError(
                 f"MCP stdio server '{srv['name']}' gave no answer within {timeout:.0f}s.{unsure}")
         if err_holder:

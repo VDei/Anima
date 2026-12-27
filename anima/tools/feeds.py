@@ -11,7 +11,7 @@ from typing import Any
 
 from ..core.habits import cut_short
 from ..store import Store, utc_now
-from .web import USER_AGENT, PublicHops, _is_public_url, _read_bounded, ascii_url, deadline_handlers, page_text, shown_markup, unescape, unpacked
+from .web import _BLOCK_RE, USER_AGENT, PublicHops, _is_public_url, _read_bounded, ascii_url, deadline_handlers, page_text, shown_markup, unescape, unpacked
 
 MAX_FEED_BYTES = 1_000_000
 
@@ -29,12 +29,12 @@ _WITHOUT_END = {"html", "head", "body", "p", "li", "br", "hr", "wbr", "td", "th"
 
 def _strip_tags(text: str) -> str:
     """The markup of the feed first, and then the signs that are written as `&lt;`. Some feeds write their markup so, too. A tag that has no end is a word:
-    `Styling <audio> with CSS`, `Why the <script> tag still blocks your page`."""
+    `Styling <audio> with CSS`, `Why the <script> tag still blocks your page`. So is `<Image src={photo} />`, as markup is written in small letters."""
     text = text or ""
     for _ in range(2):
         ends = {name.lower() for name in re.findall(r"</([a-zA-Z][\w:.-]*)\s*>", text)}
         bare = _ANY_TAG_RE.sub(lambda tag: " " if not tag[1] or tag[1].lower() in ends | _WITHOUT_END or "=" in tag[0] and (  # noqa: B023
-            tag[0].endswith("/>") or _MARKUP_RE.fullmatch(tag[0])) else tag[0], shown_markup(text, lone=True))
+            tag[0].endswith("/>") and tag[1][0].islower() or _MARKUP_RE.fullmatch(tag[0])) else tag[0], shown_markup(text, lone=True))
         had, text = bare != text, unescape(bare)
         if had or not _ANY_TAG_RE.search(text):  # beside markup, `&lt;img&gt;` is meant to be read
             break
@@ -42,7 +42,11 @@ def _strip_tags(text: str) -> str:
 
 
 def _plain(node: ET.Element) -> str:
-    return _strip_tags("".join(node.itertext()))  # a title or a summary can have markup of its own
+    """A title or a summary can have markup of its own, which is a part of the feed. Without a blank, 2 and 15.00 in two cells were 215.00."""
+    for one in node.iter():
+        if _BLOCK_RE.fullmatch(f"<{_local(one.tag)}>"):
+            one.text, one.tail = f" {one.text or ''}", f" {one.tail or ''}"
+    return _strip_tags("".join(node.itertext()))
 
 
 def _local(tag: str) -> str:

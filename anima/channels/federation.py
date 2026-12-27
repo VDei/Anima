@@ -29,7 +29,7 @@ import urllib.request
 import uuid
 from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from ..core.being import one_key
 from ..store import Store, utc_now
@@ -889,7 +889,12 @@ class FederationHub:
 
     def _signed_request(
         self, url: str, token: str, payload: dict[str, Any] | None = None, method: str = "POST", *, timeout: float = 15.0,
+        still_wanted: Callable[[], bool] = lambda: True,
     ) -> dict[str, Any]:
+        if payload is not None:
+            self._knock(url.removesuffix("inbox") + "ping", token)
+            if not still_wanted():  # he may have switched letters off, or removed the peer, while the home waited for the answer
+                raise PermissionError("Federation settings or peer changed before delivery.")
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else b""
         if refusal := plain_http_refusal(url, "The letters"):  # a peer saved by an earlier version, or a name that has moved
             raise PermissionError(refusal)
@@ -911,6 +916,24 @@ class FederationHub:
         )
         with opener.open(req, timeout=timeout) as resp:
             return json.loads(resp.read(200_000).decode("utf-8", errors="replace"))
+
+    def _knock(self, url: str, token: str) -> None:
+        """Fails, as a connection does that cannot be made, if nobody answers. A letter only goes to a home that does: a tunnel or a proxy takes it for one
+        that is off or asleep, too, and then nobody could tell whether it has arrived."""
+        try:
+            self._signed_request(url, token, method="GET")
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if exc.code >= 500:  # a home may refuse a ping, but an error of the server comes from a proxy
+                raise urllib.error.URLError(f"HTTP {exc.code}") from None
+        except (urllib.error.URLError, PermissionError):
+            raise
+        except OSError as exc:  # hung up or silent
+            raise urllib.error.URLError(exc) from None
+        except (http.client.HTTPException, ValueError):  # an answer, if not that of a home
+            pass
+        if url.startswith("https://"):  # so there is a proxy, and one that limits requests may refuse the second of two that come at once
+            time.sleep(1)
 
     def ping_peer(self, peer_name: str, *, timeout: float = 15.0, tid: str = "") -> dict[str, Any]:
         self.world.config.refresh()
@@ -1097,7 +1120,7 @@ class FederationHub:
             release_reservation()
             return {"ok": False, "error": "Federation settings or peer changed before delivery."}
         try:
-            resp = self._signed_request(f"{peer['url']}/api/federation/inbox", tok, payload=payload, method="POST")
+            resp = self._signed_request(f"{peer['url']}/api/federation/inbox", tok, payload=payload, method="POST", still_wanted=delivery_current)
             if not isinstance(resp, dict) or not isinstance(resp.get("ok"), bool):
                 return unconfirmed()
             if resp["ok"] and stamp is not None:  # the other home counts the pause from the moment in which the letter has come

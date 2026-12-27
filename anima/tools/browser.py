@@ -34,14 +34,17 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+from .deskdive import BridgeHTTPServer
 from .web import _LOCAL_SUFFIXES, _REBINDING_SUFFIXES, _is_public_ip, _is_public_url, plain_http_refusal, proxy_handlers
 
 MAX_PICTURE_HEIGHT = 4000
 _TO_PRESS = ("button", "link", "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "switch", "treeitem")
-# Also without a role, and with the words in a tag of their own. An anchor or a heading that can only get the focus is none of them.
-_MADE_TO_PRESS = ", ".join(f':is(a:not([name]), summary, [onclick], [tabindex="0"]){inner}' for inner in ("", " span", " b", " strong", " em", " i"))
 _FIELDS = "input, textarea, select, [contenteditable]"
 _NO_HEADING = ":not(:is(h1, h2, h3, h4, h5, h6), :is(h1, h2, h3, h4, h5, h6) *)"
+# With whatever stands beside the words in it, like the name of an icon or a number. A heading can also hold the anchor to which a link leads.
+_MADE_TO_PRESS = ", ".join(["a:not([name], :is(h1, h2, h3, h4, h5, h6) [id])", "button", "summary", *(f'[role="{role}"]' for role in _TO_PRESS)])
+# These can also be a whole table that scrolls, or the page. A heading gets the focus for readers of the screen.
+_MAYBE_TO_PRESS = '[onclick], [tabindex="0"]:not(h1, h2, h3, h4, h5, h6)'
 
 log = logging.getLogger("anima.browser")
 
@@ -469,13 +472,19 @@ class LocalPlaywrightController:
             def shows(what: re.Pattern[str]) -> list[Callable[[], Any]]:
                 return [lambda role=role: page.get_by_role(role).filter(has_text=what).locator("visible=true") for role in _TO_PRESS]  # an entry of a closed list is not seen
 
+            def pressed() -> Any:
+                """These words in whatever tag they stand within what can be pressed. What may be a whole area counts only if it shows nothing else."""
+                these = page.locator(_MADE_TO_PRESS).or_(page.locator(_MAYBE_TO_PRESS).filter(has_text=said))
+                beside = page.locator(f"text={json.dumps(raw, ensure_ascii=False)}")  # `Cart <b>2</b>`: they have no tag of their own
+                return page.get_by_text(said).or_(beside).and_(these.or_(these.locator("*"))).locator("visible=true")
+
             # What can be pressed and shows these words comes before a picture that only a screen reader calls so, and both before the label of a field or
             # a heading above them.
             marked = re.compile(rf"^[\s*]*{words}\s*(?:[*:]|\([^()]*\)|\s)*$", re.IGNORECASE)  # `City *`, `* City`, `Phone (optional):`
             # The list names a field without a label by its title or its name.
             by_name = [lambda: page.get_by_title(raw, exact=True).and_(page.locator(_FIELDS)).locator("visible=true"),
                        lambda: page.locator(f"[name={json.dumps(raw)}]").and_(page.locator(_FIELDS)).locator("visible=true")]
-            ways = [*([*named(raw, True), *named(marked, False), *by_name] if typing else [*shows(said), lambda: page.get_by_text(raw, exact=True).and_(page.locator(_MADE_TO_PRESS)).locator("visible=true"),
+            ways = [*([*named(raw, True), *named(marked, False), *by_name] if typing else [*shows(said), pressed,
                                                   *(lambda role=role: page.get_by_role(role, name=said) for role in ("button", "link")),
                                                   lambda: page.get_by_text(raw, exact=True).and_(page.locator(_NO_HEADING)).locator("visible=true")]),
                     lambda: page.get_by_text(raw, exact=True).locator("visible=true"), lambda: page.get_by_text(said).locator("visible=true"),
@@ -771,4 +780,4 @@ def create_browser_bridge_server(
             res = controller.execute(session_id, action, args)
             self._send_json(res, 200 if res.get("ok") else 400)
 
-    return ThreadingHTTPServer((host, port), BridgeHandler)
+    return BridgeHTTPServer((host, port), BridgeHandler)

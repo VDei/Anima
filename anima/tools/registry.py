@@ -587,7 +587,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "config": {"type": "object", "description": "Settings of this kind (what holds without them). "
                            + " ".join(f"{kind}: {_monitor_settings(kind)}." for kind in MONITOR_SETTINGS)},
                 "interval_minutes": {"type": "integer", "description": "Check interval in minutes (default 15)."},
-                "cooldown_minutes": {"type": "integer", "description": "Alert dedup cooldown in minutes (default 60). A page that changes once more within it wakes you when it is over. What stays full or busy is told once a day at most, or when it has got worse."},
+                "cooldown_minutes": {"type": "integer", "description": "Alert dedup cooldown in minutes (default 60). With `urgent_on_change` a page that changes once more within it wakes you when it is over. What stays full or busy is told once a day at most, or when it has got worse."},
                 "monitor_id": {"type": "integer", "description": "Monitor ID (for remove/check_now)."},
                 "offset": {"type": "integer", "description": "Continue signals at the returned result offset."},
             },
@@ -653,6 +653,10 @@ _TEXTS = {t["name"]: [key for key, prop in t["parameters"]["properties"].items()
     ("write_note", "content"), ("room_file", "content"), ("self_code", "content"), ("update_self", "value"))] for t in TOOL_SCHEMAS}
 _LONG_TEXTS = frozenset({"text", "content", "wish", "note", "stance", "reasoning", "counterargument", "change_reason", "goal", "body"})
 _BOOLEANS = {t["name"]: [key for key, prop in t["parameters"]["properties"].items() if prop.get("type") == "boolean"] for t in TOOL_SCHEMAS}
+# Those that hold a number, a yes or no, a list or one of a few words, and that she may leave out. No object: without its config a monitor that
+# is there already would lose its settings.
+_MAY_BE_LEFT_OUT = {t["name"]: [key for key, prop in t["parameters"]["properties"].items() if key not in t["parameters"]["required"] and (
+    prop.get("type") not in ("string", "object") or "enum" in prop)] for t in TOOL_SCHEMAS}
 
 
 def available_tools(config: Any) -> list[dict[str, Any]]:
@@ -814,12 +818,21 @@ def only_looks(name: str, args: dict[str, Any]) -> bool:
     return name in _LOOK_UPS or action in _READING or name == "connectors" and action != "propose_source"
 
 
+def as_meant(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """The fields of a call without the habits of small models. Who judges a call before it is carried out has to read them in the same way."""
+    # They fill also what they do not need. With `none` for a number nothing was saved, and as `confirm` or `submit` it counted as true.
+    empty = [key for key in _MAY_BE_LEFT_OUT.get(name, ()) if str(args.get(key)).strip().lower() in _NOTHING - {"no", "-"}]
+    args = {key: value for key, value in args.items() if key not in empty}
+    # Some local models write "false", which would count as true.
+    args = {**args, **{key: _parse_bool(args[key], default=None) for key in _BOOLEANS.get(name, ()) if isinstance(args.get(key), str)}}
+    args.update({key: shlex.join(map(str, args[key])) if key == "command" and isinstance(args[key], list) else _as_text(key, args[key]) for key in _TEXTS.get(name, ()) if key in args})
+    return args
+
+
 def execute_tool(ctx: ToolContext, name: str, args: dict[str, Any]) -> str:
     ctx.lookup_verified = None
     ctx.config.refresh()  # `anima server-mode off` must also reach a waking that is already under way
-    # Some local models write "false", which would count as true.
-    args = {**args, **{key: _parse_bool(args[key], default=args[key]) for key in _BOOLEANS.get(name, ()) if isinstance(args.get(key), str)}}
-    args.update({key: shlex.join(map(str, args[key])) if key == "command" and isinstance(args[key], list) else _as_text(key, args[key]) for key in _TEXTS.get(name, ()) if key in args})
+    args = as_meant(name, args)
     result = _execute_tool_inner(ctx, name, args)
     if isinstance(result, str):  # half an emoji, cut off by a server, can be neither saved nor sent
         result = result.encode("utf-8", "replace").decode("utf-8")
@@ -892,6 +905,19 @@ def _as_text(field: str, value: Any) -> Any:
     return _in_words(value, "\n" if field in _LONG_TEXTS else " ") if isinstance(value, (list, dict)) else value
 
 
+def file_named(args: dict[str, Any]) -> str:
+    """The file that a letter takes along. Small models write `none` into a field that they do not need, and then he got no answer at all."""
+    name = str(args.get("file_path") or "").strip()
+    return "" if name.lower() in _NOTHING else name
+
+
+def _in_room(ctx: ToolContext, path: Any) -> str:
+    """`run_shell` shows her the whole path of her room, and so she names a file by it. An earlier build has saved it under all these folders."""
+    root, given = BeingRoom(ctx.rooms_dir, ctx.being_id).root, str(path or "").strip()
+    inside = given.removeprefix(f"{root}/")
+    return given if os.path.exists(root / given.lstrip("/")) and not os.path.exists(root / inside) else inside
+
+
 def _title_named(ctx: ToolContext, args: dict[str, Any]) -> str:
     """The title that she gives, also as a link: `[[Garden]]`. So the home writes it to her. Earlier builds have saved a note under this name."""
     title = str(args.get("title") or "").strip()
@@ -922,13 +948,13 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
         if name == "message_creator":
             text = str(args.get("text") or "").strip()
             spoken = bool(text)  # what the home writes about a file alone is nothing for a voice note
-            file_rel = str(args.get("file_path") or "").strip()
+            file_rel = file_named(args)
             out_attachments: list[dict[str, Any]] = []
             if file_rel:
                 ctx.attachment_pending = True
                 from .documents import guess_mime_type, resolve_safe_room_attachment, sanitize_filename
 
-                room = BeingRoom(ctx.rooms_dir, ctx.being_id)
+                room, file_rel = BeingRoom(ctx.rooms_dir, ctx.being_id), _in_room(ctx, file_rel)
                 if any(not path or _same_room_file(room, path, file_rel) for path in ctx.unconfirmed_writes):
                     return "File not sent. The write failed. Verify the file before sending."
                 ok_f, resolved_f, err_f = resolve_safe_room_attachment(room.root, file_rel)
@@ -1340,7 +1366,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             )
 
         if name == "room_file":
-            room = BeingRoom(ctx.rooms_dir, ctx.being_id)
+            room, args = BeingRoom(ctx.rooms_dir, ctx.being_id), {**args, "path": _in_room(ctx, args.get("path"))}
             action = str(args.get("action") or "").strip()
             if action == "list":
                 files = room.list_files()
@@ -1610,7 +1636,7 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 ctx.lookup_verified = buf.lookup_verified
                 return result
             if act == "search":
-                oid = int(args["output_id"]) if args.get("output_id") is not None else None
+                oid = int(args.get("output_id") or 0) or None  # small models fill it with 0
                 matches = buf.search(
                     ctx.being_id,
                     str(args.get("query") or ""),
@@ -2043,6 +2069,11 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     pass
             if payload and not isinstance(payload, dict):
                 payload = {"details": payload}
+            # Small models put its fields beside it. He decides on what he reads, so none of them may be missing there.
+            payload, beside = payload or {}, {key: value for key, value in args.items() if key not in ("action_type", "summary", "payload") and value not in (None, "")}
+            if twice := [key for key, value in beside.items() if payload.get(key, value) != value]:
+                raise ValueError(f"Your payload names another {twice[0]} than what stands beside it. Nothing was asked for.")
+            payload = {**beside, **payload}  # first, as Telegram shows only the beginning of a long one
             if payload and kind == "send_email":
                 payload.update({key: _as_text(key, payload[key]) for key in ("subject", "body") if key in payload})
             item = ctx.approvals.create(

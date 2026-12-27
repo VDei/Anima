@@ -11,10 +11,12 @@ import mimetypes
 import queue
 import re
 import socket
+import sys
 import threading
 import time
 import urllib.parse
 import uuid
+from contextlib import suppress
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,9 +24,10 @@ from typing import Any
 
 from ..channels.email_channel import addresses_in
 from ..channels.telegram import TelegramBridge, wrong_setting
-from ..config import ZONES, Config
+from ..config import PROVIDER_PRESETS, ZONES
 from ..core.being import BeingRoom
 from ..core.world import DuplicateCommand, HomeInUse, World, is_creator_command
+from ..providers.base import parse_model_spec
 from ..store import parse_row_id
 from ..timezones import find_zone
 from ..tools.connectors import needs_a_shell
@@ -42,8 +45,9 @@ _SETTING_LIMITS = {
 }
 
 
-def _would_do_nothing(data: dict[str, Any], config: Config) -> str:
+def _would_do_nothing(data: dict[str, Any], world: World) -> str:
     """Which setting could be saved, but would never work, and nobody would hear of it."""
+    config = world.config
     token, chat_id = (value.strip() if isinstance(value := data.get(key), str) else "" for key in ("telegram_bot_token", "telegram_chat_id"))
     if problem := wrong_setting(token, chat_id):
         return problem
@@ -62,6 +66,17 @@ def _would_do_nothing(data: dict[str, Any], config: Config) -> str:
     monthly, model = data.get("lora_auto_monthly", config.lora_auto_monthly), data.get("lora_base_model", config.lora_base_model)
     if monthly and not str(model or "").strip() and {"lora_auto_monthly", "lora_base_model"} & set(data):
         return "The monthly training needs a base model."
+    embedder = value.strip() if isinstance(value := data.get("embedding_model"), str) else ""
+    if embedder not in ("", world.embeddings.model_spec):
+        found: Any = None
+        with suppress(Exception):  # no model behind the colon, or what the server says
+            provider = parse_model_spec(embedder).provider
+            # Without a provider that is known here it is looked for on Unsloth Studio, and only that can tell whether he means it. But it cannot be asked yet
+            # if its address or its key comes with this very save.
+            sure = ":" in embedder or provider != "unsloth" or provider in {**(data.get("provider_urls") or {}), **(data.get("api_keys") or {})}
+            found = provider in {**PROVIDER_PRESETS, **config.providers} and sure or world.embeddings._ask(embedder, "test")
+        if not found:
+            return f"The embedding model is written with its provider, as ollama:nomic-embed-text or openai:text-embedding-3-small. '{embedder[:80]}' gives no vector."
     return ""
 
 
@@ -858,7 +873,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     if len(given) > limit:
                         self._send_json({"ok": False, "error": f"{key}: at most {limit} {'entries' if isinstance(given, list) else 'characters'}."}, 400)
                         return
-                if problem := _would_do_nothing(data, world.config):
+                if problem := _would_do_nothing(data, world):
                     self._send_json({"ok": False, "error": problem}, 400)
                     return
                 changed = False
@@ -1092,6 +1107,10 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
 class _WebHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if not isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)):  # a browser that closes or reloads the page hangs up
+            super().handle_error(request, client_address)
 
 
 def create_server(world: World, *, host: str | None = None, port: int | None = None, telegram: TelegramBridge | None = None) -> ThreadingHTTPServer:

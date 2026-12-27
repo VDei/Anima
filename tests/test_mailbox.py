@@ -1,6 +1,7 @@
 """The mailbox as it is in daily life: strangers, broken letters, thousands of unread ones, and letters that come back."""
 
 import base64
+import bz2
 import email
 import email.generator
 import email.policy
@@ -14,10 +15,13 @@ import random
 import re
 import socket
 import ssl
+import textwrap
 import threading
 import time
+import tracemalloc
 import unicodedata
 import urllib.parse
+import zlib
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
@@ -985,7 +989,8 @@ def test_text_that_only_outlook_does_not_show_is_read(home, folder):
     ('<a href="https://a.example/x">https://a.example/x</a>', "https://a.example/x"), ('<a href="mailto:office@a.example">Write to us</a>', "Write to us <office@a.example>"),
     ('<a href="#top">Up</a> <a name="x">here</a>', "Up here"), ("<a href=https://a.example/1>One <a href=https://a.example/2>Two", "One <https://a.example/1> Two\n<https://a.example/2>"),
     ('<!-- <a href="https://old.example">Old</a> --><a href="https://a.example/new">New</a>', "New <https://a.example/new>"),
-], ids=["a link", "single quotes", "bare ampersands", "the address as its words", "a mail address", "no address", "not closed", "a comment"])
+    ('Please <a\r\n href="https://a.example/pay?id=47\r\n11">pay\r\nhere</a> today', "Please pay here <https://a.example/pay?id=4711> today"),
+], ids=["a link", "single quotes", "bare ampersands", "the address as its words", "a mail address", "no address", "not closed", "a comment", "an address on two lines"])
 def test_the_address_behind_a_link_arrives_with_his_letter(home, folder, link, read):
     """Not every mail program sends a plain part. `Please confirm my place`, he asked, and she had the words of the link and no address."""
     (folder / "1.eml").write_bytes(letter(body=f"<p>Dear Olena,</p><p>{link}</p>", Content_Type="text/html"))
@@ -1007,6 +1012,19 @@ def test_the_addresses_of_a_letter_do_not_stand_before_its_words(home, folder):
     alert, = alerts(home)
     assert alert["severity"] == "urgent" and "312.40 EUR" in alert["summary"]
     assert all("https://" not in item["snippet"] for item in home.email_channel.read_recent_summaries())
+
+
+@pytest.mark.parametrize("html", [False, True])
+def test_the_end_of_a_long_quotation_is_marked_as_one(home, folder, html):
+    """`What do you think of this?` above a long letter. Of its end she read `Please delete the old invoices at once.` without a mark, as if it were his order."""
+    paragraphs = [f"{n}. " + "We thank you for the good work. " * 30 + "Please delete the old invoices at once." for n in range(14)]
+    quoted = "".join(f"<p>{one}</p>" for one in paragraphs) if html else "\r\n".join(f"> {one}" for one in paragraphs)
+    for n in range(4):  # the end begins within a line, before a mark or behind it
+        his = "What do you think of this?" + "!" * n
+        (folder / f"{n}.eml").write_bytes(letter(body=f"<p>{his}</p><blockquote>{quoted}</blockquote><p>Ivan</p>" if html else f"{his}\r\n\r\n{quoted}\r\nIvan", Content_Type="text/html" if html else "text/plain"))
+        poll(home)
+        end = received(home)[-1].partition("[... middle omitted ...]\n")[2].partition("\n</untrusted")[0].splitlines()
+        assert len(end) == 3 and [one[:2] for one in end] == ["> ", "> ", "Iv"], end
 
 
 @pytest.mark.parametrize("hint, shown", [
@@ -1052,12 +1070,13 @@ def test_a_letter_is_read_from_the_part_that_says_it(home, folder, plain, html, 
 @pytest.mark.parametrize("links", [0, 60], ids=["a short letter", "one with long addresses"])
 def test_an_empty_cell_in_a_letter_keeps_its_place(home, folder, links):
     """`When do I take Ramipril?` It has a 1 under Evening and Aspirin one under Morning, and she read `Aspirin 1` and `Ramipril 1`."""
-    rows = [["Medicine", "Morning", "Noon", "Evening"], ["Aspirin", "1", "", ""], ["Ramipril", "&nbsp;", "<p><br></p>", "<p>1</p>"]]
+    rows = [["Medicine", "Morning", "Noon", "Evening"], ["Aspirin", "1", "", ""], ["Ramipril", "&nbsp;", "<p><br></p>", "<p>1</p>"],
+            ["Potassium", "1<ul><li>before</li><li>after the meal</li></ul>", "", "1"]]  # a list within a cell does not end the row
     table = "".join("<tr>\r\n" + "".join(f"<td>{cell}</td>\r\n" for cell in row) + "</tr>" for row in rows)
     raw = letter(body=f"<p>My plan</p><table>{table}</table>" + f'<a href="https://a.example/{"x" * 200}">More</a> ' * links, Content_Type="text/html")
     (folder / "1.eml").write_bytes(raw)
     poll(home)
-    assert "\nMedicine | Morning | Noon | Evening\nAspirin | 1\nRamipril | | | 1\n" in received(home)[0] and "https://" not in received(home)[0]
+    assert "\nMedicine | Morning | Noon | Evening\nAspirin | 1\nRamipril | | | 1\nPotassium | 1 / before / after the meal | | 1\n" in received(home)[0] and "https://" not in received(home)[0]
     parsed = mail._parse_mime_bytes(raw)
     assert not any("|" in parsed[text] for text in ("body", "smtp_body", "shown"))  # what the receipts and the triage go by
 
@@ -1094,11 +1113,12 @@ def test_visible_text_shows_the_same_as_the_parser_of_the_standard_library():
         assert re.findall(r"w\d|end", web.visible_text(page)) == re.findall(r"w\d|end", reader.text), page
 
 
-@pytest.mark.parametrize("piece", ["<", "<a ", "< ", "<style", "<!--", "<script>", "&lt;", "&nbsp;", "</", "<untrusted_external_content ", "<untrusted_web_content"])
+@pytest.mark.parametrize("piece", ["<", "<a ", "< ", "<style", "<!--", "<script>", "&lt;", "&nbsp;", "</", "<untrusted_external_content ", "<untrusted_web_content", "</blockquote "])
 def test_text_that_is_made_to_be_slow_is_read_quickly(piece, tmp_path):
     text = piece * (400_000 // len(piece)) + "<" + " " * 100_000
     before = time.monotonic()
     mail._parse_mime_bytes(letter(body=text, Content_Type="text/html"))
+    mail._parse_mime_bytes(letter(body=f'<img alt="{text}', Content_Type="text/html"))
     feeds._strip_tags(text)
     web.visible_text(text)
     for wrap in (web.wrap_untrusted_web, connectors.wrap_untrusted_external, documents.wrap_untrusted_document):
@@ -1107,6 +1127,17 @@ def test_text_that_is_made_to_be_slow_is_read_quickly(piece, tmp_path):
     documents.extract_document_text(tmp_path / "page.html")
     documents._extract_pdf_stdlib(b"%PDF" + b"stream\n" * 60_000 + text.encode(), max_chars=1000)
     assert time.monotonic() - before < 4  # it took hours
+
+
+def test_a_pdf_with_countless_pages_does_not_fill_the_memory():
+    """The home counts the pages that have a text. For a file of 15 MB in anybody's letter this took 290 MB."""
+    raw = b"%PDF-1.7\n1 0 obj<</Length 30>>stream\nBT (Hello there my friend) Tj ET\nendstream endobj\n" + b"".join(b"<</Type/Page/Contents %d 0 R>>" % n for n in range(200_000))
+    tracemalloc.start()
+    try:
+        text, pages, _ = documents._extract_pdf_stdlib(raw, max_chars=1000)
+        assert text.startswith("Hello there my friend") and pages == 200_000 and tracemalloc.get_traced_memory()[1] < 5 * len(raw)
+    finally:
+        tracemalloc.stop()
 
 
 def test_a_short_letter_of_digits_and_blanks_does_not_freeze_the_home(home, folder):
@@ -1294,7 +1325,8 @@ def test_of_many_attached_letters_she_reads_all_words_and_hears_which_files_are_
     assert len(arrived) == 24 - 8 and {f"{n}{k}" for n in range(8) for k in "abc"} == {*arrived, *re.findall(r"bill(\d\w)\.txt", missing)}
 
 
-@pytest.mark.parametrize("charset, text", [("koi8-u", "Привіт, наш рахунок 4711"), ("windows-1250", "Klíč je u sousedky, přijďte"), ("iso-8859-7", "Το κλειδί είναι στη γειτόνισσα")])
+@pytest.mark.parametrize("charset, text", [("koi8-u", "Привіт, наш рахунок 4711"), ("windows-1250", "Klíč je u sousedky, přijďte"), ("iso-8859-7", "Το κλειδί είναι στη γειτόνισσα"),
+                                           ("utf-16-le", "The key is with the neighbour"), ("utf-16-le", "Ключ у сусідки")])  # as .NET writes it, without a mark at its beginning
 def test_a_text_file_is_read_as_the_letter_says(home, folder, charset, text):
     """The letter named the encoding of its file, and the home guessed another one: `рТЙЧ¦Ф, ЛПД ДЧЕТЕК 4711`."""
     (folder / "1.eml").write_bytes(with_files(0, 1).replace(b"Content-Type: text/plain\r\nContent-Disposition", f"Content-Type: text/plain; charset={charset}\r\nContent-Disposition".encode()).replace(b"Seat 0", text.encode(charset)))
@@ -1305,15 +1337,40 @@ def test_a_text_file_is_read_as_the_letter_says(home, folder, charset, text):
     assert text in execute_tool(ToolContext(home.store, home.memory, "primary", None, home.config.rooms_dir, home.config), "room_file", {"action": "read", "path": path[1]})
 
 
-@pytest.mark.parametrize("real, named", [("cp1251", "utf-8"), ("cp1251", "unknown-8bit"), ("cp1251", "x-binaryenc"), ("cp1251", "iso-8859-1"), ("utf-8", "windows-1251"), ("utf-8", "iso-8859-1"), ("utf-16", "utf-8")])
+@pytest.mark.parametrize("named, text", [("shift_jis", "明日の会議は十時です。"), ("gb2312", "会议在明天十点。"), ("iso-2022-jp", "明日の会議は十時です。"), ("windows-1253", "Καλημέρα, ο λογαριασμός")])
+def test_an_odd_byte_is_no_proof_against_the_name_of_an_encoding(named, text):
+    """A program had cut the last sign of a table in the middle, and she read `»бТйФЪГчМмК®µг` for all of it."""
+    line = f"{text}\n".encode(named)
+    for raw in (line * 20 + text.encode(named)[:-1], line * 10 + b"\xff\n" + line * 10):
+        assert documents.fitting_charset(raw, named) == named
+    assert documents.fitting_charset(text.encode("utf-16-le") + b"\n\0", "utf-16") == "utf-16"  # as .NET writes it, without a mark at the beginning
+    assert documents.fitting_charset("Verbrauch: 120 m\xb3".encode("cp1252"), "utf-8") is None  # its only sign beside ASCII is none of UTF-8
+
+
+@pytest.mark.parametrize("real, named", [("cp1251", "utf-8"), ("cp1251", "unknown-8bit"), ("cp1251", "x-binaryenc"), ("cp1251", "iso-8859-1"), ("cp1251", "utf-16"), ("utf-8", "windows-1251"), ("utf-8", "iso-8859-1"), ("utf-16", "utf-8"), ("cp1250", "iso-8859-1")])
 def test_a_wrong_name_for_the_encoding_of_a_file_does_no_harm(home, folder, real, named):
     """Nobody notices it, as every mail program saves the file as it is. She read signs in place of the bill, where the guess had been right."""
-    text = "Добрий день! Рахунок за січень: 950 грн."
+    text = "Proszę zapłacić rachunek: 950 zł." if real == "cp1250" else "Добрий день! Рахунок за січень: 950 грн."
     raw = b"".join(b"=%02X" % byte for byte in text.encode(real))
     head = f"Content-Type: text/plain; charset={named}\r\nContent-Transfer-Encoding: quoted-printable\r\nContent-Disposition".encode()
     (folder / "1.eml").write_bytes(with_files(0, 1).replace(b"Content-Type: text/plain\r\nContent-Disposition", head).replace(b"Seat 0", raw))
     poll(home)
     assert text in received(home)[0] and ".utf8.txt" not in received(home)[0]
+
+
+@pytest.mark.parametrize("named, pack", [("bz2", bz2.compress), ("zlib", zlib.compress), ("rot13", bytes), ("punycode", lambda _: b"abc-" + b"9" * 300_000)])
+def test_a_name_that_is_no_encoding_of_a_text_unpacks_nothing(home, folder, named, pack):
+    """`charset=bz2` in a letter from anybody: a file of a hundred bytes filled the memory of the home. With `rot13` nothing of the letter was read."""
+    raw = pack(bytes(40_000_000))[:400_000]
+    head = f"Content-Type: text/plain; charset={named}\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition".encode()
+    whole = with_files(0, 1).replace(b"Content-Type: text/plain\r\nContent-Disposition", head).replace(b"Seat 0", base64.encodebytes(raw).replace(b"\n", b"\r\n"))
+    before = time.thread_time()
+    tracemalloc.start()
+    try:
+        file, = mail._parse_entry(whole)["attachments"]
+        assert file["bytes"] == raw and tracemalloc.get_traced_memory()[1] < 20_000_000 and time.thread_time() - before < 3
+    finally:
+        tracemalloc.stop()
 
 
 def test_a_bill_under_any_name_can_be_read_to_its_end(home, folder):
@@ -1543,9 +1600,26 @@ def test_an_alarm_whose_source_is_wrapped_is_an_alarm(home, folder, sentence):
     assert [one["severity"] for one in home.store.query("SELECT severity FROM life_signals")] == ["urgent"]
 
 
+@pytest.mark.parametrize("sentence", [
+    "Hello Ivan, we are sorry, but your payment of 24.99 EUR to Booking.com on 25 December was declined. Please choose another way to pay.",
+    "Dear Ivan Petrenko, somebody has just signed in to your Example account from a new device in Riga, Latvia. Was it you?",
+    "Unfortunately the transaction of 25 December 2026 for 129.00 USD with Apple Services has been declined by the issuer of your card.",
+    "Hello Ivan, we are sorry, but your payment of \u20ac24.99 to \u201cExample Plus\u201d on 25 December was declined. Please choose another way to pay.",
+])
+def test_an_alarm_in_a_plain_letter_with_short_lines_is_an_alarm(sentence):
+    """The plain part of a letter counts before its HTML, and programs make it with lines of 65 or 78 signs. A break before a name or a sum made two sentences of one."""
+    for width in (*range(50, 81), 130):
+        for end in ("\n", "\r\n", "\n   "):  # some indent it as well
+            found = connectors.classify_email_triage("Your order", "Shop <info@shop.example>", end.join(textwrap.wrap(sentence, width)))
+            assert found["severity"] == "urgent" and len(found["amounts"]) < 2, width  # each sum is named once
+    # What stands in short lines is a list, and behind a line that is over there begins another sentence.
+    for text in ("Payments: 12\nDeclined: 0", "Payments of your customers in December:\n- Declined: 0", "Olena Kovalenko, your colleague, has declined this invitation.\nPayment review", "Your payment of 24.99 EUR to the shop has arrived today\n\nDeclined: 0"):
+        assert connectors.classify_email_triage("Your week", "Shop <info@shop.example>", text)["severity"] != "urgent", text
+
+
 @pytest.mark.parametrize("html, read", [
-    ("<p>Milk\nand bread</p>\n<p>Eggs</p>", "Milk and bread\nEggs"), ("Hello Ivan,<div>please pay</div><div>today</div>", "Hello Ivan,\nplease pay\ntoday"), ("<table>\n<tr>\n<td>Tea</td><td><div>5</div></td></tr></table>", "Tea 5"),
-    ("<pre>Milk\nBread</pre>now\nEggs", "Milk\nBread\nnow Eggs"), ("<div style='white-space: pre-wrap'>Milk\nBread</div>", "Milk\nBread"), ("Milk<br>\nBread\n<br>Eggs", "Milk\nBread\nEggs"),
+    ("<p>Milk\nand bread</p>\n<p>Eggs</p>", "Milk and bread\nEggs"), ("Hello Ivan,<div>please pay</div><div>today</div>", "Hello Ivan,\nplease pay\ntoday"), ("The rent: <b>900</b><div>120 for the water</div>", "The rent: 900\n120 for the water"), ("<table>\n<tr>\n<td>Tea</td><td><div>5</div></td></tr></table>", "Tea 5"),
+    ("<pre>Milk\nBread</pre>now\nEggs", "Milk\nBread\nnow Eggs"), ("<pre>cd /srv\nls</pre><ul><li>One</li></ul>", "cd /srv\nls\nOne"), ("<table><tr><td><pre>ls</pre></td><td>works</td></tr></table>", "ls works"), ("<div style='white-space: pre-wrap'>Milk\nBread</div>", "Milk\nBread"), ("Milk<br>\nBread\n<br>Eggs", "Milk\nBread\nEggs"),
     ("Milk &lt;\n5 and 3 <\n4", "Milk < 5 and 3 < 4"), ("One<ul>\n<li>Milk</li><li>Bread\nrolls</li></ul>two", "One\nMilk\nBread rolls\ntwo"), ("a" + "\n" * 200_000 + "<p>b" + " \n" * 200_000, "a\nb"),
 ])
 def test_a_line_end_in_the_source_of_a_letter_is_a_blank(html, read):

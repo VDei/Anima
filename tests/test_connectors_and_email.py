@@ -124,6 +124,46 @@ END:VCALENDAR
         world.close()
 
 
+@pytest.mark.parametrize("line, field, read", [
+    (r"LOCATION:\\\\nas\\Neu\\notes.docx", "location", r"\\nas\Neu\notes.docx"), (r"SUMMARY:C:\\new\, C:\\temp\; and\nmore\Nlines", "title", "C:\\new, C:\\temp; and\nmore\nlines"),
+    (r"DESCRIPTION:C:\temp\\", "description", "C:\\temp\\"), ("DTSTART:20261228T1130Z", "start", "2026-12-28T11:30:00+00:00"),
+    ("DTSTART;TZID=Europe/Berlin:20261228T1130", "start", "2026-12-28T10:30:00+00:00"), ("DTSTART:20261228T113005Z", "start", "2026-12-28T11:30:05+00:00"),
+])
+def test_a_path_and_a_time_without_seconds_are_read_as_they_are_written(line: str, field: str, read: str) -> None:
+    """The name of a folder that begins with `n` was torn into two lines, and a meeting at 11:30 stood in the calendar at 11:03."""
+    rows = ["DTSTART:20261228T090000Z"] * (field != "start") + [line]
+    assert [event[field] for event in parse_ics_events("\n".join(["BEGIN:VEVENT", *rows, "END:VEVENT"]))] == [read]
+
+
+@pytest.mark.parametrize("entries, seen", [
+    (["Paper;12", "Glass;14", "Paper;16"], "Paper 12, Glass 14, Paper 16"), (["Out;12;DTSTAMP:20261201T100000Z", "Back;18;DTSTAMP:20261201T100001Z"], "Out 12, Back 18"),
+    (["Yoga;12;RRULE:FREQ=DAILY", "Swim;15;RRULE:FREQ=DAILY", "Yoga;13;RECURRENCE-ID:20261228T120000Z"], "Yoga 13, Swim 15"),
+    (["Exam;09;STATUS:CANCELLED", "Paper;18", "Yoga;12;SEQUENCE:1;RRULE:FREQ=DAILY", "Yoga;13;SEQUENCE:1;RECURRENCE-ID:20261228T120000Z"], "Yoga 13, Paper 18"),
+    (["One;12", "Two;14", "Three;16", "Two;14;STATUS:CANCELLED"], "One 12, Three 16"), (["Sync;12;SEQUENCE:0", "Sync;14;SEQUENCE:1"], "Sync 14"),
+    (["Sync;14;LAST-MODIFIED:20261202T100000Z", "Sync;12;LAST-MODIFIED:20261201T100000Z"], "Sync 14"), (["Sync;12;DTSTAMP:20261201T100000Z", "Sync with Olena;12;DTSTAMP:20261202T100000Z"], "Sync with Olena 12"),
+])
+def test_entries_that_share_one_id_are_all_seen_and_the_versions_of_one_only_once(entries: list[str], seen: str) -> None:
+    """In a calendar whose maker has given all its entries the same ID she saw only one of them, and nothing told her that the others are missing."""
+    rows = [f"BEGIN:VEVENT\nUID:x\nSUMMARY:{title}\nDTSTART:20261228T{hour}0000Z\n" + "\n".join([*more, "END:VEVENT"]) for title, hour, *more in (entry.split(";") for entry in entries)]
+    day = datetime(2026, 12, 28, tzinfo=timezone.utc)
+    events = parse_ics_events("\n".join(rows), window_start=day, window_end=day.replace(hour=23), cancellations=[])
+    assert ", ".join(f"{event['title']} {event['start'][11:13]}" for event in events if event["status"] != "CANCELLED") == seen
+
+
+def test_the_next_entry_of_a_shared_id_is_seen_when_the_one_before_it_has_left_the_calendar(tmp_path: Path) -> None:
+    """Its stamp is the hour in which it was entered. It must not pass for an older version of the one that is over."""
+    lessons = [f"BEGIN:VEVENT\nUID:x\nDTSTAMP:2026120{9 - n}T100000Z\nSUMMARY:Lesson {n}\nDTSTART:20261228T1{n}0000Z\nEND:VEVENT" for n in range(4)]
+    world = World(Config(home=tmp_path, calendar_ics_paths=[str(tmp_path / "a.ics")], connectors_enabled=True, user_timezone="UTC"))
+    world.ensure_initialized()
+    try:
+        for left in range(4):
+            (tmp_path / "a.ics").write_text("\n".join(["BEGIN:VCALENDAR", *lessons[left:], "END:VCALENDAR"]))
+            seen = world.connectors.fetch_calendar_events(now_utc=datetime(2026, 12, 28, 10 + left, tzinfo=timezone.utc), hours_behind=0, warnings=(warnings := []))
+            assert [event["title"] for event in seen] == [f"Lesson {n}" for n in range(left, 4)] and not warnings
+    finally:
+        world.close()
+
+
 def test_email_channel_creator_forward_attachments_and_triage(tmp_path: Path) -> None:
     maildir = tmp_path / "maildir"
     (maildir / "new").mkdir(parents=True)

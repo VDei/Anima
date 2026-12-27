@@ -1016,8 +1016,11 @@ class EmailChannel:
                           "room_path": paths[-1], "filename": dest.name, "size_bytes": len(data)})
         if len(shown) <= 8000:
             return f"[Without the addresses of its links. They stand in the full email, which you can read with room_file: {', '.join(paths)}]\n{shown}"
+        # The end begins within a line. If that one is quoted, so is the rest of it, or a stranger's order would stand there as his own.
+        cut = len(shown) - 2000
+        line = shown.rfind("\n", 0, cut) + 1
         return (f"[Preview only. Read the full email before acting with room_file: {', '.join(paths)}]\n"
-                + shown[:6000] + "\n[... middle omitted ...]\n" + shown[-2000:])
+                + shown[:6000] + "\n[... middle omitted ...]\n" + re.match("[> ]*", shown[line:cut])[0] + shown[cut:])
 
     def _ingest_attachments(
         self,

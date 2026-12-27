@@ -382,13 +382,8 @@ def _unfold_ics_lines(raw: str) -> list[str]:
 
 
 def _unescape_ics(val: str) -> str:
-    return (
-        val.replace("\\n", "\n")
-        .replace("\\N", "\n")
-        .replace("\\,", ",")
-        .replace("\\;", ";")
-        .replace("\\\\", "\\")
-    ).strip()
+    # From left to right: the `n` in `C:\\new` begins a name and no line.
+    return re.sub(r"\\([\\;,nN])", lambda sign: "\n" if sign[1] in "nN" else sign[1], val).strip()
 
 
 def _name(text: str) -> str:
@@ -443,6 +438,7 @@ def _parse_ics_dt(raw_val: str, params: str = "", default_tz: Any = None) -> tup
             return dt, True, tz
         except Exception:
             return None, True, tz
+    v = re.sub(r"(T\d{4})(Z?)\Z", r"\g<1>00\2", v)  # without the seconds, 11:30 would be read as 11:03:00
     try:
         if v.endswith("Z"):
             dt = datetime.strptime(v, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
@@ -733,6 +729,18 @@ def _read_components(
                 cur["end_dt"] = dt
         elif prop == "DURATION":
             cur["duration_raw"] = val.strip()
+
+    # Some timetables give all their entries one ID. If two of the same version begin at different times, they are no versions of one meeting.
+    begins: dict[Any, set[datetime]] = {}
+    newest: dict[str, dict[str, Any]] = {}
+    for item in components:
+        if (uid := item.get("uid")) and item.get("start_dt") and not item.get("recurrence_id"):
+            begins.setdefault((uid, item.get("sequence", 0), item.get("LAST-MODIFIED")), set()).add(item["start_dt"])
+            newest[uid] = max(newest.get(uid, item), item, key=_revision_rank)
+    shared = {uid: newest[uid]["start_dt"] for (uid, *_), starts in begins.items() if len(starts) > 1}
+    for item in components:  # a moved day goes with the one that counts as the newest version
+        if item.get("uid") in shared and (start := shared[item["uid"]] if item.get("recurrence_id") else item.get("start_dt")):
+            item["uid"] = _name(f"{item['uid']} {start.isoformat()}")
 
     # Exchange and KOrganizer sometimes name only the day of an exception, as a date or as midnight.
     series = {}
@@ -1245,6 +1253,9 @@ def classify_email_triage(subject: str, sender: str, body: str) -> dict[str, Any
     """Deterministic zero-LLM email triage for bills/invoices, account/security alerts, and normal mail."""
     blob = f"{subject}\n\n{sender}\n\n{body[:2500]}"  # no sentence goes on from one to the next
     amounts = [found[0].rstrip(" ,.") for found in _AMOUNT_RE.finditer(blob)][:3]
+    # Programs wrap a plain letter at 50 signs or later, also before a name or a sum: `your payment to` and `Booking.com was declined`. So it is judged once more
+    # with the lines joined that such a program can have broken: the first word of the next line would not have fitted.
+    blob += "\n\n" + re.sub(r"(?m)^([^\r\n]{30,})\r?\n(?=[^\S\n]*([^\s>]\S*))", lambda line: line[1] + (" " if len(line[1] + line[2]) >= 50 else "\n"), body[:2500])
     if _ACCOUNT_URGENT_RE.search(blob):
         return {
             "category": "account_update",

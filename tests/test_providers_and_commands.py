@@ -29,8 +29,9 @@ import pytest
 
 from anima import cli
 from anima import store as store_module
+from anima.channels.telegram import TelegramBridge
 from anima.config import _read_dotenv, Config
-from anima.core.being import BeingRoom
+from anima.core.being import BeingRoom, create_being_record
 from anima.core.world import World
 from anima.providers import router as router_module
 from anima.providers.base import ProviderError, Reply, ToolCall, http_json
@@ -342,13 +343,21 @@ def test_the_steps_that_doctor_names_bring_a_killed_home_back(home, tmp_path, ca
     assert cli.main(args) == 1
     said = " ".join(capsys.readouterr().err.split())
     assert f"copy: {killed / 'backups' / copy.name} To go back to it: stop the home, move anima.db, anima.db-wal and anima.db-shm " in said
-    assert f"to another folder, and copy this file to {killed / 'anima.db'}." in said
+    aside = Path(re.search(r"and anima.db-shm to a new folder (.*), and copy this file to (.*)\.$", said)[1])
+    assert said.endswith(f", and copy this file to {killed / 'anima.db'}.")
+    aside.mkdir()
     for path in list(killed.glob("anima.db*")):  # SQLite may have emptied and removed the -wal file by now
-        path.rename(tmp_path / path.name)
+        path.rename(aside / path.name)
     shutil.copy(killed / "backups" / copy.name, killed / "anima.db")
     with patch.object(ModelRouter, "discover_local_models", return_value=[]):
         assert cli.main(args) == 0
     assert "Primary being: Mica" in capsys.readouterr().out
+    told = []  # the bot said that there had been no connection, and that his letters of the last day had arrived
+    with closing(World(Config(home=killed, telegram_bot_token="1:x", telegram_chat_id="7"))) as back, patch.object(
+            TelegramBridge, "_call", lambda bot, method, payload=None, **kwargs: {"ok": True, "result": told.append(payload["text"]) or {"message_id": 1} if method == "sendMessage" else []}):
+        back.store.kv_set("telegram_last_look:1", time.time() - 30 * 3600)
+        TelegramBridge(back).poll_once()
+    assert len(told) == 1 and "gone back to its copy" in told[0]
 
 
 @pytest.mark.parametrize("left", [None, b""])
@@ -527,38 +536,187 @@ def test_a_call_that_the_model_has_spoilt_is_no_objection_to_his_letter(home, se
     assert asked[0] == asked[1] and "refused" not in str(home.store.query_one("SELECT messages FROM episodes")["messages"])
 
 
-@pytest.mark.parametrize("status, said", [(401, "The key was revoked"), (404, "This model is no longer offered"), (429, "Your credit is used up")])
-def test_he_hears_that_his_model_has_not_answered_for_a_day(home, service, monkeypatch, caplog, status, said):
-    """His backup answered for weeks, and he paid for each letter. The page and `/status` went on naming the model that he had chosen."""
-    gone, clock = [True], [1000.0]
-    monkeypatch.setattr(router_module.time, "monotonic", lambda: clock[0])
-    connect(home, service(lambda path, body: (status, {"error": {"message": said}}) if "messages" in path and gone[0] else (200, {
-        "choices": [{"message": {"content": "Hello"}, "finish_reason": "stop"}], "content": [{"type": "text", "text": "Hello"}], "stop_reason": "end_turn"})), "anthropic:claude-opus-5-6")
+@pytest.fixture
+def lost_model(home, service, monkeypatch):
+    """His main model answers with `gone`, and the backup goes on in its place. `letter_after(hours)` moves the clock of the router."""
+    seen = SimpleNamespace(hours=0, home=home, gone=(401, "The key was revoked"), backup_gone=False)
+
+    def serve(path, body):
+        main = "messages" in path
+        if gone := seen.gone if main else seen.backup_gone and (503, "No connection"):
+            return gone[0], {"error": {"message": gone[1]}}
+        return 200, {"choices": [{"message": {"content": "Hello"}, "finish_reason": "stop"}], "content": [{"type": "text", "text": "Hello"}], "stop_reason": "end_turn"}
+
+    def letter_after(hours, being_id="primary"):
+        seen.hours += hours
+        seen.home.router.clear_cooldown()
+        seen.home.handle_creator_input("Good morning", being_id=being_id, wake_async=False)
+        seen.home.pulse()
+
+    monkeypatch.setattr(router_module, "utc_now", lambda: (datetime(2026, 12, 1, tzinfo=timezone.utc) + timedelta(hours=seen.hours)).isoformat(timespec="seconds"))
+    monkeypatch.setattr(router_module.time, "sleep", lambda seconds: None)
+    connect(home, service(serve), "anthropic:claude-opus-5-6")
     home.set_model("openrouter:small", being_id="primary", role="fallback")
-    alerts = lambda: home.store.query("SELECT title, summary, severity FROM life_signals WHERE category='metric_alert'")  # noqa: E731
-    status_line = lambda: home.handle_creator_input("/status", wake_async=False)["reply"]  # noqa: E731
+    seen.letter_after = letter_after
+    seen.alerts = lambda: home.store.query("SELECT title, summary, severity FROM life_signals WHERE category='metric_alert'")
+    seen.status = lambda: seen.home.handle_creator_input("/status", wake_async=False)["reply"]
+    return seen
 
-    def letter_after(hours):
-        clock[0] += 3600 * hours
-        home.router.clear_cooldown()
-        home.handle_creator_input("Good morning", wake_async=False)
-        home.pulse()
 
-    letter_after(0)
-    assert said in status_line() and said in home.handle_creator_input("/model", wake_async=False)["reply"] and said in home.being_overview("primary")["model_away"] and not alerts()
-    letter_after(23)
-    letter_after(0)
-    assert not alerts()
-    letter_after(2)
+@pytest.mark.parametrize("status, said", [(401, "The key was revoked"), (404, "This model is no longer offered"), (429, "Your credit is used up")])
+def test_he_hears_that_his_model_has_not_answered_for_a_day(home, lost_model, caplog, status, said):
+    """His backup answered for weeks, and he paid for each letter. The page and `/status` went on naming the model that he had chosen."""
+    lost_model.gone = status, said
+    lost_model.letter_after(0)
+    for reply in (lost_model.status(), home.handle_creator_input("/model", wake_async=False)["reply"]):
+        assert "(no answer since 2026-12-01 00:00 UTC: HTTP " in reply and said in reply
+    page = home.being_overview("primary")
+    assert said in page["model_away"] and page["model_away_since"] == "2026-12-01T00:00:00+00:00" and not lost_model.alerts()
+    lost_model.letter_after(23)
+    lost_model.letter_after(0)
+    assert not lost_model.alerts()
+    lost_model.letter_after(2)
     home.pulse()
-    told, = alerts()
+    told, = lost_model.alerts()
     assert told["title"] == "Your model anthropic:claude-opus-5-6 has not answered for a day" and said in told["summary"] and told["severity"] == "normal"
     assert caplog.text.count("anthropic:claude-opus-5-6 does not answer") == 1
-    gone[0] = False
+    lost_model.gone = None
     if status == 404:  # he does without a backup from now on
         home.set_model("off", being_id="primary", role="fallback")
-    letter_after(1)
-    assert "does not answer" not in status_line() and home.being_overview("primary")["model_away"] == ""
+    lost_model.letter_after(1)
+    assert "no answer" not in lost_model.status() and home.being_overview("primary")["model_away"] == ""
+
+
+def test_the_day_without_his_model_is_counted_over_the_nights(home, lost_model):
+    """His computer is off at night. With each start the count began anew, so he was never told."""
+    home.set_model("anthropic:claude-opus-5-6")  # his last choice, and no new one in the morning
+    for _ in range(4):
+        with closing(World(Config.load(home.config.home))) as lost_model.home:
+            lost_model.letter_after(16)
+    assert len(lost_model.alerts()) == 1
+    with closing(World(Config.load(home.config.home))) as lost_model.home:  # `anima say /status` in a shell
+        assert "no answer since 2026-12-01 16:00 UTC" in lost_model.status()
+
+
+@pytest.mark.parametrize("first", ["his model", "the backup"])
+def test_nobody_goes_on_in_its_place_while_the_home_has_no_connection(home, lost_model, first):
+    """After thirty hours without the internet she told him that his model was gone, and that another one went on. It had just answered."""
+    lost_model.backup_gone = True
+    for _ in range(4):
+        lost_model.letter_after(10)
+    assert not lost_model.alerts() and "(no answer since 2026-12-01 10:00 UTC: HTTP 401 " in lost_model.status()  # why she is silent
+    if first == "his model":
+        lost_model.gone = None
+    lost_model.backup_gone = False
+    lost_model.letter_after(1)
+    assert len(lost_model.alerts()) == (first == "the backup") == ("no answer" in lost_model.status())
+    assert home.store.query_one("SELECT status FROM episodes ORDER BY id DESC LIMIT 1")["status"] == "done"
+
+
+def test_a_clock_that_was_fast_does_not_hide_a_lost_model(home, lost_model):
+    """It was three years ahead when his model failed first. So the day without it was never over."""
+    for hours in (3 * 365 * 24, -3 * 365 * 24, 13, 13):
+        lost_model.letter_after(hours)
+    assert len(lost_model.alerts()) == 1 and "no answer since 2026-12-01 00:00" in lost_model.status()
+
+
+def test_who_has_a_backup_tells_him_of_the_lost_model(home, lost_model):
+    """The first one has none, so she cannot wake and tell him anything."""
+    nora = create_being_record(home.store, name="Nora", model="anthropic:claude-opus-5-6", fallback_model="openrouter:small")["id"]
+    home.set_model("off", being_id="primary", role="fallback")
+    for hours in (0, 25):
+        lost_model.letter_after(hours, being_id=nora)
+    assert [row["being_id"] for row in home.store.query("SELECT being_id FROM life_signals WHERE category='metric_alert'")] == [nora]
+
+
+@pytest.mark.parametrize("read", [True, False])
+def test_he_hears_of_a_lost_model_from_one_resident_only(home, lost_model, read):
+    """Each has a backup of her own. When that of the first one was away for a moment, the second one told him the same once more, in the same week."""
+    nora = create_being_record(home.store, name="Nora", model="anthropic:claude-opus-5-6", fallback_model="openrouter:large")["id"]
+    for hours in (0, 25):
+        lost_model.letter_after(hours)
+    home.pulse()
+    if read:
+        lost_model.letter_after(1)
+    home.router._note_failure("openrouter:small", ProviderError("HTTP 503", status=503))
+    home.pulse()
+    told = [(row["being_id"], bool(row["consumed_at"])) for row in home.store.query("SELECT being_id, consumed_at FROM life_signals WHERE category='metric_alert'")]
+    assert told == [("primary", True)] if read else told == [("primary", False), (nora, False)]  # who knows when the first one wakes again
+
+
+@pytest.mark.parametrize("change", ["another key", "chosen anew", "chosen anew in a shell"])
+def test_what_he_has_put_right_is_not_named_any_more(home, lost_model, change):
+    """He had paid, and chose the model again after a week with another one. She told him at once that it had not answered for a day."""
+    for hours in (0, 13, 13):
+        lost_model.letter_after(hours)
+    with home.store.tx() as c:
+        c.execute("DELETE FROM life_signals")  # the last alert is more than a week old
+    if change == "another key":
+        home.config.mutate(lambda c: c.providers.update(anthropic={**c.providers["anthropic"], "api_key": "new"}))
+    else:
+        home.set_model("openrouter:small", being_id="primary")
+        lost_model.letter_after(200)
+        with closing(World(Config.load(home.config.home))) if "shell" in change else contextlib.nullcontext(home) as chooser:
+            chooser.set_model("anthropic:claude-opus-5-6", being_id="primary")
+    home.pulse()
+    assert not lost_model.alerts() and "no answer" not in lost_model.status() and not home.being_overview("primary")["model_away"]
+    for hours in (0, 2):  # it still does not answer, but only since then
+        lost_model.letter_after(hours)
+    assert not lost_model.alerts() and "no answer since 2026-12-" in lost_model.status() and "2026-12-01" not in lost_model.status()
+
+
+@pytest.mark.parametrize("change", ["another key", "chosen anew", "another model"])
+def test_an_alert_that_he_has_forestalled_is_withdrawn(home, lost_model, change):
+    """He saw the reason on the page and entered another key. With the next letter his model answered, and told him that it had not answered for a day."""
+    for hours in (0, 13, 13):
+        lost_model.letter_after(hours)
+    unread = lambda: home.store.query("SELECT 1 FROM life_signals WHERE category='metric_alert' AND consumed_at IS NULL")  # noqa: E731
+    home.pulse()
+    assert len(unread()) == 1
+    if change == "another key":
+        home.config.mutate(lambda c: c.providers.update(anthropic={**c.providers["anthropic"], "api_key": "new"}))
+    else:
+        home.set_model("openrouter:small" if change == "another model" else "anthropic:claude-opus-5-6", being_id="primary")
+    home.pulse()
+    assert not unread()
+    if change != "another model":  # it was no use, and she has not told him yet
+        for hours in (0, 25):
+            lost_model.letter_after(hours)
+        assert len(unread()) == 1
+
+
+@pytest.mark.parametrize("running", [True, False])
+def test_what_he_has_chosen_in_a_shell_counts_from_then_on(home, lost_model, running):
+    """He bought credit and chose the model once more over SSH. `/status` kept the old reason until her next waking."""
+    lost_model.letter_after(0)
+    home.pulse()
+    for role, chosen, named in (("fallback", "openrouter:large", True), ("primary", "anthropic:claude-opus-5-6", False)):
+        if not running:
+            lost_model.home.close()
+        with closing(World(Config.load(home.config.home))) as shell:
+            shell.set_model(chosen, role=role)
+        if not running:
+            lost_model.home = World(Config.load(home.config.home))
+        lost_model.home.pulse()
+        assert ("revoked" in lost_model.status()) == bool(lost_model.home.being_overview("primary")["model_away"]) == named
+    lost_model.home.close()
+
+
+@pytest.mark.parametrize("table", ["kv", "life_signals"])
+def test_a_full_disk_is_tidied_although_the_main_model_is_away(home, lost_model, monkeypatch, table):
+    """That it is away could not be noted there, nor the alert after a day. The heartbeat broke off, and the old voice notes, which would have made room, stayed."""
+    lost_model.letter_after(0)
+    lost_model.hours += 25
+    home.router.clear_cooldown()
+    home.handle_creator_input("Good morning again", wake_async=False)
+    tidied = Mock()
+    monkeypatch.setattr(home.tts, "prune_cache", tidied)
+    home.store.kv_set("last_tts_prune_day", "")
+    with home.store.tx() as c:
+        c.execute(f"CREATE TEMP TRIGGER full BEFORE INSERT ON {table} WHEN {'NEW.key' if table == 'kv' else 'NEW.dedup_key'} IN ('lost_models', 'model_away:anthropic:claude-opus-5-6') "
+                  "BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END")
+    home.step_once(wake=False)
+    assert tidied.called and home.being_overview("primary")["model_away"]
 
 
 def test_the_page_does_not_wait_while_a_chatgpt_token_is_renewed(tmp_path):
@@ -1301,18 +1459,18 @@ def test_a_model_rests_only_as_long_as_its_service_has_asked_for(tmp_path, clock
 
 
 @pytest.mark.parametrize("moment", ["later", "while it is asked"])
-@pytest.mark.parametrize("change", ["key", "address", "account"])
+@pytest.mark.parametrize("change", ["key", "address", "account", "the same account"])
 def test_a_model_does_not_rest_any_more_once_he_has_changed_the_way_to_it(tmp_path, clock, change, moment):
     """The quota of his key was used up, and he entered another one. The backup went on answering for half an hour, so he took the new key for wrong."""
     router, asked = ModelRouter(Config(home=tmp_path, api_keys={"a": "old"})), []
-    main = "chatgpt:gpt-6.2-sol" if change == "account" else "a:main"
+    main = "chatgpt:gpt-6.2-sol" if "account" in change else "a:main"
 
-    def sign_in(email):
-        router.chatgpt._save({"access_token": "x", "refresh_token": "y", "plan_usage_enabled": True, "email": email})
+    def sign_in(email):  # a real one counts up, too
+        router.chatgpt._save({"access_token": "x", "refresh_token": "y", "plan_usage_enabled": True, "email": email, "auth_epoch": router.chatgpt.status()["auth_epoch"] + 1})
 
     def changes():
-        if change == "account":
-            sign_in("second@example.org")
+        if "account" in change:
+            sign_in("second@example.org" if change == "account" else "first@example.org")
         else:
             router.config.mutate(lambda c: setattr(c, *(("api_keys", {"a": "new"}) if change == "key" else ("providers", {"a": {"base_url": "http://127.0.0.1:9/v1"}}))))
 
@@ -1482,6 +1640,64 @@ def test_a_backup_that_is_away_does_not_make_a_short_limit_longer(tmp_path, cloc
         assert failures[0].status == (400 if backup == "objects" else 429) and sorted(spec for spec, _ in failures[0].failures) == ["a:main", "b:backup"]
 
 
+@pytest.mark.parametrize("backup", ["asleep", "over its limit"])
+@pytest.mark.parametrize("status, said", [(500, "The server had an error while processing your request"), (529, "Overloaded"), (400, "Failed to call a function. See 'failed_generation' for more details.")])
+def test_a_short_failure_costs_his_letter_nothing_while_the_backup_does_not_answer(home, service, clock, backup, status, said):
+    """Without a backup the model was asked again after two seconds. With one that was asleep the letter waited ten minutes, or she answered it without the conversation before it."""
+    asked = []
+
+    def serve(path, body):
+        body = json.loads(body)
+        if body["model"] == "backup":
+            return 429, {"error": {"message": "Your quota is used up"}}
+        asked.append(body["messages"])
+        return (status, {"error": {"message": said}}) if len(asked) == 1 else (200, {"choices": [{"message": {"tool_calls": [
+            {"id": step.id, "function": {"name": step.name, "arguments": json.dumps(step.arguments)}} for step in STEPS[1:]]}}]})
+
+    connect(home, service(serve), "openrouter:qwen/qwen3-32b")
+    home.config.mutate(lambda c: c.providers.update(splash={"base_url": "http://127.0.0.1:1/v1"}))
+    home.set_model("splash:off" if backup == "asleep" else "openai:backup", being_id="primary", role="fallback")
+    home.handle_creator_input("The first one, please. When does it leave?", wake_async=False)
+    assert letters(home) == ["At nine."] and asked[0] == asked[1] and len(asked) == 2
+
+
+@pytest.mark.parametrize("backup", ["", "splash:off"])
+@pytest.mark.parametrize("letter", ["word " * 14_000, "What does xyzzy mean?"], ids=["too long", "a word"])
+def test_a_service_that_objects_with_an_error_500_gets_less_also_while_the_backup_is_asleep(home, service, clock, letter, backup):
+    """Some local servers say so to all that they do not like. After the second attempt she must be asked without it, or the letter would come back for ever."""
+    def serve(path, body):
+        body = json.loads(body)
+        if any(len(str(turn["content"])) > 60_000 or "xyzzy" in str(turn["content"]) for turn in body["messages"]):
+            return 500, {"error": {"message": "Internal error"}}
+        return 200, {"choices": [{"message": {"tool_calls": [{"id": step.id, "function": {"name": step.name, "arguments": json.dumps(step.arguments)}} for step in STEPS[1:]]}}]}
+
+    connect(home, service(serve), "openrouter:qwen/qwen3-32b")
+    home.config.mutate(lambda c: c.providers.update(splash={"base_url": "http://127.0.0.1:1/v1"}))
+    home.set_model(backup, being_id="primary", role="fallback")
+    home.handle_creator_input(letter, wake_async=False)
+    assert letters(home) == ["At nine."]
+
+
+@pytest.mark.parametrize("said, backup, asked", [
+    ("503", "503", "main backup main"), ("503", "works", "main backup"), ("timed out", "503", "main backup"), ("away", "503", "main backup main"), ("key", "503", "main backup"), ("503 for an hour", "503", "main backup"),
+])
+def test_only_a_short_failure_is_tried_again_and_only_if_nobody_else_has_answered(tmp_path, clock, said, backup, asked):
+    router, models = ModelRouter(Config(home=tmp_path)), []
+    failures = {"503": ProviderError("HTTP 503", status=503, retryable=True), "503 for an hour": ProviderError("HTTP 503", status=503, retryable=True, retry_after=3600), "key": ProviderError("HTTP 401", status=401),
+                "timed out": ProviderError("Request timed out", status=408, retryable=True), "away": ProviderError("away", retryable=True, unreachable=True)}
+
+    def complete(spec, **kwargs):
+        models.append(spec[2:])
+        if spec == "a:main" and models.count("main") == 2 or spec == "b:backup" and backup == "works":
+            return Reply(text=spec)
+        raise failures[said if spec == "a:main" else backup]
+
+    router.complete = complete
+    with contextlib.suppress(ProviderError):
+        router.complete_with_failover(["a:main", "b:backup"], system="", messages=PICTURE)
+    assert " ".join(models) == asked
+
+
 def test_the_calls_of_another_service_get_ids_that_every_service_takes(home, service):
     """Claude takes letters, digits, _ and - only, OpenAI at most 40 characters, and neither of them an id that comes twice."""
     got = []
@@ -1649,6 +1865,17 @@ def test_output_that_was_cut_says_so(home):
     use = tools_of(home)
     assert "Only the first 16,000 characters" in use("run_shell", command=f"{sys.executable} -c 'print(100_000 * chr(120))'")
     assert "Only the first" not in use("run_shell", command="echo short")
+    use("run_shell", command=f"{sys.executable} -c 'print(5_000 * chr(121))'")
+    # she looked for the error in it, and told him that there is none
+    for number, cut in ((1, "Only its beginning"), (0, "Of #1 only the beginning"), (2, "")):  # 0 looks through all of them
+        said = use("inspect_output", action="search", query="FATAL", output_id=number)
+        assert said.startswith("No ") and cut in said and ("it may stand in the rest" in said) == bool(cut)
+
+
+def test_a_search_with_no_number_goes_through_all_long_outputs(home):
+    use = tools_of(home)
+    use("run_shell", command=f"{sys.executable} -c 'print(\"The needle.\" + 5_000 * \" hay\")'")
+    assert all("The >>needle<<" in use("inspect_output", action="search", query="needle", output_id=number) for number in (0, "0", "", None))
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="sh")

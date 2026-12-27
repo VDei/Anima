@@ -414,6 +414,11 @@ class TelegramBridge:
         finally:
             self._sender.reset(token)
 
+    def _refuse(self, uid: int, chat_id: str, why: str) -> None:
+        """He has to know that a message has reached nobody. If Telegram does not take the answer at this moment, the message waits there for the next attempt."""
+        self._send_notice(chat_id, why)
+        self._advance_offset(uid + 1)
+
     @staticmethod
     def _quote(text: Any) -> str:
         if not isinstance(text, str) or not text.strip():
@@ -1402,22 +1407,26 @@ class TelegramBridge:
         who = origin.get("sender_user") or origin.get("sender_chat") or origin.get("chat") or {}
         return (named(who) or f"{origin.get('sender_user_name') or 'somebody'} (account hidden)") + (f" with the bot {bot}" if bot else "")
 
-    def _rest_of_a_long_letter(self, msg: dict[str, Any], chat_id: str, being_id: str, *, addressed: bool, forwarded: bool) -> str:
+    def _letter_before(self, msg: dict[str, Any], chat_id: str, key: str = "telegram_last_letter") -> str | None:
+        """Who has got the letter right behind which the app has sent this message: "" if it has reached nobody, None if there is no such letter."""
+        before, number, date = self.world.store.kv_get(key), msg.get("message_id"), msg.get("date")
+        if not before or not isinstance(number, int) or not isinstance(date, int) or before[:2] != [self._current_token().rpartition(":")[0], chat_id]:
+            return None
+        # Right behind it, or this very message once more, after a download that failed. What the bot has said meanwhile, for example of a wrong name, does not count.
+        near = 0 <= date - before[3] <= 2 and 0 <= number - before[2] <= 5
+        return before[4] if near and all(self.world.store.telegram_letter("sent", self._sent_key(chat_id, one)) for one in range(before[2] + 1, number)) else None
+
+    def _rest_of_a_long_letter(self, msg: dict[str, Any], chat_id: str, being_id: str, *, addressed: bool, together: bool) -> str:
         """The Telegram app cuts a letter of more than 4096 characters, at a paragraph if there is one in the second half. Only the first part says
-        to whom it goes. The same is true of a comment, behind which the app sends what is forwarded with it."""
+        to whom it goes. The same is true of a comment, behind which the app sends what is forwarded with it, or several files."""
         store = self.world.store
-        place = [self._current_token().rpartition(":")[0], chat_id]
-        number, date = msg.get("message_id"), msg.get("date")
-        if not isinstance(number, int) or not isinstance(date, int):
-            return being_id
-        before = store.kv_get("telegram_last_letter" if forwarded else "telegram_long_letter")
-        # Right behind it, or this very message once more, after a download that failed.
-        if not addressed and before and before[:2] == place and 0 <= number - before[2] <= 1 and 0 <= date - before[3] <= 2:
-            being_id = before[4]
-        if being_id != "primary":
-            store.kv_set("telegram_last_letter", [*place, number, date, being_id])
-            if not forwarded and len(str(msg.get("text") or "")) >= 2000:
-                store.kv_set("telegram_long_letter", [*place, number, date, being_id])
+        before = None if addressed else self._letter_before(msg, chat_id, "telegram_last_letter" if together else "telegram_long_letter")
+        being_id = being_id if before is None else before
+        letter = [self._current_token().rpartition(":")[0], chat_id, msg.get("message_id"), msg.get("date"), being_id]
+        if isinstance(letter[2], int) and isinstance(letter[3], int) and self._has_company():
+            store.kv_set("telegram_last_letter", letter)
+            if not together and len(str(msg.get("text") or "")) >= 2000:
+                store.kv_set("telegram_long_letter", letter)
         return being_id
 
     def _album_recipient(
@@ -1429,7 +1438,7 @@ class TelegramBridge:
             bot = self._current_token().rpartition(":")[0]
             key = json.dumps([bot, chat_id, album])
             albums = store.kv_get("telegram_albums", {})
-            owners, answered = {albums[key]} if key in albums else set(), set()
+            owners, answered, behind = {albums[key]} if key in albums else set(), set(), set()
             bindings = store.kv_get("telegram_recipients", {})
             routes = []
             for item in batch:
@@ -1444,13 +1453,16 @@ class TelegramBridge:
                 if route in bindings:
                     owners.add(bindings[route])
                 elif self._forwarded_author(message):  # its caption is no address
-                    owners = owners or {self._rest_of_a_long_letter(message, chat_id, "primary", addressed=False, forwarded=True)}
+                    before = self._letter_before(message, chat_id)
+                    owners = owners or {"primary" if before is None else before}
                 elif (named := self._addressed(caption)[0]) is not None:
                     owners.add(named)
                 elif isinstance(reply, dict):
                     recipient, _ = self._reply_target(chat_id, reply.get("message_id", 0), include_creator=True)
                     answered.add(recipient or "")
-            owners = (owners or answered) if self._has_company() else {"primary"}  # whom he names comes before whom he answers
+                elif not caption and (before := self._letter_before(message, chat_id)):
+                    behind.add(before)
+            owners = (owners or answered or behind) if self._has_company() else {"primary"}  # whom he names comes before whom he answers
             # An ambiguous first batch must not fall through to primary
             # when Telegram supplies the caption only on a later update.
             owner = owners.pop() if len(owners) == 1 else ""
@@ -1474,11 +1486,12 @@ class TelegramBridge:
         went_back = aside > f"damaged-{datetime.fromtimestamp(last):%Y%m%d-%H%M%S}" and aside != self._noted("telegram_damage_told")
         if chat and (went_back or now - last > 86_400):
             off, gone = (f"{datetime.fromtimestamp(at, self.world.config.get_timezone()):%Y-%m-%d %H:%M}" for at in (last, now - 86_400))
+            lost = (f"This home has gone back to its copy of {off}. What you have written here since then is lost." if went_back else
+                    f"This home has had no connection to Telegram since {off}. Telegram keeps messages for 24 hours only, so what you wrote here before {gone} has not arrived.")
+            # A name in what he forwards may be that of somebody else in another chat, and he may only want to show it.
+            how = f" What you forward goes to {self.world.names_of(['primary'])}, unless you write @ and another name as a comment on it." * self._has_company()
             try:
-                self._send_notice(chat, f"This home has gone back to its copy of {off}. What you have written here since then is lost. Please send it again "
-                                        "if it still matters." if went_back else
-                                        f"This home has had no connection to Telegram since {off}. Telegram keeps messages for 24 hours only, so what you wrote "
-                                        f"here before {gone} has not arrived. Please send it again if it still matters.")
+                self._send_notice(chat, f"{lost} Please send it again if it still matters.{how}")
             except Exception as exc:  # it is tried again with the next look, and what has arrived is not held up by it
                 log.debug("Could not tell the creator of the break: %s", exc)
                 return
@@ -1500,8 +1513,7 @@ class TelegramBridge:
         shows = any(msg.get(kind) for kind in _ATTACHMENTS)  # with the same words it is another picture
         unsupported = shows and (not text or before["text"] == text) if before else text or shows
         if paired and not author and (elsewhere or is_creator_command(text) or unsupported):
-            self._advance_offset(uid + 1)
-            self._send_notice(chat_id, "This change has not reached anybody. A changed message is not carried out as a command, does not go to another "
+            self._refuse(uid, chat_id, "This change has not reached anybody. A changed message is not carried out as a command, does not go to another "
                                        "resident, and brings no new picture or file. Please send it as a new one.")
             return False
         res: dict[str, Any] = {}
@@ -1614,10 +1626,11 @@ class TelegramBridge:
             if album and not home_command:
                 pinned = self._album_recipient(chat_id, album, batch or ([original] if original else updates))
                 if not pinned:
-                    self._advance_offset(uid + 1)
+                    self._rest_of_a_long_letter(msg, chat_id, "", addressed=True, together=True)  # nor does what comes with it go to somebody else
                     if album != self._refused_album:  # each of its photos comes as a message of its own
-                        self._send_notice(chat_id, "Cannot identify one album recipient. Please resend using @<being-id>.")
+                        self._refuse(uid, chat_id, "Cannot identify one album recipient. Please resend using @<being-id>.")
                         self._refused_album = album
+                    self._advance_offset(uid + 1)
                     continue
                 being_id = pinned
             if address:
@@ -1625,9 +1638,8 @@ class TelegramBridge:
                 if not found:
                     # Reject before downloading any media. A missing or ambiguous
                     # address never grants permission to deliver to primary.
-                    self._rest_of_a_long_letter(msg, chat_id, "", addressed=True, forwarded=False)  # what comes right behind it was meant for the same one
-                    self._advance_offset(uid + 1)
-                    self._send_notice(chat_id, "Unknown or ambiguous recipient. Please resend using @<being-id>.")
+                    self._rest_of_a_long_letter(msg, chat_id, "", addressed=True, together=False)  # what comes right behind it was meant for the same one
+                    self._refuse(uid, chat_id, "Unknown or ambiguous recipient. Please resend using @<being-id>.")
                     continue
                 being_id = found["id"]
                 text = words
@@ -1635,15 +1647,15 @@ class TelegramBridge:
                 if pinned or reply_target:
                     being_id = pinned or reply_target
                 elif not home_command and self._has_company():
-                    self._advance_offset(uid + 1)
-                    self._send_notice(chat_id, "Cannot identify a conversation. Use @<being-id> or the requested command.")
+                    self._refuse(uid, chat_id, "Cannot identify a conversation. Use @<being-id> or the requested command.")
                     continue
 
-            if not home_command and not album:
-                being_id = self._rest_of_a_long_letter(msg, chat_id, being_id, addressed=address or isinstance(replied, dict), forwarded=bool(author))
+            if not home_command:
+                sent = (original or upd)["message"]  # a file that could not be fetched has words by now, and they are not his
+                files = any(sent.get(kind) for kind in ("photo", "document", "animation", "video", "audio")) and not self._text_of(sent)
+                being_id = self._rest_of_a_long_letter(msg, chat_id, being_id, addressed=bool(address or album or isinstance(replied, dict)), together=bool(author or files))
                 if not being_id:  # its beginning, or the comment on it, has named nobody
-                    self._advance_offset(uid + 1)
-                    self._send_notice(chat_id, "What you sent with it has not reached anybody either. Please send it again, too.")
+                    self._refuse(uid, chat_id, "What you sent with it has not reached anybody either. Please send it again, too.")
                     continue
             if not home_command and (address or album or being_id != "primary" or isinstance(replied, dict)):
                 with store.tx():
@@ -1651,8 +1663,7 @@ class TelegramBridge:
                     being_id = bindings.setdefault(route_id, being_id)
                     store.kv_set("telegram_recipients", dict(list(bindings.items())[-256:]))
                 if not store.query_one("SELECT id FROM beings WHERE id=?", (being_id,)):
-                    self._advance_offset(uid + 1)
-                    self._send_notice(chat_id, "The original recipient is unavailable. Please resend using @<being-id>.")
+                    self._refuse(uid, chat_id, "The original recipient is unavailable. Please resend using @<being-id>.")
                     continue
             if (((msg.get("forward_origin") or {}).get("sender_user") or {}).get("id") == msg["chat"]["id"] and not msg.get("via_bot")
                     and not is_creator_command(text)):
@@ -1935,8 +1946,7 @@ class TelegramBridge:
 
             if address and not text and not attachments:
                 if not reply_context:
-                    self._advance_offset(uid + 1)
-                    self._send_notice(chat_id, f"This message holds only a name. What you forward together with it goes to {self.world.names_of([being_id])}. "
+                    self._refuse(uid, chat_id, f"This message holds only a name. What you forward together with it goes to {self.world.names_of([being_id])}. "
                                                "Your own words have to stand in the same message as the name.")
                     continue
                 text = "[Creator shows you this message]"
@@ -1987,9 +1997,9 @@ class TelegramBridge:
                     addressed=bool(address or reply_target),
                 )
             except _CommandReplay as replay:
-                self._advance_offset(uid + 1)
                 if str(replay):
-                    self._send_notice(chat_id, str(replay))
+                    self._refuse(uid, chat_id, str(replay))
+                self._advance_offset(uid + 1)
                 continue
             if (res.get("command") or not res.get("ok")) and int(store.kv_get("telegram_offset", 0) or 0) <= uid:
                 self._advance_offset(uid + 1)

@@ -37,6 +37,22 @@ def _validate_slug(slug: str) -> str:
     return slug
 
 
+def _head(lines: list[str]) -> dict[str, list[str]]:
+    """What stands behind each key, and in the lines that go on with it: they are indented or begin with `- `, as below the `description: >-` of many a SKILL.md."""
+    given: dict[str, list[str]] = {}
+    key, margin = "", 0
+    for ln in lines:
+        depth = len(ln) - len(ln.lstrip())
+        if key and (depth > margin or re.match(r"\s*-\s", ln)):
+            given[key].append(ln)
+        elif ":" in ln:
+            key, margin = ln.partition(":")[0].strip().lower(), depth
+            given[key] = [ln.partition(":")[2]]
+    for _, *more in list(given.values()):  # what stands deeper counts where nothing else has this name: many have their triggers below `metadata:`
+        given = {**_head(more), **given}
+    return given
+
+
 def _parse_frontmatter(raw: str) -> tuple[dict[str, Any], str]:
     text = raw.lstrip("\ufeff")
     if not text.startswith("---\n") and not text.startswith("---\r\n"):
@@ -50,21 +66,15 @@ def _parse_frontmatter(raw: str) -> tuple[dict[str, Any], str]:
     if end_idx == -1:
         return {}, text
     meta: dict[str, Any] = {}
-    listed = ""
-    for ln in lines[1:end_idx]:
-        if listed and re.match(r"\s*-\s", ln):  # one entry on each line
-            meta[listed].append(ln.strip(" -\t\"'"))
-            continue
-        listed = name if (name := ln.partition(":")[0].strip().lower()) in ("triggers", "tags") else ""
-        if ":" not in ln:
-            continue
-        k, v = ln.split(":", 1)
-        k = k.strip().lower()
-        v = v.strip()
-        if k in ("triggers", "tags"):
-            meta[k] = [x.strip(" \"'") for x in re.split(r"[,;]", v.strip("[]")) if x.strip()]
+    for key, values in _head(lines[1:end_idx]).items():
+        first, *more = (ln.strip() for ln in values)
+        first = "" if (block := re.fullmatch(r"([|>])[-+\d]*(?:\s+#.*)?", first)) else first
+        if key in ("triggers", "tags"):
+            flat = (", " if block and block[1] == "|" else " ").join([first, *(ln for ln in more if not re.match(r"-\s", ln))])
+            meta[key] = [x.strip(" \"'") for x in re.split(r"[,;]", flat.strip(" []")) if x.strip()]
+            meta[key] += [ln.strip(" -\t\"'") for ln in more if re.match(r"-\s", ln)]  # one entry on each line
         else:
-            meta[k] = v
+            meta[key] = first if key == "name" and first else " ".join(filter(None, [first, *more]))  # no name goes on in the next line
     body = "\n".join(lines[end_idx + 1:]).lstrip("\n")
     return meta, body
 

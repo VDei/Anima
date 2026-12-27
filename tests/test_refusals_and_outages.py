@@ -4,6 +4,7 @@ import http.client
 import http.server
 import json
 import socket
+import sqlite3
 import threading
 import time
 from contextlib import closing
@@ -461,6 +462,11 @@ def test_companions_of_an_older_home_keep_the_shared_models(home):
     home.config.save()
     with home.store.tx() as c:
         c.execute("DELETE FROM kv WHERE key='upgrade:shared_models'")
+        c.execute("CREATE TRIGGER full BEFORE UPDATE OF background_model ON beings BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END")
+    with pytest.raises(sqlite3.Error, match="full"):  # the first start breaks off here. The next one took that for done, and she had no backup any more
+        World(Config.load(home.config.home))
+    with home.store.tx() as c:
+        c.execute("DROP TRIGGER full")
     for _ in range(2):
         with closing(World(Config.load(home.config.home))) as reopened:
             assert reopened.get_being(older)["fallback_model"] == "unsloth:backup"

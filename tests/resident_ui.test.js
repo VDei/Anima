@@ -1354,9 +1354,10 @@ async function smallHome(page, base, { state, life, others = {} } = {}) {
   };
   await page.route(base + "/api/**", async (route) => {
     const url = route.request().url().slice(base.length);
+    if (home.asleep) return;  // nobody answers
     if (route.request().method() === "POST") {
       home.posts.push(url);
-      await home.pressed(url);
+      if (await home.pressed(url) === "lost") return route.abort();
       return route.fulfill({ json: { ok: true } });
     }
     const known = { "/api/state": home.state, "/api/beings/primary": home.life, "/api/activity?being=primary": home.activity, ...others };
@@ -1368,7 +1369,7 @@ async function smallHome(page, base, { state, life, others = {} } = {}) {
       static OPEN = 1;
       static CLOSED = 2;
       readyState = window.asleep ? 0 : 1;  // nobody answers
-      constructor() { super(); window.news = (name = "life_signal") => this.dispatchEvent(new MessageEvent(name, { data: "{}" })); }
+      constructor() { super(); window.streams = (window.streams || 0) + 1; window.news = (name = "life_signal") => this.dispatchEvent(new MessageEvent(name, { data: "{}" })); }
       close() { this.readyState = 2; }
     };
   });
@@ -1397,6 +1398,34 @@ test("a letter whose answer got lost is not there again as a draft", () => withP
   await page.waitForFunction(() => !document.getElementById("chat-input").value && !document.getElementById("chat-input").disabled);
   await page.fill("#chat-input", "Yes");  // once more, and this one has not gone out
   assert.equal(await again(), "Yes");
+  // The line was bad. She had the letter, he sent it again when it stood among the others, and then the phone threw the page away.
+  const send = async () => {
+    await page.click("#btn-send");
+    await page.waitForFunction(() => !document.getElementById("chat-input").disabled && document.getElementById("toast").textContent.includes("No connection"));
+    await page.evaluate(() => { document.getElementById("toast").textContent = ""; });
+  };
+  home.pressed = () => { home.life.messages = [...home.life.messages, { id: 4, sender_type: "creator", content: "Yes" }]; return "lost"; };
+  await send();
+  await home.news();
+  home.pressed = () => "lost";
+  await send();
+  assert.equal(await again(), "");
+  // The same if he has taken the photo off and put it on again in between.
+  const attach = async () => {
+    await page.setInputFiles("#chat-image-input", { name: "a.png", mimeType: "image/png", buffer: Buffer.from("a photo") });
+    await page.waitForFunction(() => !document.getElementById("btn-send").disabled);
+  };
+  await page.fill("#chat-input", "Look");
+  await attach();
+  home.pressed = () => { home.life.messages = [...home.life.messages, { id: 5, sender_type: "creator", content: "Look" }]; return "lost"; };
+  await send();
+  await home.news();
+  await page.click("#attach-preview button");
+  await attach();
+  home.pressed = () => "lost";
+  await send();
+  assert.equal(await again(), "");
+  assert.equal(await page.textContent("#toast"), "");
 }));
 
 // He closed the laptop with the home. Nobody ends the connections then: on his phone it said "Home alive", and his letter stood in a locked box for good.
@@ -1410,9 +1439,22 @@ test("a home that has fallen silent is no longer alive", () => withPage({}, asyn
   await page.evaluate(() => window.news("ping"));  // it says so every five seconds
   await page.waitForTimeout(5500);
   assert.equal(await line(), alive, "a home that answers counts as gone");
+  // Some proxies keep back the news, and nothing else. Behind them each night of more than 20 seconds ended with "No connection to the home".
+  let dreamt;
+  home.pressed = () => new Promise((done) => { dreamt = done; });
+  await page.click("#btn-dream");
+  const asked = page.waitForRequest(base + "/api/state", { timeout: 8000 });
+  await later(10);
+  await asked;
+  await later(6);
+  await page.waitForFunction(() => window.streams > 1, null, { timeout: 8000 });
+  dreamt();
+  await page.waitForFunction(() => document.getElementById("toast").textContent, null, { timeout: 8000 });
+  assert.match(await page.textContent("#toast"), /^Sleep consolidated/);
   home.pressed = () => new Promise(() => {});
   await page.fill("#chat-input", "Are you there?");
   await page.click("#btn-send");
+  home.asleep = true;
   await page.evaluate(() => { window.asleep = true; });
   for (const again of [false, true]) {  // the stream that the page has opened anew stays silent as well
     if (again) await page.click("#btn-send");
@@ -1422,6 +1464,9 @@ test("a home that has fallen silent is no longer alive", () => withPage({}, asyn
     assert.equal(await page.inputValue("#chat-input"), "Are you there?");
     assert.match(await page.textContent("#toast"), /No connection/);
   }
+  // The home is awake again. If a proxy never lets a stream begin, only the answers tell it, and the line went on saying "No connection to the home".
+  home.asleep = false;
+  await page.waitForFunction(() => document.getElementById("live-status").textContent.startsWith("Home alive"), null, { timeout: 8000 });
   // And what the home says about it stays as long as it takes to read it.
   await page.evaluate(() => { const real = window.setTimeout; window.waits = []; window.setTimeout = (what, ms, ...more) => { window.waits.push(ms); return real(what, ms, ...more); }; });
   await page.route(base + "/api/message", (route) => route.fulfill({ status: 400, json: { error: "word ".repeat(60) } }));
@@ -1432,17 +1477,47 @@ test("a home that has fallen silent is no longer alive", () => withPage({}, asyn
 
 // The key of his model was revoked. The backup answered for weeks, and the page went on naming the model that he had chosen.
 test("the page says that his model does not answer", () => withPage({}, async (page, base) => {
-  const home = await smallHome(page, base, { life: { model_away: "HTTP 401: <b>the key</b> was revoked" } });
+  const home = await smallHome(page, base, { life: { model_away: "HTTP 401: <b>the key</b> was revoked", model_away_since: "2026-12-20T08:05:00+00:00" } });
   const label = () => page.textContent("#active-model-label");
-  await page.waitForFunction(() => document.getElementById("active-model-label").textContent === "openai:0 (does not answer)");
+  await page.waitForFunction(() => /^⚠ no answer since 2026-12-\d\d \d\d:\d5\nopenai:0$/.test(document.getElementById("active-model-label").textContent));
   assert.match(await page.getAttribute("#active-model-label", "title"), /was revoked/);
+  // `anthropic:claude-sonnet-4-5 (…` was all that he saw: the name of the model had left no room for the note.
+  const mica = home.life.being;
+  home.life.being = { ...mica, model: "openrouter:anthropic/claude-sonnet-4.5:thinking@high" };
+  await page.evaluate(() => window.news());
+  await page.waitForFunction(() => /answer.* 2026-12-\d\d \d\d:\d5\n.*claude/.test(document.getElementById("active-model-label").textContent));
+  for (const width of [320, 375, 1280]) {
+    await page.setViewportSize({ width, height: 700 });
+    assert.ok(await page.$eval("#active-model-label", (label) => label.scrollWidth <= label.clientWidth && label.scrollHeight <= label.clientHeight + 1
+      && label.getBoundingClientRect().right < innerWidth), `the note or the name is cut off at ${width} pixels`);
+  }
+  home.life.being = mica;
+  await page.evaluate(() => window.news());
+  await page.waitForFunction(() => document.getElementById("active-model-label").textContent.includes("openai"));
   await page.click("#open-model-modal");
   await page.waitForFunction(() => document.getElementById("model-circuit-summary").textContent);
-  assert.match(await page.textContent("#model-circuit-summary"), /openai:0 \(does not answer: HTTP 401: <b>the key<\/b> was revoked\)/);
+  assert.match(await page.textContent("#model-circuit-summary"), /openai:0 \(no answer since 2026-12-\d\d \d\d:\d5: HTTP 401: <b>the key<\/b> was revoked\)/);
   home.life.model_away = "";
   await page.keyboard.press("Escape");
   await home.news();
   assert.equal(await label(), "openai:1");
+}));
+
+// He chose a model and closed the window. "There is no API key for openai here." went away with it, and his letters got no answer.
+test("a message does not go away with the dialog in which it came up", () => withPage({}, async (page, base) => {
+  await smallHome(page, base);
+  await page.route(base + "/api/model", (route) => route.fulfill({ json: { role: "primary", model: "openai:x", problem: "There is no API key for openai here." } }));
+  const said = page.locator("#toast", { hasText: "There is no API key" });
+  for (const close of [() => page.click("#close-model-modal"), () => page.keyboard.press("Escape")]) {
+    await page.evaluate(() => { document.getElementById("toast").textContent = ""; });
+    await page.click("#open-model-modal");
+    await page.fill("#custom-model-input", "openai:x");
+    await page.click("#custom-model-form button[type=submit]");
+    await said.waitFor({ timeout: 3000 });
+    await close();
+    await page.waitForFunction(() => !document.getElementById("model-dialog").open);
+    await said.waitFor({ timeout: 1000 });
+  }
 }));
 
 // Once this has arrived, a press before it has, too.
@@ -1596,6 +1671,45 @@ test("a press does not wait for the photos of the conversation", async () => {
     server.close();
   }
 });
+
+// He rode through a tunnel while the photos were loading. As long as the page stayed open, `📎 web_3f0c.png` stood in their place.
+test("a photo comes as soon as the line is back", () => withPage({}, async (page, base) => {
+  const photo = await page.screenshot();
+  const home = await smallHome(page, base);
+  let line = "broken";
+  let asked = 0;
+  await page.route(base + "/api/media/**", (route) => {
+    asked += 1;
+    if (line === "gone") return route.fulfill({ status: 404, json: { error: "Media not found" } });
+    if (line === "back") return route.fulfill({ body: photo, contentType: "image/png" });
+    if (line === "broken for a moment") line = "back";
+    return route.abort();
+  });
+  const letters = (count) => { home.life.messages = Array.from({ length: count }, (_, n) => ({ id: n + 1, sender_type: "creator", content: "Look!", attachments: [{ kind: "image", filename: `web_${n + 1}.png` }] })); };
+  const shown = (count) => page.waitForFunction((all) => [...document.querySelectorAll(".msg-img")].filter((img) => img.naturalWidth).length === all, count, { timeout: 3000 });
+  await page.addStyleTag({ content: "#chat-feed { overflow-anchor: none; max-height: 90px; }" });  // Safari does not keep his place by itself
+  letters(1);
+  await home.news();
+  await page.locator(".msg-file", { hasText: "web_1.png" }).waitFor();
+  assert.ok(await page.$eval("#chat-feed", (feed) => feed.scrollHeight - feed.scrollTop - feed.clientHeight < 3), "the newest letter has gone out of view");
+  line = "back";
+  await home.news();
+  await shown(1);
+  line = "broken for a moment";
+  letters(2);
+  await home.news();
+  await shown(2);
+  // A file that is no longer there is not asked for again and again.
+  line = "gone";
+  letters(3);
+  await home.news();
+  await page.locator(".msg-file", { hasText: "web_3.png" }).waitFor();
+  const before = asked;
+  await home.news();
+  await settled(page);
+  assert.equal(asked, before);
+  await shown(2);
+}));
 
 // His mouse was on "Approve" of request 3 when she asked for one more. All requests moved down by one, and his click approved number 4, which he had not read.
 test("what is under his mouse stays there", () => withPage({ viewport: { width: 1100, height: 700 } }, async (page, base) => {
@@ -1786,6 +1900,31 @@ test("a long text stays where he reads it", () => withPage({}, async (page, base
   }
   assert.match(await page.textContent("#panel-room"), /The file is longer. Shown are its first 512,000 \/ 1,053,015 B\./);
 }));
+
+// He lets no site keep anything ("Block all cookies"). The page showed a locked letter box and no name, and said nothing.
+test("the page works in a browser that keeps nothing for it", async () => {
+  for (const how of ["refuses", "has none", "is full"]) {
+    await withPage({}, async (page, base) => {
+      await page.addInitScript((how) => {
+        if (how === "is full") {
+          Storage.prototype.setItem = () => { throw new DOMException("The quota has been exceeded.", "QuotaExceededError"); };
+          return;
+        }
+        for (const name of ["localStorage", "sessionStorage"]) {
+          Object.defineProperty(window, name, { get() { if (how === "has none") return null; throw new DOMException("The operation is insecure.", "SecurityError"); } });
+        }
+      }, how);
+      page.setDefaultTimeout(5000);
+      const home = await smallHome(page, base);
+      await page.click('[data-lang="uk"]');
+      await page.fill("#chat-input", "Hello");
+      await page.click("#btn-send");
+      await page.waitForFunction(() => !document.getElementById("chat-input").value);
+      assert.ok(home.posts.includes("/api/message"));
+      assert.equal(await page.textContent("#btn-settings"), "Налаштування");
+    });
+  }
+});
 
 // He chose the dark theme, and it was gone again as soon as he looked at another tab in which the page was open, too.
 test("another tab follows the theme that he has chosen, and does not undo it", () => withPage({}, async (page, base) => {

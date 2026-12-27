@@ -16,7 +16,7 @@ from anima.config import Config
 from anima.core import world as world_module
 from anima.core.being import BeingRoom, create_being_record
 from anima.core.episode import _in_use, _keep_letter
-from anima.core.plans import left_out, own_words, restates, says_again, says_more, time_words
+from anima.core.plans import left_out, names_two_hours, own_words, restates, says_again, says_more, time_words
 from anima.core.world import World
 from anima.providers.base import ProviderError, Reply, ToolCall, safe_json_loads
 from anima.providers import router as router_module
@@ -2233,7 +2233,6 @@ def without_hours(plan):
     ({"wake_in_hours": 3, "intention": "Remind him of the bank. And on Friday of the tax."}, None, "Remind him of the bank. And on Friday of the tax.", 2),
     ({"wake_in_hours": 2, "intention": "Remind him of the bank"}, {}, "Remind him of the bank", 3), ({"wake_in_hours": 5, "intention": "Remind him of the bank."}, {}, "Remind him of the bank.", 3),
     ({"wake_in_hours": 3, "intention": "Remind him of the bank."}, {}, "Remind him of the bank.", 2), ({"wake_in_hours": 8, "intention": "Done."}, None, "", 2), ({"intention": "cancelled"}, None, "", 2),
-    ({"wake_in_hours": 2, "intention": "The cake first. Remind him of the bank."}, None, "The cake first. Remind him of the bank.", 2),
 ])
 def test_a_promise_is_not_dropped_without_a_question(home, says, then, plan, requests):  # noqa: F811
     """`Remind me in three hours of the bank.` He wrote once more, she slept her usual four hours, and nobody said that her promise was gone with that."""
@@ -2413,7 +2412,7 @@ def pills(*days):
     ([{"wake_in_hours": 3, "intention": pills(6)}, {"intention": pills(6)}], f'a part of your plan for 20[^"]* is gone: "{re.escape(pills(2))}"', pills(6)),  # he has taken a part back
     ([{"wake_in_hours": 2, "intention": pills(6, 2)}, {}], "your plan stays at", pills(6, 2)),
     ([{"wake_in_hours": 3, "intention": pills(5, 6)}, {}], "a part of your plan", f"{pills(2, 6)} {pills(5, 6)}"),
-    ([{"wake_in_hours": 3, "intention": pills(4, 6)}, {"intention": pills(2, 6)}], "a part of your plan", f"{pills(2, 6)} {pills(4, 6)}"),  # she says her old plan once more, without what was new
+    ([{"wake_in_hours": 3, "intention": pills(4, 6)}, {"intention": pills(2, 6)}], "a part of your plan", f"{pills(2, 6)} {pills(4)}"),  # she says her old plan once more, without what was new
 ])
 def test_a_plan_is_compared_part_by_part(home, calls, asked, plan):  # noqa: F811
     """She writes her plan anew each time, all of it in the order of the hours. The home took that for the loss of the old one, and put both together."""
@@ -2787,16 +2786,88 @@ def test_a_new_promise_keeps_its_hour_through_an_update(home):  # noqa: F811
     assert state["intention"] == MILK and in_hours(4.9) < state["alarm"] < in_hours(5.1)
 
 
-@pytest.mark.parametrize("words", ["Remind him of the bank today.", "Still remind him of the bank.", "Next: remind him of the bank.", "Remind him of the bank when it is time.", "Remind him of the bank, as he asked.",
+@pytest.mark.parametrize("words", ["Remind him of the bank at {hour} UTC.", "{hour}: remind him of the bank.", "Remind him of the bank today.", "Still remind him of the bank.", "Next: remind him of the bank.", "Remind him of the bank when it is time.", "Remind him of the bank, as he asked.",
                                    "Remember to remind him of the bank.", "Do not forget to remind him of the bank."])
 def test_a_nap_does_not_move_a_plan_that_she_says_again_in_other_small_words(home, words):  # noqa: F811
-    """At one she took a nap of two hours and said her plan for six once more, with `today` in it. He was reminded at three, and not at six."""
+    """At one she took a nap of two hours and said her plan for six once more, with `today` in it, or with its time as the home shows it. He was reminded at
+    three, and not at six."""
     alarm, _ = goes_to_sleep(home, "Remind me in five hours of the bank.", summary="I will.", wake_in_hours=5, intention=BANK)
-    replies = iter([tool("message_creator", text="I am well."), tool("sleep", summary="Yes.", wake_in_hours=2, intention=words), tool("sleep", summary="Yes.")])
+    said = words.format(hour=datetime.fromisoformat(alarm).strftime("%Y-%m-%d %H:%M"))
+    replies = iter([tool("message_creator", text="I am well."), tool("sleep", summary="Yes.", wake_in_hours=2, intention=said), tool("sleep", summary="Yes.")])
     home.router.complete_with_failover.side_effect = lambda *a, **k: next(replies)
     home.handle_creator_input("How are you?", wake_async=False)
     state = home.get_being()["state"]
     assert "bank" in state["intention"] and state["alarm"][:16] == alarm[:16] and in_hours(1.9) < home.get_being()["next_wake_at"] < in_hours(5.1)
+
+
+@pytest.mark.parametrize("words, how, asked", [
+    *((words, "wake_in_hours", True) for words in ("Remind him of the pill in 2 hours.", "Remind him of the pill at {near}.", "Remind him of the pill: {near}.", "The cake first. Remind him of the pill.", "Remind him of the pill at {far}, as the doctor said.")),
+    ("Remind him of the cake at {near} and of the pill at {far}.", "wake_in_hours", False), ("{near}: remind him of the pill. {far}: remind him of the pill.", "wake_in_hours", False),
+    ("The cake first. Remind him of the pill.", "wake_at", True), ("The cake first. Remind him of the pill at {clock}.", "wake_at", False),
+])
+def test_a_second_hour_for_a_promise_does_not_take_away_the_first(home, words, how, asked):  # noqa: F811
+    """`Remind me tomorrow of the pill.` `And today in two hours as well!` She said `Remind him of the pill in 2 hours`, and tomorrow nothing came. All words
+    of her plan stood in it, so nobody asked her."""
+    far, plan = in_words(20), "Remind him of the pill."
+    goes_to_sleep(home, "Remind me tomorrow of the pill.", summary="I will.", wake_at=far, intention=plan)
+    said = words.format(near=in_words(2), far=far, clock=far[11:])
+    replies = iter([tool("message_creator", text="Fine."), tool("sleep", summary="Yes.", intention=said, **{how: 2 if how == "wake_in_hours" else in_words(2)}), *[tool("sleep", summary="Yes.")] * asked])
+    home.router.complete_with_failover.side_effect = lambda *a, **k: next(replies)
+    home.handle_creator_input("And in two hours as well!", wake_async=False)
+    state = home.get_being()["state"]
+    new = f"{said} ({in_words(2)} UTC)" if how == "wake_at" else said  # that is written behind it
+    assert state["intention"] in ((f"{plan} ({far} UTC) {new}", f"{plan} ({far} UTC) {said}") if asked else (said,)) and in_hours(1.9) < state["alarm"] < in_hours(2.1) and not list(replies)
+    assert ("your plan for" in str(conversation(home))) == asked
+
+
+@pytest.mark.parametrize("plan, said, at, both", [
+    ("Say good morning and ask how the interview went.", "Say good morning and ask how the interview went today.", "2026-12-29 09:00 EET", False),
+    ("Say good morning and ask how the interview went.", "Say good morning tomorrow and ask how the interview went today.", "2026-12-29 09:00 EET", True),
+    ("Побажати доброго ранку і запитати, як минула співбесіда.", "Побажати доброго ранку і запитати, як минула співбесіда в понеділок.", "2026-12-29 09:00 EET", False),
+    ("Remind him of the pill this evening.", "The cake at 15:00. Remind him of the pill this evening.", "2026-12-28 20:00 EET", True),
+    ("Remind him of the pill tomorrow.", "Remind him of the pill today and tomorrow.", "2026-12-29 18:00 EET", True),
+])
+def test_a_good_morning_in_her_plan_does_not_name_its_hour(plan, said, at, both):
+    """She wanted to say good morning at nine and ask how it went. Behind his next letter she wrote `how it went today` and two hours. The home found both
+    hours in that and did not ask, so she said good morning at three, and nothing in the morning."""
+    assert names_two_hours(plan, said, at, "2026-12-28 15:04 EET", "2026-12-28 13:04 EET") == both
+
+
+@pytest.mark.parametrize("answer, plan", [("Remind him of the bank.", "Remind him of the bank. Think about the poem."), ("Water the roses.", "Water the roses. Remind him of the bank. Think about the poem.")])
+def test_what_she_answers_about_her_plan_is_not_said_for_the_new_hour_too(home, answer, plan):  # noqa: F811
+    """She said her plan for six, a thought of her own and two hours. Asked whether the plan had moved, she named it once more, and he was reminded twice."""
+    goes_to_sleep(home, "Remind me in five hours of the bank.", summary="I will.", wake_in_hours=5, intention="Remind him of the bank. Water the roses." if "roses" in answer else BANK)
+    more = "Remind him of the bank. Water the roses. Think about the poem." if "roses" in answer else "Remind him of the bank. Think about the poem."
+    replies = iter([tool("message_creator", text="Fine."), tool("sleep", summary="Yes.", wake_in_hours=2, intention=more), tool("sleep", summary="Yes.", intention=answer)])
+    home.router.complete_with_failover.side_effect = lambda *a, **k: next(replies)
+    home.handle_creator_input("How are you?", wake_async=False)
+    state = home.get_being()["state"]
+    assert "is moved to 20" in str(conversation(home)) and without_hours(state["intention"]) == plan and in_hours(1.9) < state["alarm"] < in_hours(2.1)
+    assert (f"{BANK} (20" in state["intention"]) == ("roses" not in answer) and not list(replies)
+
+
+@pytest.mark.parametrize("words", ["Remind him of the pill at {near} and at {far}.", "Buy a cake. Remind him of the pill at {near} and at {far}."])
+def test_her_answer_about_the_old_hour_does_not_take_away_the_new_one(home, words):  # noqa: F811
+    """`Remind him of the pill at 15:00 and at 18:00.` She was asked about the plan for 18:00 and answered with that alone, and at 15:00 nothing came."""
+    near, far = in_words(2), in_words(5)
+    plan, said = f"Remind him of the pill at {far}.", words.format(near=near, far=far)
+    goes_to_sleep(home, "Remind me in five hours of the pill.", summary="I will.", wake_at=far, intention=plan)
+    replies = iter([tool("message_creator", text="Fine, both."), tool("sleep", summary="Yes.", wake_at=near, intention=said), tool("sleep", summary="Yes.", intention=plan)])
+    home.router.complete_with_failover.side_effect = lambda *a, **k: next(replies)
+    home.handle_creator_input("And in two hours as well!", wake_async=False)
+    state = home.get_being()["state"]
+    assert state["intention"] == f"{plan} ({far} UTC) {said} ({near} UTC)" and in_hours(1.9) < state["alarm"] < in_hours(2.1) and not list(replies)
+
+
+@pytest.mark.parametrize("words", ["Remind him of the bank, he needs his passport.", "The cake first. Remind him of the bank."])
+def test_the_same_text_without_its_hours_does_not_move_a_plan(home, words):  # noqa: F811
+    """Asked whether the plan had moved, she said the text once more and left out the hours, as the tool tells her to keep them. The bank came three hours early."""
+    goes_to_sleep(home, "Remind me in five hours of the bank.", summary="I will.", wake_at=in_words(5), intention=BANK)
+    replies = iter([tool("message_creator", text="Fine."), tool("sleep", summary="Yes.", wake_in_hours=2, intention=words), tool("sleep", summary="Yes.", intention=words)])
+    home.router.complete_with_failover.side_effect = lambda *a, **k: next(replies)
+    home.handle_creator_input("How are you?", wake_async=False)
+    state = home.get_being()["state"]
+    assert without_hours(state["intention"]) == f"{BANK} {words}" and state["intention"].count("UTC)") == 1 and in_hours(1.9) < state["alarm"] < in_hours(2.1) and not list(replies)
 
 
 def test_a_plan_of_small_words_is_asked_about_too(home):  # noqa: F811
@@ -2903,7 +2974,25 @@ AT, NOW = "2026-12-29 18:00 EET", "2026-12-28 13:00 EET"
     ("Нагадати прочитати договір.", "Нагадати прочитати договір. Надіслати договір.", "2026-12-28 15:00 EET", False), ("Remind him of the pill at 18:00.", "Remind him of the pill at 15:00 and at 18:00.", "2026-12-29 15:00 EET", False),
     ("Remind him of the pill.", "Remind him of the pill today, and remind him of the pill tomorrow.", "2026-12-28 15:00 EET", False),
     *(("Remind him of the pill.", f"Remind him of the pill {when}.", "2026-12-28 12:00 EET", again) for when, again in (
-        ("at noon and in the evening", False), ("at midday and tomorrow evening", False), ("in the evening", True), ("tomorrow in the evening", True), ("at noon", True))),
+        ("at noon and in the evening", False), ("at midday and tomorrow evening", False), ("in the evening", True), ("tomorrow in the evening", True), ("at noon", False), ("(today)", False))),
+    *((f"Remind him of the pill {its}.", f"Remind him of the pill at noon and {its}.", "2026-12-28 12:00 EET", False) for its in ("in the evening", "tomorrow at 18:00", "on Tuesday evening")),
+    # lists, and a time as a heading
+    *(("Remind him of the pill.", both, "2026-12-28 15:00 EET", False) for both in (
+        "15:00: remind him of the pill. Tomorrow 18:00: remind him of the pill.", "- Today 15:00 - remind him of the pill\n- Tomorrow 18:00 - remind him of the pill", "Remind him of the pill: today 15:00, tomorrow 18:00.",
+        "Remind him of the pill today at 15:00 / tomorrow at 18:00.", "Remind him of the pill today at 15:00 as well as tomorrow at 18:00.", "Today: remind him of the pill. Tomorrow: remind him of the pill.",
+        "Remind him of the pill today at 15:00 and remind him of the pill tomorrow at 18:00.", "Remind him today at 15:00, and tomorrow at 18:00, of the pill.", "Remind him of the pill tomorrow at 18:00 and today.")),
+    ("Нагадати йому про ліки.", "Сьогодні о 15:00 — нагадати про ліки; завтра о 18:00 — нагадати про ліки.", "2026-12-28 15:00 EET", False), ("Нагадати йому про ліки.", "Нагадати про ліки: сьогодні о 15:00, завтра о 18:00.", "2026-12-28 15:00 EET", False),
+    # what she promises has an `and`, a comma or a colon of its own
+    *((errand, f"{errand[:-1]} {both}.", "2026-12-28 15:00 EET", False) for errand in ("Remind him of the milk and the bread.", "Remind him of the pill, with water.", "Remind him to call Anna: the contract is ready.", "Remind him of the dentist (Dr. Koval).")
+      for both in ("today and tomorrow", "today at 15:00 and tomorrow at 18:00", "today at 15:00, and again tomorrow at 18:00", "(this afternoon, tomorrow at 18:00)")),
+    ("Remind him: pill.", "Today at 15:00: remind him: pill. Tomorrow at 18:00: remind him: pill.", "2026-12-28 15:00 EET", False), ("Нагадати йому про молоко і хліб.", "Нагадати йому про молоко і хліб сьогодні і завтра.", "2026-12-28 15:00 EET", False),
+    *(("Remind him of the milk and the bread.", its, "2026-12-28 15:00 EET", True) for its in ("Remind him of the milk and the bread tomorrow at 18:00.", "He asked me today: remind him of the milk and the bread tomorrow at 18:00.")),
+    # five hours from 13:04 on, and only the day tells the two apart
+    *(("Remind him of the pill.", f"Remind him of the pill {when}.", "2026-12-28 18:04 EET", again) for when, again in (
+        ("today at 18:00 and tomorrow at 18:00", False), ("today at 18:00", False), ("tomorrow at 18:00", True), ("at 18:00", True))),
+    # its time as the home itself writes it, or with `p.m.`
+    *(("Remind him of the pill.", its, "2026-12-28 15:00 EET", True) for its in (
+        "Remind him of the pill at 2026-12-29 18:00 EET.", "2026-12-29 18:00 EET: remind him of the pill.", "Remind him of the pill tomorrow at 6 p.m.", "Remind him of the pill tomorrow at 6:00 p.m. EET.", "Tomorrow: remind him of the pill. Today: nothing.")),
     ("Нагадати йому про ліки.", "Нагадати йому про ліки в обід і ввечері.", "2026-12-28 12:00 EET", False), ("Нагадати йому про ліки.", "Нагадати йому про ліки вдень і ввечері.", "2026-12-28 15:00 EET", False),
     ("Remind him of the pill.", "Remind him of the pill this afternoon and tomorrow.", "2026-12-28 15:00 EET", False),
     ("Remind him of the pill.", "Remind him of the pill. (2026-12-28 15:00 EET) Remind him of the pill. (2026-12-29 18:00 EET)", "2026-12-28 15:00 EET", False),
@@ -2915,6 +3004,9 @@ AT, NOW = "2026-12-29 18:00 EET", "2026-12-28 13:00 EET"
     ("Remind him of the pill.", "Remind him of the pill tomorrow at 18:00, as he asked me today.", "2026-12-28 15:00 EET", True), ("Remind him of the pill.", "Nothing today, tomorrow at 18:00 remind him of the pill.", "2026-12-28 15:00 EET", True),
     ("Remind him of the pill.", "Wake up at 15:00, and remind him of the pill tomorrow at 18:00.", "2026-12-28 15:00 EET", True), ("Remind him of the pill.", "It is 13:00 now. Remind him of the pill tomorrow.", "2026-12-28 15:00 EET", True),
     ("Нагадати йому про ліки.", "Сьогодні він просив: нагадати йому завтра про ліки.", "2026-12-28 15:00 EET", True),
+    # a birthday is `день народження`, and three in the afternoon is `день`, too
+    *(("Привітати Олю з днем народження.", its, "2026-12-28 15:00 EET", True) for its in ("День народження Олі: привітати її.", "Завтра привітати Олю: у неї день народження.")),
+    ("Привітати Олю з днем народження.", "Привітати Олю з днем народження сьогодні вдень і завтра.", "2026-12-28 15:00 EET", False),
     ("Remind him of the bank and the pharmacy.", "First remind him of the bank. Then the pharmacy.", "2026-12-28 15:00 EET", True),
     ("Read the contract.", "Read the contract. Send the contract.", "2026-12-28 15:00 EET", False),
     ("Remind him of the pill tomorrow.", "- Remind him of the pill today\n- Remind him of the pill tomorrow", "2026-12-28 15:00 EET", False),
@@ -2923,6 +3015,37 @@ def test_two_promises_in_one_sentence_are_no_repetition_of_the_first(plan, said,
     """`Remind me tomorrow of the pill.` `And today in two hours as well.` She put both into one sentence, as the home asks, and today nothing came."""
     known = time_words(AT, named)
     assert says_again(plan, said, known, (AT, named, NOW)) == again
+
+
+def test_even_if_he_is_busy_is_no_evening():
+    """`Remind him this evening, too` was no repetition of a plan for tomorrow noon, whatever small words both have."""
+    plan, times = "Remind him of the pill, even if he is busy.", ("2026-12-29 12:00 EET", "2026-12-28 19:04 EET", "2026-12-28 13:04 EET")
+    assert not says_again(plan, "Remind him of the pill this evening, even if he is busy.", time_words(*times[:2]), times)
+
+
+@pytest.mark.parametrize("zone, more", [("CAT", "the cat"), ("EAT", "to eat")])
+def test_the_name_of_a_time_zone_is_no_time_in_a_promise(zone, more):
+    """In Harare and in Nairobi the clocks run on CAT and on EAT. `Remind him of the pill and to eat.` counted as the plan for the pill, said once more."""
+    times = tuple(f"2026-12-{at} {zone}" for at in ("29 18:00", "28 15:00", "28 13:00"))
+    known = time_words(*times[:2])
+    assert not says_again("Remind him of the pill.", f"Remind him of the pill and {more}.", known, times)
+    assert all(says_again("Remind him of the pill.", f"Remind him of the pill {when} {zone}.", known, times) for when in ("at 2026-12-29 18:00", "tomorrow at 18:00", "tomorrow at 6 p.m."))
+    assert not says_again("Remind him of the pill.", f"Remind him of the pill: today at 15:00 {zone}, tomorrow at 18:00 {zone}.", known, times)
+
+
+def test_a_plan_with_a_later_hour_noted_in_it_is_not_said_again_by_its_nearer_half():
+    """At 15:00 she planned to tell him more of the bank, and at 18:00 to remind him of it. She said only the first once more, and the second was gone."""
+    plan, said, near = "Remind him of the bank. (2026-12-29 18:00 EET) Tell him that the bank closes early.", "Tell him that the bank closes early.", "2026-12-28 15:00 EET"
+    known = time_words(near, "2026-12-28 15:30 EET")
+    assert not says_again(plan, said, known, (near, "2026-12-28 15:30 EET", NOW)) and left_out(plan, said, known) == "Remind him of the bank. (2026-12-29 18:00 EET)"
+    assert says_again(plan, f"{said} Remind him of the bank. (2026-12-29 18:00 EET)", known) and not restates(plan, said, known)
+
+
+def test_the_new_time_may_stand_in_the_text_beside_the_same_time_on_the_clock():
+    """With `wake_at` she has said that she means this time, and is asked whether the plan has moved or is meant for both."""
+    times = (AT, "2026-12-28 15:00 EET", NOW)
+    assert says_again("Remind him of the pill.", "Remind him of the pill today at 15:00.", time_words(*times[:2]), times, clock=True)
+    assert not says_again("Remind him of the pill.", "Remind him of the pill today at 15:00 and tomorrow at 18:00.", time_words(*times[:2]), times, clock=True)
 
 
 @pytest.mark.parametrize("now, woke, says, day", [("2026-12-29T00:01", "2026-12-28T23:50", "23:55", "2026-12-29"), ("2026-12-28T18:12", "2026-12-28T18:00", "18:10", "2026-12-29"), ("2026-12-28T18:12", "2026-12-28T18:00", "18:20", "2026-12-29"),
@@ -3024,7 +3147,7 @@ def test_a_kept_promise_is_in_the_database_at_once(home):  # noqa: F811
     home.router.complete_with_failover.side_effect = answer
     home.handle_creator_input("And milk!", wake_async=False)
     state = home.get_being()["state"]
-    assert state["intention"] == "Buy a cake and milk." and in_hours(0.9) < state["alarm"] < in_hours(1.1) and state["plan_until"] == {state["intention"]: state["alarm"]}
+    assert without_hours(state["intention"]) == "Buy a cake. Buy a cake and milk." and in_hours(0.9) < state["alarm"] < in_hours(1.1) and state["plan_until"] == {state["intention"]: state["alarm"]}
 
 
 def test_a_time_that_nobody_can_read_is_asked_about_with_each_letter(home):  # noqa: F811

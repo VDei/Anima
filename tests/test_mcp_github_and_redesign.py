@@ -1000,6 +1000,13 @@ def test_special_ends_of_a_stdio_call(world: World, server_file: str) -> None:
     assert "Saved as page.png" in said["shot"] and "[Image block: image/png]" in said["shot"] and "iVBOR" not in said["shot"]
 
 
+def test_a_call_whose_answer_is_too_large_may_have_been_carried_out(world: World, server_file: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A large picture was made and paid for, and she read only that it was too large, and asked for it once more."""
+    monkeypatch.setattr(mcp_client, "MAX_MCP_RESPONSE_BYTES", 100_000)
+    world.mcp.add_server(name="shot", command=sys.executable, args=[server_file, "shot"])
+    assert "too large. The call may have been carried out." in world.mcp.call_tool("shot", "x", {}) and world.mcp.sync_tools("shot")["ok"]
+
+
 def test_a_server_that_never_starts_has_carried_out_nothing(world: World) -> None:
     world.mcp.add_server(name="broken", command=sys.executable, args=["-c", "import no_such_module"])
     world.mcp.add_server(name="slow", command=sys.executable, args=["-c", "import time; time.sleep(9)"])
@@ -1397,8 +1404,8 @@ SIGN_IN, VERSION = "MCP error (initialize): Sign-in failed: the token has expire
 
 
 @pytest.mark.parametrize("answers, takes, asked, said", [
-    ([RuntimeError(SIGN_IN), ConnectionError("exited early")], 0, 2, "the token has expired"), ([RuntimeError(SIGN_IN), BrokenPipeError()], 0, 2, "the token has expired"), ([RuntimeError(SIGN_IN)], 10, 1, "the token has expired"), ([RuntimeError(SIGN_IN)] * 2, 8, 2, "the token has expired"),
-    ([RuntimeError("MCP error (initialize): Invalid params"), {}], 8, 2, ""),
+    ([RuntimeError(SIGN_IN), ConnectionError("exited early")], 0, 2, "the token has expired"), ([RuntimeError(SIGN_IN), BrokenPipeError()], 0, 2, "the token has expired"), ([RuntimeError(SIGN_IN), TimeoutError("timed out")], 10, 2, "the token has expired"), ([RuntimeError(SIGN_IN)] * 3, 6, 3, "the token has expired"),
+    ([RuntimeError("MCP error (initialize): Invalid params"), {}], 8, 2, ""), ([RuntimeError("MCP error (initialize): Invalid params")] * 2 + [{}], 6, 3, ""),
     ([RuntimeError("MCP HTTP 400: Unknown workspace"), RuntimeError("MCP HTTP 429: Too Many Requests")], 0, 2, "Unknown workspace"), ([RuntimeError("MCP HTTP 401: no key")], 0, 1, "no key"),
     ([RuntimeError(VERSION)] * 3, 8, 3, "Unsupported"), ([RuntimeError(VERSION), RuntimeError(VERSION), {}], 8, 3, ""), ([ConnectionError("exited early")], 0, 1, "exited early"), ([{}], 0, 1, ""),
 ])
@@ -1421,6 +1428,14 @@ def test_the_first_reason_of_a_server_for_its_no_is_told(monkeypatch, answers, t
     else:
         assert mcp_client._shake_hands(send) == seen[-1]
     assert len(seen) == asked
+
+
+def test_a_server_that_says_no_and_then_nothing_has_named_its_reason(world: World) -> None:
+    """He read only that it had given no answer in time."""
+    refuses = "import json; input(); print(json.dumps({'jsonrpc': '2.0', 'id': 1, 'error': {'code': -32000, 'message': 'Sign-in failed'}}), flush=True); input(); input()"
+    world.mcp.add_server(name="mute", command=sys.executable, args=["-c", refuses])
+    said = world.mcp.call_tool("mute", "x", {}, timeout=4.0)
+    assert "MCP error (initialize): Sign-in failed" in said and "carried out" not in said
 
 
 def test_a_local_server_that_knows_only_the_first_version_is_understood(world: World, tmp_path: Path) -> None:

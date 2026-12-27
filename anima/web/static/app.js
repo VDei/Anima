@@ -313,7 +313,7 @@
       copy: "Copy",
       copied: "Copied",
       no_connection: "No connection to the home",
-      model_away: "does not answer",
+      model_away: "no answer since",
       rejected: "rejected",
       cmd_briefing: "Morning briefing now",
       cmd_model: "Switch the model, e.g. /model splash:auto",
@@ -683,7 +683,7 @@
       copy: "Копіювати",
       copied: "Скопійовано",
       no_connection: "Немає зв'язку з домом",
-      model_away: "не відповідає",
+      model_away: "без відповіді з",
       rejected: "відхилено",
       cmd_briefing: "Ранковий брифінг зараз",
       cmd_model: "Змінити модель, наприклад /model splash:auto",
@@ -753,6 +753,17 @@
     http: { name: "custom-http", transport: "http", command: "", args: "", env_keys: "", url: "http://127.0.0.1:8080/mcp", allow_private: true },
   };
 
+  // A browser can refuse these two (one that blocks all cookies does), have none, or have no room. What it does not take lasts as long as the page.
+  const [localStorage, sessionStorage] = ["localStorage", "sessionStorage"].map((name) => {
+    const kept = new Map();
+    const ask = (what) => { try { return what(window[name]); } catch (_) { return null; } };
+    return {
+      getItem: (key) => kept.get(key) ?? ask((store) => store.getItem(key)),
+      setItem: (key, text) => { if (ask((store) => { store.setItem(key, text); return true; })) kept.delete(key); else kept.set(key, String(text)); },
+      removeItem: (key) => { kept.delete(key); ask((store) => store.removeItem(key)); },
+    };
+  });
+
   let lang = localStorage.getItem("anima_ui_lang") || "en";
   let themePref = localStorage.getItem("anima_ui_theme") || "auto";
   let homeState = null;
@@ -766,27 +777,24 @@
   const drafts = new Map();
   // Also in the browser: a phone throws away a page that is not in front, and loads it again later.
   function keepDraft(id, text) {
-    try { sessionStorage.setItem(`anima_draft_${id}`, text); } catch (_) {}  // too long for it
+    sessionStorage.setItem(`anima_draft_${id}`, text);
   }
   const keptDraft = (id) => sessionStorage.getItem(`anima_draft_${id}`) || "";
   // Pictures are too large for that, but he has to know that they are gone.
   function keepNames(id, images) {
-    try { sessionStorage.setItem(`anima_draft_pictures_${id}`, images.map((img) => img.name).join(", ")); } catch (_) {}
+    sessionStorage.setItem(`anima_draft_pictures_${id}`, images.map((img) => img.name).join(", "));
   }
   // Behind which letter he has pressed "Send", as long as the home has not answered.
   function keepSending(id, after, request = null) {
     if (request) unanswered.set(id, request);
-    else unanswered.delete(id);
-    try {
-      const key = `anima_draft_request_${id}`;
-      sessionStorage.removeItem(key);
-      if (after === null) sessionStorage.removeItem(`anima_draft_sent_${id}`);
-      else {
-        sessionStorage.setItem(`anima_draft_sent_${id}`, after);
-        // Attachments cannot be restored after a reload. Never save their bytes here.
-        if (request) sessionStorage.setItem(key, JSON.stringify(pendingImages.length ? { id: request.id } : request));
-      }
-    } catch (_) {}
+    const key = `anima_draft_request_${id}`;
+    sessionStorage.removeItem(key);
+    if (after === null) sessionStorage.removeItem(`anima_draft_sent_${id}`);
+    else {
+      sessionStorage.setItem(`anima_draft_sent_${id}`, after);
+      // Attachments cannot be restored after a reload. Never save their bytes here.
+      if (request) sessionStorage.setItem(key, JSON.stringify(pendingImages.length ? { id: request.id } : request));
+    }
   }
   // Or nothing if she has it already: the page was thrown away after "Send", before the home could answer.
   function unsentDraft(id, letters) {
@@ -809,7 +817,10 @@
     const lost = !sent && names;
     keepNames(id, []);
     if (!sent && !lost && request?.id && request.letter === JSON.stringify([keptDraft(id).trim(), []])) unanswered.set(id, request);
-    else keepSending(id, null);
+    else {
+      unanswered.delete(id);
+      keepSending(id, null);
+    }
     if (sent) keepDraft(id, "");
     if (lost) showToast(`${t("pictures_lost")} ${lost}`);
     return keptDraft(id);
@@ -879,9 +890,10 @@
   }
 
   let toastTimer = null;
+  const inFront = () => [...document.querySelectorAll("dialog[open]")].pop() || document.body;  // a dialog covers everything else
   function showToast(msg) {
     const node = $("toast");
-    ([...document.querySelectorAll("dialog[open]")].pop() || document.body).append(node);  // a dialog covers everything else
+    inFront().append(node);
     node.textContent = String(msg || "");
     node.hidden = false;
     clearTimeout(toastTimer);
@@ -889,12 +901,14 @@
   }
 
   let silence = new AbortController();  // ends what waits for a home that is silent, see connectEvents()
+  let answered = 0;
   async function api(path, opts = {}) {
     const res = await fetch(path, {
       headers: { "Content-Type": "application/json" },
       signal: silence.signal,
       ...opts,
     }).catch(() => { throw new Error(t("no_connection")); });
+    answered = Date.now();
     const data = await res.json().catch(() => { throw new Error(`${t("no_connection")} (HTTP ${res.status})`); });  // a proxy answers with a page of its own
     // A terminal decision consumed the command. Keep its result in Letters
     // and refresh pending approvals even when SMTP could not confirm delivery.
@@ -1292,7 +1306,9 @@
     const statusLabel = t("status_" + status) || status;
     $("being-name").textContent = name;
     if ($("being-avatar")) $("being-avatar").textContent = initialOf(name);
-    $("active-model-label").textContent = `${b.model || homeState?.default_model || "—"}${overview?.model_away ? ` (${t("model_away")})` : ""}`;
+    const away = overview?.model_away ? `⚠ ${t("model_away")} ${localTime(overview.model_away_since)}`.trim() : "";
+    $("open-model-modal").classList.toggle("away", Boolean(away));
+    $("active-model-label").textContent = `${away && `${away}\n`}${b.model || homeState?.default_model || "—"}`;
     $("active-model-label").title = overview?.model_away || "";
     const mood = b.state?.mood ? ` · ${b.state.mood}` : "";
     const next = homeState?.paused ? ` · ${t("status_paused")}` : b.next_wake_at ? ` · ${t("next_wake")} ${localTime(b.next_wake_at)}` : "";
@@ -1464,21 +1480,28 @@
       atts.forEach((a, n) => {
         if (!a?.filename) return;
         const sent = `/api/messages/${m.id}/files/${n}`;
-        const refusal = async () => {  // she may have changed or removed the file since, and only the answer itself says so
-          const res = await fetch(sent);
+        const refusal = async (path = sent) => {  // she may have changed or removed the file since, and only the answer itself says so
+          const res = await fetch(path);
           if (!res.ok) return (await res.json()).error;
           res.body?.cancel();
           return "";
         };
         if (a.kind === "image" || (a.kind === "room_file" && /^image\/(png|jpeg|webp)$/.test(a.mime_type))) {
+          const src = a.kind === "image" ? `/api/media/${encodeURIComponent(a.filename)}` : sent;
+          let tries = 0;
+          const load = () => { pictures.push([img, tries ? `${src}?again` : src]); tries += 1; loadPictures(); };  // Safari does not ask twice for one address
           const img = el("img", { class: "msg-img", alt: a.filename,
-            onerror: async (ev) => {
-              const why = a.kind === "image" ? "" : await refusal().catch(() => "");
-              ev.target.replaceWith(el("span", { class: "msg-file", text: `📎 ${a.filename}${why ? ": " + why : ""}` }));
+            onerror: async () => {
+              if (!img.isConnected) return;
+              const why = await refusal(src).catch(() => null);
+              if (why === "" && tries < 2) return load();  // the line was broken for a moment
+              if (why === null) img.closest(".msg-row").dataset.key = "";  // it still is, and the next refresh draws the letter anew
+              const name = el("span", { class: "msg-file", text: `📎 ${a.filename}${why && a.kind !== "image" ? ": " + why : ""}` });
+              img.replaceWith(name);
+              name.dispatchEvent(new Event("load"));  // it needs room, too
             } });
           imgBox.append(img);
-          pictures.push([img, a.kind === "image" ? `/api/media/${encodeURIComponent(a.filename)}` : sent]);
-          loadPictures();
+          load();
         } else if (a.kind === "room_file") {
           imgBox.append(el("a", { class: "msg-file", href: sent, download: a.filename, text: `📎 ${a.filename}`,
             onclick: () => refusal().then((why) => why && showToast(why)).catch(() => showToast(t("no_connection"))) }));
@@ -2434,7 +2457,7 @@
       const known = letters.findIndex((m) => m.id === next.messages?.[0]?.id);
       if (known > 0) next.messages.unshift(...letters.slice(0, known));
       activeBeingId = id;
-      try { sessionStorage.setItem("anima_shown", id); } catch (_) {}  // a very long draft has filled it
+      sessionStorage.setItem("anima_shown", id);
       overview = next;
       activityData = activity?.being_id === id ? activity : null;
       renderAll();
@@ -2457,7 +2480,7 @@
 
   function renderCircuitSummary() {
     const b = overview?.being;
-    const primary = `${b?.model || homeState?.default_model || "—"}${overview?.model_away ? ` (${t("model_away")}: ${overview.model_away})` : ""}`;
+    const primary = `${b?.model || homeState?.default_model || "—"}${overview?.model_away ? ` (${t("model_away")} ${localTime(overview.model_away_since)}: ${overview.model_away})` : ""}`;
     const bg = b?.background_model || t("role_same");
     const fb = b?.fallback_model || t("role_none");
     $("model-circuit-summary").textContent = `${t("role_primary")}: ${primary}\n${t("role_background")}: ${bg}\n${t("role_fallback")}: ${fb}`;
@@ -2939,6 +2962,7 @@
       refreshInFlight = true;
       try {
         await loadState();
+        if (live[0] === "no_connection") showLive("connected", "");  // some proxies never let the stream begin
       } catch (_) {
       } finally {
         refreshInFlight = false;
@@ -3005,12 +3029,14 @@
       // If the computer of the home goes to sleep, nobody closes the connection. The home says something every five seconds.
       if (!document.hidden && es && es.readyState !== EventSource.CLOSED && Date.now() - heard > 20000) {
         es.close();
-        showLive("no_connection", "");
-        silence.abort();
-        silence = new AbortController();
+        if (Date.now() - answered > 15000) {  // some proxies keep back the news, and nothing else. An answer can be five seconds newer than the last news
+          showLive("no_connection", "");
+          silence.abort();
+          silence = new AbortController();
+        }
       }
       follow();
-      if (!document.hidden && (!homeState || es.readyState !== EventSource.OPEN ||
+      if (!document.hidden && (!homeState || es.readyState !== EventSource.OPEN || Date.now() - heard > 8000 ||
           activityData?.recent_deliveries?.some((item) => item.status === "sending"))) scheduleRefresh();
     }, 5000);
   }
@@ -3104,7 +3130,8 @@
 
   $("chat-input").addEventListener("input", (e) => {
     keepDraft(activeBeingId, e.target.value);
-    keepSending(activeBeingId, null);  // what he types now is another letter, also if it gets the same words
+    unanswered.delete(activeBeingId);  // what he types now is another letter, also if it gets the same words
+    keepSending(activeBeingId, null);
     autoSizeTextarea(e.target);
     updateSlashMenu();
   });
@@ -3144,18 +3171,20 @@
     if ($("slash-menu")) $("slash-menu").hidden = true;
     // The home may have the letter, and only its answer got lost. If he sends it again, it has the same number and arrives once.
     const letter = JSON.stringify([text, imgs]);
-    const id = unanswered.get(recipient)?.letter === letter ? unanswered.get(recipient).id : `${Date.now()}-${Math.random()}`;
+    const before = unanswered.get(recipient);
+    const first = before?.letter === letter ? before : { letter, id: `${Date.now()}-${Math.random()}`, after };
     keepDraft(recipient, input.value);  // also commands selected from the menu
     sending.add(recipient);
-    keepSending(recipient, after, { letter, id });
+    keepSending(recipient, first.after ?? after, first);  // by now it can stand among the letters that he sees
     updateResidentControls();
     try {
       const res = await api("/api/message", {
         method: "POST",
-        body: JSON.stringify({ text: text || "[Image attached]", being_id: recipient, async: true, images: imgs, require_all_images: true, sent_id: id }),
+        body: JSON.stringify({ text: text || "[Image attached]", being_id: recipient, async: true, images: imgs, require_all_images: true, sent_id: first.id }),
       });
       keepDraft(recipient, "");
       keepNames(recipient, []);
+      unanswered.delete(recipient);
       keepSending(recipient, null);  // after an error the home may have the letter all the same
       if (recipient === activeBeingId) {
         input.value = "";
@@ -3473,6 +3502,7 @@
     dlg.addEventListener("click", (e) => {
       if (e.target === dlg && pressed === dlg) dlg.close();
     });
+    dlg.addEventListener("close", () => { if (dlg.contains($("toast"))) inFront().append($("toast")); });  // he may not have read it yet
   }
 
   $("chat-input").value = keptDraft(activeBeingId);

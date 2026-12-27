@@ -7,12 +7,14 @@ import urllib.error
 import urllib.request
 import zoneinfo
 from contextlib import closing
+from unittest.mock import patch
 
 import pytest
 
 from anima import cli
 from anima.config import Config
 from anima.core.world import World
+from anima.providers.base import ProviderError
 from anima.timezones import _first_words, find_zone
 from anima.web.server import create_server
 
@@ -78,6 +80,31 @@ def test_a_calendar_command_of_an_earlier_build_does_not_hold_up_the_other_setti
     home.config.mutate(lambda c: setattr(c, "calendar_cli_cmd", old))
     assert save(calendar_cli_cmd=old, quiet_hours_start=21)[0] == 200 and home.config.quiet_hours_start == 21
     assert save(calendar_cli_cmd=old + " -v")[0] == 400 and home.config.calendar_cli_cmd == old
+
+
+def test_an_embedding_model_without_its_provider_is_saved_only_if_it_gives_vectors(home, save):
+    """`Settings saved`, and no text ever got a vector: a name alone is looked for on Unsloth Studio. Only the log said so."""
+    home.config.mutate(lambda c: setattr(c, "providers", {"attic": {"base_url": "http://127.0.0.1:9/v1"}}))
+    with patch("anima.memory.embeddings.http_json", side_effect=ProviderError("no such model", status=404)) as asked:
+        for name in ("nonsense", "nomic-embed-text", "bge-m3", "text-embedding-3-small", "qwen3-embedding:0.6b", "ollama:"):
+            status, answer = save(embedding_model=name)
+            assert status == 400 and f"'{name}' gives no vector" in answer["error"] and not home.config.embedding_model
+        asked.reset_mock()
+        for name in ("ollama:nomic-embed-text", "gemini-embedding-2", "attic:bge-m3", "unsloth:bge-m3", ""):  # it may not be installed yet
+            assert save(embedding_model=name)[0] == 200 and home.config.embedding_model == name
+        home.config.mutate(lambda c: setattr(c, "embedding_model", "bge-m3"))  # as an earlier build has saved it
+        assert save(embedding_model="bge-m3", quiet_hours_start=21)[0] == 200 and home.config.quiet_hours_start == 21
+        asked.assert_not_called()
+    with patch("anima.memory.embeddings.http_json", return_value={"data": [{"embedding": [0.1, 0.2]}]}):  # he has it on Unsloth Studio
+        assert save(embedding_model="nomic-embed-text")[0] == 200 and home.config.embedding_model == "nomic-embed-text"
+
+
+@pytest.mark.parametrize("studio", [{"api_keys": {"unsloth": "sk-unsloth-1"}}, {"provider_urls": {"unsloth": "http://127.0.0.1:9/v1"}}])
+def test_an_embedding_model_is_saved_together_with_the_key_or_the_address_of_its_server(home, save, studio):
+    """The home asked the server without them, and refused the whole save: `gives no vector`."""
+    with patch("anima.memory.embeddings.http_json", side_effect=ProviderError("no key", status=401)):
+        assert save(embedding_model="bge-m3:latest", **studio)[0] == 400  # `bge-m3` is no provider
+        assert save(embedding_model="nomic-embed-text", **studio)[0] == 200 and home.config.embedding_model == "nomic-embed-text"
 
 
 @pytest.mark.parametrize("phone", [True, False])

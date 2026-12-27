@@ -21,6 +21,7 @@ PREVIEW_HEAD = 1400
 PREVIEW_TAIL = 300
 OFFLOAD_TOOLS = {"read_page", "run_shell", "web_search", "feeds", "browser", "mcp"}
 WEB_UNTRUSTED_TOOLS = frozenset({"read_page", "web_search", "feeds"})
+_CUT_RE = re.compile(r"\.\.\.\[truncated|characters of the output were kept")  # so the tools say it at the end of what they give
 MARKED = "instr(content, '<untrusted_') > 0 AS marked"  # words of others stand in it between marks of their own, as in a letter that she has kept
 
 
@@ -289,7 +290,7 @@ class OutputBuffer:
             text = str(row["content"])
             hits = _places(text, q, max(1, min(12, int(limit or 5))))
             if not hits:
-                cut = " Only its beginning is kept here, so it may stand in the rest." if "...[truncated" in text[-300:] else ""
+                cut = " Only its beginning is kept here, so it may stand in the rest." if _CUT_RE.search(text[-300:]) else ""
                 return f"No matches for '{q}' in output #{output_id}.{cut}"
             safe_label = redact_all_secrets(str(row["label"]), secret)
             self.lookup_verified = self._verified(row)
@@ -316,7 +317,9 @@ class OutputBuffer:
             (fts_q, fts_q, being_id, max(1, min(10, int(limit or 5)))),
         )
         if not rows:
-            return f"No offloaded tool outputs matched '{q}'."
+            cut = [f"#{row['id']}" for row in self.store.query("SELECT id, substr(content, -300) AS tail FROM tool_outputs WHERE being_id = ? ORDER BY id DESC LIMIT 30", (being_id,))
+                   if _CUT_RE.search(row["tail"])]
+            return f"No offloaded tool outputs matched '{q}'." + f" Of {', '.join(cut[:5])} only the beginning is kept here, so it may stand in the rest." * bool(cut)
         self.lookup_verified = any(self._verified(row) for row in rows)
         out_lines = [f"Matches for '{q}' across offloaded outputs:"]
         for r in rows:

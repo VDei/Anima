@@ -10,7 +10,6 @@ Safely handles incoming files (e.g. Telegram documents or room files) with stric
 
 from __future__ import annotations
 
-import codecs
 import contextlib
 import errno
 import hashlib
@@ -34,7 +33,7 @@ from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 from typing import Any, Iterable
 
-from .web import guess_charset, larger_charset, page_text, unescape, visible_text, with_bars
+from .web import decode_text, guess_charset, larger_charset, page_text, unescape, visible_text, with_bars
 
 MAX_DOC_BYTES = 20 * 1024 * 1024
 MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024
@@ -204,11 +203,12 @@ def fitting_charset(raw: bytes, named: str | None) -> str | None:
     if not named or not raw.isascii() and guessed.startswith("utf"):
         return None
     charset = larger_charset(named)
-    try:
-        codecs.getincrementaldecoder(charset)().decode(raw)
-    except (LookupError, ValueError):
+    text = decode_text(raw, charset)  # which knows the names that would unpack a file, or take hours for it
+    read = text.rstrip("\ufffd")
+    # Half a sign at the end is no proof against a name that has read others, nor is an odd byte in a long text. And one in UTF-16 has zeros, at the latest in its line ends.
+    if "\ufffd" in text and 100 * read.count("\ufffd") >= len(read) - len(read.encode("ascii", "ignore")) or charset.startswith("utf-16") and b"\0" not in raw:
         return None
-    return None if charset == "cp1252" and guessed == "cp1251" else named
+    return None if charset == "cp1252" != guessed else named
 
 
 def with_ending(name: str, mime: str, data: bytes) -> str:
@@ -582,7 +582,7 @@ def _extract_pdf_stdlib(raw: bytes, *, max_chars: int) -> tuple[str, int | None,
                 cut = cut or bool(decomp.unconsumed_tail) and bool(_PDF_BT_RE.search(decomp.decompress(decomp.unconsumed_tail, MAX_PDF_STREAM_BYTES)))
         left -= len(stream_data)
         streams.append(stream_data)
-        numbers.append((re.findall(rb"(\d+)\s+\d+\s+obj\b", raw[max(0, m.start() - 340) : m.start()]) or [b""])[-1])
+        numbers.append((re.findall(rb"(\d+)\s+\d+\s+obj\b", raw[max(0, m.start() - 340) : m.start()]) or [b"at %d" % start])[-1])
 
     # Which font a text belongs to is not followed, so one encoding has to do for all of them. Hardly any file names both.
     mac, windows = (any(name in part for part in (raw, *streams)) for name in (b"/MacRomanEncoding", b"/WinAnsiEncoding"))
@@ -594,8 +594,6 @@ def _extract_pdf_stdlib(raw: bytes, *, max_chars: int) -> tuple[str, int | None,
     page_count = len(re.findall(rb"/Type\s*/Page\b(?!s)", listed))
     # A file that was signed or remarked holds the pages of its earlier versions as well. The root of the list says how many there are.
     page_count = min(page_count, max(map(int, re.findall(rb"/Count\s+(\d{1,6})\b", listed)), default=0) or page_count) or None
-    # A page can stand in several streams. It is written if one of them is.
-    first = {part: parts[0] for one in re.findall(rb"/Contents\s*\[([^\]]*)\]", listed) if (parts := re.findall(rb"(\d+)\s+\d+\s+R", one)) for part in parts}
     signs, strange = _pdf_lists([part for part in streams if b"begincmap" in part], codec)
     for number, stream_data in zip(numbers, streams):
         begun = len(collected)
@@ -605,7 +603,7 @@ def _extract_pdf_stdlib(raw: bytes, *, max_chars: int) -> tuple[str, int | None,
             if total_len >= max_chars + 1000:
                 break
         if any(piece.strip() for piece in collected[begun:]):
-            written.add(first.get(number, number))
+            written.add(number)
         if total_len >= max_chars + 1000:
             break
 
@@ -615,8 +613,16 @@ def _extract_pdf_stdlib(raw: bytes, *, max_chars: int) -> tuple[str, int | None,
     if text and (sum(1 for ch in text if ch.isalnum()) < max(4, len(text) // 20) or text.count("\ufffd") > max(3, len(text) // 10)
                  or any(ch.isprintable() and ch not in " \ufffd" for ch in strange.intersection(text))):
         return "", page_count, partial
-    if text and len(written) < (page_count or 0) and not partial:
-        text += f"\n\n[This PDF has {page_count} pages, and text was found on at most {len(written)} of them. The others may be scans.]"
+    # A page can stand in several streams, and share some of them with all others. It is written if one of them is. What no page names is a form on one.
+    # The limits are for a file that is made to fill the memory.
+    count, named = 0, set()
+    pages = itertools.islice(re.finditer(rb"/Contents\s*\[?([\d\sR]{0,9000})", listed), 20_000)
+    for page in sorted({frozenset(one[1].split()[::3]) for one in pages}, key=len, reverse=True):
+        count += not page <= named and not written.isdisjoint(page)  # one without a stream of its own is a page as it was before something was added to it
+        named |= page
+    count += len(written - named)
+    if text and count < (page_count or 0) and not partial:
+        text += f"\n\n[This PDF has {page_count} pages, and text was found on at most {count} of them. The others may be scans.]"
     return text, page_count, partial
 
 
@@ -867,7 +873,8 @@ def _read_paragraphs(data: bytes, kind: str, targets: dict[str, str], counted: s
     raised = -1  # where the words of a raised run begin in the paragraph
     choice: dict[str, Any] = {}  # of a list in a form: its entries, and the number of the chosen one
     fields: list[tuple[list[str], int]] = []  # the fields that have not ended: their code, and where their words begin in the paragraph
-    signs: list[tuple[int, str]] = []  # the signs in a formula that have not ended: where they stand in the paragraph, and what ends them
+    # The signs in a formula that have not ended: where they stand in the paragraph, what ends them, what stands between the parts of a bracket, and how deep they are.
+    signs: list[tuple[int, str, str, int]] = []
     is_text = kind == "odt"  # in a Word file only what stands in a `t`, and not where a picture is or how a field is counted
     coded = False
     about = ""  # the box or the sign of a formula that is being described
@@ -884,7 +891,7 @@ def _read_paragraphs(data: bytes, kind: str, targets: dict[str, str], counted: s
             begun.append((len(lines), []))
             lines.append("")
         elif begun and name in _FORMULA_SIGNS:
-            signs.append((len(begun[-1][1]), "" if name == "nary" else ")"))
+            signs.append((len(begun[-1][1]), "" if name == "nary" else ")", "|" if name == "d" else "", depth))
             begun[-1][1].append(_FORMULA_SIGNS[name])
         elif name in ("checkBox", "dPr", "naryPr"):
             about = name
@@ -893,7 +900,11 @@ def _read_paragraphs(data: bytes, kind: str, targets: dict[str, str], counted: s
         elif about and begun and begun[-1][1] and name in ("default", "checked", "begChr", "chr"):  # `checked` comes last, and holds
             begun[-1][1][-1] = attributes.get("m:val", "") if about != "checkBox" else "\u2610" if attributes.get("w:val") in ("0", "false", "off") else "\u2612"
         elif about and signs and name == "endChr":
-            signs[-1] = signs[-1][0], attributes.get("m:val", "")
+            signs[-1] = signs[-1][0], attributes.get("m:val", ""), *signs[-1][2:]
+        elif about and signs and name == "sepChr":
+            signs[-1] = *signs[-1][:2], attributes.get("m:val", ""), signs[-1][3]
+        elif begun and signs and name == "e" and depth == signs[-1][3] + 1 and len(begun[-1][1]) > signs[-1][0] + 1:  # the B of P(A|B)
+            begun[-1][1].append(signs[-1][2])
         elif begun and name in _BETWEEN_WORDS:
             begun[-1][1].append(_BETWEEN_WORDS[name])
         elif begun and name == "vertAlign" and attributes.get("w:val") == "superscript":
@@ -1106,7 +1117,7 @@ def extract_document_text(
         if raw.startswith(b"{\\rtf"):
             return {"ok": False, "kind": "rtf", "text": "", "pages": None, "truncated": False, "extractor": "", "note": "This is an RTF file, whose text cannot be read here. Ask for it as DOCX, PDF or plain text."}
         # Guard against binary files disguised with a text extension
-        if b"\x00" in raw[:4096] and not guess_charset(raw).startswith("utf-16"):
+        if b"\x00" in raw[:4096] and not (larger_charset(charset) or guess_charset(raw)).startswith("utf-16"):
             return {"ok": False, "kind": "binary", "text": "", "pages": None, "truncated": False, "extractor": "", "note": "File appears to be binary (contains null bytes)."}
         decoded = page_text(raw, charset)
         if suffix in (".html", ".htm") or "html" in mime:

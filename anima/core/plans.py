@@ -37,8 +37,9 @@ asleep back certainly definitely else fail nap rest sleep sure wake waking woke
 встати іншого іншим назад обовязково поспати прокидаюся прокидаюсь прокинутися прокинутись сон спати точно
 встать другого другим никогда ничего обратно обязательно написать поспать проснуться спать
 """.split())
-_AND = frozenset("and also then plus again а и і й та також потім ще ещё еще потом также y e et und dann luego puis poi".split())
-_BESIDE_A_TIME = frozenset("at about by on in the of o about um am a at à a las la le um den на о об в у до for als as well".split())
+# Where one time or one errand ends and the next one begins. The second one can also stand behind a small word: `today and tomorrow`.
+_NEXT_RE = re.compile(r"[.!?;,:](?=\s|\Z)|[\n/&+()]|\s[-\u2013\u2014]\s|\b(?:and|as well as|also|then|plus|again|а|и|і|й|та|також|потім|ще|ещё|еще|потом|также|y|e|et|und|dann|luego|puis|poi)\b", re.IGNORECASE)
+_BESIDE_A_TIME = frozenset("at about by on in the this of o um am a à las la le den на о об в у до for als as well".split())
 # Small words for `recall`, but in a sentence of its own they can make another promise: `Read the contract. Send the contract.`
 _SAYS_SOMETHING = frozenset("""
 after another answer answered answers away before come find get give goes got keep look made make never no not nothing off put read reads say see send sending sends sent take tell
@@ -75,29 +76,56 @@ def time_words(*stamps: str, day: bool = False) -> frozenset[str]:
     return frozenset(words)
 
 
-def names_both(plan: str, said: str, at: str, named: str, now: str) -> bool:
-    """`Remind him of the pill today at 15:00 and tomorrow at 18:00`: a text that promises it for the hour of the plan and for the new one is no repetition of
-    the plan. But in `He asked me today: remind him of the pill tomorrow at 18:00` the day only stands beside it. The three times are written like
-    `2026-12-28 18:00 EET`."""
+def _nearly_at(one: str, other: str) -> bool:
+    """Whether two times on the clock are less than half an hour apart: she says `at 15:00`, and her two hours end at 15:04."""
+    (hour, minutes), (its_hour, its_minutes) = (map(int, time.split(":")) for time in (one, other))
+    return ((hour - its_hour) * 60 + minutes - its_minutes + 30) % 1440 < 60
+
+
+def _time_marks(plan: str, at: str, named: str, now: str) -> tuple[set[str], set[str], set[str]]:
+    """The words that mean the hour of the plan and not the new one, those that mean only the new one, and all that stand for a time. The three times are
+    written like `2026-12-28 18:00 EET`. A word of the plan itself says nothing of the new hour in another form either, as `день` of a birthday."""
+    from ..memory.recall import word_stems
+
     try:
         today, *days = (date.fromisoformat(one[:10]) for one in (now, at, named))
     except ValueError:
-        return False
-    if len(set(re.findall(_HOUR, said))) > 1:  # so the home has put them together
-        return True
-    said = re.sub(_HOUR, " ", said)
-    its, new = (time_words(one) | set(_NEAR_DAYS.get((day - today).days, "").split()) | set(_WEEKDAYS[day.weekday()].split()) | {
+        return set(), set(), set()
+    its, new = (time_words(one) | {one[:10]} | set(_NEAR_DAYS.get((day - today).days, "").split()) | set(_WEEKDAYS[day.weekday()].split()) | {
         word for start, end, words in _PARTS_OF_THE_DAY for word in words.split() if start <= int(one[11:13]) < end or int(one[11:13]) + 24 < end} for one, day in zip((at, named), days))
-    old, fresh, times = its - new, new - its - _words(plan), its | new | _DAYS
-    if not _words(said) & old:
-        return False
-    for sentence in re.split(r"[.!?;:](?=\s|\Z)|\n", said):
-        marks = "".join("n" if word in fresh else "o" if word in old else "+" if word in _AND else "" if word in _BESIDE_A_TIME or word in times else "x" for word in _in_order(sentence))
-        if re.search(r"n\++o|o\++n", marks):  # `today and tomorrow`
-            return True
-        if any(_words(part) & fresh and not _words(part) & old and not own_words(plan, part, frozenset(times)) for part in re.split(r",(?!\d)|\s[-\u2013\u2014]\s", sentence)):
-            return True  # `the pill today, and the pill tomorrow`
-    return False
+    clock = time_words(at, named) if _nearly_at(at[11:16], named[11:16]) else set()  # only the day tells them apart
+    there = {stem for word in _words(plan) if word > "z" for stem in word_stems(word)}  # but `even if` is no evening
+    return its - new - clock, {word for word in new - its - clock - _words(plan) if not there & word_stems(word)}, its | new | _DAYS
+
+
+def names_two_hours(plan: str, said: str, at: str, named: str, now: str, clock: bool = False) -> bool:
+    """`The cake at 15:00 and the bank at 18:00`: whether the hour of the plan stands in a text, and the new one too, exactly or nearly. She has named that
+    already if she has said it as a time on the `clock`, but hours can be a habit. In `Say good morning and ask how it went today` neither of them does."""
+    its, new, _ = _time_marks(plan, at, named, now)
+    words, greeted = _words(said), {word for *_, parts in _PARTS_OF_THE_DAY for word in parts.split()} & _words(plan)
+    return bool(words & its) and (clock or bool(words & new and words & its - greeted) or any(
+        word not in its and re.fullmatch(r"\d\d?:\d\d", word) and _nearly_at(word, named[11:16]) for word in words))
+
+
+def meant_for(plan: str, said: str, at: str, named: str, now: str) -> str:
+    """`both` for `Remind him of the pill today at 15:00 and tomorrow at 18:00`, `new` if it promises that only for the new hour, or nothing: in `He asked me
+    today: remind him of the pill tomorrow at 18:00` the day only stands beside it."""
+    from ..memory.recall import word_stems
+
+    its, new, times = _time_marks(plan, at, named, now)
+    small, tells = frozenset(times | _BESIDE_A_TIME), {stem for word in _REMINDING for stem in word_stems(word)}
+    errand, kinds = own_words(plan, "", small), ""  # P: the promise for the new hour, n: the new hour alone, o: that of the plan, p: the promise without an hour, x: something else
+    for part in _NEXT_RE.split(said):
+        words, missing = _words(part) - _BESIDE_A_TIME, own_words(plan, part, small)
+        # An errand can have an `and` or a comma of its own, as in `the milk and the bread today and tomorrow`. A piece of it is enough if nothing else is said there.
+        promise = not missing or missing < errand and not own_words(part, plan, small)
+        alone = all(word in times or word in _PEOPLE or word_stems(word) & tells for word in words)  # `today at 15:00`, or `remind him` in front of a list
+        if words & new and not words & its:
+            kinds += "P" if promise else "n" if alone else "x"
+        else:
+            kinds += "o" if words & its and not words & new else "p" if promise else "" if alone else "x"
+    found = re.search("P|n[op]|[op]n(?!x)", kinds)  # `today: the pill`, but not `the pill tomorrow, today: nothing`
+    return "" if not found else "both" if _words(said) & its else "new"
 
 
 def _another_promise(plan: str, said: str, small: frozenset[str]) -> bool:
@@ -113,7 +141,8 @@ def _flat(text: str) -> str:
 def _in_order(text: str) -> list[str]:
     from ..memory.recall import _plain  # the memory uses charter.py, which uses this module
 
-    return re.findall(r"\d+(?:[:.]\d+)+|[^\W_]+", re.sub(r"['\u2019\u02bc]", "", _plain(text)))  # 18:30 is one word, and not 18 and 30
+    text = re.sub(r"(?<=\d)(\s?[ap])\.\s?m\b", r"\1m", re.sub(r"['\u2019\u02bc]", "", _plain(text)))  # 6 p.m.
+    return re.findall(r"20\d\d-\d\d-\d\d|\d+(?:[:.]\d+)+|[^\W_]+", text)  # a day is one word, and 18:30, too
 
 
 @lru_cache(maxsize=256)
@@ -157,18 +186,26 @@ def says_more(plan: str, said: str, known: frozenset[str] = frozenset()) -> bool
     return any(own_words(part, "", known) and not own_words(part, said, known) for part in _PARTS_RE.findall(plan))
 
 
-def says_again(plan: str, said: str, known: frozenset[str] = frozenset(), times: tuple[str, ...] = ()) -> bool:
+def _has_one_hour(plan: str, known: frozenset[str]) -> bool:
+    """`Remind him of the bank. (2026-12-28 18:00 EET) Buy a cake.` has two if she wakes up at 16:00."""
+    notes = re.findall(_HOUR, plan)
+    return len(notes) < 2 and all(not known or note[12:17] in known for note in notes)
+
+
+def says_again(plan: str, said: str, known: frozenset[str] = frozenset(), times: tuple[str, ...] = (), clock: bool = False) -> bool:
     """The same, but the text may say more in small words, as in `Next: remind him of the bank, please, as he asked`. All that the plan says stands in it.
-    `times` are those that names_both() wants to know."""
+    `times` are those that meant_for() wants to know. If she has named the new hour as a time on the `clock`, it may stand in the text as well."""
     from ..memory.recall import FILLERS
 
-    small = known | FILLERS | _DAYS | _AROUND | (time_words(times[2]) if times else set())  # `It is 13:00 now.`
-    if times and names_both(plan, said, *times) or _another_promise(plan, said, small):
+    zones = "|".join(re.escape(one[17:]) for one in times if one[17:])
+    bare = re.sub(rf"(?<=[\dm.]) (?:{zones})\b", "", said) if zones else said  # `at 18:00 EET`. Only behind a time, as CAT and EAT are words, too
+    small = known | FILLERS | _DAYS | _AROUND | (time_words(times[2]) | {times[0][:10]} if times else set())  # `It is 13:00 now.`
+    if times and meant_for(plan, bare, *times) not in ("", "new" * clock) or _another_promise(plan, said, small):
         return False
-    return restates(plan, said, known) or len(re.findall(_HOUR, plan)) < 2 and not own_words(plan, said, known) and not own_words(said, plan, small)
+    return restates(plan, said, known) or _has_one_hour(plan, known) and not own_words(plan, said, known) and not own_words(bare, plan, small)
 
 
 def restates(plan: str, said: str, known: frozenset[str] = frozenset()) -> bool:
     """Whether a text says the plan again, maybe in other words or in another order, and nothing else."""
     return not left_out(plan, said, known) and not left_out(said, plan, known) or (
-        len(re.findall(_HOUR, plan)) < 2 and not own_words(plan, said, known) and not own_words(said, plan, known))
+        _has_one_hour(plan, known) and not own_words(plan, said, known) and not own_words(said, plan, known))

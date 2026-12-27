@@ -2,14 +2,17 @@
 
 import contextlib
 import errno
+import io
 import json
 import re
 import socket
 import threading
 import time
 import urllib.error
+import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import Mock, patch
 
 import pytest
@@ -351,13 +354,121 @@ def test_a_computer_that_sleeps_is_unreachable_and_costs_nothing(homes, error):
     real = here.hub._signed_request
 
     def lost(*args, **kwargs):
-        real(*args, **kwargs)
-        raise error
+        answer = real(*args, **kwargs)
+        if kwargs.get("payload"):
+            raise error
+        return answer
 
     with patch.object(here.hub, "_signed_request", side_effect=lost):  # the letter went, only the answer is missing
         assert "unconfirmed" in here.write("mica", "Again")
     with patch.object(here.hub, "_signed_request", side_effect=urllib.error.URLError(error)):
         assert "Peer unreachable" in here.write("mica", "Again")
+
+
+@pytest.mark.parametrize("off", ["hangs up", "is silent", "502", "504", "530"])
+def test_a_home_that_is_off_behind_a_tunnel_or_a_proxy_is_unreachable_and_costs_nothing(homes, monkeypatch, off):
+    """They take the letter all the same. `Verify receipt before resending`, she read, which she cannot do, and a careful resident never wrote again."""
+    here, there = homes("Tess", "Mica")
+    here.world.config.mutate(lambda c: setattr(c, "federation_max_per_hour", 2))
+    real, patience = here.hub._signed_request, [60]  # this computer may be busy
+    monkeypatch.setattr(here.hub, "_signed_request", lambda *args, **more: real(*args, **more | {"timeout": patience[0]}))
+    lost = []
+
+    class Front(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            if there.servers:
+                signed = {name: self.headers[name] for name in ("X-Anima-Timestamp", "X-Anima-Signature")}
+                request = urllib.request.Request(there.url + self.path, body or None, signed, method=self.command)
+                with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=60) as answer:
+                    said = answer.read()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(said)))
+                self.end_headers()
+                self.wfile.write(said)
+                return
+            lost.append(body)
+            if off.isdigit():
+                self.send_error(int(off))
+            elif off == "is silent":
+                self.rfile.read(1)  # until the other side hangs up
+
+        do_GET = do_POST
+
+    front = ThreadingHTTPServer(("127.0.0.1", 0), Front)
+    threading.Thread(target=front.serve_forever, args=(0.01,), daemon=True).start()
+    try:
+        here.hub.add_peer(name="mica", url=f"http://127.0.0.1:{front.server_address[1]}")
+        assert "exchange #1" in here.write("mica", "One")
+        there.sleep()
+        patience[0] = 1 if off == "is silent" else 60
+        assert "Peer unreachable" in here.write("mica", "Two") and not any(lost)  # only a ping has gone, so nothing can arrive later
+        patience[0] = 60
+        there.url = there.open()
+        assert "exchange #2" in here.write("mica", "Two")
+        assert [text for _, text in there.letters()] == ["One", "Two"]
+    finally:
+        front.shutdown()
+        front.server_close()
+
+
+@pytest.mark.parametrize("stops", [False, True])
+def test_a_home_that_hangs_up_with_the_letter_has_it(homes, monkeypatch, stops):
+    """If it had stopped, nobody answered a ping either. `Peer unreachable`, she read, and wrote a letter again that had arrived."""
+    here, there = homes("Tess", "Mica")
+    here.hub.add_peer(name="mica", url=there.url)
+    receive = there.hub.receive_inbox
+
+    def taken(*args, **more):
+        receive(*args, **more)
+        if stops:
+            there.sleep()
+        raise ConnectionResetError
+
+    monkeypatch.setattr(there.hub, "receive_inbox", taken)
+    assert "unconfirmed" in here.write("mica", "Hello") and [text for _, text in there.letters()] == ["Hello"]
+
+
+def test_a_proxy_that_takes_one_request_a_second_gets_a_letter_through(homes, monkeypatch):
+    """The letter came right behind the ping. nginx with `limit_req` and no `burst` then refused each letter, and she read `Peer delivery unconfirmed`."""
+    here, there = homes("Tess", "Mica")
+    connect, came = urllib.request.build_opener, [float("-inf")]
+
+    class Proxy:
+        def __init__(self, *handlers):
+            pass
+
+        def open(self, request, timeout):
+            came.append(time.monotonic())
+            if came[-1] - came[-2] < 1:
+                raise urllib.error.HTTPError(request.full_url, 503, "Service Temporarily Unavailable", {}, io.BytesIO())
+            request.full_url = request.full_url.replace("https://mica.example", there.url)
+            return connect(urllib.request.ProxyHandler({})).open(request, timeout=60)
+
+    here.hub.add_peer(name="mica", url="https://mica.example")
+    monkeypatch.setattr(urllib.request, "build_opener", Proxy)
+    assert "exchange #1" in here.write("mica", "Hello") and [text for _, text in there.letters()] == ["Hello"]
+
+
+@pytest.mark.parametrize("change", ["letters off", "peer removed"])
+def test_no_letter_goes_out_if_he_changes_his_mind_while_the_other_home_is_asked(homes, monkeypatch, change):
+    """The ping can take 15 seconds. He had switched letters off by then, and hers was sent all the same."""
+    here, there = homes("Tess", "Mica")
+    here.hub.add_peer(name="mica", url=there.url)
+    verify = there.hub.verify_request
+
+    def meanwhile(*request):
+        if change == "peer removed":
+            here.hub.remove_peer("mica")
+        else:
+            here.world.config.mutate(lambda c: setattr(c, "federation_enabled", False))
+        return verify(*request)
+
+    monkeypatch.setattr(there.hub, "verify_request", meanwhile)
+    assert "changed before delivery" in here.write("mica", "Hello") and not there.letters()
 
 
 def test_an_answer_tells_who_has_answered(homes):

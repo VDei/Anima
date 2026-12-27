@@ -12,12 +12,12 @@ from typing import Any, Callable
 from ..config import Config
 from ..core.being import one_key
 from ..core.charter import _wake_time, delivered_creator_messages
-from ..core.habits import HabitTracker, _says_nothing, confidence_in, cut_short, texts_in
+from ..core.habits import HabitTracker, _same, _says_nothing, confidence_in, cut_short, texts_in
 from ..providers.base import ProviderError
 from ..providers.router import ModelRouter
 from ..store import Store, utc_now
 from .lint import format_lint_report, lint_memory_graph
-from .recall import MemoryEngine, Question
+from .recall import _LATER, MemoryEngine, Question, _tokenize_hybrid
 
 log = logging.getLogger("anima.dream")
 
@@ -88,6 +88,14 @@ def _has_words(value: Any) -> bool:
     if isinstance(value, (dict, list)):
         return any(map(_has_words, value.values() if isinstance(value, dict) else value))
     return isinstance(value, str) and bool(value.strip())
+
+
+def _anew(subject: str, before: str, now: str) -> bool:
+    """Whether a summary was written anew, so that it holds a good part of what stood there. Otherwise it is only what is new, or says in some way that nothing is.
+    Of a correction or of another language only the model can say so, with `replaces`."""
+    named, whole = Question(subject), before.split(_LATER)[0]
+    held, new = ({part for part, n in _tokenize_hybrid(text, lambda word: not named.word_for(word)).items() if n} for text in (whole, now))
+    return 3 * len(held & new) >= len(held) or len(whole) > 800 and 3 * len(held & new) >= len(new)  # that of an earlier build can be too long to be said again
 
 
 def _of_the_same(before: str, now: str) -> bool:
@@ -211,7 +219,7 @@ def consolidate_sleep(
         "Respond ONLY with valid JSON of this shape:\n"
         '{"insights": ["1 to 3 concise autobiographical insights or lessons"], '
         '"focus_threads": ["up to 4 active questions, curiosities, or ongoing projects"], '
-        '"mental_models": [{"subject": "one of up to 8 persons, projects, or concepts (2-40 chars)", "summary": "concise evolving synthesis of what you have learned (1-3 sentences)", "caveat": "optional short open check, uncertainty, or boundary condition (empty string if none)", "confidence": 0.8}], '
+        '"mental_models": [{"subject": "one of up to 8 persons, projects, or concepts (2-40 chars)", "summary": "concise evolving synthesis of what you have learned (1-3 sentences)", "replaces": false, "caveat": "optional short open check, uncertainty, or boundary condition (empty string if none)", "confidence": 0.8}], '
         + ('"creator_profile": {"routines": ["optional, up to 6 observed daily/weekly habits"], "preferences": ["optional, up to 6 communication or life preferences"], "life_priorities": ["optional, up to 6 ongoing life priorities/projects"], "open_hypotheses": ["optional, up to 4 tentative hypotheses to verify gently"], "no_longer": ["optional entries of the present profile that are over"]}, ' if life_partner_mode else '')
         + '"voice_anchor": "optional 1-2 sentence quote from your own perspective that feels unmistakably like you"}'
     )
@@ -239,7 +247,8 @@ def consolidate_sleep(
     user_msg = (
         f"Who I am right now: {identity.get('name', being_row['name'])} — {'' if stuck else identity.get('narrative', '')}\n"
         f"Previous focus threads: {json.dumps([] if stuck else state.get('focus_threads') or [], ensure_ascii=False)}\n"
-        f"Current mental models (refine if new episodes deepened or changed them; omit unchanged ones):\n{mm_lines}"
+        "Current mental models (refine if new episodes deepened or changed them; omit unchanged ones. A summary that only adds something is put behind the one here. "
+        f"If yours says all that still holds, set `replaces` to true, and it takes its place. That is how something wrong, over, or to be forgotten goes away):\n{mm_lines}"
         f"{habit_section}"
         f"{lint_section}\n\n"
         f"Recent episodes to consolidate:\n\n{digest}"
@@ -300,15 +309,17 @@ def consolidate_sleep(
         for item in _models_in(parsed.get("mental_models"))[:8]:
             if isinstance(item, dict):
                 subj = str(item.get("subject") or "").strip()[:80]
-                summ = cut_short(" ".join(texts_in(item.get("summary"))), 800)
-                caveat = cut_short(" ".join(texts_in(item["caveat"])), 240) if item.get("caveat") is not None else None  # not mentioned, and so not answered either
+                summ = cut_short(" ".join(texts_in(item.get("summary"))).replace(_LATER, "; later: "), 800)
+                caveat = cut_short(" ".join(texts_in(item.get("caveat"))), 240)
+                caveat = None if item.get("caveat") is None or _says_nothing(caveat) else caveat  # not mentioned, and so not answered either
                 known = next((f"{m['subject']} {m['summary']}" for m in existing_models if one_key(m["subject"]) == one_key(subj)), "")
                 if subj and summ and not _says_nothing(summ, known):
-                    mental_models_in.append({"subject": subj, "summary": summ, "caveat": caveat, "confidence": confidence_in(item.get("confidence"), -1)})
+                    mental_models_in.append({"subject": subj, "summary": summ, "caveat": caveat, "confidence": confidence_in(item.get("confidence"), -1),
+                                             "replaces": str(item.get("replaces")).strip().lower() == "true"})
         profile = parsed.get("creator_profile")
         for part in profile if isinstance(profile, list) else [profile]:
             creator_profile_in.update(part if isinstance(part, dict) else {})
-        voice_anchor = cut_short(" ".join(texts_in(parsed.get("voice_anchor"))), 320)
+        voice_anchor = cut_short(" ".join(text for text in texts_in(parsed.get("voice_anchor")) if not _says_nothing(text)), 320)
     else:  # cut off, refused, or only thoughts. A memory is for ever, so none of this may become one, and the wakings wait.
         log.warning("The dream of %s could not be read, so her last wakings leave no memory yet: %s did not write the JSON that it was asked for. "
                     "If this happens again, choose another background model.", being_row["name"], used_model)
@@ -376,10 +387,16 @@ def consolidate_sleep(
             old = next((m for m in known if m["subject"] == mm["subject"]), None) or next(
                 (m for m in known if one_key(m["subject"]) == one_key(mm["subject"]) and _of_the_same(m["summary"], mm["summary"])), None)
             mm["subject"] = old["subject"] if old else mm["subject"]
-            # What the dream has not seen it cannot have refined. And a short sentence without a word of what stood there says in many languages that nothing is new.
-            if old and (mm["subject"] not in {m["subject"] for m in existing_models} or len(old["summary"]) > 2 * len(mm["summary"])
-                        and not Question(old["summary"].replace(mm["summary"], " ")).forms_in(mm["summary"])):
-                mm.update(summary=old["summary"] if mm["summary"] in old["summary"] else f"{old['summary']} {mm['summary']}", caveat=mm["caveat"] or old["caveat"])
+            # What the dream has not seen it cannot have refined. And who only copies the beginning takes nothing back that came later. But who says all of it once
+            # more can have settled the open question.
+            if old and (mm["subject"] not in {m["subject"] for m in existing_models}
+                        or not (mm["replaces"] or _same(mm["summary"], old["summary"]))
+                        and (mm["summary"] in old["summary"] or not _anew(mm["subject"], old["summary"], mm["summary"]))):
+                whole, *later = old["summary"].split(_LATER)
+                later = [*(one for one in later if one != mm["summary"]), *([mm["summary"]] if later or mm["summary"] not in whole else [])]
+                while len(later) > 1 and len(_LATER.join([whole, *later])) > 800:  # so much of it stands in her prompt
+                    del later[0]
+                mm.update(summary=_LATER.join([whole, *later]), caveat=mm["caveat"] or old["caveat"])
             if mm["caveat"] is None:  # not mentioned, and so it stays
                 mm["caveat"] = old["caveat"] if old else ""
             if mm["confidence"] < 0:

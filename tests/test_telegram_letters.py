@@ -965,6 +965,76 @@ def test_a_long_letter_that_the_app_has_cut_goes_to_one_resident(home, telegram)
     assert [name for name, _ in letters(home)][8:] == ["Nora", "Nora"]
 
 
+PICTURE, FILE = {"photo": [{"file_id": "p"}]}, {"document": {"file_id": "d", "file_name": "contract.txt", "mime_type": "text/plain"}}
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["in one answer", "one by one"])
+@pytest.mark.parametrize("comment, behind, got, said", [
+    ("@Nora", [{**PICTURE, "media_group_id": "a", **FORWARDED}] * 3 + [{"text": "900 a month.", **FORWARDED}], ["Nora"] * 5, []),
+    ("@Nora", [{**PICTURE, "media_group_id": "a", **FORWARDED}] * 2 + [{**PICTURE, "media_group_id": "b", **FORWARDED}] * 2, ["Nora"] * 5, []),
+    ("@Nora", [PICTURE, FILE, {"text": "Hello"}], ["Nora"] * 3 + ["Mica"], []), ("@Nora", [{**FILE, "media_group_id": "a"}] * 3, ["Nora"] * 4, []),
+    ("@Mica", [{**FILE, "media_group_id": "a"}] * 3, ["Mica"] * 4, []), ("@Nora", [{**PICTURE, "media_group_id": "a", "caption": "@Mica"}] * 2, ["Nora", "Mica", "Mica"], []),
+    ("@Norra", [PICTURE], [], ["Unknown or ambiguous", "has not reached anybody either"]), ("@Norra", [{**FILE, "media_group_id": "a"}] * 2, [], ["Unknown or ambiguous", "Cannot identify"]),
+    ("@Norra", [{**PICTURE, "media_group_id": "a", **FORWARDED}] * 2 + [{"text": "900 a month.", **FORWARDED}], [], ["Unknown or ambiguous", "Cannot identify", "has not reached anybody either"]),
+    ("@Nora", [{**PICTURE, "date": 9}, {**FILE, "date": 9}], ["Nora", "Mica", "Mica"], []), ("@Nora", [{"voice": {"file_id": "v"}}], ["Nora", "Mica"], []),
+], ids=["an album and a text, forwarded", "two albums, forwarded", "a photo and a file", "files", "files for the other one", "an album with a name of its own",
+        "a wrong name", "a wrong name for files", "a wrong name for an album and a text", "later", "his voice"])
+def test_what_the_app_sends_behind_a_comment_goes_to_whom_it_names(home, telegram, monkeypatch, comment, behind, got, said, split):
+    """`@Nora look`, he wrote and forwarded an album with the text below it. The text went to Mica. And Telegram Desktop makes a message of its own of
+    what he writes under several files: Nora read `both are from the notary`, and the contract went to Mica."""
+    connect(home)
+    create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")
+    monkeypatch.setattr(telegram, "_paired_download", lambda file_id, **kwargs: b"The rent is 900." if file_id == "d" else b"\x89PNG\r\n\x1a\n" + bytes(40))
+    monkeypatch.setattr("anima.channels.telegram.validate_static_image_bytes", lambda data: (True, "image/png", ".png", ""))
+    monkeypatch.setattr(telegram, "_transcribe_voice", lambda audio: "Good morning")
+    all_of_it = [{"message_id": 10 + n, **one, "date": NOW + one.get("date", 0)} for n, one in enumerate([{"text": f"{comment} both are from the notary"}, *behind])]
+    for n, part in enumerate([[one] for one in all_of_it] if split else [all_of_it]):
+        arrive(telegram, *part, first=100 + n)
+    assert [name for name, _ in letters(home)] == got
+    assert len(telegram.sent) == len(said) and all(words in text for words, text in zip(said, telegram.sent))
+
+
+@pytest.mark.parametrize("comment, number, got", [("@Nora", 12, ["Nora", "Nora"]), ("@Norra please keep them", 12, []), ("@Nora", 13, ["Mica", "Mica"])],
+                         ids=["only a name", "a wrong name", "something else in between"])
+def test_the_answer_of_the_bot_does_not_part_files_from_their_comment(home, telegram, monkeypatch, comment, number, got):
+    """The files take a second to come. By then the bot has answered `This message holds only a name`, and the files for Nora went to Mica."""
+    connect(home)
+    create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")
+    monkeypatch.setattr(telegram, "_paired_download", lambda *a, **k: b"The rent is 900.")
+    telegram.sent += [""] * 10  # its answer gets the number 11
+    arrive(telegram, {"text": comment})
+    arrive(telegram, {**FILE, "message_id": number}, {**FILE, "message_id": number + 1}, first=101)
+    assert [name for name, _ in letters(home)] == got and len(telegram.sent) == 11 + 2 * (not got)
+
+
+@pytest.mark.parametrize("sent, said", [
+    ({"text": "@Norra Please water the roses"}, "Unknown or ambiguous recipient"), ({"text": "@Nora"}, "holds only a name"),
+    ({**PICTURE, "media_group_id": "a"}, "Cannot identify one album recipient"), ({"text": "Yes, please", "reply_to_message": {"message_id": 3}}, "Cannot identify a conversation"),
+    ({"text": "/allow_computer 30", "date": -7200}, "hours ago, and it has reached this home only now"),
+], ids=["a wrong name", "only a name", "an album without a name", "a reply to an unknown letter", "a command of the morning"])
+def test_he_is_told_that_a_letter_has_reached_nobody_also_if_telegram_does_not_take_the_answer_at_once(home, telegram, sent, said):
+    """`@Norra Please water the roses`, he wrote. The answer of the bot got a 502, and he took the letter for delivered."""
+    connect(home)
+    create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")
+    sent = {**sent, "date": NOW + sent.get("date", 0)}
+    telegram.answers["sendMessage"] = lambda: refusal(502, "Bad Gateway")
+    with pytest.raises(urllib.error.HTTPError):  # and so it stays with Telegram
+        arrive(telegram, sent, {"text": "Good morning", "message_id": 30})
+    assert not letters(home) and home.store.kv_get("telegram_offset", 0) <= 100
+    telegram.answers.clear()
+    arrive(telegram, sent, {"text": "Good morning", "message_id": 30})
+    assert len(telegram.sent) == 1 and said in telegram.sent[0] and letters(home) == [("Mica", "Good morning")]
+
+
+def test_a_file_behind_a_comment_that_cannot_be_fetched_is_named_to_whom_it_names(home, telegram, monkeypatch):
+    connect(home)
+    create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")
+    monkeypatch.setattr(telegram, "_paired_download", Mock(side_effect=[refusal(400, "Bad Request: wrong file_id"), b"The rent is 900."]))
+    arrive(telegram, {"text": "@Nora both are from the notary"}, FILE, FILE)
+    assert [name for name, _ in letters(home)] == ["Nora"] * 3
+    assert "[Creator sent a file, but it could not be received" in letters(home)[1][1] and "The rent is 900." in letters(home)[2][1]
+
+
 def test_letters_and_commands_go_through_while_she_dreams(home, telegram, monkeypatch):
     connect(home)
     home.computer.grant_access(30)
@@ -1001,10 +1071,11 @@ def test_an_album_without_an_address_is_refused_once(home, telegram):
     create_being_record(home.store, name="Nora", kind="companion", parent_id="primary", model="openai:main")
     photo = {"photo": [{"file_id": "p"}], "media_group_id": "sea"}
     telegram.answers["sendMessage"] = OSError("no network")  # nobody has heard this first refusal
-    arrive(telegram, photo)
+    with pytest.raises(OSError):
+        arrive(telegram, photo)
     telegram.answers.clear()
-    arrive(telegram, photo, photo, photo, first=101)
-    arrive(telegram, photo, {**photo, "media_group_id": "mountains"}, first=104)
+    arrive(telegram, photo, photo, photo)
+    arrive(telegram, photo, {**photo, "media_group_id": "mountains"}, first=103)
     assert not letters(home) and len(telegram.sent) == 2 and all("Cannot identify one album recipient" in text for text in telegram.sent)
 
 
@@ -1109,6 +1180,25 @@ def test_what_he_has_written_himself_elsewhere_is_his_own_word_but_no_command(ho
     assert received[1:3] == [("Nora", "Please cancel the dentist on Friday."), ("Mica", "[Voice message]: please book the train")]
     assert received[4] == ("Mica", "@Nora /model openai:other") and all("<untrusted_external_content" in received[n][1] for n in (3, 5))
     assert home.is_paused() and not telegram.sent and {b["model"] for b in home.list_beings()} == {"openai:main"}
+
+
+def test_letters_that_he_sends_again_by_forwarding_them_go_where_the_home_has_told_him(home, telegram, monkeypatch):
+    """The home asks him to send his letters again, and he forwards them. A name in them is no address, as he may only want to show them to somebody.
+    So the bot says how to do it, and what belongs together is not parted."""
+    connect(home)
+    monkeypatch.setattr(telegram, "_paired_download", lambda *a, **k: b"The rent is 900.")
+    telegram.poll_once()
+    for name in ("", "Nora", "Lea"):
+        if name:
+            create_being_record(home.store, name=name, kind="companion", parent_id="primary", model="openai:main")
+        home.store.kv_set("telegram_last_look:1", time.time() - 62 * 3600)
+        telegram.poll_once()
+    assert ["What you forward goes to Mica, unless you write @ and another name" in text for text in telegram.sent] == [False, True, True]
+    sent = [{"text": "@Nora " + "a" * 2100}, {"text": "@Lea only for you"}, {"text": "@Nora both are from the notary"}, FILE, {"text": "She raises the rent", **FORWARDED}]
+    arrive(telegram, *({**HIS_OWN, **one} for one in sent))
+    assert [name for name, _ in letters(home)] == ["Mica"] * 5 and letters(home)[1][1] == "@Lea only for you"  # and she sees for whom it is
+    arrive(telegram, {"text": "@Lea", "message_id": 40}, *({**HIS_OWN, **one, "message_id": 41 + n} for n, one in enumerate(sent)), first=200)
+    assert [name for name, _ in letters(home)][5:] == ["Lea"] * 5 and "goes to Lea" in telegram.sent[3] and len(telegram.sent) == 4
 
 
 def test_a_comment_on_what_he_forwards_and_a_reply_to_it_are_his_own_word(home, telegram):

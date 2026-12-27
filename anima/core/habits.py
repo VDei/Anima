@@ -28,14 +28,16 @@ _NO_WORDS = frozenset(
 _THINGS_OF_THE_FORM = frozenset(
     "routine routines preference preferences habit habits priority priorities hypothesis hypotheses observation observations insight insights information data evidence pattern patterns "
     "entry entries item items detail details change changes changed update updates updated nothing none unchanged same applicable observed noted noticed detected identified recorded "
-    "thread threads topic topics "
-    "змін зміни звичок звички вподобань вподобання уподобань пріоритетів пріоритети інформації даних спостережень рутин рутини розпорядку нового нових помічено виявлено тем теми "
-    "изменений изменения привычек привычки предпочтений информации данных тем нового новых замечено выявлено zmian nawyków tematów informacji nowych nowego "
+    "thread threads topic topics fact facts "
+    "змін зміни звичок звички вподобань вподобання уподобань пріоритетів пріоритети інформації даних спостережень рутин рутини розпорядку нового нових помічено виявлено тем теми гіпотез гіпотези висновків висновки змінилося змінилось "
+    "изменений изменения привычек привычки предпочтений информации данных тем нового новых замечено выявлено наблюдений гипотез выводов изменилось zmian nawyków tematów informacji nowych nowego "
     "änderungen änderung veränderungen routinen gewohnheiten vorlieben themen erkenntnisse neues neuen informationen cambios cambio rutinas hábitos temas nuevas nuevos novedades información "
     "nouveau nouvelles nouvelle changement changements habitudes sujets informations cambiamenti cambiamento abitudini temi nuove nuovi novità informazioni".split())
 _WORDS_OF_THE_FORM = _NO_WORDS | _THINGS_OF_THE_FORM | frozenset(
     "there any new other further additional significant major notable noteworthy meaningful real clear specific particular concrete relevant enough yet so far as before at all still "
     "remain remains remained stay stays existing current previous expressed needed provided active moment happened gained learnt arose determine "
+    "recent latest life open verify consolidate revealed occurred on by "
+    "останні останніх епізоди епізодів епізодах цей цих період життєвих новой последние последних эпизоды эпизодов этот период жизненных существенных "
     "залишаються залишилися залишається спостерігалося спостерігалось дізналася дізналась нової все усе "
     "обнаружено наблюдалось появилось пока сегодня было были есть него нем о за эту ночь остаются zaobserwowano zauważono pojawiło się ma są dziś tej nocy "
     "es gibt gab wurden wurde beobachtet festgestellt heute dieser nacht bisher die den zu hay hubo se observaron observado ha han detectado por ahora hoy en de la los las "
@@ -51,10 +53,10 @@ _NEWS = frozenset("information data update updates change changes changed detail
 
 
 def _says_nothing(text: str, known: str = "") -> bool:
-    """`No new information about his wife Olena.` says nothing either, if the `known` text speaks of her. But `He has no routine` does, if he had one."""
+    """`No new information about his wife Olena.` says nothing either, if the `known` text speaks of her. But `He has no routine` does, if he had one, and `No change of school` if it speaks of that change."""
     words, there = (set(re.findall(r"[\w']+", re.sub(r"\b(?:this|last|past)\s+(?:night|week|day|month)s?\b|'s\b", " ", one.casefold().replace("\u2019", "'")))) for one in (text, known))
     things = _THINGS_OF_THE_FORM if words <= _WORDS_OF_THE_FORM else _NEWS
-    return bool(words & _NO_WORDS and words & things) and words <= _WORDS_OF_THE_FORM | there
+    return bool(words) and words <= _NO_WORDS or bool(words & _NO_WORDS and words & things - there) and words <= _WORDS_OF_THE_FORM | there
 
 
 _NOTHING = {"", "-", "none", "null", "n/a", "nothing", "nothing new", "unchanged", "no change", "no changes", "as before", "unknown", "tbd", "як раніше", "як і раніше", "усе як раніше", "все як раніше"}
@@ -325,7 +327,7 @@ class HabitTracker:
         # Read and write under one lock, or the slower of two writers undoes the other.
         with self.store.tx():
             prof.update(self.get_snapshot(being_id).get("profile") or {})
-            known = {key: entries for key, entries in prof.items() if isinstance(entries, list)}
+            known = {key: [text for text in entries if not _says_nothing(text)] for key, entries in prof.items() if isinstance(entries, list)}  # earlier builds have saved some of these
             for ended in texts_in(updates.get("no_longer")):  # only of what the home knew before: what has taken its place is said in much the same words
                 same = any(_same(text, ended) for entries in known.values() for text in entries)
                 for key, entries in known.items():

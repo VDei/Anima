@@ -713,9 +713,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             print(f"[FAIL] Home database {cfg.db_path} is damaged: {' '.join(said.split())}", file=sys.stderr)
             sound = next((copy for copy in _copies(cfg) if not damage_in(copy)), None)
             print(f"       Newest sound daily copy: {sound or f'none in {cfg.backups_dir}'}", file=sys.stderr)
-            if sound:  # an old -wal file that stays there would be written into the copy
-                print(f"       To go back to it: stop the home, move anima.db, anima.db-wal and anima.db-shm to another folder, "
-                      f"and copy this file to {cfg.db_path}.", file=sys.stderr)
+            if sound:  # an old -wal file that stays there would be written into the copy. By the name of the folder the bot knows that letters are lost
+                print(f"       To go back to it: stop the home, move anima.db, anima.db-wal and anima.db-shm to a new folder "
+                      f"{cfg.home / time.strftime('damaged-%Y%m%d-%H%M%S')}, and copy this file to {cfg.db_path}.", file=sys.stderr)
             return 1
         being = w.ensure_initialized()
         print(f"[OK] Home database: {w.config.db_path}")

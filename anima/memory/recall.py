@@ -129,9 +129,11 @@ we well went were what when where whether which while who whose why will with wi
 ответь отправь очень пожалуйста помнишь после потом почему привет прислал прислала прочитай себя сегодня сейчас скажи снова спасибо старая старое старую
 старые старый так также там тебе тебя теперь тоже только тут хорошо хочу чего чем что чтобы эти это этого этой этом этот эту
 """.split())
+# Those of them that say something in a short question: `Will birthday`, `New Year`, `Нова пошта`.
+_ALSO_NAMES = frozenset("little long will new old нова нове новий новим нових нові новій нову стара старе старий старі "
+                        "новая новое новую новые новый старая старое старую старые старый".split())
 # Those of them that somebody may ask for in another form. The others only look like forms of something: not and notes, від and вода.
-_ALSO_NAMES = frozenset("little long will".split())  # `Will birthday`
-_NOUNS = frozenset("answer answers morning night thing things time way відповідь день ніч раз ранку час ответ".split())
+_NOUNS = frozenset("answer answers morning night thing things time way відповідь день ніч раз ранку час ответ".split()) | {word for word in _ALSO_NAMES if word > "z"}
 # From here on stand the scripts that the indexes do not cut into words, as Chinese, or cut into single letters, as Hindi. And the emoji that
 # are younger than the tables of SQLite, which takes them for letters.
 _UNCUT = "\u0590"
@@ -284,7 +286,9 @@ class Question:
     def answer(self, text: str) -> tuple[float, int]:
         """How much of the question a text covers, from 0 to 1, and the place where most of its words stand together."""
         text = _plain(text)
-        found = [(m.start(), word, 1.0 if token == word else 0.9) for m in _TOKEN_RE.finditer(text)
+        # In Ukrainian a name stands in another case each time, and says no less in it. But in English `bills` are not Bill.
+        # Nor is маркетинг Марк, which only begins with the same letters.
+        found = [(m.start(), word, 1.0 if token == word else 0.97 if word[0] > "z" and word_stems(token) & word_stems(word) else 0.9) for m in _TOKEN_RE.finditer(text)
                  if m.group()[0] in self._initials and (word := self.word_for(token := _MARKS_RE.sub("", m.group())))]
         found.extend((m.start(), word, 1.0) for word, same in self.numbers.items() for m in same.finditer(text))
         for word in self.words:
@@ -336,7 +340,7 @@ def foreign_words(text: str, start: int, end: int) -> bool:
 
 
 def cut_out(text: str, start: int, end: int) -> str:
-    """A part of a text. If it lies within the words of somebody else, it keeps the marks around them."""
+    """A part of a text. If it lies within the words of somebody else, it keeps the marks around them, and the `>` of a line that is quoted."""
     opened = before = None
     first, last = start, end
     for tag in _MARK_RE.finditer(text):
@@ -349,12 +353,15 @@ def cut_out(text: str, start: int, end: int) -> str:
             opened = None
         if tag.start() < start:
             before, first = opened, max(start, tag.end())
-    part = text[first:last].strip()
+    bars = re.match("[> ]*", text[text.rfind("\n", 0, first) + 1:first])[0]
+    part = f"{bars}{text[first:last]}".strip()
     if before:
         part = f"{before[0]}\n{part}"
     if opened:
         part += f"\n</{opened[2]}>"
-    return f"{'… ' if start else ''}{part}{' …' if end < len(text) else ''}"
+    # What is quoted has its lines for itself, or the words that follow on one of them would count as quoted, too.
+    lead, trail = "…\n" if part.startswith(">") else "… ", " …\n" if part.rpartition("\n")[2].startswith(">") else " …"
+    return f"{lead if start else ''}{part}{trail if end < len(text) else ''}"
 
 
 def excerpt(text: str, at: int, size: int) -> str:
@@ -368,6 +375,7 @@ def excerpt(text: str, at: int, size: int) -> str:
 
 
 WORDS_WEIGHT = 0.65  # the score of a text in which all words of a question stand
+_LATER = " \u00b7 later: "  # between what a night has written of somebody as a whole and what later ones had to add. She reads it, too
 _LETTER_COLUMNS = "m.id, m.sender_type, m.sender_id, m.recipient_type, m.recipient_id, m.content, m.attachments, m.created_at, b.name AS other"
 # What she has written, or has read. A peer can have the name of a resident, so the types count as well.
 _LETTER_OF_HERS = (
@@ -657,11 +665,12 @@ class MemoryEngine:
         positions = self.store.query(
             f"SELECT id, topic, stance, reasoning, confidence, counterargument, updated_at, {POSITION_HISTORY} FROM positions WHERE being_id = ?", (being_id,))
         models = self.store.query(
-            "SELECT id, subject, summary, caveat, confidence, evidence_count, updated_at FROM mental_models WHERE being_id = ?", (being_id,))
+            "SELECT id, subject, summary, caveat, confidence, evidence_count, updated_at, replace(summary, ?, ' ') || ' ' || caveat AS words "
+            "FROM mental_models WHERE being_id = ?", (_LATER, being_id))  # `See you later!` asks for none of them
         for row in positions:
             question.count(f"{row['topic']} {row['stance']} {row['reasoning']} {row['counterargument']} {row['held_before'] or ''} {row['changed_by'] or ''}")
         for row in models:
-            question.count(f"{row['subject']} {row['summary']} {row['caveat']}")
+            question.count(f"{row['subject']} {row['words']}")
         # Nothing can be weighed before it is known everywhere how rare each word is.
         q_vec = _tokenize_hybrid(" ".join(question.words), question.weigh)
 
@@ -839,8 +848,8 @@ class MemoryEngine:
         # Also check Living Mental Models (full untruncated summary + caveat)
         for mrow in models:
             caveat_txt = (mrow.get("caveat") or "").strip()
-            sim = _cosine(q_vec, _tokenize_hybrid(f"{mrow['subject']} {mrow['summary']} {caveat_txt}"))
-            mscore = max(sim * 0.92, self._by_words(question, mrow["subject"], f"{mrow['summary']} {caveat_txt}")[0])
+            sim = _cosine(q_vec, _tokenize_hybrid(f"{mrow['subject']} {mrow['words']}"))
+            mscore = max(sim * 0.92, self._by_words(question, mrow["subject"], mrow["words"])[0])
             if mscore > 0.07:
                 full_txt = (
                     f"Mental model '{mrow['subject']}' (confidence {float(mrow['confidence']):.0%}, "
@@ -904,18 +913,23 @@ class MemoryEngine:
                 ends = re.search(r"[.!?\n]", m["content"][at:])
                 asks = bool(ends) and ends[0] == "?"
                 if worth >= 0.3 or evenly.answer(said)[0] >= 0.3:
-                    hits.append((round(worth, 1), not asks, m["id"], m, at))
+                    hits.append((round(worth, 1), not asks, m["id"], m, at, worth))
             if not unsaid or len(found) < most:
                 break  # otherwise those that have the words only around them can have hidden a longer letter
         different: dict[str, tuple[float, dict[str, Any], int]] = {}
         # Among equals an answer helps more than a letter that asks the same, and the newest most.
-        for worth, _, _, m, at in sorted(hits, key=lambda hit: hit[:3], reverse=True):
+        for worth, _, _, m, at, _ in sorted(hits, key=lambda hit: hit[:3], reverse=True):
             different.setdefault(m["content"], (worth, m, at))
+        shown = list(different.values())[:limit]
+        if hits:  # Ян is not Яна: however often newer ones name her, that with the very word stays among them
+            worth, _, _, m, at, _ = max(hits, key=lambda hit: (*hit[:2], hit[5], hit[2]))
+            if m["content"] not in list(different)[:limit]:
+                shown[-1] = (worth, m, at)
         return [{
             "source": "message", "id": m["id"], "created_at": m["created_at"], "score": round(WORDS_WEIGHT * worth, 4),
             "text": f"{_who(m, being_id)}:{_pictures(m, being_id)} {excerpt(m['content'], at, 1200)}"
                     + (f" (`recall(query='message #{m['id']}')` shows all of it)" if len(m["content"]) > 1200 else ""),
-        } for worth, m, at in list(different.values())[:limit]]
+        } for worth, m, at in shown]
 
     def letter(self, being_id: str, message_id: int) -> dict[str, Any] | None:
         """One of her own letters by its number."""

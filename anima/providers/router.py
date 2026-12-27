@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import logging
 import re
 import socket
 import threading
 import time
 import urllib.parse
+from datetime import datetime
 from typing import Any
 
 from ..config import PROVIDER_PRESETS, Config
+from ..store import utc_now
 from ..tools.web import redact_all_secrets
 from .anthropic import complete_anthropic
 from .base import ProviderError, Reply, parse_model_spec
@@ -92,6 +95,10 @@ def _numbered_calls(messages: list[dict[str, Any]], model: str) -> list[dict[str
     return out
 
 
+def _days_between(one: str, other: str) -> float:
+    return (datetime.fromisoformat(other) - datetime.fromisoformat(one)).total_seconds() / 86_400
+
+
 def _tcp_reachable(url: str, timeout: float = 1.5) -> bool:
     try:
         p = urllib.parse.urlparse(url)
@@ -117,7 +124,7 @@ class ModelRouter:
         self._resolved_for: dict[str, tuple[Any, ...]] = {}  # configured URLs the resolved one was picked from
         self._cooldowns: dict[str, tuple[float, Any]] = {}  # model_spec -> monotonic timestamp until retry, and the way_to() it that got there
         self._in_vain: dict[str, float] = {}     # the same for a model that was asked in its cooldown, and had not recovered
-        self._away: dict[str, tuple[float, float, str]] = {}  # models in whose place another one goes on: their first and last failure since they have answered, and its reason
+        self.lost: dict[str, dict[str, str]] = {}  # models that have failed since they have answered, see away(). World keeps it over a restart
 
     @property
     def _last_resolved_spec(self) -> str:
@@ -136,22 +143,31 @@ class ModelRouter:
                 self._cooldowns.pop(model_spec, None)
                 self._in_vain.pop(model_spec, None)
 
-    def away(self, model_spec: str = "", *, days: float = 0.0) -> dict[str, str]:
-        """The models that do not answer, and why. A key that was revoked would go unnoticed, and the backup can be the one that costs."""
+    def away(self, model_spec: str = "", *, days: int = 0) -> dict[str, dict[str, str]]:
+        """The models that do not answer: `since` when, the `last` time, and what was `said`. A key that was revoked would go unnoticed, and the backup can
+        be the one that costs. With `days` those that have failed for so long, and lately: he can have left one alone since."""
         with self._state_lock:
-            return {spec: said for spec, (first, last, said) in self._away.items() if model_spec in ("", spec) and last - first >= days * 86_400}
+            lost = {spec: dict(one) for spec, one in self.lost.items() if model_spec in ("", spec)}
+        return {spec: one for spec, one in lost.items() if one["way"] == self._mark_of(spec) and (
+            not days or _days_between(one["since"], one["last"]) >= days and _days_between(one["last"], utc_now()) < 1)}
+
+    def _mark_of(self, model_spec: str) -> str:
+        """Another one as soon as he has entered another key or address. What was said before counts no more then."""
+        return hashlib.sha256(repr(self.way_to(model_spec)).encode()).hexdigest()
 
     def _note_failure(self, model_spec: str, exc: ProviderError) -> None:
-        said, now = redact_all_secrets(" ".join(str(exc).split()))[:300], time.monotonic()
+        said, now, way = redact_all_secrets(" ".join(str(exc).split()))[:300], utc_now(), self._mark_of(model_spec)  # a sign-in can have ended with this request
         with self._state_lock:
-            first, _, before = self._away.get(model_spec, (now, now, ""))
-            self._away[model_spec] = first, now, said
-        if said[:60] != before[:60]:
+            before = self.lost.get(model_spec) or {}
+            since = min(before["since"], now) if before.get("way") == way else now  # the clock can have been fast
+            self.lost[model_spec] = {"since": since, "last": now, "said": said, "way": way}
+        if said[:60] != before.get("said", "")[:60]:
             log.warning("%s does not answer, so the next model is asked: %s", model_spec, said)
 
-    def _has_answered(self, model_spec: str) -> None:
+    def has_answered(self, model_spec: str) -> None:
+        """It is in order, or he has chosen it anew."""
         with self._state_lock:
-            self._away.pop(model_spec, None)
+            self.lost.pop(model_spec, None)
 
     def _in_cooldown(self, model_spec: str) -> bool:
         with self._state_lock:
@@ -225,13 +241,14 @@ class ModelRouter:
                     return reply, used_spec
                 exc.failures = [(spec, exc)]
                 raise
-            self._has_answered(spec)
+            self.has_answered(spec)
             return reply, (self._last_resolved_spec or spec)
 
         # Those in cooldown come last, but before the caller cuts a letter short for the others. If all are, the usual order holds.
         active = [m for m in ordered if not self._in_cooldown(m)]
         plan = [*active, *(m for m in ordered if m not in active and not self._asked_in_vain(m))] or ordered
         regular = list(active or plan)
+        once_more = [m for m in active if m != regular[-1]]  # the last one gets its second attempt at once
         errors: list[tuple[str, ProviderError]] = []
         refused_fallback: tuple[Reply, str] | None = None
         with_tools = bool(tools)
@@ -253,7 +270,7 @@ class ModelRouter:
                 reply.without_tools = with_tools and not tools
                 used_spec = self._last_resolved_spec or spec
                 self.clear_cooldown(spec)
-                self._has_answered(spec)
+                self.has_answered(spec)
                 if is_last and not mute or not is_model_refusal(reply):
                     return reply, used_spec
                 # Keep this healthy model out of cooldown, but try next (e.g. uncensored local) model for this turn
@@ -271,20 +288,24 @@ class ModelRouter:
                     self._mark_cooldown(spec, exc, way)
                 else:  # its rest gets no longer, but it is not asked again so soon
                     self._mark_in_vain(spec)
-                limited = next((one for one in errors if one[0] in active and one[1].status == 429 and one[1].retry_after <= 60), None)
+                unread = all(one.outage or not one.refused or one.wants_no_tools for _, one in errors)
+                again = next((one for one in errors if one[1].retry_after <= 60 and (one[0] in active and unread if one[1].status == 429 else (
+                    one[0] in once_more and one[1].retryable and one[1].status != 408))), None)
                 mute = [name for name, said in errors if tools and said.wants_no_tools]
-                if is_last and limited and refused_fallback is None and all(said.outage or not said.refused or said.wants_no_tools for _, said in errors):
-                    # Nobody has read this request, and a limit per minute is soon over. So wait for it, once, as above.
-                    time.sleep(limited[1].retry_after or 20.0)
-                    errors.remove(limited)
-                    active.remove(limited[0])
-                    plan.append(limited[0])
+                if is_last and again and refused_fallback is None:
+                    # If nobody has read this request, a limit per minute is soon over. And an overloaded service, a line that was gone for a moment, or a call
+                    # that the model has spoilt is no reason to let the letter wait or to cut it, only because the backup is asleep. So ask once more, as above.
+                    time.sleep(again[1].retry_after or (20.0 if again[1].status == 429 else 2.0))
+                    errors.remove(again)
+                    (active if again[1].status == 429 else once_more).remove(again[0])
+                    plan.append(again[0])
                     continue
             if is_last and mute:  # no model that can call tools has given an answer. These can at least write
                 tools, errors = None, [one for one in errors if one[0] not in mute]
                 plan += mute
         if refused_fallback is not None:
             return refused_fallback
+        errors.sort(key=lambda one: plan.index(one[0]))  # in the order in which they were asked first
         # An objection to the request says more than another model that is away, or that is still over its limit.
         said = [exc for spec, exc in errors if spec in regular or (exc.refused and exc.status != 429)]
         objection = max(reversed(said), key=lambda exc: (exc.refused, not exc.unreachable))
@@ -311,7 +332,7 @@ class ModelRouter:
         spec = parse_model_spec(model_spec)
         settings, api_key = self._snapshot(spec.provider)
         account = self.chatgpt.status() if settings.get("kind") == "chatgpt" else {}
-        return spec.full, settings, api_key, account.get("connected"), account.get("email")
+        return spec.full, settings, api_key, account.get("connected"), account.get("auth_epoch")
 
     def problem_with(self, model_spec: str, *, key_too: bool = False) -> str:
         """Why this model cannot work here, or "". With `key_too` also if only its key or the sign-in is missing, which can still come."""

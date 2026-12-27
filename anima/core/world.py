@@ -14,7 +14,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Callable
+from typing import Any, BinaryIO, Callable, Iterator
 
 from ..animals import AnimalHouse
 from ..config import Config
@@ -34,6 +34,7 @@ from ..tools.mcp_client import MCPManager
 from ..tools.skills import SkillManager
 from ..tts import CHIRP3_VOICES, TTSEngine, clamp_speaking_rate, normalize_voice_name
 from .being import POSITION_HISTORY, BeingRoom, create_being_record, recover_model_default, resolve_being, save_model_default
+from .charter import _wake_time
 from .episode import run_episode
 from .habits import HabitTracker
 from .monitors import MonitorEngine
@@ -124,6 +125,17 @@ class DuplicateCommand(RuntimeError):
     """The same web submission already claimed its action."""
 
 
+@contextlib.contextmanager
+def although_the_disk_is_full() -> Iterator[None]:
+    """What cannot be saved there must neither keep the home from starting nor its heartbeat from making room. A database that is locked is not asked again."""
+    try:
+        yield
+    except sqlite3.OperationalError as exc:
+        if "locked" in str(exc):
+            raise
+        log.warning("Nothing can be saved now: %s", exc)
+
+
 class HomeInUse(RuntimeError):
     """Another process runs this home already."""
 
@@ -149,6 +161,7 @@ class World:
         self.embeddings = EmbeddingClient(self.store, config)
         self.memory = MemoryEngine(self.store, embeddings=self.embeddings)
         self.router = ModelRouter(config)
+        self.router.lost.update(self.store.kv_get("lost_models") or {})
         self.animals = AnimalHouse(self.store, config)
         self.feeds = FeedManager(self.store)
         self.computer = ComputerController(self.store, config)
@@ -178,7 +191,7 @@ class World:
         self._sub_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._more_letters_until = 0.0
-        self._model_chosen: int | None = None
+        self._model_chosen = self.store.kv_get("model_chosen")
         self._clock = time.time(), time.monotonic()  # at the end of the last heartbeat
         self._opened = self._clock[1]
         self._network_from = 0.0  # monotonic time from which the network is probably there, see _look_at_the_clock()
@@ -272,6 +285,8 @@ class World:
 
         An empty role meant "as the home has it". Now it means "none", so keep only those that the creator has cleared.
         """
+        if self.store.kv_get("upgrade:shared_models"):
+            return
         with self.store.tx() as c:
             if self.store.kv_get("upgrade:shared_models"):
                 return
@@ -289,15 +304,26 @@ class World:
             self.store.kv_set("upgrade:shared_models", True)
 
     def _newest_habits_first(self) -> None:
-        """Once after an upgrade. Earlier builds have kept the order of the model, which writes the newest last, and what stands last is the first to go."""
+        """Once after an upgrade: what stands last in his profile is the first to go, and in earlier builds that could be the oldest entry or the newest one.
+
+        The journal has what each night has read and written, so an entry is as old as the first night that knows it. One that none knows is of the last night,
+        which can have written it in other words.
+        """
+        if self.store.kv_get("upgrade:habits_by_age"):
+            return
         with self.store.tx() as c:
-            if self.store.kv_get("upgrade:newest_first"):
+            if self.store.kv_get("upgrade:habits_by_age"):
                 return
             for row in self.store.query("SELECT being_id, profile FROM creator_habits"):
+                def since(entry: Any, being_id: str = row["being_id"]) -> int:
+                    quoted = json.dumps(json.dumps(entry, ensure_ascii=False), ensure_ascii=False)[1:-1]  # as it stands there: JSON in a text that is JSON itself
+                    night = self.store.query_one("SELECT id FROM episodes WHERE being_id = ? AND trigger = 'dream' AND instr(messages, ?) ORDER BY id LIMIT 1", (being_id, quoted))
+                    return night["id"] if night else 2**63
+
                 with contextlib.suppress(ValueError, AttributeError):  # damaged
-                    profile = {key: entries[::-1] if isinstance(entries, list) else entries for key, entries in json.loads(row["profile"] or "{}").items()}
+                    profile = {key: sorted(entries, key=since, reverse=True) if isinstance(entries, list) else entries for key, entries in json.loads(row["profile"] or "{}").items()}
                     c.execute("UPDATE creator_habits SET profile = ? WHERE being_id = ?", (json.dumps(profile, ensure_ascii=False), row["being_id"]))
-            self.store.kv_set("upgrade:newest_first", True)
+            self.store.kv_set("upgrade:habits_by_age", True)
 
     def list_beings(self) -> list[dict[str, Any]]:
         rows = self.store.query("SELECT * FROM beings ORDER BY CASE WHEN id = 'primary' THEN 0 ELSE 1 END, created_at ASC")
@@ -379,7 +405,6 @@ class World:
             if problem := self.router.problem_with(cleaned):
                 raise ValueError(problem)
             full, prov, mname = spec.full, spec.provider, spec.model
-            self.router.clear_cooldown(full)
 
         if set_default is None:
             set_default = being_id is None
@@ -394,7 +419,8 @@ class World:
                 else:
                     updated.extend(r["id"] for r in c.execute("SELECT id FROM beings ORDER BY rowid"))
                     c.execute(f"UPDATE beings SET {col} = ?", (full,))
-                self.store.kv_set("model_chosen", time.time_ns())  # for the running home, if this is `anima model` in a shell
+                self.store.kv_set("model_chosen", f"{time.time_ns()} {full}")  # for the running home, if this is `anima model` in a shell
+                self.store.kv_set("lost_models", {spec: one for spec, one in (self.store.kv_get("lost_models") or {}).items() if spec != full})  # for one that is closed
                 if set_default:
                     setting = "default_model" if role == "primary" else col
                     save_model_default(self.store, self.config, setting, full)
@@ -403,8 +429,16 @@ class World:
                 recover_model_default(self.store, self.config)
         self.store.log_event("model_changed", {"role": role, "model": full, "beings": updated}, being_id=being_id)
         self.publish("model_changed", {"role": role, "model": full, "being_id": being_id, "beings": updated})
+        self._follow_his_choice()
         problem = self.router.problem_with(full, key_too=True) if full else ""  # it is set all the same: the key can come later
         return {"role": role, "model": full, "provider": prov, "model_name": mname, "updated_beings": updated, "problem": problem or ""}
+
+    def _follow_his_choice(self) -> None:
+        """He has chosen a model, here or in a shell. One that rests is asked at once, and why the chosen one did not answer may be over: he can have bought credit."""
+        if (chosen := self.store.kv_get("model_chosen")) != self._model_chosen:
+            self._model_chosen = chosen
+            self.router.clear_cooldown()
+            self.router.has_answered(str(chosen).partition(" ")[2])  # earlier builds have not named it
 
     # ---- Creator messaging & slash commands (/model, /pause, /dream, /status) ----
 
@@ -483,7 +517,7 @@ class World:
             check_source()
 
             def away(spec: str) -> str:
-                return "".join(f" (does not answer: {said})" for said in self.router.away(spec).values())
+                return "".join(f" (no answer since {_wake_time(one['since'], self.config.get_timezone())}: {one['said']})" for one in self.router.away(spec).values())
 
             if cmd == "/model":
                 if not arg:
@@ -1070,9 +1104,7 @@ class World:
                     being_now = self.get_being(being_id)
                     if not being_now or not being_now.get("wake_requested_at"):
                         return {"ok": True, "skipped": "automatic_prompt_disabled", "being_id": being_id}
-                if (chosen := self.store.kv_get("model_chosen")) != self._model_chosen:  # a model that rests is asked at once if he has chosen it anew
-                    self._model_chosen = chosen
-                    self.router.clear_cooldown()
+                self._follow_his_choice()
                 ways = self._ways(being_id)
                 res = run_episode(
                     store=self.store,
@@ -1154,6 +1186,8 @@ class World:
                     self._resting[being_id] = time.monotonic() + 600
             except sqlite3.Error as exc:
                 log.warning("Could not put %s to sleep yet: %s", being_id, exc)
+                if owned is None and "locked" not in str(exc):
+                    self._daily_copy()  # on a full disk the oldest copies make way for that of today, and then there is room for the rest
                 return False
             except (ValueError, OverflowError):  # an id that SQLite cannot store, so there is no such being
                 pass
@@ -1344,6 +1378,7 @@ class World:
             "WHERE r.from_being_id = ? OR r.to_being_id = ? ORDER BY r.updated_at DESC",
             (bid, bid),
         )
+        away = self.router.away(being["model"]).get(being["model"]) or {}
         return {
             "being": being,
             "messages": self.conversation(bid),
@@ -1366,7 +1401,8 @@ class World:
             "computer_use": self.computer.status(),
             "skills": SkillManager(self.config.rooms_dir, bid).list_skills(),
             "habits": self.habits.get_snapshot(bid),
-            "model_away": self.router.away(str(being["model"] or "")).get(str(being["model"] or ""), ""),
+            "model_away": away.get("said", ""),
+            "model_away_since": away.get("since", ""),
         }
 
     def activity_snapshot(self, being_id: str = "primary") -> dict[str, Any]:
@@ -1445,7 +1481,8 @@ class World:
         if self._daemon_started and self.store.query_one(
             "SELECT id FROM background_tasks WHERE status IN ('queued', 'running') LIMIT 1"
         ):
-            self.subagents.recover_orphaned_tasks()
+            with although_the_disk_is_full():
+                self.subagents.recover_orphaned_tasks()
         if self.is_paused():
             self._daily_copy()  # letters still come in
             return []
@@ -1559,12 +1596,26 @@ class World:
 
     def _tell_of_lost_models(self) -> None:
         """With a backup everything goes on. That a key was revoked he noticed weeks later, by the bill or because she had become dull."""
-        for spec, said in self.router.away(days=1).items():
-            for being in self.store.query("SELECT id FROM beings WHERE model = ? ORDER BY id != 'primary', created_at LIMIT 1", (spec,)):  # one of them is enough
-                self.monitors.record_signal(
-                    being_id=being["id"], category="metric_alert", severity="normal", title=f"Your model {spec} has not answered for a day",
-                    summary=f"Another model goes on in its place. Tell your creator of it, and why:\n{wrap_untrusted_external('model', said)}",
-                    dedup_key=f"model_away:{spec}", cooldown_minutes=7 * 24 * 60)
+        self._follow_his_choice()
+        beings, away = self.store.query("SELECT id, model, fallback_model, background_model FROM beings ORDER BY id != 'primary', created_at"), self.router.away()
+        with contextlib.suppress(sqlite3.Error):  # on a full disk nothing can be noted, and what makes room there comes after this
+            if away != (self.store.kv_get("lost_models") or {}):  # a computer that is off at night would never get to a whole day
+                self.store.kv_set("lost_models", away)
+            for row in self.store.query("SELECT s.id, b.model FROM life_signals s JOIN beings b ON b.id = s.being_id "
+                                        "WHERE s.dedup_key LIKE 'model_away:%' AND s.consumed_at IS NULL AND s.episode_id IS NULL"):
+                if row["model"] not in away:  # he has put it right before she could read of it
+                    with self.store.tx() as c:
+                        c.execute("UPDATE life_signals SET consumed_at=?, dedup_key='' WHERE id=? AND consumed_at IS NULL AND episode_id IS NULL", (utc_now(), row["id"]))
+            week_ago = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="seconds")
+            for spec, one in self.router.away(days=1).items():
+                if self.store.query_one("SELECT 1 FROM life_signals WHERE dedup_key = ? AND consumed_at BETWEEN ? AND ?", (f"model_away:{spec}", week_ago, utc_now())):
+                    continue  # he has heard of it, maybe from another one, whose backup is away just now
+                # One of them is enough, but she needs a model that answers. Without internet all are away, and none goes on in its place.
+                for being_id in [b["id"] for b in beings if b["model"] == spec and {b["fallback_model"], b["background_model"]} - {"", *away}][:1]:
+                    self.monitors.record_signal(
+                        being_id=being_id, category="metric_alert", severity="normal", title=f"Your model {spec} has not answered for a day",
+                        summary=f"Another model goes on in its place. Tell your creator of it, and why:\n{wrap_untrusted_external('model', one['said'])}",
+                        dedup_key=f"model_away:{spec}", cooldown_minutes=7 * 24 * 60)
 
     def _daily_copy(self) -> None:
         now = datetime.now(timezone.utc)
@@ -1658,7 +1709,8 @@ class World:
         if time.monotonic() < 120:  # the computer itself has just started
             self._network_from = time.monotonic() + 20
         try:
-            self.subagents.recover_orphaned_tasks()
+            with although_the_disk_is_full():
+                self.subagents.recover_orphaned_tasks()
             self.subagents.deliver_pending_notices()
             self.approvals.recover_legacy_notices()
             self.approvals.deliver_pending_notices()
@@ -1670,8 +1722,9 @@ class World:
                 if not lock.acquire():
                     continue
                 try:
-                    self._recover_abandoned_wake(bid)
-                    self.monitors.dismiss_disabled_prompts(locked_being=bid)
+                    with although_the_disk_is_full():  # her next waking does it, too
+                        self._recover_abandoned_wake(bid)
+                        self.monitors.dismiss_disabled_prompts(locked_being=bid)
                 finally:
                     lock.release()
             self._leave_letters_on_the_page(service=True)

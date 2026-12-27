@@ -287,9 +287,10 @@ def test_feeds_of_other_forms_are_read() -> None:
     # Blogger names the comments first, and a title can hold markup.
     atom = parse_feed_xml("""<feed xmlns="http://www.w3.org/2005/Atom"><title type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml">My <b>blog</b></div></title>
         <entry><title>Spring</title><link rel="replies" href="https://example.org/comments"/><link rel="edit" href="https://example.org/edit"/>
-        <link rel="alternate" href="https://example.org/spring"/><content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>Snow <i>melts</i>.</p></div></content></entry>
+        <link rel="alternate" href="https://example.org/spring"/><content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>Snow <i>melts</i>.</p><p>Rain<br/>soon.</p>
+        <table><tr><td>2</td><td>15.00</td></tr></table></div></content></entry>
         <entry><title>Winter</title><link href="https://example.org/winter"/></entry></feed>""")
-    assert atom["title"] == "My blog" and atom["items"][0]["summary"] == "Snow melts."
+    assert atom["title"] == "My blog" and atom["items"][0]["summary"] == "Snow melts. Rain soon. 2 15.00"
     assert [item["link"] for item in atom["items"]] == ["https://example.org/spring", "https://example.org/winter"]
     # The names of other formats must not replace those of the entry.
     rss = parse_feed_xml("""<rss xmlns:media="http://search.yahoo.com/mrss/" xmlns:atom="http://www.w3.org/2005/Atom"><channel><title>News</title><item><title>Storm</title>

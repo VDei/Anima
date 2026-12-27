@@ -97,7 +97,7 @@ _ROW_RE = re.compile(r"(?=<tr[\s/>])", re.IGNORECASE)
 _CELL_RE = re.compile(r"(?=<t[dh][\s/>])", re.IGNORECASE)
 _WIDE_CELL_RE = re.compile(r"<t[dh]\s(?:[^<>]*\s)?colspan\s*=\s*[\"']?([2-9])\b", re.IGNORECASE)
 _TALL_CELL_RE = re.compile(r"<t[dh]\s(?:[^<>]*\s)?rowspan\s*=\s*[\"']?(\d{1,3})\b", re.IGNORECASE)
-_BREAK_RE = re.compile(r"</?(?:br|p|div|li|h[1-6])\b[^<>]*>", re.IGNORECASE)
+_BREAK_RE = re.compile(r"</?(?:br|p|div|ul|ol|li|h[1-6]|hr)\b[^<>]*>", re.IGNORECASE)
 _SELF_DESCRIPTION_RE = re.compile(rb"<!--.*?(?:-->|\Z)|<script\b.*?(?:</script|\Z)|<(?:meta\b|\?xml\s)([^>]*)", re.IGNORECASE | re.DOTALL)
 _NAMED_CHARSET_RE = re.compile(rb"\b(?:charset|encoding)\s*=[\s\"']*([\w.:-]+)", re.IGNORECASE)
 _OTHER_META_RE = re.compile(rb"\b(?:name|property|itemprop)\s*=", re.IGNORECASE)
@@ -242,9 +242,11 @@ def _raised(found: re.Match[str]) -> str:
 # `e<s;e++)` in a script is no tag, nor is <s-text> this one.
 _STRIKE_RE = re.compile(r"<(?:!--(?!-?>).*?(?:--!?>|\Z)|(script|style)(?=[\s/>]).*?(?:</\1(?=[\s/>])|\Z)|(/?)(s|strike|del)(?=[\s/>])[^<>]*>)", re.IGNORECASE | re.DOTALL)
 _BLOCK_RE = re.compile(r"(</?(?:p|div|br|li|ul|ol|t[dhr]|table|tbody|h[1-6]|section|article|blockquote|pre)\b[^<>]*>)", re.IGNORECASE)
+# Python keeps each round of a repeated group in memory. Without a limit, a letter full of `</b>` would need 170 times its size.
 _BETWEEN_WORDS_RE = re.compile(r"(?:\s+|</?(?:a|abbr|b|bdi|bdo|big|cite|code|em|font|i|img|ins|kbd|mark|nobr|q|s|small|span|strike|strong|sub|sup|del|time|tt|u|var|wbr|o:p)"
-                               r"(?=[\s/>])[^<>]*>)+", re.IGNORECASE)
+                               r"(?=[\s/>])[^<>]*>){1,1000}", re.IGNORECASE)
 _QUOTATION_RE = re.compile(r"<(/?)blockquote\b[^<>]*>", re.IGNORECASE)
+_VALUE_WITH_A_TAG_RE = re.compile(r'="[^"<]*<[^"]*"')
 _QUOTE_SIGNS = "\ue002", "\ue003"  # stand where a quotation begins and ends, until its lines are known
 _QUOTE_SIGNS_RE = re.compile(r"[\ue002\ue003]|&#(?:x0*e00[23]|0*5734[67])(?!\d);?", re.IGNORECASE)
 
@@ -294,6 +296,8 @@ def with_bars(markup: str) -> str:
     And a bar stands between the cells of each table that has an empty one. Without it, what stands behind that one moves into its column."""
     markup = _RAISED_RE.sub(_raised, markup)
     markup = _with_strikes(markup)
+    # In the description of a picture nobody sees it, and it ends no quotation.
+    markup = _VALUE_WITH_A_TAG_RE.sub(lambda value: value[0].replace("<", "&lt;") if "</blockquote" in value[0].lower() else value[0], markup)
     markup = _QUOTATION_RE.sub(lambda tag: f"{_QUOTE_SIGNS[1]}</div>" if tag[1] else f"<div><br>{_QUOTE_SIGNS[0]}", without_signs(markup))
     parts = _TABLE_RE.split(markup) if len(markup) < 2_000_000 else [markup]  # a letter can be ten times as long, and nobody reads that
     for n in range(1, len(parts) - 2, 2):
@@ -333,8 +337,8 @@ def shown_markup(markup: str, *, lone: bool = False) -> str:
     return " ".join([*out, markup[at:]])
 
 
-# Where a line ends without a tag that says so: `Hello<div>Please pay</div>`, as Gmail writes it.
-_LINE_ENDS_BEFORE_RE = re.compile(r"(?<=[^\s>])(?=\s*<(?:p|div|ul|ol|li|table|blockquote|pre|h[1-6]|hr)(?=[\s/>]))|(?<=</pre>)(?=[^\s<])", re.IGNORECASE)
+# Where a line ends without a tag that says so: `Hello<div>Please pay</div>`, as Gmail writes it. Behind code in a table, the next cell belongs to the same line.
+_LINE_ENDS_BEFORE_RE = re.compile(r"(?<=[^\s>])(?=(?:\s*</\w[^<>]*>){0,9}\s*<(?:p|div|ul|ol|li|table|blockquote|pre|h[1-6]|hr)(?=[\s/>]))|(?<=</pre>)(?!\s*</t[dh]\b)", re.IGNORECASE)
 
 
 def _joined(found: re.Match[str]) -> str:
@@ -354,8 +358,8 @@ def _without_wraps(markup: str) -> str:
 def visible_text(markup: str, *, links: bool = False, wrapped: bool = False) -> str:
     """The lines that a reader sees. `wrapped` is for letters and files, which can come from with_bars(): a line end within a sentence is one of the source.
     For a watched page the text has to stay as it was, or each of them would count as changed."""
-    text = _without_wraps(shown_markup(markup)) if wrapped else shown_markup(markup)
-    text = _with_addresses(text) if links else text
+    text = _with_addresses(shown_markup(markup)) if links else shown_markup(markup)  # first, as a line end within an address is none, and no blank either
+    text = _without_wraps(text) if wrapped else text
     text = re.sub(r"<(?![a-zA-Z/!?])", "&lt;", _LINE_END_RE.sub("\n<", text))  # "5 < 7" is no tag
     text = unescape(strip_tags(text))
     lines = [" ".join(part.split()) for part in text.splitlines()]

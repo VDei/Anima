@@ -486,6 +486,10 @@ a:hover { text-decoration: underline; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* The name of a model is often longer than its place. If it does not answer, both can be read in whole. */
+.model-chip.away { border-radius: 16px; }
+.model-chip.away .chip-dot { flex-shrink: 0; background: var(--warn); }
+.model-chip.away strong { max-width: 260px; white-space: pre-line; overflow-wrap: anywhere; text-align: left; }
 .small-chip { padding: 4px 10px; font-size: 12px; }
 
 .lang-toggle {

@@ -46,7 +46,7 @@ def test_token_is_not_in_the_request(two, monkeypatch):
     monkeypatch.setattr(tess, "verify_request", lambda h, b: seen.append(f"{dict(h)} {b.decode()}") or verify(h, b))
     assert mica.ping_peer("tess")["ok"]
     assert mica.send_to_peer(from_being_id="primary", peer_name="tess", text="Hello")["ok"]
-    assert len(seen) == 2 and not any(TOKEN in s or "Authorization" in s for s in seen)
+    assert len(seen) == 3 and not any(TOKEN in s or "Authorization" in s for s in seen)
 
 
 def test_only_an_untouched_letter_signed_with_the_token_is_accepted(two):
@@ -154,4 +154,4 @@ def test_what_a_peer_answers_is_marked_and_what_the_home_says_is_not(two, answer
     server.server_close()
     own = re.sub(r"<untrusted_external_content .*?</untrusted_external_content>", "", said, flags=re.DOTALL)
     assert said.startswith("Could not send peer message: Peer ") and "Creator" not in own and "notes" not in own
-    assert "Verify receipt before resending" in own if answer == "nothing" else "Creator" in said
+    assert "Peer unreachable" in own if answer == "nothing" else "Creator" in said

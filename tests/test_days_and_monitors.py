@@ -327,6 +327,22 @@ def test_a_meeting_in_two_calendars_is_told_once_although_one_of_them_fails_now_
                     ("meeting_prep", "urgent", "Dentist"), ("meeting_prep", "urgent", "Planning")]
 
 
+@pytest.mark.parametrize("back", [20, 0], ids=["for some minutes", "for good"])
+@pytest.mark.parametrize("first, second, woken", [("Planning", ("Planning", 0), 1), ("Planning, Planning", ("Planning", 0), 2), ("Planning", ("Review", 0), 2), ("Planning", ("Planning", 5), 2)],
+                         ids=["a copy", "a copy of one of two", "another meeting", "another time"])
+def test_a_meeting_of_a_calendar_that_is_away_wakes_her_once_if_the_other_one_has_it_too(home, first, second, woken, back):
+    """Half an hour before the meeting the calendar from which she knew of it could not be read. She was woken for the meeting, and in the same minute for its copy."""
+    private = calendar(home, event("b", NOON + timedelta(minutes=second[1]), SUMMARY=second[0]), name="b.ics")
+    office = calendar(home, *(event(f"a{n}", NOON, SUMMARY=title, LOCATION=f"Room {n}") for n, title in enumerate(first.split(", "))))
+    home.config.calendar_ics_paths.append(str(private))
+    home.monitors.add_monitor(kind="calendar", name="Calendar")
+    text = office.read_text()
+    for minutes in range(60, 5, -1):
+        office.write_text(text[:40] if back <= minutes < 33 else text)
+        home.monitors.tick_due(now_utc=NOON - timedelta(minutes=minutes))
+    assert [s["severity"] for s in signals(home, "meeting_prep") if not s["consumed_at"]].count("urgent") == woken
+
+
 @pytest.mark.parametrize("order", [1, -1], ids=["the plain one first", "the plain one last"])
 @pytest.mark.parametrize("mirror", ["different_id", "same_id", "same_id_free", "free_later_export"])
 def test_of_two_copies_of_a_meeting_the_one_with_the_link_is_told(home, order, mirror):
@@ -1510,7 +1526,8 @@ def test_what_strangers_have_written_does_not_command_the_terminal(home, capsys)
 
 @pytest.mark.parametrize("markup, text, there", [
     ('<bdi><span class="currency">&euro;</span>199.00</bdi>', "\u20ac199.00", True), ("<b>S</b>old out", "Sold out", True), ("19<sup>99</sup> \u20ac", "19^(99) \u20ac", True),
-    ("<p>In stock</p>", "In  stock", True), ("<p>\u20ac 198.00</p>", "\u20ac199.00", False)])
+    ("<p>In stock</p>", "In  stock", True), ("<p>\u20ac 198.00</p>", "\u20ac199.00", False),
+    ("Aus&shy;ver&shy;kauft", "Ausverkauft", True), ("<p>In&#8203; stock</p>", "In stock", True), ("In stock", "In\u200b stock", True), ("Aus&shy;verkauft", "AUSVERKAUFT", True)])
 def test_a_text_that_she_has_read_on_the_page_is_found_there(home, site, markup, text, there):
     """Shops put the sign before a price into a tag of its own. The price that she had read there was "missing", so the shop was down, and she was woken every hour."""
     site.status, site.body = 200, f"<html><body><p>{markup}</p></body></html>".encode()
@@ -1556,17 +1573,60 @@ def test_a_memory_that_stays_full_is_told_once_a_day(home, monkeypatch, disk):
     assert len(home.store.query("SELECT 1 FROM life_signals WHERE category='metric_alert'")) == 2
 
 
-def test_a_second_rise_of_the_load_on_one_day_is_told(home, monkeypatch):
-    """It was over in between."""
-    used = [95.0]
-    monkeypatch.setattr(monitors_module, "_read_linux_mem_pct", lambda: used[0])
-    monkeypatch.setattr(monitors_module.shutil, "disk_usage", lambda path: SimpleNamespace(total=1000, used=100, free=900))
+@pytest.mark.parametrize("kind, values, count", [("memory", (95.0, 50.0, 95.0), 2), ("disk", (95.0, 50.0, 95.0), 2), ("memory", (99.0, 88.0, 91.0, 99.0), 2), ("disk", (100.0, 60.0, 92.0, 100.0), 3)])
+def test_a_second_rise_of_the_load_on_one_day_is_told(home, monkeypatch, kind, values, count):
+    """It was over in between. He had made room on the disk after her first letter, and when it was full again in the evening, nobody told him."""
+    used = [0.0]
+    monkeypatch.setattr(monitors_module, "_read_linux_mem_pct", lambda: used[0] if kind == "memory" else 10.0)
+    monkeypatch.setattr(monitors_module.shutil, "disk_usage", lambda path: SimpleNamespace(total=1000, used=10 * used[0] if kind == "disk" else 100, free=1))
     monitor = home.monitors.add_monitor(kind="system_metric", name="Server", config={"mem_pct_warn": 90})
-    for used[0] in (95.0, 50.0, 95.0):
+    for used[0] in values:
         home.monitors.run_monitor(monitor)
         with home.store.tx() as c:  # two hours pass, and she has read it
             c.execute("UPDATE life_signals SET created_at=strftime('%Y-%m-%dT%H:%M:%S+00:00', created_at, '-2 hours'), consumed_at=COALESCE(consumed_at, created_at)")
-    assert len(home.store.query("SELECT 1 FROM life_signals WHERE category='metric_alert'")) == 2
+    assert len(home.store.query("SELECT 1 FROM life_signals WHERE category='metric_alert'")) == count
+
+
+@pytest.mark.parametrize("values, told", [([97, 40, 97, 97, 97, 97, 97], [0, 4]), ([97, 40, 97, 40, 40, 40, 97], [0, 6]), ([97, 97, 97, 97, 97, 97, 97], [0])])
+def test_trouble_that_is_back_within_the_cooldown_is_told_when_that_is_over(home, monkeypatch, values, told):
+    """After her letter he had restarted the service, and half an hour later the memory was full again. Nobody told him until the next day."""
+    used, heard = [0], []
+    monkeypatch.setattr(monitors_module, "_read_linux_mem_pct", lambda: float(used[0]))
+    monkeypatch.setattr(monitors_module.shutil, "disk_usage", lambda path: SimpleNamespace(total=1000, used=100, free=900))
+    monitor = home.monitors.add_monitor(kind="system_metric", name="Server", config={"mem_pct_warn": 90})
+    for look, used[0] in enumerate(values):
+        heard += [look for alert in home.monitors.run_monitor(monitor)["signals"] if alert["created"]]
+        with home.store.tx() as c:  # a good quarter of an hour goes by, and she has read it
+            c.execute("UPDATE life_signals SET created_at=strftime('%Y-%m-%dT%H:%M:%S+00:00', created_at, '-16 minutes'), consumed_at=COALESCE(consumed_at, created_at)")
+    assert heard == told
+
+
+def test_each_of_two_disks_that_stay_full_is_told_once_a_day(home, monkeypatch):
+    """The letter about `Disk` did not come on a day on which she had just heard of `Disk: backup`."""
+    monkeypatch.setattr(monitors_module.shutil, "disk_usage", lambda path: SimpleNamespace(total=1000, used=950, free=50))
+    disks = [home.monitors.add_monitor(kind="system_metric", name=name) for name in ("Disk: backup", "Disk")]
+    for hour in range(26):
+        for disk in disks:
+            home.monitors.run_monitor(disk)
+        with home.store.tx() as c:  # an hour passes, and she has read it
+            c.execute("UPDATE life_signals SET created_at=strftime('%Y-%m-%dT%H:%M:%S+00:00', created_at, '-1 hour'), consumed_at=COALESCE(consumed_at, created_at)")
+    titles = [alert["title"] for alert in signals(home)]
+    assert [titles.count(f"System health alert ({disk['name']})") for disk in disks] == [2, 2]
+
+
+@pytest.mark.parametrize("state, then, told", [({"issues": [], "still": ["RAM"]}, 91.0, False), ({"issues": [], "still": ["RAM"]}, 95.0, True), ({"issues": ["RAM usage 91.0% >= 90%"]}, 91.0, False)])
+def test_what_an_earlier_build_has_noted_of_a_memory_is_read(home, monkeypatch, state, then, told):
+    """It was a little below its limit when the home was updated, and at the next look a little above it."""
+    used = [91.0]
+    monkeypatch.setattr(monitors_module, "_read_linux_mem_pct", lambda: used[0])
+    monkeypatch.setattr(monitors_module.shutil, "disk_usage", lambda path: SimpleNamespace(total=1000, used=100, free=900))
+    monitor = home.monitors.add_monitor(kind="system_metric", name="Server", config={"mem_pct_warn": 90})
+    home.monitors.run_monitor(monitor)
+    with home.store.tx() as c:  # two hours pass, and she has read it
+        c.execute("UPDATE life_signals SET created_at=strftime('%Y-%m-%dT%H:%M:%S+00:00', created_at, '-2 hours'), consumed_at=created_at")
+        c.execute("UPDATE monitors SET last_state=?", (json.dumps(state),))
+    used[0] = then
+    assert bool(home.monitors.run_monitor(monitor)["signals"]) == told
 
 
 @pytest.mark.parametrize("then, over", [(89.0, False), (50.0, True)])
@@ -1587,6 +1647,8 @@ def test_a_memory_just_below_its_limit_is_not_in_order_again(home, monkeypatch, 
     (100, [99, 95, 95, 91], [0, 0, 0, 0], 1), (100, [10, 10, 10, 10], [70, 40, 20, 9], 1), (920, [99, 91, 99, 91], [0, 0, 0, 0], 1),
     (100, [90, 89, 91, 88], [0, 0, 0, 0], 1), (100, [10, 10, 10, 10], [9, 7, 9, 7], 1), (100, [91, 86, 91, 86], [0, 0, 0, 0], 2), (100, [91, 89, 50, 91], [0, 0, 0, 0], 2),
     (100, [99, 88, 99, 99], [0, 0, 0, 0], 2), (100, [99, 88, 91, 88], [0, 0, 0, 0], 1), (100, [10, 10, 10, 10], [20, 7, 20, 7], 2), (920, [99, 88, 99, 88], [0, 0, 0, 0], 2),
+    (100, [99, 88, 91, 99], [0, 0, 0, 0], 2), (100, [10, 10, 10, 10], [20, 7, 9, 20], 2), (100, [95, 91, 93, 95], [0, 0, 0, 0], 1),
+    (100, [95, 88, 95, 88], [0, 0, 0, 0], 1), (100, [91, 88, 95, 99], [0, 0, 0, 0], 3),
 ])
 def test_trouble_that_is_new_or_worse_is_told_beside_one_that_stays(home, monkeypatch, disk, memory, load, told):
     """She heard of a memory of 91%, and two hours later not of 99%. Nor of the load of the afternoon, on a server whose disk is full for weeks."""
@@ -1774,6 +1836,8 @@ BUTTONS = "<script>window.variantStrings = { addToCart: `Add to cart`, soldOut: 
     ("99 EUR", ["From 1. 99 EUR", "Price:99 EUR"], []), ("99 EUR", ["1 99 EUR", "Now only 99 EUR!", "990 EUR"], [2]), ("\u20ac120", ["\u20ac120", "\u20ac1205"], [1]), ("\u20ac120", ["\u20ac<b>120</b>", "\u20ac120.50"], []),
     ("OK", ["OK", "Broken: this site uses cookies", "not ok"], [1]), ("OK", ["Broken", "token expired"], [0]), ("UP", ["UP", "DOWN: upstream timed out"], [1]), ("AVAILABLE", ["AVAILABLE", "Temporarily unavailable"], [1]),
     ("OPERATIONAL", ["OPERATIONAL", "Some systems are not operational"], [1]), ("SOLD OUT", ["Sold  out", "Unsold outfits"], [1]),
+    ("IN STOCK", ["In stock", "In\nstock", "Not in stock"], [2]), ("IN STOCK", ["Not in stock", "Not in stock", "In Stock", "In stock", "Not in stock"], [4]), ("NEW", ["What's new?", "New", "What's new?"], [2]), ("В НАЯВНОСТІ", ["В наявності", "Немає в наявності"], [1]), ("SCHLIESST BALD", ["Schlie\u00dft bald", "Schlie\u00dft bald", "Offen"], [2]),
+    ("SCHLIESST BALD", ["Schlie\u00dft bald", "Offen<!-- SCHLIESST BALD -->"], [1]),
     ("В наявності", ["Немає в наявності"], [0]), ("window.variantStrings", ["Sold out", "Add to cart"], []),
 ])
 def test_a_text_counts_where_a_reader_sees_it(home, site, text, pages, told):
@@ -1782,6 +1846,20 @@ def test_a_text_counts_where_a_reader_sees_it(home, site, text, pages, told):
     heard = []
     for look, page in enumerate(pages):
         site.body = f"<html>{BUTTONS}<body><h1>Boots</h1><p>{page}</p></body></html>".encode()
+        heard += [look for s in home.monitors.run_monitor(shop)["signals"] if s["created"]]
+    assert heard == told
+
+
+@pytest.mark.parametrize("text, pages, told", [("SOLD OUT", ["Sold out", "Sold out", "Add to cart"], [2]), ("Sold out", ["Add to cart"], [0]),
+                                               ("SOLD OUT", ["Add to cart<script>say = 'SOLD OUT'</script>"] * 2, [0]), ("SOLD OUT", ["now sold out", "Add to cart"], [1])])
+def test_what_an_earlier_build_has_noted_of_a_text_is_read(home, site, text, pages, told):
+    """It had noted SOLD OUT where the source says `Sold out`. And the boots can have come back while the home was updated."""
+    shop = home.monitors.add_monitor(kind="http", name="Boots", config={"url": site.url, "allow_private": True, "must_contain": text})
+    with home.store.tx() as c:
+        c.execute("UPDATE monitors SET last_state=?", (json.dumps({"status": 200, "was_seen": text, "down": False}),))
+    heard = []
+    for look, page in enumerate(pages):
+        site.body = f"<html>{BUTTONS}<body><h1>Boots</h1><p class=caps>{page}</p></body></html>".encode()
         heard += [look for s in home.monitors.run_monitor(shop)["signals"] if s["created"]]
     assert heard == told
 
@@ -1811,6 +1889,21 @@ def test_the_last_text_of_a_burst_wakes_her_after_the_cooldown(home, site, urgen
                 c.execute("UPDATE life_signals SET consumed_at=created_at")
                 c.execute("UPDATE beings SET wake_requested_at=NULL")
     assert woken == wakes
+
+
+@pytest.mark.parametrize("before", ["another monitor", "a clock that ran fast"])
+def test_a_change_wakes_her_at_once_whatever_else_has_been(home, site, before):
+    """`Tickets: second evening` had changed ten minutes ago, and the news on `Tickets` waited for an hour."""
+    tickets = home.monitors.add_monitor(kind="http", name="Tickets", config={"url": site.url, "allow_private": True, "track_change": True, "urgent_on_change": True})
+    home.monitors.record_signal(being_id="primary", category="metric_alert", severity="urgent", title="Changed", summary="x",
+                                dedup_key=f"http_chg:Tickets{': second evening' if before == 'another monitor' else ''}:{'0' * 16}")
+    if before != "another monitor":
+        with home.store.tx() as c:
+            c.execute("UPDATE life_signals SET created_at=strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', '+2 days')")
+    told = []
+    for site.body in (b"<p>Soon</p>", b"<p>Tickets available</p>"):
+        told += [one["severity"] for one in home.monitors.run_monitor(tickets)["signals"]]
+    assert told == ["urgent"]
 
 
 def test_a_page_with_a_running_number_wakes_her_once_in_each_cooldown(home, site):

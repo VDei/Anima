@@ -513,6 +513,7 @@ class ChatGPTAuth:
             "plan_usage_enabled": plan_enabled if (has_tokens or signed_in) else False,
             "scopes": scopes,
             "email": rec.get("email") or "",
+            "auth_epoch": int(rec.get("auth_epoch") or 0),  # another one after each sign-in
             "usage_url": USAGE_URL,
             "last_revoke_warning": str(rec.get("last_revoke_warning") or ""),
             "pending": pending,
