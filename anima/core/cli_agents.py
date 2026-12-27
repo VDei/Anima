@@ -50,6 +50,7 @@ MAX_COPIED_FILES = 2000
 _MARK = "ANIMA_CLI_TASK"  # stands in the environment of all that a task starts, so that it is found again even in another process group
 _CUT_OFF = "It was cut off, because the service or the computer was stopped."
 _IN_FILE = "Carry out the task that is written in the file TASK.md of this folder."
+_INPUT_CONFLICT = "Two inputs have the same name in the task folder. Name the folders that hold them instead."
 
 
 @dataclass(frozen=True)
@@ -168,8 +169,9 @@ class CliAgentRunner:
         copies = list(_files_to_copy(room := BeingRoom(config.rooms_dir, being_id), files or []))
         if len(copies) > MAX_COPIED_FILES or sum(source.stat().st_size for source, _ in copies) > MAX_COPIED_BYTES:
             raise ValueError(f"These are more than {MAX_COPIED_FILES} files or {MAX_COPIED_BYTES // 1_000_000} MB. Name only what the task needs.")
-        if len({target for _, target in copies}) < len(set(copies)):
-            raise ValueError("Two of these files have the same name, and one would replace the other. Name the folder that holds them.")
+        copies = list(dict.fromkeys(copies))
+        if len({target for _, target in copies}) < len(copies):
+            raise ValueError(_INPUT_CONFLICT)
 
         asked = hashlib.sha256(json.dumps([text, files or []]).encode()).hexdigest()  # `goal` in the database holds only the beginning
         shown = text if len(text) <= 1200 else text[:1199] + "…"
@@ -231,8 +233,16 @@ class CliAgentRunner:
         work.mkdir(parents=True)
         folder.chmod(0o700)
         for source, target in copies:
-            (work / target).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy(source, work / target)
+            dest = work / target
+            # Only the destination filesystem knows which spellings coincide.
+            # Never let a copy replace another file or land inside a directory.
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with source.open("rb") as src, dest.open("xb") as out:
+                    shutil.copyfileobj(src, out)
+            except (FileExistsError, IsADirectoryError, NotADirectoryError) as exc:
+                raise ValueError(_INPUT_CONFLICT) from exc
+            shutil.copymode(source, dest)
         write_private_bytes(folder / "goal.md", text.encode("utf-8", "replace"), exclusive=True)
         if not AGENTS[name].stdin:
             write_private_bytes(work / job.get("instructions", "TASK.md"), text.encode("utf-8", "replace"), exclusive=True)

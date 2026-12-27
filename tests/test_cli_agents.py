@@ -543,3 +543,37 @@ print("Done")""")
     assert task["status"] == "done"
     with pytest.raises(ProcessLookupError):
         os.kill(int((folder / "work" / "child").read_text()), 0)
+
+
+def test_copying_files_respects_the_case_rules_of_the_task_folder(home, fake):
+    fake("print(Path('README.md').read_text(), Path('Readme.md').read_text())")
+    room = home.config.rooms_dir / "primary"
+    (room / "one").mkdir()
+    (room / "two").mkdir()
+    (room / "one" / "README.md").write_text("First")
+    (room / "two" / "Readme.md").write_text("Second")
+    names = ["one/README.md", "two/Readme.md"]
+    if (room / "one" / "Readme.md").exists():
+        assert "have the same name" in use(home, action="start", agent="codex", goal="Compare", files=names)
+        assert not home.work_in_progress()
+    else:
+        task_id, folder = started(home, files=names)
+        assert settled(home, task_id)["status"] == "done"
+        assert (folder / "answer.txt").read_text().strip() == "First Second"
+    assert (room / names[0]).read_text() == "First"
+    assert (room / names[1]).read_text() == "Second"
+
+
+@pytest.mark.parametrize("names", [["one/src", "two/src"], ["two/src", "one/src"]])
+def test_one_input_cannot_replace_a_directory_of_another(home, fake, names):
+    fake("print('Unexpected launch')")
+    room = home.config.rooms_dir / "primary"
+    (room / "one" / "src").mkdir(parents=True)
+    (room / "two").mkdir()
+    (room / "one" / "src" / "src").write_text("First")
+    (room / "two" / "src").write_text("Second")
+    assert "have the same name" in use(home, action="start", agent="codex", goal="Compare", files=names)
+    assert not home.work_in_progress()
+    assert not list((room / "cli_tasks").glob("*/answer.txt"))
+    assert (room / "one" / "src" / "src").read_text() == "First"
+    assert (room / "two" / "src").read_text() == "Second"
