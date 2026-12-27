@@ -1099,7 +1099,7 @@ def complete_chatgpt(
         )
         try:
             req_started = time.monotonic()
-            with opener.open(req, timeout=timeout) as resp:
+            with _open_stream(opener, req, timeout) as resp:
                 rem_total = max(1.0, float(timeout) - (time.monotonic() - req_started))
                 effort = str(reasoning_effort or "").strip().lower()
                 is_reasoning_model = bool(effort) or bool(re.match(r"^(?:gpt-5|o[1-9])", str(model or "").strip().lower()))
@@ -1136,6 +1136,22 @@ def complete_chatgpt(
             raise ProviderError(f"ChatGPT plan request failed: {_redact_text(exc)}", retryable=True) from None
 
     raise ProviderError("ChatGPT authentication failed after refresh.", status=401)
+
+
+def _open_stream(opener: Any, req: urllib.request.Request, timeout: float) -> Any:
+    """A timeout waiting for the response must enter the same cooldown as a stalled stream."""
+    try:
+        return opener.open(req, timeout=timeout)
+    except (TimeoutError, urllib.error.URLError) as exc:
+        # HTTPError is a URLError too. Pass authentication and quota errors
+        # through intact so the caller can refresh the token or report them.
+        if isinstance(exc, urllib.error.HTTPError):
+            if exc.code != 408:
+                raise
+            exc.close()
+        elif not isinstance(getattr(exc, "reason", exc), TimeoutError):
+            raise
+        raise ProviderError("Responses request timed out", status=408, retryable=False) from None
 
 
 def _get_resp_socket(resp: Any) -> Any:

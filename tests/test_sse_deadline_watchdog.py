@@ -14,9 +14,11 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+from unittest.mock import Mock, patch
 
 from anima.providers.base import ProviderError
-from anima.providers.chatgpt import _read_sse_response
+from anima.providers.chatgpt import _read_sse_response, complete_chatgpt
 
 
 def _make_self_signed_cert(dirpath: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
@@ -59,6 +61,36 @@ class _ChunkedBytesResp:
 class TestSSEDeadlineAndWatchdog(unittest.TestCase):
     def _watchdog_threads(self) -> list[threading.Thread]:
         return [t for t in threading.enumerate() if t.name == "anima-sse-watchdog" and t.is_alive()]
+
+    def test_response_timeouts_do_not_retry_the_same_request(self) -> None:
+        auth = Mock(api_url="https://example.invalid", get_access_token=Mock(return_value="test"))
+        for error in (TimeoutError(), urllib.error.URLError(TimeoutError()),
+                      urllib.error.HTTPError(auth.api_url, 408, "timeout", {}, None)):
+            with self.subTest(error=error), patch("anima.providers.chatgpt._http_opener") as opener:
+                opener.return_value.open.side_effect = error
+                with self.assertRaises(ProviderError) as caught:
+                    complete_chatgpt(auth, model="gpt-5", system="hello", messages=[], tools=[])
+                self.assertEqual(caught.exception.status, 408)
+                self.assertFalse(caught.exception.retryable)
+                opener.return_value.open.assert_called_once()
+
+    def test_watchdog_interrupts_a_read_that_ignores_socket_timeout(self) -> None:
+        # Keep a generous independent stop so a broken watchdog fails rather than hanging CI.
+        reader, writer = socket.socketpair()
+        with reader, writer:
+            def blocked_read(n: int) -> bytes:
+                reader.settimeout(4)
+                return reader.recv(n)
+
+            response = Mock(_sock=reader, read1=blocked_read, spec=["_sock", "read1"])
+            started = time.monotonic()
+            with self.assertRaises(ProviderError) as caught:
+                _read_sse_response(response, max_no_progress_s=0, max_total_s=0.25)
+            self.assertLess(time.monotonic() - started, 2)
+            self.assertEqual(caught.exception.status, 408)
+            self.assertFalse(caught.exception.retryable)
+            self.assertIn("max_stream_duration", str(caught.exception))
+            self.assertEqual(self._watchdog_threads(), [])
 
     def test_silent_stream_aborts_by_watchdog_and_cleans_thread(self) -> None:
         r_sock, w_sock = socket.socketpair()
