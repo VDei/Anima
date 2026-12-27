@@ -380,9 +380,9 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 if not fname or media_root not in target.parents or not target.exists() or not target.is_file():
                     self._send_json({"error": "Media not found"}, 404)
                     return
-                ctype, _ = mimetypes.guess_type(str(target))
                 body = target.read_bytes()
-                self._send_headers(200, ctype or "application/octet-stream", len(body))
+                is_picture, mime, _, _ = validate_static_image_bytes(body, max_bytes=len(body) + 1)
+                self._send_headers(200, mime if is_picture else "application/octet-stream", len(body), save_as="" if is_picture else fname)
                 self.wfile.write(body)
                 return
 

@@ -126,7 +126,7 @@ class ModelRouter:
         self._cooldowns: dict[str, tuple[float, Any]] = {}  # model_spec -> monotonic timestamp until retry, and the way_to() it that got there
         self._in_vain: dict[str, float] = {}     # the same for a model that was asked in its cooldown, and had not recovered
         self.lost: dict[str, dict[str, str]] = {}  # models that have failed since they have answered, see away(). World keeps it over a restart
-        self._recovered_specs: dict[str, bool] = {}  # models explicitly recovered in this process (not overwritten by stale kv merge)
+        self._recovered_specs: dict[str, str] = {}  # model_spec -> utc_now() when answered in this process
 
     @property
     def _last_resolved_spec(self) -> str:
@@ -171,7 +171,7 @@ class ModelRouter:
         """It is in order, or he has chosen it anew."""
         with self._state_lock:
             self.lost.pop(model_spec, None)
-            self._recovered_specs[model_spec] = True
+            self._recovered_specs[model_spec] = utc_now()
 
     def _in_cooldown(self, model_spec: str) -> bool:
         with self._state_lock:

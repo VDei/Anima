@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import io
 import json
+import threading
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from anima.channels.email_channel import _parse_mime_bytes
 from anima.config import Config
@@ -184,11 +187,11 @@ def test_bug5_sync_background_task_signal_stays_unconsumed_until_reply_checkpoin
         out = execute_tool(ctx, "background_task", {"action": "start", "goal": "Check server status"})
         data = json.loads(out)
         assert data["ok"] is True
-        # Signal must be bound to episode_id with consumed_at STILL NULL so a crash before reply preserves it!
+        # Signal stays unconsumed until checkpoint_tool commits the tool result to episodes.messages!
         sig = world.store.query_one("SELECT episode_id, consumed_at FROM life_signals WHERE dedup_key=?", (f"subagent_done:{data['id']}",))
         assert sig is not None
-        assert sig["episode_id"] == int(ep_id)
         assert sig["consumed_at"] is None
+        assert f"subagent_done:{data['id']}" in ctx.inline_consumed_signals
     finally:
         world.close()
 
@@ -324,3 +327,220 @@ def test_cleanup_never_strips_self_identity_and_never_nannies_sleep(tmp_path: Pa
         assert all("without your own texts about yourself" not in s for s in seen_systems)
     finally:
         world.close()
+
+
+def test_review_recovered_specs_does_not_wipe_newer_cli_outage(tmp_path: Path) -> None:
+    cfg = Config(home=tmp_path, default_model="openai:main", fallback_model="anthropic:backup")
+    daemon = World(cfg)
+    daemon.ensure_initialized(primary_name="Mica")
+    try:
+        # 1. Daemon answers successfully -> sync clears _recovered_specs cleanly.
+        daemon.router.has_answered("openai:main")
+        daemon._persist_lost_models()
+        assert not daemon.router._recovered_specs
+
+        # 2. A separate CLI process hits an outage later and saves lost_models.
+        cli = World(Config(home=tmp_path, default_model="openai:main", fallback_model="anthropic:backup"))
+        try:
+            way = cli.router._mark_of("openai:main")
+            ts = (datetime.now(timezone.utc) + timedelta(seconds=5)).isoformat(timespec="seconds")
+            cli.router.lost["openai:main"] = {"since": ts, "last": ts, "said": "HTTP 401 revoked", "way": way}
+            cli.close()
+        finally:
+            try:
+                cli.close()
+            except Exception:
+                pass
+
+        # 3. Daemon's next sync MUST preserve the newer CLI outage instead of wiping it!
+        merged = daemon._persist_lost_models()
+        assert merged is not None and "openai:main" in merged
+        assert "openai:main" in daemon.router.lost
+    finally:
+        daemon.close()
+
+
+def test_review_api_media_blocks_inline_html_svg_js_execution(tmp_path: Path) -> None:
+    from anima.web.server import create_server
+
+    cfg = Config(home=tmp_path, default_model="openai:main")
+    world = World(cfg)
+    world.ensure_initialized(primary_name="Mica")
+    media_dir = tmp_path / "media"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    (media_dir / "evil.html").write_text("<html><script>alert(1)</script></html>", encoding="utf-8")
+    (media_dir / "evil.svg").write_text("<svg onload='alert(1)'></svg>", encoding="utf-8")
+    # Valid 1x1 PNG
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc`\x00\x00"
+        b"\x00\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    (media_dir / "ok.png").write_bytes(png_bytes)
+
+    server = create_server(world, host="127.0.0.1", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    try:
+        for bad in ("evil.html", "evil.svg"):
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/media/{bad}", timeout=5) as resp:
+                assert resp.headers.get("Content-Type") == "application/octet-stream"
+                assert "attachment;" in str(resp.headers.get("Content-Disposition") or "")
+                assert resp.headers.get("X-Content-Type-Options") == "nosniff"
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/media/ok.png", timeout=5) as resp:
+            assert resp.headers.get("Content-Type") == "image/png"
+            assert not resp.headers.get("Content-Disposition")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        world.close()
+
+
+def test_review_github_connector_blocks_repo_path_traversal(tmp_path: Path) -> None:
+    from anima.tools.connectors import ConnectorManager
+
+    cfg = Config(home=tmp_path, github_token="ghp_test_token_1234567890")
+    mgr = ConnectorManager(cfg)
+    for bad in ("../gists", "../user", "./repo", "owner/.."):
+        with pytest.raises(ValueError, match="owner/name"):
+            mgr.fetch_github("github_repo", repo=bad)
+
+
+def test_review_sync_background_task_with_same_turn_sleep_consumes_signal_once(tmp_path: Path) -> None:
+    cfg = Config(home=tmp_path, default_model="openai:main")
+    world = World(cfg)
+    world.ensure_initialized(primary_name="Mica")
+    try:
+        # Subagent completes synchronously inside the same turn where the resident also calls sleep.
+        def _fake_complete(*args: Any, **kwargs: Any) -> tuple[Reply, str]:
+            # Distinguish parent episode vs subagent call
+            if "background subagent" in str(kwargs.get("system") or "").lower():
+                return Reply(text="Verified inline result"), "openai:main"
+            return (
+                Reply(tool_calls=[
+                    ToolCall(id="t1", name="background_task", arguments={"action": "start", "goal": "Quick check"}),
+                    ToolCall(id="s1", name="sleep", arguments={"summary": "Done"}),
+                ]),
+                "openai:main",
+            )
+
+        world.router.complete_with_failover = MagicMock(side_effect=_fake_complete)
+        res = world.wake_being("primary", "manual")
+        assert res["ok"] is True
+        # Signal MUST be consumed atomically when checkpoint_tool saved the tool result — zero duplicate news!
+        assert not world.monitors.unconsumed_signals("primary")
+    finally:
+        world.close()
+
+
+def test_review_email_v5_upgrade_keeps_new_cc_mail_and_dedups_upgraded_html_cc(tmp_path: Path) -> None:
+    import hashlib
+    from anima.channels import email_channel as mail
+
+    maildir = tmp_path / "maildir"
+    (maildir / "new").mkdir(parents=True)
+    (maildir / "cur").mkdir(parents=True)
+    cfg = Config(
+        home=tmp_path,
+        email_channel_enabled=True,
+        email_triage_enabled=True,
+        email_maildir_path=str(maildir),
+        email_allowed_senders=["creator@example.com"],
+        default_model="openai:main",
+    )
+    world = World(cfg)
+    world.ensure_initialized(primary_name="Mica")
+    try:
+        # 1. Pre-v5 plain email m1 exists in kv before addr_format (v5).
+        m1_raw = (
+            b"From: creator@example.com\r\n"
+            b"To: mica@example.com\r\n"
+            b"Subject: Same Thread\r\n"
+            b"Message-ID: <upgrade-cc-1@example.com>\r\n"
+            b"Date: Sun, 27 Dec 2026 10:00:00 +0000\r\n"
+            b"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+            b"Please confirm.\r\n"
+        )
+        p1 = mail._parse_mime_bytes(m1_raw)
+        for v in ("email_rendered_receipts_v2", "email_rendered_receipts_v3", "email_rendered_receipts_v4"):
+            world.store.kv_set(v, True)
+        old_plain = (
+            p1["message_id"], "creator@example.com", "creator@example.com", True,
+            "mica@example.com", p1["date_raw"], "Same Thread", p1["body"].replace("\r\n", "\n"), [], [],
+        )
+        world.store.kv_set(world.email_channel._seen_key(repr(old_plain)), True)
+
+        # Re-poll m1 on v5 (like Maildir move) -> bumps m1 receipt above v5 boundary without redelivering.
+        (maildir / "cur" / "m1.eml").write_bytes(m1_raw)
+        r1 = world.email_channel.poll_once()
+        assert r1["creator_delivered"] == 0
+
+        # New m2 arrives with SAME Message-ID + body + Cc: boss@example.com -> MUST be delivered!
+        m2_raw = m1_raw.replace(b"To: mica@example.com\r\n", b"To: mica@example.com\r\nCc: boss@example.com\r\n")
+        (maildir / "new" / "m2.eml").write_bytes(m2_raw)
+        r2 = world.email_channel.poll_once()
+        assert r2["creator_delivered"] == 1
+
+        # Re-polling m1 again (moved/renamed) MUST NOT redeliver m1!
+        (maildir / "cur" / "m1.eml").rename(maildir / "cur" / "m1:2,S.eml")
+        r3 = world.email_channel.poll_once()
+        assert r3["creator_delivered"] == 0
+
+        # 2. Pre-v5 HTML+Cc email whose link spacing changed in v5 -> MUST NOT redeliver on upgrade!
+        html_cc = (
+            b"From: creator@example.com\r\n"
+            b"To: mica@example.com\r\n"
+            b"Cc: team@example.com\r\n"
+            b"Subject: HTML Upgrade\r\n"
+            b"Message-ID: <upgrade-html-cc@example.com>\r\n"
+            b"Date: Sun, 27 Dec 2026 10:05:00 +0000\r\n"
+            b"Content-Type: multipart/alternative; boundary=bnd\r\n\r\n"
+            b"--bnd\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nSee here.\r\n"
+            b"--bnd\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
+            b"<p>See <a href=\"https://example.com/doc\">here</a>.</p>\r\n--bnd--\r\n"
+        )
+        p_html = mail._parse_mime_bytes(html_cc)
+        body_lf = p_html["body"].replace("\r\n", "\n")
+        # Simulate pre-v5 pages receipt written BEFORE v5 boundary
+        with world.store.tx() as c:
+            c.execute("DELETE FROM kv WHERE key='email_rendered_receipts_v5'")
+        old_pages = (
+            p_html["message_id"], "creator@example.com", "creator@example.com", True,
+            "mica@example.com", p_html["date_raw"], "HTML Upgrade", repr((body_lf, p_html["pages"])), [], [],
+        )
+        world.store.kv_set(world.email_channel._seen_key(repr(old_pages)), True)
+        (maildir / "cur" / "html_cc.eml").write_bytes(html_cc)
+        r4 = world.email_channel.poll_once()
+        assert r4["creator_delivered"] == 0
+    finally:
+        world.close()
+
+
+def test_review_searxng_single_soft_captcha_allows_empty_while_timeout_still_raises() -> None:
+    from anima.tools import web as web_mod
+
+    def _resp(payload: dict[str, Any]) -> Any:
+        m = MagicMock()
+        m.read.return_value = json.dumps(payload).encode("utf-8")
+        m.__enter__.return_value = m
+        m.__exit__.return_value = False
+        return m
+
+    fake_opener = MagicMock()
+    # 1. Single soft CAPTCHA/Suspended engine while other engines returned 0 results -> returns [] cleanly
+    fake_opener.open.return_value = _resp({"results": [], "unresponsive_engines": [["google", "CAPTCHA"]]})
+    with patch.object(web_mod, "_http_opener", return_value=fake_opener):
+        assert web_mod._search_searxng("rare_identifier_xyz", "http://127.0.0.1:8888") == []
+
+    # 2. Timeout even on 1 engine OR multiple unresponsive engines -> STILL raises RuntimeError!
+    fake_opener.open.return_value = _resp({"results": [], "unresponsive_engines": [["google", "timeout"]]})
+    with patch.object(web_mod, "_http_opener", return_value=fake_opener):
+        with pytest.raises(RuntimeError, match="unresponsive"):
+            web_mod._search_searxng("rare_identifier_xyz", "http://127.0.0.1:8888")
+
+    fake_opener.open.return_value = _resp({"results": [], "unresponsive_engines": [["google", "CAPTCHA"], ["bing", "Suspended"]]})
+    with patch.object(web_mod, "_http_opener", return_value=fake_opener):
+        with pytest.raises(RuntimeError, match="unresponsive"):
+            web_mod._search_searxng("rare_identifier_xyz", "http://127.0.0.1:8888")

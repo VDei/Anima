@@ -61,6 +61,7 @@ class ToolContext:
     attachment_pending: bool = False
     told_peers: set[tuple[str, ...]] = field(default_factory=set)  # home, resident, thread and words of each letter to another home
     lookup_verified: bool | None = None  # last lookup, including verified empty results
+    inline_consumed_signals: list[str] = field(default_factory=list)  # dedup_keys to consume atomically when checkpoint_tool persists the tool result
 
 
 def _same_room_file(room: BeingRoom, first: str, second: str) -> bool:
@@ -2023,22 +2024,18 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     run_async=ctx.subagents.world.daemon_running,
                 )
                 if res.get("result_summary"):
+                    dkey = f"subagent_done:{res['id']}"
                     if ctx.episode_id is not None:
-                        # Bind the signal to this episode (leaving consumed_at NULL!) so the reply
-                        # checkpoint marks it consumed atomically and a CLI crash still delivers it on next wake.
-                        with ctx.store.tx() as c:
-                            c.execute(
-                                "UPDATE life_signals SET episode_id = ? WHERE being_id = ? AND dedup_key = ? "
-                                "AND consumed_at IS NULL AND episode_id IS NULL",
-                                (ctx.episode_id, ctx.being_id, f"subagent_done:{res['id']}"),
-                            )
+                        # Defer consumption to checkpoint_tool() so the signal is marked consumed
+                        # atomically in the same transaction that commits the tool result to episodes.messages.
+                        ctx.inline_consumed_signals.append(dkey)
                     else:
-                        # Standalone tool invocation outside any episode: no reply checkpoint will follow.
+                        # Standalone tool invocation outside any episode: no checkpoint will follow.
                         with ctx.store.tx() as c:
                             c.execute(
                                 "UPDATE life_signals SET consumed_at = ? WHERE being_id = ? AND dedup_key = ? "
                                 "AND consumed_at IS NULL AND episode_id IS NULL",
-                                (utc_now(), ctx.being_id, f"subagent_done:{res['id']}"),
+                                (utc_now(), ctx.being_id, dkey),
                             )
                 return json.dumps(res, ensure_ascii=False)
             if act == "list":

@@ -1662,14 +1662,17 @@ class World:
                             "last": max(str(prev.get("last") or merged[spec]["last"]), str(merged[spec]["last"])),
                         }
                     elif spec not in merged and spec not in self.router.lost and prev.get("way") == self.router._mark_of(spec):
-                        # Only keep another process's record if this process did not clear it via a successful reply.
-                        if not self.router._recovered_specs.get(spec):
+                        # Only suppress another process's outage if this process answered AFTER that failure.
+                        rec_at = self.router._recovered_specs.get(spec, "")
+                        if not rec_at or rec_at < str(prev.get("last") or ""):
                             merged[spec] = prev
                 if merged != stored:
                     self.store.kv_set("lost_models", merged)
                 with self.router._state_lock:
                     for spec, rec in merged.items():
                         self.router.lost[spec] = dict(rec)
+                    # Clear synced recovery markers so healthy daemon wakes stay read-only and never mask newer CLI outages.
+                    self.router._recovered_specs.clear()
                 return merged
         except sqlite3.Error:
             return None

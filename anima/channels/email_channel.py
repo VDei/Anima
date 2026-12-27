@@ -1433,9 +1433,10 @@ class EmailChannel:
             # Before the source receipt existed, link destinations
             # followed HTML whitespace even in an indented plain letter.
             prior_links = parsed["prior_links"].replace("\r\n", "\n")
+            prior_digest = ""
             if prior_links != rendered[1]:
-                digest = hashlib.sha256(repr((rendered[0], prior_links)).encode("utf-8", "replace")).hexdigest()
-                prior_content = repr((repr((body_lf, digest)), cc_reply)) if has_addr_heads else repr((body_lf, digest))
+                prior_digest = hashlib.sha256(repr((rendered[0], prior_links)).encode("utf-8", "replace")).hexdigest()
+                prior_content = repr((repr((body_lf, prior_digest)), cc_reply)) if has_addr_heads else repr((body_lf, prior_digest))
                 keys += tuple(receipt(ids[0], prior_content, files) for files in (parts, originals))
             if parsed["pages"]:
                 pages_content = repr((repr((body_lf, parsed["pages"])), cc_reply)) if has_addr_heads else repr((body_lf, parsed["pages"]))
@@ -1449,6 +1450,10 @@ class EmailChannel:
             variants = {body_lf, parsed["body"], parsed.get("smtp_body", body_lf), body_lf.replace("\n", "\r\n")}
             if has_addr_heads and (linked or structured):
                 variants.add(repr((body_lf, hashlib.sha256(repr(rendered).encode("utf-8", "replace")).hexdigest())))
+            if has_addr_heads and prior_digest:
+                variants.add(repr((body_lf, prior_digest)))
+            if has_addr_heads and parsed["pages"]:
+                variants.add(repr((body_lf, parsed["pages"])))
             canonical = tuple(parts)
             file_variants = {canonical, tuple(originals), tuple(smtp_parts)}
             # Some earlier builds also saved from which mailbox a letter came. It would come again after a move.
@@ -1463,9 +1468,9 @@ class EmailChannel:
                 boundary = rendered_format
             # A v3 plain receipt can also be the only record of a
             # marked alternative. It covers its first destination once.
-            if parsed.get("marked_link") or not enhanced:
+            if parsed.get("marked_link"):
                 boundary = marked_format
-            if has_addr_heads:
+            if has_addr_heads or not enhanced:
                 boundary = addr_format
 
             def matching_keys():

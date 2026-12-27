@@ -1490,7 +1490,9 @@ class ConnectorManager:
             clean_repo = ""
             if not token:
                 raise PermissionError("GITHUB_TOKEN is required to read private GitHub notifications (set it in Settings → Integrations or .env).")
-        elif not re.match(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$", clean_repo):
+        elif not re.match(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$", clean_repo) or any(
+            seg in (".", "..") for seg in clean_repo.split("/", 1)
+        ):
             raise ValueError("Provide 'repo' in 'owner/name' format (e.g. 'VDei/Anima').")
         path = {
             "github_repo": f"repos/{clean_repo}",

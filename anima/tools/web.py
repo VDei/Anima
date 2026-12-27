@@ -1061,9 +1061,19 @@ def _search_searxng(query: str, base_url: str, limit: int = 7) -> list[dict[str,
     if data["results"] and not ranked:
         raise RuntimeError("Unreadable SearXNG search results.")
     unresponsive = data.get("unresponsive_engines")
-    if not ranked and isinstance(unresponsive, list) and unresponsive:
-        names = ", ".join(str(e[0] if isinstance(e, (list, tuple)) and e else e) for e in unresponsive[:5])
-        raise RuntimeError(f"SearXNG engines unresponsive ({names}).")
+    has_other_engine_data = bool(data.get("suggestions") or data.get("answers") or data.get("infoboxes"))
+    if not ranked and not has_other_engine_data and isinstance(unresponsive, list) and unresponsive:
+        # On multi-engine SearXNG instances a single engine often sits in CAPTCHA/Suspended
+        # while the remaining engines legitimately return zero results; still fail on timeouts,
+        # transport/server errors, or when multiple engines failed.
+        def _is_soft_single_suspension(entry: Any) -> bool:
+            reason = str(entry[1] if isinstance(entry, (list, tuple)) and len(entry) > 1 else "").lower()
+            return bool(reason) and any(k in reason for k in ("captcha", "suspend")) and not any(
+                k in reason for k in ("timeout", "time out", "error", "unreachable", "refused")
+            )
+        if len(unresponsive) > 1 or not _is_soft_single_suspension(unresponsive[0]):
+            names = ", ".join(str(e[0] if isinstance(e, (list, tuple)) and e else e) for e in unresponsive[:5])
+            raise RuntimeError(f"SearXNG engines unresponsive ({names}).")
     ranked.sort(key=lambda row: (row[0], row[1], row[2]))
     return [row[3] for row in ranked[:limit]]
 
