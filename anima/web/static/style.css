@@ -1568,3 +1568,59 @@ details summary {
   .resource-row { flex-wrap: wrap; }
   .two-col { grid-template-columns: 1fr; }
 }
+
+/* Settings directory */
+#connection-directory, #connection-detail { flex: none; min-width: 0; }
+#connection-list .settings-group-title { margin-top: 12px; }
+.connection-group {
+  border-radius: var(--radius);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+.connection-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 11px 14px;
+  background: transparent;
+  border: 0;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+.connection-row + .connection-row { border-top: 1px solid var(--border); }
+.connection-row:hover, .connection-row:focus-visible { background: var(--bg-subtle); }
+.connection-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+.connection-label { display: grid; flex: 1; min-width: 0; gap: 3px; overflow-wrap: anywhere; }
+.connection-label > span:first-child { font-size: 14px; font-weight: 600; }
+.connection-mark {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-radius: 10px;
+  font: 600 18px var(--font-serif);
+}
+.connection-arrow { font-size: 22px; color: var(--muted); }
+.connection-status { font-size: 12px; color: var(--ink-2); background: var(--surface-alt); padding: 4px 8px; border-radius: 8px; }
+#connection-detail h3 { font: 600 24px var(--font-serif); margin: 4px 0; }
+#connections-back, #service-fields a { align-self: flex-start; }
+#service-fields a, .connection-advanced summary { color: var(--accent); cursor: pointer; font-size: 13px; }
+#service-fields .muted:empty, #service-fields .row:has(> button[hidden] + button[hidden]), .connection-result:empty { display: none; }
+.connection-result { font-size: 13px; color: var(--ink); }
+.connection-result.ok { color: var(--ok); font-weight: 600; }
+#service-fields { overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  #settings-dialog .modal-sub { display: none; }
+  #settings-dialog .settings-pane { padding: 14px; }
+  #settings-dialog .settings-footer { padding: 10px 14px; }
+  .connection-row { gap: 8px; padding: 10px; }
+  .connection-mark { width: 28px; height: 28px; font-size: 15px; }
+  .connection-status { max-width: 32%; overflow-wrap: anywhere; }
+  #service-fields .section-row { align-items: start; flex-direction: column; }
+}

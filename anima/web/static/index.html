@@ -208,6 +208,15 @@
             <button type="button" class="btn small ghost" id="btn-chatgpt-disconnect" data-i18n="disconnect" hidden>Disconnect</button>
           </div>
         </div>
+        <details id="chatgpt-remote" class="connection-advanced mt-md" hidden>
+          <summary data-i18n="chatgpt_remote">Using another device?</summary>
+          <div class="stack mt-md">
+            <label for="chatgpt-redirect" class="field-label" data-i18n="chatgpt_redirect_hint"></label>
+            <input id="chatgpt-redirect" type="password" autocomplete="off" placeholder="http://127.0.0.1:…/auth/callback?…">
+            <button type="button" class="btn small ghost" id="chatgpt-finish" data-i18n="chatgpt_finish">Finish sign-in</button>
+            <div class="muted" role="status" id="chatgpt-answer"></div>
+          </div>
+        </details>
       </div>
       <div id="cloud-models-list" class="model-grid"></div>
 
@@ -243,6 +252,10 @@
           <span class="snav-ico" aria-hidden="true">✦</span>
           <span data-i18n="snav_general">General & Partner</span>
         </button>
+        <button type="button" class="settings-nav-btn" role="tab" data-section="connections">
+          <span class="snav-ico" aria-hidden="true">◎</span>
+          <span data-i18n="connections">Connections</span>
+        </button>
         <button type="button" class="settings-nav-btn" role="tab" data-section="models">
           <span class="snav-ico" aria-hidden="true">◈</span>
           <span data-i18n="snav_models">Models & Voice</span>
@@ -269,6 +282,15 @@
 
       <div class="settings-content">
         <form id="settings-form" class="settings-form">
+          <div class="settings-pane" data-pane="connections" id="connections-pane">
+            <div class="stack" id="connection-directory">
+              <label class="settings-group-title" for="connection-search" data-i18n="choose_service">Choose a service</label>
+              <input id="connection-search" type="text" autocomplete="off" data-i18n-placeholder="find_service">
+              <div id="connection-list" class="stack"></div>
+            </div>
+            <div id="connection-detail" class="stack" hidden></div>
+          </div>
+          <div hidden id="connection-fields"></div>
           <!-- Section 1: General & Partner -->
           <div class="settings-pane active" data-pane="general">
             <div class="settings-group">
@@ -457,6 +479,7 @@
 
           <!-- Section 3: Integrations (Calendar, Email, GitHub, Telegram, Jev) -->
           <div class="settings-pane" data-pane="integrations">
+            <button type="button" class="btn ghost" id="manage-connections" data-i18n="manage_connections">Connect a service or check a key</button>
             <div class="settings-group">
               <div class="section-row">
                 <div class="settings-group-title" data-i18n="int_calendar_title">Calendar & External Connectors</div>
@@ -508,6 +531,14 @@
                 <div>
                   <label class="field-label" for="set-email-address" data-i18n="email_address">Being Email Address</label>
                   <input id="set-email-address" type="text" placeholder="mica@yourdomain.com">
+                </div>
+                <div>
+                  <label class="field-label" for="set-email-password" data-i18n="app_password">App password</label>
+                  <input id="set-email-password" type="password" autocomplete="new-password" data-i18n-placeholder="ph_keep">
+                </div>
+                <div>
+                  <label class="field-label" for="set-email-username" data-i18n="mail_login">Login (if different from address)</label>
+                  <input id="set-email-username" type="text" autocomplete="off">
                 </div>
                 <div>
                   <label class="field-label" for="set-email-senders" data-i18n="email_senders">Allowed Creator Senders (comma-separated)</label>
@@ -728,7 +759,7 @@
           </div>
 
           <div class="settings-footer">
-            <span class="muted" id="settings-save-hint" data-i18n="settings_local_note">Saved atomically to local config.json</span>
+            <span class="muted" id="settings-save-hint" data-i18n="settings_local_note">Keys and passwords are encrypted on this host</span>
             <button type="submit" class="btn primary" data-i18n="save">Save Changes</button>
           </div>
         </form>

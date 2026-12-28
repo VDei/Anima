@@ -8,7 +8,6 @@ import os
 import copy
 import platform
 import re
-import tempfile
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -17,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from zoneinfo import ZoneInfo
 
+from . import credentials
 from .timezones import find_zone
 
 try:
@@ -225,7 +225,7 @@ class Config:
     computer_use_mode: str = "ask"       # ask (creator approves timed session) | always | off
     computer_use_backend: str = "auto"   # auto (DeskDive if installed, else native OS) | deskdive | native
     computer_use_remote_url: str = ""    # optional Tailscale bridge URL e.g. http://100.x.y.z:8425
-    computer_use_token: str = ""         # shared bearer token for remote Computer Use bridge
+    computer_use_token: str = field(default="", repr=False)         # shared bearer token for remote Computer Use bridge
     self_repo_path: str = ""
     embedding_model: str = ""        # e.g. ollama:bge-m3 | ollama:nomic-embed-text | gemini:gemini-embedding-2 | openai:text-embedding-3-small
     lora_base_model: str = ""        # e.g. mlx-community/Qwen2.5-14B-Instruct-4bit
@@ -233,19 +233,20 @@ class Config:
     search_provider: str = "auto"    # auto (tavily -> searxng -> bing -> duckduckgo) | tavily | searxng | bing | duckduckgo
     searxng_url: str = ""            # optional private/Tailscale SearXNG base URL e.g. http://127.0.0.1:8880
     browser_bridge_url: str = ""     # optional remote Playwright bridge URL e.g. http://127.0.0.1:8426
-    browser_bridge_token: str = ""   # shared bearer token for remote browser bridge
-    tavily_api_key: str = ""
+    browser_bridge_token: str = field(default="", repr=False)   # shared bearer token for remote browser bridge
+    tavily_api_key: str = field(default="", repr=False)
     tool_output_ttl_days: int = 14
-    typesafe_api_key: str = ""
-    google_tts_api_key: str = ""
-    google_tts_api_key_2: str = ""
+    typesafe_api_key: str = field(default="", repr=False)
+    google_tts_api_key: str = field(default="", repr=False)
+    google_tts_api_key_2: str = field(default="", repr=False)
+    google_tts_api_key_3: str = field(default="", repr=False)
     tts_voice: str = "Leda"
     tts_voice_mode: str = "auto"   # auto (being's choice or reply to voice) | always | off
     tts_speaking_rate: float = 1.0 # 0.25 .. 2.0 (1.0 = normal speed)
     tts_monthly_char_cap_per_key: int = 900_000
-    groq_api_key: str = ""
-    github_token: str = ""
-    telegram_bot_token: str = ""
+    groq_api_key: str = field(default="", repr=False)
+    github_token: str = field(default="", repr=False)
+    telegram_bot_token: str = field(default="", repr=False)
     telegram_chat_id: str = ""
     telegram_voice_receipt: str = ""
     web_voice_receipts: list[str] = field(default_factory=list)
@@ -269,12 +270,13 @@ class Config:
     email_smtp_port: int = 587
     email_address: str = ""
     email_username: str = ""
+    email_app_password: str = field(default="", repr=False)
     email_allowed_senders: list[str] = field(default_factory=list)
     email_maildir_path: str = ""                  # optional local .eml folder (self-hosted maildir / offline tests)
     email_triage_enabled: bool = True
     federation_enabled: bool = True
     federation_instance_name: str = ""
-    federation_token: str = ""
+    federation_token: str = field(default="", repr=False)
     federation_listen_host: str = "127.0.0.1"     # dedicated auth-only federation listener (bind to Tailscale IP)
     federation_listen_port: int = 8427
     federation_max_per_hour: int = 60             # 0 = unlimited
@@ -288,10 +290,11 @@ class Config:
     cli_agents_env: list[str] = field(default_factory=list)          # names of variables that they get beside the usual ones, e.g. HTTPS_PROXY
     cli_agents_minutes: int = 30                                     # the most that a task may take
     cli_agents_max_concurrent: int = 1
-    providers: dict[str, dict[str, Any]] = field(default_factory=dict)
-    api_keys: dict[str, str] = field(default_factory=dict)
+    providers: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False)
+    api_keys: dict[str, str] = field(default_factory=dict, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
     # Settings as last seen on disk: tells a change made here from one made by another process.
+    _agent_policy_only: bool = field(default=False, init=False, repr=False, compare=False)
     _synced: dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)
     _raw: dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)  # parsed config.json
     _disk_stamp: tuple[int, ...] = field(default=(), init=False, repr=False, compare=False)
@@ -405,18 +408,22 @@ class Config:
         """The token can stand in the environment of the service alone. So a command, which may not know it, goes by the chat, which is saved in the settings."""
         return bool(self.get_telegram_token() or not service and str(self.telegram_chat_id or "").strip())
 
+    def google_tts_slot(self, number: int) -> str:
+        """Read a single slot for the editor, before rotation removes duplicates."""
+        suffix = "" if number == 1 else f"_{number}"
+        return (getattr(self, "google_tts_api_key" + suffix).strip()
+                or self.api_keys.get("google_tts" + suffix, "").strip()
+                or self._lookup_env_or_dotenv("GOOGLE_TTS_API_KEY" + suffix))
+
     def get_google_tts_keys(self) -> list[tuple[str, str]]:
         """Return ordered (slot_label, api_key) pairs for Google Cloud TTS (multi-account rotation)."""
         candidates: list[tuple[str, str]] = []
-        k1 = self.google_tts_api_key.strip() or self.api_keys.get("google_tts", "").strip() or self._lookup_env_or_dotenv("GOOGLE_TTS_API_KEY")
-        if k1:
-            candidates.append(("key1", k1))
-        k2 = self.google_tts_api_key_2.strip() or self.api_keys.get("google_tts_2", "").strip() or self._lookup_env_or_dotenv("GOOGLE_TTS_API_KEY_2")
-        if k2 and k2 != k1:
-            candidates.append(("key2", k2))
-        k3 = self._lookup_env_or_dotenv("GOOGLE_TTS_API_KEY_3")
-        if k3 and k3 not in (k1, k2):
-            candidates.append(("key3", k3))
+        seen = set()
+        for number in (1, 2, 3):
+            key = self.google_tts_slot(number)
+            if key and key not in seen:
+                candidates.append((f"key{number}", key))
+                seen.add(key)
         return candidates
 
     def get_computer_use_token(self) -> str:
@@ -496,7 +503,7 @@ class Config:
         ))
 
     def get_email_password(self) -> str:
-        return self._lookup_env_or_dotenv("ANIMA_EMAIL_PASSWORD") or self._lookup_env_or_dotenv("EMAIL_PASSWORD")
+        return self.email_app_password.strip() or self._lookup_env_or_dotenv("ANIMA_EMAIL_PASSWORD") or self._lookup_env_or_dotenv("EMAIL_PASSWORD")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -533,6 +540,7 @@ class Config:
             "typesafe_api_key": self.typesafe_api_key,
             "google_tts_api_key": self.google_tts_api_key,
             "google_tts_api_key_2": self.google_tts_api_key_2,
+            "google_tts_api_key_3": self.google_tts_api_key_3,
             "tts_voice": self.tts_voice,
             "tts_voice_mode": self.tts_voice_mode,
             "tts_speaking_rate": max(0.25, min(2.0, float(self.tts_speaking_rate or 1.0))),
@@ -562,6 +570,7 @@ class Config:
             "email_smtp_port": int(self.email_smtp_port or 587),
             "email_address": str(self.email_address or ""),
             "email_username": str(self.email_username or ""),
+            "email_app_password": self.email_app_password,
             "email_allowed_senders": list(self.email_allowed_senders),
             "email_maildir_path": str(self.email_maildir_path or ""),
             "email_triage_enabled": bool(self.email_triage_enabled),
@@ -613,7 +622,7 @@ class Config:
         Raises OSError when the file exists but cannot be read, because then nobody knows what it says.
         """
         try:
-            disk = Config.load(self.home)
+            disk = Config.load(self.home, agent_policy_only=self._agent_policy_only)
         except ValueError as exc:
             raise OSError(str(exc) if str(self.config_path) in str(exc) else f"{self.config_path}: {exc}") from exc
         changes: dict[str, Any] = {}
@@ -658,6 +667,8 @@ class Config:
 
         Raises OSError rather than overwrite a config.json that cannot be read, e.g. after a hand edit with a typo.
         """
+        if self._agent_policy_only:
+            raise OSError("A CLI agent policy snapshot cannot save home settings.")
         self.home.mkdir(parents=True, exist_ok=True)
         with self._lock, self._file_lock():
             raw, changes, absent = self._read_changes()
@@ -667,39 +678,7 @@ class Config:
                 for name in absent - self._assigned:
                     if getattr(self, name) == self._synced.get(name, _ABSENT):
                         ours.pop(name, None)
-            payload = json.dumps({**raw, **ours, **merged}, indent=2, ensure_ascii=False) + "\n"
-            fd, tmp_name = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=str(self.home))
-            tmp_path = Path(tmp_name)
-            try:
-                try:
-                    os.chmod(tmp_path, 0o600)
-                    if os.name != "nt" and os.geteuid() == 0:  # typed as root, but the service has a user of its own
-                        owner = self.home.stat()
-                        os.chown(tmp_path, owner.st_uid, owner.st_gid)
-                except OSError:
-                    pass
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(payload)
-                    fh.flush()
-                    try:
-                        os.fsync(fh.fileno())
-                    except OSError:
-                        pass
-                os.replace(tmp_path, self.config_path)
-                try:
-                    dfd = os.open(str(self.home), os.O_RDONLY)
-                    try:
-                        os.fsync(dfd)
-                    finally:
-                        os.close(dfd)
-                except OSError:
-                    pass
-            except BaseException:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
+            credentials.write_document(self.config_path, {**raw, **ours, **merged})
             for name, val in merged.items():
                 setattr(self, name, val)
             self._synced = self._settings()
@@ -729,15 +708,22 @@ class Config:
                 return {"ok": False, "committed": False, "error": str(exc)}
 
     @classmethod
-    def load(cls, home: str | Path | None = None) -> "Config":
+    def load(cls, home: str | Path | None = None, *, agent_policy_only: bool = False) -> "Config":
         home_path = Path(home).expanduser().resolve() if home else default_home_dir()
         cfg = cls(home=home_path)
+        cfg._agent_policy_only = agent_policy_only
         if cfg.config_path.exists():
             try:
                 raw = _read_settings(cfg.config_path.read_text(encoding="utf-8"), cfg.config_path)
             except ValueError as exc:
                 raise ValueError(f"{cfg.config_path} is not valid JSON: {exc}") from None
             if isinstance(raw, dict):
+                if agent_policy_only:
+                    # Keepers monitor revocation with a filtered environment. They
+                    # do not need to unlock credentials, including on refresh.
+                    raw = {k: raw[k] for k in ("server_mode", "cli_agents", "cli_agents_full_access") if k in raw}
+                else:
+                    raw = credentials.unseal(cfg.config_path, raw)
                 cfg._raw = raw
                 for key in (
                     "default_model", "background_model", "fallback_model",
@@ -748,14 +734,14 @@ class Config:
                     "computer_use_remote_url", "computer_use_token", "self_repo_path",
                     "embedding_model", "lora_base_model", "lora_auto_monthly", "search_provider",
                     "searxng_url", "browser_bridge_url", "browser_bridge_token", "tavily_api_key", "tool_output_ttl_days", "typesafe_api_key",
-                    "google_tts_api_key", "google_tts_api_key_2", "tts_voice", "tts_voice_mode",
+                    "google_tts_api_key", "google_tts_api_key_2", "google_tts_api_key_3", "tts_voice", "tts_voice_mode",
                     "tts_speaking_rate", "tts_monthly_char_cap_per_key", "groq_api_key", "github_token",
                     "telegram_bot_token", "telegram_chat_id", "telegram_voice_receipt", "web_voice_receipts",
                     "life_partner_mode", "user_timezone", "morning_briefing_enabled", "morning_briefing_time",
                     "quiet_hours_start", "quiet_hours_end", "life_checkin_enabled", "life_checkin_min_hours",
                     "connectors_enabled", "calendar_ics_paths", "calendar_ics_urls", "calendar_cli_cmd",
                     "email_channel_enabled", "email_imap_host", "email_imap_port",
-                    "email_smtp_host", "email_smtp_port", "email_address", "email_username",
+                    "email_smtp_host", "email_smtp_port", "email_address", "email_username", "email_app_password",
                     "email_allowed_senders", "email_maildir_path", "email_triage_enabled",
                     "federation_enabled", "federation_instance_name", "federation_token",
                     "federation_listen_host", "federation_listen_port",

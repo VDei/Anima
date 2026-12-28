@@ -15,6 +15,9 @@ dist/
 *.db-wal
 *.db-shm
 chatgpt_auth.json
+config.json
+.credentials/
+vault.key
 backups/
 exports/
 rooms/
@@ -23,3 +26,4 @@ tts-cache/
 media/
 adapters/
 .bin/
+/.local/

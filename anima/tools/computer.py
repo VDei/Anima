@@ -31,6 +31,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from ..credentials import public_url
 from ..config import Config
 from ..store import Store, utc_now
 from .deskdive import DeskDiveMCPClient, NotAgain, RemoteComputerClient, find_deskdive_binary
@@ -205,7 +206,7 @@ class ComputerController:
             "platform": "another computer" if remote_url else platform.system(),
             "backend": backend,
             "deskdive_installed": bool(find_deskdive_binary()),
-            "remote_url": remote_url,
+            "remote_url": public_url(remote_url, bridge=True),
         }
 
     def request_access(self, being_id: str, reason: str, minutes: int = 30) -> dict[str, Any]:
@@ -332,7 +333,8 @@ class ComputerController:
             state = self.status()
             own = next((r for r in self._requests() if r["being_id"] == being_id), None) if state["mode"] == "ask" else None
             # The bridge knows the system there: is it command+c or ctrl+c? It is asked only here, as the page reads the status all the time.
-            there = RemoteComputerClient(state["remote_url"], self.config.get_computer_use_token()).health() if state["remote_url"] else {}
+            remote = str(self.config.computer_use_remote_url or "").strip()
+            there = RemoteComputerClient(remote, self.config.get_computer_use_token()).health() if remote else {}
             if refused := "" if own or self._may_act(being_id) else self.store.kv_get(KV_REFUSED + being_id):
                 self._has_heard(being_id)
             return {**state, **there, "active": self._may_act(being_id), "pending": own, **({"refused": f"Your creator {refused}."} if refused else {})}

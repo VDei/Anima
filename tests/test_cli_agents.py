@@ -320,11 +320,14 @@ def test_the_keys_of_the_home_stay_at_home(home, fake, monkeypatch):
     monkeypatch.setenv("SOMETHING_ELSE", SECRET)
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
     (home.config.home / ".env").write_text(f"OPENAI_API_KEY={SECRET}\nFOR_THE_CLI=named\n")
-    home.config.mutate(lambda c: setattr(c, "cli_agents_env", ["FOR_THE_CLI"]))
+    home.config.github_token = SECRET
+    assert home.config.mutate(lambda c: setattr(c, "cli_agents_env", ["FOR_THE_CLI"]))["ok"]
+    assert SECRET not in home.config.config_path.read_text()
     task_id, folder = started(home)
     settled(home, task_id)
     env = json.loads((folder / "answer.txt").read_text())
     assert SECRET not in json.dumps(env) and "HTTPS_PROXY" not in env and "ANIMA_HOME" not in env
+    assert "ANIMA_SECRET_KEY_FILE" not in env and "CREDENTIALS_DIRECTORY" not in env
     assert env["FOR_THE_CLI"] == "named" and env["HOME"] == os.environ["HOME"]
     assert (folder / "work" / ".env").read_text() == ""  # a CLI that looks for one upwards stops here
 

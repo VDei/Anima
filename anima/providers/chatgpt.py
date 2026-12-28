@@ -20,7 +20,6 @@ import re
 import secrets
 import socket
 import ssl
-import tempfile
 import threading
 import time
 import urllib.error
@@ -31,8 +30,9 @@ import webbrowser
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
+from .. import credentials
 from .base import ProviderError, Reply, ToolCall, Usage, safe_json_loads, time_named
 
 ISSUER = "https://auth.openai.com"
@@ -85,17 +85,6 @@ def _safe_oauth_error_code(data: dict[str, Any], *, fallback: str = "oauth_error
     if raw and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", raw):
         return raw
     return fallback
-
-
-def _fsync_dir(directory: Path) -> None:
-    try:
-        dfd = os.open(str(directory), os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
-    except OSError:
-        pass
 
 
 def _b64url(raw: bytes) -> str:
@@ -331,6 +320,7 @@ class ChatGPTAuth:
         self._lock = threading.RLock()
         self._pending_lock = threading.Lock()
         self._pending_status: dict[str, Any] = {"state": "idle"}
+        self._pending_redirect: tuple[str, Callable[[str], bool]] | None = None
         self._auth_generation = 0
         self._active_cancel: threading.Event | None = None
         self._jwks_cache: tuple[float, list[dict[str, Any]]] | None = None
@@ -408,39 +398,19 @@ class ChatGPTAuth:
             )
 
     def _load(self) -> dict[str, Any]:
-        if not self.auth_path.exists():
-            return {}
         try:
             data = json.loads(self.auth_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except Exception:
+            if not isinstance(data, dict):
+                raise ValueError()
+        except FileNotFoundError:
             return {}
+        except (ValueError, OSError):
+            raise credentials.StorageError("Unable to read ChatGPT sign-in data. Check the file and its permissions.") from None
+        return credentials.unseal(self.auth_path, data)
 
     def _save(self, data: dict[str, Any]) -> None:
         self.home.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-        fd, tmp_name = tempfile.mkstemp(prefix=".chatgpt_auth.", suffix=".tmp", dir=str(self.home))
-        tmp_path = Path(tmp_name)
-        try:
-            try:
-                os.fchmod(fd, 0o600)
-            except OSError:
-                pass
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-                fh.flush()
-                try:
-                    os.fsync(fh.fileno())
-                except OSError:
-                    pass
-            os.replace(tmp_path, self.auth_path)
-            _fsync_dir(self.home)
-        except BaseException:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+        credentials.write_document(self.auth_path, data)
 
     @staticmethod
     def _strip_tokens(rec: dict[str, Any], *, bump_epoch: bool = False) -> dict[str, Any]:
@@ -476,6 +446,7 @@ class ChatGPTAuth:
                 self._active_cancel.set()
                 self._active_cancel = None
             self._pending_status = {"state": "idle"}
+            self._pending_redirect = None
 
     def _revoke_remote(self, token: str, client_id: str, *, token_type_hint: str = "refresh_token") -> tuple[bool, str]:
         if not token:
@@ -504,7 +475,12 @@ class ChatGPTAuth:
         return False, revoke_error
 
     def status(self) -> dict[str, Any]:
-        rec = self._load()  # not under the lock, which is held while a new token is fetched. The file is always replaced as a whole
+        # Status must remain usable while another process refreshes the tokens,
+        # and a locked keychain must not take the entire settings page down.
+        try:
+            rec = self._load()
+        except credentials.StorageError as exc:
+            rec = {"last_revoke_warning": str(exc)}
         raw_scope = str(rec.get("scope") or "").strip()
         scopes = sorted(set(raw_scope.split())) if raw_scope else []
         has_tokens = bool(rec.get("access_token") and rec.get("refresh_token"))
@@ -554,6 +530,17 @@ class ChatGPTAuth:
             self._record_revoke_warning(warn)
         return {"ok": True, "revoked": revoked, "revoke_error": revoke_error}
 
+    def complete_browser_redirect(self, url: str) -> bool:
+        """For a browser on another device. Accept only the current loopback redirect."""
+        with self._pending_lock:
+            pending = self._pending_redirect
+        if not pending or not isinstance(url, str) or not url.strip().startswith(pending[0] + "?"):
+            return False
+        try:
+            return pending[1](url)
+        except (ValueError, TypeError):
+            return False
+
     def begin_oauth(self, *, open_browser: bool = True, timeout: float = 300.0) -> dict[str, Any]:
         """Start local callback server, build verification URL, and finish sign-in in background."""
         with self._state_lock():
@@ -576,6 +563,15 @@ class ChatGPTAuth:
         result_box: dict[str, Any] = {}
         got_callback = threading.Event()
 
+        def record_callback(params: dict[str, str]) -> bool:
+            with self._pending_lock:
+                if got_callback.is_set() or cancel_event.is_set() or attempt_gen != self._auth_generation or not self._pending_redirect:
+                    return False
+                result_box["params"] = params
+                got_callback.set()
+                self._pending_redirect = None
+                return True
+
         class CallbackHandler(BaseHTTPRequestHandler):
             timeout = 2.0  # browsers open connections ahead of time, and one that says nothing would keep out the answer
 
@@ -594,8 +590,9 @@ class ChatGPTAuth:
                     self.end_headers()
                     self.wfile.write(b"Invalid OAuth state.")
                     return
-                result_box["params"] = qs
-                got_callback.set()
+                if not record_callback(qs):
+                    self.send_error(409)
+                    return
                 html = (
                     "<!doctype html><html><body style='font-family:system-ui;padding:40px;text-align:center'>"
                     + ("<h2>Almost done</h2><p>Return to Anima. It shows whether the sign-in has worked. You can close this tab.</p>" if qs.get("code") and not qs.get("error")
@@ -632,9 +629,7 @@ class ChatGPTAuth:
                 return False
             if not hmac.compare_digest(str(qs.get("state") or ""), state):
                 return False
-            result_box["params"] = qs
-            got_callback.set()
-            return True
+            return record_callback(qs)
 
         def get_result() -> dict[str, Any]:
             with attempt_result_lock:
@@ -663,6 +658,7 @@ class ChatGPTAuth:
             self._active_cancel = cancel_event
             attempt_gen = self._auth_generation
             self._pending_status = {"state": "waiting", "url": auth_url}
+            self._pending_redirect = redirect_uri, submit_callback_url
 
         def _set_attempt_status(payload: dict[str, Any]) -> None:
             with attempt_result_lock:
@@ -691,6 +687,7 @@ class ChatGPTAuth:
                     if self._active_cancel is cancel_event:
                         self._active_cancel = None
                     self._pending_status = {"state": "cancelled", "error": "Sign-in cancelled."}
+                    self._pending_redirect = None
             with attempt_result_lock:
                 attempt_result.clear()
                 attempt_result.update({"state": "cancelled", "error": "Sign-in cancelled."})
@@ -747,6 +744,9 @@ class ChatGPTAuth:
                     srv.handle_request()
             finally:
                 srv.server_close()
+                with self._pending_lock:
+                    if attempt_gen == self._auth_generation:
+                        self._pending_redirect = None
 
             if _is_stale():
                 _set_attempt_status({"state": "cancelled", "error": "Sign-in cancelled."})
@@ -907,6 +907,14 @@ class ChatGPTAuth:
         }
 
     def get_access_token(self, *, force_refresh: bool = False, failed_token: str | None = None) -> str:
+        try:
+            return self._access_token(force_refresh, failed_token)
+        except credentials.StorageError:
+            # An unavailable sign-in must not prevent the router trying the next model.
+            # Ordinary write errors still alert callers before a token is rotated.
+            raise ProviderError("Cannot access ChatGPT sign-in data. Check the credential store.", status=401) from None
+
+    def _access_token(self, force_refresh: bool, failed_token: str | None) -> str:
         with self._state_lock():
             rec = self._load()
             token = str(rec.get("access_token") or "")
