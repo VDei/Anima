@@ -215,7 +215,7 @@ class CliAgentRunner:
                     c.execute("UPDATE background_tasks SET status='failed', ended_at=?, error=? WHERE id=?", (utc_now(), str(exc)[:500], task_id))
                     c.execute("DELETE FROM kv WHERE key=?", (f"cli_agent:{task_id}",))
                 raise
-        finally:  # the keeper has got both, and holds them until it ends
+        finally:  # after launch the keeper owns both locks
             for held in (slot, lock):
                 if held is not None:
                     held.release()
@@ -225,7 +225,7 @@ class CliAgentRunner:
                 "note": "It works on while you do something else or sleep. " + ("You are woken when it has finished." if notify_when_done else "Its report waits for your next waking.")}
 
     def _launch(self, room: BeingRoom, task_id: int, name: str, text: str, copies: list[tuple[Path, Path]], job: dict[str, Any],
-                held: tuple[int, ...]) -> subprocess.Popen[bytes]:
+                held: tuple[int, int]) -> subprocess.Popen[bytes]:
         if (room.root / FOLDER).is_symlink():
             raise ValueError("Invalid task folder")
         folder = room.root / job["folder"]
@@ -250,9 +250,10 @@ class CliAgentRunner:
             write_private_bytes(work / ".env", b"")
         write_private_bytes(folder / "answer.txt", b"", exclusive=True)
         write_private_bytes(folder / "log.txt", b"", exclusive=True)
+        slot_fd, _ = held
         with (folder / "log.txt").open("ab") as errors:
             return subprocess.Popen(
-                [sys.executable, "-m", "anima.core.cli_agents", str(self.world.config.home), str(task_id)],
+                [sys.executable, "-m", "anima.core.cli_agents", str(self.world.config.home), str(task_id), str(slot_fd)],
                 cwd=Path(__file__).resolve().parents[2], env=_environment(self.world.config, job["mark"]), pass_fds=held,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True,
             )
@@ -394,7 +395,7 @@ def _said(file: Path) -> str:
     return redact_known_secrets(re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text).replace("\r\n", "\n").replace("\r", "\n")).strip()
 
 
-def _finish(store: Store, config: Any, task_id: int, status: str, error: str) -> None:
+def _finish(store: Store, config: Any, task_id: int, status: str, error: str, *, slot_fd: int | None = None) -> None:
     """Write the report, and then the outcome with its notice in one step. A task that was stopped meanwhile keeps its status."""
     task, job = store.query_one("SELECT * FROM background_tasks WHERE id=?", (task_id,)), store.kv_get(f"cli_agent:{task_id}")
     folder, agent = BeingRoom(config.rooms_dir, task["being_id"]).root / job["folder"], AGENTS[task["model"]]
@@ -423,6 +424,15 @@ def _finish(store: Store, config: Any, task_id: int, status: str, error: str) ->
         else:
             c.execute("UPDATE pending_task_notices SET report_path=? WHERE task_id=?", (report, task_id))
         c.execute("DELETE FROM kv WHERE key=?", (f"cli_agent:{task_id}",))
+        if slot_fd is not None:
+            import fcntl
+            # Admission takes the same SQLite write lock. Release the shared
+            # slot before COMMIT makes the result visible, keeping task ownership.
+            try:
+                fcntl.flock(slot_fd, fcntl.LOCK_UN)
+            except OSError:
+                # Preserve the report even if release has to wait for process exit.
+                log.warning("Task #%s could not release its slot early", task_id, exc_info=True)
 
 
 def _what_went_wrong(agent: AgentCLI, code: int, answer: str, journal: str) -> str:
@@ -481,7 +491,7 @@ def _run(config: Config, store: Store, task: dict[str, Any], job: dict[str, Any]
     return ended
 
 
-def keep(home: str, task_id: int) -> None:
+def keep(home: str, task_id: int, slot_fd: int | None = None) -> None:
     asked_to_stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: asked_to_stop.set())
@@ -495,11 +505,12 @@ def keep(home: str, task_id: int) -> None:
             log.exception("Task #%s failed", task_id)
             _end_all(job["mark"])
             status, error = "failed", f"{type(exc).__name__}: {exc}"
-        _finish(store, config, task_id, status, error)
+        _finish(store, config, task_id, status, error, slot_fd=slot_fd)
         (config.home / f".task-{task_id}.lock").unlink(missing_ok=True)
     finally:
         store.close()
 
 
 if __name__ == "__main__":
-    keep(sys.argv[1], int(sys.argv[2]))
+    # A launcher still running during an upgrade may omit the slot descriptor.
+    keep(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) > 3 else None)
