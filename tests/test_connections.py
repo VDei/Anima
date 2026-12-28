@@ -313,3 +313,35 @@ def test_general_settings_cannot_add_opencode_without_its_own_grant(cfg, request
     request_api("settings", {"cli_agents": ["codex"]})
     assert cfg.cli_agents_full_access == ["codex"]
     request_api("settings", {"cli_agents": ["opencode"]}, 400)
+
+
+def test_catalog_routes_share_the_connection_lifecycle(request_api):
+    from urllib.parse import parse_qs, urlencode, urlsplit
+
+    from anima.tools import mcp_access
+    from anima.tools.mcp_client import MCPManager
+
+    info = request_api("connections")
+    assert any(preset["id"] == "google-gmail" for preset in info["catalog"])
+    assert info["connected"] == []
+    path = "connections/catalog/"
+    with patch.object(mcp_access, "fetch_json", return_value={"access_token": "private-token"}), \
+            patch.object(MCPManager, "probe", return_value=[{"name": "lookup"}]):
+        assert request_api(path + "connect", {"service": "other"}, 400) == {"error": "invalid"}
+        login = request_api(path + "connect", {"service": "google-gmail", "being": "primary",
+                                               "client_id": "anima-client", "client_secret": "app-secret"})
+        query = parse_qs(urlsplit(login["authorize"]).query)
+        ticket = {"ticket": login["ticket"]}
+        assert request_api(path + "finish", ticket) == {"pending": True}
+        callback = query["redirect_uri"][0] + "?" + urlencode({"state": query["state"][0], "code": "one-use"})
+        req = urllib.request.Request(callback, headers={"Sec-Fetch-Site": "cross-site"})
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5) as response:
+            assert response.headers["Cache-Control"] == "no-store" and b"one-use" not in response.read()
+        result = request_api(path + "finish", ticket)
+        assert result["count"] == 1
+        assert request_api(path + "finish", ticket, 400) == {"error": "expired"}
+        assert request_api("connections")["connected"] == result["connected"]
+        exposed = json.dumps([request_api("state"), request_api("mcp"), result])
+        assert all(secret not in exposed for secret in ("app-secret", "private-token", "one-use"))
+        request_api(f"mcp/{result['id']}/delete", {})
+        assert request_api("connections")["connected"] == []

@@ -1,0 +1,135 @@
+"""Direct HTTPS access for the connector catalog. No credentials in server specs."""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+from .. import credentials
+from ..store import Store
+from .web import _is_public_url, _NoRedirectHandler, _read_bounded, contains_likely_secret, deadline_handlers
+
+_REFRESH = threading.Lock()
+
+
+def endpoint(value: object) -> bool:
+    """Only static public endpoints. A catalog URL is displayed and stored verbatim."""
+    if not isinstance(value, str) or not re.fullmatch(r"https://[A-Za-z0-9._-]+(?::\d+)?(?:/[\w./~%-]*)?", value, re.ASCII):
+        return False
+    path = urllib.parse.unquote(urllib.parse.urlsplit(value).path)
+    return (len(value) <= 1000 and not contains_likely_secret(path)
+            and _is_public_url(value, resolve_dns=False)[0])
+
+
+def fetch_json(url: str, *, form: dict | None = None, payload: dict | None = None) -> dict:
+    if not url.startswith("https://") or not _is_public_url(url, check_query_secrets=False)[0]:
+        raise ValueError("Invalid service address.")
+    headers = {"Accept": "application/json", "User-Agent": "Anima/1.0"}
+    body = None
+    if form is not None:
+        body = urllib.parse.urlencode(form).encode()
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    if payload is not None:
+        body = json.dumps(payload).encode()
+        headers["Content-Type"] = "application/json"
+    opener = urllib.request.build_opener(_NoRedirectHandler(), *deadline_handlers(12, public_only=True))
+    with opener.open(urllib.request.Request(url, body, headers), timeout=12) as response:
+        value = json.loads(_read_bounded(response, 2_000_000, 12))
+    if not isinstance(value, dict):
+        raise ValueError("Invalid service response.")
+    return value
+
+
+def token(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[!-~]{1,16384}", value):
+        raise ValueError("Invalid access key.")
+    return value
+
+
+def exchange(client: dict, **grant: str) -> dict:
+    params = {k: client[k] for k in ("client_id", "client_secret", "resource") if k in client}
+    reply = fetch_json(client["token_endpoint"], form={**params, **grant})
+    if str(reply.get("token_type", "Bearer")).lower() != "bearer" or "error" in reply:
+        raise ValueError("Authorization failed.")
+    expiry = time.time() + max(1, int(reply["expires_in"])) if "expires_in" in reply else None
+    refresh = reply.get("refresh_token") or grant.get("refresh_token")
+    return {"client": client, "token": token(reply["access_token"]), "expires": expiry,
+            "refresh": token(refresh) if refresh else ""}
+
+
+def _seal(srv: dict, access: dict) -> bytes:
+    data = {"server": srv["id"], "url": srv["url"], "access": access}
+    return credentials._cipher(create=True).encrypt(json.dumps(data).encode())
+
+
+def _unlock(srv: dict, sealed: bytes) -> dict:
+    data = json.loads(credentials._cipher(create=False).decrypt(sealed))
+    if data["server"] != srv["id"] or data["url"] != srv["url"]:
+        raise ValueError("Connector changed.")
+    return data["access"]
+
+
+def save(store: Store, srv: dict, service: str, access: dict) -> None:
+    with store.tx() as c:
+        c.execute("INSERT INTO mcp_access(server_id, service, sealed) VALUES(?,?,?)",
+                  (srv["id"], service, _seal(srv, access) if access else None))
+
+
+def google_client(store: Store) -> dict | None:
+    """Reuse only an app's client registration. Each service needs its own grant."""
+    rows = store.query("SELECT s.id, s.url, a.sealed FROM mcp_access a JOIN mcp_servers s ON a.server_id=s.id "
+                       "WHERE a.service LIKE 'google-%' ORDER BY s.id DESC")
+    for row in rows:
+        try:
+            client = _unlock(row, row["sealed"])["client"]
+            if client.get("token_endpoint") == "https://oauth2.googleapis.com/token":
+                return {k: client[k] for k in ("client_id", "client_secret")}
+        except Exception:
+            continue
+    return None
+
+
+def _load(store: Store, srv: dict) -> dict:
+    row = store.query_one("SELECT sealed FROM mcp_access WHERE server_id=?", (srv["id"],))
+    if not row or not row["sealed"]:
+        return {}
+    access = _unlock(srv, row["sealed"])
+    if not access.get("expires") or access["expires"] > time.time() + 45:
+        return access
+    # Re-read after waiting. Providers may rotate refresh tokens on every exchange.
+    with _REFRESH:
+        row = store.query_one("SELECT sealed FROM mcp_access WHERE server_id=?", (srv["id"],))
+        if not row:
+            raise ValueError("Disconnected.")
+        access = _unlock(srv, row["sealed"])
+        if access.get("expires") and access["expires"] <= time.time() + 45:
+            if not access.get("refresh"):
+                raise ValueError("Sign in again.")
+            access = exchange(access["client"], grant_type="refresh_token", refresh_token=access["refresh"])
+            sealed = _seal(srv, access)
+            with store.tx() as c:
+                if not c.execute("UPDATE mcp_access SET sealed=? WHERE server_id=? AND sealed=?",
+                                 (sealed, srv["id"], row["sealed"])).rowcount:
+                    raise ValueError("Connection changed.")
+        return access
+
+
+def headers_for(store: Store, srv: dict) -> tuple[dict, list[str]]:
+    try:
+        access = _load(store, srv) if srv.get("id") else srv.get("_probe", {})
+        if not access:
+            return {}, []
+        if not endpoint(srv["url"]) or srv.get("allow_private"):
+            raise ValueError("Invalid destination.")
+        key = token(access["token"])
+        header = access.get("header", "Authorization")
+        headers = {header: "Bearer " + key if header == "Authorization" else key}
+        if access.get("github_readonly"):
+            headers["X-MCP-Readonly"] = "true"
+        return headers, [key]
+    except Exception:
+        raise RuntimeError("Cannot unlock or renew this connection. Reconnect in Settings.") from None

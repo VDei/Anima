@@ -140,9 +140,17 @@ Most servers run in UTC. The daily briefing, the quiet hours and the times that 
 
 Open **Settings → Connections** through your private, protected connection to Anima. You can add, test and replace supported keys there. Keys, app passwords and tokens saved here are encrypted on the host. Removing a saved key makes any external fallback active again.
 
+### Direct sign-in on a remote home
+
+Open [Connections](../README.md#2-connect-services-optional) over private HTTPS, or use a tunnel that exposes the home on your own browser’s localhost. Sign-in uses the origin of the open page. The provider redirects your browser back to the same origin under /connect/return/. Keep that path behind your existing access controls. Ensure the proxy preserves the request origin, forwards the callback and omits the callback query from access logs. The browser needs to reach the home. The provider needs no inbound network access to the VPS.
+
+For Google Workspace, copy the exact redirect URI displayed by the wizard into your Google web client. If the public-facing host or port changes, update the registered URI too. Anima handles each grant directly. A pending sign-in expires after ten minutes or on restart. If a provider rejects the chosen address, use a supported localhost or HTTPS origin.
+
+The host needs outbound HTTPS to each chosen service and its authorization endpoints. Only an explicit registry request contacts registry.modelcontextprotocol.io. Local presets and direct URL entry keep working when the registry is unavailable.
+
 ### Credential storage
 
-Run the service and CLI as the **same OS user**. Anima writes encrypted records under `.credentials/` in the home and references in `config.json` and `chatgpt_auth.json`. Each document migrates on its next save. Keep older plaintext backups private. The service needs the same encryption key after a restart. Choose the key source before the first save.
+Run the service and CLI as the **same OS user**. Anima writes encrypted records under `.credentials/` in the home and references in `config.json` and `chatgpt_auth.json`. The connector catalog stores encrypted access records in the home database using the same key. Back up the database along with the credential files. Each settings document migrates on its next save. Keep older plaintext backups private. The service needs the same encryption key after a restart. Choose the key source before the first save.
 
 - **macOS and Windows** use the current account’s Keychain or Credential Manager. If a background service cannot access it, arrange access as that user or configure a file before creating any encrypted records.
 - **Linux** creates `~/.config/anima/vault.key` automatically (mode `0600`). A different login or `HOME` may select a different key.

@@ -35,6 +35,7 @@ from ..config import Config, _read_dotenv
 from ..core.habits import cut_short
 from ..store import Store, parse_row_id, utc_now
 from .connectors import command_here, names_a_place_here, needs_a_shell, wrap_untrusted_external
+from . import mcp_access
 from .web import (
     _NoRedirectHandler, _is_public_url, _read_bounded, contains_likely_secret, deadline_handlers, plain_http_refusal, proxy_handlers,
     redact_all_secrets, redact_known_secrets,
@@ -416,6 +417,8 @@ class MCPManager:
             existing = c.execute("SELECT id FROM mcp_servers WHERE lower(name) = lower(?) LIMIT 1", (spec["name"],)).fetchone()
             if existing:
                 sid = int(existing["id"])
+                if c.execute("SELECT 1 FROM mcp_access WHERE server_id=?", (sid,)).fetchone():
+                    raise ValueError("Disconnect this service in Settings before replacing it.")
                 c.execute(
                     "UPDATE mcp_servers SET name=?, transport=?, command=?, args=?, url=?, env_keys=?, headers=?, "
                     "allow_private=?, social=?, allowed_beings=?, enabled=?, last_error='', updated_at=?, tools_cache='[]' WHERE id=?",
@@ -719,6 +722,9 @@ class MCPManager:
             if not ok:
                 raise RuntimeError(f"MCP HTTP URL blocked: {reason}")
         headers, secrets = self._http_headers(srv)
+        extra, keys = mcp_access.headers_for(self.store, srv)
+        headers.update(extra)
+        secrets.extend(keys)
         base_headers: dict[str, str] = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
@@ -791,7 +797,7 @@ class MCPManager:
                     except Exception:
                         pass
                 unsure = _unsure(method) if exc.code == 408 or exc.code >= 500 else ""
-                sign_in = (" This server offers a sign-in in the browser (OAuth), which is not possible here. It can only be used with a token or a key that its provider gives out."
+                sign_in = (" This server offers a sign-in in the browser (OAuth). Check Settings → Connections for supported sign-in methods."
                            if exc.code == 401 and "resource_metadata" in str((exc.headers or {}).get("WWW-Authenticate") or "") else "")
                 raise RuntimeError(f"MCP HTTP {exc.code}:{unsure} {detail or exc.reason}{sign_in}") from exc
             except Exception as exc:
@@ -816,6 +822,10 @@ class MCPManager:
             except Exception:
                 pass
             return [_ask(post_rpc, m, p) for m, p in requests], secrets
+        except Exception as exc:
+            if keys:
+                raise RuntimeError(self._redact(str(exc), keys)) from None
+            raise
         finally:
             if session_id:  # otherwise the server keeps what belongs to it, for example an open browser
                 try:
@@ -839,10 +849,28 @@ class MCPManager:
 
     def _redact_all(self, value: Any, secrets: list[str]) -> Any:
         if isinstance(value, dict):
-            return {key: self._redact_all(item, secrets) for key, item in value.items()}
+            return {self._redact(key, secrets): self._redact_all(item, secrets) for key, item in value.items()}
         if isinstance(value, list):
             return [self._redact_all(item, secrets) for item in value]
         return self._redact(value, secrets) if isinstance(value, str) else value
+
+    def _compact_tools(self, res_list: list[dict], secrets: list[str]) -> list[dict]:
+        raw_tools = (res_list[0] or {}).get("tools") if res_list else []
+        compact: list[dict[str, Any]] = []
+        if isinstance(raw_tools, list):
+            for t in raw_tools[:MAX_MCP_TOOLS]:
+                if isinstance(t, dict) and t.get("name"):
+                    compact.append({
+                        "name": self._redact(str(t["name"]), secrets)[:128],  # the standard allows no more, and she could not call one that is cut
+                        "description": cut_short(self._redact(str(t.get("description") or ""), secrets), 4000),
+                        "inputSchema": self._redact_all(t["inputSchema"], secrets) if isinstance(t.get("inputSchema"), dict) else {},
+                    })
+        compact = json.loads(json.dumps(compact, ensure_ascii=False).encode("utf-8", "replace"))  # half an emoji cannot be saved
+        return compact
+
+    def probe(self, spec: dict, access: dict) -> list[dict]:
+        results, keys = self._run_requests({**spec, "_probe": access}, [("tools/list", {})], timeout=20)
+        return self._compact_tools(results, keys)
 
     def sync_tools(self, ref: str | int, *, timeout: float = 20.0, allow_disabled: bool = False) -> dict[str, Any]:
         srv = self.get_server(ref)
@@ -854,17 +882,7 @@ class MCPManager:
         try:
             res_list, run_secrets = self._run_requests(srv, [("tools/list", {})], timeout=timeout)
             secrets.extend(run_secrets)
-            raw_tools = (res_list[0] or {}).get("tools") if res_list else []
-            compact: list[dict[str, Any]] = []
-            if isinstance(raw_tools, list):
-                for t in raw_tools[:MAX_MCP_TOOLS]:
-                    if isinstance(t, dict) and t.get("name"):
-                        compact.append({
-                            "name": str(t["name"])[:128],  # the standard allows no more, and she could not call one that is cut
-                            "description": cut_short(self._redact(str(t.get("description") or ""), secrets), 4000),
-                            "inputSchema": self._redact_all(t["inputSchema"], secrets) if isinstance(t.get("inputSchema"), dict) else {},
-                        })
-            compact = json.loads(json.dumps(compact, ensure_ascii=False).encode("utf-8", "replace"))  # half an emoji cannot be saved
+            compact = self._compact_tools(res_list, secrets)
             self._note(srv, compact, "")
             return {"ok": True, "server": srv["name"], "tools_count": len(compact), "tools": compact}
         except Exception as exc:

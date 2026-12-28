@@ -558,7 +558,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "mcp",
         "description": (
             "Connect to and invoke ANY external or self-built Model Context Protocol (MCP) server (stdio or HTTP — e.g. GitHub, Notion, Linear, Slack, Google Calendar, social clubs, or custom MCP servers you write in room/, which needs Server Mode). "
-            "If an http server wants a sign-in, it has to take a token or a key for that: a sign-in in the browser (OAuth) is not possible. "
+            "For browser sign-in (OAuth) or private access keys, ask the creator to connect the service in Settings → Connections. Never ask for tokens in chat. "
             "Use action='propose' to request creator approval for registering a new MCP server; once approved, use 'tools' and 'call'. "
             "For servers marked `social` (clean-bag mode, e.g. external clubs or multi-agent spaces), use action='visit' instead of 'call' — you visit in an isolated session with your full self and positions while leaving home tools and private chats safely at home, and return with all your memories and impressions intact. "
             "Every call is a session of its own, so a server does not remember an open page or a login from the call before. An answer has to come within two minutes."

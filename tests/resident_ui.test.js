@@ -2390,3 +2390,99 @@ test("a replacement cancels removal immediately and a hidden URL has an explicit
   assert.deepEqual(saves[0].provider_urls, { llamacpp: "" });
   assert.deepEqual(saves[0].cli_agents, []);
 }));
+
+test("the connector catalog searches on demand, scopes tools and disconnects on mobile", () =>
+  withPage({ viewport: { width: 375, height: 640 } }, async (page, base) => {
+    const errors = [], sent = [], searches = [];
+    page.on("pageerror", e => errors.push(e.message));
+    const listing = { sources: { gemini: "none" }, agents: {}, checks: [], connected: [],
+      catalog: [{ id: "deepwiki", name: "DeepWiki", url: "https://mcp.deepwiki.com/mcp", auth: "public" }] };
+    const home = await smallHome(page, base, { state: { ui_language: "uk", connectors_enabled: true },
+      others: { "/api/connections": listing } });
+    const extra = { name: "Example", publisher: "org.example/tools", url: "https://tools.example.org/mcp", description: "Find documents" };
+    await page.route(base + "/api/connections/catalog/search", route => {
+      searches.push(route.request().postDataJSON());
+      return route.fulfill({ json: { items: [extra], cursor: "" } });
+    });
+    await page.route(base + "/api/connections/catalog/connect", route => {
+      sent.push(route.request().postDataJSON());
+      listing.connected = [{ service: "custom", name: "tools.example.org", id: 8, enabled: 1, url: extra.url }];
+      return route.fulfill({ json: { count: 4, id: 8, ...listing } });
+    });
+    await page.click("#btn-settings");
+    await page.click('[data-section="connections"]');
+    await page.fill("#connection-search", "example");
+    await page.waitForSelector("#catalog-search");
+    assert.equal(searches.length, 0);
+    await page.click("#catalog-search");
+    await page.click("#registry-results .connection-row");
+    assert.deepEqual(searches, [{ query: "example", cursor: "" }]);
+    assert.equal(await page.textContent(".catalog-address"), extra.url);
+    assert.equal(await page.isVisible("#settings-form button[type=submit]"), false);
+    assert.ok(await page.isVisible("#catalog-footer #catalog-connect"));
+    assert.equal(sent.length, 0);
+    await page.click("#connections-back");
+    await page.click("#registry-results .connection-row");
+    assert.equal(searches.length, 1);
+    await page.selectOption("#catalog-method", "bearer");
+    await page.fill("#catalog-token", "one-key");
+    await page.click("#catalog-connect");
+    await page.waitForSelector("#service-fields .connection-result.ok");
+    assert.deepEqual(sent, [{ service: "custom", being: "primary", name: "", url: extra.url, auth: "bearer", token: "one-key" }]);
+    assert.equal(await page.locator("#catalog-token").count(), 0);
+    await page.click("#connections-back");
+    assert.ok(await page.isVisible("#settings-form button[type=submit]"));
+    await page.fill("#connection-search", "");
+    await page.click("#catalog-filter");
+    assert.equal(await page.locator('[data-service="gemini"]').count(), 0);
+    await page.click('[data-service="linked-8"]');
+    await page.click("#service-fields button.danger");
+    assert.deepEqual(home.posts, []);
+    listing.connected = [];
+    await page.click(".connection-result button.danger");
+    await page.waitForSelector("#catalog-filter");
+    assert.deepEqual(home.posts, ["/api/mcp/8/delete"]);
+    assert.deepEqual(errors, []);
+  }));
+
+test("browser sign-in can be cancelled and Google only sends the chosen web credentials", () => withPage({}, async (page, base) => {
+  const submitted = [], cancelled = [];
+  await page.addInitScript(() => { window.open = () => null; });
+  const catalog = [{ id: "notion", name: "Notion", auth: "oauth", url: "https://mcp.notion.com/mcp" },
+    { id: "google-gmail", name: "Gmail", auth: "google", url: "https://gmailmcp.googleapis.com/mcp/v1" }];
+  await smallHome(page, base, { state: { ui_language: "en", connectors_enabled: true },
+    others: { "/api/connections": { catalog, connected: [], sources: {}, checks: [], agents: {} } } });
+  await page.route(base + "/api/connections/catalog/connect", route => {
+    submitted.push(route.request().postDataJSON());
+    return route.fulfill({ json: { ticket: "ticket-" + submitted.length, authorize: "https://example.org/signin" } });
+  });
+  await page.route(base + "/api/connections/catalog/cancel", route => {
+    cancelled.push(route.request().postDataJSON());
+    return route.fulfill({ json: { cancelled: true } });
+  });
+  await page.route(base + "/api/connections/catalog/finish", route =>
+    route.fulfill({ json: route.request().postDataJSON().ticket === "ticket-2" ?
+      { id: 5, count: 7, connected: [{ service: "google-gmail", url: catalog[1].url, enabled: 1 }] } : { pending: true } }));
+  await page.click("#btn-settings");
+  await page.click('[data-section="connections"]');
+  await page.click('[data-service="notion"]');
+  await page.click("#catalog-connect");
+  await page.waitForSelector('.connection-result a[href="https://example.org/signin"]');
+  await page.click("#connections-back");
+  await page.click('[data-service="google-gmail"]');
+  await page.click("#catalog-connect");
+  await page.waitForSelector(".connection-result:not(:empty)");
+  assert.equal(submitted.length, 1);
+  assert.deepEqual(cancelled, [{ ticket: "ticket-1" }]);
+  const web = { client_id: "app", client_secret: "test-secret", redirect_uris: [base + "/connect/return/google"], irrelevant: "ignore" };
+  await page.locator("#catalog-google").evaluate((input, web) => {
+    const files = new DataTransfer();
+    files.items.add(new File([JSON.stringify({ web })], "app.json", { type: "application/json" }));
+    input.files = files.files;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  }, web);
+  await page.click("#catalog-connect");
+  await page.waitForSelector(".connection-result.ok");
+  assert.deepEqual(submitted[1], { service: "google-gmail", being: "primary", client_id: "app", client_secret: "test-secret" });
+  assert.equal(await page.textContent("#service-status"), "Connected");
+}));
