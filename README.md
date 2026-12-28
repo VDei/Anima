@@ -23,7 +23,7 @@ Most "AI agent" frameworks treat a model as a task runner wrapped in compliance 
 ## Key Features
 
 - **Crash-Safe Wake Loop, Deep Research Budget, Live Mid-Episode Input & Cross-Episode Context:** Every reasoning turn and tool call is committed to SQLite (WAL) immediately. After a crash or restart, an interrupted episode resumes cleanly without executing unfinished tools twice. Each waking gives up to **50 full steps** plus an automatic **+10 wrap-up step buffer** with a gentle notice so long web/code investigations never get cut off mid-thought. Messages you send and urgent alerts that come up while a being is already awake are **injected live on her next step** (never cancelling her in-flight thought). Across episodes, each wake includes a compact, strictly budgeted **`## Recent Conversation`** window (8 turns / 2,400 chars), factual elapsed-time sense (with zero pressure to message), and `DREAM` consolidation that preserves substantive `message_creator` replies.
-- **Updating while Anima sleeps.** `anima wait-sleep` checks that all residents are asleep and that background tasks, email sends and LoRA training have finished. The check is a snapshot. To hold automatic wake-ups during maintenance, use `anima pause` before waiting and `anima resume` afterwards. `anima release-note "..."` leaves a one-time note for the next natural waking. Restarting preserves the resident’s scheduled wake time.
+- **Updating while Anima sleeps.** Use `anima pause` to hold automatic wakings, then `anima wait-sleep` to wait for active work to finish. The check is a snapshot. The pause survives a restart, so use `anima resume` when the home is ready. See the [update procedure](docs/DEPLOY_VPS.md#9-updating-a-running-home).
 - **Dual-Circuit Model Routing + Automatic Failover & Uncensored Refusal Recovery:**
   - Assign separate models to **Primary (Chat)**, **Background & Dream**, and **Auto-Failover**.
   - If a local Mac sleeps/powers off (detected via a fast 1.5s TCP probe, or within about a minute if it falls asleep in the middle of an answer) or a cloud subscription hits a `429` quota limit, Anima automatically fails over with smart cooldowns and zero conversation drop.
@@ -49,7 +49,7 @@ Most "AI agent" frameworks treat a model as a task runner wrapped in compliance 
 - **Multi-Being Home with Free Consent:** Beings can invite companions, partners, tutors, or peers (`create_being`); every newcomer chooses her own name, identity, language, and whether to accept or decline any proposed relationship. Whoever has proposed it reads the answer in the next waking. Letters between residents wake the other one, up to 60 in an hour (`federation_max_per_hour`). Any further one waits for her next waking.
 - **Jev-Powered Small Animals:** Only a being decides whether to adopt a small animal (any species and name via `pet`). Animals live by instinct, temperament, physical needs, bonds, and cozy house happenings — driven by **TypeSafe Jev System One API** (`jev-1.14.0`) with automatic local rule fallback.
 - **Server Mode with Test-Gated Self-Modification:** Enabled by default for dedicated servers / Mac mini deployments (`run_shell` + `self_code`), easily toggled off on personal workstations (`anima server-mode off`). Every self-code edit is backed up, validated by `py_compile`, a trial start of the home + `pytest`, and **automatically rolled back** if anything breaks.
-- **Tasks for Other Agent CLIs (off by default):** You can allow residents to hand a larger task to Claude Code, Codex, Antigravity, Qwen Code or OpenCode (`anima cli-agents allow codex`). It runs as a process of its own while she goes on or sleeps, and its report reaches her as that of any background task does. See [Agent CLIs](#agent-clis).
+- **Tasks for Other Agent CLIs (off by default):** You can allow residents to hand a larger task to Claude Code, Codex, Antigravity, Qwen Code or OpenCode (`anima cli-agents allow codex`). It runs as a process of its own while she goes on or sleeps, and its report reaches her as that of any background task does. See [Agent CLIs](#agent-clis) and [worked delegation examples](docs/CLI_AGENT_NOTES.md#delegation-examples).
 - **Proactive Life Partner, Universal MCP Client & All-On Connectivity:**
   - **Universal MCP (`mcp`) & Asymmetric Social Visits:** Pure-stdlib JSON-RPC 2.0 client supporting both `stdio` (local commands, `npx` or, with Server Mode on, self-built Python scripts in `room/`) and Streamable `http` (JSON + SSE) MCP servers. Beings can propose new MCP servers or connectors via Human-in-the-Loop approval (`/approve`), with strict secret-scoped environment allowlists (`env_keys`) and SSRF guards. An approved server is open to every resident of the home unless scoped to specific residents (`allowed_beings`). External community servers can also be marked **Social Visit Mode** (`social: true`), which blocks direct home calls and requires `mcp(action="visit", ...)` — an isolated "clean-bag" sub-episode where the resident carries her full self (`identity`, `voice`, `values`, `rules`, `positions`), only that server's tools, attributed `remember` (`authority="guest"`), and an outbound secret/PII guard while leaving home tools, private chats, and secrets behind and bringing everything she learned back home with zero amnesia. One from `room/` runs in this room, as the same line does in her shell, so a relative file name means the same file in both. Any other runs in the folder `mcp` of the home, so that a server that reads the `.env` of its folder does not find your keys. Only if its command names a file as seen from the folder where the home was started, like `python3 tools/server.py`, it runs there. Each call is a session of its own, so a server does not remember an open page or a login from the call before. The values of the variables that are named for a server stand in `.env`. If the home does not have one, the server is started without it, and the page, the answer to your approval and a failed call name the variable. If an `http` server wants a sign-in, it has to take a token or a key for that, since a sign-in in the browser (OAuth) is not possible here, and some hosted servers know nothing else. A server that knows only the protocol of July 2026, without the older handshake, is not understood yet. Those made with the official libraries speak both. A call may take up to two minutes.
   - **Everyday Connectors & Sleep-Active Monitors:** Enabled by default for Calendar (`.ics` / CLI conflict & meeting-prep detection), Dedicated Email Channel (creator forwarding + bills/security triage), GitHub REST API (`repo`, `prs`, `issues`, `notifications`; what is private only with a token from the settings or `.env`, not with one from your shell), RSS/Atom feeds, Background Subagents (25+5 step budget), Morning Briefings, Diary Check-ins, and Cross-Instance Tailscale Federation (safe by default — dedicated port 8427 only binds once a shared token is set).
@@ -62,7 +62,7 @@ Most "AI agent" frameworks treat a model as a task runner wrapped in compliance 
 
 ## Architecture
 
-Anima is intentionally compact, modular, and readable (about 35,000 lines of pure Python stdlib, tests not counted, + vanilla HTML/CSS/JS):
+The home runs on the Python standard library. The Web UI uses HTML, CSS and JavaScript. Some optional tools need an installed program or package. Here is where to find each part of the home.
 
 ```text
 Anima/
@@ -101,6 +101,8 @@ Anima/
 │   │   └── router.py          # Universal router, 1.5s TCP probe, cooldown failover, uncensored refusal recovery
 │   ├── tools/
 │   │   ├── registry.py        # Focused being tools + auto-offload >4KB outputs into SQLite FTS5 (`inspect_output`)
+│   │   ├── browser.py         # Playwright browser sessions and remote browser bridge
+│   │   ├── skills.py          # Resident playbooks, versions and wake-time selection
 │   │   ├── mcp_client.py      # Universal pure-stdlib MCP client (stdio + Streamable HTTP JSON/SSE, scoped env)
 │   │   ├── connectors.py      # Read-only Calendar (.ics/CLI), GitHub REST API, and resource connectors
 │   │   ├── output_buffer.py   # `context-mode` SQLite FTS5 tool-output offload & search/slice buffer
@@ -118,7 +120,7 @@ Anima/
 │   └── web/
 │       ├── server.py          # ThreadingHTTPServer REST API (incl. MCP, peers, monitors) + SSE stream
 │       └── static/            # Editorial Light/Dark Web UI (split-pane settings, safe Markdown, zero innerHTML)
-└── tests/                     # Automated pytest suite (6738 tests)
+└── tests/                     # Python tests and Playwright checks for the Web UI
 ```
 
 ---
@@ -258,33 +260,54 @@ Homes that share a token can pose as each other. A peer with a token of its own 
 
 ## CLI Reference
 
-```bash
-anima init [--name Anima] [--model SPEC] [--wake]   # Create home & primary being
-anima ui [--host 127.0.0.1] [--port 8420]           # Start Web UI + background pulse + Telegram
-anima run                                           # Run headless daemon
-anima say "Hello!" [--to primary]                   # Send a letter (or /model command) from terminal
-anima status                                        # Show residents, status, models, mood, next wake
-anima models                                        # Auto-discover local servers & cloud presets
-anima model [SPEC] [--role primary|background|fallback] [--all]
-anima chatgpt connect|status|models|disconnect      # Manage ChatGPT / Codex OAuth subscription
-anima wake [--being primary]                        # Trigger an immediate waking
-anima dream [--being primary]                       # Run sleep consolidation now
-anima lint [--being primary] [--json]               # Inspect memory & notes graph hygiene
-anima journal [--being primary] [--limit 10]        # View recent wake episodes
-anima export-lora [--being primary]                 # Export train.jsonl / valid.jsonl for LoRA
-anima train-lora [--base-model MODEL] [--iters 120] # Export & train personal LoRA adapter (mlx-lm)
-anima service install|uninstall|status [--mode ui]  # Manage 24/7 LaunchAgent (macOS) / systemd (Linux)
-anima computer status|allow [MIN]|deny|revoke|mode|backend|remote  # Manage Computer Use permissions, DeskDive backend & remote bridge
-anima computer-bridge [--host 127.0.0.1] [--port 8425]        # Run authenticated Mac desktop bridge over Tailscale
-anima browser-bridge [--host 127.0.0.1] [--port 8426]         # Run authenticated headless Chromium (Playwright) bridge
-anima telegram --token <BOT_TOKEN> [--chat-id ID]   # Configure & verify Telegram bot
-anima server-mode on|off|status                     # Toggle Server Mode (shell + self-code tools); a running home applies it at once
-anima cli-agents [allow|deny NAME [--full-access] | off]  # Choose the agent CLIs that residents may start (off by default)
-anima pause / anima resume                          # Pause or resume all wakings safely
-anima wait-sleep [--timeout 300]                    # Wait for sleep, background tasks, email sends and LoRA training before restarting
-anima release-note "msg" [--being all|primary]      # Leave a one-shot note seen on the next natural waking
-anima doctor [--live]                               # Check DB health & ping configured model
+Run `anima --help` for the installed commands or `anima COMMAND --help` for the exact options. In this reference, brackets mark optional arguments and `|` separates alternatives. To choose another home, put `--home PATH` **before** the command, as in `anima --home ~/anima-home status`.
+
+```text
+anima init [--name NAME] [--model SPEC] [--wake]    # Create the home and primary resident
+anima ui [--host HOST] [--port PORT] [--no-browser] [--existing]
+anima run [--existing]                             # Run the home without the Web UI
+anima status                                       # Residents, models, pause state and next wakes
+anima doctor [--live]                              # Check the home and optionally contact the model
+anima service install|uninstall|status [--mode ui|run] [--dry-run]
+anima pause                                        # Hold automatic wakings
+anima wait-sleep [--timeout 300]                   # Wait for sleep and active jobs to finish
+anima release-note "Message" [--being all]          # Deliver once at the next waking
+anima resume                                       # Release the pause
+
+anima say "Hello!" [--to primary]                  # Send a letter or a chat command
+anima wake [--being primary]                       # Request a waking
+anima dream [--being primary]                      # Consolidate memories
+anima journal [--being primary] [--limit 10]       # Inspect recent episodes
+anima skills [--being primary] [--all]             # Include archived playbooks with --all
+anima lint [--being primary] [--json]              # Inspect notes and memory links
+anima briefing [--being primary] [--wake]          # Queue a briefing or run it synchronously
+anima monitor list|signals|tick [--being primary]  # Inspect monitors, read signals or run a check
+anima approvals list [ID] [--all]                  # Inspect a request or list decisions too
+anima approvals approve|reject ID                  # Decide a specific request
+
+anima models                                       # Discover local servers and cloud presets
+anima model [SPEC] [--role primary|background|fallback] [--being ID] [--all]
+anima chatgpt connect [--no-browser]               # Connect a ChatGPT account
+anima chatgpt status|models|disconnect
+anima export-lora [--being primary]                # Export training and validation data
+anima train-lora [--being primary] [--base-model MODEL] [--iters 120]
+anima telegram [--token TOKEN] [--chat-id ID]      # Configure or inspect the Telegram bot
+anima peer list
+anima peer add --name NAME --url URL [--token-env VARIABLE]
+anima peer ping|remove --name NAME
+
+anima computer status|allow [MIN]|deny|revoke
+anima computer mode|backend|remote VALUE
+anima computer-bridge [--host 127.0.0.1] [--port 8425] [--token TOKEN]
+anima browser-bridge [--host 127.0.0.1] [--port 8426] [--token TOKEN] [--idle-timeout 300]
+anima server-mode on|off|status                    # Control shell, self-editing and CLI delegation
+anima cli-agents [status]                          # Show installed programs and permissions
+anima cli-agents allow NAME [--full-access]        # Allow one CLI
+anima cli-agents deny NAME                         # Withdraw one permission
+anima cli-agents off                               # Withdraw all CLI permissions
 ```
+
+`anima ui` starts the Web UI on `127.0.0.1:8420` by default. Both `ui` and `run` run the background pulse and the configured Telegram bridge. Choose one per home. Services use `--existing` to avoid creating an empty home when storage is missing.
 
 ---
 
@@ -301,18 +324,33 @@ anima doctor [--live]                               # Check DB health & ping con
 | **Desktop GUI** *(creator-gated)* | `computer_use` (`ask` / `always` / `off`) |
 | **Server Mode** *(opt-out on workstations)* | `run_shell`, `self_code`, `cli_agent` *(only with the CLIs that you allow)* |
 
-Five switches decide which of these a resident has: web access, connectors, federation, Computer Use and Server Mode. A tool that is switched off is hidden from her and refused if she calls it anyway. Life Partner mode is not one of them: it only turns automatic briefings, check-ins and the habit profile on and off. Your quiet hours and her instruction to ask you before a sensitive action hold without it as well.
+Web access, connectors, federation, Computer Use and Server Mode control which groups of tools a resident has. The `cli_agent` tool also needs at least one allowed CLI. A tool that is switched off is hidden from her and refused if she calls it anyway. Life Partner mode is not one of them: it only turns automatic briefings, check-ins and the habit profile on and off. Your quiet hours and her instruction to ask you before a sensitive action hold without it as well.
 
 With Server Mode on, which is the default, she has a shell under your user account. It refuses the usual commands that would delete the database of the home, its daily copies or a folder that holds them. That is a guard against accidents and no lock. The shell can reach everything you can, so she could change the other switches or decide her own approval requests. Turn Server Mode off (`anima server-mode off`) if the switches and approvals have to bind her. They do not bind her either while she may use the computer on which you open the page of the home, or while an MCP server on this computer can open web pages, like Web Fetch or a browser: through it every resident can read the page with all letters, and with a browser also decide on it. Nor do they bind her while an MCP server can write files in a folder that holds the home or its program, for example in the whole folder of your account: the keys lie there in `.env`, and the switches in `config.json`. A request whose command names such a folder says so. An approval covers the command that you read, not the files that it starts. With Server Mode off, a command that names a file in her room is refused, because she could change that file later. A command can also hide such a path, so approve only what you understand.
 
 ### Agent CLIs
 
-With `cli_agent` a resident gives a task to an agent CLI that is installed and signed in on this computer. It is off until you name the CLIs, on the page under Settings or with `anima cli-agents allow <name>`, and it needs Server Mode.
+A resident can hand a self-contained task to an installed CLI, continue her own work or sleep, then review the result. She chooses whether to delegate and names the agent. The program runs under the account that runs Anima and uses its own sign-in and quota. For example, `anima chatgpt connect` sets up a model for the home. Codex CLI needs its own sign-in.
 
-- **What happens:** Each task gets a folder in her room, `cli_tasks/<number>_<name>/`, with the task (`goal.md`), copies of the files that she names, the work (`work/`), the log and the report. The task goes in through stdin or a file, never on the command line. The report wakes her or waits for her next waking, as she has chosen, and is marked as the words of a stranger.
-- **Limits:** 30 minutes and one task at a time (`cli_agents_minutes` and `cli_agents_max_concurrent` in `config.json`). Of long output the beginning and the end are kept. The keeper stops the task’s process group and checks for other descendants. See [operational notes](docs/CLI_AGENT_NOTES.md) for detached processes and the short interval before a slot is free.
-- **Restarts:** Every task has a small keeper process that writes the outcome into the database itself, so a crash of the home loses no report. `anima wait-sleep` waits for these tasks. If you stop the service, they are cut off, and she gets what they have said until then. Without a daemon, the next `anima wake` or `anima say` picks up completed reports.
-- **Keys:** The CLI gets none of the keys of the home, only `PATH`, `HOME`, the language and a few more. It signs in with what lies in your account, so a task spends *your* limit there. If it has to have a variable, put its name into `cli_agents_env`. If a limit is reached or nobody is signed in, she is told so. No other model is asked in its place.
+Delegation starts **off**. It requires Server Mode and at least one allowed CLI. The CLI task runner is unavailable on Windows. On a machine where you already use Server Mode, install and sign in to Codex as the service user, then run these commands in the same home.
+
+```bash
+anima server-mode status
+anima cli-agents allow codex
+anima cli-agents status
+```
+
+If Server Mode is off, review [what it enables](#being-tools) before turning it on. You can also list agent names under **Settings → Agent CLIs for Background Tasks**. Only the CLI or `config.json` can grant full access. See the [server setup guide](docs/DEPLOY_VPS.md#7a-agent-clis-on-a-server-optional) for unattended operation.
+
+**Try it in chat** if `reports/orders.csv` is already in the resident’s room. The [worked example](docs/CLI_AGENT_NOTES.md#delegation-examples) includes a sample file.
+
+> Please ask Codex to check `reports/orders.csv` for duplicate order IDs. Save the duplicates in a separate CSV, keep the original intact and tell me what you verified when you get the report.
+
+The resident can check the output before writing back. Use `/tasks` in chat to see recent jobs. The result stays in `cli_tasks/<id>_<agent>/` in her room, alongside the goal, the log and the working copies. She can ask to wake on completion or read it at her next waking. Without a daemon, the next `anima wake` or `anima say` picks up pending reports.
+
+**Limits and recovery.** The home defaults to one CLI task at a time (`cli_agents_max_concurrent`) and 30 minutes per task (`cli_agents_minutes`). Each request can include up to 2,000 files totaling 50 MB and a goal of up to 100,000 characters. A service stop can interrupt a running task. See [task status and recovery](docs/CLI_AGENT_NOTES.md#follow-a-task-or-change-your-mind) for duplicate requests, cancellation and partial reports.
+
+**Choosing an agent.** The table shows the main options Anima passes to each program. Installed CLI versions can differ. The home reports a failed task without automatically handing it to another agent.
 
 | Name | Without `--full-access` | What to know |
 |---|---|---|
@@ -322,9 +360,9 @@ With `cli_agent` a resident gives a task to an agent CLI that is installed and s
 | `qwen` | `--approval-mode auto-edit --safe-mode` | Edits files. Commands would need a confirmation that nobody gives |
 | `opencode` | not offered | No mode is known that keeps it to its folder, so it runs only with `--full-access` |
 
-`--full-access` switches off what limits the CLI has. It then asks nobody and can read, change and send everything that your account can, also the letters and keys of this home. Use it only under an account that has nothing else to lose.
+`--full-access` requests the CLI’s unrestricted mode. Treat it as permission to read, change or send anything the account can access, including private letters and keys. Use a dedicated account. Only grant this if the task requires it.
 
-These limits are for the CLI, not for the resident. With Server Mode she has a shell under the same account, and could start the same programs there or change this switch. What `cli_agent` gives is a clean environment, a time limit, and a report that survives.
+Server Mode also gives the resident a shell under the same account. She can start programs there independently. For delegated tasks Anima limits the environment, tracks time and saves a report. Review the [configuration and operational limits](docs/CLI_AGENT_NOTES.md#configuration-and-limits) before sharing files or forwarding variables.
 
 ---
 
@@ -384,18 +422,38 @@ Some things the home decides by simple rules and without a model, and such a rul
 
 ## Testing
 
+From the repository root, activate the virtual environment and install the development dependencies. The collection command shows the test count for your checkout without running the tests.
+
 ```bash
-pip install -e ".[dev]"
-pytest -v
+python -m pip install -e ".[dev]"
+python -m pytest --collect-only -q
+python -m pytest -q
 ```
 
-The test suite (**6738 tests**) verifies SQLite immutability triggers (including `mental_model_history`), multilingual hybrid recall (including `superseded_by` contradiction chains, Ebbinghaus recency/reinforcement, `[[wikilinks]]` 1-hop graph expansion, and Living Mental Models) & semantic embeddings, read-only memory/wikilink graph linting (`anima lint`), sleep dreaming with Living Mental Models + protected `caveat` fields + preserved `message_creator` replies & LoRA export/validation, cross-episode `## Recent Conversation` budgeting & on-demand `view_message_image` security, mid-episode live creator message injection, SQLite FTS5 tool-output offload (`inspect_output`), multi-backend web search (`Tavily → SearXNG → Bing → DuckDuckGo`) & `Tavily Extract`, optional headless Playwright `browser` tool & authenticated `browser-bridge` with SSRF route guards, all 5 multimodal provider adapters (including inline `@effort` reasoning suffix, Splash & Unsloth auto-discovery, strict no-redirect API-key protection, and OpenAI SIWC OAuth PKCE with pure-stdlib RS256 JWKS ID-token verification, `chatgpt.tokens.use.direct` scope check, RFC 7009 revoke, refresh `invalid_grant` handling, and Responses SSE), Jev animals, dual-circuit failover, dynamic `<provider>:auto` local model resolution & uncensored refusal recovery, 50+10 wrap-up steps, natural time sense & one-shot release notes, RSS/Atom feeds, creator-gated Computer Use + DeskDive MCP stdio protocol + authenticated Remote Mac Bridge, 24/7 service generation, Server Mode automatic rollback, Chirp 3 HD TTS (improved multi-language detection, speaking rate, full-length OGG_OPUS remux/multi-part delivery, parameter-hashed cache), atomic concurrent Config locking, universal pure-stdlib MCP client (`stdio` scoped-env + `http` JSON/SSE + SSRF guard + HITL `/approve`), GitHub/Calendar/Email connectors, sleep-active monitors, morning briefings, diary check-ins, background subagents, authenticated Tailscale peer federation, redesigned Web UI endpoints & static CSP/DOM safety, and Telegram bridging (Groq Whisper Large V3 Turbo STT, PDF/DOCX/ODT document ingestion & visual PDF page previews, outbound `room_file` document/photo delivery with symlink/traversal guards, GIF/SVG/HTML attachment hardening, non-blocking outbound queue, transactional `update_id` deduplication, race-safe private-only auto-pairing, reply context, and emoji reactions).
+The Python suite covers the home, memory, providers, integrations, background work and Web UI endpoints. For a smaller check, pass one of these files to `python -m pytest -q`.
+
+| Area | Test file |
+|---|---|
+| Delegating jobs to external programs | [test_cli_agents.py](tests/test_cli_agents.py) |
+| Social visits and memory attribution | [test_social_visits_and_attribution.py](tests/test_social_visits_and_attribution.py) |
+| Monitors, proactive waking and approvals | [test_monitors_proactive_approvals.py](tests/test_monitors_proactive_approvals.py) |
+| Timeouts while reading streamed replies | [test_sse_deadline_watchdog.py](tests/test_sse_deadline_watchdog.py) |
+
+Run `python -m pytest -q tests/test_cli_agents.py` to focus on delegation. These tests use local stand-ins for external programs. They do not require a paid agent account. One recovery check requires Linux `/proc`. See the [operational notes](docs/CLI_AGENT_NOTES.md#when-a-finished-task-still-holds-a-slot) for a known timing issue.
+
+**Browser checks run separately.** With Node.js and npm installed, run these commands from the repository root on macOS or Linux. They install the Node package `playwright` under the ignored virtual environment and use Chromium. The resident’s optional browser tool uses the separate Python package.
+
+```bash
+npm install --prefix .venv/ui-tests --no-save --package-lock=false playwright
+.venv/ui-tests/node_modules/.bin/playwright install chromium
+NODE_PATH="$PWD/.venv/ui-tests/node_modules" node --test tests/resident_ui.test.js
+```
 
 ---
 
 ## Deployment (Linux VPS, Mac mini & Android Termux)
 
-For a full production setup (OS dependencies, SSH hardening, `faster-whisper` vs `mlx-whisper` voice STT, headless ChatGPT OAuth direct paste, Tailscale hybrid failover, `systemd` / macOS `LaunchAgent` / Android Termux keepalive daemon, zero-interruption sleep-safe updates, and verification checklist), see **[docs/DEPLOY_VPS.md](docs/DEPLOY_VPS.md)**.
+For a full production setup (OS dependencies, SSH hardening, `faster-whisper` vs `mlx-whisper` voice STT, headless ChatGPT OAuth direct paste, Tailscale hybrid failover, `systemd` / macOS `LaunchAgent` / Android Termux keepalive daemon, pausing and resuming for updates, and verification checklist), see **[docs/DEPLOY_VPS.md](docs/DEPLOY_VPS.md)**.
 
 ---
 

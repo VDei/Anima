@@ -1,6 +1,6 @@
 # Deploying Anima (Linux VPS & Mac mini Runbook)
 
-This guide documents every OS dependency, optional Python package, environment variable, service unit, and verification step so either you or an autonomous agent can set up Anima cleanly on a **Linux VPS** or a **Mac mini**.
+Use this guide to install Anima on a Linux VPS or a Mac mini and keep the same home across restarts. For an existing installation, jump to [agent setup](#7a-agent-clis-on-a-server-optional), [verification](#8-post-deploy-verification-checklist), [updates](#9-updating-a-running-home) or [recovery](#9a-going-back-to-a-daily-copy).
 
 ---
 
@@ -87,7 +87,7 @@ Install the one matching your host:
   ```
 - **`pytest`** (recommended for `server_mode` automatic test-gated rollback, and needed for the tests in sections 8 and 9):
   ```bash
-  pip install pytest
+  python -m pip install -e ".[dev]"
   ```
 - **Automated LoRA training on Apple Silicon (`anima train-lora`):**
   ```bash
@@ -110,7 +110,8 @@ Install the one matching your host:
 
 ## 6a. One-Command 24/7 Service Installer (Quickest)
 
-Instead of manually writing a unit/plist file, you can install and start the user service directly:
+Check `ANIMA_HOME` in this shell before installing. To preview the user service, run `anima service install --mode ui --dry-run`. To install and start it, run the following command as the user of the home.
+
 ```bash
 anima service install --mode ui
 ```
@@ -418,87 +419,122 @@ launchctl load -w ~/Library/LaunchAgents/com.anima.home.plist
 - **Server Mode:**
   - On a **dedicated VPS / Mac mini**: leave `server_mode` **ON** (the default) so the being can manage dependencies (`run_shell`) and evolve her own code safely (`self_code` with automatic `py_compile`, trial start + `pytest` rollback).
   - On a **personal workstation**: run `anima server-mode off`.
-- **No public Web UI port:** Anima binds strictly to `127.0.0.1:8420` and never needs inbound public ports (Telegram uses outbound long-polling).
+- **Web UI.** Keep the default `127.0.0.1:8420` binding and use the SSH tunnel above. Both `--host` and `ui_host` can change the address. Anyone who can reach the page can operate the home. Telegram uses outbound long-polling.
 
 ---
 
 ## 7a. Agent CLIs on a Server (Optional)
 
-Residents can hand larger tasks to Claude Code, Codex, Antigravity, Qwen Code or OpenCode. This is off until you allow it. The [README](../README.md#agent-clis) says what each of them may do.
+Delegation requires **Server Mode** and an allowed CLI. The allowed list starts empty. If you have disabled Server Mode on a personal workstation, keep in mind that enabling it also grants shell and self-editing tools. See [the agent comparison](../README.md#agent-clis) before choosing a program.
 
-**1. Think about the user.** The CLI runs as the user of the home. It can read what this user can, and that includes `.env` and the letters of the home, even where it can write only in its own folder. A text in the files that you give it can talk it into something. So:
-- Use the separate user `anima` of section 2 and no account of a person. Never run this as root.
-- Sign in with an account whose limit you can spare, and set a spending limit there if it is paid by use.
-- Allow `--full-access` only on a server that has nothing on it but Anima.
+**1. Choose the account.** Use a dedicated service user such as `anima` from section 2. A CLI may read files available to that user, including the home’s letters and configuration. Give the agent only the intended inputs and use an account with an appropriate spending limit. Never run the home as root. OpenCode requires explicit full access.
 
-**2. Install it as this user** (`ssh anima@<VPS_IP>`), by the guide of its maker, and look where it is with `command -v codex`. This folder has to stand in the `PATH` of the service (section 6). With section 6a, type `anima service install` once more in a shell that finds the CLI.
+**2. Check the service environment.** Install the program as that user. The example uses Codex. Run these commands with the home’s virtual environment active and the same `ANIMA_HOME` as the service.
 
-**3. Sign in as this user**, without a screen:
+```bash
+command -v codex
+anima server-mode status
+anima cli-agents status
+```
+
+The CLI’s directory must be on the service’s `PATH`. A program visible to an interactive shell can still be missing from the service. For a manually configured service, see section 6. For the installer from section 6a, use a shell that can find the CLI and reinstall with the original `--mode` during the [maintenance window](#9-updating-a-running-home).
+
+**3. Sign in as the service user.** The home’s `anima chatgpt connect` and the external Codex CLI use separate sign-ins. Check the installed program’s help if its login options differ.
 
 | CLI | Sign in | Where it is kept |
 |---|---|---|
-| Codex | `codex login --device-auth`, and open the address on your laptop. Or copy `~/.codex/auth.json` from a computer where you are signed in | `~/.codex/auth.json` |
+| Codex | Run `codex login --device-auth` and follow the instructions in your browser | Service user’s Codex profile |
 | Claude Code | `claude`, then `/login`, and paste the code. Or `claude setup-token` on your laptop: put `CLAUDE_CODE_OAUTH_TOKEN=...` into the `.env` of the home and the name into `cli_agents_env` | `~/.claude/.credentials.json`, or `.env` |
 | Antigravity | `agy login --no-browser`, and check with `agy login --status` | The keyring of the system. On a server there is often none that is open. If it needs the session bus, put `DBUS_SESSION_BUS_ADDRESS` into `cli_agents_env` |
 | Qwen Code | A key in its settings | `~/.qwen/settings.json` |
 | OpenCode | `opencode auth login` | `~/.local/share/opencode/` |
 
-`cli_agents_env` is a list in `config.json`, for example `"cli_agents_env": ["CLAUDE_CODE_OAUTH_TOKEN"]`. The CLI and all that it starts can read these variables, so name only what it needs. A proxy belongs there, too (`HTTPS_PROXY`).
+`cli_agents_env` in `config.json` contains variable **names**, for example `"cli_agents_env": ["HTTPS_PROXY"]`. Every allowed CLI and its children receive the selected values if present. Prefer each CLI’s own sign-in over sharing credentials with other programs.
 
-**4. Try it by hand**, in an empty folder:
+**4. Check the CLI in an empty directory.** This optional check makes a real request and may consume quota. The subshell keeps your current directory unchanged.
+
 ```bash
-mkdir -p /tmp/try && cd /tmp/try && echo "Write the word ready." | codex exec --sandbox workspace-write --skip-git-repo-check -
+(
+  trial_dir=$(mktemp -d) || exit 1
+  cd "$trial_dir" || exit 1
+  printf '%s\n' 'Write the word ready.' |
+    codex exec --sandbox workspace-write --ignore-user-config --skip-git-repo-check --ephemeral --color never -
+)
 ```
-On Linux the sandbox of Codex needs the help of the kernel. If the server does not allow that, as in some containers, the commands of Codex fail with a message about the sandbox. Look into its guide for the setting rather than taking `--full-access`.
 
-**5. Allow it**, and look at the result:
+A sandbox error on Linux can indicate a host or container restriction. Check the installed program’s requirements before proceeding. Keep the restricted mode for this check.
+
+**5. Allow just the program you tested.** With Server Mode already on, run the following commands.
+
 ```bash
 anima cli-agents allow codex
-anima cli-agents            # what is installed and allowed
+anima cli-agents status
 ```
-Then ask her to give Codex a small task. `anima cli-agents off` ends running tasks as well.
 
-A task that runs when the service stops or crashes is cut off by systemd together with it. She gets what there is of a report and can start the task again. `anima wait-sleep` (section 9) waits for its end.
+The status command checks the current shell’s configuration and executable lookup. To verify the running service, ask the resident in chat to [check a three-row CSV](CLI_AGENT_NOTES.md#delegation-examples). Watch `/tasks` or **Activity**, then check that the resident can read `work/duplicates.csv` and explain why it contains `A17,2`. If the task fails, look at its report and log before retrying.
+
+Use **Activity → Background Subagent Tasks → Cancel** to stop one task. `anima cli-agents deny codex` withdraws that program’s permission, while `anima cli-agents off` withdraws all CLI permissions. These changes also affect running jobs. For an orderly service restart, let the jobs finish using [section 9](#9-updating-a-running-home). A service stop can interrupt them and leave partial reports.
 
 ---
 
 ## 8. Post-Deploy Verification Checklist
 
+Run these commands from the installed checkout with the service user’s `ANIMA_HOME`. Install the development dependencies from section 2 for the Python checks. The live doctor check contacts the configured model.
+
 ```bash
 source .venv/bin/activate
-pytest -v
+python -m pytest -q
+anima status
 anima server-mode status
+anima cli-agents status
 anima models
 anima doctor --live
-anima telegram
 ```
 
-All tests pass. Server Mode is ON on a server and OFF on a personal Mac. `anima models` lists your providers, `anima doctor --live` gets an answer from the configured model, and `anima telegram` names your bot.
-
-Then send `"Hello!"` (and a voice note) to your bot in Telegram. The first message pairs the bot with your chat, whoever writes it, so do not wait with it.
+- Confirm the expected residents, home, pause state and model. Check the service log for startup errors. `anima service status` is useful for installations managed by section 6a.
+- Verify that Server Mode and allowed agents match your choices. Server Mode defaults to **on**, including on a Mac. CLI delegation defaults to **off**.
+- Investigate test failures before updating a running service. The [testing guide](../README.md#testing) covers the separate browser checks and platform-specific tests. See [the slot timing note](CLI_AGENT_NOTES.md#when-a-finished-task-still-holds-a-slot) if a second CLI launch immediately after completion reports that capacity is full.
+- If Telegram is configured, run `anima telegram` and check the bot name. If no chat ID is set, pair the bot yourself immediately by sending the first message. Test a voice note if you enabled speech recognition.
 
 ---
 
-## 9. Zero-Interruption Updates ("While Sleeping")
+## 9. Updating a Running Home
 
-When shipping new features or code updates to a live Anima server, never interrupt a being mid-waking. Follow this sleep-safe release sequence, as the user that runs Anima:
+Use the service account, its checkout and the same `ANIMA_HOME` as the running service. A documentation-only change needs no service restart. The steps below cover updates to running code.
+
+### Pause and wait
+
+First check the current branch, local modifications and pause state. This example assumes a checkout on `main` tracking `origin/main`.
 
 ```bash
-# Each step only if the one before it has succeeded
-cd ~/Anima && git pull --ff-only && .venv/bin/pytest -q
-
-# Wait cleanly until all beings have status='sleeping'
-.venv/bin/anima wait-sleep --timeout 300
-
-# Optional: leave a factual one-shot note delivered on their next natural waking
-.venv/bin/anima release-note "Added <new ability or improvement> while you slept."
+cd ~/Anima
+git status --short --branch
+.venv/bin/anima status
 ```
 
-If you have stopped the service before, leave out `anima wait-sleep`: nothing runs that it could wait for. What was cut off goes on after the next start, except background tasks: the resident is told and can start them again. So wait for them before you stop the service, if you can.
+If the home is running, hold automatic wakings before changing files. If it was already paused, keep it paused after maintenance. The pause is stored in the home and survives a restart.
 
-If git says `Not possible to fast-forward`, a resident has changed her own code with `self_code`, which commits each edit. `git pull --rebase` puts her changes on top of the new version. If git reports a `CONFLICT`, go back to the version that ran before with `git rebase --abort`, and do not restart Anima until then. If git complains about local changes or an index with uncommitted changes, it has refused her commits because it did not know her name: set it as in section 2, then `git commit -am "Edits of self_code"` and pull again.
+```bash
+.venv/bin/anima pause && .venv/bin/anima wait-sleep --timeout 300
+```
 
-Then restart while everyone is asleep (scheduled next_wake_at stays completely intact), with the command for your kind of service, and look with `anima status`:
+`wait-sleep` checks current work, including resident wakings, background helpers, CLI jobs, email sends, active approval connections and LoRA training. It returns success as soon as the home is idle. It does not reserve an idle period. Avoid starting manual jobs during the update.
+
+**If the wait times out**, leave the service running, inspect the reported work and wait again. Five minutes can be shorter than a CLI task’s allowed runtime. If you cancel maintenance before changing anything, use `.venv/bin/anima resume` only if you introduced the pause. If the service was already stopped, check for any independent jobs before updating. There is no running daemon to finish recovery until you start it.
+
+### Update the checkout
+
+Proceed only after the wait succeeds and you have accounted for any local edits. Use the same virtual environment as the service.
+
+```bash
+git pull --ff-only && .venv/bin/python -m pytest -q
+```
+
+If Git refuses to fast-forward, inspect `git status` and `git log --oneline --left-right HEAD...origin/main`. Local commits can include the resident’s `self_code` work. Preserve those changes and reconcile the histories before continuing. If tests fail, investigate or restore the previously working version before restarting. A failed check leaves the pause in place.
+
+### Restart and resume
+
+Use the row for your installation. On macOS and Termux, run the stop command and wait for the service to exit before starting it again. For older service definitions, check [the migration notes](#older-installations) first.
 
 | Service | Restart | Stop | Start | Log |
 |---|---|---|---|---|
@@ -507,15 +543,24 @@ Then restart while everyone is asleep (scheduled next_wake_at stays completely i
 | On a Mac, both kinds | stop and start | `launchctl unload ~/Library/LaunchAgents/com.anima.home.plist` | `launchctl load ~/Library/LaunchAgents/com.anima.home.plist` | `service.log` in the home, or `~/Library/Logs/anima.log` with the file of section 6 |
 | The phone of section 10 | stop and start | `kill $(cat ~/.termux/anima-daemon.pid)` | `nohup sh ~/.termux/anima-daemon.sh > /dev/null 2>&1 &` | `~/anima-home/service.log` |
 
-If `anima service install` has made your service with an earlier version, type it once more in place of this restart, with the same `--mode`. It keeps the variables that you have added to its file. A service file from before names no `PATH`, and only with it the home finds `npx`, `uvx` and `ffmpeg` where your terminal finds them. If you have written the file yourself, add the `PATH` of section 6, and on Linux run `sudo systemctl daemon-reload` before the restart.
+Check the service log and run `.venv/bin/anima status`. Confirm that the service is running with the intended home. For an optional one-time message, run `.venv/bin/anima release-note "The home now supports delegated CLI tasks."` before resuming, using a description that matches what actually changed. The note appears on the next natural waking.
 
-An MCP server that has saved something under a relative name with an earlier build of this branch has it in the folder where the home was started (for a service the program folder). Move the file to where the server runs now: into the room if it is from a room, and else into the folder `mcp` of the home. A server whose command names a file as seen from there, like `python3 tools/server.py`, still runs there, so its files stay.
+**Only if you introduced the pause**, resume the home and check that `Paused` is now `False`.
+
+```bash
+.venv/bin/anima resume
+.venv/bin/anima status
+```
+
+### Older installations
+
+If an older generated service lacks `PATH` or `--existing`, rerun `anima service install` with its original `--mode` in place of the restart. The installer preserves added environment variables. For a manual systemd unit, update the file as in section 6 and run `sudo systemctl daemon-reload` before restarting.
+
+Older MCP servers may have saved relative paths in the directory where the home started. Check each server’s working directory before moving its data. Servers launched from a room use that room. Other servers normally use the home’s `mcp` directory. A command referring to a file relative to the original startup directory, such as `python3 tools/server.py`, can still run there.
 
 On the phone the command ends the home as well only if the script has the line with `trap`. If yours is from an earlier version of this guide, replace it first and end the old home with `pkill -f "anima-home ui"`. If the phone has no `tzdata` yet, type `.venv/bin/pip install tzdata` before the tests, see section 10.
 
-When each being wakes up naturally at her own scheduled time, she wakes up with the new code/capabilities active, receives her natural elapsed `Time sense` (sleep duration + time since last creator exchange), and sees the `Updated While You Slept` note once.
-
-Each waking defaults to **`max_steps_per_wake = 50`** plus **`wrapup_steps_per_wake = 10`** extra wrap-up steps (announced automatically at step 50 so deep research always finishes with clean notes and `sleep`).
+The resident keeps her scheduled wake time across a restart. Work that was already due may run after the pause is lifted. The default waking budget is 50 steps (`max_steps_per_wake`) plus 10 wrap-up steps (`wrapup_steps_per_wake`).
 
 ---
 
