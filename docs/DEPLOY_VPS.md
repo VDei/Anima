@@ -161,7 +161,7 @@ PY
 export ANIMA_SECRET_KEY_FILE="$HOME/.config/anima/service.key"
 ```
 
-- **systemd**. If your unit uses encrypted credentials, supply the same key as `anima.key` with `LoadCredentialEncrypted=anima.key:/absolute/path/to/anima.key.cred` in a `[Service]` drop-in. Leave `ANIMA_SECRET_KEY_FILE` unset for that service. Anima reads the decrypted file from `CREDENTIALS_DIRECTORY` when no explicit key file is set. Use the same key for administrative CLI commands. Do not generate a second key during an upgrade.
+- **systemd**. If your unit uses encrypted credentials, supply the same key as `anima.key` with `LoadCredentialEncrypted=anima.key:/absolute/path/to/anima.key.cred` in a `[Service]` drop-in. Leave `ANIMA_SECRET_KEY_FILE` unset when generating this unit. If the CLI shell needs its own path, add `UnsetEnvironment=ANIMA_SECRET_KEY_FILE` to the service drop-in. Anima reads the decrypted file from `CREDENTIALS_DIRECTORY` when no explicit key file is set. Use the same key for administrative CLI commands. Do not generate a second key during an upgrade.
 
 **Backups and recovery.** Stop writers before making a consistent copy of the home, including both JSON files and the hidden `.credentials/` directory. Keep a recoverable copy of the matching key separately. Restore the matching set together. Do not replace a missing key with a new one. If the key or record cannot be read, fix the account, path or permissions, or restore the matching backup. A database-only backup cannot restore credentials. External `.env` values, calendar links, custom URLs and third-party CLI sessions remain outside this store. Processes with the same account privileges can still use saved credentials.
 

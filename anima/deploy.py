@@ -123,7 +123,7 @@ def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False, 
         plist_path = plist_dir / f"{MAC_LABEL}.plist"
         kept = _his_variables(plist_path)
         key_line = ""
-        if key_path and "ANIMA_SECRET_KEY_FILE" not in kept and not dry_run:
+        if key_path and not plist_path.exists() and not dry_run:
             key_line = f"    <key>ANIMA_SECRET_KEY_FILE</key><string>{escape(key_path)}</string>\n"
         arg_xml = "\n    ".join(f"<string>{escape(a)}</string>" for a in args)
         log_out = escape(str(config.home / "service.log"))
@@ -161,7 +161,7 @@ def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False, 
     unit_path = unit_dir / LINUX_UNIT
     kept = _his_variables(unit_path)
     key_line = ""
-    if key_path and "anima.key" not in kept and "ANIMA_SECRET_KEY_FILE" not in kept and not dry_run:
+    if key_path and not unit_path.exists() and not dry_run:
         key_line = f"Environment={_unit_word('ANIMA_SECRET_KEY_FILE=' + key_path)}\n"
     exec_line = " ".join(_unit_word(arg).replace("$", "$$") for arg in args)
     content = (

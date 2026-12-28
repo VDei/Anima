@@ -909,8 +909,9 @@ class ChatGPTAuth:
     def get_access_token(self, *, force_refresh: bool = False, failed_token: str | None = None) -> str:
         try:
             return self._access_token(force_refresh, failed_token)
-        except OSError:
+        except credentials.StorageError:
             # An unavailable sign-in must not prevent the router trying the next model.
+            # Ordinary write errors still alert callers before a token is rotated.
             raise ProviderError("Cannot access ChatGPT sign-in data. Check the credential store.", status=401) from None
 
     def _access_token(self, force_refresh: bool, failed_token: str | None) -> str:

@@ -752,3 +752,10 @@ def test_reinstall_preserves_the_systemd_credential_directive(tmp_path, services
     assert cli.main(install) == 0 and cli.main([*install, "--dry-run"]) == 0
     assert file.read_text().count(line) == 1
     assert "example.cred" not in capsys.readouterr().out
+
+    # A separate systemd drop-in does not appear in the generated file.
+    # A one-off shell key location must not override its service credential.
+    file.write_text(file.read_text().replace(line + "\n", ""))
+    monkeypatch.setenv("ANIMA_SECRET_KEY_FILE", str(tmp_path / "cli-only.key"))
+    assert cli.main(install) == 0
+    assert "ANIMA_SECRET_KEY_FILE" not in file.read_text()
