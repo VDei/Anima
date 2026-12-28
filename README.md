@@ -439,7 +439,7 @@ The Python suite covers the home, memory, providers, integrations, background wo
 | Monitors, proactive waking and approvals | [test_monitors_proactive_approvals.py](tests/test_monitors_proactive_approvals.py) |
 | Timeouts while reading streamed replies | [test_sse_deadline_watchdog.py](tests/test_sse_deadline_watchdog.py) |
 
-Run `python -m pytest -q tests/test_cli_agents.py` to focus on delegation. These tests use local stand-ins for external programs. They do not require a paid agent account. One recovery check requires Linux `/proc`. See the [operational notes](docs/CLI_AGENT_NOTES.md#when-a-finished-task-still-holds-a-slot) for a known timing issue.
+Run `python -m pytest -q tests/test_cli_agents.py` to focus on delegation. These tests use local stand-ins for external programs. They do not require a paid agent account. One recovery check requires Linux `/proc`.
 
 **Browser checks run separately.** With Node.js and npm installed, run these commands from the repository root on macOS or Linux. They install the Node package `playwright` under the ignored virtual environment and use Chromium. The resident’s optional browser tool uses the separate Python package.
 

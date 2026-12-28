@@ -420,6 +420,36 @@ def test_next_cli_can_start_as_soon_as_the_result_is_visible(home, fake, monkeyp
             os.close(held_slot)
 
 
+def test_slot_release_is_inside_the_transaction_that_finishes_the_task(home, monkeypatch):
+    import fcntl
+
+    with home.store.tx() as c:
+        task_id = c.execute(
+            "INSERT INTO background_tasks(being_id, goal, mode, status, model, max_steps, started_at) "
+            "VALUES ('primary', 'Count', 'cli', 'running', 'codex', 0, '')"
+        ).lastrowid
+    key, folder = f"cli_agent:{task_id}", f"cli_tasks/{task_id}_codex"
+    home.store.kv_set(key, {"folder": folder})
+    (home.config.rooms_dir / "primary" / folder).mkdir(parents=True)
+
+    slot = home.reserve_task_slot(1, kind="cli")
+    assert slot is not None
+    slot_fd, flock, observations = slot.fileno(), fcntl.flock, []
+
+    def observe(fd, operation):
+        if fd == slot_fd and operation == fcntl.LOCK_UN:
+            observations.append((home.store.conn.in_transaction, home.store.kv_get(key)))
+        return flock(fd, operation)
+
+    try:
+        monkeypatch.setattr(fcntl, "flock", observe)
+        cli_agents._finish(home.store, home.config, task_id, "done", "", slot_fd=slot_fd)
+        # The job marker is gone in this transaction, but nobody else can start yet.
+        assert observations == [(True, None)]
+    finally:
+        slot.release()
+
+
 def test_only_so_many_run_at_once(home, fake):
     fake(SLEEPS)
     task_id, _ = started(home)

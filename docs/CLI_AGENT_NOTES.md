@@ -135,15 +135,11 @@ Use the task’s returned `folder` or the path in its notice. A folder name can 
 
 For long streams the keeper preserves the beginning and the end with an omission marker. It saves results in the task folder. The resident chooses what to do with them. Treat external files and reports as untrusted input. The program runs as the service user and may be able to read other files that account can access.
 
-## When a finished task still holds a slot
+## Start a follow-up task
 
-**Accepted timing window from PR #4, review item 6.**
+Once `status` returns `done`, the resident can start the next task immediately. For example, she can check the CSV produced by Codex and pass it to Claude Code for a summary. In the example above, she would include `cli_tasks/42_codex/work/duplicates.csv` in the next request’s `files`. Replace `cli_tasks/42_codex` with the `folder` returned by the first start.
 
-The keeper records the result before its process exits and releases the concurrency slot. A client polling status can briefly see `done` while that slot is still occupied. With a one-task limit, an immediate start can return a capacity error. The first report is already saved. The second task was never queued.
-
-On a local macOS run, all five immediate starts after polling hit this window. All five starts after the originating process delivered its completion notice succeeded. These are deliberately tight loops. They do not measure how frequently this happens in ordinary use. The test `test_full_access_is_a_choice_of_its_own` can encounter this timing window between two launches.
-
-Wait for the keeper to exit before retrying a refused start. Revisit this if ordinary resident turns hit it or if a client needs to chain tasks directly from status changes.
+All residents share the CLI limit. If another task takes the available slot first, the start request returns a capacity error. The resident can try again when a slot is free.
 
 ## Detached descendants and restricted process listings
 
