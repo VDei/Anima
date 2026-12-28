@@ -764,6 +764,10 @@ class Store:
                 )
             if "expires_at" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(mcp_confirmations)")}:
                 self.conn.execute("ALTER TABLE mcp_confirmations ADD COLUMN expires_at REAL NOT NULL DEFAULT 0")
+                # Earlier confirmations already carried a seven-day limit inside the sealed data.
+                self.conn.execute("UPDATE mcp_confirmations SET expires_at=COALESCE(("
+                                  "SELECT CAST(strftime('%s', p.created_at) AS INTEGER)+604800 "
+                                  "FROM pending_approvals p WHERE p.id=mcp_confirmations.approval_id),0)")
             access_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(mcp_access)")}
             for column, definition in (("revision", "INTEGER NOT NULL DEFAULT 1"), ("method", "TEXT NOT NULL DEFAULT ''"),
                                        ("needs_login", "INTEGER NOT NULL DEFAULT 0"), ("generation", "INTEGER NOT NULL DEFAULT 0")):

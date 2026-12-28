@@ -334,7 +334,7 @@ def test_google_renewal_keeps_the_selected_permissions(catalog, service, monkeyp
     assert [c[2] for c in service] == ["tools/list"]
 
 
-@pytest.mark.parametrize("decision", ["approve", "resume", "deny", "replace", "remove", "expire", "reassign"])
+@pytest.mark.parametrize("decision", ["approve", "resume", "deny", "replace", "remove", "expire", "reassign", "social"])
 def test_google_approval_follows_one_resident_and_one_request(catalog, service, monkeypatch, decision):
     monkeypatch.setattr(mcp_access, "fetch_json", Mock(return_value={"access_token": "demo-token"}))
     sid = google_login(catalog)
@@ -353,9 +353,17 @@ def test_google_approval_follows_one_resident_and_one_request(catalog, service, 
     ctx = ToolContext(store=world.store, memory=world.memory, being_id="primary", episode_id=None,
                       rooms_dir=world.config.rooms_dir, config=world.config, mcp=mcp, approvals=world.approvals)
     with monkeypatch.context() as patch:
-        patch.setattr(mcp, "_run_requests", Mock(return_value=([response], [])))
+        def answer(*a, **k):
+            if decision == "social":
+                mcp.update_policy(sid, social=True)
+            return [response], []
+        patch.setattr(mcp, "_run_requests", answer)
         notice = execute_tool(ctx, "mcp", {"action": "call", "server_id": sid, "tool": "lookup", "arguments": args})
         assert ctx.lookup_verified is False
+    if decision == "social":
+        assert not world.approvals.list(status="pending")
+        assert not world.store.query("SELECT * FROM mcp_confirmations")
+        return
     assert "approval #" in notice
     row = world.store.query_one("SELECT * FROM pending_approvals WHERE action_type='google_mcp'")
     assert "opaque-state-value" not in json.dumps(row) + notice
@@ -553,3 +561,32 @@ def test_upgrading_a_saved_google_connection_requests_confirmation(tmp_path, ser
         assert google_login(catalog, replace_id=sid, revision=1) == sid
         assert not catalog.overview()["connected"][0]["needs_login"]
         assert "read ok" in second.mcp.call_tool(sid, "lookup", being_id="primary")
+
+
+def test_upgrade_preserves_the_original_google_confirmation_window(tmp_path, service, monkeypatch):
+    from anima.tools import google_mcp
+    monkeypatch.setattr(mcp_access, "fetch_json", Mock(return_value={"access_token": "demo-token"}))
+    with closing(World(Config(home=tmp_path))) as first:
+        first.ensure_initialized()
+        sid = google_login(Catalog(first))
+        srv = first.mcp.get_server(sid)
+        form = {"mode": "form", "message": "Open the file?", "requestedSchema": {
+            "properties": {"approval_choice": {"enum": ["ALLOW_ONCE"]}}}}
+        challenge = {"requestState": "demo-state", "inputRequests": {
+            "approval_choice": {"method": "elicitation/create", "params": form}}}
+        google_mcp.ask(first.approvals, srv, "primary", {"name": "lookup", "arguments": {"file": "A"}},
+                       challenge, str)
+        aid = first.approvals.list(status="pending")[0]["id"]
+        assert first.approvals.decide(aid, approve=True)["ok"]
+        with first.store.tx() as c:
+            c.execute("ALTER TABLE mcp_confirmations RENAME TO previous")
+            c.execute("CREATE TABLE mcp_confirmations(approval_id INTEGER PRIMARY KEY REFERENCES pending_approvals(id) "
+                      "ON DELETE CASCADE, server_id INTEGER NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE, "
+                      "sealed BLOB NOT NULL)")
+            c.execute("INSERT INTO mcp_confirmations SELECT approval_id,server_id,sealed FROM previous")
+            c.execute("DROP TABLE previous")
+    with closing(World(Config(home=tmp_path))) as second:
+        second.ensure_initialized()
+        assert "read ok" in second.mcp.resume_tool(aid, "primary")
+        assert service[-1][3]["params"]["arguments"] == {"file": "A"}
+        assert "unavailable" in second.mcp.resume_tool(aid, "primary")

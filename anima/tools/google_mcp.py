@@ -125,7 +125,8 @@ def ask(queue, srv: dict, resident: str, params: dict, result: dict, redact) -> 
         raise ValueError("Confirmation too long.")
     with queue.store.tx() as c:
         current = queue.world.mcp.get_server(srv["id"], being_id=resident)
-        if not current or not current["enabled"] or current.get("access_revision") != srv["access_revision"]:
+        if (not current or not current["enabled"] or current["social"]
+                or current.get("access_revision") != srv["access_revision"]):
             raise ValueError("Connection changed.")
         aid = queue.create(being_id=resident, action_type="google_mcp",
                            summary=f"Google · Allow once · {srv['name']}.{params['name']}",
