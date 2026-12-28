@@ -393,6 +393,63 @@ def test_of_too_much_output_the_beginning_and_the_end_stay(home, fake):
     assert len(signal_of(home, task_id)["summary"]) < 1900
 
 
+@pytest.mark.parametrize("exit_code, outcome", [(0, "done"), (1, "failed")])
+def test_next_cli_can_start_as_soon_as_the_result_is_visible(home, fake, monkeypatch, exit_code, outcome):
+    fake(f"print('First report')\nsys.exit({exit_code})")
+    launch = home.cli_agents._launch
+    held_slot = None
+
+    def launch_first(room, task_id, name, text, copies, job, held):
+        nonlocal held_slot
+        # Keep the shared file description open past completion, independent
+        # of how quickly the launcher and keeper close their copies.
+        held_slot = os.dup(held[0])
+        return launch(room, task_id, name, text, copies, job, held)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(home.cli_agents, "_launch", launch_first)
+            first, folder = started(home)
+        assert settled(home, first)["status"] == outcome
+        assert "First report" in (folder / "report.md").read_text()
+        fake("print('Second report')")
+        second, _ = started(home, goal="Use the first report.")
+        assert settled(home, second)["status"] == "done"
+    finally:
+        if held_slot is not None:
+            os.close(held_slot)
+
+
+def test_slot_release_is_inside_the_transaction_that_finishes_the_task(home, monkeypatch):
+    import fcntl
+
+    with home.store.tx() as c:
+        task_id = c.execute(
+            "INSERT INTO background_tasks(being_id, goal, mode, status, model, max_steps, started_at) "
+            "VALUES ('primary', 'Count', 'cli', 'running', 'codex', 0, '')"
+        ).lastrowid
+    key, folder = f"cli_agent:{task_id}", f"cli_tasks/{task_id}_codex"
+    home.store.kv_set(key, {"folder": folder})
+    (home.config.rooms_dir / "primary" / folder).mkdir(parents=True)
+
+    slot = home.reserve_task_slot(1, kind="cli")
+    assert slot is not None
+    slot_fd, flock, observations = slot.fileno(), fcntl.flock, []
+
+    def observe(fd, operation):
+        if fd == slot_fd and operation == fcntl.LOCK_UN:
+            observations.append((home.store.conn.in_transaction, home.store.kv_get(key)))
+        return flock(fd, operation)
+
+    try:
+        monkeypatch.setattr(fcntl, "flock", observe)
+        cli_agents._finish(home.store, home.config, task_id, "done", "", slot_fd=slot_fd)
+        # The job marker is gone in this transaction, but nobody else can start yet.
+        assert observations == [(True, None)]
+    finally:
+        slot.release()
+
+
 def test_only_so_many_run_at_once(home, fake):
     fake(SLEEPS)
     task_id, _ = started(home)

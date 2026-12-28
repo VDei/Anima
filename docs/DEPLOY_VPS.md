@@ -493,7 +493,7 @@ anima doctor --live
 
 - Confirm the expected residents, home, pause state and model. Check the service log for startup errors. `anima service status` is useful for installations managed by section 6a.
 - Verify that Server Mode and allowed agents match your choices. Server Mode defaults to **on**, including on a Mac. CLI delegation defaults to **off**.
-- Investigate test failures before updating a running service. The [testing guide](../README.md#testing) covers the separate browser checks and platform-specific tests. See [the slot timing note](CLI_AGENT_NOTES.md#when-a-finished-task-still-holds-a-slot) if a second CLI launch immediately after completion reports that capacity is full.
+- Investigate test failures before updating a running service. The [testing guide](../README.md#testing) covers the separate browser checks and platform-specific tests.
 - If Telegram is configured, run `anima telegram` and check the bot name. If no chat ID is set, pair the bot yourself immediately by sending the first message. Test a voice note if you enabled speech recognition.
 
 ---
