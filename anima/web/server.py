@@ -34,7 +34,7 @@ from ..timezones import find_zone
 from ..tools.connectors import needs_a_shell
 from ..tools.documents import MAX_STATIC_IMAGE_BYTES, resolve_safe_room_attachment, validate_static_image_bytes
 from ..tools.web import _LOCAL_SUFFIXES
-from . import connections
+from . import catalog, connections
 
 STATIC_DIR = Path(__file__).with_name("static")
 CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'"
@@ -85,6 +85,8 @@ def _would_do_nothing(data: dict[str, Any], world: World) -> str:
 
 
 def _make_handler(world: World, telegram: TelegramBridge | None):
+    directory = catalog.Catalog(world)
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         timeout = 60  # a phone that has gone out of reach never closes its connections, and each of them takes one of the files that the home may open
@@ -261,6 +263,15 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
 
+            if path.startswith(catalog.CALLBACK):
+                query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                accepted = directory.callback(path.removeprefix(catalog.CALLBACK), query)
+                message = ("Повернись до Аніми, щоб завершити підключення. / Return to Anima to finish connecting."
+                           if accepted else "Вхід не завершено. Повернись до Аніми. / Sign-in incomplete. Return to Anima.")
+                body = message.encode()
+                self._send_headers(200 if accepted else 400, "text/plain; charset=utf-8", len(body))
+                self.wfile.write(body)
+                return
             if path == "/" or path == "/index.html":
                 self._serve_static("index.html")
                 return
@@ -282,7 +293,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 return
 
             if path == "/api/connections":
-                self._send_json(connections.overview(world.config))
+                self._send_json({**connections.overview(world.config), **directory.overview()})
                 return
 
             if path == "/api/state":
@@ -844,6 +855,18 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 st = world.computer.status()
                 world.publish("computer_use_updated", st)
                 self._send_json({"ok": True, "computer_use": st})
+                return
+
+            if path.startswith("/api/connections/catalog/"):
+                action = path.removeprefix("/api/connections/catalog/")
+                origin = self.headers.get("Origin") or f"http://127.0.0.1:{self.server.server_port}"
+                try:
+                    self._send_json(directory.handle(action, data, origin))
+                except catalog.CatalogError as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                except Exception:
+                    # Do not expose response bodies, headers or URLs from upstream services.
+                    self._send_json({"error": "registry" if action == "search" else "invalid"}, 400)
                 return
 
             if path == "/api/connections/check":

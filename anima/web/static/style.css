@@ -1571,6 +1571,20 @@ details summary {
 
 /* Settings directory */
 #connection-directory, #connection-detail { flex: none; min-width: 0; }
+#settings-form:has(.catalog-detail) > .settings-footer:not(#catalog-footer), #catalog-footer[hidden] { display: none; }
+#catalog-footer .btn { flex: none; }
+#catalog-bar, #registry-results, .catalog-form, .catalog-field { min-width: 0; }
+#catalog-bar { flex-wrap: wrap; gap: 6px; }
+#catalog-bar:empty, #registry-results:empty, .catalog-form:empty, .catalog-form[hidden] { display: none; }
+#catalog-filter.active { color: var(--accent); background: var(--accent-soft); }
+#catalog-bar button { flex: 1 1 auto; padding: 7px 8px; }
+#catalog-search { color: var(--accent); }
+#registry-results .muted, #registry-results .connection-row { overflow-wrap: anywhere; }
+.catalog-form, .catalog-field, #service-fields .connection-result:not(:empty) { display: flex; flex-direction: column; gap: 10px; }
+.catalog-field { gap: 4px; }
+.catalog-field input, .catalog-field select { min-width: 0; width: 100%; max-width: 100%; }
+.catalog-address { display: block; padding: 10px; background: var(--bg-subtle); border-radius: 8px; overflow-wrap: anywhere; font-size: 13px; }
+.catalog-form button, #service-fields .connection-result button { align-self: flex-start; }
 #connection-list .settings-group-title { margin-top: 12px; }
 .connection-group {
   border-radius: var(--radius);

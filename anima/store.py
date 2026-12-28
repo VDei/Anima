@@ -558,6 +558,23 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS mcp_access (
+    server_id INTEGER PRIMARY KEY REFERENCES mcp_servers(id) ON DELETE CASCADE,
+    service TEXT NOT NULL,
+    sealed BLOB,
+    revision INTEGER NOT NULL DEFAULT 1,
+    method TEXT NOT NULL DEFAULT '',
+    needs_login INTEGER NOT NULL DEFAULT 0,
+    generation INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS mcp_confirmations (
+    approval_id INTEGER PRIMARY KEY REFERENCES pending_approvals(id) ON DELETE CASCADE,
+    server_id INTEGER NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+    sealed BLOB NOT NULL,
+    expires_at REAL NOT NULL
+);
 """
 
 
@@ -745,6 +762,19 @@ class Store:
                     "OR NEW.source != OLD.source OR NEW.speaker != OLD.speaker OR NEW.authority != OLD.authority BEGIN "
                     "SELECT RAISE(ABORT, 'Memory content is immutable'); END"
                 )
+            if "expires_at" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(mcp_confirmations)")}:
+                self.conn.execute("ALTER TABLE mcp_confirmations ADD COLUMN expires_at REAL NOT NULL DEFAULT 0")
+                # Earlier confirmations already carried a seven-day limit inside the sealed data.
+                self.conn.execute("UPDATE mcp_confirmations SET expires_at=COALESCE(("
+                                  "SELECT CAST(strftime('%s', p.created_at) AS INTEGER)+604800 "
+                                  "FROM pending_approvals p WHERE p.id=mcp_confirmations.approval_id),0)")
+            access_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(mcp_access)")}
+            for column, definition in (("revision", "INTEGER NOT NULL DEFAULT 1"), ("method", "TEXT NOT NULL DEFAULT ''"),
+                                       ("needs_login", "INTEGER NOT NULL DEFAULT 0"), ("generation", "INTEGER NOT NULL DEFAULT 0")):
+                if column not in access_cols:
+                    self.conn.execute(f"ALTER TABLE mcp_access ADD COLUMN {column} {definition}")
+            if "method" not in access_cols:
+                self.conn.execute("UPDATE mcp_access SET needs_login=1 WHERE service LIKE 'google-%' OR service IN ('linear','neon')")
             mcp_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(mcp_servers)").fetchall()}
             if "social" not in mcp_cols:
                 self.conn.execute("ALTER TABLE mcp_servers ADD COLUMN social INTEGER NOT NULL DEFAULT 0")

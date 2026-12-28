@@ -558,14 +558,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "mcp",
         "description": (
             "Connect to and invoke ANY external or self-built Model Context Protocol (MCP) server (stdio or HTTP — e.g. GitHub, Notion, Linear, Slack, Google Calendar, social clubs, or custom MCP servers you write in room/, which needs Server Mode). "
-            "If an http server wants a sign-in, it has to take a token or a key for that: a sign-in in the browser (OAuth) is not possible. "
+            "For browser sign-in (OAuth) or private access keys, ask the creator to connect the service in Settings → Connections. Never ask for tokens in chat. "
             "Use action='propose' to request creator approval for registering a new MCP server; once approved, use 'tools' and 'call'. "
             "For servers marked `social` (clean-bag mode, e.g. external clubs or multi-agent spaces), use action='visit' instead of 'call' — you visit in an isolated session with your full self and positions while leaving home tools and private chats safely at home, and return with all your memories and impressions intact. "
             "Every call is a session of its own, so a server does not remember an open page or a login from the call before. An answer has to come within two minutes."
         ),
         "parameters": _schema(
             {
-                "action": {"type": "string", "enum": ["list", "tools", "sync", "call", "visit", "propose"], "description": "MCP action."},
+                "action": {"type": "string", "enum": ["list", "tools", "sync", "call", "resume", "visit", "propose"], "description": "MCP action."},
+                "approval_id": {"type": "integer", "description": "For resume only. Complete your confirmed Google request once, using its original arguments."},
                 "server": {"type": "string", "description": "Registered MCP server name (for tools/sync/call/visit)."},
                 "server_id": {"type": "integer", "description": "Row ID instead of a server name, if known."},
                 "tool": {"type": "string", "description": "Tool name exposed by the MCP server (for call, or for tools to see the types of its arguments)."},
@@ -1944,6 +1945,11 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 return (f"{'The first ' if len(tools) >= MAX_MCP_TOOLS else ''}{len(tools)} tools of '{srv['name']}' "
                         "(? marks optional arguments, tool='name' shows one with its types and its whole description):\n"
                         + wrap_untrusted_external(f"mcp:{srv['name']}:tools", "\n".join(lines)) + no_value(srv) + social_note)
+            if act == "resume":
+                aid = parse_row_id(args.get("approval_id"))
+                if aid is None:
+                    return "MCP tool confirmation needs a valid approval_id."
+                return ctx.mcp.resume_tool(aid, ctx.being_id)
             if act == "call":
                 arguments = json_as_text(args.get("arguments"), "{")
                 if str(arguments).strip().lower() in ("", "null", "none"):  # some models fill every field
