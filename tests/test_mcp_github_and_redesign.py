@@ -1871,7 +1871,10 @@ def test_each_setting_of_the_page_is_saved_and_shown(world: World, ask: Any, mon
     monkeypatch.setattr("anima.channels.federation.create_federation_server", Mock(side_effect=OSError("not in a test")))
     monkeypatch.setattr(world.store, "_lock", InOrder(world.store._lock, world.config._lock))
     for name, value in EVERY_SETTING.items():
-        status, answer = ask("/api/settings", {name: value})
+        edit = {name: value}
+        if name == "email_app_password":
+            edit["email_revision"] = ask("/api/state")[1]["email_revision"]
+        status, answer = ask("/api/settings", edit)
         assert status == 200 and answer["ok"], (name, answer)
         assert getattr(Config.load(world.config.home), name) == value == getattr(world.config, name), name
     shown = ask("/api/state")[1]

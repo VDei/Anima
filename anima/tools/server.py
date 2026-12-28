@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import itertools
+import json
 import os
 import py_compile
 import re
@@ -31,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from ..core.being import keep_version
+from ..credentials import without_credentials
 from .mcp_client import _SAFE_BASE_ENV_KEYS
 
 MAX_OUTPUT_CHARS = 16_000
@@ -376,8 +378,10 @@ def _what_keeps_it_from_running(tree: Path, env: dict[str, str], db: Path) -> tu
     with tempfile.TemporaryDirectory(prefix="anima-trial-") as home:
         _copy_tables(db, Path(home) / "anima.db")
         (Path(home) / "saved").mkdir()
-        with contextlib.suppress(OSError):  # a copy, as an edit can convert them
-            shutil.copyfile(db.with_name("config.json"), Path(home) / "saved" / "config.json")
+        with contextlib.suppress(OSError, ValueError):
+            config = db.with_name("config.json")
+            public = without_credentials(config, json.loads(config.read_text(encoding="utf-8")))
+            (Path(home) / "saved" / "config.json").write_text(json.dumps(public), encoding="utf-8")
         said = bytearray()
         trial = subprocess.Popen([sys.executable, "-c", _TRIAL, home], cwd=tree, env={**env, "HOME": home, "ANIMA_HOME": home},
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0)

@@ -323,7 +323,10 @@ def test_key_added_in_place_is_saved_although_the_file_has_no_keys(home: World) 
     with home.config.locked():  # like the web UI
         home.config.api_keys["openai"] = "k"
         home.config.save()
-    assert _on_disk(home) == {"ui_language": "uk", "api_keys": {"openai": "k"}}
+    raw = _on_disk(home)
+    assert set(raw) == {"ui_language", "api_keys"} and raw["ui_language"] == "uk"
+    assert raw["api_keys"]["openai"] != "k"
+    assert Config.load(home.config.home).api_keys == {"openai": "k"}
 
 
 def test_new_home_gets_a_complete_config_file(tmp_path: Path) -> None:
@@ -442,7 +445,7 @@ def test_web_ui_and_cli_see_each_other_without_waiting_for_a_heartbeat(home: Wor
 
         for _ in range(2):  # the same key typed again after its line was removed by hand
             post({"api_keys": {"openai": "k"}})
-            assert _on_disk(home)["api_keys"] == {"openai": "k"}
+            assert Config.load(home.config.home).api_keys == {"openai": "k"}
             home.config.config_path.write_text('{"ui_language": "uk"}', encoding="utf-8")
 
         home.config.config_path.write_text('{"ui_language": "uk",}', encoding="utf-8")
@@ -518,18 +521,18 @@ def test_mistyped_bot_token_does_not_replace_the_working_one(home: World, monkey
 
     monkeypatch.setattr(TelegramBridge, "verify_bot", lambda self: {"result": {"username": "anima_bot"}})
     _cli(home, "telegram", "--token", "1:GOOD", "--chat-id", "777")
-    assert (_on_disk(home)["telegram_bot_token"], _on_disk(home)["telegram_chat_id"]) == ("1:GOOD", "777")
+    assert (Config.load(home.config.home).telegram_bot_token, _on_disk(home)["telegram_chat_id"]) == ("1:GOOD", "777")
 
     args = ["--home", str(home.config.home), "telegram", "--token", "1:TYPO"]
     for status in (401, 404):
         monkeypatch.setattr(TelegramBridge, "verify_bot", refuse(status))
         assert cli.main(args) == 1
-        assert _on_disk(home)["telegram_bot_token"] == "1:GOOD"
+        assert Config.load(home.config.home).telegram_bot_token == "1:GOOD"
         assert "nothing was saved" in capsys.readouterr().err.lower()
 
     monkeypatch.setattr(TelegramBridge, "verify_bot", refuse(503))  # cannot tell: keep it, as when set up offline
     assert cli.main(args) == 1
-    assert _on_disk(home)["telegram_bot_token"] == "1:TYPO"
+    assert Config.load(home.config.home).telegram_bot_token == "1:TYPO"
     assert cli.main([*args[:2], "telegram", "--chat-id", "@vlad"]) == 1 and "The chat ID is a number" in capsys.readouterr().err
     assert _on_disk(home)["telegram_chat_id"] == "777"
 
@@ -537,7 +540,7 @@ def test_mistyped_bot_token_does_not_replace_the_working_one(home: World, monkey
 @pytest.mark.parametrize("token", ["123456:AAH broken", "123456:AAH\nbroken", "123456:AAH\u2026", "123456:\u0410\u0410H"])
 def test_bot_token_damaged_by_copy_and_paste_does_not_replace_the_working_one(home: World, token: str, capsys) -> None:
     assert cli.main(["--home", str(home.config.home), "telegram", "--token", token]) == 1
-    assert _on_disk(home)["telegram_bot_token"] == "TEST_TOKEN"
+    assert Config.load(home.config.home).telegram_bot_token == "TEST_TOKEN"
     assert "nothing was saved" in capsys.readouterr().err.lower()
 
 

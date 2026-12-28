@@ -83,7 +83,7 @@ def test_save_check_replace_remove_and_reload(cfg, request_api, monkeypatch):
         check.assert_called_once_with("anthropic", "draft")
         request_api("connections/check", {"service": "anthropic"})
         check.assert_called_with("anthropic", "private-one")
-    request_api("settings", {"api_keys": {"gemini": "new-key"}, "remove_credentials": ["anthropic", "browser", "email", "google_tts_3"]})
+    request_api("settings", {"email_revision": state["email_revision"], "api_keys": {"gemini": "new-key"}, "remove_credentials": ["anthropic", "browser", "email", "google_tts_3"]})
     loaded = Config.load(cfg.home)
     assert not loaded.get_email_password() and not loaded.google_tts_api_key_3
     assert loaded.get_api_key("anthropic") == "outside-value" and loaded.get_api_key("gemini") == "new-key"
@@ -119,7 +119,7 @@ def test_changed_mail_account_needs_fresh_password(cfg, request_api):
             assert request_api("connections/check", {"service": "email", **change}) == {"result": "reenter"}
             request_api("settings", change, 400)
         probe.assert_not_called()
-    request_api("settings", {"email_username": "new", "email_app_password": "second"})
+    request_api("settings", {"email_revision": request_api("state")["email_revision"], "email_username": "new", "email_app_password": "second"})
     assert cfg.get_email_password() == "second" and cfg.email_username == "new"
 
 
@@ -219,3 +219,97 @@ def test_removing_legacy_key_keeps_unrelated_entries(cfg, request_api):
     assert request_api("connections")["sources"]["github"] == "saved"
     request_api("settings", {"remove_credentials": ["github", "google_tts"]})
     assert Config.load(cfg.home).api_keys == {"gemini": "keep"}
+
+
+def test_checked_password_cannot_follow_another_tab_to_a_different_mailbox(cfg, request_api):
+    first = {"email_address": "a@example.org", "email_imap_host": "imap.example.org", "email_app_password": "old"}
+    request_api("settings", first)
+    version = request_api("state")["email_revision"]
+    with patch.object(connections, "_check_mail", return_value="verified") as check:
+        draft = {"service": "email", "secret": "draft", "email_revision": version}
+        assert request_api("connections/check", draft)["result"] == "verified"
+        other = Config.load(cfg.home)
+        other.email_address = "b@example.org"
+        other.email_app_password = "second"
+        other.save()
+        assert request_api("connections/check", draft)["result"] == "stale_mail"
+        check.assert_called_once()
+    for change in ({"email_app_password": "draft"}, {"remove_credentials": ["email"]}, {"email_username": "a"}):
+        result = request_api("settings", {"email_revision": version, **change}, 409)
+        assert result["error"] == "stale_mail"
+    request_api("settings", {"email_app_password": "draft"}, 409)
+    request_api("settings", {"web_enabled": False})
+    latest = Config.load(cfg.home)
+    assert latest.email_address == "b@example.org" and latest.get_email_password() == "second"
+    current = request_api("state")["email_revision"]
+    request_api("settings", {"email_revision": current, "email_app_password": "third"})
+    assert current != request_api("state")["email_revision"]
+
+
+def test_replacing_custom_port_changes_the_checked_and_saved_endpoint(cfg, request_api):
+    cfg.email_smtp_port = 465
+    cfg.email_smtp_host = "smtp.example.org"
+    cfg.email_imap_host = "imap.example.org"
+    cfg.email_address = "user@example.org"
+    cfg.save()
+    edit = {"email_revision": request_api("state")["email_revision"], "email_smtp_port": 587,
+            "email_smtp_host": "smtp.example.org"}
+    with patch.object(connections, "_check_mail", return_value="verified") as check:
+        request_api("connections/check", {"service": "email", "secret": "demo", **edit})
+        assert check.call_args.args[0][-1] == ("smtp.example.org", 587)
+    request_api("settings", {"email_app_password": "demo", **edit})
+    assert Config.load(cfg.home).email_smtp_port == 587
+
+
+def test_hidden_server_addresses_can_be_reset_without_disclosing_them(cfg, request_api, monkeypatch):
+    cfg.computer_use_remote_url = "https://example.org/?secret=hidden-value"
+    cfg.providers["llamacpp"] = {"base_url": "https://example.org/?key=hidden-value"}
+    cfg.save()
+    monkeypatch.setenv("BROWSER_BRIDGE_URL", "https://example.org/?key=hidden-value")
+    state = request_api("state")
+    assert state["computer_use"]["remote_url"] == state["computer_use_remote_url"] == ""
+    assert "hidden-value" not in json.dumps(state)
+    assert set(state["hidden_addresses"]) == {"computer", "llamacpp"}
+    assert "browser" in state["external_addresses"]
+    for url in ("https://example.org/?secret=hidden-value", "https://hidden-value@example.org", "hidden-value"):
+        response = request_api("settings", {"provider_urls": {"llamacpp": url}}, 400)
+        assert "hidden-value" not in json.dumps(response)
+    request_api("settings", {"provider_urls": {"llamacpp": ""}, "computer_use_remote_url": "localhost:8425"})
+    state = request_api("state")
+    assert state["hidden_addresses"] == [] and state["computer_use"]["remote_url"] == "localhost:8425"
+    assert state["provider_urls"]["llamacpp"] == connections.PROVIDER_PRESETS["llamacpp"]["base_url"]
+
+
+def test_local_model_key_change_retries_primary_even_without_url_edit(request_api):
+    from anima.providers.router import ModelRouter
+    for change in ({"api_keys": {"llamacpp": "replacement"}}, {"remove_credentials": ["llamacpp"]}):
+        with patch.object(ModelRouter, "clear_resolved_url") as clear:
+            request_api("settings", change)
+            clear.assert_any_call("llamacpp")
+
+
+def test_tts_duplicate_slots_are_checkable_even_when_rotation_deduplicates(cfg, request_api):
+    cfg.google_tts_api_key = "same"
+    cfg.api_keys["google_tts_3"] = "same"
+    cfg.save()
+    assert cfg.get_google_tts_keys() == [("key1", "same")]
+    assert request_api("connections")["sources"]["google_tts_3"] == "saved"
+    with patch.object(connections, "_check_key", return_value="verified") as check:
+        assert request_api("connections/check", {"service": "google_tts_3"})["result"] == "verified"
+        check.assert_called_once_with("google_tts_3", "same")
+    request_api("settings", {"remove_credentials": ["google_tts_3"]})
+    assert cfg.google_tts_slot(3) == "" and cfg.google_tts_slot(1) == "same"
+
+
+def test_general_settings_cannot_add_opencode_without_its_own_grant(cfg, request_api):
+    cfg.cli_agents = ["codex"]
+    cfg.cli_agents_full_access = ["codex"]
+    cfg.save()
+    request_api("settings", {"cli_agents": ["opencode", "codex"]}, 400)
+    assert cfg.cli_agents == ["codex"]
+    cfg.cli_agents_full_access.append("opencode")
+    cfg.save()
+    request_api("settings", {"cli_agents": ["opencode", "codex"]})
+    request_api("settings", {"cli_agents": ["codex"]})
+    assert cfg.cli_agents_full_access == ["codex"]
+    request_api("settings", {"cli_agents": ["opencode"]}, 400)

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import imaplib
 import json
 import re
+import secrets
 import smtplib
 import ssl
 import urllib.error
@@ -17,6 +19,7 @@ from ..channels.email_channel import server_and_port
 from ..channels.telegram import wrong_setting
 from ..config import PROVIDER_PRESETS, Config
 from ..core.cli_agents import AGENTS, installed
+from ..credentials import public_url
 from ..tools.web import _http_opener
 
 # Keys in this table are stable UI identifiers. Never use a client-supplied
@@ -28,7 +31,7 @@ FIELDS = {
     "google_tts": "google_tts_api_key", "google_tts_2": "google_tts_api_key_2", "google_tts_3": "google_tts_api_key_3",
 }
 MODELS = {"openai", "anthropic", "gemini", "openrouter", "splash", "unsloth", "lmstudio", "llamacpp"}
-ALIASES = MODELS | {"github", "typesafe", "groq", "tavily", "google_tts", "google_tts_2"}
+ALIASES = MODELS | {"github", "typesafe", "groq", "tavily", "google_tts", "google_tts_2", "google_tts_3"}
 NEW_FIELDS = ("email_app_password", "google_tts_api_key", "google_tts_api_key_2", "google_tts_api_key_3", "browser_bridge_token")
 CHECK_URLS = {
     "anthropic": "https://api.anthropic.com/v1/models",
@@ -47,8 +50,7 @@ def _credential(cfg: Config, name: str) -> str:
     if name in MODELS:
         return cfg.get_api_key(name)
     if name.startswith("google_tts"):
-        slot = {"google_tts": "key1", "google_tts_2": "key2", "google_tts_3": "key3"}[name]
-        return dict(cfg.get_google_tts_keys()).get(slot, "")
+        return cfg.google_tts_slot({"google_tts": 1, "google_tts_2": 2, "google_tts_3": 3}[name])
     return {
         "github": cfg.get_github_token, "telegram": cfg.get_telegram_token, "email": cfg.get_email_password,
         "tavily": cfg.get_tavily_api_key, "groq": cfg.get_groq_api_key, "typesafe": cfg.get_typesafe_key,
@@ -69,10 +71,57 @@ def overview(cfg: Config) -> dict[str, Any]:
     return {"sources": sources, "agents": agents, "checks": [*CHECK_URLS, "email"]}
 
 
-def public_url(value: str) -> str:
-    """A URL with embedded credentials or a query belongs outside the page."""
-    value = (value or "").strip()
-    return value if re.fullmatch(r"https?://[^\s/?#@]+(?:/[^\s?#]*)?", value, re.I) else ""
+_REVISION_KEY = secrets.token_bytes(32)
+_MAIL_FIELDS = ("email_address", "email_username", "email_imap_host", "email_imap_port",
+                "email_smtp_host", "email_smtp_port", "email_maildir_path")
+
+
+def mail_revision(cfg: Config) -> str:
+    # A per-process revision invalidates stale drafts, including across a service restart.
+    values = [getattr(cfg, key) for key in _MAIL_FIELDS] + [cfg.get_email_password()]
+    return hmac.digest(_REVISION_KEY, json.dumps(values).encode(), "sha256").hex()
+
+
+def mail_state(cfg: Config) -> dict:
+    with cfg.locked():
+        return {**{field: getattr(cfg, field) for field in _MAIL_FIELDS},
+                "email_revision": mail_revision(cfg), "email_password_configured": bool(cfg.get_email_password())}
+
+
+def stale_mail(cfg: Config, data: dict) -> bool:
+    removed = data.get("remove_credentials")
+    password_edit = "email_app_password" in data or (isinstance(removed, list) and "email" in removed)
+    if not password_edit and not set(_MAIL_FIELDS).intersection(data):
+        return False
+    if "email_revision" in data:
+        return data["email_revision"] != mail_revision(cfg)
+    # Legacy clients can still create an account. Replacing a password for
+    # a configured mailbox must identify the version being edited.
+    return bool(password_edit and (cfg.email_address or cfg.email_username or cfg.email_imap_host))
+
+
+def address_state(cfg: Config) -> dict:
+    hidden, external = [], []
+
+    def expose(name, value, *, bridge=False):
+        visible = public_url(value, bridge=bridge)
+        if value and not visible:
+            hidden.append(name)
+        return visible
+
+    with cfg.locked():
+        if not cfg.browser_bridge_url and cfg.get_browser_bridge_url():
+            external.append("browser")
+        if not cfg.searxng_url and cfg.get_searxng_url():
+            external.append("searxng")
+        return {
+            "computer_use_remote_url": expose("computer", cfg.computer_use_remote_url, bridge=True),
+            "browser_bridge_url": expose("browser", cfg.browser_bridge_url, bridge=True),
+            "searxng_url": expose("searxng", cfg.searxng_url),
+            "provider_urls": {name: expose(name, cfg.provider_settings(name).get("base_url"))
+                              for name in ("splash", "unsloth", "lmstudio", "llamacpp", "ollama")},
+            "hidden_addresses": hidden, "external_addresses": external,
+        }
 
 
 def validate_edit(cfg: Config, data: dict) -> str:
@@ -88,8 +137,19 @@ def validate_edit(cfg: Config, data: dict) -> str:
         if field in data and (not isinstance(data[field], str) or not _valid_secret(data[field].strip())):
             return "Leave the field blank to keep the current value, or use Remove."
     for field in ("browser_bridge_url", "computer_use_remote_url", "searxng_url"):
-        if field in data and (not isinstance(data[field], str) or data[field].strip() != public_url(data[field])):
+        if field in data and (not isinstance(data[field], str) or data[field].strip() != public_url(data[field], bridge=field != "searxng_url")):
             return "Enter an HTTP or HTTPS address without credentials or a query."
+    urls = data.get("provider_urls")
+    single = data.get("provider_url")
+    addresses = list(urls.values()) if isinstance(urls, dict) else []
+    if isinstance(single, dict):
+        addresses.append(single.get("base_url", ""))
+    if any(v is not None and (not isinstance(v, str) or v.strip() and not public_url(v)) for v in addresses):
+        return "Enter an HTTP or HTTPS address without credentials or a query."
+    agents = data.get("cli_agents")
+    if (isinstance(agents, list) and "opencode" in agents and "opencode" not in (cfg.cli_agents or [])
+            and "opencode" not in (cfg.cli_agents_full_access or [])):
+        return "OpenCode requires a separate full access grant in the CLI."
     if {"email_imap_port", "email_smtp_port", "email_imap_host", "email_smtp_host"} & data.keys():
         try:
             if any(not 1 <= port <= 65535 for _, port in _account(cfg, data)[2:]):
@@ -224,6 +284,8 @@ def check(cfg: Config, data: dict) -> str:
             if name in MODELS and cfg.provider_settings(name)["base_url"] != PROVIDER_PRESETS[name]["base_url"]:
                 return "custom"
             if name == "email":
+                if "email_revision" in data and data["email_revision"] != mail_revision(cfg):
+                    return "stale_mail"
                 account = _account(cfg, data)
                 if not secret.strip() and account != _account(cfg, {}):
                     return "reenter"

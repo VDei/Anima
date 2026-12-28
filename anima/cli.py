@@ -448,7 +448,7 @@ def cmd_computer_bridge(args: argparse.Namespace) -> int:  # it can also run on 
             token = secrets.token_urlsafe(32)
             w.config.computer_use_token = token
             w.config.save()
-            print("Generated new COMPUTER_USE_TOKEN and saved to config.json (0600).")
+            print("Generated new COMPUTER_USE_TOKEN and saved to the encrypted credential store.")
         srv = create_bridge_server(w.computer, token=token, host=args.host, port=args.port)
         addr, actual_port = srv.server_address
         backend = w.computer.active_local_backend()
@@ -481,7 +481,7 @@ def cmd_browser_bridge(args: argparse.Namespace) -> int:
         token = secrets.token_hex(32)
         cfg.browser_bridge_token = token
         cfg.save()
-        print("Generated new BROWSER_BRIDGE_TOKEN and saved to config.json (0600).")
+        print("Generated new BROWSER_BRIDGE_TOKEN and saved to the encrypted credential store.")
     controller = LocalPlaywrightController(idle_timeout=float(args.idle_timeout))
     srv = create_browser_bridge_server(controller, token=token, host=args.host, port=args.port)
     addr, actual_port = srv.server_address

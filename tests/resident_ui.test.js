@@ -2251,7 +2251,7 @@ test("Connections restore shared controls, stage removals and keep CLI delegatio
 }));
 
 test("ChatGPT remote sign-in clears the redirect and stays in settings", () => withPage({}, async (page, base) => {
-  let accepted = false;
+  let accepted = false, polls = 0;
   const home = await smallHome(page, base, {
     state: { chatgpt: { connected: false } },
     others: { "/api/connections": { sources: {}, agents: {}, checks: [] } },
@@ -2259,6 +2259,7 @@ test("ChatGPT remote sign-in clears the redirect and stays in settings", () => w
   const commands = [];
   await page.route(base + "/api/chatgpt/**", route => {
     const path = route.request().url().slice(base.length);
+    if (path === "/api/chatgpt/status" && !polls++) return route.fulfill({ status: 503, json: { error: "temporary" } });
     if (path === "/api/chatgpt/status") return route.fulfill({ json: accepted ? home.state.chatgpt : { pending: { state: "waiting" } } });
     commands.push([path, route.request().postDataJSON()]);
     if (path === "/api/chatgpt/connect") return route.fulfill({ json: { url: "https://example.org/login" } });
@@ -2278,13 +2279,16 @@ test("ChatGPT remote sign-in clears the redirect and stays in settings", () => w
   const url = "http://127.0.0.1:1234/auth/callback?code=example";
   await page.fill("#chatgpt-redirect", url);
   await page.press("#chatgpt-redirect", "Enter");
-  await page.waitForSelector("#btn-chatgpt-disconnect", { timeout: 6000 });
+  await page.waitForSelector("#btn-chatgpt-disconnect", { timeout: 12000 });
+  assert.ok(polls >= 2);
+  assert.equal(await page.textContent("#service-status"), "Signed in");
   assert.equal(await page.inputValue("#chatgpt-redirect"), "");
   assert.equal(await page.isVisible("#model-dialog"), false);
   assert.equal(await page.isVisible("#settings-dialog"), true);
   assert.deepEqual(commands, [["/api/chatgpt/connect", { open_browser: false }], ["/api/chatgpt/redirect", { url }]]);
   await page.click("#btn-chatgpt-disconnect");
   await page.waitForSelector("#btn-chatgpt-connect");
+  assert.equal(await page.textContent("#service-status"), "");
   assert.deepEqual(home.posts, []);
 }, "http://home.tail1234.ts.net"));
 test("a rejected key cannot quietly replace a working key", () => withPage({}, async (page, base) => {
@@ -2310,4 +2314,78 @@ test("a rejected key cannot quietly replace a working key", () => withPage({}, a
   await page.click("#settings-form button[type=submit]");
   await page.waitForSelector("#settings-dialog", { state: "hidden" });
   assert.deepEqual(home.posts, ["/api/settings"]);
+}));
+
+test("changing mailbox resets preset login and uses the same revision and ports for check and save", () => withPage({}, async (page, base) => {
+  const checked = [], saves = [];
+  await smallHome(page, base, { state: { email_address: "first@gmail.com", email_imap_host: "imap.gmail.com",
+    email_smtp_host: "smtp.gmail.com:587", email_username: "different", email_smtp_port: 465,
+    email_revision: "before", connectors_enabled: false, ui_language: "en" },
+    others: { "/api/connections": { sources: { email: "saved" }, agents: {}, checks: ["email"] } } });
+  await page.route(base + "/api/connections/check", route => {
+    checked.push(route.request().postDataJSON());
+    return route.fulfill({ json: { result: "verified" } });
+  });
+  await page.route(base + "/api/settings", route => {
+    saves.push(route.request().postDataJSON());
+    return route.fulfill({ status: 409, json: { error: "stale_mail" } });
+  });
+  await page.click("#btn-settings");
+  await page.click('[data-section="connections"]');
+  await page.click('[data-service="email"]');
+  assert.match(await page.textContent("#service-fields"), /automatic mail checks/);
+  await page.fill("#set-email-password", "first-draft");
+  await page.fill("#set-email-address", "second@yahoo.com");
+  await page.press("#set-email-address", "Tab");
+  assert.equal(await page.inputValue("#email-preset"), "Yahoo");
+  assert.equal(await page.inputValue("#set-email-username"), "");
+  assert.equal(await page.inputValue("#set-email-password"), "");
+  assert.equal(await page.inputValue("#set-email-smtp"), "smtp.mail.yahoo.com:465");
+  await page.click("#service-fields .connection-advanced summary");
+  await page.fill("#set-email-smtp", "smtp.mail.yahoo.com");
+  await page.fill("#set-email-password", "second-draft");
+  await page.click("#service-fields button.primary");
+  await page.waitForSelector(".connection-result.ok");
+  await page.click("#settings-form button[type=submit]");
+  await page.waitForFunction(() => document.body.textContent.includes("Reopen Settings"));
+  assert.ok(await page.isVisible("#settings-dialog"));
+  for (const data of [checked[0], saves[0]]) {
+    assert.equal(data.email_revision, "before");
+    assert.equal(data.email_smtp_port, 587);
+    assert.equal(data.email_username, "");
+    assert.equal(data.email_imap_host, "imap.mail.yahoo.com:993");
+  }
+}));
+
+test("a replacement cancels removal immediately and a hidden URL has an explicit reset", () => withPage({}, async (page, base) => {
+  const saves = [];
+  await smallHome(page, base, { state: { ui_language: "en", hidden_addresses: ["llamacpp"], cli_agents: ["opencode"] },
+    others: { "/api/connections": { sources: { gemini: "saved" }, agents: { opencode: { full: false } }, checks: ["gemini"] } } });
+  await page.route(base + "/api/settings", route => {
+    saves.push(route.request().postDataJSON());
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.click("#btn-settings");
+  await page.click('[data-section="connections"]');
+  await page.click('[data-service="gemini"]');
+  page.once("dialog", dialog => dialog.accept());
+  await page.click("#service-fields button.ghost");
+  assert.ok(await page.isDisabled("#service-fields button.primary"));
+  await page.fill("#key-gemini", "new");
+  assert.equal(await page.isDisabled("#service-fields button.primary"), false);
+  assert.equal(await page.textContent("#service-status"), "Unsaved");
+  await page.click("#connections-back");
+  await page.click('[data-service="opencode"]');
+  assert.equal(await page.textContent("#service-status"), "Full access required");
+  await page.uncheck("#agent-allowed");
+  assert.ok(await page.isDisabled("#agent-allowed"));
+  await page.click("#connections-back");
+  await page.click('[data-service="llamacpp"]');
+  await page.click("#reset-address");
+  await page.click("#settings-form button[type=submit]");
+  await page.waitForSelector("#settings-dialog", { state: "hidden" });
+  assert.deepEqual(saves[0].api_keys, { gemini: "new" });
+  assert.equal(saves[0].remove_credentials, undefined);
+  assert.deepEqual(saves[0].provider_urls, { llamacpp: "" });
+  assert.deepEqual(saves[0].cli_agents, []);
 }));

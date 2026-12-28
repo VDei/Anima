@@ -20,7 +20,6 @@ import re
 import secrets
 import socket
 import ssl
-import tempfile
 import threading
 import time
 import urllib.error
@@ -33,6 +32,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from .. import credentials
 from .base import ProviderError, Reply, ToolCall, Usage, safe_json_loads, time_named
 
 ISSUER = "https://auth.openai.com"
@@ -85,17 +85,6 @@ def _safe_oauth_error_code(data: dict[str, Any], *, fallback: str = "oauth_error
     if raw and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", raw):
         return raw
     return fallback
-
-
-def _fsync_dir(directory: Path) -> None:
-    try:
-        dfd = os.open(str(directory), os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
-    except OSError:
-        pass
 
 
 def _b64url(raw: bytes) -> str:
@@ -413,35 +402,13 @@ class ChatGPTAuth:
             return {}
         try:
             data = json.loads(self.auth_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except Exception:
+        except (ValueError, FileNotFoundError):
             return {}
+        return credentials.unseal(self.auth_path, data) if isinstance(data, dict) else {}
 
     def _save(self, data: dict[str, Any]) -> None:
         self.home.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-        fd, tmp_name = tempfile.mkstemp(prefix=".chatgpt_auth.", suffix=".tmp", dir=str(self.home))
-        tmp_path = Path(tmp_name)
-        try:
-            try:
-                os.fchmod(fd, 0o600)
-            except OSError:
-                pass
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-                fh.flush()
-                try:
-                    os.fsync(fh.fileno())
-                except OSError:
-                    pass
-            os.replace(tmp_path, self.auth_path)
-            _fsync_dir(self.home)
-        except BaseException:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+        credentials.write_document(self.auth_path, data)
 
     @staticmethod
     def _strip_tokens(rec: dict[str, Any], *, bump_epoch: bool = False) -> dict[str, Any]:
@@ -506,7 +473,12 @@ class ChatGPTAuth:
         return False, revoke_error
 
     def status(self) -> dict[str, Any]:
-        rec = self._load()  # not under the lock, which is held while a new token is fetched. The file is always replaced as a whole
+        # Status must remain usable while another process refreshes the tokens,
+        # and a locked keychain must not take the entire settings page down.
+        try:
+            rec = self._load()
+        except credentials.StorageError as exc:
+            rec = {"last_revoke_warning": str(exc)}
         raw_scope = str(rec.get("scope") or "").strip()
         scopes = sorted(set(raw_scope.split())) if raw_scope else []
         has_tokens = bool(rec.get("access_token") and rec.get("refresh_token"))

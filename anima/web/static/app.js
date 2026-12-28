@@ -170,7 +170,7 @@
       apply_all_beings: "Apply to all beings in this home",
       settings_title: "Home Settings & Connections",
       settings_subtitle: "Configure autonomy, models, integrations, MCP servers, Tailscale peers, and monitors.",
-      settings_local_note: "Saved atomically to local config.json",
+      settings_local_note: "Keys and passwords are encrypted on this host",
       snav_general: "General & Partner",
       snav_models: "Models & Voice",
       snav_integrations: "Integrations",
@@ -556,7 +556,7 @@
       apply_all_beings: "Застосувати для всіх істот у домі",
       settings_title: "Налаштування та Підключення",
       settings_subtitle: "Автономність, моделі, інтеграції, MCP-сервери, піри Tailscale та монітори.",
-      settings_local_note: "Зберігається атомарно в локальний config.json",
+      settings_local_note: "Ключі й паролі шифруються на цьому комп’ютері",
       snav_general: "Загальні та Партнер",
       snav_models: "Моделі та Голос",
       snav_integrations: "Інтеграції",
@@ -2565,6 +2565,9 @@
     const btnDisc = $("btn-chatgpt-disconnect");
     const warn = st.last_revoke_warning || "";
     const waiting = st.pending?.state === "waiting" && !st.connected;
+    const badge = $("service-status");
+    if (badge?.dataset.forService === "chatgpt") badge.textContent = st.connected ? tr("Signed in", "Вхід виконано") :
+      waiting ? tr("Waiting", "Очікую") : "";
     $("chatgpt-remote").hidden = !waiting;
     btnConn.textContent = waiting ? tr("Start over", "Почати заново") : t("connect");
     if (!waiting) clearRedirect();
@@ -2694,6 +2697,8 @@
   /* ---- Connections: one set of form controls, shared with the older panes ---- */
   const tr = (en, uk) => lang === "uk" ? uk : en;
   const removedCredentials = new Set();
+  const resetAddresses = new Set();
+  let lastMailAddress = "";
   // Only warn for a draft that was explicitly checked and has not passed.
   const unverifiedDrafts = new Set();
   const extraSecrets = {
@@ -2710,6 +2715,8 @@
   const movedFields = [];
   function initConnectionFields(hs) {
     removedCredentials.clear();
+    resetAddresses.clear();
+    lastMailAddress = $("set-email-address").value.trim();
     unverifiedDrafts.clear();
     $("connection-search").value = "";
     $("connection-fields").replaceChildren();
@@ -2811,6 +2818,7 @@
     if (connectionInfo.sources[id] === "saved") return tr("Saved", "Збережено");
     if (connectionInfo.sources[id] === "external") return tr("External", "Задано окремо");
     if (id === "chatgpt" && homeState?.chatgpt?.connected) return tr("Signed in", "Вхід виконано");
+    if (id === "opencode" && !connectionInfo.agents[id]?.full) return tr("Full access required", "Потрібен повний доступ");
     if (service.command) return connectionInfo.agents[id]?.installed ? tr("Installed", "Встановлено") : tr("Not found", "Не знайдено");
     if (id === "mcp") return String(homeState.mcp_servers?.length || 0);
     if (id === "calendar" && ["urls", "paths", "cli"].some(k => $("set-cal-" + k).value.trim())) return t("tag_configured");
@@ -2874,6 +2882,8 @@
   }
   const formField = id => borrow($(id).parentElement);
   $("settings-form").addEventListener("input", e => {
+    const url = /^set-(.+)-url$/.exec(e.target.id);
+    if (url && e.target.value.trim() && resetAddresses.delete(url[1])) $("reset-address")?.refresh?.();
     if (e.target.type !== "password") return;
     for (const [, services] of connectionGroups()) {
       const field = services.find(s => secretId(s) === e.target.id);
@@ -2883,7 +2893,7 @@
         break;
       }
     }
-  });
+  }, true);
   $("manage-connections").addEventListener("click", () => setSettingsSection("connections"));
   $("connection-search").addEventListener("input", () => { if (connectionInfo) showDirectory(); });
   $("connection-search").addEventListener("keydown", e => {
@@ -2904,6 +2914,44 @@
     iCloud: ["imap.mail.me.com:993", "smtp.mail.me.com:587", "https://account.apple.com/"],
     Yahoo: ["imap.mail.yahoo.com:993", "smtp.mail.yahoo.com:465", "https://login.yahoo.com/account/security"],
   };
+  function presetForHosts() {
+    return Object.keys(mailPresets).find(name => {
+      const [imap, smtp] = mailPresets[name];
+      return [imap, imap.split(":")[0]].includes($("set-email-imap").value.trim()) &&
+        [smtp, smtp.split(":")[0]].includes($("set-email-smtp").value.trim());
+    }) || "";
+  }
+  function forgetMailLogin() {
+    const username = $("set-email-username"), password = $("set-email-password");
+    if (username.value || password.value) showToast(tr("Mailbox changed. Check the login and enter the app password again.",
+      "Скринька змінилася. Перевір логін і введи пароль застосунку ще раз."));
+    username.value = password.value = "";
+    unverifiedDrafts.delete("email");
+  }
+  // This field also lives in Integrations when the service card is closed.
+  $("set-email-address").addEventListener("change", e => {
+    const address = e.target.value.trim();
+    if (address === lastMailAddress) return;
+    if (lastMailAddress) forgetMailLogin();
+    lastMailAddress = address;
+    const inbox = $("set-email-imap"), out = $("set-email-smtp");
+    if (presetForHosts() || (!inbox.value && !out.value)) {
+      const domain = address.split("@")[1]?.toLowerCase();
+      const name = { "gmail.com": "Gmail", "googlemail.com": "Gmail", "icloud.com": "iCloud", "me.com": "iCloud", "yahoo.com": "Yahoo" }[domain];
+      [inbox.value, out.value] = mailPresets[name] || ["", ""];
+    }
+    inbox.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+
+  function completeMailEdit(data) {
+    if (settingsHome.email_revision) data.email_revision = settingsHome.email_revision;
+    for (const [protocol, usual] of [["imap", 993], ["smtp", 587]]) {
+      const host = "email_" + protocol + "_host", port = "email_" + protocol + "_port";
+      if (host in data && data[host] !== settingsShown[host] && !/:\d+$/.test(data[host]) &&
+          settingsHome[port] && settingsHome[port] !== usual) data[port] = usual;
+    }
+  }
+
   function emailFields(box) {
     const address = $("set-email-address"), inbox = $("set-email-imap"), out = $("set-email-smtp");
     const preset = el("select", { id: "email-preset" },
@@ -2915,42 +2963,35 @@
       help.replaceChildren(row ? linkOut(row[2], tr("Create an app password", "Створити пароль застосунку")) :
         tr("Use an app password from your email provider.", "Використай пароль застосунку від свого поштового сервісу."));
     }
-    function choosePreset(name) {
-      preset.value = name;
-      if (name) [inbox.value, out.value] = mailPresets[name];
-      showHelp();
-    }
     function detect() {
-      preset.value = Object.keys(mailPresets).find(name => {
-        const [imap, smtp] = mailPresets[name];
-        return [imap, imap.split(":")[0]].includes(inbox.value) && [smtp, smtp.split(":")[0]].includes(out.value);
-      }) || "";
+      preset.value = presetForHosts();
       showHelp();
     }
     detect();
-    preset.onchange = () => choosePreset(preset.value);
+    preset.onchange = () => {
+      if (preset.value !== presetForHosts()) forgetMailLogin();
+      [inbox.value, out.value] = mailPresets[preset.value] || ["", ""];
+      inbox.dispatchEvent(new Event("input", { bubbles: true }));
+    };
     const hasMaildir = Boolean($("set-email-maildir").value);
     const advanced = el("details", { class: "connection-advanced" }, el("summary", { text: tr("Mail servers and login", "Поштові сервери й логін") }),
       el("div", { class: "two-col mt-md" }, formField("set-email-imap"), formField("set-email-smtp"), formField("set-email-username"), formField("set-email-maildir")));
-    advanced.open = Boolean(hasMaildir || (!preset.value && inbox.value));
     const onAddress = () => {
-      if (inbox.value || out.value) return;
-      const domain = address.value.trim().split("@")[1]?.toLowerCase();
-      const name = { "gmail.com": "Gmail", "googlemail.com": "Gmail", "icloud.com": "iCloud", "me.com": "iCloud", "yahoo.com": "Yahoo" }[domain];
-      if (name) choosePreset(name);
-      advanced.open = !name;
+      detect();
+      advanced.open = Boolean(hasMaildir || $("set-email-username").value || (!preset.value && (address.value || inbox.value || out.value)));
     };
     const mailEvents = new AbortController();
     const options = { signal: mailEvents.signal };
     address.addEventListener("change", onAddress, options);
     inbox.addEventListener("input", detect, options);
     out.addEventListener("input", detect, options);
-    preset.addEventListener("change", () => { advanced.open = !preset.value; }, options);
+    preset.addEventListener("change", () => { advanced.open = hasMaildir || !preset.value; }, options);
     box.cleanup = () => mailEvents.abort();
     box.append(el("div", { class: "two-col" }, formField(address.id),
         el("div", {}, el("label", { class: "field-label", for: preset.id, text: tr("Provider", "Поштовий сервіс") }), preset)),
       formField("set-email-password"), help, advanced,
       note(tr("IMAP checks inbox access. SMTP is optional. No messages will be sent.", "IMAP перевіряє доступ до скриньки. SMTP необов’язковий. Перевірка не надсилає листів.")));
+    onAddress();
     if (hasMaildir) box.append(note(tr("Local Maildir takes priority over IMAP until you clear its path.", "Аніма читає локальну Maildir замість IMAP, доки вказано шлях до неї.")));
   }
 
@@ -2963,6 +3004,7 @@
       const names = cliList().filter(name => name !== id);
       if (allowed.checked) names.push(id);
       $("set-cli-agents").value = names.join(", ");
+      if (!allowed.checked && id === "opencode" && !agent.full) allowed.disabled = true;
     };
     if (!agent.installed) box.append(note(tr("Install this CLI for the account running Anima first.", "Спершу встанови цей CLI для користувача, від якого працює Аніма.")));
     box.append(note(tr("Run this command on Anima’s host and follow the sign-in instructions. The CLI keeps its own session.", "Виконай команду на комп’ютері Аніми та увійди за підказками. Сесію зберігає сам CLI.")),
@@ -2991,6 +3033,8 @@
       permission: tr("Access denied. Check permissions for this API.", "Доступ заборонено. Перевір дозволи для цього API."),
       limited: tr("Rate limit reached. Try again later.", "Досягнуто ліміту запитів. Спробуй пізніше."),
       custom: tr("Check unavailable for a custom API address.", "Для власної адреси API перевірка недоступна."),
+      stale_mail: tr("Another edit changed the mailbox. Reopen Settings and check the mailbox before saving.",
+        "Поштові налаштування змінилися. Відкрий налаштування заново й перевір скриньку перед збереженням."),
       reenter: tr("Enter the app password again for a new mailbox or server.", "Для нової скриньки чи сервера введи пароль застосунку ще раз."),
       mail_fields: tr("Check the email address, IMAP server and ports.", "Перевір адресу пошти, сервер IMAP і порти."),
       mail_inbox: t("email_problem_inbox"), imap: t("email_problem_server"), imap_login: t("email_problem_login"),
@@ -3013,6 +3057,7 @@
         for (const [field, key] of [["address", "address"], ["username", "username"], ["imap", "imap_host"], ["smtp", "smtp_host"]]) {
           data["email_" + key] = $("set-email-" + field).value.trim();
         }
+        completeMailEdit(data);
       }
       let result;
       try {
@@ -3042,6 +3087,7 @@
     function update() {
       connectionVersion++;
       status.textContent = "";
+      $("service-status").textContent = connectionStatus(service);
       const pending = removedCredentials.has(id);
       check.disabled = pending;
       remove.textContent = pending ? tr("Undo removal", "Скасувати видалення") : tr("Remove saved credential", "Видалити збережені дані");
@@ -3053,8 +3099,8 @@
     box.addEventListener("input", update);
     update();
     box.append(hint, el("div", { class: "row" }, check, remove), status,
-      note(tr("Save writes credentials to this home’s config.json in plain text. Checking does not save them.",
-        "Після збереження дані входу будуть у config.json цього дому у відкритому вигляді. Перевірка їх не зберігає.")));
+      note(tr("Save encrypts the credential on Anima’s host. Checking does not save it.",
+        "Під час збереження Аніма шифрує дані входу на своєму комп’ютері. Перевірка їх не зберігає.")));
   }
 
   function showService(service) {
@@ -3071,7 +3117,10 @@
     back.id = "connections-back";
     const box = el("div", { class: "settings-group", id: "service-fields" });
     const head = el("h3", { text: name, tabindex: "-1" });
-    detail.append(back, el("div", { class: "section-row" }, head, note(connectionStatus(service))), box);
+    const status = note(connectionStatus(service));
+    status.id = "service-status";
+    status.dataset.forService = id;
+    detail.append(back, el("div", { class: "section-row" }, head, status), box);
     if (service.command) agentFields(box, service);
     else if (id === "chatgpt") {
       renderChatGPTBanner(homeState.chatgpt);
@@ -3079,7 +3128,25 @@
     } else if (id === "email") emailFields(box);
     else if (id === "calendar") box.append(formField("set-cal-urls"), formField("set-cal-paths"), formField("set-cal-cli"));
     else {
-      if ($(`set-${id}-url`)) box.append(formField(`set-${id}-url`));
+      const address = $(`set-${id}-url`);
+      if (address) {
+        box.append(formField(address.id));
+        if (settingsHome.hidden_addresses?.includes(id)) {
+          const reset = action("", () => {
+            if (resetAddresses.has(id)) resetAddresses.delete(id);
+            else { resetAddresses.add(id); address.value = ""; }
+            reset.refresh();
+          });
+          reset.id = "reset-address";
+          reset.refresh = () => { reset.textContent = resetAddresses.has(id) ?
+            tr("Undo address reset", "Скасувати скидання адреси") : tr("Reset saved address", "Скинути збережену адресу"); };
+          reset.refresh();
+          box.append(note(tr("A saved address is hidden. Enter a replacement or reset it, then save.",
+            "Збережену адресу приховано. Введи нову або скинь адресу й збережи зміни.")), reset);
+        } else if (settingsHome.external_addresses?.includes(id)) {
+          box.append(note(tr("Address set in the environment.", "Адресу задано в оточенні.")));
+        }
+      }
       if (secretId(service)) box.append(formField(secretId(service)));
       if (url) box.append(linkOut(url, id === "telegram" ? tr("Open BotFather", "Відкрити BotFather") :
         id === "github" ? tr("Create a token", "Створити токен") : tr("Get an API key", "Отримати API-ключ")));
@@ -3091,7 +3158,8 @@
     if (id === "email") box.append(formField("set-email-senders"), note(t("email_senders_hint")),
       formField("set-email-channel"), formField("set-email-triage"));
     if (["email", "calendar", "github"].includes(id) && !$("set-connectors-enabled").checked) {
-      box.append(note(t("mcp_connectors_off")), action(t("snav_integrations"), () => setSettingsSection("integrations")));
+      box.append(note(id === "email" ? tr("Connectors are off. The two switches above still control automatic mail checks.",
+        "Конектори вимкнено. Автоматичні перевірки пошти й далі залежать від двох перемикачів вище.") : t("mcp_connectors_off")), action(t("snav_integrations"), () => setSettingsSection("integrations")));
     }
     pane.scrollTop = 0;
     head.focus({ preventScroll: true });
@@ -3736,7 +3804,7 @@
     chatgptPoll = null;
   }
 
-  function watchChatGPT() {
+  function watchChatGPT(delay = 2000) {
     const version = chatgptVersion;
     chatgptPoll = setTimeout(async () => {
       try {
@@ -3751,9 +3819,11 @@
         if (activeSettingsSection === "connections" && !$("connection-directory").hidden) showDirectory();
         ($("model-dialog").open ? loadModelsDialog() : loadState()).catch(() => {});
       } catch (_) {
-        if (version === chatgptVersion) stopWatchingChatGPT();
+        if (version !== chatgptVersion) return;
+        if ($("settings-dialog").open || $("model-dialog").open) watchChatGPT(Math.min(delay * 2, 10000));
+        else stopWatchingChatGPT();
       }
-    }, 2000);
+    }, delay);
   }
 
   $("model-dialog").addEventListener("close", clearRedirect);
@@ -3803,7 +3873,7 @@
       }
       homeState.chatgpt = res.chatgpt;
       renderChatGPTBanner(res.chatgpt);
-      ($("settings-dialog").open ? loadState() : loadModelsDialog()).catch(() => {});
+      ($("model-dialog").open ? loadModelsDialog() : loadState()).catch(() => {});
     } catch (err) {
       showToast(err.message);
     }
@@ -3996,6 +4066,12 @@
     for (const key of Object.keys(payload)) {
       if (JSON.stringify(payload[key]) === JSON.stringify(settingsShown[key])) delete payload[key];
     }
+    if (Object.keys(payload).some(key => key.startsWith("email_")) || payload.remove_credentials?.includes("email")) completeMailEdit(payload);
+    for (const id of resetAddresses) {
+      const key = extraText[`set-${id}-url`];
+      if (key) payload[key] = "";
+      else (payload.provider_urls ??= {})[id] = "";
+    }
     try {
       // A list may have changed while the dialog was open, for example by an approval. Then only what he has added or removed counts.
       const lists = Object.keys(payload).filter((key) => key !== "remove_credentials" && Array.isArray(payload[key]));
@@ -4009,7 +4085,7 @@
       showToast(t("saved"));
       await loadState();
     } catch (err) {
-      showToast(err.message.startsWith("Enter the app password again") ? resultMessage("reenter") : err.message);
+      showToast(err.message === "stale_mail" ? resultMessage("stale_mail") : err.message.startsWith("Enter the app password again") ? resultMessage("reenter") : err.message);
     }
   });
 

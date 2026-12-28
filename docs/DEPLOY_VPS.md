@@ -138,7 +138,34 @@ Most servers run in UTC. The daily briefing, the quiet hours and the times that 
 
 ## 3. Environment Variables (`.env`)
 
-Open **Settings → Connections** through your private, protected connection to Anima. You can add, test and replace supported keys there. The saved keys and mail app password are stored in plain text in the home’s `config.json`, so protect access to the service account and backups. Removing a saved key makes any external fallback active again.
+Open **Settings → Connections** through your private, protected connection to Anima. You can add, test and replace supported keys there. Keys, app passwords and tokens saved here are encrypted on the host. Removing a saved key makes any external fallback active again.
+
+### Credential storage
+
+Run the service and CLI as the **same OS user**. Anima writes encrypted records under `.credentials/` in the home and references in `config.json` and `chatgpt_auth.json`. Each document migrates on its next save. Keep older plaintext backups private. The service needs the same encryption key after a restart. Choose the key source before the first save.
+
+- **macOS and Windows** use the current account’s Keychain or Credential Manager. If a background service cannot access it, arrange access as that user or configure a file before creating any encrypted records.
+- **Linux** creates `~/.config/anima/vault.key` automatically (mode `0600`). A different login or `HOME` may select a different key.
+- **Explicit file**. Set `ANIMA_SECRET_KEY_FILE` to an absolute path in both the service environment and the CLI shell. This takes priority over all other sources. Keep the file outside the home and repository, owned by the service user, mode `0600` or `0400`. For a new installation, run the following once as the service user from the checkout. It refuses to overwrite an existing file.
+
+```bash
+.venv/bin/python - <<'PY'
+from pathlib import Path
+from cryptography.fernet import Fernet
+import os
+path = Path.home() / ".config" / "anima" / "service.key"
+path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
+    stream.write(Fernet.generate_key() + b"\n")
+PY
+export ANIMA_SECRET_KEY_FILE="$HOME/.config/anima/service.key"
+```
+
+- **systemd**. If your unit uses encrypted credentials, supply the same key as `anima.key` with `LoadCredentialEncrypted=anima.key:/absolute/path/to/anima.key.cred` in `[Service]`. Anima reads the decrypted file from `CREDENTIALS_DIRECTORY` when no explicit key file is set. Use the same key for administrative CLI commands. Do not generate a second key during an upgrade.
+
+**Backups and recovery.** Stop writers before making a consistent copy of the home, including both JSON files and the hidden `.credentials/` directory. Keep a recoverable copy of the matching key separately. Restore the matching set together. Do not replace a missing key with a new one. If the key or record cannot be read, fix the account, path or permissions, or restore the matching backup. A database-only backup cannot restore credentials. External `.env` values, calendar links, custom URLs and third-party CLI sessions remain outside this store. Processes with the same account privileges can still use saved credentials.
+
+### Environment-managed keys
 
 For environment-managed keys, create `/path/to/Anima/.env` with permissions `0600`. Git ignores this file. Remove any saved override in **Connections** before rotating a key here. Uncomment the entries you use.
 
@@ -203,7 +230,7 @@ You can also sign in from the VPS terminal using either method below.
    ```
 2. Open the printed `https://auth.openai.com/...` URL in your laptop browser and sign in.
 3. Your browser will redirect to `http://127.0.0.1:.../auth/callback?code=...` (the page will say "can't connect" — that's expected).
-4. Copy the **full URL from your browser's address bar**, paste it straight into the VPS terminal, and press **Enter** — Anima exchanges the code and saves `chatgpt_auth.json` (`0600`) with automatic token refresh!
+4. Copy the **full URL from your browser's address bar**, paste it straight into the VPS terminal, and press **Enter** — Anima exchanges the code and saves the encrypted tokens with references in `chatgpt_auth.json` (`0600`). Tokens refresh automatically.
 5. Check the exact live models unlocked on your subscription:
    ```bash
    anima chatgpt models
@@ -528,10 +555,10 @@ If the home is running, hold automatic wakings before changing files. If it was 
 
 ### Update the checkout
 
-Proceed only after the wait succeeds and you have accounted for any local edits. Use the same virtual environment as the service.
+Proceed only after the wait succeeds and you have accounted for any local edits. When upgrading to encrypted credentials, take a private pre-upgrade backup and stop all writers first. Update all programs sharing the same home before starting them again. To roll back, restore the matching pre-upgrade files with the old code. Use the same virtual environment as the service.
 
 ```bash
-git pull --ff-only && .venv/bin/python -m pytest -q
+git pull --ff-only && .venv/bin/python -m pip install -e ".[dev]" && .venv/bin/python -m pytest -q
 ```
 
 If Git refuses to fast-forward, inspect `git status` and `git log --oneline --left-right HEAD...origin/main`. Local commits can include the resident’s `self_code` work. Preserve those changes and reconcile the histories before continuing. If tests fail, investigate or restore the previously working version before restarting. A failed check leaves the pause in place.
@@ -588,7 +615,7 @@ Letters and memories that are newer than the copy are lost, and the Telegram bot
 
 ## 10. Running on an Android Phone (Termux / Homedroid)
 
-Because Anima has **zero third-party Python runtime dependencies**, it runs natively inside **Termux** on any spare Android phone (~60 MB RAM) with no proot overhead:
+On Termux, install a compatible `cryptography` package and make it available in the virtual environment before starting Anima. Check `.venv/bin/python -c "import cryptography.fernet"` after installation.
 
 1. In Termux (`pkg install python git openssh`), clone and install Anima into `~/Anima/.venv`, type `.venv/bin/pip install tzdata` there, add a small wrapper at `$PREFIX/bin/anima`, and set `ANIMA_HOME="$HOME/anima-home"`. Android has no time zones for Python: without this package every meeting that names one is missing from the calendar, the settings refuse `Europe/Kyiv`, and the tests of section 9 fail.
 2. Create an auto-restarting keepalive daemon `~/.termux/anima-daemon.sh`:

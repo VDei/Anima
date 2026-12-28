@@ -61,7 +61,7 @@ def _would_do_nothing(data: dict[str, Any], world: World) -> str:
     urls = data["provider_urls"].values() if isinstance(data.get("provider_urls"), dict) else ()
     single = data["provider_url"].get("base_url") if isinstance(data.get("provider_url"), dict) else ""
     if odd := next((text for one in (*urls, single) if (text := str(one or "").strip()) and not re.match(r"https?://", text, re.IGNORECASE)), ""):
-        return f"The address of a model server begins with http:// or https://, and '{odd[:80]}' does not."
+        return "The address of a model server begins with http:// or https://."
     if isinstance(command := data.get("calendar_cli_cmd"), str) and command.strip() != config.calendar_cli_cmd and (problem := needs_a_shell(command)):
         return problem
     for key, kind in (("email_imap_host", "IMAP"), ("email_smtp_host", "SMTP")):
@@ -303,9 +303,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     "cli_agents": list(world.config.cli_agents),
                     "computer_use_mode": world.config.computer_use_mode,
                     "computer_use_backend": world.config.computer_use_backend,
-                    "computer_use_remote_url": connections.public_url(world.config.computer_use_remote_url),
-                    "browser_bridge_url": connections.public_url(world.config.browser_bridge_url),
-                    "searxng_url": connections.public_url(world.config.searxng_url),
+                    **connections.address_state(world.config),
                     "computer_use": world.computer.status(),
                     "embedding_model": world.config.embedding_model,
                     "lora_base_model": world.config.lora_base_model,
@@ -321,10 +319,6 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     "telegram_chat_id": world.config.telegram_chat_id,
                     "telegram_problem": telegram.problem if telegram else "",
                     "telegram_stranger": telegram.stranger if telegram else "",
-                    "provider_urls": {
-                        pname: connections.public_url(world.config.provider_settings(pname).get("base_url"))
-                        for pname in ("splash", "unsloth", "lmstudio", "llamacpp", "ollama")
-                    },
                     "beings": beings,
                     "animals": world.animals.list_animals(),
                     "life_partner_mode": bool(world.config.life_partner_mode),
@@ -340,16 +334,9 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     "calendar_ics_urls": list(world.config.calendar_ics_urls or []),
                     "calendar_cli_cmd": str(world.config.calendar_cli_cmd or ""),
                     "email_channel_enabled": bool(world.config.email_channel_enabled),
-                    "email_imap_host": str(world.config.email_imap_host or ""),
-                    "email_imap_port": int(world.config.email_imap_port or 993),
-                    "email_smtp_host": str(world.config.email_smtp_host or ""),
-                    "email_smtp_port": int(world.config.email_smtp_port or 587),
-                    "email_address": str(world.config.email_address or ""),
-                    "email_username": str(world.config.email_username or ""),
+                    **connections.mail_state(world.config),
                     "email_allowed_senders": list(world.config.email_allowed_senders or []),
-                    "email_maildir_path": str(world.config.email_maildir_path or ""),
                     "email_triage_enabled": bool(world.config.email_triage_enabled),
-                    "email_password_configured": bool(world.config.get_email_password()),
                     "federation_enabled": bool(world.config.federation_enabled),
                     "federation_instance_name": str(world.config.federation_instance_name or ""),
                     "federation_listen_host": str(world.config.federation_listen_host or "127.0.0.1"),
@@ -915,8 +902,11 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     return
                 changed = False
                 urls_to_clear: list[str] = []
-                with world.config.locked():
+                with world.config.locked(), world.config._file_lock():
                     world.config.refresh()
+                    if connections.stale_mail(world.config, data):
+                        self._send_json({"ok": False, "error": "stale_mail"}, 409)
+                        return
                     if problem := connections.validate_edit(world.config, data):
                         self._send_json({"ok": False, "error": problem}, 400)
                         return
@@ -1126,7 +1116,7 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                             world.router.clear_resolved_url(pname)
                 # The dialog posts only what was changed, but Save also means: look for the local servers again,
                 # and retry a listener that could not start.
-                for pname in ("splash", "unsloth"):
+                for pname in ("splash", "unsloth", "llamacpp", "lmstudio", "ollama"):
                     world.router.clear_resolved_url(pname)
                 world.follow_federation_settings(retry=True)
                 if changed:

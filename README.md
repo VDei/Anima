@@ -62,7 +62,7 @@ Most "AI agent" frameworks treat a model as a task runner wrapped in compliance 
 
 ## Architecture
 
-The home runs on the Python standard library. The Web UI uses HTML, CSS and JavaScript. Some optional tools need an installed program or package. Here is where to find each part of the home.
+Anima uses Python, `cryptography` for saved credentials and the system keychain through `keyring` on macOS and Windows. The Web UI uses HTML, CSS and JavaScript. Some optional tools need an installed program or package. Here is where to find each part of the home.
 
 ```text
 Anima/
@@ -131,7 +131,7 @@ In the Terminal of a Mac, type `setopt interactive_comments` first. Without it z
 
 ### 1. Install
 
-Requires **Python 3.10+** (no third-party runtime dependencies needed):
+Use **Python 3.10+** and install the package with its runtime dependencies.
 
 ```bash
 git clone https://github.com/VDei/Anima.git
@@ -153,7 +153,13 @@ Open **Settings → Connections** in the Web UI. Search for a service, enter its
 - **Background agents** use their own CLI sign-ins on the host. An installed program may still need a login. You can allow delegation separately for each agent. [Agent setup and examples](docs/CLI_AGENT_NOTES.md) explain the permissions.
 - **Local servers, bridges and MCP** use their existing connection methods. Use the MCP editor for per-server settings. Values for custom environment variable names remain in the service environment or `.env`. Checks are unavailable for custom model URLs.
 
-Keys and app passwords saved here are stored in plain text in the home’s `config.json`. Protect that file, its backups and access to the page. Secret fields reopen empty. Enter a replacement, or choose **Remove saved credential** and save. Removing a local value leaves any provider override or environment value in place. Revoke a key with its provider if you need to invalidate it everywhere.
+**Saved credentials.** Anima encrypts API keys, app passwords, service tokens and ChatGPT tokens in the home’s `.credentials/` directory. The corresponding fields in `config.json` and `chatgpt_auth.json` contain references. The encryption key lives in macOS Keychain, Windows Credential Manager or a private Linux key file. [Service keys and backups](docs/DEPLOY_VPS.md#credential-storage) covers systemd and custom locations. This protects a copy of the settings files. A process running as the same user can still use the credentials. Protect access to that account, the Web UI, your backups and any private URLs.
+
+**Upgrading.** Reinstall dependencies with `.venv/bin/python -m pip install -e .`. Update every process that shares the home before editing it. Existing values migrate on the next write to each file. Keep a private backup from before the update for rollback. Older versions do not understand the new references.
+
+**Editing a connection.** Secret fields reopen empty. Enter a replacement, or choose **Remove saved credential** and save. Removing a local value leaves any provider override or environment value in place. Revoke a key with its provider if you need to invalidate it everywhere.
+
+If another window changed the mailbox, reopen Settings and confirm the account before entering the password again. Addresses with an embedded login, query or fragment are hidden. Use **Reset saved address** or enter a plain server URL.
 
 You can also configure keys in `.env` in the project root (`chmod 600 .env`). Saved values take precedence. Uncomment the entries you use.
 
@@ -382,7 +388,7 @@ Server Mode also gives the resident a shell under the same account. She can star
 - **Safe Web UI & Remote Bridge:** Web UI binds to `127.0.0.1` by default, enforces a strict Content-Security-Policy, and never injects untrusted text via `innerHTML`. The page has no password: as long as it runs, every program and every user of this computer can open it, read everything and decide everything. If you share the computer with others, run the home with `anima run`, which has no page. With another `--host`, or through a proxy, everybody who reaches the page can do the same, so let the proxy ask for a password. Behind nginx, set `client_max_body_size 16m;` as well: by default it refuses every request above 1 MB, and with it most photos. The page opens only under IP addresses, `localhost`, Tailscale names, names without a dot, and names ending in `.local`, `.lan`, `.home.arpa` or `.internal`. Add any other name, for example that of a reverse proxy, to `config.json`: `"ui_allowed_hosts": ["anima.example.org"]`. Remote Computer Use (`anima computer-bridge`) binds to `127.0.0.1:8425`, requires a constant-time Bearer token, stays strictly inside your private Tailnet, and still enforces creator `ask` approval before any GUI action runs.
 - **Safe self-modification:** `self_code` backs up every modified file to `<home>/self-backups/` and checks each edit in a copy of the source first: its syntax (`py_compile`), a trial start of the home with a copy of its settings, empty copies of its tables and without the keys of your `.env`, and the fast unit tests if `pytest` is installed. An edit that fails is not kept. The running home uses an edit only after its next restart. If the home did not run before either, it has to come at least as far with the edit as without it.
 - **Attachment, Media & Outbound File Hardening:** Raw GIF/MP4 animations are **never** downloaded or decoded (static JPEG Telegram preview thumbnail only); incoming images are verified by magic bytes (JPEG/PNG/WebP — rejecting GIF/SVG/HTML polyglots) and saved with `0600` non-executable permissions; extracted documents are wrapped in `<untrusted_document_content>` prompt-injection framing; outbound `message_creator(file_path=...)` and on-demand `view_message_image` enforce strict containment (`os.lstat`, zero symlinks, blocked credentials/DBs, size caps) and block HTTP redirects so bot/API tokens never leak.
-- **No secret leaks:** `.env`, `chatgpt_auth.json`, databases, and backups are excluded from git. The home stores its own files with `0600` permissions, and other users of the computer cannot open its folder, or that of the rooms if you have made your own home folder the home of Anima (but the page can be opened by all of them, see above). `.env` is yours, so close it with `chmod 600 .env`.
+- **Local data.** Git ignores `.env`, `config.json`, `chatgpt_auth.json`, `.credentials/`, `vault.key`, databases and backups. The home stores its own files with `0600` permissions, and other users of the computer cannot open its folder, or that of the rooms if you have made your own home folder the home of Anima (but the page can be opened by all of them, see above). `.env` is yours, so close it with `chmod 600 .env`.
 
 ---
 
