@@ -31,7 +31,7 @@ import webbrowser
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from .base import ProviderError, Reply, ToolCall, Usage, safe_json_loads, time_named
 
@@ -331,6 +331,7 @@ class ChatGPTAuth:
         self._lock = threading.RLock()
         self._pending_lock = threading.Lock()
         self._pending_status: dict[str, Any] = {"state": "idle"}
+        self._pending_redirect: tuple[str, Callable[[str], bool]] | None = None
         self._auth_generation = 0
         self._active_cancel: threading.Event | None = None
         self._jwks_cache: tuple[float, list[dict[str, Any]]] | None = None
@@ -476,6 +477,7 @@ class ChatGPTAuth:
                 self._active_cancel.set()
                 self._active_cancel = None
             self._pending_status = {"state": "idle"}
+            self._pending_redirect = None
 
     def _revoke_remote(self, token: str, client_id: str, *, token_type_hint: str = "refresh_token") -> tuple[bool, str]:
         if not token:
@@ -554,6 +556,17 @@ class ChatGPTAuth:
             self._record_revoke_warning(warn)
         return {"ok": True, "revoked": revoked, "revoke_error": revoke_error}
 
+    def complete_browser_redirect(self, url: str) -> bool:
+        """For a browser on another device. Accept only the current loopback redirect."""
+        with self._pending_lock:
+            pending = self._pending_redirect
+        if not pending or not isinstance(url, str) or not url.strip().startswith(pending[0] + "?"):
+            return False
+        try:
+            return pending[1](url)
+        except (ValueError, TypeError):
+            return False
+
     def begin_oauth(self, *, open_browser: bool = True, timeout: float = 300.0) -> dict[str, Any]:
         """Start local callback server, build verification URL, and finish sign-in in background."""
         with self._state_lock():
@@ -576,6 +589,15 @@ class ChatGPTAuth:
         result_box: dict[str, Any] = {}
         got_callback = threading.Event()
 
+        def record_callback(params: dict[str, str]) -> bool:
+            with self._pending_lock:
+                if got_callback.is_set() or cancel_event.is_set() or attempt_gen != self._auth_generation or not self._pending_redirect:
+                    return False
+                result_box["params"] = params
+                got_callback.set()
+                self._pending_redirect = None
+                return True
+
         class CallbackHandler(BaseHTTPRequestHandler):
             timeout = 2.0  # browsers open connections ahead of time, and one that says nothing would keep out the answer
 
@@ -594,8 +616,9 @@ class ChatGPTAuth:
                     self.end_headers()
                     self.wfile.write(b"Invalid OAuth state.")
                     return
-                result_box["params"] = qs
-                got_callback.set()
+                if not record_callback(qs):
+                    self.send_error(409)
+                    return
                 html = (
                     "<!doctype html><html><body style='font-family:system-ui;padding:40px;text-align:center'>"
                     + ("<h2>Almost done</h2><p>Return to Anima. It shows whether the sign-in has worked. You can close this tab.</p>" if qs.get("code") and not qs.get("error")
@@ -632,9 +655,7 @@ class ChatGPTAuth:
                 return False
             if not hmac.compare_digest(str(qs.get("state") or ""), state):
                 return False
-            result_box["params"] = qs
-            got_callback.set()
-            return True
+            return record_callback(qs)
 
         def get_result() -> dict[str, Any]:
             with attempt_result_lock:
@@ -663,6 +684,7 @@ class ChatGPTAuth:
             self._active_cancel = cancel_event
             attempt_gen = self._auth_generation
             self._pending_status = {"state": "waiting", "url": auth_url}
+            self._pending_redirect = redirect_uri, submit_callback_url
 
         def _set_attempt_status(payload: dict[str, Any]) -> None:
             with attempt_result_lock:
@@ -691,6 +713,7 @@ class ChatGPTAuth:
                     if self._active_cancel is cancel_event:
                         self._active_cancel = None
                     self._pending_status = {"state": "cancelled", "error": "Sign-in cancelled."}
+                    self._pending_redirect = None
             with attempt_result_lock:
                 attempt_result.clear()
                 attempt_result.update({"state": "cancelled", "error": "Sign-in cancelled."})
@@ -747,6 +770,9 @@ class ChatGPTAuth:
                     srv.handle_request()
             finally:
                 srv.server_close()
+                with self._pending_lock:
+                    if attempt_gen == self._auth_generation:
+                        self._pending_redirect = None
 
             if _is_stale():
                 _set_attempt_status({"state": "cancelled", "error": "Sign-in cancelled."})

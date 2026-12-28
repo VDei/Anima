@@ -138,7 +138,9 @@ Most servers run in UTC. The daily briefing, the quiet hours and the times that 
 
 ## 3. Environment Variables (`.env`)
 
-Create `/path/to/Anima/.env` (`chmod 600 .env`; ignored by git). What stands in the settings counts before `.env`. So enter a renewed key or token where the old one stands, or remove the old one from the `config.json` of the home and restart it. An example, in which you take away the `#` in front of each line that you fill in:
+Open **Settings → Connections** through your private, protected connection to Anima. You can add, test and replace supported keys there. The saved keys and mail app password are stored in plain text in the home’s `config.json`, so protect access to the service account and backups. Removing a saved key makes any external fallback active again.
+
+For environment-managed keys, create `/path/to/Anima/.env` with permissions `0600`. Git ignores this file. Remove any saved override in **Connections** before rotating a key here. Uncomment the entries you use.
 
 ```bash
 # --- Telegram Bot (from @BotFather) ---
@@ -167,7 +169,7 @@ Create `/path/to/Anima/.env` (`chmod 600 .env`; ignored by git). What stands in 
 # --- Optional: GitHub (private repositories and notifications) ---
 #GITHUB_TOKEN=ghp_...
 
-# --- Optional: Password of the mailbox from Settings -> Integrations (for Gmail an app password) ---
+# --- Optional: App password for the mailbox in Settings -> Connections -> Email ---
 #ANIMA_EMAIL_PASSWORD=...
 
 # --- Optional: Web Search (Private SearXNG + Tavily AI Search/Extract) ---
@@ -189,7 +191,9 @@ Create `/path/to/Anima/.env` (`chmod 600 .env`; ignored by git). What stands in 
 
 ## 4. Connecting ChatGPT / Codex Subscription on a Headless VPS
 
-Two easy ways — **no SSH tunnel needed** with the direct-paste flow:
+In the protected Web UI, open **Settings → Connections → ChatGPT → Connect**. Follow the verification link in your browser. If the browser cannot reach the local return address after sign-in, expand **Using another device?** in the same Anima window, paste the complete return URL and press **Finish sign-in**. Only the current sign-in attempt can accept that link. Keep it private. Wait for the connected status before closing the window.
+
+You can also sign in from the VPS terminal using either method below.
 
 ### Option A: Direct Callback URL Paste (Fastest, Zero Tunnel)
 1. On the VPS:

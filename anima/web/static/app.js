@@ -22,7 +22,13 @@
       older_letters: "Show older letters",
       image_size: "An image can have up to 8 MB, and all images of a letter together up to 11 MB.",
       name_taken: "“#” exists already. Choose another name, or remove the old entry first.",
-      email_password_missing: "Password missing: set ANIMA_EMAIL_PASSWORD in .env",
+      connections: "Connections",
+      choose_service: "Choose a service",
+      find_service: "Find a service, e.g. Gmail or Claude",
+      manage_connections: "Connect a service or check a key",
+      app_password: "App password",
+      mail_login: "Login (if different from address)",
+      email_password_missing: "Add an app password under Connections",
       email_problem_folder: "The mail folder cannot be opened: check its path",
       email_problem_mbox: "The mail folder holds a file with many letters in one (mbox). It needs one file for each letter (Maildir)",
       email_problem_server: "The mail server cannot be reached: check the IMAP host and the network",
@@ -144,7 +150,10 @@
       chatgpt_plan_disabled: "⚠ Signed in, but ChatGPT plan usage permission is not enabled. Reconnect to grant access.",
       chatgpt_revoke_unconfirmed: "⚠ Disconnected locally, but remote revocation was not confirmed. Check ChatGPT Settings → Usage (https://chatgpt.com/settings/usage).",
       chatgpt_waiting: "Waiting for browser verification…",
-      chatgpt_idle: "Opens a verification page in your browser — Anima connects automatically. If the home runs on another computer, use `anima chatgpt connect --no-browser` there",
+      chatgpt_idle: "Sign in through your browser. If Anima runs on another device, follow the link after you press Connect.",
+      chatgpt_remote: "Using another device?",
+      chatgpt_redirect_hint: "If the browser cannot open 127.0.0.1 after sign-in, paste the complete return URL here. Keep this link private.",
+      chatgpt_finish: "Finish sign-in",
       no_animals: "No animals in the home yet. Only a being decides whether to adopt one and which species to choose.",
       animals_engine_jev: "Jev API (a key is set)",
       animals_engine_rule: "Local instinct rules (add TypeSafe Jev key in Settings to enable Jev API)",
@@ -399,7 +408,13 @@
       older_letters: "Показати давніші листи",
       image_size: "Зображення може мати до 8 МБ, а всі зображення листа разом до 11 МБ.",
       name_taken: "«#» уже є. Вибери іншу назву або спершу прибери старий запис.",
-      email_password_missing: "Немає пароля: задай ANIMA_EMAIL_PASSWORD у .env",
+      connections: "Підключення",
+      choose_service: "Вибери сервіс",
+      find_service: "Знайти сервіс, наприклад Gmail чи Claude",
+      manage_connections: "Підключити сервіс або перевірити ключ",
+      app_password: "Пароль застосунку",
+      mail_login: "Логін, якщо відрізняється від адреси",
+      email_password_missing: "Додай пароль застосунку в «Підключеннях»",
       email_problem_folder: "Не вдається відкрити папку з поштою: перевір шлях",
       email_problem_mbox: "У папці з поштою лежить файл, де всі листи разом (mbox). Потрібна папка, де кожен лист окремим файлом (Maildir)",
       email_problem_server: "Поштовий сервер недоступний: перевір сервер IMAP і мережу",
@@ -521,7 +536,10 @@
       chatgpt_plan_disabled: "⚠ Авторизовано, але дозвіл на використання плану ChatGPT не надано. Підключись ще раз.",
       chatgpt_revoke_unconfirmed: "⚠ Відключено локально, але віддалене відкликання не підтверджено. Перевір ChatGPT Settings → Usage (https://chatgpt.com/settings/usage).",
       chatgpt_waiting: "Очікую підтвердження у браузері…",
-      chatgpt_idle: "Відкриє сторінку підтвердження у браузері — Anima підключиться автоматично. Якщо дім працює на іншому комп'ютері, запусти там `anima chatgpt connect --no-browser`",
+      chatgpt_idle: "Увійди через браузер. Якщо Аніма на іншому пристрої, після натискання кнопки відкрий посилання на вхід.",
+      chatgpt_remote: "Входиш з іншого пристрою?",
+      chatgpt_redirect_hint: "Якщо після входу браузер не відкриває 127.0.0.1, встав сюди повну адресу з рядка браузера. Нікому її не передавай.",
+      chatgpt_finish: "Завершити вхід",
       no_animals: "Тваринок у домі ще немає. Лише сама істота вирішує, чи заводити тваринку і яку саме.",
       animals_engine_jev: "Jev API (ключ задано)",
       animals_engine_rule: "Локальні інстинкти (додай ключ TypeSafe Jev у Налаштуваннях, щоб увімкнути Jev API)",
@@ -2533,13 +2551,31 @@
 
   let chatgptRevokeWarning = "";
 
+  let chatgptPoll, chatgptVersion = 0;
+  function clearRedirect() {
+    $("chatgpt-redirect").value = "";
+    $("chatgpt-answer").textContent = "";
+    $("chatgpt-remote").open = false;
+  }
+
   function renderChatGPTBanner(status) {
     const st = status || homeState?.chatgpt || { connected: false };
     const textEl = $("chatgpt-status-text");
     const btnConn = $("btn-chatgpt-connect");
     const btnDisc = $("btn-chatgpt-disconnect");
     const warn = st.last_revoke_warning || "";
-    if (st.connected) {
+    const waiting = st.pending?.state === "waiting" && !st.connected;
+    $("chatgpt-remote").hidden = !waiting;
+    btnConn.textContent = waiting ? tr("Start over", "Почати заново") : t("connect");
+    if (!waiting) clearRedirect();
+    if (waiting) {
+      textEl.textContent = t("chatgpt_waiting") + " ";
+      const url = String(st.pending.url || "");
+      if (url.startsWith("https://")) textEl.append(el("a", { href: url, target: "_blank", rel: "noopener noreferrer", text: t("chatgpt_open") }));
+      btnConn.hidden = false;
+      btnDisc.hidden = true;
+      if (!chatgptPoll) watchChatGPT();
+    } else if (st.connected) {
       chatgptRevokeWarning = "";
       textEl.textContent = `${t("chatgpt_connected")}${st.email ? ` (${st.email})` : ""}${warn ? ` · ⚠ ${warn}` : ""}`;
       btnConn.hidden = true;
@@ -2558,12 +2594,6 @@
       btnDisc.hidden = true;
     } else if (st.signed_in && !st.plan_usage_enabled) {
       textEl.textContent = `${t("chatgpt_plan_disabled")}${st.email ? ` (${st.email})` : ""}`;
-      btnConn.hidden = false;
-      btnDisc.hidden = true;
-    } else if (st.pending && st.pending.state === "waiting") {
-      textEl.textContent = `${t("chatgpt_waiting")} `;
-      const url = String(st.pending.url || "");
-      if (url.startsWith("https://")) textEl.append(el("a", { href: url, target: "_blank", rel: "noopener noreferrer", text: t("chatgpt_open") }));
       btnConn.hidden = false;
       btnDisc.hidden = true;
     } else if (st.pending && st.pending.state === "error") {
@@ -2660,9 +2690,419 @@
     }
   }
 
+
+  /* ---- Connections: one set of form controls, shared with the older panes ---- */
+  const tr = (en, uk) => lang === "uk" ? uk : en;
+  const removedCredentials = new Set();
+  // Only warn for a draft that was explicitly checked and has not passed.
+  const unverifiedDrafts = new Set();
+  const extraSecrets = {
+    "set-email-password": "email_app_password", "key-google_tts": "google_tts_api_key",
+    "key-google_tts_2": "google_tts_api_key_2", "key-google_tts_3": "google_tts_api_key_3",
+    "key-computer": "computer_use_token", "key-browser": "browser_bridge_token",
+  };
+  const extraText = {
+    "set-email-username": "email_username", "set-browser-url": "browser_bridge_url",
+    "set-computer-url": "computer_use_remote_url", "set-searxng-url": "searxng_url",
+  };
+  const localModels = ["lmstudio", "llamacpp", "ollama"];
+  let connectionInfo, connectionVersion = 0;
+  const movedFields = [];
+  function initConnectionFields(hs) {
+    removedCredentials.clear();
+    unverifiedDrafts.clear();
+    $("connection-search").value = "";
+    $("connection-fields").replaceChildren();
+    function field(id, label, type, value = "") {
+      const input = el("input", { id, type, autocomplete: "off", spellcheck: "false" });
+      input.value = value;
+      $("connection-fields").append(el("div", {}, el("label", { class: "field-label", for: id, text: label }), input));
+    }
+    for (const [id, key] of Object.entries(extraText)) {
+      if (key === "email_username") $(id).value = hs[key] || "";
+      else field(id, tr("Server URL", "Адреса сервера"), "text", hs[key] || "");
+    }
+    for (const model of localModels) {
+      field(`set-${model}-url`, tr("Server URL", "Адреса сервера"), "text", hs.provider_urls?.[model] || "");
+      if (model !== "ollama") field("key-" + model, tr("API key (optional)", "API-ключ (необов’язково)"), "password");
+    }
+    for (const id of Object.keys(extraSecrets)) {
+      if (id.startsWith("key-")) field(id, id.includes("tts") ? tr("API key", "API-ключ") : tr("Access token", "Токен доступу"), "password");
+    }
+    for (const [protocol, usual] of [["imap", 993], ["smtp", 587]]) {
+      const box = $("set-email-" + protocol);
+      const port = hs[`email_${protocol}_port`];
+      if (box.value && port && port !== usual && !/:\d+$/.test(box.value)) box.value += ":" + port;
+    }
+  }
+
+  function addConnectionChanges(payload) {
+    for (const [id, key] of Object.entries(extraText)) payload[key] = $(id).value.trim();
+    for (const [id, key] of Object.entries(extraSecrets)) {
+      if ($(id).value.trim()) payload[key] = $(id).value.trim();
+    }
+    for (const name of localModels) {
+      payload.provider_urls[name] = $(`set-${name}-url`).value.trim();
+      const key = $("key-" + name)?.value.trim();
+      if (key) payload.api_keys[name] = key;
+    }
+    if (removedCredentials.size) payload.remove_credentials = Array.from(removedCredentials);
+  }
+
+  // Descriptions are searchable in either language, including common provider names.
+  function connectionGroups() {
+    const api = tr("API key", "API-ключ"), token = tr("Access token", "Токен доступу");
+    const local = tr("Server URL and optional key", "Адреса сервера й необов’язковий ключ");
+    const login = tr("Sign in on the host", "Вхід на комп’ютері Аніми");
+    const tts = (id, name) => ({ id, name, sub: tr("Voice synthesis", "Озвучення тексту"), url: "https://console.cloud.google.com/apis/credentials" });
+    return [
+      [tr("Mail & messages", "Пошта й повідомлення"), [
+        { id: "email", name: tr("Email", "Електронна пошта"), sub: "Gmail · iCloud · Yahoo · IMAP / SMTP", secret: "set-email-password" },
+        { id: "telegram", name: "Telegram", sub: "BotFather", secret: "set-tg-token", url: "https://t.me/BotFather", aliases: "телеграм" },
+        { id: "calendar", name: tr("Calendar", "Календар"), sub: "Google Calendar · iCal · ICS", noKey: true },
+      ]],
+      [tr("AI models", "Моделі ШІ"), [
+        { id: "anthropic", name: "Claude", sub: "Anthropic · " + api, url: "https://console.anthropic.com/settings/keys", aliases: "клод клауд" },
+        { id: "gemini", name: "Gemini", sub: "Google AI Studio · " + api, url: "https://aistudio.google.com/apikey", aliases: "джемінай джеміні" },
+        { id: "chatgpt", name: "ChatGPT", sub: tr("Sign in with a subscription", "Вхід за підпискою"), noKey: true, aliases: "openai codex чатгпт" },
+        { id: "openai", name: "OpenAI", sub: "GPT · " + api, url: "https://platform.openai.com/api-keys" },
+        { id: "openrouter", name: "OpenRouter", sub: "DeepSeek · " + api, url: "https://openrouter.ai/settings/keys" },
+      ]],
+      [tr("Search & tools", "Пошук та інструменти"), [
+        { id: "github", name: "GitHub", sub: token, secret: "set-github-token", url: "https://github.com/settings/tokens" },
+        { id: "tavily", name: "Tavily", sub: tr("Web search", "Пошук в інтернеті"), secret: "set-tavily", url: "https://app.tavily.com/" },
+        { id: "searxng", name: "SearXNG", sub: tr("Search server", "Пошуковий сервер"), noKey: true },
+        { id: "typesafe", name: "TypeSafe", sub: "Jev · Animals API", secret: "set-typesafe" },
+        { id: "mcp", name: "MCP", sub: tr("External tools", "Зовнішні інструменти"), section: "mcp", noKey: true },
+      ]],
+      [tr("Voice", "Голос"), [
+        { id: "groq", name: "Groq", sub: tr("Speech recognition", "Розпізнавання мовлення"), secret: "set-groq", url: "https://console.groq.com/keys" },
+        tts("google_tts", "Google Cloud TTS"), tts("google_tts_2", "Google Cloud TTS · 2"), tts("google_tts_3", "Google Cloud TTS · 3"),
+      ]],
+      [tr("Background agents", "Фонові агенти"), [
+        { id: "claude", name: "Claude Code", command: "claude", aliases: "клод" },
+        { id: "codex", name: "Codex", command: "codex login --device-auth", aliases: "openai chatgpt" },
+        { id: "agy", name: "Antigravity", command: "agy login --no-browser", aliases: "google gemini антигравіті" },
+        { id: "qwen", name: "Qwen Code", command: "qwen" },
+        { id: "opencode", name: "OpenCode", command: "opencode auth login" },
+      ].map(item => ({ ...item, noKey: true, sub: login + " · CLI" }))],
+      [tr("Local models", "Локальні моделі"), [
+        { id: "ollama", name: "Ollama", sub: tr("Server URL", "Адреса сервера"), noKey: true },
+        ...[["lmstudio", "LM Studio"], ["llamacpp", "llama.cpp"], ["splash", "Splash"], ["unsloth", "Unsloth"]]
+          .map(([id, name]) => ({ id, name, sub: local })),
+      ]],
+      [tr("Devices & homes", "Пристрої й доми"), [
+        { id: "browser", name: tr("Browser bridge", "Віддалений браузер"), sub: token },
+        { id: "computer", name: tr("Computer use", "Керування комп’ютером"), sub: token },
+        { id: "federation", name: tr("Federation", "Федерація"), sub: tr("Shared token", "Спільний токен"), secret: "set-fed-token" },
+      ]],
+    ];
+  }
+  const secretId = service => service.noKey ? null : service.secret || "key-" + service.id;
+  const action = (text, onclick, style = "ghost") => el("button", { type: "button", class: "btn small " + style, text, onclick });
+  const note = text => el("div", { class: "muted", text });
+  const linkOut = (url, text) => el("a", { href: url, text: text + " ↗", target: "_blank", rel: "noopener noreferrer" });
+  const cliList = () => $("set-cli-agents").value.toLowerCase().split(/[\s,]+/).filter(Boolean);
+
+  function connectionStatus(service) {
+    const id = service.id;
+    if (removedCredentials.has(id)) return tr("Will remove", "До видалення");
+    if (secretId(service) && $(secretId(service)).value.trim()) return tr("Unsaved", "Не збережено");
+    if (connectionInfo.sources[id] === "saved") return tr("Saved", "Збережено");
+    if (connectionInfo.sources[id] === "external") return tr("External", "Задано окремо");
+    if (id === "chatgpt" && homeState?.chatgpt?.connected) return tr("Signed in", "Вхід виконано");
+    if (service.command) return connectionInfo.agents[id]?.installed ? tr("Installed", "Встановлено") : tr("Not found", "Не знайдено");
+    if (id === "mcp") return String(homeState.mcp_servers?.length || 0);
+    if (id === "calendar" && ["urls", "paths", "cli"].some(k => $("set-cal-" + k).value.trim())) return t("tag_configured");
+    return "";
+  }
+
+  function showDirectory() {
+    restoreConnectionFields();
+    $("connection-directory").hidden = false;
+    const list = $("connection-list");
+    list.replaceChildren();
+    if (!connectionInfo) return;
+    const filter = $("connection-search").value.trim().toLowerCase();
+    for (const [title, services] of connectionGroups()) {
+      const group = el("div", { class: "connection-group" });
+      for (const s of services) {
+        if (![title, s.id, s.name, s.sub, s.aliases].join(" ").toLowerCase().includes(filter)) continue;
+        const status = connectionStatus(s);
+        group.append(el("button", { type: "button", class: "connection-row", "data-service": s.id,
+          onclick: () => s.section ? setSettingsSection(s.section) : showService(s) },
+          el("span", { class: "connection-mark", "aria-hidden": "true", text: s.command ? ">_" : s.id === "email" ? "@" : s.name[0] }),
+          el("span", { class: "connection-label" }, el("span", { text: s.name }), el("span", { class: "muted", text: s.sub })),
+          status ? el("span", { class: "connection-status", text: status }) : null,
+          el("span", { class: "connection-arrow", "aria-hidden": "true", text: "›" })));
+      }
+      if (group.childElementCount) list.append(el("div", { class: "settings-group-title", text: title }), group);
+    }
+    if (!list.childElementCount) list.append(note(tr("No matches. Try another name.", "Нічого не знайдено. Спробуй іншу назву.")));
+  }
+
+  async function loadConnections() {
+    connectionInfo = null;
+    showDirectory();
+    const version = connectionVersion;
+    const list = $("connection-list");
+    list.append(note(tr("Loading…", "Завантажую…")));
+    try {
+      const info = await api("/api/connections");
+      if (version !== connectionVersion) return;
+      if (!info.sources || !info.agents || !info.checks) throw Error();
+      connectionInfo = info;
+      showDirectory();
+    } catch (_) {
+      if (version === connectionVersion) list.replaceChildren(note(t("no_connection")), action(tr("Retry", "Повторити"), loadConnections));
+    }
+  }
+
+  function restoreConnectionFields() {
+    connectionVersion++;
+    if ($("connection-detail").contains($("chatgpt-banner"))) clearRedirect();
+    $("service-fields")?.cleanup?.();
+    for (const [marker, node] of movedFields.splice(0)) marker.replaceWith(node);
+    $("connection-detail").replaceChildren();
+    $("connection-detail").hidden = true;
+  }
+  function borrow(node) {
+    const marker = document.createComment("settings field");
+    node.before(marker);
+    movedFields.push([marker, node]);
+    return node;
+  }
+  const formField = id => borrow($(id).parentElement);
+  $("settings-form").addEventListener("input", e => {
+    if (e.target.type !== "password") return;
+    for (const [, services] of connectionGroups()) {
+      const field = services.find(s => secretId(s) === e.target.id);
+      if (field) {
+        if (e.target.value.trim()) removedCredentials.delete(field.id);
+        unverifiedDrafts.delete(field.id);
+        break;
+      }
+    }
+  });
+  $("manage-connections").addEventListener("click", () => setSettingsSection("connections"));
+  $("connection-search").addEventListener("input", () => { if (connectionInfo) showDirectory(); });
+  $("connection-search").addEventListener("keydown", e => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      $("connection-list").querySelector("button")?.click();
+    }
+  });
+  $("settings-dialog").addEventListener("close", () => {
+    restoreConnectionFields();
+    for (const secret of document.querySelectorAll("#settings-form input[type=password]")) secret.value = "";
+    removedCredentials.clear();
+  });
+
+
+  const mailPresets = {
+    Gmail: ["imap.gmail.com:993", "smtp.gmail.com:587", "https://myaccount.google.com/apppasswords"],
+    iCloud: ["imap.mail.me.com:993", "smtp.mail.me.com:587", "https://account.apple.com/"],
+    Yahoo: ["imap.mail.yahoo.com:993", "smtp.mail.yahoo.com:465", "https://login.yahoo.com/account/security"],
+  };
+  function emailFields(box) {
+    const address = $("set-email-address"), inbox = $("set-email-imap"), out = $("set-email-smtp");
+    const preset = el("select", { id: "email-preset" },
+      el("option", { value: "", text: tr("Custom servers", "Власні сервери") }),
+      ...Object.keys(mailPresets).map(name => el("option", { value: name, text: name })));
+    const help = note("");
+    function showHelp() {
+      const row = mailPresets[preset.value];
+      help.replaceChildren(row ? linkOut(row[2], tr("Create an app password", "Створити пароль застосунку")) :
+        tr("Use an app password from your email provider.", "Використай пароль застосунку від свого поштового сервісу."));
+    }
+    function choosePreset(name) {
+      preset.value = name;
+      if (name) [inbox.value, out.value] = mailPresets[name];
+      showHelp();
+    }
+    function detect() {
+      preset.value = Object.keys(mailPresets).find(name => {
+        const [imap, smtp] = mailPresets[name];
+        return [imap, imap.split(":")[0]].includes(inbox.value) && [smtp, smtp.split(":")[0]].includes(out.value);
+      }) || "";
+      showHelp();
+    }
+    detect();
+    preset.onchange = () => choosePreset(preset.value);
+    const hasMaildir = Boolean($("set-email-maildir").value);
+    const advanced = el("details", { class: "connection-advanced" }, el("summary", { text: tr("Mail servers and login", "Поштові сервери й логін") }),
+      el("div", { class: "two-col mt-md" }, formField("set-email-imap"), formField("set-email-smtp"), formField("set-email-username"), formField("set-email-maildir")));
+    advanced.open = Boolean(hasMaildir || (!preset.value && inbox.value));
+    const onAddress = () => {
+      if (inbox.value || out.value) return;
+      const domain = address.value.trim().split("@")[1]?.toLowerCase();
+      const name = { "gmail.com": "Gmail", "googlemail.com": "Gmail", "icloud.com": "iCloud", "me.com": "iCloud", "yahoo.com": "Yahoo" }[domain];
+      if (name) choosePreset(name);
+      advanced.open = !name;
+    };
+    const mailEvents = new AbortController();
+    const options = { signal: mailEvents.signal };
+    address.addEventListener("change", onAddress, options);
+    inbox.addEventListener("input", detect, options);
+    out.addEventListener("input", detect, options);
+    preset.addEventListener("change", () => { advanced.open = !preset.value; }, options);
+    box.cleanup = () => mailEvents.abort();
+    box.append(el("div", { class: "two-col" }, formField(address.id),
+        el("div", {}, el("label", { class: "field-label", for: preset.id, text: tr("Provider", "Поштовий сервіс") }), preset)),
+      formField("set-email-password"), help, advanced,
+      note(tr("IMAP checks inbox access. SMTP is optional. No messages will be sent.", "IMAP перевіряє доступ до скриньки. SMTP необов’язковий. Перевірка не надсилає листів.")));
+    if (hasMaildir) box.append(note(tr("Local Maildir takes priority over IMAP until you clear its path.", "Аніма читає локальну Maildir замість IMAP, доки вказано шлях до неї.")));
+  }
+
+  function agentFields(box, service) {
+    const { id, command } = service, agent = connectionInfo.agents[id] || {};
+    const allowed = el("input", { type: "checkbox", id: "agent-allowed" });
+    allowed.checked = cliList().includes(id);
+    allowed.disabled = !allowed.checked && id === "opencode" && !agent.full;
+    allowed.onchange = () => {
+      const names = cliList().filter(name => name !== id);
+      if (allowed.checked) names.push(id);
+      $("set-cli-agents").value = names.join(", ");
+    };
+    if (!agent.installed) box.append(note(tr("Install this CLI for the account running Anima first.", "Спершу встанови цей CLI для користувача, від якого працює Аніма.")));
+    box.append(note(tr("Run this command on Anima’s host and follow the sign-in instructions. The CLI keeps its own session.", "Виконай команду на комп’ютері Аніми та увійди за підказками. Сесію зберігає сам CLI.")),
+      el("div", { class: "row" }, el("code", { text: command }), action(tr("Copy", "Копіювати"), async e => {
+        try {
+          await copyText(command);
+          e.target.textContent = tr("Copied", "Скопійовано");
+        } catch (_) { showToast(tr("Select the command to copy it.", "Виділи команду, щоб скопіювати її.")); }
+      })));
+    if (id === "claude") box.append(note(tr("In Claude Code, type /login to sign in or switch accounts.", "У Claude Code введи /login для входу чи зміни акаунта.")));
+    if (id === "qwen") box.append(note(tr("Configure the key in ~/.qwen/settings.json.", "Вкажи ключ у ~/.qwen/settings.json.")));
+    if (agent.full || id === "opencode") box.append(note(agent.full ?
+      tr("This agent has full access on this host.", "Цей агент має повний доступ на цьому комп’ютері.") :
+      tr("OpenCode requires a separate full-access grant through the CLI.", "Для OpenCode потрібен окремий дозвіл на повний доступ через CLI.")));
+    box.append(el("label", { class: "row" }, allowed, tr("Allow background tasks", "Дозволити фонові завдання")));
+    if (!$("set-server-mode").checked) box.append(note(tr("Background tasks need Server Mode.", "Для фонових завдань потрібен серверний режим.")),
+      action(tr("General settings", "Загальні налаштування"), () => setSettingsSection("general")));
+  }
+
+  function resultMessage(code) {
+    return ({
+      verified: tr("Access verified.", "Доступ підтверджено."),
+      inbox_only: tr("Inbox access verified. SMTP is off.", "Доступ до скриньки підтверджено. SMTP вимкнено."),
+      missing: tr("Enter a key or app password first.", "Спочатку введи ключ або пароль застосунку."),
+      rejected: tr("Sign-in failed. Check the key and try again.", "Сервіс відхилив ключ. Перевір його та спробуй ще раз."),
+      permission: tr("Access denied. Check permissions for this API.", "Доступ заборонено. Перевір дозволи для цього API."),
+      limited: tr("Rate limit reached. Try again later.", "Досягнуто ліміту запитів. Спробуй пізніше."),
+      custom: tr("Check unavailable for a custom API address.", "Для власної адреси API перевірка недоступна."),
+      reenter: tr("Enter the app password again for a new mailbox or server.", "Для нової скриньки чи сервера введи пароль застосунку ще раз."),
+      mail_fields: tr("Check the email address, IMAP server and ports.", "Перевір адресу пошти, сервер IMAP і порти."),
+      mail_inbox: t("email_problem_inbox"), imap: t("email_problem_server"), imap_login: t("email_problem_login"),
+      smtp: tr("Inbox works. Check the SMTP host, port and TLS.", "Вхідна пошта працює. Перевір SMTP, порт і TLS."),
+      smtp_login: tr("Inbox works. SMTP rejected the login.", "Вхідна пошта працює. SMTP відхилив логін або пароль."),
+    })[code] || tr("Could not verify access. Try again later.", "Не вдалося перевірити доступ. Спробуй пізніше.");
+  }
+
+  function credentialActions(box, service) {
+    const id = service.id, input = $(secretId(service)), source = connectionInfo.sources[id];
+    const status = el("div", { class: "connection-result", role: "status" });
+    const check = action(tr("Check connection", "Перевірити підключення"), async () => {
+      const version = ++connectionVersion;
+      check.disabled = true;
+      status.textContent = tr("Checking…", "Перевіряю…");
+      status.classList.remove("ok");
+      const data = { service: id, secret: input.value.trim() };
+      if (data.secret) unverifiedDrafts.add(id);
+      if (id === "email") {
+        for (const [field, key] of [["address", "address"], ["username", "username"], ["imap", "imap_host"], ["smtp", "smtp_host"]]) {
+          data["email_" + key] = $("set-email-" + field).value.trim();
+        }
+      }
+      let result;
+      try {
+        result = (await api("/api/connections/check", { method: "POST", body: JSON.stringify(data) })).result;
+      } catch (_) { result = "unavailable"; }
+      if (version !== connectionVersion) return;
+      check.disabled = false;
+      const verified = ["verified", "inbox_only"].includes(result);
+      if (verified) unverifiedDrafts.delete(id);
+      status.classList.toggle("ok", verified);
+      status.textContent = resultMessage(result);
+    }, "primary");
+    check.hidden = !connectionInfo.checks.includes(id);
+    const remove = action("", () => {
+      if (removedCredentials.has(id)) removedCredentials.delete(id);
+      else {
+        if (!confirm(tr("Remove the saved credential for ", "Видалити збережені дані входу для ") + service.name + "? " +
+          tr("After Save, external credentials may still apply.", "Після збереження можуть діяти дані з оточення."))) return;
+        input.value = "";
+        removedCredentials.add(id);
+        unverifiedDrafts.delete(id);
+      }
+      update();
+    });
+    remove.hidden = source !== "saved";
+    const hint = note("");
+    function update() {
+      connectionVersion++;
+      status.textContent = "";
+      const pending = removedCredentials.has(id);
+      check.disabled = pending;
+      remove.textContent = pending ? tr("Undo removal", "Скасувати видалення") : tr("Remove saved credential", "Видалити збережені дані");
+      hint.textContent = pending ? tr("Will be removed when you save.", "Дані буде видалено після збереження.") :
+        source === "external" ? tr("Set outside this form. A saved value takes priority. Manage the original in the environment or provider settings.",
+          "Задано поза формою. Нове значення матиме пріоритет. Початкове змінюється в оточенні або конфігурації провайдера.") :
+        source === "saved" ? tr("Leave blank to keep the current value.", "Залиш поле порожнім, щоб зберегти чинне значення.") : "";
+    }
+    box.addEventListener("input", update);
+    update();
+    box.append(hint, el("div", { class: "row" }, check, remove), status,
+      note(tr("Save writes credentials to this home’s config.json in plain text. Checking does not save them.",
+        "Після збереження дані входу будуть у config.json цього дому у відкритому вигляді. Перевірка їх не зберігає.")));
+  }
+
+  function showService(service) {
+    const { id, name, url } = service;
+    const pane = $("connections-pane"), detail = $("connection-detail");
+    const listTop = pane.scrollTop;
+    $("connection-directory").hidden = true;
+    detail.hidden = false;
+    const back = action(tr("‹ All services", "‹ Усі сервіси"), () => {
+      showDirectory();
+      pane.scrollTop = listTop;
+      $("connection-list").querySelector(`[data-service="${id}"]`)?.focus({ preventScroll: true });
+    });
+    back.id = "connections-back";
+    const box = el("div", { class: "settings-group", id: "service-fields" });
+    const head = el("h3", { text: name, tabindex: "-1" });
+    detail.append(back, el("div", { class: "section-row" }, head, note(connectionStatus(service))), box);
+    if (service.command) agentFields(box, service);
+    else if (id === "chatgpt") {
+      renderChatGPTBanner(homeState.chatgpt);
+      box.append(borrow($("chatgpt-banner")), note(tr("Sign-in and sign-out take effect immediately.", "Вхід і вихід діють одразу.")));
+    } else if (id === "email") emailFields(box);
+    else if (id === "calendar") box.append(formField("set-cal-urls"), formField("set-cal-paths"), formField("set-cal-cli"));
+    else {
+      if ($(`set-${id}-url`)) box.append(formField(`set-${id}-url`));
+      if (secretId(service)) box.append(formField(secretId(service)));
+      if (url) box.append(linkOut(url, id === "telegram" ? tr("Open BotFather", "Відкрити BotFather") :
+        id === "github" ? tr("Create a token", "Створити токен") : tr("Get an API key", "Отримати API-ключ")));
+      if (id === "telegram") box.append(formField("set-tg-chat"), borrow($("tg-state")));
+      if (id === "github") box.append(note(t("github_hint")));
+      if (id === "federation") box.append(action(t("snav_federation"), () => setSettingsSection("federation")));
+    }
+    if (secretId(service)) credentialActions(box, service);
+    if (id === "email") box.append(formField("set-email-senders"), note(t("email_senders_hint")),
+      formField("set-email-channel"), formField("set-email-triage"));
+    if (["email", "calendar", "github"].includes(id) && !$("set-connectors-enabled").checked) {
+      box.append(note(t("mcp_connectors_off")), action(t("snav_integrations"), () => setSettingsSection("integrations")));
+    }
+    pane.scrollTop = 0;
+    head.focus({ preventScroll: true });
+  }
+
+
   /* ---- Split-Pane Settings & Dynamic Resource Lists ---- */
   function setSettingsSection(sec) {
+    restoreConnectionFields();
     activeSettingsSection = sec || "general";
+    if (activeSettingsSection === "connections") loadConnections();
     document.querySelectorAll("#settings-nav .settings-nav-btn").forEach((btn) => {
       choose(btn, btn.dataset.section === activeSettingsSection);
     });
@@ -2951,6 +3391,7 @@
     if ($("set-splash-url")) $("set-splash-url").value = hs.provider_urls?.splash || "";
     if ($("set-unsloth-url")) $("set-unsloth-url").value = hs.provider_urls?.unsloth || "";
     if ($("set-theme-select")) $("set-theme-select").value = themePref;
+    initConnectionFields(hs);
     settingsShown = readSettingsForm();
     settingsHome = hs;
     renderSettingsDynamicLists(hs);
@@ -3289,33 +3730,69 @@
     });
   });
   $("btn-clear-role").addEventListener("click", () => applyModel("off"));
+  function stopWatchingChatGPT() {
+    chatgptVersion++;
+    clearTimeout(chatgptPoll);
+    chatgptPoll = null;
+  }
+
+  function watchChatGPT() {
+    const version = chatgptVersion;
+    chatgptPoll = setTimeout(async () => {
+      try {
+        const st = await api("/api/chatgpt/status");
+        if (version !== chatgptVersion) return;
+        chatgptPoll = null;
+        if (homeState) homeState.chatgpt = st;
+        renderChatGPTBanner(st);
+        if (st.pending?.state === "waiting" && !st.connected) return;
+        if (st.connected) showToast(t("chatgpt_connected") + " (" + (st.email || "ChatGPT") + ")");
+        else if (st.pending?.error) showToast(st.pending.error);
+        if (activeSettingsSection === "connections" && !$("connection-directory").hidden) showDirectory();
+        ($("model-dialog").open ? loadModelsDialog() : loadState()).catch(() => {});
+      } catch (_) {
+        if (version === chatgptVersion) stopWatchingChatGPT();
+      }
+    }, 2000);
+  }
+
+  $("model-dialog").addEventListener("close", clearRedirect);
+  $("chatgpt-redirect").addEventListener("keydown", e => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      $("chatgpt-finish").click();
+    }
+  });
+  $("chatgpt-finish").addEventListener("click", async () => {
+    const version = chatgptVersion, input = $("chatgpt-redirect");
+    const url = input.value.trim();
+    input.value = "";
+    try {
+      const result = await api("/api/chatgpt/redirect", { method: "POST", body: JSON.stringify({ url }) });
+      if (version !== chatgptVersion || $("chatgpt-remote").hidden) return;
+      $("chatgpt-answer").textContent = result.accepted ? t("chatgpt_waiting") :
+        tr("Use the full return URL from this sign-in attempt.", "Використай повну адресу повернення саме з цієї спроби входу.");
+      if (result.accepted && !chatgptPoll) watchChatGPT();
+    } catch (_) { showToast(t("no_connection")); }
+  });
   $("btn-chatgpt-connect").addEventListener("click", async () => {
     try {
+      stopWatchingChatGPT();
+      clearRedirect();
       chatgptRevokeWarning = "";
-      const res = await api("/api/chatgpt/connect", { method: "POST", body: JSON.stringify({ open_browser: true }) });
-      renderChatGPTBanner({ connected: false, pending: { state: "waiting", url: res.url } });
+      $("btn-chatgpt-connect").disabled = true;
+      const local = ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
+      const res = await api("/api/chatgpt/connect", { method: "POST", body: JSON.stringify({ open_browser: local }) });
+      homeState.chatgpt = { connected: false, pending: { state: "waiting", url: res.url } };
+      renderChatGPTBanner(homeState.chatgpt);
       showToast(t("chatgpt_waiting"));
-      const poll = setInterval(async () => {
-        try {
-          const st = await api("/api/chatgpt/status");
-          renderChatGPTBanner(st);
-          if (st.connected || (st.pending && (st.pending.state === "error" || st.pending.state === "cancelled" || st.pending.state === "plan_usage_disabled"))) {
-            clearInterval(poll);
-            if (st.connected) {
-              showToast(`${t("chatgpt_connected")} (${st.email || "ChatGPT"})`);
-              loadModelsDialog().catch(() => {});
-            } else if (st.pending && st.pending.state === "cancelled" && st.pending.revoked === false && st.pending.error) {
-              showToast(`⚠ ${st.pending.error}`);
-            }
-          }
-        } catch (_) { clearInterval(poll); }
-      }, 2000);
     } catch (err) {
       showToast(err.message);
-    }
+    } finally { $("btn-chatgpt-connect").disabled = false; }
   });
   $("btn-chatgpt-disconnect").addEventListener("click", async () => {
     try {
+      stopWatchingChatGPT();
       const res = await api("/api/chatgpt/disconnect", { method: "POST", body: "{}" });
       if (res && res.revoked === false) {
         const detail = res.revoke_error ? ` (${res.revoke_error})` : "";
@@ -3324,8 +3801,9 @@
       } else {
         chatgptRevokeWarning = "";
       }
+      homeState.chatgpt = res.chatgpt;
       renderChatGPTBanner(res.chatgpt);
-      loadModelsDialog().catch(() => {});
+      ($("settings-dialog").open ? loadState() : loadModelsDialog()).catch(() => {});
     } catch (err) {
       showToast(err.message);
     }
@@ -3476,6 +3954,7 @@
     if ($("set-fed-token") && $("set-fed-token").value.trim()) payload.federation_token = $("set-fed-token").value.trim();
     payload.federation_listen_host = $("set-fed-host").value.trim();
     payload.federation_listen_port = Number($("set-fed-port").value);
+    addConnectionChanges(payload);
     return payload;
   }
 
@@ -3505,6 +3984,11 @@
       setSettingsSection(unfinished);
       return showToast(t("not_added"));
     }
+    if (unverifiedDrafts.size) {
+      const names = connectionGroups().flatMap(([, services]) => services).filter(s => unverifiedDrafts.has(s.id)).map(s => s.name);
+      if (!confirm(names.join(", ") + ". " + tr("Access was not confirmed. Save these credentials anyway?",
+        "Доступ не підтверджено. Усе одно зберегти ці дані входу?"))) return;
+    }
     for (const [name, url] of Object.entries(settingsShown.provider_urls || {})) {
       if (payload.provider_urls?.[name] === url) delete payload.provider_urls[name];
     }
@@ -3514,7 +3998,7 @@
     }
     try {
       // A list may have changed while the dialog was open, for example by an approval. Then only what he has added or removed counts.
-      const lists = Object.keys(payload).filter((key) => Array.isArray(payload[key]));
+      const lists = Object.keys(payload).filter((key) => key !== "remove_credentials" && Array.isArray(payload[key]));
       const now = lists.length ? await api("/api/state") : {};
       for (const key of lists.filter((one) => JSON.stringify(now[one]) !== JSON.stringify(settingsHome[one]))) {
         const [was, mine] = [settingsShown[key], payload[key]];
@@ -3525,7 +4009,7 @@
       showToast(t("saved"));
       await loadState();
     } catch (err) {
-      showToast(err.message);
+      showToast(err.message.startsWith("Enter the app password again") ? resultMessage("reenter") : err.message);
     }
   });
 

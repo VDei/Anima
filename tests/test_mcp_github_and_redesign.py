@@ -1842,7 +1842,9 @@ EVERY_SETTING = dict(
     life_checkin_enabled=True, life_checkin_min_hours=30.0, quiet_hours_start=21, quiet_hours_end=6, connectors_enabled=True, calendar_ics_paths=["a.ics"], calendar_ics_urls=["https://example.org/a.ics"],
     calendar_cli_cmd="khal list", email_channel_enabled=True, email_imap_host="imap.example.org", email_imap_port=1993, email_smtp_host="smtp.example.org", email_smtp_port=1465, email_address="m@example.org",
     email_username="m", email_allowed_senders=["o@example.org"], email_maildir_path="mail", email_triage_enabled=True, federation_enabled=True, federation_instance_name="Attic", federation_token="t6",
-    federation_listen_host="127.0.0.1", federation_listen_port=9427)
+    federation_listen_host="127.0.0.1", federation_listen_port=9427,
+    browser_bridge_url="http://127.0.0.1:8426", browser_bridge_token="t7", google_tts_api_key="t8", google_tts_api_key_2="t9",
+    google_tts_api_key_3="t10", email_app_password="t11")
 
 
 class InOrder:
@@ -1874,7 +1876,8 @@ def test_each_setting_of_the_page_is_saved_and_shown(world: World, ask: Any, mon
         assert getattr(Config.load(world.config.home), name) == value == getattr(world.config, name), name
     shown = ask("/api/state")[1]
     assert world.store._lock.turned == []
-    hidden = {name for name in EVERY_SETTING if name.endswith(("_token", "_api_key"))} | {"search_provider", "searxng_url"}  # the page has no fields for these two
+    hidden = {name for name in EVERY_SETTING if name.endswith(("_token", "_api_key", "_password"))}
+    hidden.update({"google_tts_api_key_2", "google_tts_api_key_3", "search_provider"})  # SearXNG now has a URL field
     assert [name for name, value in EVERY_SETTING.items() if (json.dumps(value) in json.dumps(shown)) == (name in hidden)] == []
 
 

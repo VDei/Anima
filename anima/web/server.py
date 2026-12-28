@@ -34,6 +34,7 @@ from ..timezones import find_zone
 from ..tools.connectors import needs_a_shell
 from ..tools.documents import MAX_STATIC_IMAGE_BYTES, resolve_safe_room_attachment, validate_static_image_bytes
 from ..tools.web import _LOCAL_SUFFIXES
+from . import connections
 
 STATIC_DIR = Path(__file__).with_name("static")
 CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'"
@@ -280,6 +281,10 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 self._send_json({"error": "Requests from other sites are blocked."}, 403)
                 return
 
+            if path == "/api/connections":
+                self._send_json(connections.overview(world.config))
+                return
+
             if path == "/api/state":
                 world.config.refresh()
                 beings = world.list_beings()
@@ -298,7 +303,9 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     "cli_agents": list(world.config.cli_agents),
                     "computer_use_mode": world.config.computer_use_mode,
                     "computer_use_backend": world.config.computer_use_backend,
-                    "computer_use_remote_url": world.config.computer_use_remote_url,
+                    "computer_use_remote_url": connections.public_url(world.config.computer_use_remote_url),
+                    "browser_bridge_url": connections.public_url(world.config.browser_bridge_url),
+                    "searxng_url": connections.public_url(world.config.searxng_url),
                     "computer_use": world.computer.status(),
                     "embedding_model": world.config.embedding_model,
                     "lora_base_model": world.config.lora_base_model,
@@ -315,8 +322,8 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     "telegram_problem": telegram.problem if telegram else "",
                     "telegram_stranger": telegram.stranger if telegram else "",
                     "provider_urls": {
-                        pname: str(world.config.provider_settings(pname).get("base_url") or "")
-                        for pname in ("splash", "unsloth")
+                        pname: connections.public_url(world.config.provider_settings(pname).get("base_url"))
+                        for pname in ("splash", "unsloth", "lmstudio", "llamacpp", "ollama")
                     },
                     "beings": beings,
                     "animals": world.animals.list_animals(),
@@ -852,6 +859,10 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 self._send_json({"ok": True, "computer_use": st})
                 return
 
+            if path == "/api/connections/check":
+                self._send_json({"result": connections.check(world.config, data)})
+                return
+
             if path == "/api/pause":
                 world.set_paused(bool(data.get("paused", not world.is_paused())))
                 self._send_json({"ok": True, "paused": world.is_paused()})
@@ -863,6 +874,11 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                     self._send_json({"ok": True, "url": started["url"]})
                 except Exception as exc:
                     self._send_json({"ok": False, "error": str(exc)}, 400)
+                return
+
+            if path == "/api/chatgpt/redirect":
+                accepted = world.router.chatgpt.complete_browser_redirect(data.get("url"))
+                self._send_json({"accepted": accepted})
                 return
 
             if path == "/api/chatgpt/disconnect":
@@ -901,7 +917,11 @@ def _make_handler(world: World, telegram: TelegramBridge | None):
                 urls_to_clear: list[str] = []
                 with world.config.locked():
                     world.config.refresh()
+                    if problem := connections.validate_edit(world.config, data):
+                        self._send_json({"ok": False, "error": problem}, 400)
+                        return
                     _cfg_snapshot = world.config.mutation_snapshot()
+                    changed = connections.apply_edit(world.config, data)
                     first_calendar = not world.connectors.calendar_source_ids()
                     if data.get("ui_language") in ("en", "uk"):
                         world.config.ui_language = data["ui_language"]

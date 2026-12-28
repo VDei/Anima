@@ -145,7 +145,17 @@ The command `anima` is known only in this Terminal window. In each new one type 
 
 ### 2. Configure Keys (Optional)
 
-Create a local `.env` file in the project root and keep it to yourself with `chmod 600 .env` (or enter most of them directly in **Web UI → Settings**). What stands in the settings counts before `.env`. So enter a renewed key or token where the old one stands, or remove the old one from the `config.json` of the home and restart it. An example, in which you take away the `#` in front of each line that you fill in:
+Open **Settings → Connections** in the Web UI. Search for a service, enter its key and use **Check connection** where available. Checking contacts that service without saving anything. **Save Changes** applies all edited fields. The directory distinguishes a stored key from an external key and from a successful sign-in.
+
+- **Claude, Gemini, OpenAI and OpenRouter** have links to their API key pages. For a ChatGPT subscription, choose **ChatGPT → Connect** and finish in the browser. ChatGPT sign-in and sign-out take effect immediately. See [remote sign-in](docs/DEPLOY_VPS.md#4-connecting-chatgpt--codex-subscription-on-a-headless-vps) for a home running elsewhere.
+- **Email** takes a dedicated address and an app password. Choose Gmail, iCloud, Yahoo or your own IMAP and SMTP hosts. Gmail addresses fill in both servers automatically when the fields are empty. The check opens the inbox read-only and tests SMTP login if configured. It never fetches or sends a letter. Leave SMTP blank for an inbox only. A local Maildir takes priority over IMAP. Review the allowed creator addresses and the two mail switches before saving.
+- **Telegram** takes a BotFather token and a chat ID. If you leave the ID blank, the first person to message the bot can pair it. The connection check verifies only the bot token. **GitHub** checks the account, and individual features may need more permissions.
+- **Background agents** use their own CLI sign-ins on the host. An installed program may still need a login. You can allow delegation separately for each agent. [Agent setup and examples](docs/CLI_AGENT_NOTES.md) explain the permissions.
+- **Local servers, bridges and MCP** use their existing connection methods. Use the MCP editor for per-server settings. Values for custom environment variable names remain in the service environment or `.env`. Checks are unavailable for custom model URLs.
+
+Keys and app passwords saved here are stored in plain text in the home’s `config.json`. Protect that file, its backups and access to the page. Secret fields reopen empty. Enter a replacement, or choose **Remove saved credential** and save. Removing a local value leaves any provider override or environment value in place. Revoke a key with its provider if you need to invalidate it everywhere.
+
+You can also configure keys in `.env` in the project root (`chmod 600 .env`). Saved values take precedence. Uncomment the entries you use.
 
 ```bash
 # Local Splash (optional; only if --api-key is enabled)
@@ -164,7 +174,7 @@ Create a local `.env` file in the project root and keep it to yourself with `chm
 # Optional: Telegram Bot (from @BotFather)
 #TELEGRAM_BOT_TOKEN=123456:ABC...
 
-# Optional: Password of the mailbox from Settings → Integrations (for Gmail an app password)
+# Optional: App password for the mailbox in Settings → Connections → Email
 #ANIMA_EMAIL_PASSWORD=...
 
 # Optional: Web Search (Self-hosted SearXNG over Tailscale + Tavily AI Search/Extract)

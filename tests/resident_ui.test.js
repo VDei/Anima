@@ -2150,3 +2150,164 @@ test("a later letter from another channel cannot hide or impersonate a web recei
     assert.equal(await input.inputValue(), arrived ? "" : text);
   }
 }));
+
+test("Connections on a phone can check a mailbox, add two keys and save only the changes", () =>
+  withPage({ viewport: { width: 375, height: 640 } }, async (page, base) => {
+    const errors = [], checked = [], saves = [];
+    page.on("pageerror", e => errors.push(e.message));
+    await smallHome(page, base, { state: { ui_language: "uk", email_channel_enabled: false },
+      others: { "/api/connections": { sources: { gemini: "external" }, agents: {}, checks: ["anthropic", "gemini", "email"] } } });
+    await page.route(base + "/api/connections/check", route => {
+      checked.push(route.request().postDataJSON());
+      return route.fulfill({ json: { result: "verified" } });
+    });
+    await page.route(base + "/api/settings", route => {
+      saves.push(route.request().postDataJSON());
+      return route.fulfill({ json: { ok: true } });
+    });
+    await page.click("#btn-settings");
+    await page.click('[data-section="connections"]');
+    await page.fill("#connection-search", "gmail");
+    await page.click('[data-service="email"]');
+    await page.fill("#set-email-address", "mica@gmail.com");
+    await page.fill("#set-email-password", "test-pass");
+    assert.equal(await page.inputValue("#email-preset"), "Gmail");
+    await page.click("#service-fields button.primary");
+    await page.waitForSelector(".connection-result.ok");
+    assert.deepEqual(checked, [{ service: "email", secret: "test-pass", email_address: "mica@gmail.com", email_username: "",
+      email_imap_host: "imap.gmail.com:993", email_smtp_host: "smtp.gmail.com:587" }]);
+    assert.equal(await page.isChecked("#set-email-channel"), false);
+    await page.click("#connections-back");
+    await page.fill("#connection-search", "клод");
+    await page.click('[data-service="anthropic"]');
+    await page.fill("#key-anthropic", "test-one");
+    await page.click("#service-fields button.primary");
+    await page.waitForSelector(".connection-result.ok");
+    assert.deepEqual(checked[1], { service: "anthropic", secret: "test-one" });
+    await page.fill("#key-anthropic", "test-two");
+    assert.equal(await page.isVisible(".connection-result.ok"), false);
+    await page.click('[data-section="models"]');
+    assert.equal(await page.inputValue("#key-anthropic"), "test-two");
+    await page.click('[data-section="connections"]');
+    await page.fill("#connection-search", "джемінай");
+    await page.click('[data-service="gemini"]');
+    assert.equal(await page.isVisible("#service-fields button.ghost"), false);
+    await page.fill("#key-gemini", "test-three");
+    assert.equal(saves.length, 0);
+    await page.click("#settings-form button[type=submit]");
+    await page.waitForSelector("#settings-dialog", { state: "hidden" });
+    assert.equal(saves.length, 1);
+    assert.deepEqual(Object.keys(saves[0]).sort(), ["api_keys", "email_address", "email_app_password", "email_imap_host", "email_smtp_host"]);
+    assert.deepEqual(saves[0].api_keys, { anthropic: "test-two", gemini: "test-three" });
+    assert.equal(saves[0].email_app_password, "test-pass");
+    await page.waitForFunction(() => !document.getElementById("set-email-password").value);
+    assert.deepEqual(errors, []);
+  }));
+
+test("Connections restore shared controls, stage removals and keep CLI delegation separate", () => withPage({}, async (page, base) => {
+  const errors = [], saves = [];
+  page.on("pageerror", e => errors.push(e.message));
+  const home = await smallHome(page, base, { state: { cli_agents: ["codex"], server_mode: true },
+    others: { "/api/connections": { sources: { anthropic: "saved" }, agents: { claude: { installed: true } }, checks: ["anthropic"] } } });
+  await page.route(base + "/api/settings", route => {
+    saves.push(route.request().postDataJSON());
+    return route.fulfill({ json: { ok: true } });
+  });
+  const start = async () => {
+    await page.click("#btn-settings");
+    await page.click('[data-section="connections"]');
+    await page.waitForSelector('[data-service="anthropic"]');
+  };
+  await start();
+  for (const id of await page.locator("[data-service]").evaluateAll(rows => rows.map(row => row.dataset.service))) {
+    if (id === "mcp") continue;
+    await page.click(`[data-service="${id}"]`);
+    assert.ok(await page.isVisible("#service-fields"), id);
+    if (id === "chatgpt") assert.ok(await page.isVisible("#btn-chatgpt-connect"));
+    if (id === "opencode") assert.ok(await page.isDisabled("#agent-allowed"));
+    await page.click("#connections-back");
+  }
+  assert.ok(await page.locator("#model-dialog #chatgpt-banner").count());
+  await page.click('[data-service="anthropic"]');
+  page.once("dialog", dialog => dialog.accept());
+  await page.click("#service-fields button.ghost");
+  assert.ok(await page.isDisabled("#service-fields button.primary"));
+  await page.click("#close-settings-modal");
+  await start();
+  await page.click('[data-service="anthropic"]');
+  assert.ok(!await page.isDisabled("#service-fields button.primary"));
+  page.once("dialog", dialog => dialog.accept());
+  await page.click("#service-fields button.ghost");
+  await page.click("#connections-back");
+  await page.click('[data-service="claude"]');
+  await page.check("#agent-allowed");
+  assert.equal(home.posts.length, 0);
+  await page.click("#settings-form button[type=submit]");
+  await page.waitForSelector("#settings-dialog", { state: "hidden" });
+  assert.equal(saves.length, 1);
+  assert.deepEqual(saves[0].remove_credentials, ["anthropic"]);
+  assert.deepEqual(saves[0].cli_agents, ["codex", "claude"]);
+  assert.deepEqual(errors, []);
+}));
+
+test("ChatGPT remote sign-in clears the redirect and stays in settings", () => withPage({}, async (page, base) => {
+  let accepted = false;
+  const home = await smallHome(page, base, {
+    state: { chatgpt: { connected: false } },
+    others: { "/api/connections": { sources: {}, agents: {}, checks: [] } },
+  });
+  const commands = [];
+  await page.route(base + "/api/chatgpt/**", route => {
+    const path = route.request().url().slice(base.length);
+    if (path === "/api/chatgpt/status") return route.fulfill({ json: accepted ? home.state.chatgpt : { pending: { state: "waiting" } } });
+    commands.push([path, route.request().postDataJSON()]);
+    if (path === "/api/chatgpt/connect") return route.fulfill({ json: { url: "https://example.org/login" } });
+    if (path === "/api/chatgpt/redirect") {
+      accepted = true;
+      home.state.chatgpt = { connected: true };
+      return route.fulfill({ json: { accepted } });
+    }
+    home.state.chatgpt = { connected: false };
+    return route.fulfill({ json: { chatgpt: home.state.chatgpt, revoked: true } });
+  });
+  await page.click("#btn-settings");
+  await page.click('[data-section="connections"]');
+  await page.click('[data-service="chatgpt"]');
+  await page.click("#btn-chatgpt-connect");
+  await page.click("#chatgpt-remote summary");
+  const url = "http://127.0.0.1:1234/auth/callback?code=example";
+  await page.fill("#chatgpt-redirect", url);
+  await page.press("#chatgpt-redirect", "Enter");
+  await page.waitForSelector("#btn-chatgpt-disconnect", { timeout: 6000 });
+  assert.equal(await page.inputValue("#chatgpt-redirect"), "");
+  assert.equal(await page.isVisible("#model-dialog"), false);
+  assert.equal(await page.isVisible("#settings-dialog"), true);
+  assert.deepEqual(commands, [["/api/chatgpt/connect", { open_browser: false }], ["/api/chatgpt/redirect", { url }]]);
+  await page.click("#btn-chatgpt-disconnect");
+  await page.waitForSelector("#btn-chatgpt-connect");
+  assert.deepEqual(home.posts, []);
+}, "http://home.tail1234.ts.net"));
+test("a rejected key cannot quietly replace a working key", () => withPage({}, async (page, base) => {
+  const home = await smallHome(page, base, {
+    others: { "/api/connections": { sources: { gemini: "saved" }, agents: {}, checks: ["gemini"] } },
+  });
+  await page.route(base + "/api/connections/check", route => route.fulfill({ json: { result: "rejected" } }));
+  await page.click("#btn-settings");
+  await page.click('[data-section="connections"]');
+  await page.click('[data-service="gemini"]');
+  await page.fill("#key-gemini", "bad-key");
+  await page.click("#service-fields button.primary");
+  await page.waitForSelector(".connection-result:not(:empty)");
+  await page.click("#connections-back");
+  let warned = false;
+  page.once("dialog", dialog => { warned = true; return dialog.dismiss(); });
+  await page.click("#settings-form button[type=submit]");
+  assert.ok(warned);
+  assert.deepEqual(home.posts, []);
+  assert.ok(await page.isVisible("#settings-dialog"));
+  await page.click('[data-service="gemini"]');
+  await page.fill("#key-gemini", "");
+  await page.click("#settings-form button[type=submit]");
+  await page.waitForSelector("#settings-dialog", { state: "hidden" });
+  assert.deepEqual(home.posts, ["/api/settings"]);
+}));

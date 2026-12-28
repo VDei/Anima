@@ -239,6 +239,7 @@ class Config:
     typesafe_api_key: str = ""
     google_tts_api_key: str = ""
     google_tts_api_key_2: str = ""
+    google_tts_api_key_3: str = field(default="", repr=False)
     tts_voice: str = "Leda"
     tts_voice_mode: str = "auto"   # auto (being's choice or reply to voice) | always | off
     tts_speaking_rate: float = 1.0 # 0.25 .. 2.0 (1.0 = normal speed)
@@ -269,6 +270,7 @@ class Config:
     email_smtp_port: int = 587
     email_address: str = ""
     email_username: str = ""
+    email_app_password: str = field(default="", repr=False)
     email_allowed_senders: list[str] = field(default_factory=list)
     email_maildir_path: str = ""                  # optional local .eml folder (self-hosted maildir / offline tests)
     email_triage_enabled: bool = True
@@ -414,7 +416,7 @@ class Config:
         k2 = self.google_tts_api_key_2.strip() or self.api_keys.get("google_tts_2", "").strip() or self._lookup_env_or_dotenv("GOOGLE_TTS_API_KEY_2")
         if k2 and k2 != k1:
             candidates.append(("key2", k2))
-        k3 = self._lookup_env_or_dotenv("GOOGLE_TTS_API_KEY_3")
+        k3 = self.google_tts_api_key_3.strip() or self._lookup_env_or_dotenv("GOOGLE_TTS_API_KEY_3")
         if k3 and k3 not in (k1, k2):
             candidates.append(("key3", k3))
         return candidates
@@ -496,7 +498,7 @@ class Config:
         ))
 
     def get_email_password(self) -> str:
-        return self._lookup_env_or_dotenv("ANIMA_EMAIL_PASSWORD") or self._lookup_env_or_dotenv("EMAIL_PASSWORD")
+        return self.email_app_password.strip() or self._lookup_env_or_dotenv("ANIMA_EMAIL_PASSWORD") or self._lookup_env_or_dotenv("EMAIL_PASSWORD")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -533,6 +535,7 @@ class Config:
             "typesafe_api_key": self.typesafe_api_key,
             "google_tts_api_key": self.google_tts_api_key,
             "google_tts_api_key_2": self.google_tts_api_key_2,
+            "google_tts_api_key_3": self.google_tts_api_key_3,
             "tts_voice": self.tts_voice,
             "tts_voice_mode": self.tts_voice_mode,
             "tts_speaking_rate": max(0.25, min(2.0, float(self.tts_speaking_rate or 1.0))),
@@ -562,6 +565,7 @@ class Config:
             "email_smtp_port": int(self.email_smtp_port or 587),
             "email_address": str(self.email_address or ""),
             "email_username": str(self.email_username or ""),
+            "email_app_password": self.email_app_password,
             "email_allowed_senders": list(self.email_allowed_senders),
             "email_maildir_path": str(self.email_maildir_path or ""),
             "email_triage_enabled": bool(self.email_triage_enabled),
@@ -748,14 +752,14 @@ class Config:
                     "computer_use_remote_url", "computer_use_token", "self_repo_path",
                     "embedding_model", "lora_base_model", "lora_auto_monthly", "search_provider",
                     "searxng_url", "browser_bridge_url", "browser_bridge_token", "tavily_api_key", "tool_output_ttl_days", "typesafe_api_key",
-                    "google_tts_api_key", "google_tts_api_key_2", "tts_voice", "tts_voice_mode",
+                    "google_tts_api_key", "google_tts_api_key_2", "google_tts_api_key_3", "tts_voice", "tts_voice_mode",
                     "tts_speaking_rate", "tts_monthly_char_cap_per_key", "groq_api_key", "github_token",
                     "telegram_bot_token", "telegram_chat_id", "telegram_voice_receipt", "web_voice_receipts",
                     "life_partner_mode", "user_timezone", "morning_briefing_enabled", "morning_briefing_time",
                     "quiet_hours_start", "quiet_hours_end", "life_checkin_enabled", "life_checkin_min_hours",
                     "connectors_enabled", "calendar_ics_paths", "calendar_ics_urls", "calendar_cli_cmd",
                     "email_channel_enabled", "email_imap_host", "email_imap_port",
-                    "email_smtp_host", "email_smtp_port", "email_address", "email_username",
+                    "email_smtp_host", "email_smtp_port", "email_address", "email_username", "email_app_password",
                     "email_allowed_senders", "email_maildir_path", "email_triage_enabled",
                     "federation_enabled", "federation_instance_name", "federation_token",
                     "federation_listen_host", "federation_listen_port",
