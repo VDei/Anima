@@ -953,7 +953,7 @@
     // and refresh pending approvals even when SMTP could not confirm delivery.
     const decided = path === "/api/message" && data.command === "/approve" && data.reply
       && ["failed", "delivery_unknown"].includes(data.status);
-    if (!res.ok && !decided) throw new Error(data.error || data.reply || `HTTP ${res.status}`);
+    if (!res.ok && !decided) throw Object.assign(new Error(data.error || data.reply || `HTTP ${res.status}`), { status: res.status });
     return data;
   }
 
@@ -2769,10 +2769,12 @@
   })[method];
   function catalogGroups() {
     const linked = connectionInfo?.connected || [];
-    const items = (connectionInfo?.catalog || []).map(s => ({
-      ...s, catalog: true, noKey: true, link: linked.find(entry => entry.url === s.url),
-      sub: ["github-tools", "linear", "neon"].includes(s.id) ?
-        authLabel(s.auth) + tr(" · Read only", " · Лише читання") : authLabel(s.auth),
+    const presets = connectionInfo?.catalog || [];
+    const items = presets.filter(s => !linked.some(entry => entry.url === s.url && entry.service !== s.id)).map(s => ({
+      ...s, catalog: true, noKey: true, link: linked.find(entry => entry.service === s.id && entry.url === s.url),
+      sub: linked.some(entry => entry.url === s.url && !entry.method) ? tr("Verify permissions", "Перевір дозволи") :
+        ["github-tools", "linear", "neon"].includes(s.id) ?
+          authLabel(s.auth) + tr(" · Read only", " · Лише читання") : authLabel(s.auth),
       aliases: s.url + " " + ({
         "google-gmail": "пошта mail", "google-drive": "диск файли", "google-sheets": "таблиці",
         "google-calendar": "календар зустрічі", "google-tasks": "задачі завдання",
@@ -2782,7 +2784,10 @@
     }));
     return [
       [tr("Your MCP services", "Власні сервіси MCP"), linked.filter(s => !items.some(i => i.link === s)).map(s => ({
-        id: "linked-" + s.id, name: s.name, catalog: true, noKey: true, link: s, url: s.url, sub: s.url,
+        id: "linked-" + s.id, name: s.name, catalog: true, noKey: true, link: s, url: s.url,
+        sub: [s.service === "legacy" ? tr("MCP settings", "Налаштування MCP") :
+          tr("Custom access", "Власні дозволи"), s.url].join(" · "),
+        aliases: presets.find(p => p.url === s.url)?.name,
       }))],
       [tr("Work & projects", "Робота й проєкти"), items.filter(s => s.auth === "oauth")],
       ["Google Workspace", items.filter(s => s.auth === "google")],
@@ -2915,7 +2920,7 @@
   function connectionStatus(service) {
     const id = service.id;
     if (service.catalog) return !service.link ? "" : !service.link.enabled ? tr("Off", "Вимкнено") :
-      service.link.trouble ? tr("Check access", "Перевір доступ") : tr("Connected", "Підключено");
+      service.link.needs_login ? tr("Sign in again", "Увійди знову") : service.link.trouble ? tr("Check access", "Перевір доступ") : tr("Connected", "Підключено");
     if (removedCredentials.has(id)) return tr("Will remove", "До видалення");
     if (secretId(service) && $(secretId(service)).value.trim()) return tr("Unsaved", "Не збережено");
     if (connectionInfo.sources[id] === "saved") return tr("Saved", "Збережено");
@@ -3219,6 +3224,9 @@
         "Введи публічну HTTPS-адресу без параметрів і коротку назву латиницею."),
       origin: tr("For sign-in, open Anima on localhost or over HTTPS.", "Для входу відкрий Аніму на localhost або через HTTPS."),
       login: tr("This service requires sign-in. Choose automatic or use its key.", "Сервіс потребує входу. Обери автоматичний спосіб або вкажи ключ."),
+      changed: tr("This connection changed. Reopen Connections.", "Підключення змінилося. Відкрий розділ «Підключення» ще раз."),
+      permissions: tr("The granted permissions differ from those requested. Review them and sign in again.",
+        "Надані дозволи відрізняються від запитаних. Перевір їх і ввійди знову."),
       registration: tr("Automatic sign-in unavailable. Check the service’s MCP instructions or use a token by URL.",
         "Автоматичний вхід недоступний. Перевір інструкцію сервісу або додай його за адресою з токеном."),
       google: tr("Choose the Google web client JSON with this redirect address.", "Вибери JSON вебклієнта Google із цією адресою повернення."),
@@ -3233,19 +3241,47 @@
     })[code] || tr("Could not confirm the connection. Check the list before retrying.", "Не вдалося підтвердити підключення. Перевір список перед повторною спробою.");
   }
 
+  // A slow connection can complete after Back. Refresh the list without replacing another open form.
+  async function refreshCatalog() {
+    if (!$("settings-dialog").open || activeSettingsSection !== "connections") return;
+    const info = connectionInfo;
+    try {
+      const current = await api("/api/connections");
+      if (!info || info !== connectionInfo || !$("settings-dialog").open || activeSettingsSection !== "connections") return;
+      Object.assign(info, current);
+      if (!$("connection-directory").hidden) showDirectory(true);
+      return current;
+    } catch (_) { /* The next visit loads the authoritative list. */ }
+  }
+
   function catalogFields(box, service) {
-    const { id, link } = service;
+    const { id, link, target } = service;
     box.classList.add("catalog-detail");
     const advanced = () => setSettingsSection("mcp");
     const result = el("div", { class: "connection-result", role: "status" });
     if (service.publisher) box.append(note(service.publisher), note(service.description));
     if (service.url) box.append(el("code", { class: "catalog-address", dir: "ltr", text: service.url }));
-    if (link) {
-      const row = homeState.mcp_servers?.find(s => s.id === link.id);
+    if (link || target) {
+      const row = homeState.mcp_servers?.find(s => s.id === (link || target).id);
       if (row) {
         const residents = row.allowed_beings?.map(id => homeState.beings.find(b => b.id === id)?.name || id) || [];
         box.append(note((residents.join(", ") || tr("All residents", "Усі мешканці")) + " · " + t("mcp_tools").replace("#", row.tools_cache?.length || 0)));
       }
+    }
+    if (link) {
+      const manage = action(tr("Manage tools", "Керувати інструментами"), advanced);
+      if (!link.editable && link.service === "legacy") {
+        box.append(note(tr("Managed in the MCP editor.", "Налаштовано через редактор MCP.")), manage);
+        return;
+      }
+      const update = action(["key", "bearer"].includes(link.method) ? tr("Replace key", "Замінити ключ") :
+        tr("Sign in again", "Увійти знову"), () => {
+        box.replaceChildren();
+        const standalone = link.service === "custom" || link.service === "legacy";
+        catalogFields(box, { ...service, id: standalone ? "custom" : id, target: link, link: null,
+          auth: standalone ? undefined : service.auth, sub: standalone ? undefined : authLabel(service.auth) });
+        $("connections-pane").scrollTop = 0;
+      }, "primary");
       const remove = action(tr("Disconnect", "Від’єднати"), () => {
         remove.hidden = true;
         const confirm = action(tr("Confirm disconnect", "Підтвердити від’єднання"), async () => {
@@ -3254,13 +3290,26 @@
             await api("/api/mcp/" + link.id + "/delete", { method: "POST", body: "{}" });
             loadState().catch(() => {});
             if (box.isConnected) await loadConnections();
-          } catch (_) { confirm.disabled = false; result.textContent = t("no_connection"); }
+            else refreshCatalog();
+          } catch (error) {
+            if (error.status === 404 && box.isConnected) {
+              await loadConnections();
+              return;
+            }
+            remove.hidden = false;
+            result.replaceChildren(note(t("no_connection")));
+            const current = await refreshCatalog();
+            if (box.isConnected && current && !current.connected.some(s => s.id === link.id)) {
+              loadState().catch(() => {});
+              showDirectory(true);
+            }
+          }
         }, "danger");
         result.replaceChildren(note(tr("Remove local access now? To revoke the grant, also remove Anima in the service.",
           "Видалити локальний доступ зараз? Щоб відкликати дозвіл, також видали Аніму в самому сервісі.")), confirm,
           action(tr("Cancel", "Скасувати"), () => { result.replaceChildren(); remove.hidden = false; }));
       }, "danger");
-      box.append(el("div", { class: "row" }, action(tr("Manage tools", "Керувати інструментами"), advanced), remove), result);
+      box.append(el("div", { class: "row" }, service.auth === "public" ? null : update, manage, remove), result);
       return;
     }
     const form = el("div", { class: "catalog-form" });
@@ -3280,7 +3329,9 @@
       name.placeholder = tr("Optional · defaults to the host name", "Необов’язково · типово домен сервісу");
       for (const m of ["auto", "oauth", "public", "bearer", "key"]) method.append(el("option", { value: m, text: authLabel(m) }));
       if (service.key_header) method.value = "key";
-      form.append(field(tr("Short name", "Коротка назва"), name), field(tr("Authentication", "Спосіб входу"), method));
+      if (target) method.value = ["key", "bearer"].includes(target.method) ? target.method : "oauth";
+      else form.append(field(tr("Short name", "Коротка назва"), name));
+      form.append(field(tr("Authentication", "Спосіб входу"), method));
     } else {
       form.append(note(service.sub));
     }
@@ -3331,7 +3382,10 @@
     }
     method.onchange = configure;
     configure();
-    form.append(fields, field(tr("Who can use these tools", "Кому надати інструменти"), resident),
+    form.append(fields);
+    if (target) form.append(note(tr("The current access stays in place until verification succeeds. Resident permissions are preserved.",
+      "Чинний доступ збережеться до успішної перевірки. Список мешканців не зміниться.")));
+    else form.append(field(tr("Who can use these tools", "Кому надати інструменти"), resident),
       note(tr("The selected resident can use the tools within your granted permissions.",
         "Вибраний мешканець зможе самостійно користуватися інструментами в межах наданих дозволів.")));
     const footer = el("div", { class: "settings-footer", id: "catalog-footer" },
@@ -3342,10 +3396,11 @@
     form.addEventListener("keydown", e => { if (e.key === "Enter" && e.target.tagName === "INPUT" && e.target !== file) {
       e.preventDefault(); connect.click();
     } });
-    let timer, ticket, popup;
+    let timer, ticket, popup, retries = 0;
+    const recovery = note("");
     const cancel = () => {
       clearTimeout(timer);
-      if (ticket) catalogPost("cancel", { ticket }).catch(() => {});
+      if (ticket) catalogPost("cancel", { ticket }).catch(() => refreshCatalog());
       ticket = null;
       popup?.close();
       popup = null;
@@ -3364,10 +3419,17 @@
       popup = null;
       token.value = file.value = "";
       loadState().catch(() => {});
-      if (!box.isConnected) return;
+      if (!box.isConnected) { refreshCatalog(); return; }
       Object.assign(connectionInfo, reply);
       form.remove();
       footer.remove();
+      const saved = reply.connected.find(s => s.id === reply.id);
+      if (saved && !saved.enabled) {
+        $("service-status").textContent = tr("Off", "Вимкнено");
+        result.replaceChildren(note(tr("Access updated. The connection is still disabled.", "Доступ оновлено. Підключення залишається вимкненим.")),
+          action(tr("Manage tools", "Керувати інструментами"), advanced));
+        return;
+      }
       $("service-status").textContent = tr("Connected", "Підключено");
       result.classList.add("ok");
       result.replaceChildren(el("strong", { text: tr("Connected · ", "Підключено · ") + t("mcp_tools").replace("#", reply.count) }),
@@ -3376,15 +3438,23 @@
     async function poll() {
       const current = ticket;
       try {
-        const reply = await catalogPost("finish", { ticket });
-        if (ticket !== current) return;
+        const reply = await catalogPost("finish", { ticket, resume: true });
+        if (ticket !== current) { if (!reply.pending) refreshCatalog(); return; }
+        retries = 0;
+        recovery.textContent = "";
         if (reply.pending) timer = setTimeout(poll, 1400);
         else done(reply);
-      } catch (e) { if (ticket === current) fail(e); }
+      } catch (e) {
+        if (ticket !== current) return;
+        if (e.status && e.status < 500 && ![408, 429].includes(e.status)) { fail(e); return; }
+        recovery.textContent = tr("Connection interrupted. Retrying…", "Зв’язок перервався. Повторюю спробу…");
+        timer = setTimeout(poll, Math.min(12000, 1200 * 2 ** Math.min(retries++, 4)));
+      }
     }
     async function start() {
       const auth = service.auth || method.value;
-      const data = { service: id, being: resident.value };
+      const data = target ? { service: id, replace_id: target.id, revision: target.revision } :
+        { service: id, being: resident.value };
       if (custom) Object.assign(data, { name: name.value.trim(), url: service.url || address.value.trim(), auth });
       if (auth === "key" || auth === "bearer") data.token = token.value.trim();
       if (custom && auth === "key") data.header = header.value.trim();
@@ -3412,15 +3482,17 @@
         const reply = await catalogPost("connect", data);
         if (!reply.ticket) { done(reply); return; }
         ticket = reply.ticket;
+        retries = 0;
+        recovery.textContent = "";
         if (!box.isConnected) { cancel(); return; }
         if (!window.isSecureContext) throw Error("origin");
-        const target = new URL(reply.authorize);
-        if (target.protocol !== "https:") throw Error("registration");
-        if (popup && !popup.closed) popup.location.replace(target.href);
+        const signInURL = new URL(reply.authorize);
+        if (signInURL.protocol !== "https:") throw Error("registration");
+        if (popup && !popup.closed) popup.location.replace(signInURL.href);
         result.replaceChildren(note(popup && !popup.closed ?
           tr("Confirm access in the service, then return here.", "Підтвердь доступ у сервісі й повернись сюди.") :
           tr("Sign in using the link below, then return here.", "Увійди за посиланням нижче й повернись сюди.")),
-          linkOut(target.href, tr("Open sign-in", "Відкрити вхід")), action(tr("Cancel", "Скасувати"), () => {
+          linkOut(signInURL.href, tr("Open sign-in", "Відкрити вхід")), recovery, action(tr("Cancel", "Скасувати"), () => {
             cancel(); form.hidden = footer.hidden = false; connect.disabled = false; result.replaceChildren();
           }));
         timer = setTimeout(poll, 1000);

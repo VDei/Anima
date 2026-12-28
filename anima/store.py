@@ -562,7 +562,16 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
 CREATE TABLE IF NOT EXISTS mcp_access (
     server_id INTEGER PRIMARY KEY REFERENCES mcp_servers(id) ON DELETE CASCADE,
     service TEXT NOT NULL,
-    sealed BLOB
+    sealed BLOB,
+    revision INTEGER NOT NULL DEFAULT 1,
+    method TEXT NOT NULL DEFAULT '',
+    needs_login INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS mcp_confirmations (
+    approval_id INTEGER PRIMARY KEY REFERENCES pending_approvals(id) ON DELETE CASCADE,
+    server_id INTEGER NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+    sealed BLOB NOT NULL
 );
 """
 
@@ -751,6 +760,11 @@ class Store:
                     "OR NEW.source != OLD.source OR NEW.speaker != OLD.speaker OR NEW.authority != OLD.authority BEGIN "
                     "SELECT RAISE(ABORT, 'Memory content is immutable'); END"
                 )
+            access_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(mcp_access)")}
+            for column, definition in (("revision", "INTEGER NOT NULL DEFAULT 1"), ("method", "TEXT NOT NULL DEFAULT ''"),
+                                       ("needs_login", "INTEGER NOT NULL DEFAULT 0")):
+                if column not in access_cols:
+                    self.conn.execute(f"ALTER TABLE mcp_access ADD COLUMN {column} {definition}")
             mcp_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(mcp_servers)").fetchall()}
             if "social" not in mcp_cols:
                 self.conn.execute("ALTER TABLE mcp_servers ADD COLUMN social INTEGER NOT NULL DEFAULT 0")

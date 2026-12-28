@@ -35,7 +35,7 @@ from ..config import Config, _read_dotenv
 from ..core.habits import cut_short
 from ..store import Store, parse_row_id, utc_now
 from .connectors import command_here, names_a_place_here, needs_a_shell, wrap_untrusted_external
-from . import mcp_access
+from . import google_mcp, mcp_access
 from .web import (
     _NoRedirectHandler, _is_public_url, _read_bounded, contains_likely_secret, deadline_handlers, plain_http_refusal, proxy_handlers,
     redact_all_secrets, redact_known_secrets,
@@ -234,10 +234,16 @@ class MCPManager:
     def __init__(self, store: Store, config: Config) -> None:
         self.store = store
         self.config = config
+        self.approvals = None
+        self._challenge_lock = threading.Lock()
+        self._challenges: dict[int, tuple[int, float, dict]] = {}
         self.on_change: Callable[[], None] = lambda: None
 
     def _decode_row(self, row: dict[str, Any]) -> dict[str, Any]:
         out = dict(row)
+        if out.get("access_revision") is None:
+            out.pop("access_revision", None)
+            out.pop("access_service", None)
         for field, fallback in (("args", []), ("env_keys", []), ("headers", {}), ("tools_cache", []), ("allowed_beings", [])):
             try:
                 val = json.loads(out.get(field) or "")
@@ -279,14 +285,16 @@ class MCPManager:
             return None
         # Tool calls normally carry names, including numeric ones. Stored
         # row IDs stay integers and must never fall back to another server.
+        query = ("SELECT s.*, a.revision AS access_revision, a.service AS access_service FROM mcp_servers s "
+                 "LEFT JOIN mcp_access a ON a.server_id=s.id WHERE ")
         if isinstance(ref, str):
-            row = self.store.query_one("SELECT * FROM mcp_servers WHERE lower(name) = lower(?) LIMIT 1", (s,))
+            row = self.store.query_one(query + "lower(s.name) = lower(?) LIMIT 1", (s,))
             srv = self._decode_row(row) if row else None
         else:
             row_id = parse_row_id(s)
             if row_id is None:
                 return None
-            row = self.store.query_one("SELECT * FROM mcp_servers WHERE id = ?", (row_id,))
+            row = self.store.query_one(query + "s.id = ?", (row_id,))
             srv = self._decode_row(row) if row else None
         if srv and being_id and not self.can_access(srv, being_id):
             return None
@@ -495,11 +503,25 @@ class MCPManager:
             self.store.after_commit(self.on_change)
         return self._decode_row(dict(row)) if row else None
 
+    def login_hints(self, srv: dict) -> dict:
+        """A tool may request access even when listing tools is public."""
+        with self._challenge_lock:
+            entry = self._challenges.get(srv["id"])
+            if entry and entry[0] == srv.get("access_revision") and entry[1] > time.monotonic():
+                return entry[2]
+        return {}
+
+    def clear_confirmations(self, sid: int) -> None:
+        google_mcp.clear(self.store, sid)
+        with self._challenge_lock:
+            self._challenges.pop(sid, None)
+
     def remove_server(self, ref: str | int) -> bool:
         srv = self.get_server(ref)
         if not srv:
             return False
         with self.store.tx() as c:
+            self.clear_confirmations(int(srv["id"]))
             cur = c.execute("DELETE FROM mcp_servers WHERE id = ?", (int(srv["id"]),))
             self.store.after_commit(self.on_change)
             return cur.rowcount > 0
@@ -532,7 +554,7 @@ class MCPManager:
                     secrets.append(val)
         return env, secrets
 
-    def _http_headers(self, srv: dict[str, Any]) -> tuple[dict[str, str], list[str]]:
+    def _http_headers(self, srv: dict[str, Any], *, conservative: bool = True) -> tuple[dict[str, str], list[str]]:
         """The headers that carry variables of the home, and which of the values are keys. `X-MCP-Readonly: true` beside a key is none."""
         named = srv.get("headers") or {}
         headers = {header: val for header, name in named.items() if (val := self._resolve_secret(str(name)))}
@@ -541,7 +563,9 @@ class MCPManager:
         if "Authorization" not in headers and len(srv.get("env_keys") or []) == 1 and (tok := self._resolve_secret(str(srv["env_keys"][0]))):
             headers["Authorization"] = f"Bearer {tok}"
             keys.append(tok)
-        keys = keys or [val for val in headers.values() if len(val) >= 6]  # none is named like a key, so each may be one
+        # Mask unclassified values in prose, but do not rewrite ordinary tool selectors in schemas.
+        if conservative and not keys:
+            keys = [val for val in headers.values() if len(val) >= 6]
         return headers, keys + [word for val in keys if len(word := val.rpartition(" ")[2]) >= 6]  # also without the `Bearer` before it
 
     def _secrets(self, srv: dict[str, Any]) -> list[str]:
@@ -721,6 +745,7 @@ class MCPManager:
             ok, reason = _is_public_url(url, resolve_dns=True, check_query_secrets=False)
             if not ok:
                 raise RuntimeError(f"MCP HTTP URL blocked: {reason}")
+        google = str(srv.get("access_service", "")).startswith("google-")
         headers, secrets = self._http_headers(srv)
         extra, keys = mcp_access.headers_for(self.store, srv)
         headers.update(extra)
@@ -747,6 +772,10 @@ class MCPManager:
         def post_rpc(method: str, params: dict[str, Any], *, is_notification: bool = False) -> dict[str, Any]:
             nonlocal session_id, seq
             hdrs = dict(base_headers)
+            if google:
+                params = google_mcp.request(hdrs, method, params)
+                if params.get("requestState"):
+                    secrets.append(params["requestState"])
             if session_id:
                 hdrs["Mcp-Session-Id"] = session_id
             if is_notification:
@@ -768,7 +797,7 @@ class MCPManager:
             try:
                 with send(req, left) as resp:
                     sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
-                    if sid:
+                    if sid and not google:
                         session_id = sid.strip()
                     if is_notification:
                         return {}
@@ -796,6 +825,11 @@ class MCPManager:
                         exc.close()
                     except Exception:
                         pass
+                if exc.code == 401 or (exc.code == 403 and "insufficient_scope" in str((exc.headers or {}).get("WWW-Authenticate"))):
+                    mcp_access.require_login(self.store, srv)
+                    if srv.get("access_service") == "custom" and (hints := mcp_access.challenge(exc)):
+                        with self._challenge_lock:
+                            self._challenges[srv["id"]] = (srv["access_revision"], time.monotonic() + 600, hints)
                 unsure = _unsure(method) if exc.code == 408 or exc.code >= 500 else ""
                 sign_in = (" This server offers a sign-in in the browser (OAuth). Check Settings → Connections for supported sign-in methods."
                            if exc.code == 401 and "resource_metadata" in str((exc.headers or {}).get("WWW-Authenticate") or "") else "")
@@ -816,6 +850,8 @@ class MCPManager:
             return res if isinstance(res, dict) else {"value": res}
 
         try:
+            if google:
+                return [_ask(post_rpc, m, p) for m, p in requests], secrets
             base_headers["MCP-Protocol-Version"] = re.sub(r"[^\w.-]", "", _shake_hands(post_rpc))[:40]
             try:
                 post_rpc("notifications/initialized", {}, is_notification=True)
@@ -824,7 +860,7 @@ class MCPManager:
             return [_ask(post_rpc, m, p) for m, p in requests], secrets
         except Exception as exc:
             if keys:
-                raise RuntimeError(self._redact(str(exc), keys)) from None
+                raise RuntimeError(self._redact(str(exc), secrets)) from None
             raise
         finally:
             if session_id:  # otherwise the server keeps what belongs to it, for example an open browser
@@ -847,23 +883,27 @@ class MCPManager:
                 out = out.replace(sec, "[REDACTED]")
         return redact_known_secrets(out)
 
-    def _redact_all(self, value: Any, secrets: list[str]) -> Any:
+    def _redact_schema(self, value: Any, secrets: list[str], identifiers: list[str]) -> Any:
         if isinstance(value, dict):
-            return {self._redact(key, secrets): self._redact_all(item, secrets) for key, item in value.items()}
+            return {self._redact(key, identifiers): self._redact_schema(
+                item, identifiers if key == "required" and isinstance(item, list) else secrets, identifiers)
+                    for key, item in value.items()}
         if isinstance(value, list):
-            return [self._redact_all(item, secrets) for item in value]
+            return [self._redact_schema(item, secrets, identifiers) for item in value]
         return self._redact(value, secrets) if isinstance(value, str) else value
 
-    def _compact_tools(self, res_list: list[dict], secrets: list[str]) -> list[dict]:
+    def _compact_tools(self, res_list: list[dict], secrets: list[str], identifiers: list[str] | None = None) -> list[dict]:
+        if identifiers is None:
+            identifiers = secrets
         raw_tools = (res_list[0] or {}).get("tools") if res_list else []
         compact: list[dict[str, Any]] = []
         if isinstance(raw_tools, list):
             for t in raw_tools[:MAX_MCP_TOOLS]:
                 if isinstance(t, dict) and t.get("name"):
                     compact.append({
-                        "name": self._redact(str(t["name"]), secrets)[:128],  # the standard allows no more, and she could not call one that is cut
+                        "name": self._redact(str(t["name"]), identifiers)[:128],  # the standard allows no more, and she could not call one that is cut
                         "description": cut_short(self._redact(str(t.get("description") or ""), secrets), 4000),
-                        "inputSchema": self._redact_all(t["inputSchema"], secrets) if isinstance(t.get("inputSchema"), dict) else {},
+                        "inputSchema": self._redact_schema(t["inputSchema"], secrets, identifiers) if isinstance(t.get("inputSchema"), dict) else {},
                     })
         compact = json.loads(json.dumps(compact, ensure_ascii=False).encode("utf-8", "replace"))  # half an emoji cannot be saved
         return compact
@@ -882,7 +922,11 @@ class MCPManager:
         try:
             res_list, run_secrets = self._run_requests(srv, [("tools/list", {})], timeout=timeout)
             secrets.extend(run_secrets)
-            compact = self._compact_tools(res_list, secrets)
+            identifiers = None
+            if srv["headers"] and not srv.get("access_revision"):
+                # Legacy HTTP servers may select a toolset by a plain header value such as "search".
+                identifiers = self._http_headers(srv, conservative=False)[1] + self._build_scoped_env(srv["env_keys"])[1]
+            compact = self._compact_tools(res_list, secrets, identifiers)
             self._note(srv, compact, "")
             return {"ok": True, "server": srv["name"], "tools_count": len(compact), "tools": compact}
         except Exception as exc:
@@ -894,7 +938,7 @@ class MCPManager:
         """Save what a server has answered, unless its entry has been changed in the meantime."""
         with self.store.tx() as c:
             now = self.get_server(srv["id"])
-            if not now or any(now[key] != srv[key] for key in ("transport", "command", "args", "url", "env_keys", "headers")):
+            if not now or now.get("access_revision") != srv.get("access_revision") or any(now[key] != srv[key] for key in ("transport", "command", "args", "url", "env_keys", "headers")):
                 return
             c.execute("UPDATE mcp_servers SET tools_cache = ?, last_error = ?, updated_at = ? WHERE id = ?",
                       (json.dumps(now["tools_cache"] if tools is None else tools, ensure_ascii=False), error, utc_now(), int(srv["id"])))
@@ -1013,12 +1057,22 @@ class MCPManager:
                 )
         secrets = self._secrets(srv)
         try:
-            res_list, run_secrets = self._run_requests(
-                srv,
-                [("tools/call", {"name": clean_tool, "arguments": arguments if isinstance(arguments, dict) else {}})],
-                timeout=timeout,
-            )
+            params = {"name": clean_tool, "arguments": arguments if isinstance(arguments, dict) else {}}
+            google = str(srv.get("access_service", "")).startswith("google-")
+            if google and being_id:
+                params, notice = google_mcp.resume(self.store, srv, being_id, params)
+                if notice:
+                    return notice
+            res_list, run_secrets = self._run_requests(srv, [("tools/call", params)], timeout=timeout)
             secrets.extend(run_secrets)
+            if google and res_list and res_list[0].get("resultType") == "input_required":
+                if self.approvals and being_id and not srv["social"]:
+                    try:
+                        return google_mcp.ask(self.approvals, srv, being_id, params, res_list[0],
+                                              lambda msg: self._redact(msg, secrets))
+                    except Exception:
+                        pass
+                return "Google requires confirmation. No action was taken."
             error = ""
         except Exception as exc:
             error = cut_short(self._redact(str(exc), secrets + self._written_openly(srv)), 1000) or type(exc).__name__

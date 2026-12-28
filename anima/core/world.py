@@ -184,6 +184,7 @@ class World:
         self.email_channel = EmailChannel(self)
         self.connectors.email_channel = self.email_channel
         self.approvals = ApprovalQueue(self)
+        self.mcp.approvals = self.approvals
         self.proactive = ProactiveLifeEngine(self)
         self.subagents = SubagentRunner(self)
         self.cli_agents = CliAgentRunner(self)

@@ -12,6 +12,7 @@ import urllib.error
 from urllib.parse import urlencode, urlsplit
 
 from ..tools import mcp_access as access
+from . import mcp_oauth
 
 REGISTRY = "https://registry.modelcontextprotocol.io/v0.1/servers"
 CALLBACK = "/connect/return/"
@@ -104,29 +105,6 @@ def search(query: str, cursor: str) -> dict:
     return {"items": list(items.values())[:50], "cursor": _text((page.get("metadata") or {}).get("nextCursor"), 2048)}
 
 
-def _register(url: str, redirect: str) -> tuple[str, dict, str, bool]:
-    """Automatic registration is limited to public clients on the selected origin."""
-    origin = "https://" + urlsplit(url).netloc
-    doc = access.fetch_json(origin + "/.well-known/oauth-authorization-server")
-    if (doc.get("issuer", "").rstrip("/") != origin or "S256" not in doc.get("code_challenge_methods_supported", [])
-            or "none" not in doc.get("token_endpoint_auth_methods_supported", ["none"])):
-        raise CatalogError("registration")
-    for field in ("authorization_endpoint", "registration_endpoint", "token_endpoint"):
-        if not access.endpoint(doc.get(field)) or urlsplit(doc[field]).netloc != urlsplit(url).netloc:
-            raise CatalogError("registration")
-    grants = ["authorization_code"]
-    if "refresh_token" in doc.get("grant_types_supported", []):
-        grants.append("refresh_token")
-    app = access.fetch_json(doc["registration_endpoint"], payload={
-        "client_name": "Anima", "redirect_uris": [redirect], "grant_types": grants,
-        "response_types": ["code"], "token_endpoint_auth_method": "none",
-    })
-    if app.get("token_endpoint_auth_method", "none") != "none":
-        raise CatalogError("registration")
-    client = {"client_id": access.token(app["client_id"]), "token_endpoint": doc["token_endpoint"], "resource": url}
-    return doc["authorization_endpoint"], client, doc["issuer"], bool(doc.get("authorization_response_iss_parameter_supported"))
-
-
 def _redirect(origin: str, service: str) -> str:
     if not re.fullmatch(r"https://[a-zA-Z0-9._-]+(?::\d+)?|http://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?", origin):
         raise CatalogError("origin")
@@ -138,13 +116,19 @@ class Catalog:
         self.world = world
         self.lock = threading.Lock()
         self.pending: dict[str, dict] = {}
+        self.completed: dict[str, tuple] = {}
 
     def overview(self) -> dict:
+        entries = self.world.store.query(
+            "SELECT COALESCE(a.service, 'legacy') AS service, s.id, s.name, s.url, s.enabled, "
+            "s.last_error != '' OR COALESCE(a.needs_login,0) AS trouble, a.needs_login, "
+            "COALESCE(a.revision,0) AS revision, a.method, "
+            "(s.allow_private=0 AND s.env_keys='[]' AND s.headers='{}') AS editable "
+            "FROM mcp_servers s LEFT JOIN mcp_access a ON a.server_id=s.id "
+            "WHERE s.transport='http' ORDER BY s.name")
         return {"catalog": [{"id": key, "name": name, "url": url, "auth": auth}
                             for key, (name, url, auth) in PRESETS.items()],
-                "connected": self.world.store.query(
-                    "SELECT a.service, s.id, s.name, s.url, s.enabled, s.last_error != '' AS trouble "
-                    "FROM mcp_access a JOIN mcp_servers s ON a.server_id=s.id ORDER BY s.name")}
+                "connected": [row for row in entries if access.endpoint(row["url"])]}
 
     def handle(self, action: str, data: dict, origin: str) -> dict:
         if action == "search":
@@ -152,10 +136,26 @@ class Catalog:
         if action == "connect":
             return self.connect(data, origin)
         if action in ("finish", "cancel"):
-            return self.finish(data.get("ticket"), action == "cancel", origin)
+            return self.finish(data.get("ticket"), action == "cancel", origin, resume=data.get("resume") is True)
         raise CatalogError("invalid")
 
+    def _replacement(self, sid: int, revision: int, service: str, url: str) -> dict:
+        if type(sid) is not int or type(revision) is not int:
+            raise CatalogError("changed")
+        srv = self.world.mcp.get_server(sid)
+        entry = self.world.store.query_one("SELECT service FROM mcp_access WHERE server_id=?", (sid,))
+        if (not srv or srv["url"] != url or srv["transport"] != "http" or srv["allow_private"]
+                or srv["env_keys"] or srv["headers"] or (srv.get("access_revision") or 0) != revision
+                or (entry and entry["service"] != service) or (not entry and service != "custom")):
+            raise CatalogError("changed")
+        return srv
+
     def _check(self, spec: dict) -> None:
+        if "_replace" in spec:
+            current = self._replacement(*spec["_replace"])
+            if any(current[k] != spec[k] for k in ("name", "allowed_beings", "social")):
+                raise CatalogError("changed")
+            return
         store = self.world.store
         if not store.query_one("SELECT id FROM beings WHERE id=?", (spec["allowed_beings"][0],)):
             raise CatalogError("resident")
@@ -176,15 +176,23 @@ class Catalog:
         else:
             raise CatalogError("invalid")
         try:
-            spec = self.world.mcp.validate_spec(name=name, transport="http", url=url, resolve_dns=False,
-                                                allowed_beings=[data["being"]])
-            if not spec["allowed_beings"]:
-                raise ValueError()
+            if "replace_id" in data:
+                target = (data["replace_id"], data.get("revision"), service, url)
+                old = self._replacement(*target)
+                spec = self.world.mcp.validate_spec(name=old["name"], transport="http", url=url, resolve_dns=False,
+                                                    allowed_beings=old["allowed_beings"], social=old["social"])
+                spec["_replace"] = target
+            else:
+                spec = self.world.mcp.validate_spec(name=name, transport="http", url=url, resolve_dns=False,
+                                                    allowed_beings=[data["being"]])
+                if not spec["allowed_beings"]:
+                    raise ValueError()
         except (ValueError, KeyError, TypeError):
             raise CatalogError("address") from None
         self._check(spec)
         if method in ("oauth", "google"):
-            return self.authorize(service, method, spec, data, origin)
+            hints = self.world.mcp.login_hints(old) if "_replace" in spec and service == "custom" else None
+            return self.authorize(service, method, spec, data, origin, hints=hints)
         auth = {}
         if method in ("bearer", "key"):
             try:
@@ -202,17 +210,21 @@ class Catalog:
             tools = self.probe(spec, auth)
         except CatalogError as exc:
             if method == "auto" and str(exc) == "login":
-                return self.authorize(service, "oauth", spec, data, origin)
+                return self.authorize(service, "oauth", spec, data, origin, hints=exc.hints)
             raise
         return self.install(service, spec, auth, tools)
 
     def probe(self, spec: dict, auth: dict) -> list:
         try:
+            if auth.get("client", {}).get("token_endpoint") == "https://oauth2.googleapis.com/token":
+                spec = {**spec, "access_service": "google-workspace"}
             return self.world.mcp.probe(spec, auth)
         except Exception as exc:
             cause = exc.__cause__ or exc
             if not auth and isinstance(cause, urllib.error.HTTPError) and cause.code == 401:
-                raise CatalogError("login") from None
+                question = CatalogError("login")
+                question.hints = access.challenge(cause)
+                raise question from None
             raise CatalogError("probe") from None
 
     def install(self, service: str, spec: dict, auth: dict, tools: list) -> dict:
@@ -220,15 +232,20 @@ class Catalog:
             raise CatalogError("empty")
         with self.world.store.tx():
             self._check(spec)
-            server = self.world.mcp.add_server(**spec, resolve_dns=False)
+            if "_replace" in spec:
+                server = self._replacement(*spec["_replace"])
+                self.world.mcp.clear_confirmations(server["id"])
+            else:
+                server = self.world.mcp.add_server(**spec, resolve_dns=False)
             try:
                 access.save(self.world.store, server, service, auth)
             except Exception:
                 raise CatalogError("storage") from None
+            server = self.world.mcp.get_server(server["id"])
             self.world.mcp._note(server, tools, "")
         return {"id": server["id"], "count": len(tools), **self.overview()}
 
-    def authorize(self, service: str, method: str, spec: dict, data: dict, origin: str) -> dict:
+    def authorize(self, service: str, method: str, spec: dict, data: dict, origin: str, *, hints: dict | None = None) -> dict:
         google = method == "google"
         route = "google" if google else service
         redirect = _redirect(origin, route)
@@ -255,12 +272,17 @@ class Catalog:
                           scope=" ".join("https://www.googleapis.com/auth/" + s for s in scopes))
         else:
             try:
-                authorize, client, issuer, required = _register(spec["url"], redirect)
+                authorize, client, issuer, required = mcp_oauth.register(
+                    spec["url"], redirect, (hints or {}) if service == "custom" else None)
             except Exception:
                 raise CatalogError("registration") from None
             params["resource"] = spec["url"]
             if service in ("linear", "neon"):
                 params["scope"] = "read"
+        if client.get("scope"):
+            params["scope"] = client["scope"]
+        if params.get("scope"):
+            client.update(scope=params["scope"], read_only=google or service in ("linear", "neon"))
         params["client_id"] = client["client_id"]
         with self.lock:
             self._expire()
@@ -272,6 +294,8 @@ class Catalog:
         return {"authorize": authorize + "?" + urlencode(params), "ticket": ticket}
 
     def _expire(self):
+        now = time.monotonic()
+        self.completed = {t: v for t, v in self.completed.items() if v[0] > now}
         for ticket in list(self.pending):
             if self.pending[ticket]["until"] <= time.monotonic():
                 del self.pending[ticket]
@@ -296,13 +320,23 @@ class Catalog:
                 return bool(item["code"])
         return False
 
-    def finish(self, ticket: str, cancel: bool, origin: str) -> dict:
+    def finish(self, ticket: str, cancel: bool, origin: str, *, resume: bool = False) -> dict:
         with self.lock:
             self._expire()
+            if resume and not cancel and ticket in self.completed:
+                _, owner, sid, revision, count = self.completed[ticket]
+                if owner != origin:
+                    raise CatalogError("expired")
+                state = self.overview()
+                if not any(row["id"] == sid and row["revision"] == revision for row in state["connected"]):
+                    raise CatalogError("changed")
+                return {"id": sid, "count": count, **state}
             item = self.pending.get(ticket)
             if not item or item["origin"] != origin:
                 raise CatalogError("expired")
             if cancel:
+                if item.get("committing"):
+                    raise CatalogError("busy")
                 del self.pending[ticket]
                 return {"cancelled": True}
             if "code" not in item or item.get("finishing"):
@@ -315,15 +349,25 @@ class Catalog:
             try:
                 auth = access.exchange(item["client"], grant_type="authorization_code", code=item["code"],
                                        code_verifier=item["verifier"], redirect_uri=item["redirect"])
+            except access.GrantError:
+                raise CatalogError("permissions") from None
             except Exception:
                 raise CatalogError("exchange") from None
             tools = self.probe(item["spec"], auth)
             # Back or Cancel may have been pressed while the provider was responding.
             with self.lock:
                 self._expire()
-                if not self.pending.pop(ticket, None):
+                if not self.pending.get(ticket):
                     raise CatalogError("expired")
-            return self.install(item["service"], item["spec"], auth, tools)
+                item["committing"] = True
+            response = self.install(item["service"], item["spec"], auth, tools)
+            sid = response["id"]
+            revision = next(row["revision"] for row in response["connected"] if row["id"] == sid)
+            with self.lock:
+                if len(self.completed) >= 128:
+                    self.completed.pop(next(iter(self.completed)))
+                self.completed[ticket] = (time.monotonic() + 180, origin, sid, revision, len(tools))
+            return response
         finally:
             with self.lock:
                 self.pending.pop(ticket, None)

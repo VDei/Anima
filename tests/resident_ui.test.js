@@ -2486,3 +2486,104 @@ test("browser sign-in can be cancelled and Google only sends the chosen web cred
   assert.deepEqual(submitted[1], { service: "google-gmail", being: "primary", client_id: "app", client_secret: "test-secret" });
   assert.equal(await page.textContent("#service-status"), "Connected");
 }));
+
+
+test("custom permissions follow the saved service when replacing its key", () => withPage({}, async (page, base) => {
+  const url = "https://api.githubcopilot.com/mcp/";
+  const listing = { sources: {}, checks: [], agents: {},
+    catalog: [{ id: "github-tools", name: "GitHub MCP", auth: "bearer", url }],
+    connected: [{ service: "custom", name: "Work", id: 8, revision: 3, enabled: 1, method: "bearer", needs_login: 1, url }] };
+  await smallHome(page, base, { state: { ui_language: "en", connectors_enabled: true },
+    others: { "/api/connections": listing } });
+  const sent = [];
+  await page.route(base + "/api/connections/catalog/connect", route => {
+    sent.push(route.request().postDataJSON());
+    listing.connected[0].needs_login = 0;
+    listing.connected[0].revision++;
+    return route.fulfill({ json: { id: 8, count: 2, ...listing } });
+  });
+  await page.click("#btn-settings");
+  await page.click('[data-section="connections"]');
+  await page.fill("#connection-search", "github");
+  const row = page.locator('[data-service="linked-8"]');
+  assert.match(await row.textContent(), /Custom access/);
+  assert.match(await row.textContent(), /Sign in again/);
+  assert.equal(await page.locator('[data-service="github-tools"]').count(), 0);
+  await row.click();
+  await page.click("#service-fields button.primary");
+  assert.equal(await page.locator("#catalog-resident").count(), 0);
+  assert.equal(await page.inputValue("#catalog-method"), "bearer");
+  await page.fill("#catalog-token", "replacement");
+  await page.click("#catalog-connect");
+  await page.waitForSelector(".connection-result.ok");
+  assert.deepEqual(sent, [{ service: "custom", replace_id: 8, revision: 3, name: "", url, auth: "bearer", token: "replacement" }]);
+  await page.click("#connections-back");
+  assert.match(await row.textContent(), /Connected/);
+}));
+
+test("browser sign-in resumes after losing a completion response", () => withPage({}, async (page, base) => {
+  await page.addInitScript(() => { window.open = () => null; });
+  const polls = [], cancelled = [];
+  const url = "https://mcp.notion.com/mcp";
+  const listing = { catalog: [{ id: "notion", name: "Notion", auth: "oauth", url }],
+    connected: [], sources: {}, checks: [], agents: {} };
+  await smallHome(page, base, { state: { ui_language: "en", connectors_enabled: true }, others: { "/api/connections": listing } });
+  await page.route(base + "/api/connections/catalog/connect", route =>
+    route.fulfill({ json: { ticket: "request-1", authorize: "https://example.org/signin" } }));
+  await page.route(base + "/api/connections/catalog/cancel", route => {
+    cancelled.push(route.request().postDataJSON());
+    return route.fulfill({ json: {} });
+  });
+  await page.route(base + "/api/connections/catalog/finish", route => {
+    polls.push(route.request().postDataJSON());
+    if (polls.length === 1) return route.abort();
+    return route.fulfill({ json: { id: 2, count: 4, connected: [{ id: 2, enabled: 1, service: "notion", url }] } });
+  });
+  await page.click("#btn-settings");
+  await page.click('[data-section="connections"]');
+  await page.click('[data-service="notion"]');
+  await page.click("#catalog-connect");
+  await page.waitForSelector(".connection-result.ok", { timeout: 8000 });
+  assert.deepEqual(polls, Array(2).fill({ ticket: "request-1", resume: true }));
+  assert.deepEqual(cancelled, []);
+}));
+
+test("returning to the directory reflects a late connection and disconnect can be retried", () =>
+  withPage({}, async (page, base) => {
+    const url = "https://api.githubcopilot.com/mcp/";
+    const listing = { sources: {}, checks: [], agents: {}, connected: [],
+      catalog: [{ id: "github-tools", name: "GitHub MCP", auth: "bearer", url }] };
+    await smallHome(page, base, { state: { ui_language: "en", connectors_enabled: true },
+      others: { "/api/connections": listing } });
+    let finish, attempts = 0;
+    const pending = new Promise(resolve => { finish = resolve; });
+    await page.route(base + "/api/connections/catalog/connect", async route => {
+      await pending;
+      listing.connected = [{ service: "github-tools", id: 9, enabled: 1, method: "bearer", url }];
+      await route.fulfill({ json: { id: 9, count: 3, ...listing } });
+    });
+    await page.route(base + "/api/mcp/9/delete", route => {
+      if (++attempts === 1) return route.fulfill({ status: 503, json: { error: "busy" } });
+      listing.connected = [];
+      return route.fulfill({ json: { ok: true } });
+    });
+    await page.click("#btn-settings");
+    await page.click('[data-section="connections"]');
+    const card = '[data-service="github-tools"]';
+    await page.click(card);
+    await page.fill("#catalog-token", "example");
+    const started = page.waitForRequest(base + "/api/connections/catalog/connect");
+    await page.click("#catalog-connect");
+    await started;
+    await page.click("#connections-back");
+    finish();
+    await page.waitForSelector(card + ' .connection-status:text("Connected")');
+    await page.click(card);
+    for (let i = 0; i < 2; ++i) {
+      await page.click("#service-fields .row button.danger");
+      await page.click(".connection-result button.danger");
+    }
+    await page.waitForSelector("#catalog-filter");
+    assert.equal(attempts, 2);
+    assert.equal(await page.locator(card + ' .connection-status:text("Connected")').count(), 0);
+  }));

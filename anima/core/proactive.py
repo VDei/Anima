@@ -82,6 +82,9 @@ class ApprovalQueue:
             hdr_line = f"\nHeaders: {', '.join(f'{k}<-${v}' for k, v in hdrs.items())}" if hdrs else ""
             note = "" if trans == "http" else f"\n{COMMAND_ONLY}"
             return f"MCP Server for {scope}: {name} ({trans}{priv})\nTarget: {target}{holds}\nEnv keys: {envs}{hdr_line}{note}"
+        if atype == "google_mcp":
+            question = str(payload.get("question", ""))
+            return question if max_body is None else question[:max_body]
         if atype == "add_connector":
             kind = str(payload.get("kind") or "")
             val = str(payload.get("value") or "")
@@ -189,7 +192,7 @@ class ApprovalQueue:
             "created_at": now,
         }
         self.store.log_event("approval_requested", {"id": aid, "action_type": atype, "summary": summ[:160]}, being_id=being_id)
-        self.world.publish("approval_requested", item)
+        self.store.after_commit(lambda: self.world.publish("approval_requested", item))
         return item
 
     def list(
@@ -515,6 +518,8 @@ class ApprovalQueue:
                     decision += f"\nReview the original request with get_approval(approval_id={approval_id})."
                     if status == "approved":
                         decision += " Approval recorded. Execution remains pending. Stay within the reviewed scope."
+                if action == "google_mcp" and status == "approved":
+                    decision += " Repeat the original MCP tool with identical arguments to use this one-time decision."
                 # She wakes up without the conversation in which she asked, so tell her what it was. Short enough for
                 # several decisions in one waking; get_approval has the rest.
                 body = 300 if action == "send_email" else None

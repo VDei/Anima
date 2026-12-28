@@ -6,6 +6,7 @@ import json
 import re
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -14,6 +15,23 @@ from ..store import Store
 from .web import _is_public_url, _NoRedirectHandler, _read_bounded, contains_likely_secret, deadline_handlers
 
 _REFRESH = threading.Lock()
+
+
+def challenge(error: urllib.error.HTTPError) -> dict:
+    """Take only the Bearer discovery hints. Never reuse arbitrary response headers."""
+    raw = str((error.headers or {}).get("WWW-Authenticate", ""))
+    if len(raw) > 4096:
+        return {}
+    match = re.search(r"(?:^|,)\s*Bearer\s+", raw, re.I)
+    hints = {}
+    if match:
+        for field in urllib.request.parse_http_list(raw[match.end():]):
+            name, sep, value = field.partition("=")
+            if not sep or " " in name.strip():
+                break
+            if name.strip().lower() in ("resource_metadata", "scope"):
+                hints[name.strip().lower()] = value.strip().strip('"')
+    return hints
 
 
 def endpoint(value: object) -> bool:
@@ -50,11 +68,23 @@ def token(value: object) -> str:
     return value
 
 
+class GrantError(ValueError):
+    """The provider did not grant the access the owner selected."""
+
+
 def exchange(client: dict, **grant: str) -> dict:
     params = {k: client[k] for k in ("client_id", "client_secret", "resource") if k in client}
     reply = fetch_json(client["token_endpoint"], form={**params, **grant})
     if str(reply.get("token_type", "Bearer")).lower() != "bearer" or "error" in reply:
         raise ValueError("Authorization failed.")
+    # OAuth permits omitting scope for an unchanged grant. Never infer it from tools/list.
+    requested = set(client.get("scope", "").split())
+    granted = reply.get("scope", client.get("granted", client.get("scope", "")))
+    if not isinstance(granted, str) or not requested.issubset(granted.split()):
+        raise GrantError("Incomplete grant.")
+    if client.get("read_only") and set(granted.split()) != requested:
+        raise GrantError("Unexpected permissions.")
+    client = {**client, "granted": granted}
     expiry = time.time() + max(1, int(reply["expires_in"])) if "expires_in" in reply else None
     refresh = reply.get("refresh_token") or grant.get("refresh_token")
     return {"client": client, "token": token(reply["access_token"]), "expires": expiry,
@@ -74,9 +104,19 @@ def _unlock(srv: dict, sealed: bytes) -> dict:
 
 
 def save(store: Store, srv: dict, service: str, access: dict) -> None:
+    method = ("oauth" if "client" in access else "key" if "header" in access else "bearer" if access else "public")
+    sealed = _seal(srv, access) if access else None
     with store.tx() as c:
-        c.execute("INSERT INTO mcp_access(server_id, service, sealed) VALUES(?,?,?)",
-                  (srv["id"], service, _seal(srv, access) if access else None))
+        c.execute("INSERT INTO mcp_access(server_id, service, sealed, method) VALUES(?,?,?,?) "
+                  "ON CONFLICT(server_id) DO UPDATE SET service=excluded.service, sealed=excluded.sealed, "
+                  "method=excluded.method, revision=revision+1, needs_login=0", (srv["id"], service, sealed, method))
+
+
+def require_login(store: Store, srv: dict) -> None:
+    if srv.get("access_revision"):
+        with store.tx() as c:
+            c.execute("UPDATE mcp_access SET needs_login=1 WHERE server_id=? AND revision=?",
+                      (srv["id"], srv["access_revision"]))
 
 
 def google_client(store: Store) -> dict | None:
@@ -94,7 +134,9 @@ def google_client(store: Store) -> dict | None:
 
 
 def _load(store: Store, srv: dict) -> dict:
-    row = store.query_one("SELECT sealed FROM mcp_access WHERE server_id=?", (srv["id"],))
+    row = store.query_one("SELECT sealed, revision FROM mcp_access WHERE server_id=?", (srv["id"],))
+    if srv.get("access_revision") != (row["revision"] if row else None):
+        raise ValueError("Connection changed.")
     if not row or not row["sealed"]:
         return {}
     access = _unlock(srv, row["sealed"])
@@ -102,14 +144,20 @@ def _load(store: Store, srv: dict) -> dict:
         return access
     # Re-read after waiting. Providers may rotate refresh tokens on every exchange.
     with _REFRESH:
-        row = store.query_one("SELECT sealed FROM mcp_access WHERE server_id=?", (srv["id"],))
+        row = store.query_one("SELECT sealed FROM mcp_access WHERE server_id=? AND revision=?",
+                              (srv["id"], srv["access_revision"]))
         if not row:
             raise ValueError("Disconnected.")
         access = _unlock(srv, row["sealed"])
         if access.get("expires") and access["expires"] <= time.time() + 45:
             if not access.get("refresh"):
-                raise ValueError("Sign in again.")
-            access = exchange(access["client"], grant_type="refresh_token", refresh_token=access["refresh"])
+                raise GrantError("Sign in again.")
+            try:
+                access = exchange(access["client"], grant_type="refresh_token", refresh_token=access["refresh"])
+            except urllib.error.HTTPError as error:
+                if error.code in (400, 401, 403):
+                    raise GrantError("Sign in again.") from None
+                raise
             sealed = _seal(srv, access)
             with store.tx() as c:
                 if not c.execute("UPDATE mcp_access SET sealed=? WHERE server_id=? AND sealed=?",
@@ -131,5 +179,8 @@ def headers_for(store: Store, srv: dict) -> tuple[dict, list[str]]:
         if access.get("github_readonly"):
             headers["X-MCP-Readonly"] = "true"
         return headers, [key]
+    except GrantError:
+        require_login(store, srv)
+        raise RuntimeError("Cannot renew access with the requested permissions. Reconnect in Settings.") from None
     except Exception:
         raise RuntimeError("Cannot unlock or renew this connection. Reconnect in Settings.") from None
