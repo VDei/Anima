@@ -191,7 +191,14 @@ class Catalog:
             raise CatalogError("address") from None
         self._check(spec)
         if method in ("oauth", "google"):
-            hints = self.world.mcp.login_hints(old) if "_replace" in spec and service == "custom" else None
+            hints = None
+            if "_replace" in spec and service == "custom":
+                hints = dict(self.world.mcp.login_hints(old))
+                if not hints.get("scope"):
+                    try:
+                        hints["scope"] = access.previous_options(self.world.store, old).get("scope", "")
+                    except Exception:
+                        raise CatalogError("storage") from None
             return self.authorize(service, method, spec, data, origin, hints=hints)
         auth = {}
         if method in ("bearer", "key"):
@@ -201,6 +208,11 @@ class Catalog:
                 raise CatalogError("key") from None
             if method == "key":
                 header = {"context7": "CONTEXT7_API_KEY", "developer-knowledge": "X-Goog-Api-Key"}.get(service, data.get("header", ""))
+                if header == "" and "_replace" in spec and service == "custom":
+                    try:
+                        header = access.previous_options(self.world.store, old).get("header", "")
+                    except Exception:
+                        raise CatalogError("storage") from None
                 if not isinstance(header, str) or len(header) > 80 or not KEY_HEADER.fullmatch(header):
                     raise CatalogError("header")
                 auth["header"] = header
@@ -243,7 +255,7 @@ class Catalog:
                 raise CatalogError("storage") from None
             server = self.world.mcp.get_server(server["id"])
             self.world.mcp._note(server, tools, "")
-        return {"id": server["id"], "count": len(tools), **self.overview()}
+            return {"id": server["id"], "count": len(tools), **self.overview()}
 
     def authorize(self, service: str, method: str, spec: dict, data: dict, origin: str, *, hints: dict | None = None) -> dict:
         google = method == "google"
@@ -259,7 +271,7 @@ class Catalog:
                 if data.get("client_id") or data.get("client_secret"):
                     client = {k: access.token(data[k]) for k in ("client_id", "client_secret")}
                 else:
-                    client = access.google_client(self.world.store)
+                    client = access.google_client(self.world.store, data.get("replace_id"))
                 if not client:
                     raise ValueError()
             except (KeyError, ValueError):

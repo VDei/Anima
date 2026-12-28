@@ -565,7 +565,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         ),
         "parameters": _schema(
             {
-                "action": {"type": "string", "enum": ["list", "tools", "sync", "call", "visit", "propose"], "description": "MCP action."},
+                "action": {"type": "string", "enum": ["list", "tools", "sync", "call", "resume", "visit", "propose"], "description": "MCP action."},
+                "approval_id": {"type": "integer", "description": "For resume only. Complete your confirmed Google request once, using its original arguments."},
                 "server": {"type": "string", "description": "Registered MCP server name (for tools/sync/call/visit)."},
                 "server_id": {"type": "integer", "description": "Row ID instead of a server name, if known."},
                 "tool": {"type": "string", "description": "Tool name exposed by the MCP server (for call, or for tools to see the types of its arguments)."},
@@ -1944,6 +1945,11 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 return (f"{'The first ' if len(tools) >= MAX_MCP_TOOLS else ''}{len(tools)} tools of '{srv['name']}' "
                         "(? marks optional arguments, tool='name' shows one with its types and its whole description):\n"
                         + wrap_untrusted_external(f"mcp:{srv['name']}:tools", "\n".join(lines)) + no_value(srv) + social_note)
+            if act == "resume":
+                aid = parse_row_id(args.get("approval_id"))
+                if aid is None:
+                    return "MCP tool confirmation needs a valid approval_id."
+                return ctx.mcp.resume_tool(aid, ctx.being_id)
             if act == "call":
                 arguments = json_as_text(args.get("arguments"), "{")
                 if str(arguments).strip().lower() in ("", "null", "none"):  # some models fill every field

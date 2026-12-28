@@ -35,36 +35,78 @@ def _binding(srv: dict, resident: str, params: dict) -> str:
                       sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def resume(store: Store, srv: dict, resident: str, params: dict) -> tuple[dict, str]:
-    """Only a matching call by the original resident can consume a decision, at most once."""
+def expire(store: Store) -> None:
+    now = time.time()
+    if not store.query_one("SELECT 1 FROM mcp_confirmations WHERE expires_at<=? LIMIT 1", (now,)):
+        return
+    with store.tx() as c:
+        c.execute("UPDATE pending_approvals SET status='expired' WHERE status IN ('pending','approved') "
+                  "AND id IN (SELECT approval_id FROM mcp_confirmations WHERE expires_at<=?)", (now,))
+        c.execute("DELETE FROM mcp_confirmations WHERE expires_at<=?", (now,))
+
+
+def _open(row) -> dict:
+    data = json.loads(credentials._cipher(create=False).decrypt(row["sealed"]))
+    if data["id"] != row["id"] or data["until"] <= time.time():
+        raise ValueError("This confirmation is no longer available.")
+    return data
+
+
+def approved_request(store: Store, aid: int, resident: str) -> tuple:
+    """A later waking may know only the approval number. Keep the arguments on the host."""
+    expire(store)
+    row = store.query_one(
+        "SELECT a.id, g.sealed FROM pending_approvals a JOIN mcp_confirmations g ON g.approval_id=a.id "
+        "WHERE a.id=? AND a.being_id=? AND a.action_type='google_mcp' AND a.status='approved'", (aid, resident))
+    if not row:
+        raise ValueError("Approval not available.")
+    sid, revision, owner, name, arguments = json.loads(_open(row)["binding"])
+    if owner != resident:
+        raise ValueError("Approval not available.")
+    return sid, revision, name, arguments
+
+
+def resume(store: Store, srv: dict, resident: str, params: dict, aid: int | None = None) -> tuple[dict, str]:
+    """Locate a matching decision. Defer consumption until transport and credentials are ready."""
+    expire(store)
     binding = _binding(srv, resident, params)
     with store.tx() as c:
         rows = c.execute(
             "SELECT a.id, a.status, g.sealed FROM pending_approvals a JOIN mcp_confirmations g "
             "ON g.approval_id=a.id WHERE g.server_id=? AND a.being_id=? AND a.action_type='google_mcp' "
-            "ORDER BY a.id DESC", (srv["id"], resident)).fetchall()
-        if not rows:
-            return params, ""
-        cipher = credentials._cipher(create=False)
+            "AND (? IS NULL OR a.id=?) ORDER BY a.id DESC", (srv["id"], resident, aid, aid)).fetchall()
         for row in rows:
-            data = json.loads(cipher.decrypt(row["sealed"]))
-            if data["id"] != row["id"]:
-                raise ValueError("Invalid confirmation.")
-            if data["until"] < time.time():
-                c.execute("UPDATE pending_approvals SET status='expired' WHERE id=? AND status IN ('pending','approved')",
-                          (row["id"],))
-                c.execute("DELETE FROM mcp_confirmations WHERE approval_id=?", (row["id"],))
-                continue
+            data = _open(row)
             if data["binding"] != binding:
                 continue
             if row["status"] == "pending":
                 return params, f"Waiting for creator approval #{row['id']}. Do not repeat this call yet."
-            c.execute("DELETE FROM mcp_confirmations WHERE approval_id=?", (row["id"],))
             if row["status"] != "approved":
+                c.execute("DELETE FROM mcp_confirmations WHERE approval_id=?", (row["id"],))
                 return params, "The creator declined this Google request. Do not retry."
-            return {**params, "requestState": data["state"], "inputResponses": {
-                "approval_choice": {"action": "accept", "content": {"approval_choice": "ALLOW_ONCE"}}}}, ""
+            return {**params, "_confirmation": (row["id"], resident)}, ""
+    if aid is not None:
+        return params, "This confirmation is no longer available."
     return params, ""
+
+
+def claim(manager, srv: dict, params: dict) -> dict:
+    """Claim once before dispatch. Never replay a request with an uncertain outcome."""
+    params = dict(params)
+    aid, resident = params.pop("_confirmation")
+    with manager.store.tx() as c:
+        current = manager.get_server(srv["id"], being_id=resident)
+        if (not current or not current["enabled"] or current["social"]
+                or current.get("access_revision") != srv["access_revision"]):
+            raise ValueError("Connection changed.")
+        row = c.execute("SELECT a.id, g.sealed FROM pending_approvals a JOIN mcp_confirmations g "
+                        "ON g.approval_id=a.id WHERE a.id=? AND g.server_id=? AND a.being_id=? "
+                        "AND a.action_type='google_mcp' AND a.status='approved'", (aid, srv["id"], resident)).fetchone()
+        if not row or (data := _open(row))["binding"] != _binding(srv, resident, params):
+            raise ValueError("Confirmation no longer available.")
+        c.execute("DELETE FROM mcp_confirmations WHERE approval_id=?", (aid,))
+    return {**params, "requestState": data["state"], "inputResponses": {
+        "approval_choice": {"action": "accept", "content": {"approval_choice": "ALLOW_ONCE"}}}}
 
 
 def ask(queue, srv: dict, resident: str, params: dict, result: dict, redact) -> str:
@@ -91,6 +133,6 @@ def ask(queue, srv: dict, resident: str, params: dict, result: dict, redact) -> 
         data = {"id": aid, "binding": _binding(srv, resident, params), "state": state,
                 "until": time.time() + 7 * 86400}
         sealed = credentials._cipher(create=False).encrypt(json.dumps(data).encode())
-        c.execute("INSERT INTO mcp_confirmations(approval_id,server_id,sealed) VALUES(?,?,?)",
-                  (aid, srv["id"], sealed))
-    return f"Google requires creator approval #{aid}. Once approved, call this tool with the same arguments to finish."
+        c.execute("INSERT INTO mcp_confirmations(approval_id,server_id,sealed,expires_at) VALUES(?,?,?,?)",
+                  (aid, srv["id"], sealed, data["until"]))
+    return f"Google requires creator approval #{aid}. Once approved, use mcp(action='resume', approval_id={aid})."

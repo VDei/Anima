@@ -18,6 +18,7 @@ from ..store import Store, parse_row_id, utc_now
 from ..tools.connectors import (
     COMMAND_ONLY, HOLDS_THE_HOME, ROOM_NEEDS_SERVER_MODE, TEXT_ONLY_COMMAND, calendar_address, holds_the_home, names_a_room, needs_a_shell,
 )
+from ..tools import google_mcp
 from ..tools.mcp_client import no_value
 from ..tools.web import _is_public_url, on_the_wire
 from .charter import _wake_time
@@ -199,6 +200,7 @@ class ApprovalQueue:
         self, *, being_id: str | None = None, status: str | None = None,
         limit: int = 25, telegram_after: int | None = None, telegram_destination: str = "",
     ) -> list[dict[str, Any]]:
+        google_mcp.expire(self.store)
         clauses: list[str] = []
         params: list[Any] = []
         if being_id:
@@ -260,6 +262,7 @@ class ApprovalQueue:
     def get(self, approval_id: int, *, being_id: str | None = None) -> dict[str, Any] | None:
         if parse_row_id(approval_id) is None:
             return None
+        google_mcp.expire(self.store)
         row = self.store.query_one(
             "SELECT * FROM pending_approvals WHERE id=? AND (? IS NULL OR being_id=?)",
             (int(approval_id), being_id, being_id),
@@ -323,6 +326,7 @@ class ApprovalQueue:
         with self.store.tx() as c:
             if check_command:
                 check_command()
+            google_mcp.expire(self.store)
             cur = c.execute(
                 "UPDATE pending_approvals SET status = ?, decided_at = ?, decided_by = ? "
                 "WHERE id = ? AND status = 'pending'",
@@ -519,7 +523,7 @@ class ApprovalQueue:
                     if status == "approved":
                         decision += " Approval recorded. Execution remains pending. Stay within the reviewed scope."
                 if action == "google_mcp" and status == "approved":
-                    decision += " Repeat the original MCP tool with identical arguments to use this one-time decision."
+                    decision += f" To finish the original request once, use mcp(action='resume', approval_id={approval_id})."
                 # She wakes up without the conversation in which she asked, so tell her what it was. Short enough for
                 # several decisions in one waking; get_approval has the rest.
                 body = 300 if action == "send_email" else None

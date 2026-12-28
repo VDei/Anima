@@ -244,6 +244,7 @@ class MCPManager:
         if out.get("access_revision") is None:
             out.pop("access_revision", None)
             out.pop("access_service", None)
+            out.pop("access_generation", None)
         for field, fallback in (("args", []), ("env_keys", []), ("headers", {}), ("tools_cache", []), ("allowed_beings", [])):
             try:
                 val = json.loads(out.get(field) or "")
@@ -285,7 +286,8 @@ class MCPManager:
             return None
         # Tool calls normally carry names, including numeric ones. Stored
         # row IDs stay integers and must never fall back to another server.
-        query = ("SELECT s.*, a.revision AS access_revision, a.service AS access_service FROM mcp_servers s "
+        query = ("SELECT s.*, a.revision AS access_revision, a.service AS access_service, "
+                 "a.generation AS access_generation FROM mcp_servers s "
                  "LEFT JOIN mcp_access a ON a.server_id=s.id WHERE ")
         if isinstance(ref, str):
             row = self.store.query_one(query + "lower(s.name) = lower(?) LIMIT 1", (s,))
@@ -485,6 +487,8 @@ class MCPManager:
         new_social = srv["social"] if social is None else bool(social)
         new_beings = srv["allowed_beings"] if allowed_beings is None else self._clean_allowed_beings(allowed_beings)
         with self.store.tx() as c:
+            if new_social != srv["social"] or new_beings != srv["allowed_beings"]:
+                google_mcp.clear(self.store, srv["id"])
             c.execute(
                 "UPDATE mcp_servers SET social = ?, allowed_beings = ?, updated_at = ? WHERE id = ?",
                 (1 if new_social else 0, json.dumps(new_beings, ensure_ascii=False), utc_now(), int(srv["id"])),
@@ -773,6 +777,8 @@ class MCPManager:
             nonlocal session_id, seq
             hdrs = dict(base_headers)
             if google:
+                if "_confirmation" in params:
+                    params = google_mcp.claim(self, srv, params)
                 params = google_mcp.request(hdrs, method, params)
                 if params.get("requestState"):
                     secrets.append(params["requestState"])
@@ -826,8 +832,8 @@ class MCPManager:
                     except Exception:
                         pass
                 if exc.code == 401 or (exc.code == 403 and "insufficient_scope" in str((exc.headers or {}).get("WWW-Authenticate"))):
-                    mcp_access.require_login(self.store, srv)
-                    if srv.get("access_service") == "custom" and (hints := mcp_access.challenge(exc)):
+                    current = mcp_access.require_login(self.store, srv)
+                    if current and srv.get("access_service") == "custom" and (hints := mcp_access.challenge(exc)):
                         with self._challenge_lock:
                             self._challenges[srv["id"]] = (srv["access_revision"], time.monotonic() + 600, hints)
                 unsure = _unsure(method) if exc.code == 408 or exc.code >= 500 else ""
@@ -938,7 +944,8 @@ class MCPManager:
         """Save what a server has answered, unless its entry has been changed in the meantime."""
         with self.store.tx() as c:
             now = self.get_server(srv["id"])
-            if not now or now.get("access_revision") != srv.get("access_revision") or any(now[key] != srv[key] for key in ("transport", "command", "args", "url", "env_keys", "headers")):
+            if not now or any(now.get(key) != srv.get(key) for key in (
+                    "access_revision", "access_generation", "transport", "command", "args", "url", "env_keys", "headers")):
                 return
             c.execute("UPDATE mcp_servers SET tools_cache = ?, last_error = ?, updated_at = ? WHERE id = ?",
                       (json.dumps(now["tools_cache"] if tools is None else tools, ensure_ascii=False), error, utc_now(), int(srv["id"])))
@@ -1025,6 +1032,13 @@ class MCPManager:
 
         return inspect(payload)
 
+    def resume_tool(self, approval_id: int, being_id: str) -> str:
+        try:
+            sid, revision, tool, arguments = google_mcp.approved_request(self.store, approval_id, being_id)
+        except Exception:
+            return "MCP tool confirmation is unavailable, expired or already used."
+        return self.call_tool(sid, tool, arguments, being_id=being_id, confirmation=(approval_id, revision))
+
     def call_tool(
         self,
         server_ref: str | int,
@@ -1034,6 +1048,7 @@ class MCPManager:
         timeout: float = 120.0,
         being_id: str | None = None,
         social_visit: bool = False,
+        confirmation: tuple[int, int] | None = None,
     ) -> str:
         srv = self.get_server(server_ref, being_id=being_id)
         if not srv:
@@ -1059,20 +1074,23 @@ class MCPManager:
         try:
             params = {"name": clean_tool, "arguments": arguments if isinstance(arguments, dict) else {}}
             google = str(srv.get("access_service", "")).startswith("google-")
+            if confirmation and (not google or not being_id or confirmation[1] != srv.get("access_revision")):
+                return "MCP tool confirmation is no longer available."
             if google and being_id:
-                params, notice = google_mcp.resume(self.store, srv, being_id, params)
+                params, notice = google_mcp.resume(self.store, srv, being_id, params, confirmation[0] if confirmation else None)
                 if notice:
-                    return notice
+                    return "MCP tool not run. " + notice
             res_list, run_secrets = self._run_requests(srv, [("tools/call", params)], timeout=timeout)
             secrets.extend(run_secrets)
             if google and res_list and res_list[0].get("resultType") == "input_required":
                 if self.approvals and being_id and not srv["social"]:
                     try:
-                        return google_mcp.ask(self.approvals, srv, being_id, params, res_list[0],
-                                              lambda msg: self._redact(msg, secrets))
+                        notice = google_mcp.ask(self.approvals, srv, being_id, params, res_list[0],
+                                                lambda msg: self._redact(msg, secrets))
+                        return "MCP tool not run. " + notice
                     except Exception:
                         pass
-                return "Google requires confirmation. No action was taken."
+                return "MCP tool not run. Google requires confirmation."
             error = ""
         except Exception as exc:
             error = cut_short(self._redact(str(exc), secrets + self._written_openly(srv)), 1000) or type(exc).__name__

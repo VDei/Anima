@@ -12,6 +12,7 @@ import pytest
 from anima.config import Config
 from anima.core.world import World
 from anima.tools import mcp_access, mcp_client
+from anima.tools.registry import ToolContext, execute_tool
 from anima.web.catalog import CALLBACK, PRESETS, REGISTRY, Catalog, CatalogError
 
 ORIGIN = "http://127.0.0.1:8000"
@@ -126,11 +127,13 @@ def test_custom_key_and_no_private_overrides(catalog, service):
     with pytest.raises(CatalogError, match="resident"):
         start(catalog, "custom", url=url, auth="public", being="unknown")
     assert not service
-    reply = start(catalog, "custom", url=url, auth="key", header="X-Api-Key", token="private-value",
+    reply = start(catalog, "custom", url=url, auth="key", header="X-Work-Api-Key", token="private-value",
                   allow_private=True, social=True)
     row = catalog.world.mcp.get_server(reply["id"])
     assert not row["allow_private"] and not row["social"]
-    assert service[0][1]["X-api-key"] == "private-value"
+    assert service[0][1]["X-work-api-key"] == "private-value"
+    start(catalog, "custom", url=url, auth="key", header="", token="another-value", replace_id=row["id"], revision=1)
+    assert service[-1][1]["X-work-api-key"] == "another-value"
 
 
 @pytest.mark.parametrize("failure", ["probe", "storage", "empty"])
@@ -331,7 +334,7 @@ def test_google_renewal_keeps_the_selected_permissions(catalog, service, monkeyp
     assert [c[2] for c in service] == ["tools/list"]
 
 
-@pytest.mark.parametrize("decision", ["approve", "deny", "replace", "remove"])
+@pytest.mark.parametrize("decision", ["approve", "resume", "deny", "replace", "remove", "expire", "reassign"])
 def test_google_approval_follows_one_resident_and_one_request(catalog, service, monkeypatch, decision):
     monkeypatch.setattr(mcp_access, "fetch_json", Mock(return_value={"access_token": "demo-token"}))
     sid = google_login(catalog)
@@ -347,15 +350,29 @@ def test_google_approval_follows_one_resident_and_one_request(catalog, service, 
     response = {"resultType": "input_required", "requestState": "opaque-state-value",
                 "inputRequests": {"approval_choice": prompt}}
     args = {"file": "A"}
+    ctx = ToolContext(store=world.store, memory=world.memory, being_id="primary", episode_id=None,
+                      rooms_dir=world.config.rooms_dir, config=world.config, mcp=mcp, approvals=world.approvals)
     with monkeypatch.context() as patch:
         patch.setattr(mcp, "_run_requests", Mock(return_value=([response], [])))
-        notice = mcp.call_tool(sid, "lookup", args, being_id="primary")
+        notice = execute_tool(ctx, "mcp", {"action": "call", "server_id": sid, "tool": "lookup", "arguments": args})
+        assert ctx.lookup_verified is False
     assert "approval #" in notice
     row = world.store.query_one("SELECT * FROM pending_approvals WHERE action_type='google_mcp'")
     assert "opaque-state-value" not in json.dumps(row) + notice
     assert b"opaque-state-value" not in world.store.query_one("SELECT sealed FROM mcp_confirmations")["sealed"]
     assert "Waiting" in mcp.call_tool(sid, "lookup", args, being_id="primary")
     assert len(service) == 1
+    if decision in ("expire", "reassign"):
+        if decision == "expire":
+            with world.store.tx() as c:
+                c.execute("UPDATE mcp_confirmations SET expires_at=0")
+        else:
+            mcp.update_policy(sid, allowed_beings=["other"])
+        assert not world.approvals.decide(row["id"], approve=True)["ok"]
+        assert not world.approvals.list(status="pending")
+        assert world.approvals.get(row["id"])["status"] == "expired"
+        assert not world.store.query("SELECT * FROM mcp_confirmations")
+        return
     assert world.approvals.decide(row["id"], approve=decision != "deny")["ok"]
     if decision == "replace":
         assert google_login(catalog, replace_id=sid, revision=1) == sid
@@ -367,8 +384,21 @@ def test_google_approval_follows_one_resident_and_one_request(catalog, service, 
     else:
         assert "read ok" in mcp.call_tool(sid, "lookup", {"file": "B"}, being_id="primary")
         assert "requestState" not in service[-1][3]["params"]
-        assert "read ok" in mcp.call_tool(sid, "lookup", args, being_id="primary")
+        if decision == "resume":
+            request = {"action": "resume", "approval_id": row["id"]}
+            assert "unavailable" in mcp.resume_tool(row["id"], "other")
+            with monkeypatch.context() as patch:
+                patch.setattr(mcp_client, "_is_public_url", lambda *a, **k: (False, "temporarily unavailable"))
+                assert "unavailable" in execute_tool(ctx, "mcp", request)
+            assert len(service) == 2
+            assert "read ok" in execute_tool(ctx, "mcp", request)
+            assert ctx.lookup_verified is True
+            assert "unavailable" in execute_tool(ctx, "mcp", request)
+            assert len(service) == 3
+        else:
+            assert "read ok" in mcp.call_tool(sid, "lookup", args, being_id="primary")
         headers, params = service[-1][1], service[-1][3]["params"]
+        assert params["arguments"] == args and "_confirmation" not in params
         assert headers["Mcp-method"] == "tools/call" and headers["Mcp-name"] == "lookup"
         assert params["_meta"] == meta and params["requestState"] == "opaque-state-value"
         assert params["inputResponses"] == {"approval_choice": {
@@ -444,6 +474,16 @@ def test_sign_in_after_a_public_list_and_protected_call(catalog, service, monkey
     assert "tools/call" not in [c[2] for c in service]
     assert "read ok" in mcp.call_tool(sid, "lookup")
     assert service[-1][1]["Authorization"] == "Bearer next-access"
+    # A new wizard has no cached service challenge. Use the existing grant for this connection.
+    fetch.side_effect = [{"resource": address, "authorization_servers": [HOST]}, METADATA,
+                         {"client_id": "anima-app"}, {"access_token": "another", "scope": "list"}]
+    launch = start(catalog, "custom", url=address, auth="oauth", replace_id=sid, revision=2)
+    params = parse_qs(urlsplit(launch["authorize"]).query)
+    assert params["scope"] == ["read"]
+    assert catalog.callback("custom", {"state": params["state"], "code": ["next"], "iss": [HOST]})
+    with pytest.raises(CatalogError, match="permissions"):
+        catalog.finish(launch["ticket"], False, ORIGIN)
+    assert mcp_access.headers_for(mcp.store, mcp.get_server(sid))[0]["Authorization"] == "Bearer next-access"
 
 
 def test_existing_http_tools_keep_their_selectors(catalog, service, monkeypatch):
@@ -461,3 +501,55 @@ def test_existing_http_tools_keep_their_selectors(catalog, service, monkeypatch)
     result = mcp.sync_tools(sid)
     assert result["tools"][0]["name"] == "search_docs"
     assert result["tools"][0]["inputSchema"] == schema
+
+
+def test_google_reconnect_retains_the_original_client(catalog, service, monkeypatch):
+    monkeypatch.setattr(mcp_access, "fetch_json", Mock(return_value={"access_token": "demo-token"}))
+    sid = google_login(catalog)
+    other = start(catalog, "google-drive", client_id="second-app", client_secret="app-secret-2")
+    state = parse_qs(urlsplit(other["authorize"]).query)["state"]
+    assert catalog.callback("google", {"state": state, "code": ["once"]})
+    catalog.finish(other["ticket"], False, ORIGIN)
+    launch = start(catalog, "google-chat", replace_id=sid, revision=1)
+    assert parse_qs(urlsplit(launch["authorize"]).query)["client_id"] == ["web-client"]
+
+
+def test_token_rotation_preserves_the_connection_and_its_status(catalog, service, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    fetch = Mock(side_effect=[{"access_token": "demo-token", "expires_in": 1, "refresh_token": "refresh"},
+                              {"access_token": "updated", "expires_in": 3600, "refresh_token": "next-refresh"}])
+    monkeypatch.setattr(mcp_access, "fetch_json", fetch)
+    sid = google_login(catalog)
+    mcp = catalog.world.mcp
+    original = mcp.get_server(sid)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda srv: mcp_access.headers_for(mcp.store, srv), [original.copy(), original.copy()]))
+    assert [r[0]["Authorization"] for r in results] == ["Bearer updated"] * 2
+    assert fetch.call_count == 2
+    assert not mcp_access.require_login(mcp.store, original)
+    mcp._note(original, None, "old request")
+    assert not catalog.overview()["connected"][0]["trouble"]
+    assert mcp.get_server(sid)["access_revision"] == original["access_revision"]
+
+
+def test_upgrading_a_saved_google_connection_requests_confirmation(tmp_path, service, monkeypatch):
+    monkeypatch.setattr(mcp_access, "fetch_json", Mock(return_value={"access_token": "demo-token"}))
+    with closing(World(Config(home=tmp_path))) as first:
+        first.ensure_initialized()
+        sid = google_login(Catalog(first))
+        with first.store.tx() as c:
+            c.execute("ALTER TABLE mcp_access RENAME TO previous")
+            c.execute("CREATE TABLE mcp_access(server_id INTEGER PRIMARY KEY REFERENCES mcp_servers(id) "
+                      "ON DELETE CASCADE, service TEXT NOT NULL, sealed BLOB)")
+            c.execute("INSERT INTO mcp_access SELECT server_id,service,sealed FROM previous")
+            c.execute("DROP TABLE previous")
+    with closing(World(Config(home=tmp_path))) as second:
+        second.ensure_initialized()
+        catalog = Catalog(second)
+        assert catalog.overview()["connected"][0]["needs_login"]
+        assert "Reconnect" in second.mcp.call_tool(sid, "lookup")
+        assert len(service) == 1
+        assert google_login(catalog, replace_id=sid, revision=1) == sid
+        assert not catalog.overview()["connected"][0]["needs_login"]
+        assert "read ok" in second.mcp.call_tool(sid, "lookup", being_id="primary")

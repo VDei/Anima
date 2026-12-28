@@ -948,7 +948,9 @@
       ...opts,
     }).catch(() => { throw new Error(t("no_connection")); });
     answered = Date.now();
-    const data = await res.json().catch(() => { throw new Error(`${t("no_connection")} (HTTP ${res.status})`); });  // a proxy answers with a page of its own
+    const data = await res.json().catch(() => {  // A proxy can answer with a page of its own.
+      throw Object.assign(new Error(`${t("no_connection")} (HTTP ${res.status})`), { status: res.status });
+    });
     // A terminal decision consumed the command. Keep its result in Letters
     // and refresh pending approvals even when SMTP could not confirm delivery.
     const decided = path === "/api/message" && data.command === "/approve" && data.reply
@@ -2023,6 +2025,7 @@
   function formatApprovalPayload(item) {
     const p = item?.payload;
     if (!p || typeof p !== "object" || !Object.keys(p).length) return "";
+    if (item.action_type === "google_mcp") return String(p.question || "");
     if (item.action_type === "send_email") {
       const sender = String(p.from || "(unverified)");
       let to = String(p.to || "(missing)");
@@ -3355,7 +3358,9 @@
           tr("Enable the API and create a restricted key", "Увімкни API та створи обмежений ключ") :
           tr("Create a key with limited access", "Створити ключ з обмеженим доступом")));
         if (custom && auth === "key") {
-          header.value = service.key_header || "X-API-Key";
+          const keepHeader = target?.method === "key";
+          header.value = keepHeader ? "" : service.key_header || "X-API-Key";
+          header.placeholder = keepHeader ? tr("Keep the current header", "Зберегти чинний заголовок") : "";
           fields.append(field(tr("Key header", "Заголовок ключа"), header));
         }
         fields.append(field(authLabel(auth), token), note(tr("Use a key issued by this service only. Anima encrypts it locally.",

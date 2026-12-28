@@ -3,18 +3,32 @@
 from __future__ import annotations
 
 import json
+import os
 import re
-import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 
 from .. import credentials
 from ..store import Store
 from .web import _is_public_url, _NoRedirectHandler, _read_bounded, contains_likely_secret, deadline_handlers
 
-_REFRESH = threading.Lock()
+
+@contextmanager
+def _refresh_lock(store: Store, sid: int):
+    """Serialize token rotation for one connection across the CLI and the running home."""
+    path = store.db_path.parent / f".mcp-refresh-{sid}.lock"
+    with path.open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield  # closing the file also releases the lock
 
 
 def challenge(error: urllib.error.HTTPError) -> dict:
@@ -112,17 +126,29 @@ def save(store: Store, srv: dict, service: str, access: dict) -> None:
                   "method=excluded.method, revision=revision+1, needs_login=0", (srv["id"], service, sealed, method))
 
 
-def require_login(store: Store, srv: dict) -> None:
-    if srv.get("access_revision"):
-        with store.tx() as c:
-            c.execute("UPDATE mcp_access SET needs_login=1 WHERE server_id=? AND revision=?",
-                      (srv["id"], srv["access_revision"]))
+def require_login(store: Store, srv: dict) -> bool:
+    if not srv.get("access_revision"):
+        return False
+    with store.tx() as c:
+        return bool(c.execute("UPDATE mcp_access SET needs_login=1 WHERE server_id=? AND revision=? AND generation=?",
+                              (srv["id"], srv["access_revision"], srv["access_generation"])).rowcount)
 
 
-def google_client(store: Store) -> dict | None:
+def previous_options(store: Store, srv: dict) -> dict:
+    """Reuse the original request options without refreshing the credentials."""
+    row = store.query_one("SELECT sealed FROM mcp_access WHERE server_id=? AND revision=?",
+                          (srv["id"], srv.get("access_revision")))
+    if not row or not row["sealed"]:
+        return {}
+    access = _unlock(srv, row["sealed"])
+    return {"scope": access.get("client", {}).get("scope", ""), "header": access.get("header", "")}
+
+
+def google_client(store: Store, preferred: int | None = None) -> dict | None:
     """Reuse only an app's client registration. Each service needs its own grant."""
     rows = store.query("SELECT s.id, s.url, a.sealed FROM mcp_access a JOIN mcp_servers s ON a.server_id=s.id "
-                       "WHERE a.service LIKE 'google-%' ORDER BY s.id DESC")
+                       "WHERE a.service LIKE 'google-%' AND (? IS NULL OR s.id=?) ORDER BY s.id DESC",
+                       (preferred, preferred))
     for row in rows:
         try:
             client = _unlock(row, row["sealed"])["client"]
@@ -134,20 +160,24 @@ def google_client(store: Store) -> dict | None:
 
 
 def _load(store: Store, srv: dict) -> dict:
-    row = store.query_one("SELECT sealed, revision FROM mcp_access WHERE server_id=?", (srv["id"],))
+    row = store.query_one("SELECT sealed, revision, generation, service, method FROM mcp_access WHERE server_id=?", (srv["id"],))
     if srv.get("access_revision") != (row["revision"] if row else None):
         raise ValueError("Connection changed.")
     if not row or not row["sealed"]:
         return {}
+    srv["access_generation"] = row["generation"]
+    if not row["method"] and (row["service"].startswith("google-") or row["service"] in ("linear", "neon")):
+        raise GrantError("Sign in again to verify permissions.")
     access = _unlock(srv, row["sealed"])
     if not access.get("expires") or access["expires"] > time.time() + 45:
         return access
     # Re-read after waiting. Providers may rotate refresh tokens on every exchange.
-    with _REFRESH:
-        row = store.query_one("SELECT sealed FROM mcp_access WHERE server_id=? AND revision=?",
+    with _refresh_lock(store, srv["id"]):
+        row = store.query_one("SELECT sealed, generation FROM mcp_access WHERE server_id=? AND revision=?",
                               (srv["id"], srv["access_revision"]))
         if not row:
             raise ValueError("Disconnected.")
+        srv["access_generation"] = row["generation"]
         access = _unlock(srv, row["sealed"])
         if access.get("expires") and access["expires"] <= time.time() + 45:
             if not access.get("refresh"):
@@ -155,14 +185,16 @@ def _load(store: Store, srv: dict) -> dict:
             try:
                 access = exchange(access["client"], grant_type="refresh_token", refresh_token=access["refresh"])
             except urllib.error.HTTPError as error:
+                error.close()
                 if error.code in (400, 401, 403):
                     raise GrantError("Sign in again.") from None
                 raise
             sealed = _seal(srv, access)
             with store.tx() as c:
-                if not c.execute("UPDATE mcp_access SET sealed=? WHERE server_id=? AND sealed=?",
+                if not c.execute("UPDATE mcp_access SET sealed=?,generation=generation+1 WHERE server_id=? AND sealed=?",
                                  (sealed, srv["id"], row["sealed"])).rowcount:
                     raise ValueError("Connection changed.")
+            srv["access_generation"] += 1
         return access
 
 
