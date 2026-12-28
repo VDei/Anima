@@ -2343,6 +2343,7 @@ test("changing mailbox resets preset login and uses the same revision and ports 
   assert.equal(await page.inputValue("#set-email-smtp"), "smtp.mail.yahoo.com:465");
   await page.click("#service-fields .connection-advanced summary");
   await page.fill("#set-email-smtp", "smtp.mail.yahoo.com");
+  assert.equal(await page.inputValue("#email-preset"), "");
   await page.fill("#set-email-password", "second-draft");
   await page.click("#service-fields button.primary");
   await page.waitForSelector(".connection-result.ok");

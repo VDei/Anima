@@ -2917,8 +2917,9 @@
   function presetForHosts() {
     return Object.keys(mailPresets).find(name => {
       const [imap, smtp] = mailPresets[name];
+      const outgoing = $("set-email-smtp").value.trim();
       return [imap, imap.split(":")[0]].includes($("set-email-imap").value.trim()) &&
-        [smtp, smtp.split(":")[0]].includes($("set-email-smtp").value.trim());
+        (smtp === outgoing || smtp === outgoing + ":587");
     }) || "";
   }
   function forgetMailLogin() {

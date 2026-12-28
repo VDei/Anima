@@ -26,3 +26,4 @@ tts-cache/
 media/
 adapters/
 .bin/
+/.local/

@@ -161,3 +161,79 @@ def test_private_linux_key_and_trial_config(tmp_path, monkeypatch):
         safe = credentials.without_credentials(cfg.config_path, data)
         assert not safe["github_token"] and not safe["api_keys"]["gemini"]
         assert data["github_token"]
+
+
+def test_keeper_can_refresh_revocation_without_unlocking_or_saving(tmp_path):
+    cfg = Config(home=tmp_path, github_token="private", cli_agents=["codex"], server_mode=True)
+    cfg.save()
+    with patch.object(credentials, "_cipher", side_effect=AssertionError):
+        policy = Config.load(tmp_path, agent_policy_only=True)
+        assert not policy.github_token and not policy.api_keys and policy.cli_agents == ["codex"]
+        with pytest.raises(OSError):
+            policy.save()
+    cfg.cli_agents = []
+    cfg.save()
+    with patch.object(credentials, "_cipher", side_effect=AssertionError):
+        policy.refresh()
+    assert not policy.cli_agents and Config.load(tmp_path).github_token == "private"
+
+
+@pytest.mark.parametrize("filename,field", [("config.json", "github_token"), ("chatgpt_auth.json", "access_token")])
+def test_overlapping_writes_never_remove_unpublished_records(tmp_path, monkeypatch, filename, field):
+    path = tmp_path / filename
+    credentials.write_document(path, {field: "first"})
+    write = credentials._private_file
+
+    def overlap(target, data, owner):
+        if target == path:
+            monkeypatch.setattr(credentials, "_private_file", write)
+            credentials.write_document(path, {field: "second"})
+            assert credentials.unseal(path, json.loads(path.read_text()))[field] == "second"
+        write(target, data, owner)
+
+    monkeypatch.setattr(credentials, "_private_file", overlap)
+    credentials.write_document(path, {field: "third"})
+    assert credentials.unseal(path, json.loads(path.read_text()))[field] == "third"
+
+
+def test_interrupt_after_rename_preserves_the_committed_record(tmp_path, monkeypatch):
+    cfg = Config(home=tmp_path, github_token="original")
+    cfg.save()
+    replace = os.replace
+
+    def interrupt(src, dst):
+        replace(src, dst)
+        if dst == cfg.config_path:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "replace", interrupt)
+    cfg.github_token = "new"
+    with pytest.raises(KeyboardInterrupt):
+        cfg.save()
+    assert Config.load(tmp_path).github_token == "new"
+
+
+def test_oauth_read_failure_keeps_state_and_model_fallback_available(tmp_path, monkeypatch):
+    from anima.providers.base import Reply
+    from anima.providers.router import ModelRouter
+
+    router = ModelRouter(Config(home=tmp_path))
+    auth = router.chatgpt
+    auth._save({"refresh_token": "example-refresh", "access_token": "example-access"})
+    original = Path.read_text
+
+    def denied(path, *args, **kwargs):
+        if path == auth.auth_path:
+            raise PermissionError("private detail")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", denied)
+    status = auth.status()
+    assert not status["connected"] and status["last_revoke_warning"] and "private detail" not in str(status)
+    with pytest.raises(credentials.StorageError):
+        auth.disconnect()
+    with (patch("anima.providers.router._tcp_reachable", return_value=True),
+          patch("anima.providers.router.complete_ollama", return_value=Reply(text="fallback")) as backup):
+        answer, used = router.complete_with_failover(["chatgpt:primary", "ollama:small"], system="", messages=[])
+    assert answer.text == "fallback" and used == "ollama:small"
+    backup.assert_called_once()

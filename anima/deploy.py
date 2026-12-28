@@ -77,8 +77,12 @@ def _his_variables(service: Path) -> dict[str, str]:
             return {"nothing, because it is damaged": ""}
     kept: dict[str, str] = {}
     unit = re.sub(r"(?m)^[ \t]*[#;].*\n", "", service.read_text(encoding="utf-8", errors="replace"))
-    for setting, said in re.findall(r"(?m)^[ \t]*((?:Pass|Unset)?Environment|EnvironmentFile)[ \t]*=((?:[^\\\n]|\\[\s\S])*)", unit):
+    for setting, said in re.findall(r"(?m)^[ \t]*((?:Pass|Unset)?Environment|EnvironmentFile|LoadCredential(?:Encrypted)?)[ \t]*=((?:[^\\\n]|\\[\s\S])*)", unit):
         said = said.replace("\\\n", " ").strip()  # a line can go on in the next one
+        if setting.startswith("LoadCredential"):
+            if said.lstrip("\"'").startswith("anima.key:"):
+                kept["anima.key"] = f"{setting}={said}\n"
+            continue
         if setting != "Environment":
             kept[f"{setting}={said}"] = f"{setting}={said}\n"
             continue
@@ -111,10 +115,16 @@ def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False, 
 
     # Programs such as npx for MCP servers are found as in the terminal that installs the service.
     path = os.environ.get("PATH") or os.defpath
+    key_path = os.environ.get("ANIMA_SECRET_KEY_FILE", "")
+    if key_path and (not Path(key_path).is_absolute() or any(ch in key_path for ch in "\r\n")):
+        raise RuntimeError("ANIMA_SECRET_KEY_FILE requires an absolute, single-line path.")
     if sys_name == "Darwin":
         plist_dir = Path.home() / "Library" / "LaunchAgents"
         plist_path = plist_dir / f"{MAC_LABEL}.plist"
         kept = _his_variables(plist_path)
+        key_line = ""
+        if key_path and "ANIMA_SECRET_KEY_FILE" not in kept and not dry_run:
+            key_line = f"    <key>ANIMA_SECRET_KEY_FILE</key><string>{escape(key_path)}</string>\n"
         arg_xml = "\n    ".join(f"<string>{escape(a)}</string>" for a in args)
         log_out = escape(str(config.home / "service.log"))
         content = (
@@ -128,7 +138,7 @@ def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False, 
             f'    <key>ANIMA_HOME</key><string>{escape(str(config.home))}</string>\n'
             f'    <key>HF_HUB_DISABLE_XET</key><string>1</string>\n'
             f'    <key>PATH</key><string>{escape(path)}</string>\n'
-            + "".join(kept.values() if not dry_run else ()) +  # a dry run is for the eyes, and some of them are secrets
+            + key_line + "".join(kept.values() if not dry_run else ()) +  # a dry run is for the eyes, and some of them are secrets
             f'  </dict>\n'
             f'  <key>StandardOutPath</key><string>{log_out}</string>\n'
             f'  <key>StandardErrorPath</key><string>{log_out}</string>\n'
@@ -150,6 +160,9 @@ def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False, 
     unit_dir = Path.home() / ".config" / "systemd" / "user"
     unit_path = unit_dir / LINUX_UNIT
     kept = _his_variables(unit_path)
+    key_line = ""
+    if key_path and "anima.key" not in kept and "ANIMA_SECRET_KEY_FILE" not in kept and not dry_run:
+        key_line = f"Environment={_unit_word('ANIMA_SECRET_KEY_FILE=' + key_path)}\n"
     exec_line = " ".join(_unit_word(arg).replace("$", "$$") for arg in args)
     content = (
         "[Unit]\n"
@@ -161,7 +174,7 @@ def install_service(config: Config, *, mode: str = "ui", dry_run: bool = False, 
         f"Environment={_unit_word(f'ANIMA_HOME={config.home}')}\n"
         "Environment=HF_HUB_DISABLE_XET=1\n"
         f"Environment={_unit_word(f'PATH={path}')}\n"
-        + "".join(kept.values() if not dry_run else ()) +
+        + key_line + "".join(kept.values() if not dry_run else ()) +
         f"ExecStart={exec_line}\n"
         "Restart=always\n"
         "RestartSec=5\n\n"

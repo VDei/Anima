@@ -294,6 +294,7 @@ class Config:
     api_keys: dict[str, str] = field(default_factory=dict, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
     # Settings as last seen on disk: tells a change made here from one made by another process.
+    _agent_policy_only: bool = field(default=False, init=False, repr=False, compare=False)
     _synced: dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)
     _raw: dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)  # parsed config.json
     _disk_stamp: tuple[int, ...] = field(default=(), init=False, repr=False, compare=False)
@@ -621,7 +622,7 @@ class Config:
         Raises OSError when the file exists but cannot be read, because then nobody knows what it says.
         """
         try:
-            disk = Config.load(self.home)
+            disk = Config.load(self.home, agent_policy_only=self._agent_policy_only)
         except ValueError as exc:
             raise OSError(str(exc) if str(self.config_path) in str(exc) else f"{self.config_path}: {exc}") from exc
         changes: dict[str, Any] = {}
@@ -666,6 +667,8 @@ class Config:
 
         Raises OSError rather than overwrite a config.json that cannot be read, e.g. after a hand edit with a typo.
         """
+        if self._agent_policy_only:
+            raise OSError("A CLI agent policy snapshot cannot save home settings.")
         self.home.mkdir(parents=True, exist_ok=True)
         with self._lock, self._file_lock():
             raw, changes, absent = self._read_changes()
@@ -705,16 +708,22 @@ class Config:
                 return {"ok": False, "committed": False, "error": str(exc)}
 
     @classmethod
-    def load(cls, home: str | Path | None = None) -> "Config":
+    def load(cls, home: str | Path | None = None, *, agent_policy_only: bool = False) -> "Config":
         home_path = Path(home).expanduser().resolve() if home else default_home_dir()
         cfg = cls(home=home_path)
+        cfg._agent_policy_only = agent_policy_only
         if cfg.config_path.exists():
             try:
                 raw = _read_settings(cfg.config_path.read_text(encoding="utf-8"), cfg.config_path)
             except ValueError as exc:
                 raise ValueError(f"{cfg.config_path} is not valid JSON: {exc}") from None
             if isinstance(raw, dict):
-                raw = credentials.unseal(cfg.config_path, raw)
+                if agent_policy_only:
+                    # Keepers monitor revocation with a filtered environment. They
+                    # do not need to unlock credentials, including on refresh.
+                    raw = {k: raw[k] for k in ("server_mode", "cli_agents", "cli_agents_full_access") if k in raw}
+                else:
+                    raw = credentials.unseal(cfg.config_path, raw)
                 cfg._raw = raw
                 for key in (
                     "default_model", "background_model", "fallback_model",

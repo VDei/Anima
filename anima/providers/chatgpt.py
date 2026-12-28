@@ -398,13 +398,15 @@ class ChatGPTAuth:
             )
 
     def _load(self) -> dict[str, Any]:
-        if not self.auth_path.exists():
-            return {}
         try:
             data = json.loads(self.auth_path.read_text(encoding="utf-8"))
-        except (ValueError, FileNotFoundError):
+            if not isinstance(data, dict):
+                raise ValueError()
+        except FileNotFoundError:
             return {}
-        return credentials.unseal(self.auth_path, data) if isinstance(data, dict) else {}
+        except (ValueError, OSError):
+            raise credentials.StorageError("Unable to read ChatGPT sign-in data. Check the file and its permissions.") from None
+        return credentials.unseal(self.auth_path, data)
 
     def _save(self, data: dict[str, Any]) -> None:
         self.home.mkdir(parents=True, exist_ok=True)
@@ -905,6 +907,13 @@ class ChatGPTAuth:
         }
 
     def get_access_token(self, *, force_refresh: bool = False, failed_token: str | None = None) -> str:
+        try:
+            return self._access_token(force_refresh, failed_token)
+        except OSError:
+            # An unavailable sign-in must not prevent the router trying the next model.
+            raise ProviderError("Cannot access ChatGPT sign-in data. Check the credential store.", status=401) from None
+
+    def _access_token(self, force_refresh: bool, failed_token: str | None) -> str:
         with self._state_lock():
             rec = self._load()
             token = str(rec.get("access_token") or "")

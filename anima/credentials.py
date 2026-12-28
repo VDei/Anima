@@ -74,8 +74,12 @@ def _platform_key(create: bool) -> bytes:
     # Serialize the first use even across two different homes of this OS user.
     directory = Path.home() / ".config" / "anima"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (directory / ".key.lock").open("a") as lock:
-        if os.name != "nt":
+    with (directory / ".key.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
             import fcntl
             fcntl.flock(lock, fcntl.LOCK_EX)
         if sys.platform == "darwin" or os.name == "nt":
@@ -179,8 +183,24 @@ def unseal(path: Path, data: Any) -> Any:
         raise StorageError("Could not read the encrypted credentials. Restore the matching key and .credentials directory.")
 
 
+def _referenced_records(path: Path) -> set[Path] | None:
+    # Only retire records referenced BEFORE this write. A directory scan
+    # could delete an unpublished record belonging to a concurrent writer.
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(doc, dict):
+            return {_record(path, value[_REF]) for fields, key, _ in _entries(path, doc)
+                    if isinstance(value := fields[key], dict) and _REF in value}
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def write_document(path: Path, data: dict) -> None:
     """Called under the owning document's write lock. The JSON is the commit point."""
+    previous = _referenced_records(path) or set()
     document = copy.deepcopy(data)
     values = {}
     ref = uuid.uuid4().hex
@@ -208,16 +228,19 @@ def write_document(path: Path, data: dict) -> None:
             _sync(directory)
         _private_file(path, raw, path.parent)
     except BaseException:
-        with suppress(OSError):
-            record.unlink()
+        # An interrupt can land after the rename has committed. If the
+        # document cannot be read, keep the record for recovery.
+        current = _referenced_records(path)
+        if values and current is not None and record not in current:
+            with suppress(OSError):
+                record.unlink()
         raise
     # Keep the previous record if the directory update was not durably flushed.
     with suppress(OSError):
         _sync(path.parent)
         if directory.is_dir() and not directory.is_symlink():
-            for old in directory.glob(f"{path.stem}-*.bin"):
-                if old != record and re.fullmatch(rf"{path.stem}-[0-9a-f]{{32}}\.bin", old.name):
-                    old.unlink()
+            for old in previous:
+                old.unlink(missing_ok=True)
 
 
 def public_url(value: str, *, bridge: bool = False) -> str:

@@ -321,6 +321,7 @@ def services(tmp_path, monkeypatch):
 @pytest.mark.parametrize("system", ["Darwin", "Linux"])
 def test_what_he_has_added_to_the_environment_of_the_service_stays(tmp_path, services, monkeypatch, capsys, system):
     """Behind a proxy the guide has him write HTTPS_PROXY into this file, and type the command once more after an update. That cut the home off, without a word."""
+    monkeypatch.delenv("ANIMA_SECRET_KEY_FILE")  # exercise installation without custom service credentials
     file, install = services(system), ["--home", str(tmp_path / "a"), "service", "install"]
 
     def environment():
@@ -724,3 +725,30 @@ def test_only_the_owner_reads_the_database_and_its_backups(tmp_path):
             assert store.kv_get("letter") == "private" and set(rights(path.parent).values()) == {0o600}
     finally:
         os.umask(before)
+
+
+@pytest.mark.parametrize("system", ["Linux", "Darwin"])
+def test_service_keeps_a_private_key_location_without_printing_it(tmp_path, services, monkeypatch, capsys, system):
+    file = services(system)
+    key = tmp_path / "key of the home"
+    key.write_bytes(Path(os.environ["ANIMA_SECRET_KEY_FILE"]).read_bytes())
+    key.chmod(0o600)
+    monkeypatch.setenv("ANIMA_SECRET_KEY_FILE", str(key))
+    install = ["--home", str(tmp_path / "a"), "service", "install"]
+    assert cli.main(install) == 0
+    assert str(key) in file.read_text()
+    monkeypatch.delenv("ANIMA_SECRET_KEY_FILE")
+    assert cli.main(install) == 0 and cli.main([*install, "--dry-run"]) == 0
+    assert str(key) in file.read_text() and str(key) not in capsys.readouterr().out
+
+
+def test_reinstall_preserves_the_systemd_credential_directive(tmp_path, services, monkeypatch, capsys):
+    file = services("Linux")
+    monkeypatch.delenv("ANIMA_SECRET_KEY_FILE")
+    install = ["--home", str(tmp_path / "a"), "service", "install"]
+    assert cli.main(install) == 0
+    line = "LoadCredentialEncrypted=anima.key:/etc/anima/example.cred"
+    file.write_text(file.read_text().replace("[Service]", "[Service]\n" + line))
+    assert cli.main(install) == 0 and cli.main([*install, "--dry-run"]) == 0
+    assert file.read_text().count(line) == 1
+    assert "example.cred" not in capsys.readouterr().out

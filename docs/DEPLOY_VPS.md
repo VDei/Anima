@@ -146,7 +146,7 @@ Run the service and CLI as the **same OS user**. Anima writes encrypted records 
 
 - **macOS and Windows** use the current account’s Keychain or Credential Manager. If a background service cannot access it, arrange access as that user or configure a file before creating any encrypted records.
 - **Linux** creates `~/.config/anima/vault.key` automatically (mode `0600`). A different login or `HOME` may select a different key.
-- **Explicit file**. Set `ANIMA_SECRET_KEY_FILE` to an absolute path in both the service environment and the CLI shell. This takes priority over all other sources. Keep the file outside the home and repository, owned by the service user, mode `0600` or `0400`. For a new installation, run the following once as the service user from the checkout. It refuses to overwrite an existing file.
+- **Explicit file**. Set `ANIMA_SECRET_KEY_FILE` to an absolute path in both the service environment and the CLI shell. This takes priority over all other sources. The service installer copies the path from the shell on first installation and retains existing settings on reinstall. Keep the file outside the home and repository, owned by the service user, mode `0600` or `0400`. For a new installation, run the following once as the service user from the checkout. It refuses to overwrite an existing file.
 
 ```bash
 .venv/bin/python - <<'PY'
@@ -161,7 +161,7 @@ PY
 export ANIMA_SECRET_KEY_FILE="$HOME/.config/anima/service.key"
 ```
 
-- **systemd**. If your unit uses encrypted credentials, supply the same key as `anima.key` with `LoadCredentialEncrypted=anima.key:/absolute/path/to/anima.key.cred` in `[Service]`. Anima reads the decrypted file from `CREDENTIALS_DIRECTORY` when no explicit key file is set. Use the same key for administrative CLI commands. Do not generate a second key during an upgrade.
+- **systemd**. If your unit uses encrypted credentials, supply the same key as `anima.key` with `LoadCredentialEncrypted=anima.key:/absolute/path/to/anima.key.cred` in a `[Service]` drop-in. Leave `ANIMA_SECRET_KEY_FILE` unset for that service. Anima reads the decrypted file from `CREDENTIALS_DIRECTORY` when no explicit key file is set. Use the same key for administrative CLI commands. Do not generate a second key during an upgrade.
 
 **Backups and recovery.** Stop writers before making a consistent copy of the home, including both JSON files and the hidden `.credentials/` directory. Keep a recoverable copy of the matching key separately. Restore the matching set together. Do not replace a missing key with a new one. If the key or record cannot be read, fix the account, path or permissions, or restore the matching backup. A database-only backup cannot restore credentials. External `.env` values, calendar links, custom URLs and third-party CLI sessions remain outside this store. Processes with the same account privileges can still use saved credentials.
 

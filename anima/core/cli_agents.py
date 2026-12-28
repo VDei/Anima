@@ -485,7 +485,7 @@ def keep(home: str, task_id: int) -> None:
     asked_to_stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: asked_to_stop.set())
-    config = Config.load(home)
+    config = Config.load(home, agent_policy_only=True)
     store = Store(config.db_path)
     try:
         task, job = store.query_one("SELECT * FROM background_tasks WHERE id=?", (task_id,)), store.kv_get(f"cli_agent:{task_id}")
