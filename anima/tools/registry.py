@@ -1482,6 +1482,10 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                 return content
             if action == "write":
                 path = str(args.get("path") or "")
+                from .skills import is_skill_path
+
+                if is_skill_path(path, room_root=room.root):
+                    return "Error: manage playbooks in `skills/` via the `skill` tool, not `room_file`."
                 key = os.path.normpath(path.strip().lstrip("/"))
                 ctx.unconfirmed_writes.add(key)
                 content, mode = _what_to_write(args, path)

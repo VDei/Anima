@@ -1332,3 +1332,46 @@ def render_pdf_pages(
             break
 
     return []
+
+
+ALLOWED_MEDIA_EXTENSIONS = frozenset({
+    ".wav", ".mp3", ".ogg", ".opus", ".m4a", ".flac", ".aac",
+    ".mp4", ".webm", ".mov", ".m4v",
+})
+
+
+def safe_unicode_filename(raw_name: str, *, fallback: str = "file") -> str:
+    """Sanitize a filename while preserving Unicode letters (e.g. Cyrillic/Polish)."""
+    cleaned = str(raw_name or "").replace("\\", "/")
+    cleaned = cleaned.rsplit("/", 1)[-1]
+    cleaned = re.sub(r"[\x00-\x1f\x7f<>:\"|?*]+", "_", cleaned).strip(" .")
+    if not cleaned or cleaned in (".", ".."):
+        return fallback
+    if len(cleaned) > 180:
+        stem, dot, ext = cleaned.rpartition(".")
+        if dot and len(ext) <= 12:
+            return f"{stem[: 180 - len(ext) - 1]}.{ext}"
+        return cleaned[:180]
+    return cleaned
+
+
+def encode_rfc5987_header_value(raw_name: str, *, prefix: str = "") -> str:
+    """Return a latin-1-safe percent-encoded header token for Unicode filenames.
+
+    Prevents `UnicodeEncodeError` / HTTP 502 disconnects when sending non-ASCII
+    filenames over HTTP headers.
+    """
+    from urllib.parse import quote
+
+    safe_name = safe_unicode_filename(raw_name)
+    encoded = quote(safe_name, safe=".-_")
+    return f"{prefix}{encoded}"
+
+
+def validate_media_extension(raw_name: str) -> tuple[bool, str]:
+    """Validate whether a filename uses an allowed audio/video transfer extension."""
+    safe_name = safe_unicode_filename(raw_name)
+    ext = Path(safe_name).suffix.lower()
+    if ext in ALLOWED_MEDIA_EXTENSIONS:
+        return True, ext
+    return False, ext

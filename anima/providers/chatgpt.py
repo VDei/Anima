@@ -1222,6 +1222,57 @@ def _get_resp_socket(resp: Any) -> Any:
     return None
 
 
+class SSETelemetry:
+    """Content-free SSE stream telemetry (counts, char totals, hash-only repetition stats).
+
+    Never stores or logs prompt text, reasoning text, or model output content.
+    """
+
+    def __init__(self) -> None:
+        self.frames = 0
+        self.event_counts: dict[str, int] = {}
+        self.delta_chars: dict[str, int] = {}
+        self._seen_hashes: set[bytes] = set()
+        self.unique_deltas = 0
+        self.repeat_deltas = 0
+        self._last_hash: bytes | None = None
+        self._consec_repeat = 0
+        self.max_consec_repeat = 0
+
+    def record_event(self, event_name: str) -> None:
+        self.frames += 1
+        key = str(event_name or "unnamed")[:64]
+        self.event_counts[key] = self.event_counts.get(key, 0) + 1
+
+    def record_delta(self, kind: str, value: str) -> None:
+        text = str(value or "")
+        k = str(kind or "text")[:32]
+        self.delta_chars[k] = self.delta_chars.get(k, 0) + len(text)
+        digest = hashlib.blake2b(text.encode("utf-8", errors="replace"), digest_size=8).digest()
+        if digest == self._last_hash:
+            self._consec_repeat += 1
+        else:
+            self._last_hash = digest
+            self._consec_repeat = 1
+        if self._consec_repeat > self.max_consec_repeat:
+            self.max_consec_repeat = self._consec_repeat
+        if digest in self._seen_hashes:
+            self.repeat_deltas += 1
+        else:
+            self.unique_deltas += 1
+            self._seen_hashes.add(digest)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "frames": self.frames,
+            "event_counts": dict(self.event_counts),
+            "delta_chars": dict(self.delta_chars),
+            "unique_deltas": self.unique_deltas,
+            "repeat_deltas": self.repeat_deltas,
+            "max_consec_repeat": self.max_consec_repeat,
+        }
+
+
 def _read_sse_response(
     resp: Any,
     *,
