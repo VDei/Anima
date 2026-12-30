@@ -194,10 +194,75 @@ def _inspected_message_image_ids(store: Store, being_id: str, *, limit: int = 30
     return ids
 
 
+_EXIT_SELF_RE = re.compile(
+    r"\b(?:"
+    r"i(?:'m|\s+am)\s+(?:leaving|signing\s+off|heading\s+out|stepping\s+away|going\s+to\s+leave)|"
+    r"(?:я\s+)?(?:виходжу|піду|пішов|пішла|залишаю\s+(?:кімнату|чат|зал))|"
+    r"(?:wychodzę|uciekam|kończę\s+rozmowę)"
+    r")\b",
+    re.IGNORECASE,
+)
+_FAREWELL_RE = re.compile(
+    r"\b(?:"
+    r"bye|goodbye|see\s+you|take\s+care|farewell|good\s+night|"
+    r"бувай(?:те)?|до\s+зустрічі|до\s+побачення|гарного\s+(?:дня|вечора)|на\s+добраніч|па-?па|"
+    r"do\s+zobaczenia|cześć|pa|dobranoc|trzymaj\s+się"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def detect_exit_intent(messages: list[dict[str, Any]]) -> dict[str, bool]:
+    """Detect whether recent assistant outbound messages declare leaving a visit/session.
+
+    Returns flags:
+    - `explicit_exit`: resident explicitly announced leaving
+    - `double_farewell`: two consecutive farewell turns without `?` and without new inbound
+    - `should_exit`: True when either condition holds
+    """
+    explicit = False
+    consecutive_farewells = 0
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "")
+        text = str(msg.get("text") or "").strip()
+        if role == "user":
+            consecutive_farewells = 0
+            continue
+        if role != "assistant" or not text:
+            continue
+        if _EXIT_SELF_RE.search(text):
+            explicit = True
+        if _FAREWELL_RE.search(text) and "?" not in text:
+            consecutive_farewells += 1
+        else:
+            consecutive_farewells = 0
+    double_fw = consecutive_farewells >= 2
+    return {
+        "explicit_exit": explicit,
+        "double_farewell": double_fw,
+        "should_exit": explicit or double_fw,
+    }
+
+
 def _format_mid_episode_inbox(
-    rows: list[dict[str, Any]], zone: Any = None, *, include_image_hints: bool = True,
+    rows: list[dict[str, Any]],
+    zone: Any = None,
+    *,
+    include_image_hints: bool = True,
+    context_label: str = "",
 ) -> str:
-    lines = [INBOX_HEADER]
+    if context_label:
+        ctx_name = str(context_label).strip().capitalize()
+        header = (
+            f"({ctx_name}) New message(s) arrived from the creator while you are working — "
+            "reply briefly via `message_creator` right away if appropriate, incorporate any instructions, "
+            "and continue your current task without losing context or session:"
+        )
+    else:
+        header = INBOX_HEADER
+    lines = [header]
     for m in rows:
         stype = str(m.get("sender_type") or "")
         if stype == "creator":
@@ -416,12 +481,18 @@ def _upgrade_turn(
             "SELECT * FROM episodes WHERE being_id=? AND id<? AND status='done' AND trigger!='dream' "
             "ORDER BY id DESC LIMIT 1", (bid, running["id"]),
         )
+        _lw_row = store.query_one(
+            "SELECT ended_at, started_at FROM episodes WHERE being_id=? AND id<? AND status='done' AND trigger!='dream' "
+            "ORDER BY id DESC LIMIT 1", (bid, running["id"]),
+        )
+        _last_wake_ended_at = str(_lw_row.get("ended_at") or _lw_row.get("started_at") or "") if _lw_row else ""
         turns[0]["text"] = build_wake_message(
             being=being, zone=config.get_timezone(), trigger=running["trigger"], unread_messages=initial, life_signals=signals,
             recent_memories=memory.recent_memories(bid, limit=6), associative_memories=[],
             pending_relationships=[], last_episode=last, release_note=note, recent_conversation=recent[::-1],
             birth_wish=json.loads(being["identity"]).get("birth_wish", ""),
             task_context=TaskContinuityManager(store).render_for_context(bid),
+            last_wake_ended_at=_last_wake_ended_at,
         )
     return resume
 
@@ -922,6 +993,7 @@ def run_episode(
                 life_signals=signals,
                 included_signal_ids=shown,
                 task_context=TaskContinuityManager(store).render_for_context(being_id) if memories else "",
+                last_wake_ended_at=str((last_ep or {}).get("ended_at") or (last_ep or {}).get("started_at") or ""),
             ) + ("" if history else f"\n\n(Home) {REFUSED_WHOLE}, so this one is without {missing}. Nothing is lost: `recall` finds letters, notes and memories, "
                  "but the model may refuse that as well." + ("" if plan else " Your plan stays as it is if you name no other.")
                  + ("" if last_ep and REFUSED_WHOLE in str(last_ep["messages"]) else " Tell your creator about it."))  # once is enough

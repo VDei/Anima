@@ -509,6 +509,7 @@ def build_wake_message(
     habit_hint: str = "",
     plan_due: bool = False,
     task_context: str = "",
+    last_wake_ended_at: str = "",
     zone: tzinfo | None = None,
 ) -> str:
     now_local = datetime.now(zone).strftime("%Y-%m-%d %H:%M %Z").strip()
@@ -517,8 +518,9 @@ def build_wake_message(
 
     # Natural, factual sense of elapsed time (no pressure or instructions)
     time_bits: list[str] = []
-    if last_episode and trigger != "birth":
-        slept = _format_elapsed(str(last_episode.get("ended_at") or last_episode.get("started_at") or ""))
+    if (last_wake_ended_at or last_episode) and trigger != "birth":
+        slept_ref = str(last_wake_ended_at or (last_episode.get("ended_at") or last_episode.get("started_at") or ""))
+        slept = _format_elapsed(slept_ref)
         if slept and slept != "just now":
             time_bits.append(f"you slept about {slept}")
     has_unread_creator = any(m.get("sender_type") == "creator" for m in unread_messages)
