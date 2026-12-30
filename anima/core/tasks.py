@@ -397,6 +397,77 @@ def _external_event_is_relevant(
     return bool(_tokens(body) & ref_tokens)
 
 
+class IdempotencyLedger:
+    """KV-backed idempotency ledger mapping `Idempotency-Key` + canonical payload SHA-256.
+
+    - Same key + same payload -> `status='replayed'` with cached response.
+    - Same key + different payload -> `status='conflict'` (HTTP 409 semantics).
+    - New key -> reserves and stores the response atomically.
+    """
+
+    def __init__(self, store: Store, *, namespace: str = "default", max_entries: int = 500) -> None:
+        self.store = store
+        self.kv_key = f"idempotency_ledger:{_clean(namespace, 40) or 'default'}"
+        self.max_entries = max(10, int(max_entries))
+
+    @staticmethod
+    def payload_sha256(payload: Any) -> str:
+        raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def check_or_record(self, key: str, payload: Any, *, response: Any = None) -> dict[str, Any]:
+        idem_key = _clean(key, 128)
+        if not idem_key:
+            return {"ok": False, "status": "missing_key"}
+        digest = self.payload_sha256(payload)
+        with self.store.tx() as c:
+            row = c.execute("SELECT value FROM kv WHERE key = ?", (self.kv_key,)).fetchone()
+            try:
+                data = json.loads(row["value"]) if row and row["value"] else {}
+                if not isinstance(data, dict):
+                    data = {}
+            except (TypeError, ValueError, json.JSONDecodeError):
+                data = {}
+            existing = data.get(idem_key)
+            if isinstance(existing, dict):
+                if existing.get("payload_sha256") != digest:
+                    return {
+                        "ok": False,
+                        "status": "conflict",
+                        "http_status": 409,
+                        "error": "idempotency_payload_mismatch",
+                        "key": idem_key,
+                    }
+                return {
+                    "ok": True,
+                    "status": "replayed",
+                    "http_status": 200,
+                    "idempotency_replayed": True,
+                    "response": existing.get("response"),
+                }
+            if len(data) >= self.max_entries:
+                oldest = sorted(data.items(), key=lambda kv: str(kv[1].get("created_at") or ""))[: len(data) - self.max_entries + 1]
+                for old_k, _ in oldest:
+                    data.pop(old_k, None)
+            data[idem_key] = {
+                "payload_sha256": digest,
+                "response": response,
+                "created_at": utc_now(),
+            }
+            c.execute(
+                "INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (self.kv_key, json.dumps(data, ensure_ascii=False), utc_now()),
+            )
+        return {
+            "ok": True,
+            "status": "recorded",
+            "http_status": 200,
+            "idempotency_replayed": False,
+            "response": response,
+        }
+
+
 class TaskContinuityManager:
     """Atomic KV-backed manager for structured owner tasks and standing guidance."""
 
@@ -537,7 +608,87 @@ class TaskContinuityManager:
             "SELECT COUNT(*) AS n FROM background_tasks WHERE being_id = ? AND status IN ('queued', 'running')",
             (being_id,),
         )
-        return int(row["n"]) if row else 0
+        bg = int(row["n"]) if row else 0
+        linked = sum(len(t.get("linked_jobs") or {}) for t in self.list_tasks(being_id))
+        return bg + linked
+
+    # ---- Delegated job linkage & quiet technical notification policy ----
+
+    def link_background_job(
+        self,
+        being_id: str,
+        task_id: int,
+        job_id: str,
+        *,
+        source: str = "background_task",
+        label: str = "",
+    ) -> dict[str, Any]:
+        jid = _clean(job_id, 120)
+        if not jid:
+            return {"ok": False, "error": "job_id_required"}
+        with self.store.tx() as c:
+            state = self._load_state(c, being_id)
+            task = self._find(state, task_id)
+            if not task:
+                return {"ok": False, "error": "task_not_found", "task_id": int(task_id)}
+            linked = dict(task.get("linked_jobs") or {})
+            linked[jid] = {
+                "job_id": jid,
+                "source": _clean(source, 40) or "background_task",
+                "label": _clean(label, 120),
+                "linked_at": utc_now(),
+            }
+            task["linked_jobs"] = linked
+            task["updated_at"] = utc_now()
+            self._save_state(c, being_id, state)
+        return {"ok": True, "task": dict(task), "linked_job": linked[jid]}
+
+    def on_background_job_finalized(
+        self,
+        being_id: str,
+        job_id: str,
+        *,
+        status: str = "completed",
+        source: str = "background_task",
+        summary: str = "",
+        emit_owner_notice: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically unlink a finished delegated job and resume its exact parent task.
+
+        Defaults to `emit_owner_notice=False` so routine background tool completions
+        stay in structured events/UI and wake the being without spamming the owner.
+        """
+        jid = _clean(job_id, 120)
+        term_status = _clean(status, 40).casefold() or "completed"
+        resumed_tasks: list[dict[str, Any]] = []
+        with self.store.tx() as c:
+            state = self._load_state(c, being_id)
+            now = utc_now()
+            for task in state["tasks"]:
+                linked = dict(task.get("linked_jobs") or {})
+                if jid not in linked:
+                    continue
+                linked.pop(jid, None)
+                task["linked_jobs"] = linked
+                if task.get("status") not in TERMINAL_TASK_STATUSES:
+                    task["status"] = "in_progress"
+                    task["continuation_attempts"] = 0
+                    task["blocked_reason"] = ""
+                    task["infra_block"] = None
+                    note = _clean(summary or f"Delegated {source} job {jid} finished ({term_status}).", MAX_ITEM_CHARS)
+                    task["notes"] = (task.get("notes") or [])[-9:] + [note]
+                    task["next_action"] = f"Process result of {jid} ({term_status}) and continue task."
+                    task["updated_at"] = now
+                    resumed_tasks.append(dict(task))
+            if resumed_tasks:
+                self._save_state(c, being_id, state)
+        return {
+            "ok": True,
+            "job_id": jid,
+            "status": term_status,
+            "emit_owner_notice": bool(emit_owner_notice),
+            "resumed_tasks": resumed_tasks,
+        }
 
     def primary_working_task(self, being_id: str) -> dict[str, Any] | None:
         tasks = self.list_tasks(being_id)

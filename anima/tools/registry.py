@@ -689,7 +689,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": [
                         "start", "list", "get", "update", "wait_external", "resume",
-                        "complete", "cancel", "guidance_save", "guidance_list", "guidance_remove",
+                        "complete", "cancel", "link_job", "job_finished",
+                        "guidance_save", "guidance_list", "guidance_remove",
                     ],
                     "description": "Task continuity or standing guidance action.",
                 },
@@ -714,6 +715,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "source_ref": {"type": "string", "description": "Optional idempotency key for deduplicating start requests."},
                 "max_continuations": {"type": "integer", "description": "Maximum unproductive continuations before blocking (default 5)."},
                 "key": {"type": "string", "description": "Stable slug key for standing guidance (for guidance_save/guidance_remove)."},
+                "job_id": {"type": "string", "description": "Delegated job/run ID (for link_job/job_finished)."},
+                "source": {"type": "string", "description": "Delegated job source label (for link_job/job_finished)."},
+                "label": {"type": "string", "description": "Short job label (for link_job)."},
+                "status": {"type": "string", "description": "Terminal job status (for job_finished)."},
+                "emit_owner_notice": {"type": "boolean", "description": "Whether to emit an automatic owner notice (default false)."},
                 "text": {"type": "string", "description": "Standing working rule text (for guidance_save)."},
                 "include_terminal": {"type": "boolean", "description": "Include completed/cancelled tasks (for list)."},
             },
@@ -2246,6 +2252,29 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if act == "cancel":
                 return json.dumps(
                     tm.cancel_task(ctx.being_id, int(args.get("task_id") or 0), reason=str(args.get("reason") or "")),
+                    ensure_ascii=False,
+                )
+            if act == "link_job":
+                return json.dumps(
+                    tm.link_background_job(
+                        ctx.being_id,
+                        int(args.get("task_id") or 0),
+                        str(args.get("job_id") or ""),
+                        source=str(args.get("source") or "background_task"),
+                        label=str(args.get("label") or ""),
+                    ),
+                    ensure_ascii=False,
+                )
+            if act == "job_finished":
+                return json.dumps(
+                    tm.on_background_job_finalized(
+                        ctx.being_id,
+                        str(args.get("job_id") or ""),
+                        status=str(args.get("status") or "completed"),
+                        source=str(args.get("source") or "background_task"),
+                        summary=str(args.get("summary") or ""),
+                        emit_owner_notice=_parse_bool(args.get("emit_owner_notice"), default=False),
+                    ),
                     ensure_ascii=False,
                 )
             if act == "guidance_save":
