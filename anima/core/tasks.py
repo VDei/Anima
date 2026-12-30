@@ -13,6 +13,7 @@ and wake prompts are unchanged.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from typing import Any
@@ -61,6 +62,244 @@ _STOP_WORDS = frozenset({
     "your", "into", "when", "what", "wait", "waiting", "reply", "answer", "question",
     "questions", "please", "thanks", "task", "check", "update", "just", "also",
 })
+
+# Multilingual (EN / UK / PL) intent classification patterns.
+_EXPLICIT_TASK_REF_RE = re.compile(r"(?<!\w)(?:task|завдання|задача|zadanie)\s*(?:#|№|no\.?\s*)?(\d+)\b", re.IGNORECASE)
+_EXPLICIT_RUN_REF_RE = re.compile(r"\b(run[_-][a-z0-9]{6,}|seq[_-][a-z0-9]{6,})\b", re.IGNORECASE)
+_EXPLICIT_NEW_TASK_RE = re.compile(
+    r"\b(?:new\s+task|separate\s+task|start\s+a\s+new|нове\s+завдання|окреме\s+завдання|nowe\s+zadanie|osobne\s+zadanie)\b",
+    re.IGNORECASE,
+)
+_NEGATION_BEFORE_NEW_RE = re.compile(r"\b(?:not|not\s+a|не|без|а\s+не|nie)\s*$", re.IGNORECASE)
+
+_STANDING_GUIDANCE_RE = re.compile(
+    r"\b(?:"
+    r"always\s+(?:verify|check|respond|reply|keep|use|run|follow|remember\s+to)|"
+    r"from\s+now\s+on|standing\s+(?:rule|guidance|instruction)|working\s+principle|as\s+a\s+rule|"
+    r"завжди\s+(?:перевіряй|відповідай|дотримуйся|пам’ятай|пам'ятай|використовуй|запускай)|"
+    r"відтепер|надалі|постійне\s+правило|принцип\s+роботи|"
+    r"zawsze\s+(?:sprawdzaj|odpowiadaj|stosuj|pamiętaj|uruchamiaj)|od\s+teraz|stała\s+zasada"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_ACTIONABLE_VERB_RE = re.compile(
+    r"\b(?:"
+    r"create|build|make|add|fix|update|edit|refactor|write|draft|prepare|generate|export|import|convert|check|verify|test|run|send|review|analyze|compare|research|find|remove|delete|rename|schedule|deploy|summarize|"
+    r"створи|створіть|зроби|зробіть|додай|додайте|виправ|виправте|онови|оновіть|напиши|напишіть|підготуй|підготуйте|перевір|перевірте|протестуй|запусти|запустіть|експортуй|імпортуй|надішли|надішліть|проаналізуй|порівняй|досліди|знайди|видали|перейменуй|перероби|"
+    r"utwórz|zrób|dodaj|napraw|zaktualizuj|napisz|przygotuj|sprawdź|przetestuj|uruchom|wyeksportuj|wyślij|przeanalizuj|porównaj|znajdź|usuń|zmień"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_ACCEPTANCE_RE = re.compile(
+    r"\b(?:"
+    r"looks\s+(?:good|great)|lgtm|approved?|accepted?|well\s+done|good\s+job|great\s+work|perfect|awesome|nice\s+work|"
+    r"чудово|супер|відмінно|прийнято|підходить|молодець|гарна\s+робота|все\s+ок|все\s+добре|дякую|"
+    r"świetnie|super|zaakceptowano|dobra\s+robota|wygląda\s+dobrze|dziękuję"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_SOCIAL_ONLY_RE = re.compile(
+    r"^(?:hi|hello|hey|good\s+(?:morning|afternoon|evening|night)|thanks?|thank\s+you|ok|okay|got\s+it|bye|"
+    r"привіт|вітаю|добрий\s+(?:ранок|день|вечір)|на\s+добраніч|дякую|спасибі|добре|ок|зрозуміло|па-?па|"
+    r"cześć|hej|dzień\s+dobry|dzięki|dziękuję|ok|dobrze|pa)[\s!.?,]*$",
+    re.IGNORECASE,
+)
+
+_PRIORITY_CANCEL_RE = re.compile(
+    r"\b(?:"
+    r"(?:immediately\s+|now\s+|urgently\s+)?cancel|stop|abort|kill|"
+    r"(?:негайно\s+|терміново\s+)?(?:скасуй|скасуйте|зупини|зупиніть|перерви)|"
+    r"(?:natychmiast\s+)?(?:anuluj|zatrzymaj|przerwij)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_CLAUSE_SPLIT_RE = re.compile(r"(?:\n+|[.!?;]+\s+|\b(?:but|however|also|але|проте|також|а\s+ще|ale|również)\b)", re.IGNORECASE)
+
+
+def _strip_combining(text: str) -> str:
+    """Remove combining stress marks (U+0301/U+0300) without mangling Cyrillic й or Polish diacritics."""
+    return str(text or "").replace("\u0301", "").replace("\u0300", "")
+
+
+def _normalize_intent_text(text: str) -> str:
+    return re.sub(r"\s+", " ", _strip_combining(text)).strip()
+
+
+def classify_task_intent(text: str, *, previous_being_message: str = "") -> dict[str, Any]:
+    """Classify a creator message as actionable task, standing guidance, acceptance, or social chat.
+
+    Supports English, Ukrainian, and Polish phrasing with combining-mark normalization
+    and mixed-message handling (e.g. praise followed by a new concrete request).
+    """
+    norm = _normalize_intent_text(text)
+    if not norm:
+        return {"is_task": False, "kind": "empty", "reason": "empty", "confidence": 1.0, "matched": []}
+
+    if _SOCIAL_ONLY_RE.match(norm):
+        return {"is_task": False, "kind": "social", "reason": "social_only", "confidence": 0.98, "matched": ["social"]}
+
+    # Explicit standing guidance without a concrete one-off artifact/task ref
+    m_stand = _STANDING_GUIDANCE_RE.search(norm)
+    has_task_ref = bool(_EXPLICIT_TASK_REF_RE.search(norm) or _EXPLICIT_RUN_REF_RE.search(norm))
+    if m_stand and not has_task_ref:
+        return {
+            "is_task": False,
+            "kind": "standing_guidance",
+            "reason": "standing_guidance",
+            "confidence": 0.92,
+            "matched": [m_stand.group(0)],
+        }
+
+    # Check mixed clauses: if any clause has an actionable verb, treat as actionable
+    # and derive title from the actionable clause (ignoring leading praise).
+    clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(norm) if c.strip()]
+    action_clauses = [c for c in clauses if _ACTIONABLE_VERB_RE.search(c)]
+    if action_clauses:
+        matched = [m.group(0) for m in _ACTIONABLE_VERB_RE.finditer(action_clauses[0])][:3]
+        return {
+            "is_task": True,
+            "kind": "task",
+            "reason": "actionable_request",
+            "confidence": 0.9,
+            "matched": matched,
+            "derived_title": _clean(action_clauses[0], MAX_TITLE_CHARS),
+        }
+
+    if has_task_ref and not _SOCIAL_ONLY_RE.match(norm):
+        return {
+            "is_task": True,
+            "kind": "task",
+            "reason": "explicit_task_followup",
+            "confidence": 0.95,
+            "matched": ["explicit_ref"],
+            "derived_title": _clean(norm, MAX_TITLE_CHARS),
+        }
+
+    if _ACCEPTANCE_RE.search(norm):
+        return {
+            "is_task": False,
+            "kind": "acceptance",
+            "reason": "acceptance_of_result",
+            "confidence": 0.88,
+            "matched": ["acceptance"],
+        }
+
+    # Short soft follow-up immediately after a question/wait from the resident
+    if previous_being_message and "?" in previous_being_message and len(norm.split()) <= 12:
+        return {
+            "is_task": False,
+            "kind": "reply",
+            "reason": "conversational_reply",
+            "confidence": 0.75,
+            "matched": [],
+        }
+
+    return {"is_task": False, "kind": "chat", "reason": "no_actionable_request", "confidence": 0.82, "matched": []}
+
+
+def parse_priority_command(text: str) -> dict[str, Any] | None:
+    """Detect an explicit owner priority control command targeting a specific run/job ID."""
+    norm = _normalize_intent_text(text)
+    if not norm:
+        return None
+    m_run = _EXPLICIT_RUN_REF_RE.search(norm)
+    if m_run and _PRIORITY_CANCEL_RE.search(norm):
+        return {
+            "command": "cancel_job",
+            "job_id": m_run.group(1),
+            "urgent": True,
+        }
+    return None
+
+
+def select_best_active_task(
+    tasks: list[dict[str, Any]],
+    text: str,
+    *,
+    previous_being_message: str = "",
+    run_to_task: dict[str, int] | None = None,
+) -> tuple[dict[str, Any] | None, float, str]:
+    """Deterministically route an owner follow-up message across concurrent active tasks.
+
+    Precedence:
+    1. Explicit task ID (`task #42`, `завдання №42`, `zadanie 42`)
+    2. Explicit background run ID mapped to a task
+    3. Unnegated explicit new-task directive -> returns `(None, 0.0, 'explicit_new_task')`
+    4. Topical token overlap + waiting-on-owner boost + previous-message context boost
+       (avoids lowest-ID hijack when multiple tasks are active).
+    """
+    active = [t for t in tasks if t.get("status") in ACTIVE_TASK_STATUSES]
+    if not active:
+        return None, 0.0, "no_active_tasks"
+    by_id = {int(t["id"]): t for t in active}
+    norm = _normalize_intent_text(text)
+
+    m_tid = _EXPLICIT_TASK_REF_RE.search(norm)
+    if m_tid:
+        tid = int(m_tid.group(1))
+        if tid in by_id:
+            return by_id[tid], 1000.0, "explicit_task_id"
+
+    m_run = _EXPLICIT_RUN_REF_RE.search(norm)
+    if m_run and run_to_task:
+        mapped = run_to_task.get(m_run.group(1))
+        if mapped and int(mapped) in by_id:
+            return by_id[int(mapped)], 900.0, "explicit_run_id"
+
+    for m_new in _EXPLICIT_NEW_TASK_RE.finditer(norm):
+        pre = norm[max(0, m_new.start() - 18) : m_new.start()]
+        if not _NEGATION_BEFORE_NEW_RE.search(pre):
+            return None, 0.0, "explicit_new_task"
+
+    msg_tokens = _tokens(norm)
+    prev_tokens = _tokens(_normalize_intent_text(previous_being_message)) if previous_being_message else set()
+
+    best: dict[str, Any] | None = None
+    best_score = 0.0
+    for t in active:
+        task_text = _normalize_intent_text(
+            " ".join([
+                str(t.get("title") or ""),
+                str(t.get("spec") or ""),
+                " ".join(str(s) for s in (t.get("pending_steps") or [])),
+                str((t.get("external_wait") or {}).get("topic") or ""),
+            ])
+        )
+        t_tokens = _tokens(task_text)
+        overlap = len(msg_tokens & t_tokens)
+        prev_overlap = len(prev_tokens & t_tokens) if prev_tokens else 0
+        wait = t.get("external_wait") or {}
+        waiting_on_owner = (
+            t.get("status") == "waiting_external"
+            and str(wait.get("channel") or "").casefold() in ("creator", "owner", "telegram", "web", "")
+        )
+        score = overlap * 10.0 + min(prev_overlap, 3) * 3.0
+        if waiting_on_owner and (overlap > 0 or prev_overlap > 0):
+            score += 8.0
+        if t.get("status") == "in_progress" and overlap > 0:
+            score += 2.0
+        if score <= 0.0:
+            continue
+        # Deterministic tie-break: higher score, then more recently updated, then higher ID.
+        if best is None or (
+            score,
+            str(t.get("updated_at") or ""),
+            int(t.get("id") or 0),
+        ) > (
+            best_score,
+            str(best.get("updated_at") or ""),
+            int(best.get("id") or 0),
+        ):
+            best = t
+            best_score = score
+
+    if best is None:
+        return None, 0.0, "no_matching_task"
+    return best, best_score, "matched_active_task"
 
 
 def _clean(text: Any, max_chars: int = MAX_ITEM_CHARS, *, allow_newlines: bool = False) -> str:
@@ -678,6 +917,144 @@ class TaskContinuityManager:
             return {"ok": True, "blocked": task["status"] == "blocked", "task": dict(task)}
 
     # ---- Compact prompt rendering (returns "" when empty) ----
+
+    def process_owner_message(
+        self,
+        being_id: str,
+        *,
+        message_id: int,
+        text: str,
+        previous_being_message: str = "",
+        running_episode: bool = False,
+        cancel_job_fn: Any = None,
+    ) -> dict[str, Any]:
+        """Classify, route, and record an owner message with instant receipt metadata.
+
+        Handles:
+        - Priority cancel commands (`parse_priority_command`) with honest confirmed/unconfirmed result.
+        - Standing guidance saved separately from finite tasks.
+        - Amendments routed cleanly across concurrent active tasks (auto-resuming owner-wait tasks).
+        - New actionable tasks deduplicated by `creator-message:<id>`.
+        - Social chat / praise / acceptance without creating bogus tasks.
+        """
+        prio = parse_priority_command(text)
+        if prio and prio["command"] == "cancel_job":
+            jid = prio["job_id"]
+            if callable(cancel_job_fn):
+                cres = cancel_job_fn(jid) or {}
+                confirmed = bool(cres.get("ok"))
+            else:
+                cres, confirmed = {"ok": False, "error": "cancel_handler_unavailable"}, False
+            return {
+                "kind": "priority_command",
+                "command": "cancel_job",
+                "job_id": jid,
+                "confirmed": confirmed,
+                "detail": cres,
+                "ack": (
+                    f"Cancelled job `{jid}`."
+                    if confirmed
+                    else f"Could not confirm cancellation of `{jid}`: {cres.get('error') or 'unknown error'}."
+                ),
+            }
+
+        intent = classify_task_intent(text, previous_being_message=previous_being_message)
+        if intent["kind"] == "standing_guidance":
+            gkey = f"owner-msg-{int(message_id)}"
+            saved = self.save_guidance(being_id, gkey, text)
+            return {
+                "kind": "standing_guidance",
+                "intent": intent,
+                "guidance": saved.get("guidance"),
+                "ack": "Saved as standing guidance (will not expire like a finite task).",
+            }
+
+        if not intent["is_task"]:
+            return {"kind": intent["kind"], "intent": intent, "ack": ""}
+
+        active = self.list_tasks(being_id)
+        run_map: dict[str, int] = {}
+        for t in active:
+            for jid in (t.get("linked_jobs") or {}):
+                run_map[str(jid)] = int(t["id"])
+        target, score, route_reason = select_best_active_task(
+            active,
+            text,
+            previous_being_message=previous_being_message,
+            run_to_task=run_map,
+        )
+        if target is not None and route_reason != "explicit_new_task":
+            tid = int(target["id"])
+            if target.get("status") == "waiting_external":
+                self.resume_task(being_id, tid, next_action="Owner follow-up received; incorporate and continue.")
+            self.update_task(being_id, tid, add_step=_clean(text, MAX_ITEM_CHARS))
+            updated = self.get_task(being_id, tid)
+            return {
+                "kind": "addition",
+                "route_reason": route_reason,
+                "route_score": score,
+                "task": updated,
+                "ack": f"Added follow-up to active task #{tid}: {updated['title'] if updated else ''}.",
+            }
+
+        title = intent.get("derived_title") or _clean(text, MAX_TITLE_CHARS)
+        started = self.start_task(
+            being_id,
+            title,
+            spec=text,
+            source_ref=f"creator-message:{int(message_id)}",
+        )
+        task = started["task"]
+        queued_note = " Queued behind current waking." if running_episode else ""
+        return {
+            "kind": "new_task",
+            "reused_existing": bool(started.get("reused_existing")),
+            "task": task,
+            "ack": f"Task #{task['id']} accepted: {task['title']}.{queued_note}",
+        }
+
+    def recover_historical_task_from_episode(
+        self,
+        being_id: str,
+        episode_id: int,
+        *,
+        title: str,
+        apply: bool = False,
+    ) -> dict[str, Any]:
+        """Dry-run-by-default recovery of a task spec from an archived episode row.
+
+        Marks honest provenance (`origin='historical_episode_archive'`, `receipt_verified=False`).
+        """
+        row = self.store.query_one(
+            "SELECT id, started_at, summary, messages FROM episodes WHERE id = ? AND being_id = ?",
+            (int(episode_id), being_id),
+        )
+        if not row:
+            return {"ok": False, "error": "episode_not_found", "episode_id": int(episode_id)}
+        try:
+            msgs = json.loads(row.get("messages") or "[]")
+        except (TypeError, json.JSONDecodeError):
+            msgs = []
+        raw_text = "\n".join(
+            str(m.get("text") or "") for m in msgs if isinstance(m, dict) and m.get("role") == "user"
+        )[:MAX_SPEC_CHARS]
+        spec_sha = hashlib.sha256(raw_text.encode("utf-8", errors="replace")).hexdigest()
+        source_ref = f"historical-episode:{int(episode_id)}:{spec_sha[:16]}"
+        preview = {
+            "ok": True,
+            "dry_run": not apply,
+            "source_ref": source_ref,
+            "origin": "historical_episode_archive",
+            "receipt_verified": False,
+            "spec_sha256": spec_sha,
+            "spec_chars": len(raw_text),
+        }
+        if not apply:
+            return preview
+        started = self.start_task(being_id, title, spec=raw_text, source_ref=source_ref)
+        preview["task"] = started["task"]
+        preview["reused_existing"] = bool(started.get("reused_existing"))
+        return preview
 
     def render_for_context(self, being_id: str, *, max_tasks: int = 6) -> str:
         guidance = self.list_guidance(being_id)
