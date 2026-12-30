@@ -677,6 +677,49 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             required=["action"],
         ),
     },
+    {
+        "name": "task_control",
+        "description": (
+            "Track long-running tasks across wakings (`in_progress`, `waiting_external`, `infra_paused`, `completed`, `cancelled`), "
+            "preserve retry budgets during external waits or transient outages, enforce completion criteria, and maintain standing working guidance."
+        ),
+        "parameters": _schema(
+            {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "start", "list", "get", "update", "wait_external", "resume",
+                        "complete", "cancel", "guidance_save", "guidance_list", "guidance_remove",
+                    ],
+                    "description": "Task continuity or standing guidance action.",
+                },
+                "task_id": {"type": "integer", "description": "Task ID for get/update/wait_external/resume/complete/cancel."},
+                "title": {"type": "string", "description": "Short task title (for start)."},
+                "spec": {"type": "string", "description": "Detailed task scope (for start)."},
+                "pending_steps": {"type": "array", "items": {"type": "string"}, "description": "Concrete steps remaining (for start)."},
+                "criteria": {"type": "array", "items": {"type": "string"}, "description": "Completion criteria to verify before completing (for start)."},
+                "add_step": {"type": "string", "description": "Add a pending step (for update)."},
+                "complete_step": {"type": "string", "description": "Mark a step completed; resets continuation attempts (for update)."},
+                "add_criterion": {"type": "string", "description": "Add a completion criterion (for update)."},
+                "verify_criterion": {"type": "string", "description": "Mark a completion criterion verified; resets continuation attempts (for update)."},
+                "next_action": {"type": "string", "description": "Next concrete action (for update/resume)."},
+                "note": {"type": "string", "description": "Short progress note (for update)."},
+                "waiting_for": {"type": "string", "description": "Person, agent, or service expected to respond (for wait_external)."},
+                "channel": {"type": "string", "description": "Optional channel name (for wait_external)."},
+                "topic": {"type": "string", "description": "Short topic used to match incoming replies (for wait_external)."},
+                "questions": {"type": "array", "items": {"type": "string"}, "description": "Pending questions to preserve while waiting (for wait_external)."},
+                "reason": {"type": "string", "description": "Reason for waiting or cancellation."},
+                "summary": {"type": "string", "description": "Completion summary (for complete)."},
+                "force": {"type": "boolean", "description": "Force completion even if criteria are unverified (for complete)."},
+                "source_ref": {"type": "string", "description": "Optional idempotency key for deduplicating start requests."},
+                "max_continuations": {"type": "integer", "description": "Maximum unproductive continuations before blocking (default 5)."},
+                "key": {"type": "string", "description": "Stable slug key for standing guidance (for guidance_save/guidance_remove)."},
+                "text": {"type": "string", "description": "Standing working rule text (for guidance_save)."},
+                "include_terminal": {"type": "boolean", "description": "Include completed/cancelled tasks (for list)."},
+            },
+            required=["action"],
+        ),
+    },
 ]
 
 
@@ -2127,6 +2170,91 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
             if act == "cancel":
                 return json.dumps(ctx.subagents.cancel(int(args.get("task_id") or 0), being_id=ctx.being_id), ensure_ascii=False)
             return f"Unknown background_task action '{act}'."
+
+        if name == "task_control":
+            from ..core.tasks import TaskContinuityManager
+
+            tm = TaskContinuityManager(ctx.store)
+            act = str(args.get("action") or "list").strip().lower()
+            if act == "start":
+                return json.dumps(
+                    tm.start_task(
+                        ctx.being_id,
+                        str(args.get("title") or ""),
+                        spec=str(args.get("spec") or ""),
+                        pending_steps=args.get("pending_steps"),
+                        criteria=args.get("criteria"),
+                        max_continuations=int(args.get("max_continuations") or 5),
+                        source_ref=str(args.get("source_ref") or ""),
+                    ),
+                    ensure_ascii=False,
+                )
+            if act == "list":
+                return json.dumps(
+                    {"ok": True, "tasks": tm.list_tasks(ctx.being_id, include_terminal=_parse_bool(args.get("include_terminal")))},
+                    ensure_ascii=False,
+                )
+            if act == "get":
+                found = tm.get_task(ctx.being_id, int(args.get("task_id") or 0))
+                return json.dumps({"ok": True, "task": found} if found else {"ok": False, "error": "task_not_found"}, ensure_ascii=False)
+            if act == "update":
+                return json.dumps(
+                    tm.update_task(
+                        ctx.being_id,
+                        int(args.get("task_id") or 0),
+                        add_step=args.get("add_step"),
+                        complete_step=args.get("complete_step"),
+                        add_criterion=args.get("add_criterion"),
+                        verify_criterion=args.get("verify_criterion"),
+                        next_action=args.get("next_action"),
+                        note=args.get("note"),
+                    ),
+                    ensure_ascii=False,
+                )
+            if act == "wait_external":
+                return json.dumps(
+                    tm.wait_external(
+                        ctx.being_id,
+                        int(args.get("task_id") or 0),
+                        waiting_for=str(args.get("waiting_for") or ""),
+                        channel=str(args.get("channel") or ""),
+                        topic=str(args.get("topic") or ""),
+                        reason=str(args.get("reason") or ""),
+                        questions=args.get("questions"),
+                    ),
+                    ensure_ascii=False,
+                )
+            if act == "resume":
+                return json.dumps(
+                    tm.resume_task(
+                        ctx.being_id,
+                        int(args.get("task_id") or 0),
+                        next_action=str(args.get("next_action") or ""),
+                    ),
+                    ensure_ascii=False,
+                )
+            if act == "complete":
+                return json.dumps(
+                    tm.complete_task(
+                        ctx.being_id,
+                        int(args.get("task_id") or 0),
+                        summary=str(args.get("summary") or ""),
+                        force=_parse_bool(args.get("force")),
+                    ),
+                    ensure_ascii=False,
+                )
+            if act == "cancel":
+                return json.dumps(
+                    tm.cancel_task(ctx.being_id, int(args.get("task_id") or 0), reason=str(args.get("reason") or "")),
+                    ensure_ascii=False,
+                )
+            if act == "guidance_save":
+                return json.dumps(tm.save_guidance(ctx.being_id, str(args.get("key") or ""), str(args.get("text") or "")), ensure_ascii=False)
+            if act == "guidance_list":
+                return json.dumps({"ok": True, "guidance": tm.list_guidance(ctx.being_id)}, ensure_ascii=False)
+            if act == "guidance_remove":
+                return json.dumps(tm.remove_guidance(ctx.being_id, str(args.get("key") or "")), ensure_ascii=False)
+            return f"Unknown task_control action '{act}'."
 
         if name == "cli_agent":
             if not getattr(ctx.config, "server_mode", False):

@@ -46,6 +46,7 @@ from .charter import (
     signal_title,
 )
 from .plans import left_out, own_words, restates, says_again, time_words, with_hour
+from .tasks import TaskContinuityManager, detect_infra_error
 
 log = logging.getLogger("anima.episode")
 
@@ -394,6 +395,7 @@ def _upgrade_turn(
             recent_memories=memory.recent_memories(bid, limit=6), associative_memories=[],
             pending_relationships=[], last_episode=last, release_note=note, recent_conversation=recent[::-1],
             birth_wish=json.loads(being["identity"]).get("birth_wish", ""),
+            task_context=TaskContinuityManager(store).render_for_context(bid),
         )
     return resume
 
@@ -893,6 +895,7 @@ def run_episode(
                 relevant_skills=relevant_skills if memories else [],
                 life_signals=signals,
                 included_signal_ids=shown,
+                task_context=TaskContinuityManager(store).render_for_context(being_id) if memories else "",
             ) + ("" if history else f"\n\n(Home) {REFUSED_WHOLE}, so this one is without {missing}. Nothing is lost: `recall` finds letters, notes and memories, "
                  "but the model may refuse that as well." + ("" if plan else " Your plan stays as it is if you name no other.")
                  + ("" if last_ep and REFUSED_WHOLE in str(last_ep["messages"]) else " Tell your creator about it."))  # once is enough
@@ -1377,10 +1380,19 @@ def run_episode(
     def decide(arguments: dict[str, Any]) -> dict[str, Any]:
         return sleep_decision(arguments, config.default_sleep_hours, config.get_timezone(), began)
 
+    task_mgr = TaskContinuityManager(store)
+    tracked_task = task_mgr.primary_working_task(being_id)
+    tracked_task_id: int | None = int(tracked_task["id"]) if tracked_task else None
+    tracked_before_done = (
+        len(tracked_task.get("completed_steps") or []),
+        sum(1 for cr in (tracked_task.get("criteria") or []) if cr.get("verified")),
+    ) if tracked_task else (0, 0)
+    infra_block: tuple[str, str] | None = None
+
     def checkpoint_tool(
         index: int, call_id: str, name: str, arguments: dict[str, Any], *, recovering: bool = False,
     ) -> None:
-        nonlocal nudge_step
+        nonlocal nudge_step, infra_block
         ctx.lookup_verified = None
         said_done, again = name == "sleep" and decide(arguments)["done"], name == "sleep" and resume.get("put_off") == steps
         if name == "sleep" and not again:
@@ -1425,6 +1437,12 @@ def run_episode(
             else:
                 result = execute_tool(ctx, name, arguments)
                 resume["told_peers"] = sorted(ctx.told_peers)
+                if tracked_task_id is not None and name != "task_control":
+                    _infra_code = detect_infra_error(result)
+                    if _infra_code:
+                        infra_block = (name, _infra_code)
+                    elif infra_block and infra_block[0] == name:
+                        infra_block = None
             # A log can start with "Error:" and a failed feed with its
             # title. Keep the actual read outcome until sleep is decided.
             # Listing cached output names or inspecting a past error is
@@ -1894,6 +1912,19 @@ def run_episode(
             c.execute(
                 "UPDATE beings SET status = 'sleeping', next_wake_at = ?, wake_requested_at = ?, state = ? WHERE id = ?",
                 (next_wake, follow_up, json.dumps(latest_state, ensure_ascii=False), being_id),
+            )
+
+        if tracked_task_id is not None:
+            _after = task_mgr.get_task(being_id, tracked_task_id)
+            _after_done = (
+                len(_after.get("completed_steps") or []),
+                sum(1 for cr in (_after.get("criteria") or []) if cr.get("verified")),
+            ) if _after else (0, 0)
+            task_mgr.record_episode_outcome(
+                being_id,
+                tracked_task_id,
+                made_progress=_after_done > tracked_before_done,
+                infra_block=infra_block,
             )
 
     except Exception as exc:
