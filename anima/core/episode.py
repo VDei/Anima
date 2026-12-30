@@ -168,6 +168,32 @@ def _drain_mid_episode_messages(
     return rows, images, has_voice
 
 
+def _inspected_message_image_ids(store: Store, being_id: str, *, limit: int = 30) -> set[int]:
+    """Return message IDs whose images were already inspected in recent episodes."""
+    ids: set[int] = set()
+    rows = store.query(
+        "SELECT messages FROM episodes WHERE being_id = ? AND trigger != 'dream' ORDER BY id DESC LIMIT ?",
+        (being_id, max(1, int(limit))),
+    )
+    for row in rows:
+        try:
+            msgs = json.loads(row.get("messages") or "[]")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        for msg in msgs:
+            if not isinstance(msg, dict):
+                continue
+            for call in msg.get("tool_calls") or []:
+                if isinstance(call, dict) and call.get("name") == "view_message_image":
+                    try:
+                        mid = int((call.get("arguments") or {}).get("message_id") or 0)
+                        if mid > 0:
+                            ids.add(mid)
+                    except (TypeError, ValueError):
+                        pass
+    return ids
+
+
 def _format_mid_episode_inbox(
     rows: list[dict[str, Any]], zone: Any = None, *, include_image_hints: bool = True,
 ) -> str:

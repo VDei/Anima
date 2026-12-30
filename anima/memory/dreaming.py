@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import re
+import time
 from typing import Any, Callable
 
 from ..config import Config
@@ -31,7 +32,106 @@ def _waiting(store: Store, being_id: str, *, after: int = 0) -> int:
     return int(row["n"]) if row else 0
 
 
-def should_dream(store: Store, being_id: str, *, threshold: int = 5) -> bool:
+DEFAULT_DREAM_COOLDOWN_S = 1800.0
+
+
+def _dream_in_cooldown(store: Store, being_id: str, *, now_ts: float | None = None) -> bool:
+    raw = store.kv_get(f"dream_cooldown_until:{being_id}", 0.0)
+    try:
+        until = float(raw or 0.0)
+    except (TypeError, ValueError):
+        return False
+    now = time.time() if now_ts is None else float(now_ts)
+    return until > now
+
+
+def _set_dream_cooldown(
+    store: Store,
+    being_id: str,
+    seconds: float = DEFAULT_DREAM_COOLDOWN_S,
+    *,
+    now_ts: float | None = None,
+) -> None:
+    now = time.time() if now_ts is None else float(now_ts)
+    store.kv_set(f"dream_cooldown_until:{being_id}", now + max(1.0, float(seconds)))
+
+
+def _parse_supersede_links(raw: Any) -> list[tuple[int, int]]:
+    """Parse validated `(old_id, new_id)` memory supersession pairs from dream JSON."""
+    out: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    if not isinstance(raw, list):
+        return out
+    for item in raw[:8]:
+        if not isinstance(item, dict):
+            continue
+        try:
+            old_id = int(item.get("old_id") or 0)
+            new_id = int(item.get("new_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if old_id > 0 and new_id > 0 and old_id != new_id and (old_id, new_id) not in seen:
+            seen.add((old_id, new_id))
+            out.append((old_id, new_id))
+    return out
+
+
+def _apply_supersede_link(conn: Any, being_id: str, old_id: int, new_id: int) -> bool:
+    """Apply one validated supersede link inside an active SQLite write transaction."""
+    old_row = conn.execute(
+        "SELECT id, superseded_by FROM memories WHERE id = ? AND being_id = ?",
+        (old_id, being_id),
+    ).fetchone()
+    new_row = conn.execute(
+        "SELECT id FROM memories WHERE id = ? AND being_id = ?",
+        (new_id, being_id),
+    ).fetchone()
+    if not old_row or not new_row or old_row["superseded_by"] is not None:
+        return False
+    conn.execute(
+        "UPDATE memories SET superseded_by = ? WHERE id = ? AND being_id = ? AND superseded_by IS NULL",
+        (new_id, old_id, being_id),
+    )
+    return True
+
+
+def _merge_ongoing_projects(
+    existing: Any,
+    incoming: Any,
+    *,
+    max_items: int = 8,
+    max_chars: int = 200,
+) -> list[str]:
+    """Durably merge ongoing project threads without dropping active items on partial dream updates."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for source in (incoming, existing):
+        if not isinstance(source, list):
+            continue
+        for raw in source:
+            val = re.sub(r"\s+", " ", str(raw or "")).strip()[:max_chars]
+            if not val:
+                continue
+            key = val.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(val)
+            if len(out) >= max_items:
+                return out
+    return out
+
+
+def should_dream(
+    store: Store,
+    being_id: str,
+    *,
+    threshold: int = 5,
+    respect_cooldown: bool = False,
+    now_ts: float | None = None,
+) -> bool:
+    if respect_cooldown and _dream_in_cooldown(store, being_id, now_ts=now_ts):
+        return False
     """Whether enough wakings wait for a dream. If the last one has failed, only those since then count, or it would fail after each waking."""
     return _waiting(store, being_id, after=store.kv_get(f"dream_failed:{being_id}", 0)) >= max(1, threshold)
 

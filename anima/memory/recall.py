@@ -79,6 +79,9 @@ def _recency_reinforcement_factor(
     return 0.65 + 0.35 * (0.5 ** (age_days / half_life))
 
 
+_SOURCE_RANK = {"memory": 0, "note": 1, "position": 2, "mental_model": 3}
+
+
 def _tokenize_hybrid(text: str, weigh: Callable[[str], float] = lambda word: 1) -> Counter[str]:
     """Produce a weighted bag of lowercased words + character 3-grams for inflection tolerance."""
     words = _WORD_RE.findall(_plain(text))
@@ -857,7 +860,7 @@ class MemoryEngine:
                 if nscore > 0.12:
                     strong_note_hits.append((nrow, nscore))
 
-        strong_note_hits.sort(key=lambda hit: hit[1], reverse=True)
+        strong_note_hits.sort(key=lambda hit: (-hit[1], int(hit[0]["id"])))
         ids_by_title = {one_key(n["title"]): n["id"] for n in self.store.query(
             "SELECT id, title FROM notes WHERE being_id = ?", (being_id,))} if strong_note_hits else {}
         for parent_note, parent_score in strong_note_hits[:3]:
@@ -919,7 +922,7 @@ class MemoryEngine:
                     "score": round(mscore, 4),
                 })
 
-        results.sort(key=lambda item: item["score"], reverse=True)
+        results.sort(key=lambda item: (-item["score"], _SOURCE_RANK.get(str(item.get("source") or ""), 9), int(item.get("id") or 0)))
         top = results[:limit]
         for hit in top if places > 1 else ():  # she asked for the surgery, and got only the line about its last bill
             if hit["source"] == "note" and hit["id"] in diaries:
