@@ -508,6 +508,7 @@ def build_wake_message(
     included_signal_ids: list[int] | None = None,
     habit_hint: str = "",
     plan_due: bool = False,
+    task_context: str = "",
     zone: tzinfo | None = None,
 ) -> str:
     now_local = datetime.now(zone).strftime("%Y-%m-%d %H:%M %Z").strip()
@@ -635,6 +636,9 @@ def build_wake_message(
             parts.append(entry)
             if included_signal_ids is not None:
                 included_signal_ids.append(signal_id)
+
+    if task_context.strip():
+        parts.append(f"\n{task_context.strip()}")
 
     if relevant_skills:
         parts.append("\n## Relevant Playbooks (room/skills — call `skill(action='read', slug=...)` if needed)")

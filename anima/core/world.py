@@ -482,6 +482,7 @@ class World:
         claim_telegram_command: Callable[[], str] | None = None,
         skip_wake: bool = False,
         seen_keys: tuple[str, ...] = (),
+        owner_text: str | None = None,
         delivery_current: Callable[[], bool] | None = None,
         pending_downloads: dict[Path, bytes] | None = None,
         reply_later: Callable[[str], None] | None = None,
@@ -896,6 +897,13 @@ class World:
                     ),
                 )
                 msg_id = int(cur.lastrowid)
+                direct = text if owner_text is None else owner_text
+                if channel in ("web", "cli", "telegram", "telegram_voice", "email") and direct.strip():
+                    from .tasks import TaskContinuityManager
+
+                    TaskContinuityManager(self.store).resume_external(
+                        bid, sender="creator", channel=channel, text=direct, cursor=f"message:{msg_id}",
+                    )
                 for key in seen_keys:
                     self.store.kv_set(key, True)
                 c.execute("UPDATE beings SET wake_requested_at = ? WHERE id = ?", (now, bid))

@@ -46,6 +46,7 @@ from .charter import (
     signal_title,
 )
 from .plans import left_out, own_words, restates, says_again, time_words, with_hour
+from .tasks import TaskContinuityManager, detect_infra_error
 
 log = logging.getLogger("anima.episode")
 
@@ -165,6 +166,15 @@ def _drain_mid_episode_messages(
     images = _load_message_images(rows, store.db_path.parent, max_images=4)
     has_voice = any(r.get("sender_type") == "creator" and r.get("channel") == "telegram_voice" for r in rows)
     return rows, images, has_voice
+
+
+_REPLAYABLE_TOOLS = frozenset({"message_creator", "task_control", "sleep"})
+
+
+def _operation_id(name: str, arguments: dict[str, Any]) -> str:
+    import hashlib
+
+    return hashlib.sha256(json.dumps([name, arguments], sort_keys=True).encode()).hexdigest()
 
 
 def _format_mid_episode_inbox(
@@ -394,6 +404,7 @@ def _upgrade_turn(
             recent_memories=memory.recent_memories(bid, limit=6), associative_memories=[],
             pending_relationships=[], last_episode=last, release_note=note, recent_conversation=recent[::-1],
             birth_wish=json.loads(being["identity"]).get("birth_wish", ""),
+            task_context=TaskContinuityManager(store).render_for_context(bid),
         )
     return resume
 
@@ -851,6 +862,10 @@ def run_episode(
             release_note_parts.append(rn_all)
         release_note = "\n".join(release_note_parts)
         resume = {"trigger": trigger, "voice": creator_sent_voice, "note": rn_being, "global_note": rn_all, "at": now}
+        if len(unread) == 1 and unread[0]["sender_type"] == "creator":
+            related = TaskContinuityManager(store).related_task(being_id, unread[0]["content"])
+            if related is not None:
+                resume["related_task"] = str(related)
 
         unread_ids = {int(m["id"]) for m in unread}
         recent_rows = store.query(
@@ -893,6 +908,7 @@ def run_episode(
                 relevant_skills=relevant_skills if memories else [],
                 life_signals=signals,
                 included_signal_ids=shown,
+                task_context=TaskContinuityManager(store).render_for_context(being_id) if memories else "",
             ) + ("" if history else f"\n\n(Home) {REFUSED_WHOLE}, so this one is without {missing}. Nothing is lost: `recall` finds letters, notes and memories, "
                  "but the model may refuse that as well." + ("" if plan else " Your plan stays as it is if you name no other.")
                  + ("" if last_ep and REFUSED_WHOLE in str(last_ep["messages"]) else " Tell your creator about it."))  # once is enough
@@ -1377,6 +1393,47 @@ def run_episode(
     def decide(arguments: dict[str, Any]) -> dict[str, Any]:
         return sleep_decision(arguments, config.default_sleep_hours, config.get_timezone(), began)
 
+    task_mgr = TaskContinuityManager(store)
+    # Persist attribution with each tool result, including across a process restart.
+    def track_attempt(name: str, arguments: dict[str, Any], action: str, result: str, failed: bool) -> None:
+        if name == "task_control":
+            if action not in {"work", "start", "resume", "update", "complete", "wait_external", "cancel"}:
+                return
+            resume.pop("related_task", None)
+            resume.pop("working_task", None)
+            try:
+                outcome = json.loads(result)
+            except ValueError:
+                return
+            task = outcome.get("task") or {}
+            if not outcome.get("ok") or not task:
+                return
+            key = str(task["id"])
+            if task["status"] != "in_progress" or action == "resume":
+                resume.get("attempts", {}).pop(key, None)
+                return
+            resume["working_task"] = key
+            if action in ("work", "update"):
+                attempt = resume.setdefault("attempts", {}).setdefault(key, {})
+                if outcome.get("made_progress"):
+                    attempt["progress"] = True
+            return
+        if name in {"sleep", "message_creator", "message_being"}:
+            return
+        key = resume.get("working_task")
+        code = detect_infra_error(result) if failed else ""
+        if not key and (code or resume.get("related_task") in resume.get("attempts", {})):
+            key = resume.get("related_task")
+        if not key:
+            return
+        attempt = resume.setdefault("attempts", {}).setdefault(key, {})
+        if code:
+            attempt["outage"] = [name, code]
+            attempt["operation"] = _operation_id(name, arguments)
+        elif not failed and attempt.get("operation") == _operation_id(name, arguments):
+            attempt.pop("outage", None)
+            attempt.pop("operation", None)
+
     def checkpoint_tool(
         index: int, call_id: str, name: str, arguments: dict[str, Any], *, recovering: bool = False,
     ) -> None:
@@ -1387,8 +1444,8 @@ def run_episode(
             said_done = said_done or bool(ctx.sleep_requested and ctx.sleep_requested["done"])
             make_room(decide(arguments)["intention"] or (resume.get("asleep") or {}).get("intention") or "")
             arguments = together(ctx.sleep_requested, arguments) if ctx.sleep_requested else completed(arguments)
-        # Only a local delivery holds the transaction across execution.
-        with store.tx() if name == "message_creator" else nullcontext():
+        # Only local operations hold a transaction across execution.
+        with store.tx() if name in ("message_creator", "task_control") else nullcontext():
             # A room path can now point at an earlier draft or a later edit.
             # Let the resident verify it before retrying an interrupted letter.
             letter = as_meant(name, arguments) if name == "message_creator" else {}
@@ -1435,6 +1492,7 @@ def run_episode(
                         or name == "room_file" and action == "view_page"
                         or name in ("recall", "read_note", "read_page", "browser", "run_shell", "view_message_image"))
             failed = not ctx.lookup_verified if measured and ctx.lookup_verified is not None else not_done(result)
+            track_attempt(name, arguments, action, result, failed)
             if (name == "message_creator" and not result.startswith("Delivered to your creator")
                     and resume.get("unsent", 0) < 3):  # a model that repeats its mistake may sleep in the end
                 if ctx.sleep_requested is not None:
@@ -1485,7 +1543,7 @@ def run_episode(
             batch = next(m["tool_calls"] for m in reversed(messages) if m["role"] == "assistant")
             for index in list(resume["local_calls"]):
                 call = batch[index]
-                if call["name"] not in ("message_creator", "sleep"):
+                if call["name"] not in _REPLAYABLE_TOOLS:
                     raise ValueError("Unexpected pending local tool")
                 checkpoint_tool(index, call["id"], call["name"], call["arguments"], recovering=True)
         if resume.get("pending_letter"):
@@ -1643,7 +1701,7 @@ def run_episode(
             resume["at"] = utc_now()
             ctx.unconfirmed_writes.clear()
             resume["local_calls"] = [i for i, tc in enumerate(reply.tool_calls)
-                                     if tc.name in ("message_creator", "sleep")]
+                                     if tc.name in _REPLAYABLE_TOOLS]
             # Persist immediately after model response (crash safety)
             with store.tx() as c:
                 if steps == 1 and resume.get("letters_wait"):
@@ -1895,6 +1953,12 @@ def run_episode(
                 "UPDATE beings SET status = 'sleeping', next_wake_at = ?, wake_requested_at = ?, state = ? WHERE id = ?",
                 (next_wake, follow_up, json.dumps(latest_state, ensure_ascii=False), being_id),
             )
+
+            for task_id, attempt in resume.get("attempts", {}).items():
+                task_mgr.record_episode_outcome(
+                    being_id, int(task_id), made_progress=bool(attempt.get("progress")),
+                    infra_block=attempt.get("outage"),
+                )
 
     except Exception as exc:
         # She must not stay marked awake. If saving that fails too, World.wake_being takes over,

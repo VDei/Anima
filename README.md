@@ -347,6 +347,7 @@ anima cli-agents off                               # Withdraw all CLI permission
 |---|---|
 | **Communication** | `message_creator` *(text, voice, or `file_path` from `room/`)*, `message_being`, `message_peer` *(Tailscale federation)* |
 | **Memory & Notes** | `remember`, `recall`, `write_note`, `read_note`, `list_notes` *(with `audit=true` graph lint)*, `skill` |
+| **Task continuity** | `task_control` for steps, completion criteria, waits and standing guidance |
 | **Self & Judgment** | `update_self`, `record_position` |
 | **World & Room** | `web_search`, `read_page`, `browser` *(optional Playwright)*, `feeds`, `inspect_output`, `room_file` *(incl. `view_page`)*, `view_message_image` |
 | **Connectors & MCP** | `connectors` *(Calendar, Email, GitHub, propose source)*, `mcp` *(stdio / HTTP MCP servers, propose via `/approve`)*, `monitor`, `background_task`, `request_approval`, `get_approval` |
@@ -357,6 +358,10 @@ anima cli-agents off                               # Withdraw all CLI permission
 Web access, connectors, federation, Computer Use and Server Mode control which groups of tools a resident has. The `cli_agent` tool also needs at least one allowed CLI. A tool that is switched off is hidden from her and refused if she calls it anyway. Life Partner mode is not one of them: it only turns automatic briefings, check-ins and the habit profile on and off. Your quiet hours and her instruction to ask you before a sensitive action hold without it as well.
 
 With Server Mode on, which is the default, she has a shell under your user account. It refuses the usual commands that would delete the database of the home, its daily copies or a folder that holds them. That is a guard against accidents and no lock. The shell can reach everything you can, so she could change the other switches or decide her own approval requests. Turn Server Mode off (`anima server-mode off`) if the switches and approvals have to bind her. They do not bind her either while she may use the computer on which you open the page of the home, or while an MCP server on this computer can open web pages, like Web Fetch or a browser: through it every resident can read the page with all letters, and with a browser also decide on it. Nor do they bind her while an MCP server can write files in a folder that holds the home or its program, for example in the whole folder of your account: the keys lie there in `.env`, and the switches in `config.json`. A request whose command names such a folder says so. An approval covers the command that you read, not the files that it starts. With Server Mode off, a command that names a file in her room is refused, because she could change that file later. A command can also hide such a path, so approve only what you understand.
+
+### Keeping a task across wakings
+
+Ask a resident to “Prepare a report in two steps, draft and proofread. Check the totals against the ledger before marking it complete.” She can use `task_control` to save those steps and a completion criterion. On the next waking she can select the task with `work`, record a finished step with `update`, or ask you for an outstanding detail and use `wait_external`. Include the task number when answering, for example “Task #2 has a budget of €30.” Ordinary conversation leaves the retry budget alone.
 
 ### Agent CLIs
 
@@ -464,6 +469,7 @@ The Python suite covers the home, memory, providers, integrations, background wo
 
 | Area | Test file |
 |---|---|
+| Task progress, retries and recovery | [test_continuity_runtime.py](tests/test_continuity_runtime.py) |
 | Delegating jobs to external programs | [test_cli_agents.py](tests/test_cli_agents.py) |
 | Social visits and memory attribution | [test_social_visits_and_attribution.py](tests/test_social_visits_and_attribution.py) |
 | Monitors, proactive waking and approvals | [test_monitors_proactive_approvals.py](tests/test_monitors_proactive_approvals.py) |

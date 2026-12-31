@@ -553,7 +553,7 @@ class TelegramBridge:
         legacy_quote = json.dumps(previous, ensure_ascii=False) if isinstance(previous, str) and previous else None
         res = self.world.handle_creator_input(
             self._dated(f"[Creator changed their Telegram reaction on {'their own message' if his else f'message #{message_id}'}: {old_label} → {new_label}]", reaction),
-            reply_context=context,
+            reply_context=context, owner_text="",
             legacy_reply_context=legacy_quote,
             being_id=sender,
             channel="telegram_reaction",
@@ -1543,7 +1543,7 @@ class TelegramBridge:
             who = "A bot has changed what it had written for your creator" if author else "Your creator has changed an earlier message"
             res = self.world.handle_creator_input(
                 self._dated(f"[{who}. It says now:]\n{shown}", msg), being_id=before["sender"], channel="telegram",
-                telegram_update_id=uid, telegram_context=(key, known_as), delivery_current=self._delivery_current, advance_telegram_offset=uid + 1)
+                telegram_update_id=uid, telegram_context=(key, known_as), owner_text="", delivery_current=self._delivery_current, advance_telegram_offset=uid + 1)
         self._advance_offset(uid + 1)
         return bool(res.get("ok")) and not res.get("duplicate")
 
@@ -2008,6 +2008,8 @@ class TelegramBridge:
                     attachments=attachments or None,
                     telegram_update_id=uid,
                     telegram_context=telegram_context,
+                    owner_text=text if (msg.get("text") and not author and not msg.get("via_bot")
+                                        and not msg.get("forward_date") and not msg.get("forward_origin") and not attachments) else "",
                     claim_telegram_command=claim_command,
                     pending_downloads=pending,
                     delivery_current=self._delivery_current,
