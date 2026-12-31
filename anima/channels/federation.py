@@ -1369,6 +1369,12 @@ class FederationHub:
                 (f"{safe_name}@{safe_inst}", bid, framed, now, int(should_wake)),
             )
             msg_id = int(cur.lastrowid)
+            from ..core.tasks import TaskContinuityManager
+
+            TaskContinuityManager(self.store).resume_external(
+                bid, sender=f"{safe_name}@{safe_inst}", channel="federation",
+                text=inner_body, cursor=f"message:{msg_id}",
+            )
             if should_wake:
                 c.execute(
                     "UPDATE beings SET wake_requested_at = COALESCE(wake_requested_at, ?) WHERE id = ?",

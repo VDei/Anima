@@ -38,9 +38,9 @@ _WORD_RE = re.compile(r"[\w]{3,}", re.UNICODE)
 # Transient infrastructure/service failure signatures that should pause a task
 # cleanly instead of burning its productive continuation budget.
 _INFRA_ERROR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("gateway_timeout", re.compile(r"\b(?:http\s*504|504\b|gateway[_\s-]+timeout)", re.IGNORECASE)),
-    ("bad_gateway", re.compile(r"\b(?:http\s*502|502\b|bad[_\s-]+gateway)", re.IGNORECASE)),
-    ("service_unavailable", re.compile(r"\b(?:http\s*503|503\b|service[_\s-]+unavailable|temporarily[_\s-]+unavailable)", re.IGNORECASE)),
+    ("gateway_timeout", re.compile(r"\b(?:http(?:\s+error)?\s*504\b|gateway[_\s-]+timeout)", re.IGNORECASE)),
+    ("bad_gateway", re.compile(r"\b(?:http(?:\s+error)?\s*502\b|bad[_\s-]+gateway)", re.IGNORECASE)),
+    ("service_unavailable", re.compile(r"\b(?:http(?:\s+error)?\s*503\b|service[_\s-]+unavailable|temporarily[_\s-]+unavailable)", re.IGNORECASE)),
     ("connection_refused", re.compile(r"\b(?:connection[_\s-]+refused|econnrefused)\b", re.IGNORECASE)),
     ("connection_reset", re.compile(r"\b(?:connection[_\s-]+reset|econnreset|broken[_\s-]+pipe|remotedisconnected)\b", re.IGNORECASE)),
     ("worker_down", re.compile(r"\b(?:worker[_\s-]+(?:down|unavailable|offline)|backend[_\s-]+unavailable)\b", re.IGNORECASE)),
@@ -61,6 +61,16 @@ _STOP_WORDS = frozenset({
     "your", "into", "when", "what", "wait", "waiting", "reply", "answer", "question",
     "questions", "please", "thanks", "task", "check", "update", "just", "also",
 })
+
+
+_ACTIONABLE_VERB_RE = re.compile(
+    r"\b(?:"
+    r"create|build|make|add|fix|update|edit|refactor|write|draft|prepare|generate|export|import|convert|check|verify|test|run|send|review|analyze|compare|research|find|remove|delete|rename|schedule|deploy|summarize|"
+    r"створи|створіть|зроби|зробіть|додай|додайте|виправ|виправте|онови|оновіть|напиши|напишіть|підготуй|підготуйте|перевір|перевірте|протестуй|запусти|запустіть|експортуй|імпортуй|надішли|надішліть|проаналізуй|порівняй|досліди|знайди|видали|перейменуй|перероби|"
+    r"utwórz|zrób|dodaj|napraw|zaktualizuj|napisz|przygotuj|sprawdź|przetestuj|uruchom|wyeksportuj|wyślij|przeanalizuj|porównaj|znajdź|usuń|zmień"
+    r")\b",
+    re.IGNORECASE,
+)
 
 
 def _clean(text: Any, max_chars: int = MAX_ITEM_CHARS, *, allow_newlines: bool = False) -> str:
@@ -102,7 +112,7 @@ def _tokens(text: str) -> set[str]:
 def detect_infra_error(text: str) -> str:
     """Return a short canonical infra error code if `text` indicates a transient outage."""
     sample = str(text or "")[:1200]
-    if not sample or _NON_INFRA_RE.search(sample):
+    if not sample or sample.startswith(("No note titled ", "No file at ", "No image attachment ")) or _NON_INFRA_RE.search(sample):
         return ""
     for code, pat in _INFRA_ERROR_PATTERNS:
         if pat.search(sample):
@@ -118,44 +128,64 @@ def _guidance_key(being_id: str) -> str:
     return f"task_continuity:guidance:{being_id}"
 
 
+_TASK_REFERENCE = re.compile(
+    r"(?:(?<!\w)(?:task|завдання|задача|zadanie)\s*[#№]?|^\s*[#№])\s*(\d{1,18})(?!\w)", re.I,
+)
+
+
+def _task_references(text: str) -> set[int]:
+    # PR, issue, message and job numbers belong to different namespaces.
+    return {int(i) for i in _TASK_REFERENCE.findall(text)}
+
+
+_DEFER_REPLY = re.compile(
+    r"\b(?:still waiting|wait for|hold off|not yet|status|do not|don['’]t|"
+    r"ще чекаю|почекай|зачекай|ще ні|статус|не (?:роби|продовжуй|починай|запускай)|"
+    r"poczekaj|jeszcze nie|nie (?:rób|kontynuuj|zaczynaj))\b", re.I,
+)
+
+
 def _external_event_is_relevant(
-    task: dict[str, Any],
-    *,
-    sender: str = "",
-    text: str = "",
-    channel: str = "",
-    being_name: str = "",
+    task: dict[str, Any], *, sender: str = "", text: str = "", channel: str = "", being_name: str = "",
+    matching_question: bool = False,
 ) -> bool:
-    """Return True if an incoming external event plausibly answers this parked wait."""
     wait = task.get("external_wait") or {}
-    if not wait:
+    expected = str(wait.get("waiting_for") or "").strip().casefold()
+    actual = sender.strip().casefold()
+    owners = {"owner", "creator"}
+    if not expected or not actual or not text.strip():
         return False
-    expected_channel = str(wait.get("channel") or "").strip().casefold()
-    actual_channel = str(channel or "").strip().casefold()
-    if expected_channel and actual_channel and expected_channel != actual_channel:
+    if actual != expected and not {expected, actual} <= owners:
         return False
-    expected_sender = str(wait.get("waiting_for") or "").strip().casefold()
-    actual_sender = str(sender or "").strip().casefold()
-    if expected_sender and actual_sender and expected_sender not in actual_sender and actual_sender not in expected_sender:
+    wanted = str(wait.get("channel") or "").strip().casefold()
+    via = channel.strip().casefold()
+    if wanted == "peer_chat" and via == "federation":
+        via = "peer_chat"
+    if wanted and via != wanted and not (
+        wanted in owners and actual in owners and via in owners | {"web", "cli", "telegram", "telegram_voice", "email"}
+    ):
         return False
-    body = str(text or "").strip()
-    if not body:
-        return True
-    # Direct mention of the resident or explicit task reference always counts.
-    low = body.casefold()
-    tid = int(task.get("id") or 0)
-    if tid and re.search(rf"(?<!\w)(?:task\s*#?|#){tid}(?!\w)", low):
-        return True
-    bname = being_name.strip().casefold()
-    if bname and len(bname) >= 2 and bname in low:
-        return True
-    # Check topical overlap against the wait topic, pending questions, and title.
-    ref_parts = [str(wait.get("topic") or ""), str(task.get("title") or "")]
-    ref_parts.extend(str(q) for q in (wait.get("questions") or []))
-    ref_tokens = _tokens(" ".join(ref_parts))
-    if not ref_tokens:
-        return True
-    return bool(_tokens(body) & ref_tokens)
+    if not matching_question:
+        if "?" in text or _DEFER_REPLY.search(text):
+            return False
+        body = _TASK_REFERENCE.sub("", text)
+        if not re.search(r"\w", body):
+            return False
+    refs = _task_references(text)
+    if refs:
+        return refs == {int(task["id"])}
+    topic = [wait.get("topic", ""), task["title"], *wait.get("questions", [])]
+    overlap = _tokens(text) & _tokens(" ".join(topic))
+    return any(not _ACTIONABLE_VERB_RE.fullmatch(w) for w in overlap)
+
+
+def _one_match(labels: list[str], query: str) -> str | None:
+    needle = _clean(query).casefold()
+    if not needle:
+        return None
+    exact = [s for s in labels if s.casefold() == needle]
+    matches = exact or [s for s in labels if needle in s.casefold()]
+    return matches[0] if len(matches) == 1 else None
 
 
 class TaskContinuityManager:
@@ -300,6 +330,16 @@ class TaskContinuityManager:
         )
         return int(row["n"]) if row else 0
 
+    def related_task(self, being_id: str, message: str) -> int | None:
+        """Legacy tool failures can be associated only with an unambiguous owner request."""
+        refs = _task_references(message)
+        candidates = [t for t in self.list_tasks(being_id) if t["status"] == "in_progress"]
+        words = {w for w in _tokens(message) if w != "new" and not _ACTIONABLE_VERB_RE.fullmatch(w)}
+        matches = [t["id"] for t in candidates if (
+            refs == {t["id"]} if refs else words & _tokens(t["title"])
+        )]
+        return matches[0] if len(matches) == 1 else None
+
     def primary_working_task(self, being_id: str) -> dict[str, Any] | None:
         tasks = self.list_tasks(being_id)
         for st in ("in_progress", "awaiting_review"):
@@ -386,37 +426,36 @@ class TaskContinuityManager:
             task = self._find(state, task_id)
             if not task:
                 return {"ok": False, "error": "task_not_found", "task_id": int(task_id)}
+            if task["status"] in TERMINAL_TASK_STATUSES:
+                return {"ok": False, "error": "task_already_terminal", "status": task["status"]}
             made_progress = False
+            pending, done = task["pending_steps"], task["completed_steps"]
+            previous = pending[0] if pending else ""
             if add_step:
                 step = _clean(add_step)
-                if step and all(s.casefold() != step.casefold() for s in task["pending_steps"]):
-                    task["pending_steps"].append(step)
-            if complete_step:
-                needle = _clean(complete_step)
-                needle_low = needle.casefold()
-                remaining: list[str] = []
-                matched = ""
-                for s in task["pending_steps"]:
-                    if not matched and (s.casefold() == needle_low or needle_low in s.casefold()):
-                        matched = s
-                    else:
-                        remaining.append(s)
-                task["pending_steps"] = remaining
-                done_label = matched or needle
-                if done_label and all(s.casefold() != done_label.casefold() for s in task["completed_steps"]):
-                    task["completed_steps"].append(done_label)
-                made_progress = True
+                if step and all(s.casefold() != step.casefold() for s in pending + done):
+                    pending.append(step)
+            if complete_step is not None:
+                match = _one_match(pending + done, complete_step)
+                if not match:
+                    return {"ok": False, "error": "unknown_or_ambiguous_step"}
+                if match in pending:
+                    pending.remove(match)
+                    done.append(match)
+                    made_progress = True
+            if task["next_action"] == previous or (made_progress and task["next_action"] in done):
+                task["next_action"] = pending[0] if pending else ""
             if add_criterion:
                 ctext = _clean(add_criterion)
                 if ctext and all(str(cr.get("text") or "").casefold() != ctext.casefold() for cr in task["criteria"]):
                     task["criteria"].append({"text": ctext, "verified": False})
-            if verify_criterion:
-                needle = _clean(verify_criterion).casefold()
-                for cr in task["criteria"]:
-                    if str(cr.get("text") or "").casefold() == needle or needle in str(cr.get("text") or "").casefold():
-                        if not cr.get("verified"):
-                            cr["verified"] = True
-                            made_progress = True
+            if verify_criterion is not None:
+                match = _one_match([cr["text"] for cr in task["criteria"]], verify_criterion)
+                if not match:
+                    return {"ok": False, "error": "unknown_or_ambiguous_criterion"}
+                criterion = next(cr for cr in task["criteria"] if cr["text"] == match)
+                if not criterion["verified"]:
+                    criterion["verified"] = made_progress = True
             if next_action is not None:
                 task["next_action"] = _clean(next_action)
             if note:
@@ -426,6 +465,8 @@ class TaskContinuityManager:
             if made_progress:
                 task["continuation_attempts"] = 0
                 if task.get("status") == "infra_paused":
+                    if next_action is None:
+                        task["next_action"] = next(iter(task["pending_steps"]), "Continue task.")
                     task["status"] = "in_progress"
                     task["infra_block"] = None
                     task["blocked_reason"] = ""
@@ -522,6 +563,8 @@ class TaskContinuityManager:
                 task["next_action"] = f"External reply received from {_clean(sender or wait.get('waiting_for') or 'external', 80)}; continue task."
                 task["updated_at"] = now
                 resumed.append(dict(task))
+            if len(resumed) > 1:
+                return []  # ambiguous reply; discard the unsaved changes
             if resumed:
                 self._save_state(c, being_id, state)
         return resumed
@@ -574,8 +617,7 @@ class TaskContinuityManager:
             task["continuation_attempts"] = 0
             task["blocked_reason"] = ""
             task["infra_block"] = None
-            if next_action:
-                task["next_action"] = _clean(next_action)
+            task["next_action"] = _clean(next_action) or next(iter(task["pending_steps"]), "Continue task.")
             task["updated_at"] = utc_now()
             self._save_state(c, being_id, state)
         return {"ok": True, "task": dict(task)}
@@ -593,6 +635,10 @@ class TaskContinuityManager:
             task = self._find(state, task_id)
             if not task:
                 return {"ok": False, "error": "task_not_found", "task_id": int(task_id)}
+            if task["status"] == "completed":
+                return {"ok": True, "unchanged": True, "task": dict(task)}
+            if task["status"] in TERMINAL_TASK_STATUSES:
+                return {"ok": False, "error": "task_already_terminal", "status": task["status"]}
             unverified = [str(cr.get("text") or "") for cr in (task.get("criteria") or []) if not cr.get("verified")]
             if unverified and not force:
                 return {
@@ -619,6 +665,10 @@ class TaskContinuityManager:
             task = self._find(state, task_id)
             if not task:
                 return {"ok": False, "error": "task_not_found", "task_id": int(task_id)}
+            if task["status"] == "cancelled":
+                return {"ok": True, "unchanged": True, "task": dict(task)}
+            if task["status"] in TERMINAL_TASK_STATUSES:
+                return {"ok": False, "error": "task_already_terminal", "status": task["status"]}
             now = utc_now()
             task["status"] = "cancelled"
             task["blocked_reason"] = _clean(reason, 200)
@@ -639,18 +689,8 @@ class TaskContinuityManager:
     ) -> dict[str, Any]:
         """Update continuation accounting after an episode finishes.
 
-        Priority:
-        1. `infra_block=(tool, code)` -> `infra_paused` (preserves attempts).
-        2. Already `waiting_external`, `infra_paused`, or terminal -> untouched.
-        3. Running `background_tasks` -> preserve attempts while waiting.
-        4. `made_progress=True` -> reset `continuation_attempts = 0`.
-        5. Otherwise increment attempts; block only when exceeding `max_continuations`.
+        Explicit transitions made since the attempt always take precedence.
         """
-        if active_bg_jobs is None:
-            active_bg_jobs = self.active_background_jobs_count(being_id)
-        if infra_block and infra_block[1]:
-            return self.pause_infra(being_id, task_id, tool_name=infra_block[0], error_code=infra_block[1])
-
         with self.store.tx() as c:
             state = self._load_state(c, being_id)
             task = self._find(state, task_id)
@@ -658,6 +698,12 @@ class TaskContinuityManager:
                 return {"ok": False, "error": "task_not_found", "task_id": int(task_id)}
             if task["status"] != "in_progress":
                 return {"ok": True, "unchanged": True, "status": task["status"], "task": dict(task)}
+            if infra_block and infra_block[1]:
+                return self.pause_infra(being_id, task_id, tool_name=infra_block[0], error_code=infra_block[1])
+            if active_bg_jobs is None:
+                # Unlinked legacy jobs can only be attributed to a sole task.
+                active = [t for t in state["tasks"] if t["status"] in ACTIVE_TASK_STATUSES]
+                active_bg_jobs = self.active_background_jobs_count(being_id) if len(active) == 1 else 0
             if active_bg_jobs > 0:
                 return {"ok": True, "waiting_background_job": True, "task": dict(task)}
             if made_progress:
@@ -695,6 +741,8 @@ class TaskContinuityManager:
             if lines:
                 lines.append("")
             lines.append("## Active Tasks")
+            lines.append("Use task_control work with the task_id when continuing a task, before other tools. "
+                         "Switch with work when changing tasks. Do not select one for unrelated conversation.")
             badges: list[str] = []
             for t in tasks[:max_tasks]:
                 st = str(t.get("status") or "")
@@ -714,7 +762,7 @@ class TaskContinuityManager:
                     f"- **#{t['id']} [{str(t['status']).upper()}]** {t['title']} "
                     f"(attempts {t['continuation_attempts']}/{t['max_continuations']})"
                 )
-                if t.get("status") == "waiting_external":
+                if t.get("external_wait"):
                     wait = t.get("external_wait") or {}
                     qs = wait.get("questions") or []
                     if qs:

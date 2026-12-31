@@ -688,12 +688,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "action": {
                     "type": "string",
                     "enum": [
-                        "start", "list", "get", "update", "wait_external", "resume",
+                        "start", "list", "get", "work", "update", "wait_external", "resume",
                         "complete", "cancel", "guidance_save", "guidance_list", "guidance_remove",
                     ],
                     "description": "Task continuity or standing guidance action.",
                 },
-                "task_id": {"type": "integer", "description": "Task ID for get/update/wait_external/resume/complete/cancel."},
+                "task_id": {"type": "integer", "description": "Task ID. Call work before continuing this task with other tools."},
                 "title": {"type": "string", "description": "Short task title (for start)."},
                 "spec": {"type": "string", "description": "Detailed task scope (for start)."},
                 "pending_steps": {"type": "array", "items": {"type": "string"}, "description": "Concrete steps remaining (for start)."},
@@ -1554,6 +1554,12 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     "VALUES ('being', ?, 'being', ?, ?, 'internal', ?, ?, ?)",
                     (ctx.being_id, target["id"], stored_text, ctx.episode_id, now, int(expect_reply and not enough)),
                 )
+                from ..core.tasks import TaskContinuityManager
+
+                TaskContinuityManager(ctx.store).resume_external(
+                    target["id"], channel="internal", sender=ctx.being_id, text=text,
+                    cursor=f"message:{c.execute('SELECT last_insert_rowid()').fetchone()[0]}",
+                )
                 if expect_reply and not enough:
                     c.execute("UPDATE beings SET wake_requested_at = ? WHERE id = ?", (now, target["id"]))
             if ctx.on_event:
@@ -2194,6 +2200,11 @@ def _execute_tool_inner(ctx: ToolContext, name: str, args: dict[str, Any]) -> st
                     {"ok": True, "tasks": tm.list_tasks(ctx.being_id, include_terminal=_parse_bool(args.get("include_terminal")))},
                     ensure_ascii=False,
                 )
+            if act == "work":
+                found = tm.get_task(ctx.being_id, int(args.get("task_id") or 0))
+                if not found or found["status"] != "in_progress":
+                    return json.dumps({"ok": False, "error": "task_not_in_progress"})
+                return json.dumps({"ok": True, "task": found}, ensure_ascii=False)
             if act == "get":
                 found = tm.get_task(ctx.being_id, int(args.get("task_id") or 0))
                 return json.dumps({"ok": True, "task": found} if found else {"ok": False, "error": "task_not_found"}, ensure_ascii=False)
