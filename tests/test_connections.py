@@ -164,7 +164,7 @@ def test_checks_use_fixed_destinations(cfg, name):
     key = "123456:example" if name == "telegram" else "example-key"
     with patch.object(connections, "_http_opener") as opener:
         result = MagicMock(status=200)
-        result.read.return_value = b'{"ok":true,"data":["example"]}'
+        result.read.return_value = b'{"usage":{"rolling":{"status":"ok"}}}' if name == "opencode_go" else b'{"ok":true,"data":["example"]}'
         opener.return_value.open.return_value.__enter__.return_value = result
         assert connections.check(cfg, {"service": name, "secret": key, "url": "https://other.invalid"}) == "verified"
         url = connections.CHECK_URLS[name].format(token=key)
@@ -173,6 +173,34 @@ def test_checks_use_fixed_destinations(cfg, name):
         assert req.get_method() == "GET" and req.full_url == url
         if name != "telegram":
             assert key not in url and any(key in v for v in req.headers.values())
+
+
+def test_opencode_go_settings_to_catalog_and_back(cfg, request_api):
+    from anima.providers.router import ModelRouter
+    key = "test-go-key-1"
+    model = {"id": "test-chat", "api": {"chat-completions": {}}, "go": {"training": False},
+             "capabilities": {"tools": {"supported": True}}}
+    with patch.object(ModelRouter, "_probe_local", return_value=([], [])), patch(
+        "anima.providers.opencode_go.http_json", return_value={"data": [model, {**model, "id": "train", "go": {"training": True}}]}
+    ) as public:
+        assert request_api("connections")["sources"]["opencode_go"] == "none"
+        request_api("models")
+        public.assert_not_called()
+        saved = request_api("settings", {"api_keys": {"opencode_go": key}})
+        info = request_api("connections")
+        assert info["sources"]["opencode_go"] == "saved"
+        assert Config.load(cfg.home).get_api_key("opencode_go") == key
+        assert key not in cfg.config_path.read_text()
+        catalog = request_api("models")
+        assert key not in json.dumps([saved, info, request_api("state"), catalog])
+        assert [c["examples"] for c in catalog["cloud"] if c["provider"] == "opencode_go"] == [["opencode_go:test-chat"]]
+        public.assert_called_once_with("https://opencode.ai/inference/go/v1/models", method="GET", timeout=6.0)
+        request_api("settings", {"provider_urls": {"opencode_go": "https://example.test/"}}, 400)
+        request_api("settings", {"embedding_model": "opencode_go:test-chat"}, 400)
+        request_api("settings", {"remove_credentials": ["opencode_go"]})
+        assert not Config.load(cfg.home).get_api_key("opencode_go")
+        request_api("models")
+        assert public.call_count == 1
 
 
 def test_no_provider_error_or_custom_endpoint(cfg):

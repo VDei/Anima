@@ -196,6 +196,7 @@ class World:
         self._subscribers: list[queue.Queue[dict[str, Any]]] = []
         self._sub_lock = threading.Lock()
         self._stop_event = threading.Event()
+        self.closing = threading.Event()
         self._more_letters_until = 0.0
         self._clock = time.time(), time.monotonic()  # at the end of the last heartbeat
         self._opened = self._clock[1]
@@ -217,6 +218,7 @@ class World:
             only_for_the_owner(folder)
 
     def close(self) -> None:
+        self.closing.set()
         service = self._daemon_started
         self.stop_background()
         self.subagents.cancel_all(shutdown=True)
@@ -482,6 +484,8 @@ class World:
         claim_telegram_command: Callable[[], str] | None = None,
         skip_wake: bool = False,
         seen_keys: tuple[str, ...] = (),
+        idempotency: tuple[str, str] | None = None,
+        owner_text: str | None = None,
         delivery_current: Callable[[], bool] | None = None,
         pending_downloads: dict[Path, bytes] | None = None,
         reply_later: Callable[[str], None] | None = None,
@@ -848,6 +852,7 @@ class World:
         # Normal letter to being (transactional with optional Telegram update_id dedup & offset advance)
         now = utc_now()
         duplicate_id: int | None = None
+        receipt: dict[str, Any] = {}
         with delivery_transaction(self.store, self.config.home, pending_downloads) as (c, stage):
             # A different process can change the active mailbox or pairing
             # while we wait for SQLite's writer. Never acknowledge a stale route.
@@ -857,6 +862,16 @@ class World:
             # A suspended browser can retry even after the daily receipt
             # sweep, or after a newer letter has arrived from another device.
             web_id = next((k.split(":", 1)[1] for k in seen_keys if k.startswith("web_sent:")), None) if channel == "web" else None
+            if idempotency:
+                from .tasks import IdempotencyLedger
+
+                ledger = IdempotencyLedger(self.store, namespace="web-message")
+                key, digest = idempotency
+                entry = ledger.check_or_record(key, digest, lookup_only=True)
+                if entry["status"] == "conflict":
+                    return {"ok": False, "error": entry["error"], "http_status": 409}
+                if entry["status"] == "replayed":
+                    return {**entry["response"], "duplicate": True, "idempotency_replayed": True}
             if web_id is not None and c.execute("SELECT 1 FROM messages WHERE web_sent_id=?", (web_id,)).fetchone():
                 return {"ok": True, "duplicate": True, "being_id": bid}
             receipts = {key: self.store.kv_get(key) for key in seen_keys}
@@ -896,6 +911,34 @@ class World:
                     ),
                 )
                 msg_id = int(cur.lastrowid)
+                direct = text if owner_text is None else owner_text
+                if channel in ("web", "cli", "telegram", "telegram_voice", "email") and direct.strip():
+                    from .tasks import TaskContinuityManager
+
+                    tasks = TaskContinuityManager(self.store)
+                    match_reply = True
+                    if self.config.task_routing_enabled and channel in ("web", "cli", "telegram"):
+                        last = c.execute(
+                            "SELECT sender_type, content FROM messages WHERE id < ? AND "
+                            "((recipient_id=? AND sender_type='creator') OR (sender_id=? AND recipient_type='creator')) "
+                            "ORDER BY id DESC LIMIT 1", (msg_id, bid, bid),
+                        ).fetchone()
+                        previous = last["content"] if last and last["sender_type"] == "being" else ""
+                        routed = tasks.process_owner_message(
+                            bid, message_id=msg_id, text=direct, channel=channel,
+                            previous_being_message=previous, running_episode=being["status"] == "awake",
+                            cancel_job_fn=lambda jid: self.subagents.cancel_owner_job(jid, being_id=bid),
+                        )
+                        match_reply = routed["kind"] in {"chat", "reference", "reply", "acceptance", "social"} and "task" not in routed
+                        if routed["kind"] == "reference":
+                            tasks.resume_external(bid, task_id=routed["task"]["id"], sender="creator",
+                                                  channel=channel, text=direct, cursor=f"message:{msg_id}")
+                        if routed["ack"]:
+                            receipt["task_receipt"] = {"kind": routed["kind"], "ack": routed["ack"]}
+                    if match_reply:
+                        tasks.resume_external(bid, sender="creator", channel=channel, text=direct, cursor=f"message:{msg_id}")
+                if idempotency:
+                    ledger.check_or_record(key, digest, response={"ok": True, "message_id": msg_id, "being_id": bid, **receipt})
                 for key in seen_keys:
                     self.store.kv_set(key, True)
                 c.execute("UPDATE beings SET wake_requested_at = ? WHERE id = ?", (now, bid))
@@ -938,17 +981,17 @@ class World:
             pass
 
         if skip_wake:
-            return {"ok": True, "message_id": msg_id, "being_id": bid, "waking": False}
+            return {**receipt, "ok": True, "message_id": msg_id, "being_id": bid, "waking": False}
 
         if wake_async and not self.is_paused():
             self.wake_being_async(bid, "pending")
-            return {"ok": True, "message_id": msg_id, "being_id": bid, "waking": True}
+            return {**receipt, "ok": True, "message_id": msg_id, "being_id": bid, "waking": True}
 
         if not wake_async and not self.is_paused():
             ep = self.wake_being(bid, "pending")
-            return {"ok": True, "message_id": msg_id, "being_id": bid, "episode": ep}
+            return {**receipt, "ok": True, "message_id": msg_id, "being_id": bid, "episode": ep}
 
-        return {"ok": True, "message_id": msg_id, "being_id": bid, "waking": False, "paused": True}
+        return {**receipt, "ok": True, "message_id": msg_id, "being_id": bid, "waking": False, "paused": True}
 
     # ---- Waking, Dreaming, LoRA Export ----
 
@@ -1170,7 +1213,9 @@ class World:
                     self.store.kv_set(f"failed_with:{being_id}", {
                         "ways": ways, "until": c.execute("SELECT next_wake_at FROM beings WHERE id = ?", (being_id,)).fetchone()["next_wake_at"]})
             # Trigger automatic dreaming if enough unconsolidated episodes accumulated
-            if res.get("ok") and not res.get("skipped") and should_dream(self.store, being_id, threshold=self.config.dream_every_episodes):
+            if res.get("ok") and not res.get("skipped") and should_dream(
+                    self.store, being_id, threshold=self.config.dream_every_episodes,
+                    respect_cooldown=self.config.dream_hygiene_enabled):
                 try:
                     self.dream_being(being_id, acquire_lock=False)
                 except Exception as exc:
@@ -1387,10 +1432,18 @@ class World:
         except Exception:  # damaged
             return []
 
+    def display_status(self, being: dict[str, Any]) -> str:
+        from .scheduled_events import ScheduledEventManager
+
+        if being["status"] == "sleeping":
+            return ScheduledEventManager(self.store).display_status(being["id"])
+        return being["status"]
+
     def being_overview(self, being_id: str) -> dict[str, Any]:
         being = self.get_being(being_id)
         if not being:
             raise ValueError(f"Being not found: {being_id}")
+        being["display_status"] = self.display_status(being)
         bid = being["id"]
         notes = self.store.query(
             "SELECT id, title, content, created_at, updated_at, episode_id, "
@@ -1475,6 +1528,7 @@ class World:
                     "id": b["id"],
                     "name": b["name"],
                     "status": b["status"],
+                    "display_status": self.display_status(b),
                     "model": b["model"],
                     "next_wake_at": b.get("next_wake_at"),
                     "last_wake_at": b.get("last_wake_at"),
@@ -1502,6 +1556,8 @@ class World:
             "habits": habits_snap,
             "connectors": connectors,
             "proactive_config": {
+                "task_routing_enabled": self.config.task_routing_enabled,
+                "dream_hygiene_enabled": self.config.dream_hygiene_enabled,
                 "life_partner_mode": bool(self.config.life_partner_mode),
                 "user_timezone": str(self.config.user_timezone or ""),
                 "morning_briefing_enabled": bool(self.config.morning_briefing_enabled),

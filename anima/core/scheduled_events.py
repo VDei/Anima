@@ -26,7 +26,7 @@ def _parse_utc(raw: Any) -> datetime | None:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -82,17 +82,28 @@ class ScheduledEventManager:
     ) -> dict[str, Any]:
         eid = _clean(event_id, 80)
         start_dt = _parse_utc(starts_at)
-        if not eid or start_dt is None:
+        if not eid or len(str(event_id).strip()) > 80 or start_dt is None or start_dt.year in (1, 9999):
             return {"ok": False, "error": "event_id_and_valid_starts_at_required"}
         end_dt = _parse_utc(ends_at) if ends_at else (start_dt + timedelta(hours=1))
         if end_dt is None or end_dt <= start_dt:
-            end_dt = start_dt + timedelta(hours=1)
-        lead = max(0, min(120, int(lead_minutes)))
+            return {"ok": False, "error": "invalid_event_end"}
+        try:
+            lead = max(0, min(120, int(lead_minutes)))
+        except (ValueError, TypeError, OverflowError):
+            return {"ok": False, "error": "invalid_lead_minutes"}
 
         with self.store.tx() as c:
             events = self._load(c, being_id)
             prev = events.get(eid) or {}
-            rescheduled = bool(prev) and str(prev.get("starts_at") or "") != _iso_utc(start_dt)
+            if not prev and len(events) >= MAX_EVENTS_STORED:
+                expired = [i for i, ev in events.items() if ev["status"] != "scheduled" or ev["ends_at"] <= _iso_utc(datetime.now(timezone.utc))]
+                if not expired:
+                    return {"ok": False, "error": "event_limit_reached"}
+                del events[expired[0]]
+            rescheduled = bool(prev) and (
+                prev.get("starts_at") != _iso_utc(start_dt) or prev.get("lead_minutes") != lead
+                or prev.get("status") != "scheduled"
+            )
             entry = {
                 "id": eid,
                 "title": _clean(title, 160) or eid,
@@ -101,6 +112,7 @@ class ScheduledEventManager:
                 "lead_minutes": lead,
                 "channel": _clean(channel, 40),
                 "status": "scheduled",
+                "revision": int(prev.get("revision", 0)) + int(not prev or rescheduled),
                 "quiet_checks": 0 if rescheduled else int(prev.get("quiet_checks") or 0),
                 "updated_at": utc_now(),
             }
@@ -151,7 +163,9 @@ class ScheduledEventManager:
             ev = events.get(eid)
             if not ev:
                 return {"ok": False, "error": "event_not_found", "cap_reached": True}
-            checks = int(ev.get("quiet_checks") or 0) + 1
+            if ev["status"] != "scheduled":
+                return {"ok": False, "error": "event_not_scheduled", "cap_reached": True}
+            checks = min(limit, int(ev.get("quiet_checks") or 0) + 1)
             ev["quiet_checks"] = checks
             ev["updated_at"] = utc_now()
             self._save(c, being_id, events)
@@ -178,8 +192,11 @@ class ScheduledEventManager:
             if not start_dt or (end_dt and end_dt <= now_dt):
                 continue
             lead_dt = start_dt - timedelta(minutes=int(ev.get("lead_minutes") or 0))
+            checks = int(ev.get("quiet_checks") or 0)
+            if checks >= MAX_QUIET_CHECKS_PER_EVENT:
+                continue
             if lead_dt <= now_dt < start_dt:
-                target = now_dt
+                target = start_dt if checks else now_dt
             elif now_dt < lead_dt < earliest:
                 target = lead_dt
             else:
@@ -187,6 +204,35 @@ class ScheduledEventManager:
             if target < earliest:
                 earliest = target
         return _iso_utc(earliest)
+
+    def wake_context(self, being_id: str, now: datetime) -> tuple[str, dict[str, str]]:
+        """Return visible events and the exact schedule versions due for a check."""
+        lines, due = [], {}
+        for ev in self.list_events(being_id):
+            start, end = _parse_utc(ev["starts_at"]), _parse_utc(ev["ends_at"])
+            if ev["status"] != "scheduled" or not start or not end or end <= now:
+                continue
+            if len(lines) < 12:
+                lines.append(f"- {ev['id']}: {ev['title']} ({ev['starts_at']} to {ev['ends_at']}, lead {ev['lead_minutes']} min)")
+            if start - timedelta(minutes=ev["lead_minutes"]) <= now < start:
+                due[ev["id"]] = str(ev.get("revision", 0))
+
+        return ("## Scheduled events (UTC)\n" + "\n".join(lines) if lines else ""), due
+
+    def finish_wake(self, being_id: str, proposed: str, due: dict[str, str], now: datetime) -> str:
+        # Called inside the episode finalization transaction. A rescheduled
+        # event must not inherit the check of an older version.
+        if due:
+            with self.store.tx() as c:
+                events = self._load(c, being_id)
+                for eid, revision in due.items():
+                    ev = events.get(eid)
+                    if ev and ev["status"] == "scheduled" and str(ev.get("revision", 0)) == revision:
+                        ev["quiet_checks"] = min(MAX_QUIET_CHECKS_PER_EVENT, ev.get("quiet_checks", 0) + 1)
+                        ev["updated_at"] = utc_now()
+                self._save(c, being_id, events)
+        clamped = self.clamp_next_wake_at(being_id, proposed, now=now)
+        return datetime.fromisoformat(clamped.replace("Z", "+00:00")).isoformat(timespec="seconds")
 
     def display_status(self, being_id: str, *, active: bool = False, now: datetime | None = None) -> str:
         """Return clear UI/API status semantics (`active`, `event_waiting`, or `sleeping`)."""

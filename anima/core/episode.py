@@ -47,6 +47,7 @@ from .charter import (
 )
 from .plans import left_out, own_words, restates, says_again, time_words, with_hour
 from .tasks import TaskContinuityManager, detect_infra_error
+from .scheduled_events import ScheduledEventManager
 
 log = logging.getLogger("anima.episode")
 
@@ -168,6 +169,15 @@ def _drain_mid_episode_messages(
     return rows, images, has_voice
 
 
+def _last_wake_end(store: Store, being_id: str, before: int = 2**63 - 1) -> str:
+    row = store.query_one(
+        "SELECT ended_at FROM episodes WHERE being_id=? AND id<? AND trigger!='dream' "
+        "AND status IN ('done','failed') AND ended_at IS NOT NULL ORDER BY id DESC LIMIT 1",
+        (being_id, before),
+    )
+    return str(row["ended_at"] or "") if row else ""
+
+
 def _inspected_message_image_ids(store: Store, being_id: str, *, limit: int = 30) -> set[int]:
     """Return message IDs whose images were already inspected in recent episodes."""
     ids: set[int] = set()
@@ -180,33 +190,52 @@ def _inspected_message_image_ids(store: Store, being_id: str, *, limit: int = 30
             msgs = json.loads(row.get("messages") or "[]")
         except (TypeError, json.JSONDecodeError):
             continue
+        pending = {}
+        attached = set()
+        observed = False
         for msg in msgs:
             if not isinstance(msg, dict):
                 continue
-            for call in msg.get("tool_calls") or []:
-                if isinstance(call, dict) and call.get("name") == "view_message_image":
+            if msg.get("role") == "user" and msg.get("text") == VISUAL_OBSERVATION:
+                observed = True
+            if msg.get("role") == "assistant":
+                if observed:
+                    ids.update(attached)
+                pending.clear()
+                attached.clear()
+                observed = False
+                for call in msg.get("tool_calls") or []:
+                    if not isinstance(call, dict) or call.get("name") != "view_message_image":
+                        continue
                     try:
                         mid = int((call.get("arguments") or {}).get("message_id") or 0)
-                        if mid > 0:
-                            ids.add(mid)
-                    except (TypeError, ValueError):
-                        pass
+                    except (TypeError, ValueError, AttributeError):
+                        continue
+                    if mid > 0 and call.get("id"):
+                        pending[call["id"]] = mid
+                    elif mid > 0 and "id" not in call:  # pre-checkpoint archive
+                        ids.add(mid)
+            elif msg.get("role") == "tool":
+                mid = pending.pop(msg.get("tool_call_id"), None)
+                if mid and not msg.get("failed", not_done(str(msg.get("content") or ""))):
+                    attached.add(mid)
     return ids
 
 
 _EXIT_SELF_RE = re.compile(
-    r"\b(?:"
-    r"i(?:'m|\s+am)\s+(?:leaving|signing\s+off|heading\s+out|stepping\s+away|going\s+to\s+leave)|"
-    r"(?:я\s+)?(?:виходжу|піду|пішов|пішла|залишаю\s+(?:кімнату|чат|зал))|"
+    r"(?:^|[.!…]\s+)(?:"
+    r"i(?:['’]m|\s+am)\s+(?:leaving(?:\s+the\s+(?:room|chat))?|signing\s+off|heading\s+out|"
+    r"stepping\s+away|going\s+to\s+leave)(?:\s+(?:now|for\s+now))?|"
+    r"(?:я\s+)?(?:вже\s+)?(?:виходжу|піду|пішов|пішла|залишаю\s+(?:кімнату|чат|зал))|"
     r"(?:wychodzę|uciekam|kończę\s+rozmowę)"
-    r")\b",
+    r")(?=$|[,!.…])",
     re.IGNORECASE,
 )
 _FAREWELL_RE = re.compile(
-    r"\b(?:"
+    r"(?:^|[.!…]\s+)(?:"
     r"bye|goodbye|see\s+you|take\s+care|farewell|good\s+night|"
     r"бувай(?:те)?|до\s+зустрічі|до\s+побачення|гарного\s+(?:дня|вечора)|на\s+добраніч|па-?па|"
-    r"do\s+zobaczenia|cześć|pa|dobranoc|trzymaj\s+się"
+    r"do\s+zobaczenia|pa|dobranoc|trzymaj\s+się"
     r")\b",
     re.IGNORECASE,
 )
@@ -229,12 +258,13 @@ def detect_exit_intent(messages: list[dict[str, Any]]) -> dict[str, bool]:
         text = str(msg.get("text") or "").strip()
         if role == "user":
             consecutive_farewells = 0
+            explicit = False
             continue
         if role != "assistant" or not text:
             continue
-        if _EXIT_SELF_RE.search(text):
-            explicit = True
-        if _FAREWELL_RE.search(text) and "?" not in text:
+        statement = "?" not in text and "？" not in text
+        explicit = statement and bool(_EXIT_SELF_RE.search(text))
+        if statement and _FAREWELL_RE.search(text):
             consecutive_farewells += 1
         else:
             consecutive_farewells = 0
@@ -244,6 +274,15 @@ def detect_exit_intent(messages: list[dict[str, Any]]) -> dict[str, bool]:
         "double_farewell": double_fw,
         "should_exit": explicit or double_fw,
     }
+
+
+_REPLAYABLE_TOOLS = frozenset({"message_creator", "task_control", "sleep"})
+
+
+def _operation_id(name: str, arguments: dict[str, Any]) -> str:
+    import hashlib
+
+    return hashlib.sha256(json.dumps([name, arguments], sort_keys=True).encode()).hexdigest()
 
 
 def _format_mid_episode_inbox(
@@ -481,18 +520,13 @@ def _upgrade_turn(
             "SELECT * FROM episodes WHERE being_id=? AND id<? AND status='done' AND trigger!='dream' "
             "ORDER BY id DESC LIMIT 1", (bid, running["id"]),
         )
-        _lw_row = store.query_one(
-            "SELECT ended_at, started_at FROM episodes WHERE being_id=? AND id<? AND status='done' AND trigger!='dream' "
-            "ORDER BY id DESC LIMIT 1", (bid, running["id"]),
-        )
-        _last_wake_ended_at = str(_lw_row.get("ended_at") or _lw_row.get("started_at") or "") if _lw_row else ""
         turns[0]["text"] = build_wake_message(
             being=being, zone=config.get_timezone(), trigger=running["trigger"], unread_messages=initial, life_signals=signals,
             recent_memories=memory.recent_memories(bid, limit=6), associative_memories=[],
             pending_relationships=[], last_episode=last, release_note=note, recent_conversation=recent[::-1],
             birth_wish=json.loads(being["identity"]).get("birth_wish", ""),
             task_context=TaskContinuityManager(store).render_for_context(bid),
-            last_wake_ended_at=_last_wake_ended_at,
+            last_wake_ended_at=_last_wake_end(store, bid, running["id"]),
         )
     return resume
 
@@ -950,6 +984,10 @@ def run_episode(
             release_note_parts.append(rn_all)
         release_note = "\n".join(release_note_parts)
         resume = {"trigger": trigger, "voice": creator_sent_voice, "note": rn_being, "global_note": rn_all, "at": now}
+        if len(unread) == 1 and unread[0]["sender_type"] == "creator":
+            related = TaskContinuityManager(store).related_task(being_id, unread[0]["content"])
+            if related is not None:
+                resume["related_task"] = str(related)
 
         unread_ids = {int(m["id"]) for m in unread}
         recent_rows = store.query(
@@ -967,6 +1005,15 @@ def run_episode(
 
         included_signal_ids: list[int] = []
         first_trigger = trigger
+
+        event_context, due_events = ScheduledEventManager(store).wake_context(being_id, datetime.now(timezone.utc))
+        if due_events and first_trigger in {"birth", "schedule"} and not unread:
+            resume["scheduled_checks"] = due_events
+        projects = state.get("ongoing_projects") if config.dream_hygiene_enabled else []
+        project_context = ("## Ongoing projects\n" + "\n".join(f"- {p}" for p in projects[:8])) if projects else ""
+        inspected = (_inspected_message_image_ids(store, being_id)
+                     if any(_inbox_images(m) for m in recent_conversation) else set())
+        last_end = _last_wake_end(store, being_id)
 
         def compose(
             letters: list[dict[str, Any]], signals: list[dict[str, Any]], shown: list[int], *, history: bool = True, memories: bool = True,
@@ -992,8 +1039,11 @@ def run_episode(
                 relevant_skills=relevant_skills if memories else [],
                 life_signals=signals,
                 included_signal_ids=shown,
-                task_context=TaskContinuityManager(store).render_for_context(being_id) if memories else "",
-                last_wake_ended_at=str((last_ep or {}).get("ended_at") or (last_ep or {}).get("started_at") or ""),
+                task_context="\n\n".join(filter(None, (
+                    TaskContinuityManager(store).render_for_context(being_id), event_context, project_context,
+                ))) if memories else "",
+                last_wake_ended_at=last_end,
+                inspected_images=inspected,
             ) + ("" if history else f"\n\n(Home) {REFUSED_WHOLE}, so this one is without {missing}. Nothing is lost: `recall` finds letters, notes and memories, "
                  "but the model may refuse that as well." + ("" if plan else " Your plan stays as it is if you name no other.")
                  + ("" if last_ep and REFUSED_WHOLE in str(last_ep["messages"]) else " Tell your creator about it."))  # once is enough
@@ -1479,26 +1529,75 @@ def run_episode(
         return sleep_decision(arguments, config.default_sleep_hours, config.get_timezone(), began)
 
     task_mgr = TaskContinuityManager(store)
-    tracked_task = task_mgr.primary_working_task(being_id)
-    tracked_task_id: int | None = int(tracked_task["id"]) if tracked_task else None
-    tracked_before_done = (
-        len(tracked_task.get("completed_steps") or []),
-        sum(1 for cr in (tracked_task.get("criteria") or []) if cr.get("verified")),
-    ) if tracked_task else (0, 0)
-    infra_block: tuple[str, str] | None = None
+    # Persist attribution with each tool result, including across a process restart.
+    def track_attempt(name: str, arguments: dict[str, Any], action: str, result: str, failed: bool) -> None:
+        if name in {"background_task", "cli_agent"} and action == "start" and arguments.get("parent_task_id"):
+            try:
+                job = json.loads(result)
+                parent = str(int(arguments["parent_task_id"]))
+            except (TypeError, ValueError):
+                return
+            if isinstance(job, dict) and (job.get("ok") or job.get("status") in {"queued", "running", "done"}):
+                resume.get("attempts", {}).pop(parent, None)
+            return
+        if name == "task_control":
+            if action == "link_job":
+                try:
+                    link = json.loads(result)
+                except ValueError:
+                    return
+                if link.get("ok"):
+                    resume.get("attempts", {}).pop(str(link["task"]["id"]), None)
+                return
+            if action not in {"work", "start", "resume", "update", "complete", "wait_external", "cancel"}:
+                return
+            resume.pop("related_task", None)
+            resume.pop("working_task", None)
+            try:
+                outcome = json.loads(result)
+            except ValueError:
+                return
+            task = outcome.get("task") or {}
+            if not outcome.get("ok") or not task:
+                return
+            key = str(task["id"])
+            if task["status"] != "in_progress" or action == "resume":
+                resume.get("attempts", {}).pop(key, None)
+                return
+            resume["working_task"] = key
+            if action in ("work", "update"):
+                attempt = resume.setdefault("attempts", {}).setdefault(key, {})
+                if outcome.get("made_progress"):
+                    attempt["progress"] = True
+            return
+        if name in {"sleep", "message_creator", "message_being"}:
+            return
+        key = resume.get("working_task")
+        code = detect_infra_error(result) if failed else ""
+        if not key and (code or resume.get("related_task") in resume.get("attempts", {})):
+            key = resume.get("related_task")
+        if not key:
+            return
+        attempt = resume.setdefault("attempts", {}).setdefault(key, {})
+        if code:
+            attempt["outage"] = [name, code]
+            attempt["operation"] = _operation_id(name, arguments)
+        elif not failed and attempt.get("operation") == _operation_id(name, arguments):
+            attempt.pop("outage", None)
+            attempt.pop("operation", None)
 
     def checkpoint_tool(
         index: int, call_id: str, name: str, arguments: dict[str, Any], *, recovering: bool = False,
     ) -> None:
-        nonlocal nudge_step, infra_block
+        nonlocal nudge_step
         ctx.lookup_verified = None
         said_done, again = name == "sleep" and decide(arguments)["done"], name == "sleep" and resume.get("put_off") == steps
         if name == "sleep" and not again:
             said_done = said_done or bool(ctx.sleep_requested and ctx.sleep_requested["done"])
             make_room(decide(arguments)["intention"] or (resume.get("asleep") or {}).get("intention") or "")
             arguments = together(ctx.sleep_requested, arguments) if ctx.sleep_requested else completed(arguments)
-        # Only a local delivery holds the transaction across execution.
-        with store.tx() if name == "message_creator" else nullcontext():
+        # Only local operations hold a transaction across execution.
+        with store.tx() if name in ("message_creator", "task_control") else nullcontext():
             # A room path can now point at an earlier draft or a later edit.
             # Let the resident verify it before retrying an interrupted letter.
             letter = as_meant(name, arguments) if name == "message_creator" else {}
@@ -1535,12 +1634,6 @@ def run_episode(
             else:
                 result = execute_tool(ctx, name, arguments)
                 resume["told_peers"] = sorted(ctx.told_peers)
-                if tracked_task_id is not None and name != "task_control":
-                    _infra_code = detect_infra_error(result)
-                    if _infra_code:
-                        infra_block = (name, _infra_code)
-                    elif infra_block and infra_block[0] == name:
-                        infra_block = None
             # A log can start with "Error:" and a failed feed with its
             # title. Keep the actual read outcome until sleep is decided.
             # Listing cached output names or inspecting a past error is
@@ -1551,6 +1644,7 @@ def run_episode(
                         or name == "room_file" and action == "view_page"
                         or name in ("recall", "read_note", "read_page", "browser", "run_shell", "view_message_image"))
             failed = not ctx.lookup_verified if measured and ctx.lookup_verified is not None else not_done(result)
+            track_attempt(name, arguments, action, result, failed)
             if (name == "message_creator" and not result.startswith("Delivered to your creator")
                     and resume.get("unsent", 0) < 3):  # a model that repeats its mistake may sleep in the end
                 if ctx.sleep_requested is not None:
@@ -1601,7 +1695,7 @@ def run_episode(
             batch = next(m["tool_calls"] for m in reversed(messages) if m["role"] == "assistant")
             for index in list(resume["local_calls"]):
                 call = batch[index]
-                if call["name"] not in ("message_creator", "sleep"):
+                if call["name"] not in _REPLAYABLE_TOOLS:
                     raise ValueError("Unexpected pending local tool")
                 checkpoint_tool(index, call["id"], call["name"], call["arguments"], recovering=True)
         if resume.get("pending_letter"):
@@ -1759,7 +1853,7 @@ def run_episode(
             resume["at"] = utc_now()
             ctx.unconfirmed_writes.clear()
             resume["local_calls"] = [i for i, tc in enumerate(reply.tool_calls)
-                                     if tc.name in ("message_creator", "sleep")]
+                                     if tc.name in _REPLAYABLE_TOOLS]
             # Persist immediately after model response (crash safety)
             with store.tx() as c:
                 if steps == 1 and resume.get("letters_wait"):
@@ -1767,6 +1861,14 @@ def run_episode(
                                   [(mid, episode_id) for mid in resume.get("return_letters", [])])
                     c.executemany("UPDATE life_signals SET episode_id=NULL WHERE id=? AND episode_id=? AND consumed_at IS NULL",
                                   [(sid, episode_id) for sid in resume.get("return_signals", [])])
+                # read_episode_id is a temporary reservation. Save only durable
+                # IDs of creator letters actually acknowledged by this reply.
+                accepted = [r["id"] for r in c.execute(
+                    "SELECT id FROM messages WHERE read_episode_id=? AND sender_type='creator' "
+                    "AND recipient_id=? ORDER BY id", (episode_id, being_id),
+                )]
+                if accepted:
+                    resume.setdefault("creator_letter_ids", []).extend(accepted)
                 # Acknowledge only the inputs the provider has now seen.
                 c.execute("UPDATE messages SET read_episode_id=NULL WHERE read_episode_id=?", (episode_id,))
                 alerts = [row["id"] for row in c.execute("SELECT id FROM life_signals WHERE episode_id=? AND consumed_at IS NULL", (episode_id,))]
@@ -1848,7 +1950,13 @@ def run_episode(
                 with store.tx() as c:
                     new_rows, new_imgs, new_voice = _drain_mid_episode_messages(store, being_id, episode_id)
                     if new_rows:
-                        inj_msg: dict[str, Any] = {"role": "user", "text": _format_mid_episode_inbox(new_rows, config.get_timezone())}
+                        active_id = resume.get("working_task")
+                        label = f"Task #{active_id}" if active_id and all(
+                            row["sender_type"] == "creator" for row in new_rows
+                        ) else ""
+                        inj_msg: dict[str, Any] = {"role": "user", "text": _format_mid_episode_inbox(
+                            new_rows, config.get_timezone(), context_label=label,
+                        )}
                         if new_imgs:
                             inj_msg["images"] = new_imgs
                         messages.append(inj_msg)
@@ -1999,6 +2107,9 @@ def run_episode(
             follow_up = _follow_up_wake(c, being_id, ended, backoff_after=deferred if resume.get("letters_wait") else None)
             if resume.get("letters_wait"):  # they are tried again in ten minutes, as after a failure
                 next_wake = min(next_wake, (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(timespec="seconds"))
+            next_wake = ScheduledEventManager(store).finish_wake(
+                being_id, next_wake, resume.get("scheduled_checks", {}), datetime.now(timezone.utc),
+            )
             # The media folder has the pictures of the letters. Every daily backup would hold another copy.
             for turn in messages:
                 turn.pop("images", None)
@@ -2012,18 +2123,11 @@ def run_episode(
                 (next_wake, follow_up, json.dumps(latest_state, ensure_ascii=False), being_id),
             )
 
-        if tracked_task_id is not None:
-            _after = task_mgr.get_task(being_id, tracked_task_id)
-            _after_done = (
-                len(_after.get("completed_steps") or []),
-                sum(1 for cr in (_after.get("criteria") or []) if cr.get("verified")),
-            ) if _after else (0, 0)
-            task_mgr.record_episode_outcome(
-                being_id,
-                tracked_task_id,
-                made_progress=_after_done > tracked_before_done,
-                infra_block=infra_block,
-            )
+            for task_id, attempt in resume.get("attempts", {}).items():
+                task_mgr.record_episode_outcome(
+                    being_id, int(task_id), made_progress=bool(attempt.get("progress")),
+                    infra_block=attempt.get("outage"),
+                )
 
     except Exception as exc:
         # She must not stay marked awake. If saving that fails too, World.wake_being takes over,

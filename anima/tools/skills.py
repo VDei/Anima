@@ -283,10 +283,12 @@ class SkillManager:
             "status": "active",
             "updated_at": utc_now(),
         }
-        self._publish(clean, target, _render_skill(meta, body))
+        rendered = _render_skill(meta, body)
+        self._publish(clean, target, rendered)
         return {
             "slug": clean,
             "path": f"skills/{clean}.md",
+            "body_sha256": skill_body_sha256(_parse_frontmatter(rendered)[1]),
             **meta,
         }
 
@@ -337,6 +339,7 @@ class SkillManager:
                 "status": status,
                 "updated_at": str(meta.get("updated_at") or ""),
                 "size_bytes": st.st_size,
+                "body_sha256": skill_body_sha256(body),
             })
         out.sort(key=lambda x: x.get("updated_at") or "", reverse=True)
         return out
@@ -357,6 +360,7 @@ class SkillManager:
             "tags": list(meta.get("tags") or []),
             "status": str(meta.get("status") or "active"),
             "updated_at": str(meta.get("updated_at") or ""),
+            "body_sha256": skill_body_sha256(body),
             "content": body,
         }
 

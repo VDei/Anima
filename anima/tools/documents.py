@@ -111,7 +111,7 @@ def resolve_safe_room_attachment(
 
 def guess_mime_type(path: Path) -> str:
     ctype, _ = mimetypes.guess_type(str(path))
-    return ctype or "application/octet-stream"
+    return media_transfer_type(path.name, ctype)
 
 
 def write_private_bytes(path: Path, data: bytes, *, exclusive: bool = False) -> None:
@@ -1342,9 +1342,10 @@ ALLOWED_MEDIA_EXTENSIONS = frozenset({
 
 def safe_unicode_filename(raw_name: str, *, fallback: str = "file") -> str:
     """Sanitize a filename while preserving Unicode letters (e.g. Cyrillic/Polish)."""
-    cleaned = str(raw_name or "").replace("\\", "/")
+    cleaned = unicodedata.normalize("NFC", str(raw_name or "")).replace("\\", "/")
     cleaned = cleaned.rsplit("/", 1)[-1]
-    cleaned = re.sub(r"[\x00-\x1f\x7f<>:\"|?*]+", "_", cleaned).strip(" .")
+    # Unix can return undecodable filename bytes as surrogate code points.
+    cleaned = re.sub(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff\u202a-\u202e\u2066-\u2069<>:\"|?*]+", "_", cleaned).strip(" .")
     if not cleaned or cleaned in (".", ".."):
         return fallback
     if len(cleaned) > 180:
@@ -1375,3 +1376,11 @@ def validate_media_extension(raw_name: str) -> tuple[bool, str]:
     if ext in ALLOWED_MEDIA_EXTENSIONS:
         return True, ext
     return False, ext
+
+
+def media_transfer_type(filename: str, mime: str | None) -> str:
+    """Keep unsupported media downloadable as an ordinary document."""
+    safe = str(mime or "application/octet-stream").replace("\r", "").replace("\n", "").strip()
+    if safe.lower().startswith(("audio/", "video/")) and not validate_media_extension(filename)[0]:
+        return "application/octet-stream"
+    return safe or "application/octet-stream"

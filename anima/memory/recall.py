@@ -21,7 +21,7 @@ from typing import Any, Callable
 
 from ..core.being import POSITION_HISTORY, one_key
 from ..store import Store, utc_now
-from .embeddings import EmbeddingClient, dense_cosine
+from .embeddings import EmbeddingClient, _cosine_with_norm
 
 log = logging.getLogger("anima.memory")
 
@@ -554,23 +554,21 @@ class MemoryEngine:
     def _resolve_latest_memory(self, being_id: str, start_id: int) -> dict[str, Any] | None:
         """Follow `superseded_by` chain safely (cycle-guarded) to the active correction."""
         visited: set[int] = set()
-        cur_id: int | None = int(start_id)
-        latest: dict[str, Any] | None = None
+        cur_id = int(start_id)
         while cur_id not in visited:
             visited.add(cur_id)
             row = self.store.query_one(
                 "SELECT id, kind, content, importance, tags, created_at, last_accessed, access_count, superseded_by, source, speaker, authority "
-                "FROM memories WHERE id = ? AND being_id = ?",
+                "FROM memories WHERE id = ? AND being_id = ? AND archived = 0",
                 (cur_id, being_id),
             )
             if row is None:
-                break
-            latest = row
+                return None
             nxt = row.get("superseded_by")
             if not nxt:
-                break
+                return row
             cur_id = int(nxt)
-        return latest
+        return None  # Older data can contain a cycle, where no record is current.
 
     def index_letters(self, count: int = 2000) -> bool:
         """Add letters from before there was an index for them, the newest first. False if none is left."""
@@ -732,12 +730,13 @@ class MemoryEngine:
             placeholders = ",".join("?" for _ in missing)
             pool.extend(self.store.query(
                 f"SELECT id, kind, content, importance, tags, created_at, last_accessed, access_count, superseded_by, source, speaker, authority "
-                f"FROM memories WHERE being_id = ? AND id IN ({placeholders})",
+                f"FROM memories WHERE being_id = ? AND archived = 0 AND id IN ({placeholders})",
                 (being_id, *missing),
             ))
 
         vectors = self.embeddings.load_vectors([int(r["id"]) for r in pool]) if q_dense else {}
-        likeness = {mid: dense_cosine(q_dense, vector) for mid, vector in vectors.items()}
+        query_norm = math.sqrt(sum(x * x for x in q_dense)) if q_dense else 0.0
+        likeness = {mid: _cosine_with_norm(q_dense, query_norm, vector) for mid, vector in vectors.items()}
         # For such a model any two texts are somewhat alike, so only what goes beyond that says something about a memory.
         usual = sorted(likeness.values())[len(likeness) // 2] if len(likeness) > 20 else 0.0
 

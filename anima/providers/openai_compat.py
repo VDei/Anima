@@ -13,7 +13,7 @@ from typing import Any
 from .base import ProviderError, Reply, ToolCall, Usage, http_json, safe_json_loads, split_think_tags
 
 
-def _convert_messages(system: str, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _convert_messages(system: str, messages: list[dict[str, Any]], reasoning_field: str = "reasoning_content") -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     if system:
         out.append({"role": "system", "content": system})
@@ -22,7 +22,7 @@ def _convert_messages(system: str, messages: list[dict[str, Any]]) -> list[dict[
         if role == "assistant":
             entry: dict[str, Any] = {"role": "assistant", "content": msg.get("text") or ""}
             if msg.get("thinking"):
-                entry["reasoning_content"] = msg["thinking"]
+                entry[reasoning_field] = msg["thinking"]
             tcalls = msg.get("tool_calls") or []
             if tcalls:
                 entry["tool_calls"] = [
@@ -86,11 +86,12 @@ def complete_openai_compat(
     tools: list[dict[str, Any]],
     api_key: str = "",
     max_tokens: int = 4096,
-    temperature: float = 0.75,
+    temperature: float | None = 0.75,
     reasoning_effort: str = "",
     timeout: float = 300.0,
     local: bool = False,
     extra_body: dict[str, Any] | None = None,
+    reasoning_field: str = "reasoning_content",
 ) -> Reply:
     url = base_url.rstrip("/") + "/chat/completions"
     headers: dict[str, str] = {}
@@ -99,13 +100,13 @@ def complete_openai_compat(
 
     payload: dict[str, Any] = {
         "model": model,
-        "messages": _convert_messages(system, messages),
+        "messages": _convert_messages(system, messages, reasoning_field),
         "max_tokens": max_tokens,
-        "temperature": temperature,
     }
     if not local and re.match(r"o\d|gpt-[5-9]", model.lower()):  # OpenAI's reasoning models take neither of the two
         payload["max_completion_tokens"] = payload.pop("max_tokens")
-        del payload["temperature"]
+    elif temperature is not None:
+        payload["temperature"] = temperature
     if reasoning_effort:
         payload["reasoning_effort"] = reasoning_effort
     if tools:
@@ -119,7 +120,8 @@ def complete_openai_compat(
     except ProviderError as exc:
         # DeepSeek and Kimi want the thought of each turn with a call back, also if another model has written it, or if there was none. Groq and others
         # know no such field, and refuse a conversation that a thinking model has begun.
-        if exc.status not in (400, 422) or "reasoning_content" not in str(exc) or not any(one["role"] == "assistant" for one in payload["messages"]):
+        if (reasoning_field != "reasoning_content" or exc.status not in (400, 422) or "reasoning_content" not in str(exc)
+                or not any(one["role"] == "assistant" for one in payload["messages"])):
             raise
         # Some quote what they refuse, and a thought can hold the word `missing`.
         wanted = re.search(r"must be passed back|missing", str(exc), re.IGNORECASE) and not re.search(r"not permitted|unsupported|unknown|unrecognized|unexpected", str(exc), re.IGNORECASE)
@@ -143,7 +145,7 @@ def complete_openai_compat(
             part.get("text", "") for part in raw_content if isinstance(part, dict)
         )
     visible, tag_thinking = split_think_tags(str(raw_content))
-    api_thinking = str(msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+    api_thinking = str(msg.get(reasoning_field) or msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
     thinking = "\n\n".join(p for p in (api_thinking, tag_thinking) if p).strip()
 
     tool_calls: list[ToolCall] = []

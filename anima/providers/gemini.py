@@ -9,7 +9,7 @@ from typing import Any
 
 from .base import ProviderError, Reply, ToolCall, Usage, http_json
 
-_THINKING_BUDGETS = {"none": 0, "minimal": 1024, "low": 1024, "medium": 8192, "high": 24576, "xhigh": 24576}
+_THINKING_BUDGETS = {"none": 0, "minimal": 1024, "low": 1024, "medium": 8192, "high": 24576, "xhigh": 24576, "max": 24576}
 
 
 def _generation(model: str) -> float:
@@ -56,8 +56,9 @@ def complete_gemini(
     tools: list[dict[str, Any]],
     api_key: str,
     max_tokens: int = 4096,
-    temperature: float = 0.75,
+    temperature: float | None = 0.75,
     reasoning_effort: str = "",
+    catalog_effort: bool = False,
     timeout: float = 180.0,
 ) -> Reply:
     if not api_key:
@@ -118,9 +119,10 @@ def complete_gemini(
             else:
                 contents.append({"role": "user", "parts": parts_u})
 
-    thinking = _thinking(model, reasoning_effort)
+    thinking = ({"thinkingLevel": reasoning_effort} if catalog_effort and reasoning_effort
+                else _thinking(model, reasoning_effort))
     settings: dict[str, Any] = {"maxOutputTokens": max_tokens + thinking.get("thinkingBudget", 0)}  # thoughts count as well
-    if not signed:  # for the newer ones Google advises to keep their own temperature
+    if not signed and temperature is not None:  # for the newer ones Google advises to keep their own temperature
         settings["temperature"] = temperature
     if thinking:
         settings["thinkingConfig"] = thinking

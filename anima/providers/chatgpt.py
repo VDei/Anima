@@ -1222,6 +1222,19 @@ def _get_resp_socket(resp: Any) -> Any:
     return None
 
 
+_SSE_DELTAS = {
+    "response.output_text.delta": "text",
+    "response.reasoning_text.delta": "reasoning",
+    "response.reasoning_summary_text.delta": "reasoning",
+    "response.refusal.delta": "refusal",
+    "response.function_call_arguments.delta": "arguments",
+}
+_SSE_EVENTS = frozenset(_SSE_DELTAS) | {
+    "response.created", "response.in_progress", "response.output_item.added", "response.output_item.done",
+    "response.completed", "response.incomplete", "response.failed", "error",
+}
+
+
 class SSETelemetry:
     """Content-free SSE stream telemetry (counts, char totals, hash-only repetition stats).
 
@@ -1241,12 +1254,13 @@ class SSETelemetry:
 
     def record_event(self, event_name: str) -> None:
         self.frames += 1
-        key = str(event_name or "unnamed")[:64]
+        # Both event names and payloads originate outside this process.
+        key = event_name if event_name in _SSE_EVENTS else "other"
         self.event_counts[key] = self.event_counts.get(key, 0) + 1
 
     def record_delta(self, kind: str, value: str) -> None:
         text = str(value or "")
-        k = str(kind or "text")[:32]
+        k = kind if kind in _SSE_DELTAS.values() else "other"
         self.delta_chars[k] = self.delta_chars.get(k, 0) + len(text)
         digest = hashlib.blake2b(text.encode("utf-8", errors="replace"), digest_size=8).digest()
         if digest == self._last_hash:
@@ -1285,6 +1299,7 @@ def _read_sse_response(
     now_mono = clock or time.monotonic
     started_mono = now_mono()
     last_progress_mono = started_mono
+    telemetry = SSETelemetry() if log.isEnabledFor(logging.DEBUG) else None
     bytes_read = 0
     completed: dict[str, Any] | None = None
     incomplete_reason = ""
@@ -1452,6 +1467,10 @@ def _read_sse_response(
         if not isinstance(evt, dict):
             return False
         etype = str(evt.get("type") or ev)
+        if telemetry is not None:
+            telemetry.record_event(etype)
+            if etype in _SSE_DELTAS and isinstance(evt.get("delta"), str):
+                telemetry.record_delta(_SSE_DELTAS[etype], evt["delta"])
         if etype == "response.output_text.delta" and isinstance(evt.get("delta"), str):
             delta_text.append(evt["delta"])
             if evt["delta"]:
@@ -1623,6 +1642,8 @@ def _read_sse_response(
                     close_fn()
                 except Exception:
                     pass
+        if telemetry is not None:
+            log.debug("Responses SSE counters %s", telemetry.snapshot())
 
     # Never return a successful reply if the watchdog fired or the absolute wall-clock deadline expired.
     _check_watchdog_abort()

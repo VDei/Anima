@@ -8,6 +8,7 @@ keeps working, the log says once what is wrong, and so does `anima doctor --live
 
 from __future__ import annotations
 
+import heapq
 import json
 import logging
 import math
@@ -87,6 +88,8 @@ class EmbeddingClient:
 
     def _ask(self, spec_str: str, cleaned: str) -> list[float] | None:
         spec = parse_model_spec(spec_str)
+        if spec.provider == "opencode_go":
+            raise ValueError("The OpenCode Go connection is for chat models only.")
         settings = self.config.provider_settings(spec.provider)
         kind = str(settings.get("kind") or "openai")
         base_url = str(settings.get("base_url") or "").rstrip("/")
@@ -171,12 +174,11 @@ class EmbeddingClient:
     def nearest(self, being_id: str, vector: list[float], limit: int = 100) -> list[int]:
         """The memories that are probably closest in meaning. Uses bounded paging and deterministic tie-breaks."""
         asked = int.from_bytes(_signs(vector), "big")
-        scored: list[tuple[int, int]] = []
-        for mid, signs in self.iter_signs_paginated(being_id):
-            dist = (asked ^ int.from_bytes(signs, "big")).bit_count()
-            scored.append((dist, mid))
-        scored.sort(key=lambda item: (item[0], item[1]))
-        return [mid for _, mid in scored[:limit]]
+        scored = (
+            ((asked ^ int.from_bytes(signs, "big")).bit_count(), mid)
+            for mid, signs in self.iter_signs_paginated(being_id)
+        )
+        return [mid for _, mid in heapq.nsmallest(limit, scored)]
 
     def load_vectors(self, memory_ids: list[int]) -> dict[int, list[float]]:
         if not self.enabled or not memory_ids:

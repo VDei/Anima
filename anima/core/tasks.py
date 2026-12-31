@@ -39,9 +39,9 @@ _WORD_RE = re.compile(r"[\w]{3,}", re.UNICODE)
 # Transient infrastructure/service failure signatures that should pause a task
 # cleanly instead of burning its productive continuation budget.
 _INFRA_ERROR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("gateway_timeout", re.compile(r"\b(?:http\s*504|504\b|gateway[_\s-]+timeout)", re.IGNORECASE)),
-    ("bad_gateway", re.compile(r"\b(?:http\s*502|502\b|bad[_\s-]+gateway)", re.IGNORECASE)),
-    ("service_unavailable", re.compile(r"\b(?:http\s*503|503\b|service[_\s-]+unavailable|temporarily[_\s-]+unavailable)", re.IGNORECASE)),
+    ("gateway_timeout", re.compile(r"\b(?:http(?:\s+error)?\s*504\b|gateway[_\s-]+timeout)", re.IGNORECASE)),
+    ("bad_gateway", re.compile(r"\b(?:http(?:\s+error)?\s*502\b|bad[_\s-]+gateway)", re.IGNORECASE)),
+    ("service_unavailable", re.compile(r"\b(?:http(?:\s+error)?\s*503\b|service[_\s-]+unavailable|temporarily[_\s-]+unavailable)", re.IGNORECASE)),
     ("connection_refused", re.compile(r"\b(?:connection[_\s-]+refused|econnrefused)\b", re.IGNORECASE)),
     ("connection_reset", re.compile(r"\b(?:connection[_\s-]+reset|econnreset|broken[_\s-]+pipe|remotedisconnected)\b", re.IGNORECASE)),
     ("worker_down", re.compile(r"\b(?:worker[_\s-]+(?:down|unavailable|offline)|backend[_\s-]+unavailable)\b", re.IGNORECASE)),
@@ -64,7 +64,6 @@ _STOP_WORDS = frozenset({
 })
 
 # Multilingual (EN / UK / PL) intent classification patterns.
-_EXPLICIT_TASK_REF_RE = re.compile(r"(?<!\w)(?:task|завдання|задача|zadanie)\s*(?:#|№|no\.?\s*)?(\d+)\b", re.IGNORECASE)
 _EXPLICIT_RUN_REF_RE = re.compile(r"\b(run[_-][a-z0-9]{6,}|seq[_-][a-z0-9]{6,})\b", re.IGNORECASE)
 _EXPLICIT_NEW_TASK_RE = re.compile(
     r"\b(?:new\s+task|separate\s+task|start\s+a\s+new|нове\s+завдання|окреме\s+завдання|nowe\s+zadanie|osobne\s+zadanie)\b",
@@ -109,11 +108,10 @@ _SOCIAL_ONLY_RE = re.compile(
 )
 
 _PRIORITY_CANCEL_RE = re.compile(
-    r"\b(?:"
-    r"(?:immediately\s+|now\s+|urgently\s+)?cancel|stop|abort|kill|"
-    r"(?:негайно\s+|терміново\s+)?(?:скасуй|скасуйте|зупини|зупиніть|перерви)|"
-    r"(?:natychmiast\s+)?(?:anuluj|zatrzymaj|przerwij)"
-    r")\b",
+    r"(?:(?:immediately|now|urgently|негайно|терміново|natychmiast)\s+)?"
+    r"(?:cancel|stop|abort|скасуй|скасуйте|зупини|зупиніть|перерви|anuluj|zatrzymaj|przerwij)\s+"
+    r"(?:(?:job|run|запуск|процес|zadanie)\s+#?([1-9][0-9]{0,18})|"
+    r"(?:(?:job|run|запуск|процес|zadanie)\s+)?((?:run|seq)[_-][a-z0-9]{6,80}))[.!]?",
     re.IGNORECASE,
 )
 
@@ -143,8 +141,8 @@ def classify_task_intent(text: str, *, previous_being_message: str = "") -> dict
         return {"is_task": False, "kind": "social", "reason": "social_only", "confidence": 0.98, "matched": ["social"]}
 
     # Explicit standing guidance without a concrete one-off artifact/task ref
-    m_stand = _STANDING_GUIDANCE_RE.search(norm)
-    has_task_ref = bool(_EXPLICIT_TASK_REF_RE.search(norm) or _EXPLICIT_RUN_REF_RE.search(norm))
+    m_stand = _STANDING_GUIDANCE_RE.match(norm) if "?" not in norm else None
+    has_task_ref = bool(_task_references(norm) or _EXPLICIT_RUN_REF_RE.search(norm))
     if m_stand and not has_task_ref:
         return {
             "is_task": False,
@@ -157,7 +155,19 @@ def classify_task_intent(text: str, *, previous_being_message: str = "") -> dict
     # Check mixed clauses: if any clause has an actionable verb, treat as actionable
     # and derive title from the actionable clause (ignoring leading praise).
     clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(norm) if c.strip()]
-    action_clauses = [c for c in clauses if _ACTIONABLE_VERB_RE.search(c)]
+    action_clauses = []
+    for clause in clauses:
+        if _EXPLICIT_NEW_TASK_RE.match(clause):
+            action_clauses.append(clause)
+            continue
+        direct = re.sub(
+            r"^(?:(?:task|завдання|задача|zadanie)\s*[#№]?|[#№])\s*\d+[\s,.:—-]+", "", clause, flags=re.I,
+        )
+        direct = re.sub(
+            r"^(?:(?:can you|could you|would you|please|будь ласка|прошу|proszę)[, ]+)+", "", direct, flags=re.I,
+        )
+        if _ACTIONABLE_VERB_RE.match(direct):
+            action_clauses.append(clause)
     if action_clauses:
         matched = [m.group(0) for m in _ACTIONABLE_VERB_RE.finditer(action_clauses[0])][:3]
         return {
@@ -206,11 +216,11 @@ def parse_priority_command(text: str) -> dict[str, Any] | None:
     norm = _normalize_intent_text(text)
     if not norm:
         return None
-    m_run = _EXPLICIT_RUN_REF_RE.search(norm)
-    if m_run and _PRIORITY_CANCEL_RE.search(norm):
+    m_run = _PRIORITY_CANCEL_RE.fullmatch(norm)
+    if m_run:
         return {
             "command": "cancel_job",
-            "job_id": m_run.group(1),
+            "job_id": m_run.group(1) or m_run.group(2),
             "urgent": True,
         }
     return None
@@ -233,22 +243,18 @@ def select_best_active_task(
        (avoids lowest-ID hijack when multiple tasks are active).
     """
     active = [t for t in tasks if t.get("status") in ACTIVE_TASK_STATUSES]
-    if not active:
-        return None, 0.0, "no_active_tasks"
     by_id = {int(t["id"]): t for t in active}
     norm = _normalize_intent_text(text)
-
-    m_tid = _EXPLICIT_TASK_REF_RE.search(norm)
-    if m_tid:
-        tid = int(m_tid.group(1))
-        if tid in by_id:
-            return by_id[tid], 1000.0, "explicit_task_id"
-
-    m_run = _EXPLICIT_RUN_REF_RE.search(norm)
-    if m_run and run_to_task:
-        mapped = run_to_task.get(m_run.group(1))
-        if mapped and int(mapped) in by_id:
-            return by_id[int(mapped)], 900.0, "explicit_run_id"
+    refs = _task_references(norm)
+    runs = set(_EXPLICIT_RUN_REF_RE.findall(norm))
+    if refs or runs:
+        targets = refs | {(run_to_task or {}).get(run) for run in runs}
+        if len(targets) != 1 or None in targets or not targets <= by_id.keys():
+            return None, 0.0, "unresolved_reference"
+        target = by_id[next(iter(targets))]
+        return (target, 1000.0, "explicit_task_id") if refs else (target, 900.0, "explicit_run_id")
+    if not active:
+        return None, 0.0, "no_active_tasks"
 
     for m_new in _EXPLICIT_NEW_TASK_RE.finditer(norm):
         pre = norm[max(0, m_new.start() - 18) : m_new.start()]
@@ -270,12 +276,14 @@ def select_best_active_task(
             ])
         )
         t_tokens = _tokens(task_text)
-        overlap = len(msg_tokens & t_tokens)
+        overlap = len({w for w in msg_tokens & t_tokens if not _ACTIONABLE_VERB_RE.fullmatch(w)})
+        if not overlap:
+            continue
         prev_overlap = len(prev_tokens & t_tokens) if prev_tokens else 0
         wait = t.get("external_wait") or {}
         waiting_on_owner = (
             t.get("status") == "waiting_external"
-            and str(wait.get("channel") or "").casefold() in ("creator", "owner", "telegram", "web", "")
+            and str(wait.get("waiting_for") or "").casefold() in ("creator", "owner")
         )
         score = overlap * 10.0 + min(prev_overlap, 3) * 3.0
         if waiting_on_owner and (overlap > 0 or prev_overlap > 0):
@@ -341,7 +349,7 @@ def _tokens(text: str) -> set[str]:
 def detect_infra_error(text: str) -> str:
     """Return a short canonical infra error code if `text` indicates a transient outage."""
     sample = str(text or "")[:1200]
-    if not sample or _NON_INFRA_RE.search(sample):
+    if not sample or sample.startswith(("No note titled ", "No file at ", "No image attachment ")) or _NON_INFRA_RE.search(sample):
         return ""
     for code, pat in _INFRA_ERROR_PATTERNS:
         if pat.search(sample):
@@ -357,44 +365,64 @@ def _guidance_key(being_id: str) -> str:
     return f"task_continuity:guidance:{being_id}"
 
 
+_TASK_REFERENCE = re.compile(
+    r"(?:(?<!\w)(?:task|завдання|задача|zadanie)\s*[#№]?|^\s*[#№])\s*(\d{1,18})(?!\w)", re.I,
+)
+
+
+def _task_references(text: str) -> set[int]:
+    # PR, issue, message and job numbers belong to different namespaces.
+    return {int(i) for i in _TASK_REFERENCE.findall(text)}
+
+
+_DEFER_REPLY = re.compile(
+    r"\b(?:still waiting|wait for|hold off|not yet|status|do not|don['’]t|"
+    r"ще чекаю|почекай|зачекай|ще ні|статус|не (?:роби|продовжуй|починай|запускай)|"
+    r"poczekaj|jeszcze nie|nie (?:rób|kontynuuj|zaczynaj))\b", re.I,
+)
+
+
 def _external_event_is_relevant(
-    task: dict[str, Any],
-    *,
-    sender: str = "",
-    text: str = "",
-    channel: str = "",
-    being_name: str = "",
+    task: dict[str, Any], *, sender: str = "", text: str = "", channel: str = "", being_name: str = "",
+    matching_question: bool = False,
 ) -> bool:
-    """Return True if an incoming external event plausibly answers this parked wait."""
     wait = task.get("external_wait") or {}
-    if not wait:
+    expected = str(wait.get("waiting_for") or "").strip().casefold()
+    actual = sender.strip().casefold()
+    owners = {"owner", "creator"}
+    if not expected or not actual or not text.strip():
         return False
-    expected_channel = str(wait.get("channel") or "").strip().casefold()
-    actual_channel = str(channel or "").strip().casefold()
-    if expected_channel and actual_channel and expected_channel != actual_channel:
+    if actual != expected and not {expected, actual} <= owners:
         return False
-    expected_sender = str(wait.get("waiting_for") or "").strip().casefold()
-    actual_sender = str(sender or "").strip().casefold()
-    if expected_sender and actual_sender and expected_sender not in actual_sender and actual_sender not in expected_sender:
+    wanted = str(wait.get("channel") or "").strip().casefold()
+    via = channel.strip().casefold()
+    if wanted == "peer_chat" and via == "federation":
+        via = "peer_chat"
+    if wanted and via != wanted and not (
+        wanted in owners and actual in owners and via in owners | {"web", "cli", "telegram", "telegram_voice", "email"}
+    ):
         return False
-    body = str(text or "").strip()
-    if not body:
-        return True
-    # Direct mention of the resident or explicit task reference always counts.
-    low = body.casefold()
-    tid = int(task.get("id") or 0)
-    if tid and re.search(rf"(?<!\w)(?:task\s*#?|#){tid}(?!\w)", low):
-        return True
-    bname = being_name.strip().casefold()
-    if bname and len(bname) >= 2 and bname in low:
-        return True
-    # Check topical overlap against the wait topic, pending questions, and title.
-    ref_parts = [str(wait.get("topic") or ""), str(task.get("title") or "")]
-    ref_parts.extend(str(q) for q in (wait.get("questions") or []))
-    ref_tokens = _tokens(" ".join(ref_parts))
-    if not ref_tokens:
-        return True
-    return bool(_tokens(body) & ref_tokens)
+    if not matching_question:
+        if "?" in text or _DEFER_REPLY.search(text):
+            return False
+        body = _TASK_REFERENCE.sub("", text)
+        if not re.search(r"\w", body):
+            return False
+    refs = _task_references(text)
+    if refs:
+        return refs == {int(task["id"])}
+    topic = [wait.get("topic", ""), task["title"], *wait.get("questions", [])]
+    overlap = _tokens(text) & _tokens(" ".join(topic))
+    return any(not _ACTIONABLE_VERB_RE.fullmatch(w) for w in overlap)
+
+
+def _one_match(labels: list[str], query: str) -> str | None:
+    needle = _clean(query).casefold()
+    if not needle:
+        return None
+    exact = [s for s in labels if s.casefold() == needle]
+    matches = exact or [s for s in labels if needle in s.casefold()]
+    return matches[0] if len(matches) == 1 else None
 
 
 class IdempotencyLedger:
@@ -415,7 +443,7 @@ class IdempotencyLedger:
         raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
-    def check_or_record(self, key: str, payload: Any, *, response: Any = None) -> dict[str, Any]:
+    def check_or_record(self, key: str, payload: Any, *, response: Any = None, lookup_only: bool = False) -> dict[str, Any]:
         idem_key = _clean(key, 128)
         if not idem_key:
             return {"ok": False, "status": "missing_key"}
@@ -445,6 +473,8 @@ class IdempotencyLedger:
                     "idempotency_replayed": True,
                     "response": existing.get("response"),
                 }
+            if lookup_only:
+                return {"ok": True, "status": "unseen"}
             if len(data) >= self.max_entries:
                 oldest = sorted(data.items(), key=lambda kv: str(kv[1].get("created_at") or ""))[: len(data) - self.max_entries + 1]
                 for old_k, _ in oldest:
@@ -603,16 +633,51 @@ class TaskContinuityManager:
     def has_active_tasks(self, being_id: str) -> bool:
         return any(t.get("status") in ACTIVE_TASK_STATUSES for t in self.list_tasks(being_id))
 
-    def active_background_jobs_count(self, being_id: str) -> int:
-        row = self.store.query_one(
-            "SELECT COUNT(*) AS n FROM background_tasks WHERE being_id = ? AND status IN ('queued', 'running')",
-            (being_id,),
-        )
-        bg = int(row["n"]) if row else 0
-        linked = sum(len(t.get("linked_jobs") or {}) for t in self.list_tasks(being_id))
-        return bg + linked
-
     # ---- Delegated job linkage & quiet technical notification policy ----
+
+    @staticmethod
+    def _job_source(source: str, jid: str) -> str:
+        name = str(source or "").strip().casefold()
+        # Older callers supplied a run_* ID without a source. Those IDs
+        # are external; the native queues share a numeric SQLite sequence.
+        if name == "background_task" and _EXPLICIT_RUN_REF_RE.fullmatch(jid):
+            return "external"
+        return "cli_agent" if name == "cli" else name
+
+    @staticmethod
+    def _native_job(c: Any, being_id: str, jid: str, source: str) -> Any:
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", jid) or int(jid) > 2**63 - 1:
+            return None
+        return c.execute(
+            "SELECT status FROM background_tasks WHERE id=? AND being_id=? AND (mode='cli')=?",
+            (int(jid), being_id, source == "cli_agent"),
+        ).fetchone()
+
+    def active_background_jobs_count(self, being_id: str, task_id: int | None = None) -> int:
+        """Count each job once. A task only waits for work delegated on its behalf."""
+        with self.store.tx() as c:
+            tasks = self._load_state(c, being_id)["tasks"]
+            live = {str(r["id"]): r["mode"] for r in c.execute(
+                "SELECT id, mode FROM background_tasks WHERE being_id=? AND status IN ('queued','running')",
+                (being_id,),
+            )}
+            count = len(live) if task_id is None else 0
+            active = [t for t in tasks if t["status"] not in TERMINAL_TASK_STATUSES]
+            for t in active:
+                if task_id is not None and t["id"] != task_id:
+                    continue
+                for jid, link in (t.get("linked_jobs") or {}).items():
+                    source = self._job_source(link.get("source"), jid)
+                    if source not in ("background_task", "cli_agent"):
+                        count += 1
+                    elif task_id is not None and jid in live and (live[jid] == "cli") == (source == "cli_agent"):
+                        count += 1
+            # Legacy 'subagent' rows have no parent field. Only a sole task can
+            # inherit them. Today's research, check and cli jobs use explicit links.
+            if task_id is not None and len(active) == 1 and active[0]["id"] == task_id:
+                count += sum(mode == "subagent" and jid not in (active[0].get("linked_jobs") or {})
+                             for jid, mode in live.items())
+            return count
 
     def link_background_job(
         self,
@@ -623,25 +688,49 @@ class TaskContinuityManager:
         source: str = "background_task",
         label: str = "",
     ) -> dict[str, Any]:
-        jid = _clean(job_id, 120)
-        if not jid:
-            return {"ok": False, "error": "job_id_required"}
+        jid = str(job_id or "").strip()
+        source = self._job_source(source, jid)
+        if not re.fullmatch(r"[\w.:-]{1,120}", jid) or not re.fullmatch(r"[\w.:-]{1,40}", source):
+            return {"ok": False, "error": "invalid_job_reference"}
         with self.store.tx() as c:
             state = self._load_state(c, being_id)
             task = self._find(state, task_id)
             if not task:
                 return {"ok": False, "error": "task_not_found", "task_id": int(task_id)}
-            linked = dict(task.get("linked_jobs") or {})
-            linked[jid] = {
-                "job_id": jid,
-                "source": _clean(source, 40) or "background_task",
-                "label": _clean(label, 120),
-                "linked_at": utc_now(),
-            }
-            task["linked_jobs"] = linked
-            task["updated_at"] = utc_now()
+            if task["status"] in TERMINAL_TASK_STATUSES:
+                return {"ok": False, "error": "task_is_terminal"}
+            if source in ("background_task", "cli_agent"):
+                row = self._native_job(c, being_id, jid, source)
+                if not row or row["status"] not in ("queued", "running"):
+                    return {"ok": False, "error": "job_not_active"}
+            for parent in state["tasks"]:
+                prior = (parent.get("linked_jobs") or {}).get(jid)
+                if not prior:
+                    continue
+                if self._job_source(prior.get("source"), jid) == source:
+                    if parent is task:
+                        return {"ok": True, "task": dict(task), "linked_job": prior}
+                    return {"ok": False, "error": "job_already_linked"}
+                if parent is task:  # Existing KV layout keys links by job ID.
+                    return {"ok": False, "error": "job_id_in_use"}
+            linked = task.setdefault("linked_jobs", {})
+            if len(linked) >= MAX_LIST_ITEMS:
+                return {"ok": False, "error": "too_many_linked_jobs"}
+            now = utc_now()
+            linked[jid] = {"job_id": jid, "source": source, "label": _clean(label, 120), "linked_at": now}
+            task["updated_at"] = now
             self._save_state(c, being_id, state)
         return {"ok": True, "task": dict(task), "linked_job": linked[jid]}
+
+    def attach_parent(self, being_id: str, parent_task_id: int | None, job_id: int, source: str) -> None:
+        """Called inside admission. Invalid parents must roll back a new job before launch."""
+        if parent_task_id is None:
+            return
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", str(parent_task_id)):
+            raise ValueError("Invalid parent_task_id.")
+        result = self.link_background_job(being_id, int(parent_task_id), str(job_id), source=source)
+        if not result["ok"]:
+            raise ValueError(f"Cannot attach parent_task_id: {result['error']}.")
 
     def on_background_job_finalized(
         self,
@@ -653,42 +742,70 @@ class TaskContinuityManager:
         summary: str = "",
         emit_owner_notice: bool = False,
     ) -> dict[str, Any]:
-        """Atomically unlink a finished delegated job and resume its exact parent task.
-
-        Defaults to `emit_owner_notice=False` so routine background tool completions
-        stay in structured events/UI and wake the being without spamming the owner.
-        """
-        jid = _clean(job_id, 120)
-        term_status = _clean(status, 40).casefold() or "completed"
-        resumed_tasks: list[dict[str, Any]] = []
+        """Release one dependency. Never clear a separate wait, pause or owner's decision."""
+        jid = str(job_id or "").strip()
+        source = self._job_source(source, jid)
+        term = str(status or "").strip().casefold()
+        term = {"completed": "done", "canceled": "cancelled"}.get(term, term)
+        if term not in ("done", "failed", "cancelled", "interrupted"):
+            return {"ok": False, "error": "terminal_status_required", "resumed_tasks": []}
         with self.store.tx() as c:
+            if source in ("background_task", "cli_agent"):
+                row = self._native_job(c, being_id, jid, source)
+                if not row or row["status"] != term:
+                    return {"ok": False, "error": "job_status_mismatch", "resumed_tasks": []}
             state = self._load_state(c, being_id)
-            now = utc_now()
-            for task in state["tasks"]:
-                linked = dict(task.get("linked_jobs") or {})
-                if jid not in linked:
-                    continue
-                linked.pop(jid, None)
-                task["linked_jobs"] = linked
-                if task.get("status") not in TERMINAL_TASK_STATUSES:
-                    task["status"] = "in_progress"
+            matches = [t for t in state["tasks"] if jid in (t.get("linked_jobs") or {})
+                       and self._job_source(t["linked_jobs"][jid].get("source"), jid) == source]
+            if len(matches) != 1:
+                return {"ok": False, "error": "job_not_linked" if not matches else "ambiguous_job", "resumed_tasks": []}
+            task = matches[0]
+            del task["linked_jobs"][jid]
+            resumed = []
+            if task["status"] not in TERMINAL_TASK_STATUSES:
+                note = _clean(summary or f"Delegated {source} job {jid} finished ({term}).", MAX_ITEM_CHARS)
+                task["notes"] = (task.get("notes") or [])[-9:] + [note]
+                if not task["linked_jobs"] and task["status"] == "in_progress":
                     task["continuation_attempts"] = 0
-                    task["blocked_reason"] = ""
-                    task["infra_block"] = None
-                    note = _clean(summary or f"Delegated {source} job {jid} finished ({term_status}).", MAX_ITEM_CHARS)
-                    task["notes"] = (task.get("notes") or [])[-9:] + [note]
-                    task["next_action"] = f"Process result of {jid} ({term_status}) and continue task."
-                    task["updated_at"] = now
-                    resumed_tasks.append(dict(task))
-            if resumed_tasks:
-                self._save_state(c, being_id, state)
-        return {
-            "ok": True,
-            "job_id": jid,
-            "status": term_status,
-            "emit_owner_notice": bool(emit_owner_notice),
-            "resumed_tasks": resumed_tasks,
-        }
+                    if not task.get("next_action"):
+                        task["next_action"] = f"Check {source} job {jid} ({term}) and continue."
+                    resumed.append(task)
+                task["updated_at"] = utc_now()
+            self._save_state(c, being_id, state)
+        return {"ok": True, "job_id": jid, "source": source, "status": term,
+                "emit_owner_notice": bool(emit_owner_notice), "resumed_tasks": resumed}
+
+    def finish_native_job(self, c: Any, job_id: int) -> None:
+        """Use the actual worker row and the same write transaction as its terminal transition."""
+        job = c.execute("SELECT being_id, mode, status FROM background_tasks WHERE id=?", (job_id,)).fetchone()
+        if job:
+            self.on_background_job_finalized(
+                job["being_id"], str(job_id), status=job["status"],
+                source="cli_agent" if job["mode"] == "cli" else "background_task",
+            )
+
+    def reconcile_native_jobs(self, c: Any) -> None:
+        """Settle links saved by an older worker that did not know about task continuity."""
+        for row in c.execute("SELECT id FROM beings WHERE EXISTS "
+                             "(SELECT 1 FROM kv WHERE key='task_continuity:tasks:' || beings.id)").fetchall():
+            being_id = row["id"]
+            for task in self._load_state(c, being_id)["tasks"]:
+                for jid, link in (task.get("linked_jobs") or {}).items():
+                    source = self._job_source(link.get("source"), jid)
+                    if source in ("background_task", "cli_agent"):
+                        job = self._native_job(c, being_id, jid, source)
+                        if job and job["status"] not in ("queued", "running"):
+                            self.finish_native_job(c, int(jid))
+
+    def related_task(self, being_id: str, message: str) -> int | None:
+        """Legacy tool failures can be associated only with an unambiguous owner request."""
+        refs = _task_references(message)
+        candidates = [t for t in self.list_tasks(being_id) if t["status"] == "in_progress"]
+        words = {w for w in _tokens(message) if w != "new" and not _ACTIONABLE_VERB_RE.fullmatch(w)}
+        matches = [t["id"] for t in candidates if (
+            refs == {t["id"]} if refs else words & _tokens(t["title"])
+        )]
+        return matches[0] if len(matches) == 1 else None
 
     def primary_working_task(self, being_id: str) -> dict[str, Any] | None:
         tasks = self.list_tasks(being_id)
@@ -776,37 +893,36 @@ class TaskContinuityManager:
             task = self._find(state, task_id)
             if not task:
                 return {"ok": False, "error": "task_not_found", "task_id": int(task_id)}
+            if task["status"] in TERMINAL_TASK_STATUSES:
+                return {"ok": False, "error": "task_already_terminal", "status": task["status"]}
             made_progress = False
+            pending, done = task["pending_steps"], task["completed_steps"]
+            previous = pending[0] if pending else ""
             if add_step:
                 step = _clean(add_step)
-                if step and all(s.casefold() != step.casefold() for s in task["pending_steps"]):
-                    task["pending_steps"].append(step)
-            if complete_step:
-                needle = _clean(complete_step)
-                needle_low = needle.casefold()
-                remaining: list[str] = []
-                matched = ""
-                for s in task["pending_steps"]:
-                    if not matched and (s.casefold() == needle_low or needle_low in s.casefold()):
-                        matched = s
-                    else:
-                        remaining.append(s)
-                task["pending_steps"] = remaining
-                done_label = matched or needle
-                if done_label and all(s.casefold() != done_label.casefold() for s in task["completed_steps"]):
-                    task["completed_steps"].append(done_label)
-                made_progress = True
+                if step and all(s.casefold() != step.casefold() for s in pending + done):
+                    pending.append(step)
+            if complete_step is not None:
+                match = _one_match(pending + done, complete_step)
+                if not match:
+                    return {"ok": False, "error": "unknown_or_ambiguous_step"}
+                if match in pending:
+                    pending.remove(match)
+                    done.append(match)
+                    made_progress = True
+            if task["next_action"] == previous or (made_progress and task["next_action"] in done):
+                task["next_action"] = pending[0] if pending else ""
             if add_criterion:
                 ctext = _clean(add_criterion)
                 if ctext and all(str(cr.get("text") or "").casefold() != ctext.casefold() for cr in task["criteria"]):
                     task["criteria"].append({"text": ctext, "verified": False})
-            if verify_criterion:
-                needle = _clean(verify_criterion).casefold()
-                for cr in task["criteria"]:
-                    if str(cr.get("text") or "").casefold() == needle or needle in str(cr.get("text") or "").casefold():
-                        if not cr.get("verified"):
-                            cr["verified"] = True
-                            made_progress = True
+            if verify_criterion is not None:
+                match = _one_match([cr["text"] for cr in task["criteria"]], verify_criterion)
+                if not match:
+                    return {"ok": False, "error": "unknown_or_ambiguous_criterion"}
+                criterion = next(cr for cr in task["criteria"] if cr["text"] == match)
+                if not criterion["verified"]:
+                    criterion["verified"] = made_progress = True
             if next_action is not None:
                 task["next_action"] = _clean(next_action)
             if note:
@@ -816,6 +932,8 @@ class TaskContinuityManager:
             if made_progress:
                 task["continuation_attempts"] = 0
                 if task.get("status") == "infra_paused":
+                    if next_action is None:
+                        task["next_action"] = next(iter(task["pending_steps"]), "Continue task.")
                     task["status"] = "in_progress"
                     task["infra_block"] = None
                     task["blocked_reason"] = ""
@@ -912,6 +1030,8 @@ class TaskContinuityManager:
                 task["next_action"] = f"External reply received from {_clean(sender or wait.get('waiting_for') or 'external', 80)}; continue task."
                 task["updated_at"] = now
                 resumed.append(dict(task))
+            if len(resumed) > 1:
+                return []  # ambiguous reply; discard the unsaved changes
             if resumed:
                 self._save_state(c, being_id, state)
         return resumed
@@ -964,8 +1084,7 @@ class TaskContinuityManager:
             task["continuation_attempts"] = 0
             task["blocked_reason"] = ""
             task["infra_block"] = None
-            if next_action:
-                task["next_action"] = _clean(next_action)
+            task["next_action"] = _clean(next_action) or next(iter(task["pending_steps"]), "Continue task.")
             task["updated_at"] = utc_now()
             self._save_state(c, being_id, state)
         return {"ok": True, "task": dict(task)}
@@ -983,6 +1102,10 @@ class TaskContinuityManager:
             task = self._find(state, task_id)
             if not task:
                 return {"ok": False, "error": "task_not_found", "task_id": int(task_id)}
+            if task["status"] == "completed":
+                return {"ok": True, "unchanged": True, "task": dict(task)}
+            if task["status"] in TERMINAL_TASK_STATUSES:
+                return {"ok": False, "error": "task_already_terminal", "status": task["status"]}
             unverified = [str(cr.get("text") or "") for cr in (task.get("criteria") or []) if not cr.get("verified")]
             if unverified and not force:
                 return {
@@ -1009,6 +1132,10 @@ class TaskContinuityManager:
             task = self._find(state, task_id)
             if not task:
                 return {"ok": False, "error": "task_not_found", "task_id": int(task_id)}
+            if task["status"] == "cancelled":
+                return {"ok": True, "unchanged": True, "task": dict(task)}
+            if task["status"] in TERMINAL_TASK_STATUSES:
+                return {"ok": False, "error": "task_already_terminal", "status": task["status"]}
             now = utc_now()
             task["status"] = "cancelled"
             task["blocked_reason"] = _clean(reason, 200)
@@ -1029,18 +1156,8 @@ class TaskContinuityManager:
     ) -> dict[str, Any]:
         """Update continuation accounting after an episode finishes.
 
-        Priority:
-        1. `infra_block=(tool, code)` -> `infra_paused` (preserves attempts).
-        2. Already `waiting_external`, `infra_paused`, or terminal -> untouched.
-        3. Running `background_tasks` -> preserve attempts while waiting.
-        4. `made_progress=True` -> reset `continuation_attempts = 0`.
-        5. Otherwise increment attempts; block only when exceeding `max_continuations`.
+        Explicit transitions made since the attempt always take precedence.
         """
-        if active_bg_jobs is None:
-            active_bg_jobs = self.active_background_jobs_count(being_id)
-        if infra_block and infra_block[1]:
-            return self.pause_infra(being_id, task_id, tool_name=infra_block[0], error_code=infra_block[1])
-
         with self.store.tx() as c:
             state = self._load_state(c, being_id)
             task = self._find(state, task_id)
@@ -1048,6 +1165,10 @@ class TaskContinuityManager:
                 return {"ok": False, "error": "task_not_found", "task_id": int(task_id)}
             if task["status"] != "in_progress":
                 return {"ok": True, "unchanged": True, "status": task["status"], "task": dict(task)}
+            if infra_block and infra_block[1]:
+                return self.pause_infra(being_id, task_id, tool_name=infra_block[0], error_code=infra_block[1])
+            if active_bg_jobs is None:
+                active_bg_jobs = self.active_background_jobs_count(being_id, task_id)
             if active_bg_jobs > 0:
                 return {"ok": True, "waiting_background_job": True, "task": dict(task)}
             if made_progress:
@@ -1078,6 +1199,7 @@ class TaskContinuityManager:
         previous_being_message: str = "",
         running_episode: bool = False,
         cancel_job_fn: Any = None,
+        channel: str = "creator",
     ) -> dict[str, Any]:
         """Classify, route, and record an owner message with instant receipt metadata.
 
@@ -1113,6 +1235,8 @@ class TaskContinuityManager:
         if intent["kind"] == "standing_guidance":
             gkey = f"owner-msg-{int(message_id)}"
             saved = self.save_guidance(being_id, gkey, text)
+            if not saved["ok"]:
+                return {"kind": "guidance_error", "ack": "Could not save this guidance."}
             return {
                 "kind": "standing_guidance",
                 "intent": intent,
@@ -1120,6 +1244,20 @@ class TaskContinuityManager:
                 "ack": "Saved as standing guidance (will not expire like a finite task).",
             }
 
+        if (previous_being_message.rstrip().endswith("?")
+                and re.fullmatch(r"(?:так|ні|yes|no|tak|nie|ok|добре)[.!]?", text.strip(), re.I)):
+            pending = [
+                task for task in self.list_tasks(being_id)
+                if task["status"] == "waiting_external" and _external_event_is_relevant(
+                    task, sender="creator", channel=channel, text=previous_being_message, matching_question=True,
+                )
+            ]
+            if len(pending) == 1:
+                tid = pending[0]["id"]
+                resumed = self.resume_external(being_id, task_id=tid, channel=channel, sender="creator",
+                                               text=f"#{tid} {text}", cursor=f"message:{message_id}")
+                if resumed:
+                    return {"kind": "reply", "task": resumed[0], "ack": f"Resumed task #{tid}."}
         if not intent["is_task"]:
             return {"kind": intent["kind"], "intent": intent, "ack": ""}
 
@@ -1127,17 +1265,22 @@ class TaskContinuityManager:
         run_map: dict[str, int] = {}
         for t in active:
             for jid in (t.get("linked_jobs") or {}):
-                run_map[str(jid)] = int(t["id"])
+                run_map[str(jid)] = int(t["id"]) if str(jid) not in run_map else 0
         target, score, route_reason = select_best_active_task(
             active,
             text,
             previous_being_message=previous_being_message,
             run_to_task=run_map,
         )
-        if target is not None and route_reason != "explicit_new_task":
+        if route_reason == "unresolved_reference":
+            return {"kind": "unresolved_reference", "ack": "No unique active task matches this reference."}
+        if target is not None:
             tid = int(target["id"])
+            if intent["reason"] == "explicit_task_followup":
+                return {"kind": "reference", "task": target, "ack": ""}
             if target.get("status") == "waiting_external":
-                self.resume_task(being_id, tid, next_action="Owner follow-up received; incorporate and continue.")
+                self.resume_external(being_id, task_id=tid, sender="creator", channel=channel,
+                                     text=text, cursor=f"message:{message_id}")
             self.update_task(being_id, tid, add_step=_clean(text, MAX_ITEM_CHARS))
             updated = self.get_task(being_id, tid)
             return {
@@ -1155,6 +1298,8 @@ class TaskContinuityManager:
             spec=text,
             source_ref=f"creator-message:{int(message_id)}",
         )
+        if not started.get("ok"):
+            return {"kind": "task_error", "ack": "Could not create this task."}
         task = started["task"]
         queued_note = " Queued behind current waking." if running_episode else ""
         return {
@@ -1177,18 +1322,43 @@ class TaskContinuityManager:
         Marks honest provenance (`origin='historical_episode_archive'`, `receipt_verified=False`).
         """
         row = self.store.query_one(
-            "SELECT id, started_at, summary, messages FROM episodes WHERE id = ? AND being_id = ?",
+            "SELECT id, started_at, ended_at, messages, system_prompt, resume_state FROM episodes WHERE id = ? AND being_id = ? AND status='done' AND trigger!='dream'",
             (int(episode_id), being_id),
         )
         if not row:
             return {"ok": False, "error": "episode_not_found", "episode_id": int(episode_id)}
-        try:
-            msgs = json.loads(row.get("messages") or "[]")
-        except (TypeError, json.JSONDecodeError):
-            msgs = []
-        raw_text = "\n".join(
-            str(m.get("text") or "") for m in msgs if isinstance(m, dict) and m.get("role") == "user"
-        )[:MAX_SPEC_CHARS]
+        resume = json.loads(row["resume_state"] or "{}")
+        ids = resume.get("creator_letter_ids", [])
+        if ids:
+            letters = self.store.query(
+                "SELECT content FROM messages WHERE sender_type='creator' AND recipient_type='being' "
+                "AND recipient_id=? AND id IN (SELECT value FROM json_each(?)) ORDER BY id",
+                (being_id, json.dumps(ids)),
+            )
+        else:
+            # Older archives: time alone cannot distinguish two wakes in the
+            # same second. Require the exact letter in an incoming message block.
+            candidates = self.store.query(
+                "SELECT content FROM messages WHERE sender_type='creator' AND recipient_type='being' "
+                "AND recipient_id=? AND read_at BETWEEN ? AND ? ORDER BY id",
+                (being_id, row["started_at"], row["ended_at"]),
+            )
+            turns = json.loads(row["messages"] or "[]")
+            inbox = "\n".join(str(m.get("text") or "") for m in turns if isinstance(m, dict) and m.get("role") == "user")
+            letters = [m for m in candidates if re.search(
+                r"(?m)^- From \*\*Creator\*\* \([^\n]*\):\n  " + re.escape(m["content"]) + r"(?=\n|$)", inbox,
+            )]
+        raw_text = "\n".join(letter["content"] for letter in letters).strip()[:MAX_SPEC_CHARS]
+        if not raw_text and not row["system_prompt"]:
+            # Legacy single-message archives predate durable inbox attribution.
+            try:
+                msgs = json.loads(row["messages"])
+            except (TypeError, ValueError):
+                msgs = []
+            if isinstance(msgs, list) and len(msgs) == 1 and isinstance(msgs[0], dict) and msgs[0].get("role") == "user":
+                raw_text = str(msgs[0].get("text") or "").strip()[:MAX_SPEC_CHARS]
+        if not raw_text:
+            return {"ok": False, "error": "no_archived_creator_message"}
         spec_sha = hashlib.sha256(raw_text.encode("utf-8", errors="replace")).hexdigest()
         source_ref = f"historical-episode:{int(episode_id)}:{spec_sha[:16]}"
         preview = {
@@ -1199,10 +1369,13 @@ class TaskContinuityManager:
             "receipt_verified": False,
             "spec_sha256": spec_sha,
             "spec_chars": len(raw_text),
+            "preview": raw_text,
         }
         if not apply:
             return preview
         started = self.start_task(being_id, title, spec=raw_text, source_ref=source_ref)
+        if not started.get("ok"):
+            return started
         preview["task"] = started["task"]
         preview["reused_existing"] = bool(started.get("reused_existing"))
         return preview
@@ -1223,6 +1396,8 @@ class TaskContinuityManager:
             if lines:
                 lines.append("")
             lines.append("## Active Tasks")
+            lines.append("Use task_control work with the task_id when continuing a task, before other tools. "
+                         "Switch with work when changing tasks. Do not select one for unrelated conversation.")
             badges: list[str] = []
             for t in tasks[:max_tasks]:
                 st = str(t.get("status") or "")
@@ -1242,7 +1417,7 @@ class TaskContinuityManager:
                     f"- **#{t['id']} [{str(t['status']).upper()}]** {t['title']} "
                     f"(attempts {t['continuation_attempts']}/{t['max_continuations']})"
                 )
-                if t.get("status") == "waiting_external":
+                if t.get("external_wait"):
                     wait = t.get("external_wait") or {}
                     qs = wait.get("questions") or []
                     if qs:
@@ -1250,6 +1425,8 @@ class TaskContinuityManager:
                 if t.get("status") == "infra_paused":
                     ib = t.get("infra_block") or {}
                     lines.append(f"  Infrastructure pause: {ib.get('tool') or 'tool'} ({ib.get('error_code') or 'unavailable'}) — retry budget preserved.")
+                if t.get("linked_jobs"):
+                    lines.append("  Delegated jobs: " + ", ".join(t["linked_jobs"]))
                 if t.get("pending_steps"):
                     lines.append("  Pending steps: " + "; ".join(t["pending_steps"][:5]))
                 unverified = [cr["text"] for cr in (t.get("criteria") or []) if not cr.get("verified")]

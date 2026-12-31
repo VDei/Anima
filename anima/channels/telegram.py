@@ -49,6 +49,7 @@ from ..tools.documents import (
     resolve_safe_room_attachment,
     sanitize_filename,
     storage_basename,
+    media_transfer_type,
     validate_static_image_bytes,
     wrap_untrusted_document,
     same_download,
@@ -272,7 +273,7 @@ class TelegramBridge:
         if not token:
             raise RuntimeError("Telegram bot token is not configured")
         safe_fn = sanitize_filename(filename).replace('"', "_").replace("\r", "").replace("\n", "")
-        safe_mime = str(mime_type or "application/octet-stream").replace("\r", "").replace("\n", "")
+        safe_mime = media_transfer_type(safe_fn, mime_type)
         boundary = f"----AnimaMedia{id(raw_bytes):x}"
         parts = [
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n".encode("utf-8"),
@@ -335,6 +336,9 @@ class TelegramBridge:
         token = self._current_token()
         if not token:
             raise RuntimeError("Telegram bot token is not configured")
+        filename = sanitize_filename(filename)
+        if not filename.lower().endswith((".ogg", ".opus")):
+            filename = "voice.ogg"
         boundary = f"----AnimaBoundary{id(ogg_bytes):x}"
         parts = [
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n".encode("utf-8"),
@@ -553,7 +557,7 @@ class TelegramBridge:
         legacy_quote = json.dumps(previous, ensure_ascii=False) if isinstance(previous, str) and previous else None
         res = self.world.handle_creator_input(
             self._dated(f"[Creator changed their Telegram reaction on {'their own message' if his else f'message #{message_id}'}: {old_label} → {new_label}]", reaction),
-            reply_context=context,
+            reply_context=context, owner_text="",
             legacy_reply_context=legacy_quote,
             being_id=sender,
             channel="telegram_reaction",
@@ -1543,7 +1547,7 @@ class TelegramBridge:
             who = "A bot has changed what it had written for your creator" if author else "Your creator has changed an earlier message"
             res = self.world.handle_creator_input(
                 self._dated(f"[{who}. It says now:]\n{shown}", msg), being_id=before["sender"], channel="telegram",
-                telegram_update_id=uid, telegram_context=(key, known_as), delivery_current=self._delivery_current, advance_telegram_offset=uid + 1)
+                telegram_update_id=uid, telegram_context=(key, known_as), owner_text="", delivery_current=self._delivery_current, advance_telegram_offset=uid + 1)
         self._advance_offset(uid + 1)
         return bool(res.get("ok")) and not res.get("duplicate")
 
@@ -2008,6 +2012,8 @@ class TelegramBridge:
                     attachments=attachments or None,
                     telegram_update_id=uid,
                     telegram_context=telegram_context,
+                    owner_text=text if (msg.get("text") and not author and not msg.get("via_bot")
+                                        and not msg.get("forward_date") and not msg.get("forward_origin") and not attachments) else "",
                     claim_telegram_command=claim_command,
                     pending_downloads=pending,
                     delivery_current=self._delivery_current,
@@ -2020,6 +2026,8 @@ class TelegramBridge:
                     self._refuse(uid, chat_id, str(replay))
                 self._advance_offset(uid + 1)
                 continue
+            if res.get("task_receipt"):
+                self._send_notice(chat_id, res["task_receipt"]["ack"])
             if (res.get("command") or not res.get("ok")) and int(store.kv_get("telegram_offset", 0) or 0) <= uid:
                 self._advance_offset(uid + 1)
             if caption_command and res.get("command") and not res.get("reply"):  # `/dream` answers only when it is done

@@ -139,7 +139,7 @@ def _split_effort_suffix(raw: str) -> tuple[str, str]:
         return raw, ""
     head, tail = raw.rsplit("@", 1)
     eff = tail.strip().lower()
-    if eff in VALID_REASONING_EFFORTS:
+    if eff in VALID_REASONING_EFFORTS or (eff == "max" and head.partition(":")[0].strip().lower() == "opencode_go"):
         return head.strip(), eff
     if eff in ("default", "auto"):
         return head.strip(), ""

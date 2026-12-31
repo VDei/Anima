@@ -510,6 +510,7 @@ def build_wake_message(
     plan_due: bool = False,
     task_context: str = "",
     last_wake_ended_at: str = "",
+    inspected_images: set[int] | None = None,
     zone: tzinfo | None = None,
 ) -> str:
     now_local = datetime.now(zone).strftime("%Y-%m-%d %H:%M %Z").strip()
@@ -591,6 +592,8 @@ def build_wake_message(
             whole = f"`recall(query='message #{mid}')` shows all of it"
             body = _fit_text(str(m.get("content") or ""), RECENT_MESSAGE_MAX_CHARS, whole if mid is not None else "use `recall` for full text")
             hints = _image_attachment_hints(m.get("attachments"), mid, sender_type=str(m.get("sender_type") or ""))
+            if inspected_images and mid in inspected_images and len(hints) == 1:
+                hints = ["[Image already inspected. Reopen if needed.]"]
             prefix = f"- **{who}** ({', '.join(meta_parts)}): "
             hint_block = ("\n  " + " ".join(hints)) if hints else ""
             line = prefix + body + hint_block
